@@ -71,6 +71,7 @@ from app.core.openai.requests import (
 )
 from app.core.resilience.overload import local_overload_error
 from app.core.types import JsonValue
+from app.core.utils.json_guards import is_json_list, is_json_mapping
 from app.core.utils.request_id import get_request_id
 from app.core.utils.shared_future import _await_task_deferring_cancellation, wait_on_shared_future
 from app.core.utils.sse import format_sse_event, parse_sse_data_json
@@ -134,6 +135,7 @@ from app.modules.proxy._service.observability import (
 )
 from app.modules.proxy._service.support import (
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
+    _PENDING_TOOL_CALL_OUTPUT_ITEM_TYPES,
     _REQUEST_TRANSPORT_HTTP,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _http_bridge_session_supports_service_tier,
@@ -2084,15 +2086,34 @@ def _http_bridge_payload_looks_like_full_resend(payload: ResponsesRequest) -> bo
     input_value = payload.input
     if isinstance(input_value, str):
         return len(input_value) >= 4096
-    if isinstance(input_value, Sequence) and not isinstance(input_value, (str, bytes, bytearray)):
-        if len(input_value) > 1:
-            return True
-        if len(input_value) == 1:
-            try:
-                return len(json.dumps(input_value[0], ensure_ascii=True, separators=(",", ":"))) >= 4096
-            except TypeError:
-                return False
-    return False
+    if not isinstance(input_value, Sequence) or isinstance(input_value, (bytes, bytearray)) or not input_value:
+        return False
+    # Parallel outputs can depend on calls supplied only by the anchored response.
+    if all(_http_bridge_input_item_type(item) in _PENDING_TOOL_CALL_OUTPUT_ITEM_TYPES for item in input_value):
+        return False
+    if len(input_value) > 1:
+        return True
+    item = input_value[0]
+    text = _http_bridge_normalized_user_text(item)
+    if text is not None:
+        return len(text) >= 4096
+    try:
+        return len(json.dumps(item, ensure_ascii=True, separators=(",", ":"))) >= 4096
+    except TypeError:
+        return False
+
+
+def _http_bridge_normalized_user_text(item: JsonValue) -> str | None:
+    if not is_json_mapping(item) or item.keys() != {"role", "content"} or item["role"] != "user":
+        return None
+    content = item["content"]
+    if not is_json_list(content) or len(content) != 1 or not is_json_mapping(content[0]):
+        return None
+    part = content[0]
+    if part.keys() != {"type", "text"} or part["type"] != "input_text":
+        return None
+    text = part["text"]
+    return text if isinstance(text, str) else None
 
 
 def _preferred_http_bridge_reconnect_turn_state(session: "_HTTPBridgeSession") -> str | None:

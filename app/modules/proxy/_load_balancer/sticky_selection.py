@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -1470,6 +1469,7 @@ async def _select_with_stickiness(
                 ignore_standard_quota=ignore_standard_quota,
                 routing_costs_by_account_id=routing_costs_by_account_id,
                 allow_usage_draining_burn_first=not require_unambiguous_account,
+                now=clock.time(),
                 allow_usage_exhaustion_error=allow_usage_exhaustion_error,
                 usage_exhaustion_states=usage_exhaustion_states,
             )
@@ -1566,6 +1566,7 @@ async def _select_with_stickiness(
             # Only a key with no mapping is fresh routing; an existing owner
             # (pinned, isolated, or off-pool) must not be rebound by this.
             allow_usage_draining_burn_first=(not existing and not require_unambiguous_account),
+            now=clock.time(),
             allow_usage_exhaustion_error=allow_usage_exhaustion_error,
             usage_exhaustion_states=usage_exhaustion_state_list,
         )
@@ -2284,6 +2285,7 @@ def _select_account_preferring_budget_safe(
     usage_exhaustion_states: Iterable[AccountState] | None = None,
     selection_seed: str | None = None,
     allow_usage_draining_burn_first: bool = False,
+    now: float | None = None,
 ) -> SelectionResult:
     state_list = list(states)
     if selection_seed is None and routing_strategy not in ("sequential_drain", "reset_drain", "single_account"):
@@ -2314,12 +2316,12 @@ def _select_account_preferring_budget_safe(
         )
         if recovery_probe.account is not None:
             return recovery_probe
-    if allow_usage_draining_burn_first and routing_strategy not in (
-        "sequential_drain",
-        "reset_drain",
-        "single_account",
+    # ``now`` is the caller's clock reading; the exception is skipped without it.
+    if (
+        allow_usage_draining_burn_first
+        and now is not None
+        and routing_strategy not in ("sequential_drain", "reset_drain", "single_account")
     ):
-        now = time.time()
         usage_draining_burn_first = [
             state for state in state_list if _is_usage_only_draining_burn_first(state, now=now)
         ]

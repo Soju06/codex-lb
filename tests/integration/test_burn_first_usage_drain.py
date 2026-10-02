@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -10,12 +11,14 @@ from datetime import timezone
 import pytest
 from sqlalchemy import select
 
+import app.core.balancer.logic as balancer_logic
 import app.modules.proxy._load_balancer.sticky_selection as sticky_selection_module
 import app.modules.proxy.service as proxy_module
 from app.core.balancer import (
     HEALTH_TIER_DRAINING,
     HEALTH_TIER_HEALTHY,
     HEALTH_TIER_PROBING,
+    TRAFFIC_CLASS_OPPORTUNISTIC,
     AccountState,
 )
 from app.core.crypto import TokenEncryptor
@@ -119,6 +122,25 @@ def _disable_usage_drain_exception(monkeypatch) -> None:
     monkeypatch.setattr(sticky_selection_module, "_is_usage_only_draining_burn_first", lambda state, *, now: False)
 
 
+async def _select_with_and_without_exception(monkeypatch, *, runtime=None, **kwargs):
+    """Route the same seeded pool with the exception on, then off (baseline)."""
+    results = []
+    for disabled in (False, True):
+        if disabled:
+            _disable_usage_drain_exception(monkeypatch)
+        balancer = LoadBalancer(_repo_factory)
+        for account_id, state in (runtime or {}).items():
+            balancer._runtime[account_id] = RuntimeState(**state)
+        results.append(await balancer.select_account(**kwargs))
+    return results
+
+
+async def _set_status(account_id: str, status: AccountStatus) -> None:
+    async with SessionLocal() as session:
+        await AccountsRepository(session).update_status(account_id, status, None)
+    get_account_selection_cache().invalidate()
+
+
 @pytest.mark.asyncio
 async def test_fresh_request_selects_usage_draining_burn_first_with_healthy_fallback(db_setup):
     await _seed(("acc_bf", "burn_first", 10.0, 92.0), ("acc_normal", "normal", 5.0, 5.0))
@@ -203,6 +225,87 @@ async def test_sole_usage_draining_burn_first_routes_like_baseline(db_setup, mon
 
     assert with_exception.account is not None and baseline.account is not None
     assert with_exception.account.id == baseline.account.id == "acc_bf"
+
+
+@pytest.mark.asyncio
+async def test_unselectable_burn_first_matches_baseline(db_setup, monkeypatch):
+    await _seed(("acc_bf", "burn_first", 10.0, 92.0), ("acc_normal", "normal", 5.0, 5.0))
+
+    with_exception, baseline = await _select_with_and_without_exception(
+        monkeypatch, runtime={"acc_bf": {"cooldown_until": time.time() + 600}}
+    )
+
+    assert with_exception.account is not None and baseline.account is not None
+    assert with_exception.account.id == baseline.account.id == "acc_normal"
+
+
+@pytest.mark.asyncio
+async def test_cooldown_fallback_matches_baseline(db_setup, monkeypatch):
+    # The only healthy fallback is in cooldown, so the fallback proof fails and
+    # the pool is routed exactly as without the exception.
+    await _seed(("acc_bf", "burn_first", 10.0, 92.0), ("acc_normal", "normal", 5.0, 5.0))
+    spy = _spy_select_account(monkeypatch)
+
+    with_exception, baseline = await _select_with_and_without_exception(
+        monkeypatch, runtime={"acc_normal": {"cooldown_until": time.time() + 600}}
+    )
+
+    assert with_exception.account is not None and baseline.account is not None
+    assert with_exception.account.id == baseline.account.id == "acc_bf"
+    assert spy.single_account_calls == 1  # only the exception-enabled run probed
+
+
+@pytest.mark.asyncio
+async def test_paused_fallback_matches_baseline(db_setup, monkeypatch):
+    await _seed(("acc_bf", "burn_first", 10.0, 92.0), ("acc_normal", "normal", 5.0, 5.0))
+    await _set_status("acc_normal", AccountStatus.PAUSED)
+
+    with_exception, baseline = await _select_with_and_without_exception(monkeypatch)
+
+    assert with_exception.account is not None and baseline.account is not None
+    assert with_exception.account.id == baseline.account.id == "acc_bf"
+
+
+@pytest.mark.asyncio
+async def test_opportunistic_request_spends_usage_draining_burn_first_with_healthy_fallback(db_setup, monkeypatch):
+    # 2% secondary remaining is below the emergency floor, so the opportunistic
+    # filter admits the account only because a healthy fallback stays in the pool.
+    await _seed(("acc_bf", "burn_first", 10.0, 98.0), ("acc_normal", "normal", 5.0, 5.0))
+
+    with_exception, baseline = await _select_with_and_without_exception(
+        monkeypatch, traffic_class=TRAFFIC_CLASS_OPPORTUNISTIC
+    )
+
+    assert with_exception.account is not None and baseline.account is not None
+    assert with_exception.account.id == "acc_bf"
+    assert baseline.account.id == "acc_normal"
+
+
+@pytest.mark.asyncio
+async def test_opportunistic_request_without_fallback_matches_baseline(db_setup, monkeypatch):
+    await _seed(("acc_bf", "burn_first", 10.0, 98.0))
+
+    with_exception, baseline = await _select_with_and_without_exception(
+        monkeypatch, traffic_class=TRAFFIC_CLASS_OPPORTUNISTIC
+    )
+
+    assert with_exception.account is None and baseline.account is None
+    assert with_exception.error_code == baseline.error_code
+    assert with_exception.error_message == baseline.error_message
+
+
+@pytest.mark.asyncio
+async def test_opportunistic_request_with_unusable_fallback_matches_baseline(db_setup, monkeypatch):
+    await _seed(("acc_bf", "burn_first", 10.0, 98.0), ("acc_normal", "normal", 5.0, 5.0))
+    await _set_status("acc_normal", AccountStatus.PAUSED)
+
+    with_exception, baseline = await _select_with_and_without_exception(
+        monkeypatch, traffic_class=TRAFFIC_CLASS_OPPORTUNISTIC
+    )
+
+    assert with_exception.account is None and baseline.account is None
+    assert with_exception.error_code == baseline.error_code
+    assert with_exception.error_message == baseline.error_message
 
 
 @pytest.mark.asyncio
@@ -405,27 +508,140 @@ async def test_due_recovery_probe_keeps_precedence(db_setup):
     assert selection.account.id == "acc_probe"
 
 
+class _DrawSpy:
+    """Records weighted draws over account pools and returns a chosen account."""
+
+    def __init__(self, real, pick_id: str) -> None:
+        self._real = real
+        self.pick_id = pick_id
+        self.populations: list[list[str]] = []
+
+    def __call__(self, population, *args, **kwargs):
+        pool = list(population)
+        if not pool or not all(isinstance(item, AccountState) for item in pool):
+            return self._real(pool, *args, **kwargs)
+        self.populations.append([item.account_id for item in pool])
+        return [next(item for item in pool if item.account_id == self.pick_id)]
+
+
+_WEIGHTED_STRATEGIES = ["relative_availability", "capacity_weighted"]
+_BURN_FIRST_IDS = ["acc_bf_drain", "acc_bf_ok"]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("strategy", ["relative_availability", "usage_weighted", "capacity_weighted", "round_robin"])
-async def test_weighted_strategies_return_the_single_drawn_winner(db_setup, caplog, strategy):
+@pytest.mark.parametrize("strategy", _WEIGHTED_STRATEGIES)
+@pytest.mark.parametrize("pick_id", _BURN_FIRST_IDS)
+async def test_weighted_strategies_return_the_single_drawn_winner(db_setup, caplog, monkeypatch, strategy, pick_id):
     await _seed(
-        ("acc_bf", "burn_first", 10.0, 92.0),
+        ("acc_bf_drain", "burn_first", 10.0, 92.0),
+        ("acc_bf_ok", "burn_first", 10.0, 85.0),
         ("acc_normal_a", "normal", 5.0, 5.0),
         ("acc_normal_b", "normal", 6.0, 6.0),
     )
+    spy = _DrawSpy(random.choices, pick_id)
+    monkeypatch.setattr(balancer_logic.random, "choices", spy)
     balancer = LoadBalancer(_repo_factory)
 
     with caplog.at_level(logging.INFO, logger="app.core.balancer.logic"):
         selection = await balancer.select_account(routing_strategy=strategy)
 
+    # Exactly one draw, over both burn_first candidates and nothing else.
+    assert len(spy.populations) == 1
+    assert sorted(spy.populations[0]) == sorted(_BURN_FIRST_IDS)
     assert selection.account is not None
-    assert selection.account.id == "acc_bf"
+    assert selection.account.id == pick_id
     winners = [r.getMessage() for r in caplog.records if r.getMessage().startswith(_WINNER_LOG_PREFIX)]
     if strategy == "relative_availability":
         assert len(winners) == 1
-        assert "account=acc_bf " in winners[0]
+        assert f"account={pick_id} " in winners[0]
     else:
         assert winners == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pick_id", _BURN_FIRST_IDS)
+async def test_drawn_winner_keeps_its_original_state_and_health_tier(monkeypatch, pick_id):
+    now = 1_000_000.0
+    draining = AccountState(
+        "acc_bf_drain",
+        AccountStatus.ACTIVE,
+        used_percent=10.0,
+        secondary_used_percent=92.0,
+        health_tier=HEALTH_TIER_DRAINING,
+        routing_policy="burn_first",
+    )
+    healthy_burn_first = AccountState(
+        "acc_bf_ok",
+        AccountStatus.ACTIVE,
+        used_percent=10.0,
+        secondary_used_percent=10.0,
+        routing_policy="burn_first",
+    )
+    states = [draining, healthy_burn_first, _healthy_normal_state()]
+    spy = _DrawSpy(random.choices, pick_id)
+    monkeypatch.setattr(balancer_logic.random, "choices", spy)
+
+    result = sticky_selection_module._select_account_preferring_budget_safe(
+        states,
+        prefer_earlier_reset=False,
+        routing_strategy="capacity_weighted",
+        budget_threshold_pct=95.0,
+        allow_usage_draining_burn_first=True,
+        now=now,
+    )
+
+    assert len(spy.populations) == 1
+    assert result.account is next(state for state in states if state.account_id == pick_id)
+    assert draining.health_tier == HEALTH_TIER_DRAINING
+    if pick_id == "acc_bf_drain":
+        assert result.account.health_tier == HEALTH_TIER_DRAINING
+
+
+@pytest.mark.parametrize(
+    ("error_age_seconds", "qualifies"),
+    [(59.0, False), (60.0, True)],
+)
+def test_usage_drain_classification_uses_the_callers_clock(error_age_seconds, qualifies):
+    # The frozen clock is far from wall time, so only the supplied ``now``
+    # can place the error inside or outside the 60 second drain window.
+    now = 1_000_000.0
+    draining = AccountState(
+        "acc_bf",
+        AccountStatus.ACTIVE,
+        used_percent=10.0,
+        secondary_used_percent=92.0,
+        health_tier=HEALTH_TIER_DRAINING,
+        error_count=2,
+        last_error_at=now - error_age_seconds,
+        routing_policy="burn_first",
+    )
+
+    assert sticky_selection_module._is_usage_only_draining_burn_first(draining, now=now) is qualifies
+
+    result = sticky_selection_module._select_account_preferring_budget_safe(
+        [draining, _healthy_normal_state()],
+        prefer_earlier_reset=False,
+        routing_strategy="capacity_weighted",
+        budget_threshold_pct=95.0,
+        allow_usage_draining_burn_first=True,
+        now=now,
+    )
+
+    assert result.account is not None
+    assert result.account.account_id == ("acc_bf" if qualifies else "acc_normal")
+
+
+def test_usage_drain_exception_is_skipped_without_a_clock_reading():
+    result = sticky_selection_module._select_account_preferring_budget_safe(
+        [_usage_draining_burn_first_state(), _healthy_normal_state()],
+        prefer_earlier_reset=False,
+        routing_strategy="capacity_weighted",
+        budget_threshold_pct=95.0,
+        allow_usage_draining_burn_first=True,
+    )
+
+    assert result.account is not None
+    assert result.account.account_id == "acc_normal"
 
 
 @pytest.mark.asyncio

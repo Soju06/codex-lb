@@ -386,3 +386,20 @@ Finalization may issue several upstream polls within one downstream call. A refu
 ## Ready transcript backlog
 
 The background spooler continues bounded passes while eligible events remain, giving each operation one batch per pass. For example, 320 events queued before the first pass at batch size 32 require ten writes, without nine extra flush-interval waits. This changes backlog scheduling; paced-event coalescing and terminal persistence retain their existing behavior. See the [backlog regression coverage](../../changes/archive/2026-09-10-drain-ready-http-bridge-spool/verification.md#regression-proof).
+
+
+## Conversation isolation correction
+
+The prior task-wide aliases let one DBB child constrain its ordinary parent and
+siblings. Capability requirements now follow an exact conversation and direct
+response continuations. For example, task:2 can remain DBB while task:1 and
+task:3 retain ordinary routing. Frame window metadata overrides compatibility
+headers; thread-id is the fallback before shared session/turn identities.
+
+DBB selection uses the existing thread affinity without seeding the shared
+process preference. This prevents DBB-first traffic from pinning later ordinary
+work to its account. Ordinary selection, ownership, scope and retry rules stay
+in force. A movable mid-session request can select a capable account; an
+incompatible account-owned anchor fails closed. Existing exact conversation
+markers remain restricted. Broad legacy markers are retained for clients that
+lack a specific identity, but do not constrain newly identified conversations.

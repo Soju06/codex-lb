@@ -3,7 +3,9 @@
 ## Purpose
 
 Define Responses API compatibility contracts so Codex, OpenCode, and OpenAI-style clients preserve expected behavior.
+
 ## Requirements
+
 ### Requirement: Use prompt_cache_key as OpenAI cache affinity
 For OpenAI-style `/v1/responses`, `/v1/responses/compact`, and chat-completions requests mapped onto Responses, the service MUST treat a non-empty `prompt_cache_key` as the bounded upstream account affinity key for prompt-cache correctness even when a `session_id` header is present. OpenAI-style route wiring MUST NOT upgrade those requests to durable `CODEX_SESSION` affinity by default. This affinity MUST apply even when dashboard `sticky_threads_enabled` is disabled, the service MUST continue forwarding the same `prompt_cache_key` upstream unchanged, and the stored affinity MUST expire after the configured freshness window so older keys can rebalance. The freshness window MUST come from dashboard settings so operators can adjust it without restart.
 
@@ -10896,3 +10898,23 @@ SDK parser failure.
 - **WHEN** the bridge settles the turn
 - **THEN** it emits one terminal `response.failed` event
 - **AND** that terminal event includes a stable `response.id`
+
+### Requirement: HTTP bridge excludes connections rejected at their upstream lifetime limit
+Upon receiving an upstream WebSocket `error` or `response.failed` event with error code `websocket_connection_limit_reached`, the HTTP bridge SHALL fence the affected generation before asynchronous matching or settlement. It MUST NOT dispatch another request to that generation. The fence SHALL NOT be inferred from a generic close or elapsed time.
+
+#### Scenario: Idle expiration precedes the next HTTP image turn
+- **WHEN** the upstream expiration event matches no pending request on an idle bridge
+- **THEN** the bridge SHALL retire the affected generation without waiting for an upstream close frame
+- **AND** the next eligible HTTP request SHALL use a fresh generation through normal bridge ownership and admission
+
+#### Scenario: Expiration matches a request on a shared bridge
+- **WHEN** the upstream expiration event matches a pending request
+- **THEN** the matched request SHALL receive its upstream terminal through the existing terminal path
+- **AND** remaining pending requests SHALL be settled once without a transport-driven replay, preserving the existing account and continuity ownership checks
+- **AND** a reserved or queued send that has not reached the socket MUST NOT dispatch to the expired generation
+
+#### Scenario: A replacement does not overtake pre-dispatch rollback
+- **GIVEN** an earlier admitted request still needs to roll back a never-dispatched operation under the expired generation’s owner epoch
+- **WHEN** a later same-key request attempts to create a replacement generation
+- **THEN** the replacement MUST wait for predecessor resource closure within normal request and capacity bounds
+- **AND** predecessor settlement MUST NOT hold the dispatch lock while waiting for the rollback

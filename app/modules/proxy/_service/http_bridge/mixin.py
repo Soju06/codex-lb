@@ -508,6 +508,7 @@ class _HTTPBridgeMixin(
                 ("local account-neutral recovery", session.account.id),
             )
 
+        waited_for_expiration_close = False
         while True:
             account_neutral_recovery = is_http_bridge_account_neutral_replay(
                 kind=key.affinity_kind,
@@ -524,6 +525,7 @@ class _HTTPBridgeMixin(
                     allow_forward_to_owner = False
             inflight_future: asyncio.Future[_HTTPBridgeSession] | None = None
             capacity_wait_future: asyncio.Future[_HTTPBridgeSession] | None = None
+            expired_capacity_predecessor: _HTTPBridgeSession | None = None
             capacity_error_after_planned_closes: ProxyResponseError | None = None
             owns_creation = False
             continuity_error: ProxyResponseError | None = None
@@ -692,7 +694,10 @@ class _HTTPBridgeMixin(
                     self._schedule_http_bridge_session_closes(pruned_sessions, reason="registry_detach")
                 existing = self._http_bridge_sessions.get(key)
                 retained_handoff = bool(
-                    existing and existing.closed and _http_bridge_session_has_admission_waiter(existing)
+                    existing
+                    and existing.closed
+                    and not existing.upstream_control.http_bridge_connection_expired
+                    and _http_bridge_session_has_admission_waiter(existing)
                 )
                 reusable = (
                     not force_goal_restart_account_reselection
@@ -772,18 +777,22 @@ class _HTTPBridgeMixin(
                     existing = None
                 if existing is not None and (
                     force_goal_restart_account_reselection
+                    or existing.upstream_control.http_bridge_connection_expired
                     or (not existing.closed and existing.account.status in ROUTABLE_STATUSES)
                 ):
                     old_account_id = existing.account.id
-                    retiring_with_visible_requests = _http_bridge_session_retiring_with_visible_requests(existing)
+                    reader_owns_retirement = (
+                        existing.upstream_control.http_bridge_connection_expired
+                        or _http_bridge_session_retiring_with_visible_requests(existing)
+                    )
                     detached = self._detach_http_bridge_session_locked(
                         key,
                         expected_session=existing,
-                        mark_closed=not retiring_with_visible_requests,
+                        mark_closed=not reader_owns_retirement,
                     )
                     if detached is not None:
                         force_durable_takeover = True
-                        if not retiring_with_visible_requests:
+                        if not reader_owns_retirement:
                             if self._http_bridge_forced_close_must_finish_before_create(
                                 force_goal_restart_account_reselection,
                                 max_sessions,
@@ -1167,6 +1176,7 @@ class _HTTPBridgeMixin(
                             if (
                                 previous_session is not None
                                 and not previous_session.closed
+                                and not previous_session.upstream_control.http_bridge_connection_expired
                                 and _http_bridge_session_account_active(previous_session)
                                 and _http_bridge_compatible(previous_session, request_model, request_service_tier, True)
                             ):
@@ -1300,13 +1310,28 @@ class _HTTPBridgeMixin(
                         # only the idle generations it has committed to close
                         # synchronously below, before its inflight reservation
                         # can create a replacement socket.
-                        _plan_http_bridge_lru_capacity_closes(
-                            self,
-                            max_sessions=max_sessions,
-                            model_transition_parent_key=model_transition_parent_key,
-                            sessions_to_close_before_create=sessions_to_close_before_create,
+                        expired_capacity_predecessor = next(
+                            (
+                                candidate
+                                for candidate in self._http_bridge_detached_sessions.values()
+                                if candidate.key == key and candidate.upstream_control.http_bridge_connection_expired
+                            ),
+                            None,
                         )
-                        if (
+                        if expired_capacity_predecessor is not None:
+                            # Let settlement and fenced rollback finish before the
+                            # successor claims the durable session's owner epoch.
+                            force_durable_takeover_after_detach = force_durable_takeover
+                        else:
+                            _plan_http_bridge_lru_capacity_closes(
+                                self,
+                                max_sessions=max_sessions,
+                                model_transition_parent_key=model_transition_parent_key,
+                                sessions_to_close_before_create=sessions_to_close_before_create,
+                            )
+                        if expired_capacity_predecessor is not None:
+                            pass  # Wait outside the registry lock below.
+                        elif (
                             _http_bridge_capacity_after_planned_closes(self, sessions_to_close_before_create)
                             >= max_sessions
                         ):
@@ -1363,6 +1388,23 @@ class _HTTPBridgeMixin(
                 raise owner_mismatch_error
             if continuity_error is not None:
                 raise continuity_error
+            if expired_capacity_predecessor is not None:
+                if waited_for_expiration_close:
+                    raise self._http_bridge_active_capacity_error(key=key, request_model=request_model)
+                waited_for_expiration_close = True
+                wait_timeout_seconds = min(
+                    _proxy_admission_wait_timeout_seconds(),
+                    _HTTP_BRIDGE_BACKGROUND_CLOSE_TIMEOUT_SECONDS,
+                )
+                if request_deadline is not None:
+                    wait_timeout_seconds = min(wait_timeout_seconds, self._remaining_budget_seconds(request_deadline))
+                try:
+                    await asyncio.wait_for(
+                        expired_capacity_predecessor.expiration_close_finished.wait(), timeout=wait_timeout_seconds
+                    )
+                except TimeoutError as exc:
+                    raise self._http_bridge_active_capacity_error(key=key, request_model=request_model) from exc
+                continue
             if capacity_wait_future is not None:
                 wait_timeout_seconds = _proxy_admission_wait_timeout_seconds()
                 try:
@@ -1465,20 +1507,25 @@ class _HTTPBridgeMixin(
                         session.request_service_tier = request_service_tier
                         session.last_used_at = clock_for(self).monotonic()
                         return session
-                if force_goal_restart_account_reselection or (
-                    not session.closed and session.account.status in ROUTABLE_STATUSES
+                if (
+                    force_goal_restart_account_reselection
+                    or session.upstream_control.http_bridge_connection_expired
+                    or (not session.closed and session.account.status in ROUTABLE_STATUSES)
                 ):
                     old_account_id = session.account.id
-                    retiring_with_visible_requests = _http_bridge_session_retiring_with_visible_requests(session)
+                    reader_owns_retirement = (
+                        session.upstream_control.http_bridge_connection_expired
+                        or _http_bridge_session_retiring_with_visible_requests(session)
+                    )
                     async with self._http_bridge_lock:
                         detached = self._detach_http_bridge_session_locked(
                             key,
                             expected_session=session,
-                            mark_closed=not retiring_with_visible_requests,
+                            mark_closed=not reader_owns_retirement,
                         )
                     if detached is not None:
                         force_durable_takeover_after_detach = True
-                    if detached is not None and not retiring_with_visible_requests:
+                    if detached is not None and not reader_owns_retirement:
                         self._schedule_http_bridge_session_closes([detached], reason="registry_detach")
                 continue
             created_session: _HTTPBridgeSession | None = None
@@ -1626,7 +1673,7 @@ class _HTTPBridgeMixin(
         for key, session in self._http_bridge_sessions.items():
             if _http_bridge_session_has_admission_waiter(session):
                 continue
-            if session.handoff_in_progress:
+            if session.handoff_in_progress or session.upstream_control.http_bridge_connection_expired:
                 continue
             if session.closed:
                 stale_keys.append(key)

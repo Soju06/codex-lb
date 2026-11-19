@@ -218,15 +218,12 @@ async def inline_bridge_transport(async_client, app_instance, monkeypatch):
     """
     dashboard = _make_dashboard_settings()
     dashboard.http_downstream_transport_policy = "smart"
-    _install_proxy_settings(
-        monkeypatch,
-        app_settings=_make_app_settings(enabled=True),
-        dashboard_settings=dashboard,
-    )
+    app_settings = _make_app_settings(enabled=True)
+    _install_proxy_settings(monkeypatch, app_settings=app_settings, dashboard_settings=dashboard)
     account_id = await _import_account(async_client, "acc_inline_bounded", "inline-bounded@example.com")
     account = await _get_account(account_id)
     upstreams: list[Any] = [_PromotionUpstreamWebSocket(response_id_prefix="resp_inline_bounded")]
-    state = SimpleNamespace(connects=0, upstreams=upstreams, account=account)
+    state = SimpleNamespace(connects=0, upstreams=upstreams, account=account, settings=app_settings)
 
     async def fake_select_account_with_budget(self, *args, **kwargs):
         del self, args, kwargs
@@ -574,9 +571,7 @@ async def test_silent_image_send_terminates_without_using_the_replacement(
     state.upstreams[0] = silent
     state.upstreams.append(recovered)
 
-    terminal = await async_client.post(
-        "/v1/responses", json=_body(_image_turn(_JPEG_SIZED_SYNTHETIC_DATA_URL))
-    )
+    terminal = await async_client.post("/v1/responses", json=_body(_image_turn(_JPEG_SIZED_SYNTHETIC_DATA_URL)))
     assert terminal.status_code == 502, terminal.text
     terminal_body = terminal.json()
     assert terminal_body["error"]["code"] == "upstream_request_timeout"
@@ -806,9 +801,7 @@ async def test_final_metadata_crossing_the_cap_fails_before_send(async_client, i
     # Pin the cap one byte below the final frame: the pre-stamp estimate
     # still fits, so admission passes and the stamped frame is what crosses.
     monkeypatch.setattr(http_bridge_helpers_module, "_HTTP_BRIDGE_IMAGE_REQUEST_MAX_FRAME_BYTES", final_len - 1)
-    response = await async_client.post(
-        "/v1/responses", json=_body(_image_turn(_SMALL_LEGAL_IMAGE_URL))
-    )
+    response = await async_client.post("/v1/responses", json=_body(_image_turn(_SMALL_LEGAL_IMAGE_URL)))
     assert response.status_code == 400, response.text
     error = response.json()["error"]
     assert error["code"] == "payload_too_large"
@@ -844,3 +837,202 @@ async def test_webp_image_rides_the_bridge_verbatim(async_client, inline_bridge_
     assert len(upstream.sent_text) == 1
     assert _collect_input_image_urls(upstream.sent_text[0]) == [_VALID_WEBP_DATA_URL]
     assert upstream.closed is False
+
+
+_CONNECTION_EXPIRED_CODE = "websocket_connection_limit_reached"
+_CONNECTION_EXPIRED_MESSAGE = (
+    "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue."
+)
+
+
+class _ExpiringBridgeUpstream(_PromotionUpstreamWebSocket):
+    async def send_text(self, text: str) -> None:
+        if self.expired:
+            self.sent_text.append(text)
+            raise ConnectionError("send attempted on expired websocket")
+        if self.hold_first_response_open and self.sent_text:
+            self.sent_text.append(text)
+            return
+        await super().send_text(text)
+        if self.hold_first_response_open:
+            created = self._messages.get_nowait()
+            self._messages.get_nowait()  # text delta
+            self._messages.get_nowait()  # completion
+            self._messages.put_nowait(created)
+
+    expired = False
+    hold_first_response_open = False
+
+    def expire(self, event_type: str, *, response_id: str | None = None) -> None:
+        self.expired = True
+        error = {
+            "code": _CONNECTION_EXPIRED_CODE,
+            "message": _CONNECTION_EXPIRED_MESSAGE,
+            "type": "invalid_request_error",
+        }
+        frame: dict[str, Any] = {"type": event_type}
+        if event_type == "error":
+            frame["error"] = error
+        else:
+            frame["response"] = {"id": response_id, "object": "response", "status": "failed", "error": error}
+        self._messages.put_nowait(_FakeUpstreamMessage("text", text=json.dumps(frame)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", ["error", "response.failed"])
+async def test_idle_bridge_expiration_fences_next_image(
+    async_client,
+    app_instance,
+    inline_bridge_transport,
+    monkeypatch,
+    event_type,
+):
+    state = inline_bridge_transport
+    expired = _ExpiringBridgeUpstream(response_id_prefix="resp_before_expiration")
+    replacement = _PromotionUpstreamWebSocket(response_id_prefix="resp_after_expiration")
+    state.upstreams[:] = [expired, replacement]
+    service = get_proxy_service_for_app(app_instance)
+    processed = asyncio.Event()
+    process_text = service._process_http_bridge_upstream_text
+
+    async def observe_terminal(session, text, **kwargs):
+        await process_text(session, text, **kwargs)
+        if json.loads(text)["type"] == event_type:
+            processed.set()
+
+    monkeypatch.setattr(service, "_process_http_bridge_upstream_text", observe_terminal)
+    events = await _collect_sse_events(async_client, "/v1/responses", json_body=_body(_text_turn("hello")))
+    _assert_created_text_delta_completed(events)
+    predecessor = next(iter(service._http_bridge_sessions.values()))
+    original_reader = predecessor.upstream_reader
+    state.settings.http_responses_session_bridge_max_sessions = 1
+    close_started = asyncio.Event()
+    allow_close = asyncio.Event()
+    successor_waiting = asyncio.Event()
+    close = expired.close
+    wait = predecessor.expiration_close_finished.wait
+
+    async def hold_close() -> None:
+        close_started.set()
+        await allow_close.wait()
+        await close()
+
+    async def observe_successor_wait() -> bool:
+        successor_waiting.set()
+        return await wait()
+
+    monkeypatch.setattr(expired, "close", hold_close)
+    monkeypatch.setattr(predecessor.expiration_close_finished, "wait", observe_successor_wait)
+    expired.expire(event_type, response_id="resp_unmatched")
+    try:
+        async with asyncio.timeout(_TEST_SYNC_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+            await processed.wait()
+            await close_started.wait()
+            next_turn = tasks.create_task(
+                _collect_sse_events(
+                    async_client,
+                    "/v1/responses",
+                    json_body=_body(_text_turn("hello"), _image_turn(_VALID_PNG_DATA_URL)),
+                )
+            )
+            await successor_waiting.wait()
+            assert state.connects == 1 and not next_turn.done()
+            allow_close.set()
+    finally:
+        allow_close.set()
+    _assert_created_text_delta_completed(next_turn.result())
+    assert state.connects == 2
+    assert len(expired.sent_text) == len(replacement.sent_text) == 1
+    assert _collect_input_image_urls(replacement.sent_text[0]) == [_VALID_PNG_DATA_URL]
+    assert original_reader is not None
+    await asyncio.wait_for(original_reader, _TEST_SYNC_TIMEOUT_SECONDS)
+    assert expired.closed and not replacement.closed
+    successor = service._http_bridge_sessions[predecessor.key]
+    assert successor is not predecessor and successor.account.id == state.account.id
+    assert successor.durable_owner_epoch is not None
+    durable = await service._durable_bridge.lookup_request_targets(
+        session_key_kind=successor.key.affinity_kind,
+        session_key_value=successor.key.affinity_key,
+        api_key_id=None,
+        turn_state=None,
+        session_header=None,
+        previous_response_id="resp_after_expiration_1",
+    )
+    assert durable is not None and durable.owner_epoch == successor.durable_owner_epoch
+    assert durable.account_id == successor.account.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("already_dispatched", "terminal_type"),
+    [(False, "response.failed"), (False, "error"), (True, "response.failed")],
+    ids=["queued", "anonymous-with-queued-peer", "sent-unacknowledged"],
+)
+async def test_matched_bridge_expiration_settles_image_without_replay(
+    async_client,
+    app_instance,
+    inline_bridge_transport,
+    monkeypatch,
+    already_dispatched,
+    terminal_type,
+):
+    from app.modules.proxy._service.http_bridge import request_submit
+
+    expired = _ExpiringBridgeUpstream(response_id_prefix="resp_expiring")
+    expired.hold_first_response_open = True
+    replacement = _PromotionUpstreamWebSocket(response_id_prefix="resp_next")
+    state = inline_bridge_transport
+    state.upstreams[:] = [expired, replacement]
+    service = get_proxy_service_for_app(app_instance)
+    first_created = asyncio.Event()
+    image_admitted = asyncio.Event()
+    release_image_send = asyncio.Event()
+    terminal_settled = asyncio.Event()
+    process_text = service._process_http_bridge_upstream_text
+    send_text = request_submit._send_http_bridge_request_text_with_archive_id
+
+    async def observe_events(session, text, **kwargs):
+        await process_text(session, text, **kwargs)
+        event_type = json.loads(text)["type"]
+        if event_type == "response.created":
+            first_created.set()
+        if event_type == terminal_type:
+            terminal_settled.set()
+
+    async def pause_image_before_send(session, request_state, text_data, **kwargs):
+        is_image = session.upstream is expired and bool(_collect_input_image_urls(text_data))
+        if is_image and not already_dispatched:
+            image_admitted.set()
+            await release_image_send.wait()
+        await send_text(session, request_state, text_data, **kwargs)
+        if is_image and already_dispatched:
+            image_admitted.set()
+
+    monkeypatch.setattr(service, "_process_http_bridge_upstream_text", observe_events)
+    monkeypatch.setattr(request_submit, "_send_http_bridge_request_text_with_archive_id", pause_image_before_send)
+    text_body = _body(_text_turn("hello"))
+    image_body = _body(_text_turn("hello"), _image_turn(_VALID_PNG_DATA_URL))
+    async with asyncio.timeout(_TEST_SYNC_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(_collect_sse_events(async_client, "/v1/responses", json_body=text_body))
+        await first_created.wait()
+        image = tasks.create_task(async_client.post("/v1/responses", json=image_body))
+        await image_admitted.wait()
+        expired.expire(terminal_type, response_id="resp_expiring_1")
+        expired._messages.put_nowait(_FakeUpstreamMessage("close", close_code=1000))
+        await terminal_settled.wait()
+        release_image_send.set()
+
+    terminals = [event for event in first.result() if event["type"] in {"error", "response.failed"}]
+    assert len(terminals) == 1
+    terminal = terminals[0]
+    error = terminal["response"]["error"] if terminal["type"] == "response.failed" else terminal["error"]
+    assert error["code"] == _CONNECTION_EXPIRED_CODE
+    assert len(expired.sent_text) == (2 if already_dispatched else 1)
+    assert state.connects == 1 and replacement.sent_text == []
+    assert image.result().status_code == 502
+    assert _CONNECTION_EXPIRED_CODE not in image.result().text
+    assert ("may still be executing" in image.result().text) is already_dispatched
+    next_events = await _collect_sse_events(async_client, "/v1/responses", json_body=image_body)
+    _assert_created_text_delta_completed(next_events)
+    assert state.connects == 2
+    assert _collect_input_image_urls(replacement.sent_text[0]) == [_VALID_PNG_DATA_URL]

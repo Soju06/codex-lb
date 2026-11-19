@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
 from typing import Any, TypeVar, cast
@@ -2324,6 +2325,34 @@ class _HTTPBridgeUpstreamEventsMixin:
                         scheduler=scheduler,
                         clock=clock,
                     )
+                    if session.upstream_control.http_bridge_connection_expired:
+                        # The matched terminal has already been settled. Finish
+                        # peers through the reader failure path, not a following
+                        # CLOSE that could retry an already-dispatched turn.
+                        async with session.lifecycle_lock:
+                            # Join the last dispatch before claiming peers, but
+                            # release the lock so an admission waiter can finish
+                            # its pre-dispatch rollback before durable close.
+                            sender_owns_settlement = session.liveness_settlement_owner == "send"
+                        if not sender_owns_settlement:
+                            async with session.pending_lock:
+                                for request_state in session.pending_requests:
+                                    if _http_bridge_image_send_is_ambiguous(request_state):
+                                        request_state.error_message_override = _http_bridge_ambiguous_image_warning(
+                                            request_state.error_message_override
+                                            or "Upstream websocket reached its connection lifetime limit"
+                                        )
+                            if session.upstream_reader is asyncio.current_task():
+                                session.upstream_reader = None
+                            await self._fail_http_bridge_reader_and_maybe_retire(
+                                session,
+                                error_code="stream_incomplete",
+                                error_message="Upstream websocket reached its connection lifetime limit",
+                                penalize_account=False,
+                                retire_detail="websocket_connection_limit_reached",
+                                force_retire=True,
+                            )
+                        break
                     if await self._retire_http_bridge_after_drain_if_ready(session):
                         break
                     continue
@@ -2691,6 +2720,17 @@ class _HTTPBridgeUpstreamEventsMixin:
         scheduler: Scheduler,
         clock: Clock,
     ) -> None:
+        connection_expired = (
+            event_type in {"error", "response.failed"}
+            and _websocket_event_error_code(event_type, payload) == "websocket_connection_limit_reached"
+        )
+        if connection_expired:
+            # Fence the physical generation before matching can suspend, even
+            # when the lifecycle terminal turns out to have no request owner.
+            session.upstream_control.http_bridge_connection_expired = True
+            session.upstream_control.reconnect_requested = True
+            session.upstream_control.retire_after_drain = True
+
         original_text = text
         error_message = _websocket_event_error_message(event_type, payload)
         is_typeless_error_event = (
@@ -2732,7 +2772,25 @@ class _HTTPBridgeUpstreamEventsMixin:
             has_other_pending_requests = False
             grouped_previous_response_request_states: list[_WebSocketRequestState] = []
             anonymous_event_prefers_draining = event_type not in {"response.failed", "response.incomplete", "error"}
-            if event_type == "response.created":
+            if connection_expired:
+                # An admitted request can be queued before its first physical
+                # send. An anonymous socket terminal cannot acknowledge it.
+                dispatched = deque(
+                    request_state
+                    for request_state in session.pending_requests
+                    if request_state.response_create_attempt_count > 0
+                )
+                if response_id is not None:
+                    matched_request_state = _pop_terminal_websocket_request_state(
+                        dispatched,
+                        response_id=response_id,
+                        fallback_request_state=None,
+                        allow_precreated_terminal_fallback=True,
+                    )
+                elif len(dispatched) == 1:
+                    matched_request_state = dispatched[0]
+                release_create_gate = False
+            elif event_type == "response.created":
                 matched_request_state = _assign_websocket_response_id(session.pending_requests, response_id)
                 created_request_state = matched_request_state
                 release_create_gate = matched_request_state is not None
@@ -2857,7 +2915,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                     and _websocket_request_can_replay_before_visible_output(matched_request_state)
                     and _http_bridge_accepted_capacity_retry_allowed(matched_request_state)
                 )
-                if reserve_terminal_for_model_capacity_retry:
+                if connection_expired:
+                    terminal_request_state = matched_request_state
+                    if terminal_request_state is not None:
+                        session.pending_requests.remove(terminal_request_state)
+                elif reserve_terminal_for_model_capacity_retry:
                     terminal_request_state = matched_request_state
                 else:
                     terminal_request_state = _pop_terminal_websocket_request_state(
@@ -2901,7 +2963,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     and _http_bridge_request_counts_against_queue(terminal_request_state)
                 ):
                     session.queued_request_count = max(0, session.queued_request_count - 1)
-                elif is_previous_response_not_found_event or is_missing_tool_output_event:
+                elif not connection_expired and (is_previous_response_not_found_event or is_missing_tool_output_event):
                     grouped_previous_response_request_states = _pop_matching_websocket_request_states(
                         session.pending_requests,
                         _matching_websocket_request_states_for_previous_response_error(
@@ -2929,7 +2991,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                             session.queued_request_count - grouped_counted_requests,
                         )
                 if (
-                    terminal_request_state is None
+                    not connection_expired
+                    and terminal_request_state is None
                     and event_type == "error"
                     and is_typeless_error_event
                     and not grouped_previous_response_request_states

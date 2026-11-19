@@ -1417,6 +1417,9 @@ class _HTTPBridgeSession:
     # through this task so invalidation and shutdown can distinguish a rejected
     # session from one whose socket and leases actually have a close owner.
     resource_close_task: asyncio.Task[None] | None = None
+    expiration_close_finished: asyncio.Event = field(default_factory=asyncio.Event)
+    active_submit_count: int = 0
+    active_submits_drained: asyncio.Event = field(default_factory=asyncio.Event)
     # ``closed`` rejects new admissions but is written by many unrelated
     # retirement paths; it never proves that a sender owns pending settlement.
     # Only the submitter may claim this, while holding ``lifecycle_lock``, when
@@ -1583,6 +1586,7 @@ class _WebSocketContinuityAnchor:
 class _WebSocketUpstreamControl:
     reconnect_requested: bool = False
     retire_after_drain: bool = False
+    http_bridge_connection_expired: bool = False
     suppress_downstream_event: bool = False
     replay_request_state: _WebSocketRequestState | None = None
     downstream_texts: list[str] | None = None

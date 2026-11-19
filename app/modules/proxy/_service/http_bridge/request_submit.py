@@ -418,6 +418,11 @@ def _text_with_thread_cache_identity(text_data: str, identity: ThreadCacheIdenti
     return json.dumps(frame, ensure_ascii=True, separators=(",", ":"))
 
 
+class _HTTPBridgeExpiredBeforeDispatch(ProxyResponseError):
+    def __init__(self) -> None:
+        super().__init__(502, openai_error("upstream_unavailable", "HTTP responses session bridge is retiring"))
+
+
 async def _send_http_bridge_request_text_with_archive_id(
     session: "_HTTPBridgeSession",
     request_state: _WebSocketRequestState,
@@ -432,6 +437,8 @@ async def _send_http_bridge_request_text_with_archive_id(
     # the exact frame that will cross the websocket so the metadata cannot
     # push an otherwise-valid response.create over the upstream limit.
     _enforce_http_bridge_response_create_text_size(request_state, text_data)
+    if session.upstream_control.http_bridge_connection_expired:
+        raise _HTTPBridgeExpiredBeforeDispatch()
     if on_send_started is not None:
         on_send_started()
     token = set_request_id(request_state.archive_request_id)
@@ -466,14 +473,28 @@ async def _settle_claimed_http_bridge_liveness_failure(
 
     if session.liveness_settlement_owner != "send":
         raise RuntimeError("HTTP bridge liveness settlement started without the send claim")
-    async with session.lifecycle_lock:
-        await service._fail_http_bridge_reader_and_maybe_retire(
-            session,
-            error_code=UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
-            error_message=error_message,
-            penalize_account=False,
-            force_retire=True,
-        )
+
+    if session.upstream_control.http_bridge_connection_expired:
+        # The reader must first finish the matched upstream terminal. It
+        # observes the send claim and exits without trying to settle peers.
+        if session.upstream_reader is not None:
+            await asyncio.shield(session.upstream_reader)
+        async with session.pending_lock:
+            for request_state in session.pending_requests:
+                if _http_bridge_image_send_is_ambiguous(request_state):
+                    request_state.error_message_override = _http_bridge_ambiguous_image_warning(error_message)
+    # The send claim and retirement flags were published under lifecycle_lock
+    # before the failing submit released it. They fence further dispatch, and
+    # pending_lock protects the deque. Do not reacquire lifecycle_lock here:
+    # a late expiry can make retirement wait for pre-dispatch rollback, whose
+    # submitter needs that lock to reach its rollback path.
+    await service._fail_http_bridge_reader_and_maybe_retire(
+        session,
+        error_code=UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
+        error_message=error_message,
+        penalize_account=False,
+        force_retire=True,
+    )
 
 
 _CLIENT_METADATA_TAIL_KEY = ',"client_metadata":'
@@ -1005,6 +1026,21 @@ class _HTTPBridgeRequestSubmitMixin:
     ) -> None:
         request_scope_id = ensure_request_scope_id()
         owned_unanchored_handoff = session.unanchored_reservation_id == request_scope_id
+        if session.upstream_control.http_bridge_connection_expired:
+            _release_http_bridge_unanchored_handoff(session, request_scope_id=request_scope_id)
+            raise _HTTPBridgeExpiredBeforeDispatch()
+        session.active_submit_count += 1
+        session.active_submits_drained.clear()
+        owns_submit = True
+
+        def release_submit() -> None:
+            nonlocal owns_submit
+            if owns_submit:
+                owns_submit = False
+                session.active_submit_count -= 1
+                if session.active_submit_count == 0:
+                    session.active_submits_drained.set()
+
         try:
             await self._submit_http_bridge_request_with_handoff(
                 session,
@@ -1013,9 +1049,11 @@ class _HTTPBridgeRequestSubmitMixin:
                 queue_limit=queue_limit,
                 request_scope_id=request_scope_id,
                 owned_unanchored_handoff=owned_unanchored_handoff,
+                release_submit=release_submit,
                 recovery_turn_state=recovery_turn_state,
             )
         finally:
+            release_submit()
             _release_http_bridge_unanchored_handoff(
                 session,
                 request_scope_id=request_scope_id,
@@ -1071,6 +1109,7 @@ class _HTTPBridgeRequestSubmitMixin:
         queue_limit: int,
         request_scope_id: str,
         owned_unanchored_handoff: bool,
+        release_submit: Callable[[], None] | None = None,
         recovery_turn_state: str | None = None,
     ) -> None:
         clock = clock_for(self)
@@ -1645,7 +1684,9 @@ class _HTTPBridgeRequestSubmitMixin:
                     error_type="server_error",
                 ),
             )
-        if session.upstream_control.retire_after_drain and not owned_unanchored_handoff:
+        if session.upstream_control.http_bridge_connection_expired or (
+            session.upstream_control.retire_after_drain and not owned_unanchored_handoff
+        ):
             await _cleanup_unsubmitted_recovery_claim()
             await self._release_http_bridge_admission_preregistration(session, request_state=request_state)
             if not session.upstream_close_attempted:
@@ -1855,6 +1896,7 @@ class _HTTPBridgeRequestSubmitMixin:
             )
             await _await_task_deferring_cancellation(cleanup_task)
             raise
+        expiration_submit_cleaned = False
         try:
             text_data = await self._inline_http_bridge_image_urls(text_data, request_state)
             text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
@@ -1900,6 +1942,8 @@ class _HTTPBridgeRequestSubmitMixin:
                 detached_handoff_can_submit = (
                     owned_unanchored_handoff and session.upstream_control.retire_after_drain and not session.closed
                 )
+                if session.upstream_control.http_bridge_connection_expired:
+                    raise _HTTPBridgeExpiredBeforeDispatch()
                 if session.closed and current_session is session and not session.upstream_control.retire_after_drain:
                     recovered = await self._retry_http_bridge_request_on_fresh_upstream(
                         session,
@@ -2220,6 +2264,8 @@ class _HTTPBridgeRequestSubmitMixin:
                             on_send_started=mark_upstream_send_started,
                             clock=clock,
                         )
+                    except _HTTPBridgeExpiredBeforeDispatch:
+                        raise
                     except BaseException as exc:
                         request_state.recovery_attempt_dispatched = upstream_send_started
                         request_state.operation_dispatched = (
@@ -2244,11 +2290,12 @@ class _HTTPBridgeRequestSubmitMixin:
                     request_state.recovery_attempt_dispatched = True
                     request_state.operation_dispatched = request_state.operation_id is not None
                     session.last_used_at = clock.monotonic()
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, _HTTPBridgeExpiredBeforeDispatch):
                     if recovery_receipt is not None and not upstream_send_started:
-                        session.closed = True
-                        session.upstream_control.reconnect_requested = True
-                        session.upstream_control.retire_after_drain = True
+                        if not session.upstream_control.http_bridge_connection_expired:
+                            session.closed = True
+                            session.upstream_control.reconnect_requested = True
+                            session.upstream_control.retire_after_drain = True
                         async with session.recovery_alias_lock:
                             try:
                                 (
@@ -2272,8 +2319,28 @@ class _HTTPBridgeRequestSubmitMixin:
                                     session_id=request_state.session_id,
                                     upstream_error_code="bridge_continuity_persistence_failed",
                                 )
+                    if session.upstream_control.http_bridge_connection_expired and not upstream_send_started:
+                        # Finish local queue and durable rollback while holding
+                        # lifecycle ownership, before the expiry reader can
+                        # claim this never-dispatched request or close its lease.
+                        cleanup_task = scheduler_for(self).create_task(
+                            self._cleanup_http_bridge_submit_interruption(
+                                session,
+                                request_state=request_state,
+                                gate_acquired=gate_acquired,
+                                request_enqueued=request_enqueued,
+                                counted_in_queue=True,
+                                admission_waiter_registered=admission_waiter_registered,
+                            )
+                        )
+                        expiration_submit_cleaned = True
+                        _, cleanup_cancellation = await _await_task_deferring_cancellation(cleanup_task)
+                        if cleanup_cancellation is not None:
+                            raise cleanup_cancellation
                     raise
         except ProxyResponseError:
+            if expiration_submit_cleaned:
+                raise
             await self._cleanup_http_bridge_submit_interruption(
                 session,
                 request_state=request_state,
@@ -2286,6 +2353,8 @@ class _HTTPBridgeRequestSubmitMixin:
                 await self._retire_http_bridge_after_drain_if_ready(session)
             raise
         except asyncio.CancelledError as cancellation:
+            if expiration_submit_cleaned:
+                raise
             cleanup_task = scheduler_for(self).create_task(
                 self._cleanup_http_bridge_submit_interruption(
                     session,
@@ -2342,6 +2411,10 @@ class _HTTPBridgeRequestSubmitMixin:
                 # Publish the cleanup task before the first await after the
                 # claim. Shielding it makes cancellation wait for settlement,
                 # so the claim can never outlive its exactly-once owner.
+                # Its frame reached the transport; any durable cleanup is
+                # now owned by settlement, not pre-dispatch rollback.
+                if release_submit is not None:
+                    release_submit()
                 settlement_task = scheduler_for(self).create_task(
                     _settle_claimed_http_bridge_liveness_failure(
                         self,
@@ -2419,9 +2492,7 @@ class _HTTPBridgeRequestSubmitMixin:
                                 # A persistence failure must not silently drop the
                                 # duplicate-execution warning: the caller still
                                 # cannot safely auto-retry this request.
-                                failure_error_message = _http_bridge_ambiguous_image_warning(
-                                    failure_error_message
-                                )
+                                failure_error_message = _http_bridge_ambiguous_image_warning(failure_error_message)
                             _record_continuity_fail_closed(
                                 surface="http_bridge",
                                 reason="ambiguous_operation_unknown_persistence_failed",
@@ -2759,7 +2830,11 @@ class _HTTPBridgeRequestSubmitMixin:
             if admission_waiter_registered or request_state.admission_waiter_preregistered:
                 session.admission_waiter_count = max(0, session.admission_waiter_count - 1)
                 request_state.admission_waiter_preregistered = False
-            retire_closed_session = session.closed and session.admission_waiter_count == 0
+            retire_closed_session = (
+                session.closed
+                and session.admission_waiter_count == 0
+                and not session.upstream_control.http_bridge_connection_expired
+            )
         if (
             request_state.recovery_attempt_fingerprint is not None
             and not request_state.recovery_attempt_claimed
@@ -3301,7 +3376,11 @@ class _HTTPBridgeRequestSubmitMixin:
         async with session.pending_lock:
             session.admission_waiter_count = max(0, session.admission_waiter_count - 1)
             request_state.admission_waiter_preregistered = False
-            retire_closed_session = session.closed and _http_bridge_session_unowned_locked(session)
+            retire_closed_session = (
+                session.closed
+                and not session.upstream_control.http_bridge_connection_expired
+                and _http_bridge_session_unowned_locked(session)
+            )
         if retire_closed_session:
             await self._retire_stale_pending_http_bridge_session(
                 session,
@@ -3331,6 +3410,10 @@ class _HTTPBridgeRequestSubmitMixin:
         ``None`` keeps the unbounded wait for owners of the session lifecycle.
         """
         if not (session.upstream_control.reconnect_requested and session.upstream_control.retire_after_drain):
+            return False
+        # The reader owns expiration until the matched terminal and its peers
+        # are settled, even after the matched request leaves the pending deque.
+        if session.upstream_control.http_bridge_connection_expired:
             return False
 
         def decide_locked() -> bool:

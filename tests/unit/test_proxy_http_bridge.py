@@ -30680,6 +30680,43 @@ async def test_http_bridge_liveness_timeout_is_neutral_not_replayed_and_forces_r
 
 
 @pytest.mark.asyncio
+async def test_http_bridge_liveness_settlement_does_not_hold_dispatch_lock_on_late_expiration() -> None:
+    session = _make_bridge_session(key_value="bridge-liveness-late-expiration")
+    session.closed = True
+    assert session.claim_liveness_settlement()
+    session.active_submit_count = 1
+    settling = asyncio.Event()
+    expiration_observed = asyncio.Event()
+
+    async def fail_reader(controlled_session: proxy_service._HTTPBridgeSession, **kwargs: Any) -> None:
+        assert controlled_session is session
+        assert kwargs["force_retire"] is True
+        settling.set()
+        await expiration_observed.wait()
+        # Resource close needs prior submissions to roll back under the old
+        # durable owner. This mirrors that wait without a real socket or DB.
+        await session.active_submits_drained.wait()
+
+    service = SimpleNamespace(_fail_http_bridge_reader_and_maybe_retire=fail_reader)
+
+    async def expire_and_drain_submit() -> None:
+        await settling.wait()
+        session.upstream_control.http_bridge_connection_expired = True
+        expiration_observed.set()
+        async with session.lifecycle_lock:
+            session.active_submit_count = 0
+            session.active_submits_drained.set()
+
+    async with asyncio.timeout(1.0), asyncio.TaskGroup() as group:
+        group.create_task(expire_and_drain_submit())
+        group.create_task(
+            http_bridge_request_submit_module._settle_claimed_http_bridge_liveness_failure(
+                service, session, error_message="send heartbeat expired"
+            )
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "cancel_submitter",
     [False, True],

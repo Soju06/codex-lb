@@ -1251,7 +1251,10 @@ def _plan_http_bridge_lru_capacity_closes(
     ):
         evictable_sessions: list[tuple[_HTTPBridgeSessionKey, _HTTPBridgeSession]] = []
         for candidate_key, candidate_session in service._http_bridge_sessions.items():
-            if candidate_key == model_transition_parent_key:
+            if (
+                candidate_key == model_transition_parent_key
+                or candidate_session.upstream_control.http_bridge_connection_expired
+            ):
                 continue
             if getattr(candidate_session, "unanchored_reservation_id", None) is not None:
                 continue
@@ -1827,6 +1830,10 @@ async def _close_http_bridge_session_resources(
     release_durable_session: bool = True,
 ) -> None:
     session.closed = True
+    if session.upstream_control.http_bridge_connection_expired and session.active_submit_count:
+        # Keep the old durable epoch available for admitted requests that
+        # still need to roll back a never-dispatched operation.
+        await session.active_submits_drained.wait()
     durable_session_id = getattr(session, "durable_session_id", None)
     durable_owner_epoch = getattr(session, "durable_owner_epoch", None)
     durable_release_allowed = release_durable_session and _http_bridge_durable_release_allowed(service, session)
@@ -1973,6 +1980,7 @@ async def _close_http_bridge_session(
             async with service._http_bridge_lock:
                 if service._http_bridge_detached_sessions.get(id(session)) is session:
                     service._http_bridge_detached_sessions.pop(id(session), None)
+        session.expiration_close_finished.set()
 
     ownership_task = scheduler_for(service).create_task(
         finalize_detached_ownership(),
@@ -2472,7 +2480,7 @@ def _http_bridge_session_reusable_for_request(
     incoming_turn_state: str | None,
     previous_response_id: str | None,
 ) -> bool:
-    if session.upstream_control.retire_after_drain:
+    if session.upstream_control.retire_after_drain or session.upstream_control.http_bridge_connection_expired:
         return False
     if key.affinity_kind != "prompt_cache":
         return True

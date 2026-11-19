@@ -1097,6 +1097,8 @@ def _is_account_neutral_request_rejection(
     code: str,
     http_status: int | None,
     message: str | None,
+    param: str | None = None,
+    raw_code: str | None = None,
 ) -> bool:
     """Return whether upstream rejected the request payload, not the account.
 
@@ -1106,7 +1108,7 @@ def _is_account_neutral_request_rejection(
     ``error_count`` backoff and starves unrelated tenants.
 
     Keep this set narrow: membership is decided by the specific classified
-    code and message, never by a broad HTTP status alone. The model-entitlement
+    code and message or parameter, never by a broad HTTP status alone. The model-entitlement
     rejection is deliberately not a member -- it is handled by
     ``_is_model_scoped_rejection`` below, which likewise keeps the account's
     health untouched but still lets failover try accounts whose entitlements
@@ -1114,6 +1116,8 @@ def _is_account_neutral_request_rejection(
     """
     if http_status is not None and http_status != 400:
         return False
+    if code == "unsupported_value":
+        return http_status == 400 and raw_code == "unsupported_value" and param == "reasoning.effort"
     if is_account_neutral_safety_policy_rejection(code=code, http_status=http_status, message=message):
         return True
     return code == "invalid_request_error" and bool(_facade()._is_missing_tool_output_message(message))
@@ -1212,6 +1216,8 @@ async def _handle_stream_error(
         code=code,
         http_status=http_status,
         message=error.get("message"),
+        param=error.get("param"),
+        raw_code=error.get("raw_code"),
     ):
         _facade().logger.info(
             "Skipped account error penalty for account-neutral request rejection account_id=%s request_id=%s code=%s",

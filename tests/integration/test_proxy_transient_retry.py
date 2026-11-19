@@ -1357,6 +1357,101 @@ async def test_stream_safety_policy_rejection_keeps_account_health_and_original_
         assert runtime.error_count >= 1
 
 
+_UNSUPPORTED_EFFORT_MESSAGE = (
+    "Unsupported value: 'none' is not supported with the 'gpt-6.2-sol' model. "
+    "Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'."
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("upstream_status", "param", "expected_errors", "type_only"),
+    [
+        pytest.param(400, "reasoning.effort", 0, False, id="exact-parameter"),
+        pytest.param(400, "reasoning.effort.extra", 1, False, id="unrelated-parameter"),
+        pytest.param(400, None, 1, False, id="missing-parameter"),
+        pytest.param(422, "reasoning.effort", 1, False, id="non-400"),
+        pytest.param(400, "reasoning.effort", 1, True, id="type-only"),
+    ],
+)
+async def test_chat_unsupported_reasoning_effort_preserves_error_and_only_skips_qualified_health_penalty(
+    async_client, monkeypatch, caplog, upstream_status, param, expected_errors, type_only
+):
+    from app.dependencies import get_proxy_service_for_app
+
+    account_ids = {
+        "acc_effort_a": await _import_account(async_client, "acc_effort_a", "effort-a@example.test"),
+        "acc_effort_b": await _import_account(async_client, "acc_effort_b", "effort-b@example.test"),
+    }
+    settings_response = await async_client.put("/api/settings", json={"apiKeyAuthEnabled": True})
+    assert settings_response.status_code == 200
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "effort-validation",
+            "limits": [{"limitType": "total_tokens", "limitWindow": "weekly", "maxValue": 1_000_000}],
+        },
+    )
+    assert created.status_code == 200
+    headers = {"Authorization": f"Bearer {created.json()['key']}"}
+    seen_account_ids: list[str | None] = []
+    envelope = openai_error("unsupported_value", _UNSUPPORTED_EFFORT_MESSAGE, error_type="invalid_request_error")
+    if type_only:
+        del envelope["error"]["code"]
+        envelope["error"]["type"] = "unsupported_value"
+    if param is not None:
+        envelope["error"]["param"] = param
+
+    async def reject_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        assert payload.reasoning is not None and payload.reasoning.effort == "none"
+        seen_account_ids.append(account_id)
+        raise ProxyResponseError(upstream_status, envelope, failure_phase="status")
+        yield  # pragma: no cover - makes this an async generator
+
+    async def reservation_statuses() -> list[str]:
+        async with SessionLocal() as session:
+            statuses = await session.scalars(
+                select(ApiKeyUsageReservation.status).where(ApiKeyUsageReservation.api_key_id == created.json()["id"])
+            )
+            return list(statuses)
+
+    health_writes = 0
+    record_error = proxy_module.LoadBalancer.record_error
+
+    async def observe_health_write(self, account):
+        nonlocal health_writes
+        health_writes += 1
+        await record_error(self, account)
+
+    monkeypatch.setattr(proxy_module.LoadBalancer, "record_error", observe_health_write)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", reject_stream)
+    caplog.set_level(logging.INFO, logger=proxy_module.logger.name)
+    response = await async_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "gpt-5.1",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "none",
+        },
+        headers=headers,
+    )
+
+    assert response.status_code == upstream_status
+    assert response.json() == envelope
+    (serving_account_id,) = seen_account_ids
+    assert serving_account_id is not None
+    assert "failure_class=non_retryable action=surface" in caplog.text
+    service = get_proxy_service_for_app(async_client._transport.app)
+    runtime = service._load_balancer._runtime.get(account_ids[serving_account_id])
+    assert await reservation_statuses() == ["released"]
+    assert health_writes == expected_errors
+    assert (runtime.error_count if runtime else 0) == expected_errors
+    assert (runtime is not None and runtime.last_error_at is not None) == bool(expected_errors)
+    assert ("Skipped account error penalty for account-neutral request rejection" in caplog.text) == (
+        expected_errors == 0
+    )
+
+
 @pytest.mark.asyncio
 async def test_stream_genuine_400_failover_still_records_error_control(async_client, monkeypatch):
     """Control for the neutrality regression above: the same route and status

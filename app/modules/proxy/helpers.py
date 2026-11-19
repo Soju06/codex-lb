@@ -430,6 +430,10 @@ def _upstream_error_from_openai(error: OpenAIError | None) -> UpstreamError:
     message = data.get("message")
     if isinstance(message, str):
         payload["message"] = message
+    if error.code is not None:
+        payload["raw_code"] = error.code
+    if error.param is not None:
+        payload["param"] = error.param
     resets_at = data.get("resets_at")
     if isinstance(resets_at, (int, float)):
         payload["resets_at"] = resets_at

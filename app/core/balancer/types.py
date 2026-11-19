@@ -5,6 +5,8 @@ from typing import Literal, TypedDict
 
 class UpstreamError(TypedDict, total=False):
     message: str
+    raw_code: str
+    param: str
     resets_at: int | float
     resets_in_seconds: int | float
 

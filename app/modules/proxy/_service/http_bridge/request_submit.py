@@ -26,6 +26,7 @@ from app.core.clients.proxy import (  # noqa: F401
     _inline_input_image_urls,
     _payload_has_responses_lite_websocket_marker,
     _payload_uses_responses_lite,
+    _set_responses_lite_websocket_client_metadata,
     _ws_transport_payload_budget_bytes,
     apply_codex_installation_metadata,
     filter_inbound_headers,
@@ -54,6 +55,7 @@ from app.core.clients.thread_cache_identity import (
 from app.core.clock import REAL_CLOCK, Clock, clock_for, scheduler_for
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.errors import openai_error
+from app.core.openai.model_registry import get_model_registry
 from app.core.openai.parsing import parse_sse_event
 from app.core.openai.requests import (
     ResponsesRequest,
@@ -221,6 +223,7 @@ from app.modules.proxy._service.warmup import (
 from app.modules.proxy._service.warmup import (
     _WarmupUsageSnapshot as _WarmupUsageSnapshot,
 )
+from app.modules.proxy.additional_model_limits import get_additional_quota_key_for_model_id
 from app.modules.proxy.affinity import (
     _AffinityPolicy,
     _extract_model_class,
@@ -423,6 +426,66 @@ class _HTTPBridgeExpiredBeforeDispatch(ProxyResponseError):
         super().__init__(502, openai_error("upstream_unavailable", "HTTP responses session bridge is retiring"))
 
 
+def _maybe_select_chat_lite_bridge_frame(
+    session: "_HTTPBridgeSession", request_state: _WebSocketRequestState, text_data: str
+) -> str:
+    prefix = request_state.chat_lite_bridge_prefix
+    if (
+        prefix is None
+        or request_state.response_create_attempt_count != 0
+        or request_state.model is None
+        or session.key.affinity_kind != "prompt_cache"
+        or _http_bridge_key_strength(session.key) != "soft"
+        or session.codex_session
+        or request_state.previous_response_id is not None
+        or request_state.hard_continuity_anchor
+        or request_state.payload_conversation_bound
+        or request_state.fresh_upstream_request_text is not None
+        or request_state.operation_id is not None
+        or request_state.operation_rebind_required
+        or request_state.recovery_attempt_fingerprint is not None
+        or get_additional_quota_key_for_model_id(request_state.model) is not None
+        or not get_model_registry().account_supports_responses_lite(
+            request_state.model, session.account.id, session.account.plan_type
+        )
+    ):
+        return text_data
+    frame = cast(JsonObject, json.loads(text_data))
+    input_items = frame.get("input")
+    if (
+        frame.get("type") != "response.create"
+        or frame.get("model") != request_state.model
+        or frame.get("previous_response_id") is not None
+        or frame.get("conversation") is not None
+        or frame.get("instructions") != cast(JsonObject, prefix[1])["content"]
+        or frame.get("tools", []) != cast(JsonObject, prefix[0])["tools"]
+        or frame.get("parallel_tool_calls") is True
+        or not isinstance(input_items, list)
+        or len(input_items) != request_state.input_item_count
+        or _fingerprint_input_items(input_items) != request_state.input_full_fingerprint
+    ):
+        return text_data
+    frame["instructions"] = ""
+    frame.pop("tools", None)
+    frame["parallel_tool_calls"] = False
+    lite_input = [*prefix, *input_items]
+    frame["input"] = lite_input
+    _set_responses_lite_websocket_client_metadata(frame)
+    _finalize_responses_lite_reasoning_context(frame, responses_lite=True)
+    candidate = _text_with_account_installation_id(_dumps_compact(frame), session.account.codex_installation_id)
+    try:
+        _enforce_http_bridge_response_create_text_size(
+            request_state, _text_with_thread_cache_identity(candidate, _bridge_thread_cache_identity(session))
+        )
+    except ProxyResponseError:
+        return text_data
+    request_state.request_text = candidate
+    request_state.input_item_count = len(lite_input)
+    request_state.input_full_fingerprint = _fingerprint_input_items(lite_input)
+    request_state.chat_lite_bridge_selected = True
+    return candidate
+
+
 async def _send_http_bridge_request_text_with_archive_id(
     session: "_HTTPBridgeSession",
     request_state: _WebSocketRequestState,
@@ -450,6 +513,8 @@ async def _send_http_bridge_request_text_with_archive_id(
         session.upstream_reader_wakeup.set()
         try:
             await session.upstream.send_text(text_data)
+            if request_state.chat_lite_bridge_selected:
+                logger.info("chat_lite_bridge_sent request_id=%s", request_state.archive_request_id)
         except BaseException:
             # A failed or cancelled send is settled by its caller. Disarm the
             # owner watchdog before lifecycle ownership is released so the
@@ -2243,6 +2308,7 @@ class _HTTPBridgeRequestSubmitMixin:
                                 retry_after_seconds=suppressed_retry_after_seconds,
                             )
                     async with session.pending_lock:
+                        text_data = _maybe_select_chat_lite_bridge_frame(session, request_state, text_data)
                         session.pending_requests.append(request_state)
                         session.admission_waiter_count = max(0, session.admission_waiter_count - 1)
                         admission_waiter_registered = False
@@ -3785,6 +3851,8 @@ class _HTTPBridgeRequestSubmitMixin:
             kind=session.key.affinity_kind,
             key=session.key.affinity_key,
         )
+        if send_request and request_state.chat_lite_bridge_selected:
+            return False
         retry_text_data = text_data
         using_fresh_replay = False
         if request_state.previous_response_id is not None and send_request:
@@ -4329,6 +4397,8 @@ class _HTTPBridgeRequestSubmitMixin:
         error_message: str | None,
     ) -> Literal["not_replayable", "retried", "failed"]:
         clock = clock_for(self)
+        if request_state.chat_lite_bridge_selected:
+            return "not_replayable"
         permanent_failure_code = _websocket_auth_failure_permanent_code(error_message)
         bound_to_current_account = request_state.replay_required_account_id == session.account.id
         if bound_to_current_account and (

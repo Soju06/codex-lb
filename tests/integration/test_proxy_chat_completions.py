@@ -38,6 +38,157 @@ def _make_auth_json(account_id: str, email: str) -> dict:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("preference", "lite_capability", "parallel", "use_lite"),
+    [
+        ("preserve", True, False, True),
+        (None, True, False, False),
+        ("preserve", False, False, False),
+        ("preserve", None, False, False),
+        ("preserve", True, True, False),
+        ("preserve", True, None, False),
+        ("preserve", "old-account-only", False, False),
+        ("preserve-serial", True, None, True),
+        ("preserve-serial", True, True, False),
+        ("preserve-serial", False, None, False),
+        ("preserve-serial", "old-account-only", None, False),
+        ("preserve-serial", "expired-uncovered", None, True),
+        ("preserve-serial", "rate-limited-uncovered", None, True),
+    ],
+)
+async def test_chat_instruction_preservation_requires_opt_in_and_capability(
+    async_client,
+    monkeypatch,
+    preference,
+    lite_capability,
+    parallel,
+    use_lite,
+):
+    from dataclasses import replace
+
+    from app.core.openai.model_registry import ModelRegistry
+
+    model = "gpt-5.2"
+    auth = _make_auth_json("acc_chat_lite", "chat-lite@example.com")
+    imported = await async_client.post(
+        "/api/accounts/import", files={"auth_json": ("auth.json", json.dumps(auth), "application/json")}
+    )
+    assert imported.status_code == 200, imported.text
+    registry = ModelRegistry()
+    base = next(iter(registry.get_models_for_metadata().values()))
+    if lite_capability is not None:
+        entry = replace(base, slug=model, raw={"use_responses_lite": lite_capability is not False})
+        async with SessionLocal() as session:
+            accounts = await proxy_api.AccountsRepository(session).list_accounts()
+        assert len(accounts) == 1
+        account = accounts[0]
+        account_id = "previous-account" if lite_capability == "old-account-only" else account.id
+        catalogs = {account_id: (account.plan_type, [entry])}
+        if lite_capability in ("expired-uncovered", "rate-limited-uncovered"):
+            auth = _make_auth_json("acc_chat_reauth", "chat-lite-reauth@example.com")
+            if lite_capability == "expired-uncovered":
+                auth["tokens"]["accessToken"] = _encode_jwt({"exp": 1})
+            response = await async_client.post(
+                "/api/accounts/import", files={"auth_json": ("auth.json", json.dumps(auth), "application/json")}
+            )
+            assert response.status_code == 200, response.text
+            async with SessionLocal() as session:
+                for extra_account in await proxy_api.AccountsRepository(session).list_accounts():
+                    if extra_account.id != account_id:
+                        if lite_capability == "rate-limited-uncovered":
+                            extra_account.status = proxy_api.AccountStatus.RATE_LIMITED
+                            extra_account.reset_at = 4_102_444_800
+                        else:
+                            extra_account.status = proxy_api.AccountStatus.REAUTH_REQUIRED
+                await session.commit()
+        await registry.update(
+            {account.plan_type: [entry]},
+            per_account_results=catalogs,
+            active_account_plans={key: plan for key, (plan, _) in catalogs.items()},
+        )
+    monkeypatch.setattr(proxy_api, "get_model_registry", lambda: registry)
+    from app.modules.proxy._service.streaming import mixin as stream_mixin
+
+    monkeypatch.setattr(stream_mixin, "get_model_registry", lambda: registry)
+
+    sent = []
+
+    async def upstream(payload, *args, **kwargs):
+        sent.append(payload.to_payload())
+        yield 'data: {"type":"response.output_text.delta","delta":"ok"}\n\n'
+        yield 'data: {"type":"response.completed","response":{"id":"resp_lite_chat"}}\n\n'
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", upstream)
+    image_url = "data:image/png;base64,aGVsbG8="
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "Always preserve the supplied record."},
+            {"role": "developer", "content": "Use read_record for lookup."},
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": image_url}}]},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_read",
+                        "type": "function",
+                        "function": {
+                            "name": "read_record",
+                            "arguments": "{}",
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_read", "content": "record found"},
+            {"role": "user", "content": "Continue."},
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_record",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ],
+        "stream": True,
+    }
+    if parallel is not None:
+        payload["parallel_tool_calls"] = parallel
+    headers = {"X-Codex-LB-Chat-Instructions": preference} if preference else {}
+    response = await async_client.post("/v1/chat/completions", json=payload, headers=headers)
+    assert response.status_code == 200, response.text
+    assert '"content":"ok"' in response.text and "data: [DONE]" in response.text
+    assert len(sent) == 1
+    body = sent[0]
+    if use_lite:
+        assert body["instructions"] == ""
+        assert body["parallel_tool_calls"] is False
+        bundle, developer, *history = body["input"]
+        assert bundle["type"] == "additional_tools"
+        assert bundle["role"] == "developer"
+        assert developer == {
+            "type": "message",
+            "role": "developer",
+            "content": "Always preserve the supplied record.\nUse read_record for lookup.",
+        }
+        assert "tools" not in body
+        assert "read_record" in json.dumps(bundle["tools"])
+    else:
+        assert body["instructions"] == "Always preserve the supplied record.\nUse read_record for lookup."
+        assert body["tools"][0]["name"] == "read_record"
+        if parallel is None:
+            assert "parallel_tool_calls" not in body
+        else:
+            assert body["parallel_tool_calls"] is parallel
+        history = body["input"]
+    assert history[0]["content"][0]["image_url"] == image_url
+    assert history[1]["type"] == "function_call" and history[1]["call_id"] == "call_read"
+    assert history[2] == {"type": "function_call_output", "call_id": "call_read", "output": "record found"}
+    assert history[3]["role"] == "user"
+
+
+@pytest.mark.asyncio
 async def test_v1_chat_completions_stream(async_client, monkeypatch):
     email = "chatstream@example.com"
     raw_account_id = "acc_chatstream"

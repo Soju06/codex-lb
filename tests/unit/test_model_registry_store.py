@@ -108,6 +108,14 @@ class TestRoundTrip:
         assert set(decoded.metadata_models) == {"gpt-old-metadata"}
         _assert_model_field_equal(metadata_models["gpt-old-metadata"], decoded.metadata_models["gpt-old-metadata"])
 
+    def test_legacy_snapshot_does_not_grant_unanimous_lite_capability(self) -> None:
+        encoded = encode_registry_export(ModelRegistryExport(snapshot=_rich_snapshot(), metadata_models=None))
+        document = json.loads(encoded.payload)
+        del document["snapshot"]["unanimous_lite_models"]
+        decoded = decode_registry_payload(json.dumps(document), refreshed_at=encoded.refreshed_at)
+        assert decoded.snapshot is not None
+        assert decoded.snapshot.unanimous_lite_models == frozenset()
+
     def test_round_trip_without_metadata_models(self) -> None:
         export = ModelRegistryExport(snapshot=_rich_snapshot(), metadata_models=None)
         encoded = encode_registry_export(export)

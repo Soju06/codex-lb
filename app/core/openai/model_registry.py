@@ -58,6 +58,7 @@ class ModelRegistrySnapshot:
     fetched_at: float
     model_accounts: dict[str, frozenset[str]] = field(default_factory=dict)
     account_catalogs_authoritative: bool = False
+    unanimous_lite_models: frozenset[str] = field(default_factory=frozenset)
     bootstrap_floor_active: bool = False
     suppressed_model_slugs: frozenset[str] = field(default_factory=frozenset)
 
@@ -541,6 +542,22 @@ class ModelRegistry:
     def get_snapshot(self) -> ModelRegistrySnapshot | None:
         return self._snapshot
 
+    def all_model_accounts_support_responses_lite(self, slug: str) -> bool:
+        snapshot = self._snapshot
+        return snapshot is not None and slug.strip().lower() in snapshot.unanimous_lite_models
+
+    def account_supports_responses_lite(self, slug: str, account_id: str, plan_type: str) -> bool:
+        snapshot = self._snapshot
+        if snapshot is None or not snapshot.account_catalogs_authoritative:
+            return False
+        account_ids = self.account_ids_for_model(slug)
+        return (
+            self.all_model_accounts_support_responses_lite(slug)
+            and account_ids is not None
+            and account_id in account_ids
+            and snapshot.account_plans.get(account_id) == plan_type
+        )
+
     def get_models_with_fallback(self) -> dict[str, UpstreamModel]:
         snapshot = self._snapshot
         if snapshot is not None:
@@ -962,8 +979,24 @@ class ModelRegistry:
                                 account_metadata_models.setdefault(model.slug, model)
                     metadata_models.update(account_metadata_models)
                 metadata_models.update(models)
+                # Do not infer support from merged or retained metadata: only a complete
+                # refresh can prove the capability for every candidate serving a slug.
+                lite_models: set[str] = set()
+                if authoritative_account_catalogs and per_account_results is not None:
+                    positive_by_account: dict[str, set[str]] = {}
+                    for account_id, (_, entries) in per_account_results.items():
+                        positive = {entry.slug for entry in entries if entry.raw.get("use_responses_lite") is True}
+                        negative = {entry.slug for entry in entries if entry.raw.get("use_responses_lite") is not True}
+                        positive_by_account[account_id] = positive - negative
+                    for slug, account_ids in frozen_model_accounts.items():
+                        if account_ids and all(
+                            account_id in positive_by_account and slug in positive_by_account[account_id]
+                            for account_id in account_ids
+                        ):
+                            lite_models.add(slug)
                 self._snapshot = ModelRegistrySnapshot(
                     models=models,
+                    unanimous_lite_models=frozenset(lite_models),
                     model_plans=frozen_model_plans,
                     plan_models=frozen_plan_models,
                     model_service_tier_plans=frozen_model_service_tier_plans,

@@ -493,6 +493,37 @@ async def test_plan_types_for_model_service_tier_rejects_missing_authoritative_t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "second_capability", [True, False, None, "missing_catalog", "not_advertised", "duplicate-conflict"]
+)
+async def test_lite_requires_positive_evidence_from_every_model_account(second_capability):
+    from app.core.openai.model_registry_store import decode_registry_payload, encode_registry_export
+
+    model = replace(_model("new-model"), raw={"use_responses_lite": True})
+    other = replace(model, raw={"use_responses_lite": second_capability})
+    registry = ModelRegistry()
+    catalogs = {"first": ("pro", [model])}
+    if second_capability != "missing_catalog":
+        catalogs["second"] = ("pro", [] if second_capability == "not_advertised" else [other])
+    if second_capability == "duplicate-conflict":
+        catalogs["second"] = ("pro", [model, replace(model, raw={"use_responses_lite": False})])
+    await registry.update(
+        {"pro": [model]},
+        per_account_results=catalogs,
+        active_account_plans={"first": "pro", "second": "pro"},
+    )
+    expected = second_capability in (True, "not_advertised")
+    assert registry.all_model_accounts_support_responses_lite("new-model") is expected
+    encoded = encode_registry_export(await registry.export_state())
+    replica = ModelRegistry()
+    await replica.import_state(
+        decode_registry_payload(encoded.payload, refreshed_at=encoded.refreshed_at),
+        content_hash=encoded.content_hash,
+    )
+    assert replica.all_model_accounts_support_responses_lite("new-model") is expected
+
+
+@pytest.mark.asyncio
 async def test_account_ids_for_model_tracks_complete_account_catalogs():
     shared = _model("gpt-5.4")
     sol = _model("gpt-5.6-sol")

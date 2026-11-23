@@ -4537,6 +4537,17 @@ async def v1_chat_completions(
             prohibit_fast_mode=prohibit_fast_mode,
         )
     responses_payload.stream = True
+    if source is None:
+        instruction_preference = request.headers.get("x-codex-lb-chat-instructions")
+        if (
+            instruction_preference in ("preserve", "preserve-serial")
+            and proxy_affinity_module._sticky_key_from_turn_state_header(request.headers) is None
+        ):
+            lite_payload = payload.to_lite_subscription_request(
+                responses_payload, allow_serial_tools=instruction_preference == "preserve-serial"
+            )
+            if lite_payload is not responses_payload:
+                responses_payload._codex_lb_chat_lite_variant = lite_payload
     if bridge_active:
         downstream_turn_state = proxy_affinity_module.ensure_http_downstream_turn_state(request.headers)
         rate_limit_headers = {

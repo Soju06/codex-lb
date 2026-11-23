@@ -1024,6 +1024,8 @@ class _WebSocketRequestState:
     # not age a fresh send into the eventless owner deadline.
     response_create_sent_at: float | None = None
     response_create_attempt_count: int = 0
+    chat_lite_bridge_prefix: tuple[JsonValue, JsonValue] | None = None
+    chat_lite_bridge_selected: bool = False
     response_create_attempt: _HTTPBridgeResponseCreateAttempt | None = None
     bridge_queue_wait_started_at: float | None = None
     # Monotonic deadline of the original bridge request budget. Retry and
@@ -1726,7 +1728,7 @@ def _websocket_request_can_replay_before_visible_output(
     *,
     allow_clean_close_retry: bool = False,
 ) -> bool:
-    if not request_state.request_text:
+    if not request_state.request_text or request_state.chat_lite_bridge_selected:
         return False
     if request_state.transport == _REQUEST_TRANSPORT_WEBSOCKET and request_state.response_create_sent_at is None:
         return False

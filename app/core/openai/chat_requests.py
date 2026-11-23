@@ -200,6 +200,50 @@ class ChatCompletionsRequest(BaseModel):
             data["tool_choice"] = tool_choice
         return ResponsesRequest.model_validate(data)
 
+    def to_lite_subscription_request(
+        self, standard: ResponsesRequest, *, allow_serial_tools: bool = False
+    ) -> ResponsesRequest:
+        """Relocate a compatible Chat instruction prefix on the validated subscription request."""
+        if (
+            not self.messages
+            or self.input is not None
+            or standard.parallel_tool_calls is True
+            or (standard.tools and standard.parallel_tool_calls is None and not allow_serial_tools)
+            or standard.tool_choice not in (None, "auto")
+            or standard.text is not None
+            or standard.previous_response_id is not None
+            or standard.conversation is not None
+            or any(not isinstance(tool, dict) or tool.get("type") != "function" for tool in standard.tools)
+        ):
+            return standard
+
+        if not standard.instructions:
+            return standard
+        # Preserve the standard mapping's joined text in the canonical Lite replay slot.
+        saw_history = False
+        for message in self.messages:
+            if message.get("role") in ("system", "developer"):
+                if saw_history:
+                    return standard
+            else:
+                saw_history = True
+        if not saw_history:
+            return standard
+        developer: JsonValue = {"type": "message", "role": "developer", "content": standard.instructions}
+        if not isinstance(standard.input, list):
+            return standard
+        bundle: JsonValue = {"type": "additional_tools", "role": "developer", "tools": standard.tools}
+        lite = standard.model_copy(
+            update={
+                "instructions": "",
+                "input": [bundle, developer, *standard.input],
+                "parallel_tool_calls": False,
+                "tools": [],
+            }
+        )
+        lite.model_fields_set.discard("tools")
+        return lite
+
 
 class ChatResponseFormatJsonSchema(BaseModel):
     model_config = ConfigDict(extra="allow", populate_by_name=True)

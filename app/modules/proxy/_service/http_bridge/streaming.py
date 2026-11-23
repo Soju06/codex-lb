@@ -3507,6 +3507,18 @@ class _HTTPBridgeStreamingMixin:
             elif client_full_resend_fresh_upstream_request_text is not None:
                 request_state.fresh_upstream_request_text = client_full_resend_fresh_upstream_request_text
                 request_state.fresh_upstream_request_is_retry_safe = True
+        lite_variant = payload._codex_lb_chat_lite_variant
+        if (
+            lite_variant is not None
+            and not forwarded_request
+            and not _http_bridge_requires_cluster_registration(settings)
+            and bridge_session_key.affinity_kind == "prompt_cache"
+            and bridge_session_key.strength == "soft"
+            and not file_required_preferred_account
+            and not fresh_replay_excluded_account_ids
+            and isinstance(lite_variant.input, list)
+        ):
+            request_state.chat_lite_bridge_prefix = (lite_variant.input[0], lite_variant.input[1])
         initial_handoff_session = session
         initial_handoff_scope_id = ensure_request_scope_id() if original_request_unanchored else None
         if initial_handoff_scope_id is not None:
@@ -3652,6 +3664,8 @@ class _HTTPBridgeStreamingMixin:
                 yield event_block
                 yielded_any = True
         except ProxyResponseError as exc:
+            if request_state.chat_lite_bridge_selected and not yielded_any:
+                raise
             if yielded_any:
                 yield _partial_output_proxy_error_event_block(
                     exc,

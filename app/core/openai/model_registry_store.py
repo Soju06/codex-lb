@@ -76,6 +76,7 @@ SNAPSHOT_CODEC_FIELDS = frozenset(
         "fetched_at",
         "model_accounts",
         "account_catalogs_authoritative",
+        "unanimous_lite_models",
         "bootstrap_floor_active",
         "suppressed_model_slugs",
     }
@@ -233,6 +234,7 @@ def _encode_snapshot(snapshot: ModelRegistrySnapshot) -> dict[str, JsonValue]:
         "account_plans": dict(snapshot.account_plans),
         "model_accounts": _encode_slug_sets(snapshot.model_accounts),
         "account_catalogs_authoritative": snapshot.account_catalogs_authoritative,
+        "unanimous_lite_models": _encode_string_list(sorted(snapshot.unanimous_lite_models)),
         "bootstrap_floor_active": snapshot.bootstrap_floor_active,
         "suppressed_model_slugs": _encode_string_list(sorted(snapshot.suppressed_model_slugs)),
     }
@@ -261,7 +263,11 @@ def _decode_snapshot(data: dict[str, JsonValue], *, fetched_at: float) -> ModelR
     suppressed = data["suppressed_model_slugs"]
     if not isinstance(suppressed, list):
         raise ValueError("Malformed persisted suppression set")
+    lite_models = data.get("unanimous_lite_models", [])
+    if not isinstance(lite_models, list) or not all(isinstance(slug, str) for slug in lite_models):
+        raise ValueError("Malformed persisted unanimous Lite model set")
     return ModelRegistrySnapshot(
+        unanimous_lite_models=frozenset(str(slug) for slug in lite_models),
         models=_decode_models(data["models"]),
         model_plans=_decode_slug_sets(data["model_plans"]),
         plan_models=_decode_slug_sets(data["plan_models"]),

@@ -3798,9 +3798,13 @@ class _HTTPBridgeUpstreamEventsMixin:
             # above; an accepted anchored follow-up with a proxy-injected
             # anchor and a retry-safe fresh body is replayed here exactly as
             # the capacity-message wait branch replays it.
-            if status_request_state is not None and (
-                status_request_state.previous_response_id is None
-                or _http_bridge_accepted_anchored_replay_candidate(status_request_state)
+            if (
+                status_request_state is not None
+                and not status_request_state.chat_lite_bridge_selected
+                and (
+                    status_request_state.previous_response_id is None
+                    or _http_bridge_accepted_anchored_replay_candidate(status_request_state)
+                )
             ):
                 async with session.pending_lock:
                     if status_request_state not in session.pending_requests:

@@ -95,7 +95,7 @@ from app.core.types import JsonValue
 from app.core.upstream_proxy import UpstreamProxyRouteError
 from app.core.utils.request_id import get_request_id, reset_request_id, set_request_id
 from app.core.utils.sse import CODEX_KEEPALIVE_FRAME as CODEX_KEEPALIVE_FRAME  # noqa: F401
-from app.core.utils.sse import format_sse_event
+from app.core.utils.sse import format_local_sse_event, format_sse_event
 from app.core.utils.time import utcnow as utcnow
 from app.db.models import (
     Account,
@@ -6907,6 +6907,7 @@ class _WebSocketMixin:
         status: str = "error",
         penalize_account: bool = True,
         suppress_sequenced_downstream_errors: bool = False,
+        local_bridge_transport_failure: bool = False,
     ) -> bool:
         proxy = cast(_WebSocketServiceProtocol, self)
         _ = proxy
@@ -6932,6 +6933,7 @@ class _WebSocketMixin:
                         status=status,
                         penalize_account=penalize_account,
                         suppress_sequenced_downstream_errors=suppress_sequenced_downstream_errors,
+                        local_bridge_transport_failure=local_bridge_transport_failure,
                     ),
                     name="proxy-websocket-finalization-pending-requests",
                 )
@@ -6977,6 +6979,7 @@ class _WebSocketMixin:
         status: str,
         penalize_account: bool,
         suppress_sequenced_downstream_errors: bool,
+        local_bridge_transport_failure: bool = False,
     ) -> bool:
         proxy = cast(_WebSocketServiceProtocol, self)
         _ = proxy
@@ -7086,16 +7089,18 @@ class _WebSocketMixin:
                     )
             if request_state.event_queue is not None:
                 try:
+                    terminal = response_failed_event(
+                        request_error_code,
+                        request_error_message,
+                        error_type=request_error_type,
+                        response_id=_websocket_downstream_response_id(request_state),
+                        error_param=request_error_param,
+                    )
+                    evidence = request_state.chat_dispatch if local_bridge_transport_failure else None
                     await request_state.event_queue.put(
-                        format_sse_event(
-                            response_failed_event(
-                                request_error_code,
-                                request_error_message,
-                                error_type=request_error_type,
-                                response_id=_websocket_downstream_response_id(request_state),
-                                error_param=request_error_param,
-                            )
-                        )
+                        format_local_sse_event(terminal, chat_dispatch_state=evidence.transport_failure())
+                        if evidence is not None and request_error_type == "server_error"
+                        else format_sse_event(terminal)
                     )
                     await request_state.event_queue.put(None)
                 except Exception:

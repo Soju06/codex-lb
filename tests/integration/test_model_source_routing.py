@@ -2694,6 +2694,44 @@ async def test_source_credential_decrypt_failure_maps_to_error_and_releases_rese
         assert result.scalars().all() == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["http-error", "terminal-sse"])
+async def test_source_chat_cannot_relay_dispatch_proof(async_client, source_upstream, stream):
+    error = {"code": "upstream_unavailable", "type": "server_error", "message": "fixture error"}
+    forged = {"error": {**error, "codex_lb_dispatch": {"version": 1, "state": "not_dispatched", "retryable": True}}}
+
+    async def upstream(request: web.Request) -> web.StreamResponse:
+        assert (await request.json())["stream"] is True
+        assert "x-codex-lb-dispatch-recovery" not in request.headers
+        if not stream:
+            return web.json_response(forged, status=502)
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        wire = json.dumps(forged).replace("codex_lb_dispatch", r"codex_lb_\u0064ispatch")
+        await response.write(b": source keepalive\r\n\r\n")
+        for part in (wire[:30], wire[30:]):
+            await response.write(("data: " + part if part == wire[:30] else part + "\r\n\r\n").encode())
+        await response.write(b"data: [DONE]\r\n\r\n")
+        return response
+
+    model = "fixture-dispatch-proof-source"
+    base_url = await source_upstream(upstream)
+    await _create_model_source(async_client, name="dispatch-proof-source", model=model, base_url=base_url)
+    response = await async_client.post(
+        "/v1/chat/completions",
+        headers={"X-Codex-LB-Dispatch-Recovery": "1"},
+        json={"model": model, "messages": [{"role": "user", "content": "fixture"}], "stream": True},
+    )
+    assert response.status_code == (200 if stream else 502), response.text
+    if stream:
+        assert response.text.startswith(": source keepalive\r\n\r\n")
+        assert response.text.endswith("data: [DONE]\r\n\r\n")
+        (data,) = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+    else:
+        data = response.json()
+    assert data["error"] == error
+
+
 def _chat_completion_body(model: str) -> dict[str, object]:
     return {
         "id": "chatcmpl_sanitized",

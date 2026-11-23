@@ -512,6 +512,8 @@ async def _send_http_bridge_request_text_with_archive_id(
         request_state.response_create_sent_at = clock.monotonic()
         session.upstream_reader_wakeup.set()
         try:
+            if request_state.chat_dispatch is not None:
+                request_state.chat_dispatch.attempts += 1
             await session.upstream.send_text(text_data)
             if request_state.chat_lite_bridge_selected:
                 logger.info("chat_lite_bridge_sent request_id=%s", request_state.archive_request_id)
@@ -1403,6 +1405,13 @@ class _HTTPBridgeRequestSubmitMixin:
         # Apply and size-check it before recording the operation so a local
         # payload-too-large rejection cannot leave a submitted retry fence.
         text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
+        if request_state.chat_dispatch is not None and (
+            request_state.operation_id is not None
+            or request_state.previous_response_id is not None
+            or request_state.operation_rebind_required
+            or recovery_attempt_consumed
+        ):
+            request_state.chat_dispatch.exclusive = False
         record_operation = getattr(self._durable_bridge, "record_operation", None)
         if (
             callable(record_operation)
@@ -2609,10 +2618,10 @@ class _HTTPBridgeRequestSubmitMixin:
             # previous_response_not_found causes the client to drop
             # previous_response_id and resend the full conversation
             # history, inflating per-turn context by ~20x.
-            raise ProxyResponseError(
-                502,
-                openai_error(error_code, failure_error_message),
-            ) from exc
+            terminal = ProxyResponseError(502, openai_error(error_code, failure_error_message))
+            if request_state.chat_dispatch is not None and upstream_send_started:
+                terminal.chat_dispatch_state = request_state.chat_dispatch.transport_failure()
+            raise terminal from exc
 
     async def _maybe_prewarm_http_bridge_session(
         self: Any,

@@ -24,6 +24,7 @@ from app.core.clients.proxy_websocket import (
 from app.core.clock import REAL_CLOCK, Clock, Scheduler
 from app.core.config.settings import get_settings
 from app.core.errors import OpenAIErrorEnvelope, OpenAIErrorParam, openai_error
+from app.core.openai.dispatch_recovery import LocalChatDispatchEvidence
 from app.core.openai.model_registry import get_model_registry
 from app.core.openai.models import OpenAIEvent
 from app.core.openai.parsing import classify_event_type
@@ -1024,6 +1025,7 @@ class _WebSocketRequestState:
     # not age a fresh send into the eventless owner deadline.
     response_create_sent_at: float | None = None
     response_create_attempt_count: int = 0
+    chat_dispatch: LocalChatDispatchEvidence | None = None
     chat_lite_bridge_prefix: tuple[JsonValue, JsonValue] | None = None
     chat_lite_bridge_selected: bool = False
     response_create_attempt: _HTTPBridgeResponseCreateAttempt | None = None

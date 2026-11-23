@@ -14,6 +14,7 @@ from pydantic import (
 )
 
 from app.core.errors import OpenAIErrorParam
+from app.core.openai.dispatch_recovery import ChatDispatchState
 from app.core.types import JsonValue
 
 type ModelLikeInput = JsonValue | BaseModel
@@ -56,6 +57,7 @@ class OpenAIError(BaseModel):
 
 
 class OpenAIErrorEnvelope(BaseModel):
+    _chat_dispatch_state: ChatDispatchState | None = PrivateAttr(default=None)
     model_config = ConfigDict(extra="ignore")
 
     error: OpenAIError | None = None

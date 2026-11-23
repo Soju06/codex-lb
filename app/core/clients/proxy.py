@@ -79,6 +79,7 @@ from app.core.errors import (
     synthetic_stream_failure_event,
     synthetic_transport_failure_event,
 )
+from app.core.openai.dispatch_recovery import DISPATCH_RECOVERY_HEADER, ChatDispatchState
 from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.model_registry import get_model_registry
 from app.core.openai.models import CompactResponsePayload, OpenAIError, normalize_compaction_item_id
@@ -180,6 +181,7 @@ IGNORE_INBOUND_HEADERS = {
 INTERNAL_OPENAI_UPSTREAM_HEADERS = frozenset(
     {
         CODEX_RESPONSES_LITE_HEADER,
+        DISPATCH_RECOVERY_HEADER,
     }
 )
 
@@ -602,6 +604,7 @@ class ProxyResponseError(Exception):
         retry_after_header: str | None = None,
         reservation_released: bool = False,
         local_pre_dispatch_refusal: bool = False,
+        local_websocket_dial_failure: bool = False,
     ) -> None:
         super().__init__(f"Proxy response error ({status_code})")
         self.status_code = status_code
@@ -624,6 +627,8 @@ class ProxyResponseError(Exception):
         # refusing instance may be another replica: an internal bridge forward
         # carries the provenance back so the origin reaches the same verdict.
         self.local_pre_dispatch_refusal = local_pre_dispatch_refusal
+        self.local_websocket_dial_failure = local_websocket_dial_failure
+        self.chat_dispatch_state: ChatDispatchState | None = None
 
 
 def _safe_retry_after_header(headers: Mapping[str, object] | None) -> str | None:

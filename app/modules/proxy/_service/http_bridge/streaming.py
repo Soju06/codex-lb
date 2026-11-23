@@ -50,12 +50,19 @@ from app.core.metrics.prometheus import (
     stream_idle_timeout_total,
     stream_keepalive_sent_total,
 )
+from app.core.openai.dispatch_recovery import LocalChatDispatchEvidence
 from app.core.openai.requests import (
     ResponsesRequest,
 )
 from app.core.types import JsonObject, JsonValue
 from app.core.utils.request_id import ensure_request_id, ensure_request_scope_id
-from app.core.utils.sse import format_sse_event, parse_sse_data_json, sse_block_with_payload
+from app.core.utils.sse import (
+    ParsedSseBlock,
+    format_local_sse_event,
+    format_sse_event,
+    parse_sse_data_json,
+    sse_block_with_payload,
+)
 from app.core.utils.time import utcnow
 from app.db.models import (
     HttpBridgeSessionState,
@@ -946,6 +953,7 @@ class _HTTPBridgeStreamingMixin:
         client_ip: str | None = None,
         enforce_openai_sdk_contract: bool = True,
         http_bridge_active: bool | None = None,
+        report_chat_dispatch: bool = False,
         capacity_startup_wait_event: asyncio.Event | None = None,
         capacity_startup_ready_event: asyncio.Event | None = None,
     ) -> AsyncIterator[str]:
@@ -972,6 +980,7 @@ class _HTTPBridgeStreamingMixin:
             client_ip=client_ip,
             enforce_openai_sdk_contract=enforce_openai_sdk_contract,
             http_bridge_active=http_bridge_active,
+            report_chat_dispatch=report_chat_dispatch,
             capacity_startup_wait_event=capacity_startup_wait_event,
             capacity_startup_ready_event=capacity_startup_ready_event,
         )
@@ -998,6 +1007,7 @@ class _HTTPBridgeStreamingMixin:
         client_ip: str | None = None,
         enforce_openai_sdk_contract: bool = True,
         http_bridge_active: bool | None = None,
+        report_chat_dispatch: bool = False,
         capacity_startup_wait_event: asyncio.Event | None = None,
         capacity_startup_ready_event: asyncio.Event | None = None,
     ) -> AsyncIterator[str]:
@@ -1198,6 +1208,11 @@ class _HTTPBridgeStreamingMixin:
                 yield line
             return
 
+        chat_dispatch = (
+            LocalChatDispatchEvidence()
+            if report_chat_dispatch and not forwarded_request and payload.previous_response_id is None
+            else None
+        )
         request_scope_id = ensure_request_scope_id()
         deferred_account_backoff_tracker = _DeferredAccountBackoffTracker()
         bridge_yielded_any = False
@@ -1234,6 +1249,7 @@ class _HTTPBridgeStreamingMixin:
                     deferred_account_backoff_tracker=deferred_account_backoff_tracker,
                     bridge_payload=bridge_payload,
                     inline_image_request=inline_image_request_admitted,
+                    **({"chat_dispatch": chat_dispatch} if chat_dispatch is not None else {}),
                 ):
                     bridge_yielded_any = True
                     yield line
@@ -1281,11 +1297,13 @@ class _HTTPBridgeStreamingMixin:
                 # request exactly when the instance is saturated, and would
                 # feed a doomed raw-HTTP attempt into its own recovery wait.
                 cooldown_suppression = getattr(exc, _HTTP_BRIDGE_COOLDOWN_SUPPRESSION_ATTR, False)
+                pre_submit_failure = getattr(exc, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, False)
+                prepared_anchor = getattr(exc, _HTTP_BRIDGE_PREPARED_ANCHOR_ATTR, False)
                 if (
                     bridge_yielded_any
                     or api_key_reservation is not None
-                    or not getattr(exc, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, False)
-                    or getattr(exc, _HTTP_BRIDGE_PREPARED_ANCHOR_ATTR, False)
+                    or not pre_submit_failure
+                    or prepared_anchor
                     or (transport_failure_code is None and not cooldown_suppression)
                 ):
                     # Continuity-owner failures are raised out of bridge session
@@ -1315,7 +1333,17 @@ class _HTTPBridgeStreamingMixin:
                             conversation_id=conversation_id,
                             client_ip=client_ip,
                         )
+                    if (
+                        chat_dispatch is not None
+                        and chat_dispatch.exclusive
+                        and pre_submit_failure
+                        and not prepared_anchor
+                        and (exc.local_websocket_dial_failure or cooldown_suppression)
+                    ):
+                        exc.chat_dispatch_state = chat_dispatch.transport_failure() or "not_dispatched"
                     raise
+                if chat_dispatch is not None:
+                    chat_dispatch.exclusive = False
                 if transport_failure_code is not None:
                     # Bridge session creation runs its own pre-dispatch
                     # failover, which never reaches the websocket failover
@@ -1421,6 +1449,7 @@ class _HTTPBridgeStreamingMixin:
         deferred_account_backoff_tracker: _DeferredAccountBackoffTracker | None = None,
         bridge_payload: JsonObject | None = None,
         inline_image_request: bool = False,
+        chat_dispatch: LocalChatDispatchEvidence | None = None,
         _denied_anchor_request_id: str | None = None,
     ) -> AsyncIterator[str]:
         scheduler = scheduler_for(self)
@@ -1523,6 +1552,9 @@ class _HTTPBridgeStreamingMixin:
                     client_ip=client_ip,
                     **frame_budget_kwargs,
                 )
+            request_state.chat_dispatch = chat_dispatch
+            if chat_dispatch is not None and request_payload.previous_response_id is not None:
+                chat_dispatch.exclusive = False
             request_state.capacity_startup_wait_event = capacity_startup_wait_event
             request_state.capacity_startup_ready_event = capacity_startup_ready_event
             lifecycle = begin_bridge_lifecycle(request_state.api_key_reservation)
@@ -1547,6 +1579,10 @@ class _HTTPBridgeStreamingMixin:
 
         incoming_turn_state_header = _sticky_key_from_turn_state_header(headers) if not forwarded_request else None
         incoming_session_header = _sticky_key_from_session_header(headers) if not forwarded_request else None
+        if chat_dispatch is not None and (
+            incoming_turn_state_header is not None or incoming_session_header is not None
+        ):
+            chat_dispatch.exclusive = False
         explicit_prompt_cache_key = _prompt_cache_key_from_request_model(payload)
         affinity = _sticky_key_for_responses_request(
             payload,
@@ -2751,6 +2787,8 @@ class _HTTPBridgeStreamingMixin:
                 continue
             break
         if isinstance(session_or_forward, _HTTPBridgeOwnerForward):
+            if chat_dispatch is not None:
+                chat_dispatch.exclusive = False
             await _current_origin_legacy_owner_anchor_lookup(
                 durable_bridge=self._durable_bridge,
                 bridge_session_key=session_or_forward.key,
@@ -3667,7 +3705,7 @@ class _HTTPBridgeStreamingMixin:
             if request_state.chat_lite_bridge_selected and not yielded_any:
                 raise
             if yielded_any:
-                yield _partial_output_proxy_error_event_block(
+                terminal = _partial_output_proxy_error_event_block(
                     exc,
                     response_id=request_state.response_id or request_id,
                     previous_response_id=request_state.previous_response_id,
@@ -3675,6 +3713,14 @@ class _HTTPBridgeStreamingMixin:
                     default_code="upstream_error",
                     default_message="Upstream error",
                 )
+                if exc.chat_dispatch_state is not None:
+                    terminal = ParsedSseBlock(
+                        terminal,
+                        parse_sse_data_json(terminal),
+                        is_local=True,
+                        chat_dispatch_state=exc.chat_dispatch_state,
+                    )
+                yield terminal
                 return
             async with session.pending_lock:
                 request_was_enqueued = request_state in session.pending_requests
@@ -4501,6 +4547,13 @@ class _HTTPBridgeStreamingMixin:
         )
         request_state.propagate_http_errors = propagate_http_errors
 
+        def local_idle_terminal(code: str, message: str, response_id: str) -> str:
+            terminal = response_failed_event(code, message, response_id=response_id)
+            evidence = request_state.chat_dispatch
+            if evidence is not None:
+                return format_local_sse_event(terminal, chat_dispatch_state=evidence.transport_failure())
+            return format_sse_event(terminal)
+
         async def retry_precreated_for_idle_recovery(
             *,
             downstream_response_id: str,
@@ -4515,16 +4568,10 @@ class _HTTPBridgeStreamingMixin:
                     if clock.monotonic() >= request_deadline:
                         return (
                             False,
-                            format_sse_event(
-                                cast(
-                                    Mapping[str, JsonValue],
-                                    response_failed_event(
-                                        _HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL,
-                                        "HTTP responses session bridge clean-close recovery "
-                                        "exceeded the request budget",
-                                        response_id=downstream_response_id,
-                                    ),
-                                )
+                            local_idle_terminal(
+                                _HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL,
+                                "HTTP responses session bridge clean-close recovery exceeded the request budget",
+                                downstream_response_id,
                             ),
                         )
                     await scheduler.sleep(0.01)
@@ -4555,15 +4602,8 @@ class _HTTPBridgeStreamingMixin:
                 )
                 return (
                     False,
-                    format_sse_event(
-                        cast(
-                            Mapping[str, JsonValue],
-                            response_failed_event(
-                                _HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL,
-                                eventless_message,
-                                response_id=downstream_response_id,
-                            ),
-                        )
+                    local_idle_terminal(
+                        _HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL, eventless_message, downstream_response_id
                     ),
                 )
 
@@ -5346,15 +5386,10 @@ class _HTTPBridgeStreamingMixin:
                                         if idle_cleanup_tasks is not None:
                                             idle_cleanup_tasks.add(idle_settlement_task)
                                             idle_settlement_task.add_done_callback(idle_cleanup_tasks.discard)
-                                        yield format_sse_event(
-                                            cast(
-                                                Mapping[str, JsonValue],
-                                                response_failed_event(
-                                                    _HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL,
-                                                    eventless_message,
-                                                    response_id=downstream_response_id,
-                                                ),
-                                            )
+                                        yield local_idle_terminal(
+                                            _HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL,
+                                            eventless_message,
+                                            downstream_response_id,
                                         )
                                         _idle_result, idle_cancellation = await _await_task_deferring_cancellation(
                                             idle_settlement_task
@@ -5382,15 +5417,10 @@ class _HTTPBridgeStreamingMixin:
                                     keepalive_count,
                                     max_keepalive_count,
                                 )
-                                yield format_sse_event(
-                                    cast(
-                                        Mapping[str, JsonValue],
-                                        response_failed_event(
-                                            "stream_idle_timeout",
-                                            "Upstream did not respond within the keepalive window",
-                                            response_id=downstream_response_id,
-                                        ),
-                                    )
+                                yield local_idle_terminal(
+                                    "stream_idle_timeout",
+                                    "Upstream did not respond within the keepalive window",
+                                    downstream_response_id,
                                 )
                                 break
                         keepalive_event = stream_idle_keepalive(
@@ -5457,10 +5487,13 @@ class _HTTPBridgeStreamingMixin:
                                 PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE,
                             ),
                         )
-                    raise ProxyResponseError(
+                    terminal = ProxyResponseError(
                         request_state.error_http_status_override,
                         _openai_error_envelope_from_response_failed_payload(block_payload),
                     )
+                    if isinstance(event_block, ParsedSseBlock):
+                        terminal.chat_dispatch_state = event_block.chat_dispatch_state
+                    raise terminal
                 # Carry the parsed payload so the API-layer normalizers reuse
                 # it instead of parsing the same block again.
                 yield sse_block_with_payload(event_block, block_payload)

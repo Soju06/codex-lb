@@ -1862,6 +1862,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                 api_key=None,
                 response_create_gate=session.response_create_gate,
                 penalize_account=penalize_account,
+                **(
+                    {"local_bridge_transport_failure": True}
+                    if any(getattr(state, "chat_dispatch", None) is not None for state in pending_request_states)
+                    else {}
+                ),
             )
             if (
                 failed_pending_count > 0
@@ -2825,6 +2830,12 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # that attempt transition before any later recovery await can
                 # classify the send as eventless.
                 _mark_response_create_attempt_observed(matched_request_state, event_type)
+                if (
+                    (created_request_state is not None or event_type in _MODEL_OUTPUT_EVENT_TYPES)
+                    and matched_request_state.chat_dispatch is not None
+                    and matched_request_state.response_create_attempt_count > 0
+                ):
+                    matched_request_state.chat_dispatch.accepted = True
                 session.last_upstream_event_generation += 1
                 now = clock.monotonic()
                 if matched_request_state.latency_first_upstream_event_ms is None:

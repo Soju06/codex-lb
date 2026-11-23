@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from typing import cast
 
 from app.core.errors import ResponseFailedEvent
+from app.core.openai.dispatch_recovery import ChatDispatchState
 from app.core.types import JsonValue
 from app.core.utils.json_guards import is_json_dict
 from app.core.utils.shared_future import _await_task_deferring_cancellation, wait_on_shared_future
@@ -178,6 +179,7 @@ class ParsedSseBlock(str):
     payload: dict[str, JsonValue] | None
     is_local: bool
     response_id_is_local: bool
+    chat_dispatch_state: ChatDispatchState | None
 
     def __new__(
         cls,
@@ -186,18 +188,28 @@ class ParsedSseBlock(str):
         *,
         is_local: bool = False,
         response_id_is_local: bool = False,
+        chat_dispatch_state: ChatDispatchState | None = None,
     ) -> ParsedSseBlock:
         instance = super().__new__(cls, block)
         instance.payload = payload
         instance.is_local = is_local
         instance.response_id_is_local = response_id_is_local
+        instance.chat_dispatch_state = chat_dispatch_state
         return instance
 
 
-def format_local_sse_event(payload: dict[str, JsonValue] | ResponseFailedEvent) -> ParsedSseBlock:
+def format_local_sse_event(
+    payload: dict[str, JsonValue] | ResponseFailedEvent,
+    *,
+    chat_dispatch_state: ChatDispatchState | None = None,
+) -> ParsedSseBlock:
     """Frame a locally generated event with provenance confined to the carrier."""
     return ParsedSseBlock(
-        format_sse_event(payload), cast(dict[str, JsonValue], payload), is_local=True, response_id_is_local=True
+        format_sse_event(payload),
+        cast(dict[str, JsonValue], payload),
+        is_local=True,
+        response_id_is_local=True,
+        chat_dispatch_state=chat_dispatch_state,
     )
 
 
@@ -210,6 +222,7 @@ def sse_block_with_payload(event_block: str, payload: dict[str, JsonValue] | Non
         payload,
         is_local=isinstance(event_block, ParsedSseBlock) and event_block.is_local,
         response_id_is_local=isinstance(event_block, ParsedSseBlock) and event_block.response_id_is_local,
+        chat_dispatch_state=event_block.chat_dispatch_state if isinstance(event_block, ParsedSseBlock) else None,
     )
 
 

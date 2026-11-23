@@ -1160,6 +1160,7 @@ async def _connect_upstream_websocket(
             openai_error("upstream_unavailable", "Request to upstream timed out"),
             failure_phase="connect",
             failure_detail=UPSTREAM_WEBSOCKET_TRANSPORT_FAILURE_DETAIL,
+            local_websocket_dial_failure=True,
         ) from exc
     except InvalidStatus as exc:
         response = exc.response
@@ -1233,6 +1234,7 @@ async def _connect_upstream_websocket(
             openai_error(error_code, message),
             failure_phase="connect",
             retryable_same_contract=error_code == PROCESS_NETWORK_UNAVAILABLE_CODE,
+            local_websocket_dial_failure=error_code == "upstream_unavailable" and not isinstance(exc, ssl.SSLError),
             # Host-wide network loss keeps its account-neutral process
             # recovery path, and a TLS verification failure is stable endpoint
             # configuration; neither is an upstream websocket outage that raw

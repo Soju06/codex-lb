@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
@@ -133,6 +134,12 @@ from app.core.openai.chat_responses import (
     collect_chat_completion,
     stream_chat_chunks,
 )
+from app.core.openai.dispatch_recovery import (
+    DISPATCH_RECOVERY_FIELD,
+    DISPATCH_RECOVERY_HEADER,
+    ChatDispatchState,
+    chat_dispatch_detail,
+)
 from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.host_models import resolve_default_host_model
 from app.core.openai.images import (
@@ -188,6 +195,7 @@ from app.core.utils.shared_future import wait_on_shared_future
 from app.core.utils.sse import (
     CODEX_KEEPALIVE_FRAME,
     SSE_KEEPALIVE_FRAME,
+    ParsedSseBlock,
     format_sse_event,
     inject_sse_keepalives,
     parse_sse_data_json,
@@ -2318,12 +2326,13 @@ class _ResponsesReservationCleanup:
     scheduler: _ResponsesCleanupScheduler | None
     request_id: str
     released: bool = False
+    release_confirmed: bool = False
 
     async def release(self, *, action: str) -> None:
         if not self.owns_reservation or self.released:
             return
         self.released = True
-        await _release_reservation_best_effort(
+        self.release_confirmed = await _release_reservation_best_effort(
             self.reservation,
             action=action,
             scheduler=self.scheduler,
@@ -2386,6 +2395,7 @@ async def _guard_chat_bridge_reservation(
             _reset_propagated_responses_owner_forward_dispatched(dispatched_token)
             _reset_propagated_responses_service_cleanup_ready(ready_token)
 
+    terminal: ProxyResponseError | None = None
     try:
         while True:
             # Startup probes and response consumers can run in different tasks.
@@ -2396,6 +2406,9 @@ async def _guard_chat_bridge_reservation(
                 except StopAsyncIteration:
                     break
             yield line
+    except ProxyResponseError as exc:
+        terminal = exc
+        raise
     finally:
         with anyio.CancelScope(shield=True), settlement_signals():
             await _close_responses_stream_best_effort(stream, action="chat bridge")
@@ -2405,6 +2418,12 @@ async def _guard_chat_bridge_reservation(
                 owner_forward_rejected_event=rejected,
             ):
                 await cleanup.release(action="chat bridge")
+            if (
+                terminal is not None
+                and terminal.chat_dispatch_state == "not_dispatched"
+                and not cleanup.release_confirmed
+            ):
+                terminal.chat_dispatch_state = None
 
 
 def _select_codex_usage_limit(
@@ -4566,6 +4585,11 @@ async def v1_chat_completions(
             client_ip=resolve_request_client_host(request),
             downstream_turn_state=downstream_turn_state,
             http_bridge_active=True,
+            **(
+                {"report_chat_dispatch": True}
+                if payload.stream and request.headers.getlist(DISPATCH_RECOVERY_HEADER) == ["1"]
+                else {}
+            ),
         )
         stream = _guard_chat_bridge_reservation(stream, reservation=reservation, service=context.service)
     else:
@@ -4616,7 +4640,7 @@ async def v1_chat_completions(
                 payload,
                 headers=rate_limit_headers,
             )
-        return _stream_startup_error_response(request, startup_error, headers=rate_limit_headers)
+        return _stream_startup_error_response(request, startup_error, headers=rate_limit_headers, chat=True)
     if payload.stream:
         stream_options = payload.stream_options
         include_usage = cursor_compat_client or bool(stream_options and stream_options.include_usage)
@@ -4643,7 +4667,9 @@ async def v1_chat_completions(
         except StopAsyncIteration:
             first = None
         except ProxyResponseError as exc:
-            return _logged_error_json_response(request, exc.status_code, exc.payload, headers=rate_limit_headers)
+            return _logged_error_json_response(
+                request, exc.status_code, _strip_chat_dispatch_error(exc.payload), headers=rate_limit_headers
+            )
 
         result = await collect_chat_completion(
             _prepend_first(first, stream),
@@ -4656,7 +4682,7 @@ async def v1_chat_completions(
         return _logged_error_json_response(
             request,
             status_code,
-            content=envelope.model_dump(mode="json", exclude_none=True),
+            content=_strip_chat_dispatch_error(envelope.model_dump(mode="json", exclude_none=True)),
             headers=rate_limit_headers,
         )
     if cursor_compat_client and isinstance(result, ChatCompletion):
@@ -5593,7 +5619,10 @@ async def _source_chat_completion_response(
                 upstream_status_code=exc.upstream_status_code,
             )
             return _logged_error_json_response(
-                request, exc.status_code, exc.payload, headers=_source_error_response_headers(rate_limit_headers, exc)
+                request,
+                exc.status_code,
+                _strip_chat_dispatch_error(exc.payload),
+                headers=_source_error_response_headers(rate_limit_headers, exc),
             )
         except asyncio.CancelledError:
             release_exc: BaseException | None = None
@@ -5665,7 +5694,7 @@ async def _source_chat_completion_response(
             owner=owner,
         )
         return SourceStreamingResponse(
-            body,
+            _strip_source_chat_dispatch_sse(body),
             owner=owner,
             headers={"Cache-Control": "no-cache", **rate_limit_headers},
         )
@@ -5685,7 +5714,10 @@ async def _source_chat_completion_response(
             upstream_status_code=exc.upstream_status_code,
         )
         return _logged_error_json_response(
-            request, exc.status_code, exc.payload, headers=_source_error_response_headers(rate_limit_headers, exc)
+            request,
+            exc.status_code,
+            _strip_chat_dispatch_error(exc.payload),
+            headers=_source_error_response_headers(rate_limit_headers, exc),
         )
     except asyncio.CancelledError:
         release_exc: BaseException | None = None
@@ -5896,7 +5928,9 @@ async def _buffered_limited_source_chat_stream_response(
             error_message=_source_error_message(exc.payload),
             upstream_status_code=exc.upstream_status_code,
         )
-        return _logged_error_json_response(request, exc.status_code, exc.payload, headers=rate_limit_headers)
+        return _logged_error_json_response(
+            request, exc.status_code, _strip_chat_dispatch_error(exc.payload), headers=rate_limit_headers
+        )
     except Exception as exc:
         await _release_reservation(reservation)
         error = openai_error(
@@ -5990,10 +6024,47 @@ async def _buffered_limited_source_chat_stream_response(
             yield chunk
 
     return StreamingResponse(
-        body(),
+        _strip_source_chat_dispatch_sse(body()),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", **rate_limit_headers},
     )
+
+
+def _strip_chat_dispatch_error(payload: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    error = payload.get("error")
+    if not isinstance(error, dict) or DISPATCH_RECOVERY_FIELD not in error:
+        return payload
+    public_error = dict(error)
+    public_error.pop(DISPATCH_RECOVERY_FIELD)
+    return {**payload, "error": public_error}
+
+
+async def _strip_source_chat_dispatch_sse(stream: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    # Source errors are otherwise passed through as bytes. Inspect complete
+    # frames so chunk boundaries and JSON-escaped field names cannot hide it.
+    blocks = _iter_source_sse_event_blocks(stream)
+    try:
+        async for block in blocks:
+            payload = parse_sse_data_json(block)
+            sanitized = _strip_chat_dispatch_error(payload) if payload is not None else None
+            if sanitized is not None and sanitized is not payload:
+                rendered = json.dumps(sanitized, ensure_ascii=True, separators=(",", ":"))
+                # Replace only data fields; retain event/id/retry/comments
+                # and the source's LF, CRLF or CR record framing.
+                replaced = False
+                lines = []
+                for line in re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$", block):
+                    if line.startswith("data:") or line.rstrip("\r\n") == "data":
+                        if not replaced:
+                            ending = line[len(line.rstrip("\r\n")) :]
+                            lines.append(f"data: {rendered}{ending}")
+                            replaced = True
+                    else:
+                        lines.append(line)
+                block = "".join(lines)
+            yield block.encode("utf-8")
+    finally:
+        await _aclose_stream(blocks)
 
 
 async def _iter_source_sse_event_blocks(
@@ -8074,6 +8145,8 @@ async def _probe_chat_stream_startup_error(
             aclose = getattr(stream, "aclose", None)
             if callable(aclose):
                 await aclose()
+            if isinstance(first, ParsedSseBlock) and first.chat_dispatch_state is not None:
+                first_error._chat_dispatch_state = first.chat_dispatch_state
             return _prepend_first(None, stream), first_error
 
         payload = _parse_sse_payload(first)
@@ -8306,7 +8379,15 @@ async def _stream_response_error_events(
             # only move the abort one layer out: the native normalizer converts
             # a marked terminal straight back into a terminated stream.
             failed_event = synthetic_transport_failure_event(failed_event)
-        yield retry_hint + format_sse_event(failed_event)
+        block = retry_hint + format_sse_event(failed_event)
+        if exc.chat_dispatch_state is not None:
+            block = ParsedSseBlock(
+                block,
+                cast(dict[str, JsonValue], failed_event),
+                is_local=True,
+                chat_dispatch_state=exc.chat_dispatch_state,
+            )
+        yield block
 
 
 def _stream_startup_error_response(
@@ -8314,6 +8395,7 @@ def _stream_startup_error_response(
     error: ProxyResponseError | OpenAIErrorEnvelopeModel,
     *,
     headers: Mapping[str, str],
+    chat: bool = False,
 ) -> JSONResponse:
     if isinstance(error, ProxyResponseError):
         envelope = _parse_error_envelope(error.payload)
@@ -8332,16 +8414,34 @@ def _stream_startup_error_response(
         return _logged_error_json_response(
             request,
             status_code,
-            envelope.model_dump(mode="json", exclude_none=True),
+            _chat_startup_error_content(envelope, status_code, error.chat_dispatch_state)
+            if chat
+            else envelope.model_dump(mode="json", exclude_none=True),
             headers=startup_headers,
         )
     status_code, envelope = _mask_previous_response_not_found_error(error)
     return _logged_error_json_response(
         request,
         status_code,
-        envelope.model_dump(mode="json", exclude_none=True),
+        _chat_startup_error_content(envelope, status_code, error._chat_dispatch_state)
+        if chat
+        else envelope.model_dump(mode="json", exclude_none=True),
         headers=headers,
     )
+
+
+def _chat_startup_error_content(
+    envelope: OpenAIErrorEnvelopeModel,
+    status_code: int,
+    state: ChatDispatchState | None,
+) -> dict[str, JsonValue]:
+    content = envelope.model_dump(mode="json", exclude_none=True)
+    error = content.get("error")
+    if isinstance(error, dict):
+        error.pop(DISPATCH_RECOVERY_FIELD, None)
+        if state is not None and 500 <= status_code < 600 and error.get("type") == "server_error":
+            error[DISPATCH_RECOVERY_FIELD] = chat_dispatch_detail(state)
+    return content
 
 
 def _stream_event_error_envelope(event_block: str) -> OpenAIErrorEnvelopeModel | None:
@@ -8684,20 +8784,21 @@ async def _release_reservation_best_effort(
     action: str,
     scheduler: _ResponsesCleanupScheduler | None,
     request_id: str,
-) -> None:
+) -> bool:
     if reservation is None:
-        return
+        return True
     try:
         await _release_reservation_deferring_cancellation(reservation)
     except Exception:
         logger.warning("Failed to release API key reservation during %s", action, exc_info=True)
-        if scheduler is None:
-            return
-        scheduler._schedule_cancel_safe_cleanup(
-            _release_reservation_deferring_cancellation(reservation),
-            action=f"{action.replace(' ', '_')}_retry",
-            request_id=request_id,
-        )
+        if scheduler is not None:
+            scheduler._schedule_cancel_safe_cleanup(
+                _release_reservation_deferring_cancellation(reservation),
+                action=f"{action.replace(' ', '_')}_retry",
+                request_id=request_id,
+            )
+        return False
+    return True
 
 
 async def _finalize_image_reservation(

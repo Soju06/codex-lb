@@ -13,11 +13,12 @@ from app.core.errors import (
     previous_response_stream_incomplete_error,
     sanitize_public_error_detail,
 )
+from app.core.openai.dispatch_recovery import DISPATCH_RECOVERY_FIELD, chat_dispatch_detail
 from app.core.openai.models import OpenAIError, OpenAIErrorEnvelope, ResponseUsage
 from app.core.openai.parsing import classify_event_type
 from app.core.types import JsonValue
 from app.core.utils.json_guards import is_json_mapping
-from app.core.utils.sse import format_sse_data, parse_sse_data_json
+from app.core.utils.sse import ParsedSseBlock, format_sse_data, parse_sse_data_json
 
 
 class ChatToolCallFunction(BaseModel):
@@ -367,7 +368,17 @@ def iter_chat_chunks(
                 ):
                     error_payload = {"error": cast(JsonValue, previous_response_stream_incomplete_error()["error"])}
                 else:
-                    error_payload = {"error": sanitize_public_error_detail(error_mapping)}
+                    public_error = sanitize_public_error_detail(error_mapping)
+                    public_error.pop(DISPATCH_RECOVERY_FIELD, None)
+                    if (
+                        isinstance(line, ParsedSseBlock)
+                        and line.chat_dispatch_state is not None
+                        and public_error.get("type") == "server_error"
+                    ):
+                        public_error[DISPATCH_RECOVERY_FIELD] = cast(
+                            JsonValue, chat_dispatch_detail(line.chat_dispatch_state)
+                        )
+                    error_payload = {"error": public_error}
             else:
                 error_payload = cast(
                     dict[str, JsonValue],

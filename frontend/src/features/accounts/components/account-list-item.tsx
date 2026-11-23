@@ -1,7 +1,6 @@
-import { Flame, Shield, ShieldCheck } from "lucide-react";
+import { ShieldCheck } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
-import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { isEmailLabel } from "@/components/blur-email";
 import { usePrivacyStore } from "@/hooks/use-privacy";
@@ -10,10 +9,8 @@ import { useDateDisplayFormatStore } from "@/hooks/use-date-format";
 import { useSmoothPercent } from "@/hooks/use-smooth-percent";
 import { StatusBadge } from "@/components/status-badge";
 import { MiniQuotaBar } from "@/components/mini-quota-bar";
-import type {
-  AccountRoutingPolicy,
-  AccountSummary,
-} from "@/features/accounts/schemas";
+import { RoutingPolicyBadge } from "@/features/accounts/components/routing-policy-badge";
+import type { AccountSummary } from "@/features/accounts/schemas";
 import { normalizeStatus } from "@/utils/account-status";
 import { formatCompactAccountId } from "@/utils/account-identifiers";
 import {
@@ -120,11 +117,7 @@ export function AccountListItem({
             {emailSubtitle ? <><span className={blurred ? "privacy-blur" : undefined}>{emailSubtitle}</span> | {slotSubtitle}{idSuffix}</> : <>{slotSubtitle}{idSuffix}</>}
           </p>
         </div>
-        {showRoutingPolicy ? (
-          <RoutingPolicyBadge
-            policy={account.routingPolicy as AccountRoutingPolicy | undefined}
-          />
-        ) : null}
+        {showRoutingPolicy ? <RoutingPolicyBadge policy={account.routingPolicy} /> : null}
         {account.securityWorkAuthorized === true ? (
           <ShieldCheck
             className="h-3.5 w-3.5 text-emerald-600"
@@ -166,44 +159,6 @@ export function AccountListItem({
         <span className="min-w-0 truncate">{warmupMeta}</span>
       </div>
     </button>
-  );
-}
-
-function RoutingPolicyBadge({
-  policy,
-}: {
-  policy: AccountRoutingPolicy | undefined;
-}) {
-  const { t } = useTranslation();
-  if (policy === "burn_first") {
-    return (
-      <Badge
-        variant="outline"
-        className="shrink-0 gap-1 border-amber-300 bg-amber-50 px-1.5 text-[11px] text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
-      >
-        <Flame className="h-3 w-3" aria-hidden="true" />
-        {t("common.routingPolicies.burnFirst")}
-      </Badge>
-    );
-  }
-  if (policy === "preserve") {
-    return (
-      <Badge
-        variant="outline"
-        className="shrink-0 gap-1 border-sky-300 bg-sky-50 px-1.5 text-[11px] text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
-      >
-        <Shield className="h-3 w-3" aria-hidden="true" />
-        {t("common.routingPolicies.preserve")}
-      </Badge>
-    );
-  }
-  return (
-    <Badge
-      variant="outline"
-      className="shrink-0 px-1.5 text-[11px] text-muted-foreground"
-    >
-      {t("common.routingPolicies.normal")}
-    </Badge>
   );
 }
 

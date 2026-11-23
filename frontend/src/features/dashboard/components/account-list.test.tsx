@@ -21,6 +21,46 @@ describe("AccountList", () => {
     });
   }
 
+  it.each([
+    { policy: "burn_first", planType: "plus", label: "Plus", tooltip: "Burn first", icon: "flame" },
+    { policy: "preserve", planType: "business", label: "Business", tooltip: "Preserve", icon: "shield" },
+  ] as const)("renders the plan name in a $policy badge", ({ policy, planType, label, tooltip, icon }) => {
+    const account = createAccountSummary({ routingPolicy: policy, planType });
+    render(<AccountList accounts={[account]} />);
+
+    const plan = within(screen.getByTestId("account-list-row")).getByText(label);
+    const badge = plan.closest('[data-slot="badge"]');
+    expect(badge).toHaveAttribute("title", tooltip);
+    expect(badge?.querySelector(`svg.lucide-${icon}`)).toBeInTheDocument();
+    expect(screen.queryByText(tooltip)).not.toBeInTheDocument();
+  });
+
+  it.each(["normal", undefined] as const)("keeps the plain plan name for policy %s", (routingPolicy) => {
+    const account = { ...createAccountSummary({ planType: "plus" }), routingPolicy };
+    render(<AccountList accounts={[account]} />);
+
+    const plan = within(screen.getByTestId("account-list-row")).getByText("Plus");
+    expect(plan.closest('[data-slot="badge"]')).toBeNull();
+  });
+
+  it("sorts by plan name independently of policy", async () => {
+    const user = userEvent.setup();
+    render(
+      <AccountList
+        accounts={[
+          createAccountSummary({ accountId: "plus", displayName: "Alpha Account", planType: "plus", routingPolicy: "burn_first" }),
+          createAccountSummary({ accountId: "business", displayName: "Beta Account", planType: "business", routingPolicy: "preserve" }),
+        ]}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Plan" }));
+    expect(rowNames()).toEqual(["Beta Account", "Alpha Account"]);
+
+    await user.click(screen.getByRole("button", { name: "Plan, sorted ascending" }));
+    expect(rowNames()).toEqual(["Alpha Account", "Beta Account"]);
+  });
+
   it("renders a compact list with subscription and purchased credits", () => {
     render(
       <AccountList

@@ -6,6 +6,7 @@ import { Link } from "react-router-dom";
 import { EmptyState } from "@/components/empty-state";
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
+import { RoutingPolicyBadge } from "@/features/accounts/components/routing-policy-badge";
 import type { AccountAction } from "@/features/dashboard/components/account-card";
 import {
   accountSubscriptionCredits,
@@ -405,7 +406,11 @@ export function AccountList({
 	                </p>
               </div>
               <StatusBadge status={status} />
-              <span className="text-xs text-muted-foreground">{formatSlug(account.planType)}</span>
+              {account.routingPolicy === "burn_first" || account.routingPolicy === "preserve" ? (
+                <RoutingPolicyBadge policy={account.routingPolicy} label={formatSlug(account.planType)} />
+              ) : (
+                <span className="text-xs text-muted-foreground">{formatSlug(account.planType)}</span>
+              )}
               <AccountQuotaCells account={account} />
 	              <span className="font-medium tabular-nums">
 	                {formatCreditValue(accountSubscriptionCredits(account))}

@@ -130,6 +130,7 @@ export function createAccountSummary(
 		displayName: "primary@example.com",
 		planType: "plus",
 		routingPolicy: "normal",
+		sequentialDrainPriority: null,
 		status: "active",
 		securityWorkAuthorized: false,
 		usage: {

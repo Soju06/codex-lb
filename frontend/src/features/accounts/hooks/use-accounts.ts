@@ -20,6 +20,7 @@ import {
   updateAccount,
   updateAccountLimitWarmup,
   updateAccountRoutingPolicy,
+  updateAccountSequentialDrainPriority,
 } from "@/features/accounts/api";
 import type {
   AccountRoutingPolicy,
@@ -201,6 +202,29 @@ export function useAccountMutations() {
     },
   });
 
+  const sequentialDrainPriorityMutation = useMutation({
+    mutationFn: ({
+      accountId,
+      sequentialDrainPriority,
+    }: {
+      accountId: string;
+      sequentialDrainPriority: number | null;
+    }) => updateAccountSequentialDrainPriority(accountId, sequentialDrainPriority),
+    onSuccess: (data) => {
+      const message =
+        data.sequentialDrainPriority === null
+          ? t("accounts.toasts.sequentialDrainPriorityCleared")
+          : t("accounts.toasts.sequentialDrainPrioritySet", {
+              label: data.sequentialDrainPriority,
+            });
+      toast.success(message);
+      void invalidateAccountRelatedQueries(queryClient);
+    },
+    onError: (error: Error) => {
+      toast.error(error.message || t("accounts.toasts.sequentialDrainPriorityUpdateFailed"));
+    },
+  });
+
   const exportAuthMutation = useMutation({
     mutationFn: exportAccountAuth,
     onSuccess: () => {
@@ -253,6 +277,7 @@ export function useAccountMutations() {
     exportAuthMutation,
     limitWarmupMutation,
     routingPolicyMutation,
+    sequentialDrainPriorityMutation,
     updateMutation,
     resetCreditConsumeMutation,
   };

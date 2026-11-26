@@ -39,6 +39,8 @@ from app.modules.accounts.schemas import (
     AccountReactivateResponse,
     AccountRoutingPolicyUpdateRequest,
     AccountRoutingPolicyUpdateResponse,
+    AccountSequentialDrainPriorityUpdateRequest,
+    AccountSequentialDrainPriorityUpdateResponse,
     AccountsResponse,
     AccountTrendsResponse,
     AccountUpdateRequest,
@@ -403,6 +405,27 @@ async def update_account_routing_policy(
     if not success:
         raise DashboardNotFoundError("Account not found", code="account_not_found")
     return AccountRoutingPolicyUpdateResponse(account_id=account_id, routing_policy=payload.routing_policy)
+
+
+@router.put(
+    "/{account_id}/sequential-drain-priority",
+    response_model=AccountSequentialDrainPriorityUpdateResponse,
+)
+async def update_account_sequential_drain_priority(
+    account_id: str,
+    payload: AccountSequentialDrainPriorityUpdateRequest,
+    _write_access=Depends(require_dashboard_permission(Permission.ACCOUNTS_WRITE)),
+    context: AccountsContext = Depends(get_accounts_context),
+) -> AccountSequentialDrainPriorityUpdateResponse:
+    success = await context.service.set_sequential_drain_priority(
+        account_id, payload.sequential_drain_priority
+    )
+    if not success:
+        raise DashboardNotFoundError("Account not found", code="account_not_found")
+    return AccountSequentialDrainPriorityUpdateResponse(
+        account_id=account_id,
+        sequential_drain_priority=payload.sequential_drain_priority,
+    )
 
 
 @router.delete("/{account_id}", response_model=AccountDeleteResponse)

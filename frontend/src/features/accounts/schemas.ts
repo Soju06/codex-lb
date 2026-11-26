@@ -76,6 +76,7 @@ export const AccountSummarySchema = z.object({
   seatType: z.string().nullable().optional(),
   planType: z.string(),
   routingPolicy: z.enum(["normal", "burn_first", "preserve"]).optional(),
+  sequentialDrainPriority: z.number().int().nullable().optional(),
   status: z.string(),
   securityWorkAuthorized: z.boolean().optional(),
   usage: AccountUsageSchema.nullable().optional(),
@@ -261,6 +262,15 @@ export const AccountRoutingPolicyUpdateRequestSchema = z.object({
 export const AccountRoutingPolicyUpdateResponseSchema = z.object({
   accountId: z.string(),
   routingPolicy: AccountRoutingPolicySchema,
+});
+
+export const AccountSequentialDrainPriorityUpdateRequestSchema = z.object({
+  sequentialDrainPriority: z.number().int().nullable(),
+});
+
+export const AccountSequentialDrainPriorityUpdateResponseSchema = z.object({
+  accountId: z.string(),
+  sequentialDrainPriority: z.number().int().nullable(),
 });
 
 export const AccountUpdateRequestSchema = z.object({

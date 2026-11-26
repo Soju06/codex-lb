@@ -45,6 +45,10 @@ export type AccountDetailProps = {
     accountId: string,
     routingPolicy: AccountRoutingPolicy,
   ) => void;
+  onSequentialDrainPriorityChange: (
+    accountId: string,
+    sequentialDrainPriority: number | null,
+  ) => void;
   onSecurityWorkAuthorizedChange: (accountId: string, enabled: boolean) => void;
   upstreamProxyAdmin?: UpstreamProxyAdmin | null;
   onProxyBindingSave?: (accountId: string, payload: AccountProxyBindingRequest) => Promise<unknown>;
@@ -71,6 +75,7 @@ export function AccountDetail({
   showResetCreditExpiryBadge = true,
   onLimitWarmupChange,
   onRoutingPolicyChange,
+  onSequentialDrainPriorityChange,
   onSecurityWorkAuthorizedChange,
   upstreamProxyAdmin = null,
   onProxyBindingSave,
@@ -173,6 +178,9 @@ export function AccountDetail({
       />
       <AccountTokenInfo account={account} />
       <AccountActions
+        // Keyed by account so the priority draft resets when the operator
+        // selects a different account instead of showing the previous one.
+        key={account.accountId}
         account={account}
         busy={busy}
         readOnly={readOnly}
@@ -186,6 +194,7 @@ export function AccountDetail({
         showResetCreditExpiryBadge={showResetCreditExpiryBadge}
         onLimitWarmupChange={onLimitWarmupChange}
         onRoutingPolicyChange={onRoutingPolicyChange}
+        onSequentialDrainPriorityChange={onSequentialDrainPriorityChange}
         onSecurityWorkAuthorizedChange={onSecurityWorkAuthorizedChange}
       />
     </div>

@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   AccountAuthExportResponseSchema,
   AccountProbeResponseSchema,
+  AccountSequentialDrainPriorityUpdateRequestSchema,
+  AccountSequentialDrainPriorityUpdateResponseSchema,
   AccountSummarySchema,
   ConsumeRateLimitResetCreditResponseSchema,
   ImportStateSchema,
@@ -71,6 +73,73 @@ describe("AccountSummarySchema", () => {
     });
 
     expect(parsed.routingPolicy).toBe("preserve");
+  });
+
+  it("parses the sequential drain priority when set, null, or omitted", () => {
+    const base = {
+      accountId: "acc-1",
+      email: "user@example.com",
+      displayName: "User",
+      planType: "pro",
+      status: "active",
+    };
+
+    expect(
+      AccountSummarySchema.parse({ ...base, sequentialDrainPriority: 12 }).sequentialDrainPriority,
+    ).toBe(12);
+    expect(
+      AccountSummarySchema.parse({ ...base, sequentialDrainPriority: null }).sequentialDrainPriority,
+    ).toBeNull();
+    expect(AccountSummarySchema.parse(base).sequentialDrainPriority).toBeUndefined();
+  });
+
+  it("rejects a non-integer sequential drain priority", () => {
+    const result = AccountSummarySchema.safeParse({
+      accountId: "acc-1",
+      email: "user@example.com",
+      displayName: "User",
+      planType: "pro",
+      status: "active",
+      sequentialDrainPriority: 1.5,
+    });
+
+    expect(result.success).toBe(false);
+  });
+});
+
+describe("AccountSequentialDrainPriorityUpdateRequestSchema", () => {
+  it("accepts an integer or null", () => {
+    expect(
+      AccountSequentialDrainPriorityUpdateRequestSchema.parse({ sequentialDrainPriority: 10 }),
+    ).toEqual({ sequentialDrainPriority: 10 });
+    expect(
+      AccountSequentialDrainPriorityUpdateRequestSchema.parse({ sequentialDrainPriority: null }),
+    ).toEqual({ sequentialDrainPriority: null });
+  });
+
+  it("rejects non-integer values", () => {
+    expect(
+      AccountSequentialDrainPriorityUpdateRequestSchema.safeParse({
+        sequentialDrainPriority: 1.5,
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe("AccountSequentialDrainPriorityUpdateResponseSchema", () => {
+  it("parses set and cleared responses", () => {
+    expect(
+      AccountSequentialDrainPriorityUpdateResponseSchema.parse({
+        accountId: "acc-1",
+        sequentialDrainPriority: 10,
+      }),
+    ).toEqual({ accountId: "acc-1", sequentialDrainPriority: 10 });
+    expect(
+      AccountSequentialDrainPriorityUpdateResponseSchema.parse({
+        accountId: "acc-1",
+        sequentialDrainPriority: null,
+      }),
+    ).toEqual({ accountId: "acc-1", sequentialDrainPriority: null });
   });
 });
 

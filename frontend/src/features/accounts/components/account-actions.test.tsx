@@ -27,6 +27,7 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={vi.fn()}
       />,
     );
 
@@ -52,6 +53,7 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={onRoutingPolicyChange}
+        onSequentialDrainPriorityChange={vi.fn()}
       />,
     );
 
@@ -79,6 +81,7 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={vi.fn()}
       />,
     );
 
@@ -112,6 +115,7 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={vi.fn()}
       />,
     );
 
@@ -140,6 +144,7 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={vi.fn()}
       />,
     );
 
@@ -172,6 +177,7 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={vi.fn()}
       />,
     );
 
@@ -202,6 +208,7 @@ describe("AccountActions", () => {
           onSecurityWorkAuthorizedChange={vi.fn()}
           onLimitWarmupChange={vi.fn()}
           onRoutingPolicyChange={vi.fn()}
+          onSequentialDrainPriorityChange={vi.fn()}
         />,
       );
 
@@ -234,6 +241,7 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={vi.fn()}
       />,
     );
 
@@ -267,6 +275,7 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={vi.fn()}
       />,
     );
 
@@ -299,6 +308,7 @@ describe("AccountActions", () => {
           onSecurityWorkAuthorizedChange={vi.fn()}
           onLimitWarmupChange={vi.fn()}
           onRoutingPolicyChange={vi.fn()}
+          onSequentialDrainPriorityChange={vi.fn()}
         />,
       );
 
@@ -334,6 +344,7 @@ describe("AccountActions", () => {
           onSecurityWorkAuthorizedChange={vi.fn()}
           onLimitWarmupChange={vi.fn()}
           onRoutingPolicyChange={vi.fn()}
+          onSequentialDrainPriorityChange={vi.fn()}
         />,
       );
 
@@ -364,9 +375,232 @@ describe("AccountActions", () => {
         onSecurityWorkAuthorizedChange={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={vi.fn()}
       />,
     );
 
     expect(screen.queryByRole("button", { name: /Reset \(/ })).not.toBeInTheDocument();
+  });
+
+  it("renders the stored sequential drain priority", () => {
+    const account = createAccountSummary({ sequentialDrainPriority: 7 });
+
+    render(
+      <AccountActions
+        account={account}
+        busy={false}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onProbe={vi.fn()}
+        onDelete={vi.fn()}
+        onReauth={vi.fn()}
+        onExportAuth={vi.fn()}
+        onResetCredit={vi.fn()}
+        onSecurityWorkAuthorizedChange={vi.fn()}
+        onLimitWarmupChange={vi.fn()}
+        onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Sequential drain priority")).toBeInTheDocument();
+    expect(
+      screen.getByRole("spinbutton", { name: "Sequential drain priority" }),
+    ).toHaveValue(7);
+  });
+
+  it("commits an edited sequential drain priority on blur", async () => {
+    const user = userEvent.setup();
+    const onSequentialDrainPriorityChange = vi.fn();
+    const account = createAccountSummary({ sequentialDrainPriority: 7 });
+
+    render(
+      <AccountActions
+        account={account}
+        busy={false}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onProbe={vi.fn()}
+        onDelete={vi.fn()}
+        onReauth={vi.fn()}
+        onExportAuth={vi.fn()}
+        onResetCredit={vi.fn()}
+        onSecurityWorkAuthorizedChange={vi.fn()}
+        onLimitWarmupChange={vi.fn()}
+        onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={onSequentialDrainPriorityChange}
+      />,
+    );
+
+    const input = screen.getByRole("spinbutton", { name: "Sequential drain priority" });
+    await user.clear(input);
+    await user.type(input, "12");
+    await user.tab();
+
+    expect(onSequentialDrainPriorityChange).toHaveBeenCalledTimes(1);
+    expect(onSequentialDrainPriorityChange).toHaveBeenCalledWith(account.accountId, 12);
+  });
+
+  it("commits the sequential drain priority on Enter instead of on every keystroke", async () => {
+    const user = userEvent.setup();
+    const onSequentialDrainPriorityChange = vi.fn();
+    const account = createAccountSummary({ sequentialDrainPriority: 7 });
+
+    render(
+      <AccountActions
+        account={account}
+        busy={false}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onProbe={vi.fn()}
+        onDelete={vi.fn()}
+        onReauth={vi.fn()}
+        onExportAuth={vi.fn()}
+        onResetCredit={vi.fn()}
+        onSecurityWorkAuthorizedChange={vi.fn()}
+        onLimitWarmupChange={vi.fn()}
+        onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={onSequentialDrainPriorityChange}
+      />,
+    );
+
+    const input = screen.getByRole("spinbutton", { name: "Sequential drain priority" });
+    await user.clear(input);
+    await user.type(input, "3{Enter}");
+
+    expect(onSequentialDrainPriorityChange).toHaveBeenCalledTimes(1);
+    expect(onSequentialDrainPriorityChange).toHaveBeenCalledWith(account.accountId, 3);
+  });
+
+  it("clears the sequential drain priority when the input is emptied", async () => {
+    const user = userEvent.setup();
+    const onSequentialDrainPriorityChange = vi.fn();
+    const account = createAccountSummary({ sequentialDrainPriority: 7 });
+
+    render(
+      <AccountActions
+        account={account}
+        busy={false}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onProbe={vi.fn()}
+        onDelete={vi.fn()}
+        onReauth={vi.fn()}
+        onExportAuth={vi.fn()}
+        onResetCredit={vi.fn()}
+        onSecurityWorkAuthorizedChange={vi.fn()}
+        onLimitWarmupChange={vi.fn()}
+        onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={onSequentialDrainPriorityChange}
+      />,
+    );
+
+    const input = screen.getByRole("spinbutton", { name: "Sequential drain priority" });
+    await user.clear(input);
+    await user.tab();
+
+    expect(onSequentialDrainPriorityChange).toHaveBeenCalledWith(account.accountId, null);
+  });
+
+  it("does not write the sequential drain priority when the value is untouched", async () => {
+    const user = userEvent.setup();
+    const onSequentialDrainPriorityChange = vi.fn();
+    const account = createAccountSummary({ sequentialDrainPriority: 7 });
+
+    render(
+      <AccountActions
+        account={account}
+        busy={false}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onProbe={vi.fn()}
+        onDelete={vi.fn()}
+        onReauth={vi.fn()}
+        onExportAuth={vi.fn()}
+        onResetCredit={vi.fn()}
+        onSecurityWorkAuthorizedChange={vi.fn()}
+        onLimitWarmupChange={vi.fn()}
+        onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={onSequentialDrainPriorityChange}
+      />,
+    );
+
+    const input = screen.getByRole("spinbutton", { name: "Sequential drain priority" });
+    await user.click(input);
+    await user.tab();
+
+    expect(onSequentialDrainPriorityChange).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { draft: "1.5", reason: "non-integer" },
+    { draft: "9999999999", reason: "out-of-int32-range" },
+  ])("refuses a $reason sequential drain priority without committing", async ({ draft }) => {
+    const user = userEvent.setup();
+    const onSequentialDrainPriorityChange = vi.fn();
+    const account = createAccountSummary({ sequentialDrainPriority: 7 });
+
+    render(
+      <AccountActions
+        account={account}
+        busy={false}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onProbe={vi.fn()}
+        onDelete={vi.fn()}
+        onReauth={vi.fn()}
+        onExportAuth={vi.fn()}
+        onResetCredit={vi.fn()}
+        onSecurityWorkAuthorizedChange={vi.fn()}
+        onLimitWarmupChange={vi.fn()}
+        onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={onSequentialDrainPriorityChange}
+      />,
+    );
+
+    const input = screen.getByRole("spinbutton", { name: "Sequential drain priority" });
+    await user.clear(input);
+    await user.type(input, draft);
+    await user.tab();
+
+    expect(onSequentialDrainPriorityChange).not.toHaveBeenCalled();
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(
+      screen.getByText(
+        "Enter an integer from -2147483648 to 2147483647, or leave the field empty to clear the priority.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("disables the sequential drain priority input while busy", async () => {
+    const user = userEvent.setup();
+    const onSequentialDrainPriorityChange = vi.fn();
+    const account = createAccountSummary({ sequentialDrainPriority: 7 });
+
+    render(
+      <AccountActions
+        account={account}
+        busy
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onProbe={vi.fn()}
+        onDelete={vi.fn()}
+        onReauth={vi.fn()}
+        onExportAuth={vi.fn()}
+        onResetCredit={vi.fn()}
+        onSecurityWorkAuthorizedChange={vi.fn()}
+        onLimitWarmupChange={vi.fn()}
+        onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={onSequentialDrainPriorityChange}
+      />,
+    );
+
+    const input = screen.getByRole("spinbutton", { name: "Sequential drain priority" });
+    expect(input).toBeDisabled();
+
+    await user.click(input);
+    await user.tab();
+
+    expect(onSequentialDrainPriorityChange).not.toHaveBeenCalled();
   });
 });

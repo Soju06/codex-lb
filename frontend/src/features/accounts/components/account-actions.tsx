@@ -1,6 +1,7 @@
 import {
   Activity,
   Download,
+  ListOrdered,
   Pause,
   Play,
   RefreshCw,
@@ -10,9 +11,11 @@ import {
   Trash2,
   Zap,
 } from "lucide-react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -46,7 +49,35 @@ export type AccountActionsProps = {
     accountId: string,
     routingPolicy: AccountRoutingPolicy,
   ) => void;
+  onSequentialDrainPriorityChange: (
+    accountId: string,
+    sequentialDrainPriority: number | null,
+  ) => void;
 };
+
+// The backend stores the priority as a 32-bit integer, so anything wider is
+// refused before it can reach the PUT endpoint.
+const INT32_MIN = -2_147_483_648;
+const INT32_MAX = 2_147_483_647;
+
+/**
+ * Draft text -> priority. `null` means clear (empty input); `undefined` means
+ * the text is not an integer inside the int32 range and must not be submitted.
+ */
+function parseSequentialDrainPriorityDraft(raw: string): number | null | undefined {
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return null;
+  }
+  if (!/^-?\d+$/.test(trimmed)) {
+    return undefined;
+  }
+  const parsed = Number(trimmed);
+  if (parsed < INT32_MIN || parsed > INT32_MAX) {
+    return undefined;
+  }
+  return parsed;
+}
 
 export function AccountActions({
   account,
@@ -63,8 +94,31 @@ export function AccountActions({
   onSecurityWorkAuthorizedChange,
   onLimitWarmupChange,
   onRoutingPolicyChange,
+  onSequentialDrainPriorityChange,
 }: AccountActionsProps) {
   const { t } = useTranslation();
+  const [priorityDraft, setPriorityDraft] = useState(() =>
+    account.sequentialDrainPriority === null || account.sequentialDrainPriority === undefined
+      ? ""
+      : String(account.sequentialDrainPriority),
+  );
+  const [priorityError, setPriorityError] = useState<string | null>(null);
+  const priorityInputId = `sequential-drain-priority-${account.accountId}`;
+  const priorityErrorId = `${priorityInputId}-error`;
+
+  const handleSequentialDrainPriorityCommit = () => {
+    const parsed = parseSequentialDrainPriorityDraft(priorityDraft);
+    if (parsed === undefined) {
+      setPriorityError(t("accounts.actions.sequentialDrainPriorityInvalid"));
+      return;
+    }
+    setPriorityError(null);
+    // Blur without an edit is not a change: an untouched field must not write.
+    if (parsed === (account.sequentialDrainPriority ?? null)) {
+      return;
+    }
+    onSequentialDrainPriorityChange(account.accountId, parsed);
+  };
   // Credential export is its own permission (`accounts:export`), not part of account writes.
   const canExport = usePermission("accounts:export");
   const showOperatorRecoveryAction =
@@ -89,35 +143,77 @@ export function AccountActions({
   return (
     <div className="space-y-3 border-t pt-4">
       {!showOperatorRecoveryAction ? (
-        <div className="flex flex-col gap-2 rounded-md border bg-muted/30 p-3 sm:flex-row sm:items-center sm:gap-3">
-          <div className="flex min-w-0 items-center gap-2 text-sm font-medium sm:min-w-36">
-            <Route className="h-4 w-4 text-muted-foreground" />
-            {t("accounts.actions.routingPolicy")}
-          </div>
-          <Select
-            value={account.routingPolicy ?? "normal"}
-            onValueChange={(value) =>
-              onRoutingPolicyChange(
-                account.accountId,
-                value as AccountRoutingPolicy,
-              )
-            }
-            disabled={busy || readOnly}
-          >
-            <SelectTrigger
-              aria-label={t("accounts.actions.routingPolicy")}
-              size="sm"
-              className="h-8 w-full min-w-0 text-xs sm:min-w-32 sm:flex-1"
+        <>
+          <div className="flex flex-col gap-2 rounded-md border bg-muted/30 p-3 sm:flex-row sm:items-center sm:gap-3">
+            <div className="flex min-w-0 items-center gap-2 text-sm font-medium sm:min-w-36">
+              <Route className="h-4 w-4 text-muted-foreground" />
+              {t("accounts.actions.routingPolicy")}
+            </div>
+            <Select
+              value={account.routingPolicy ?? "normal"}
+              onValueChange={(value) =>
+                onRoutingPolicyChange(
+                  account.accountId,
+                  value as AccountRoutingPolicy,
+                )
+              }
+              disabled={busy || readOnly}
             >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="burn_first">{t("common.routingPolicies.burnFirst")}</SelectItem>
-              <SelectItem value="normal">{t("common.routingPolicies.normal")}</SelectItem>
-              <SelectItem value="preserve">{t("common.routingPolicies.preserve")}</SelectItem>
-            </SelectContent>
-          </Select>
-        </div>
+              <SelectTrigger
+                aria-label={t("accounts.actions.routingPolicy")}
+                size="sm"
+                className="h-8 w-full min-w-0 text-xs sm:min-w-32 sm:flex-1"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="burn_first">{t("common.routingPolicies.burnFirst")}</SelectItem>
+                <SelectItem value="normal">{t("common.routingPolicies.normal")}</SelectItem>
+                <SelectItem value="preserve">{t("common.routingPolicies.preserve")}</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="flex flex-col gap-2 rounded-md border bg-muted/30 p-3 sm:flex-row sm:items-center sm:gap-3">
+            <div className="flex min-w-0 items-center gap-2 text-sm font-medium sm:min-w-36">
+              <ListOrdered className="h-4 w-4 text-muted-foreground" />
+              {t("accounts.actions.sequentialDrainPriority")}
+            </div>
+            <div className="min-w-0 flex-1 space-y-1">
+              <Input
+                id={priorityInputId}
+                aria-label={t("accounts.actions.sequentialDrainPriority")}
+                aria-invalid={priorityError ? true : undefined}
+                aria-describedby={priorityError ? priorityErrorId : undefined}
+                className="h-8 text-xs"
+                type="number"
+                inputMode="numeric"
+                step={1}
+                value={priorityDraft}
+                disabled={busy || readOnly}
+                onChange={(event) => {
+                  setPriorityDraft(event.target.value);
+                  setPriorityError(null);
+                }}
+                onBlur={handleSequentialDrainPriorityCommit}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    handleSequentialDrainPriorityCommit();
+                  }
+                }}
+              />
+              <p className="text-xs text-muted-foreground">
+                {t("accounts.actions.sequentialDrainPriorityHelp")}
+              </p>
+              {priorityError ? (
+                <p id={priorityErrorId} className="text-xs text-destructive">
+                  {priorityError}
+                </p>
+              ) : null}
+            </div>
+          </div>
+        </>
       ) : null}
 
       <label

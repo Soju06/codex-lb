@@ -654,6 +654,12 @@ class AccountsService:
             get_account_selection_cache().invalidate()
         return result
 
+    async def set_sequential_drain_priority(self, account_id: str, priority: int | None) -> bool:
+        result = await self._repo.update_sequential_drain_priority(account_id, priority)
+        if result:
+            get_account_selection_cache().invalidate()
+        return result
+
     async def delete_account(self, account_id: str, *, delete_history: bool = False) -> bool:
         # Fast path: stamp the pending-deletion marker (terminal status, hidden
         # from listings, sticky/bridge cleanup) and return in milliseconds; the

@@ -12,6 +12,8 @@ import {
   AccountsResponseSchema,
   AccountRoutingPolicyUpdateRequestSchema,
   AccountRoutingPolicyUpdateResponseSchema,
+  AccountSequentialDrainPriorityUpdateRequestSchema,
+  AccountSequentialDrainPriorityUpdateResponseSchema,
   AccountUsageResetConsumeRequestSchema,
   AccountUsageResetConsumeResponseSchema,
   AccountUsageResetCreditsResponseSchema,
@@ -98,6 +100,20 @@ export function updateAccountRoutingPolicy(
   return put(
     `${ACCOUNTS_BASE_PATH}/${encodeURIComponent(accountId)}/routing-policy`,
     AccountRoutingPolicyUpdateResponseSchema,
+    { body: payload },
+  );
+}
+
+export function updateAccountSequentialDrainPriority(
+  accountId: string,
+  sequentialDrainPriority: number | null,
+) {
+  const payload = AccountSequentialDrainPriorityUpdateRequestSchema.parse({
+    sequentialDrainPriority,
+  });
+  return put(
+    `${ACCOUNTS_BASE_PATH}/${encodeURIComponent(accountId)}/sequential-drain-priority`,
+    AccountSequentialDrainPriorityUpdateResponseSchema,
     { body: payload },
   );
 }

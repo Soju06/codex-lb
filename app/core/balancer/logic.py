@@ -146,6 +146,8 @@ class AccountState:
     inflight_streams: int = 0
     leased_tokens: float = 0.0
     routing_policy: str = ROUTING_POLICY_NORMAL
+    # Explicit order for sequential_drain only; None = unset (capacity order).
+    sequential_drain_priority: int | None = None
     ignore_standard_quota: bool = False
     # Multiplier applied to this candidate's draw weight by the weighted
     # strategies (``capacity_weighted``, ``relative_availability``); ``1.0`` is
@@ -1217,8 +1219,12 @@ def _configured_capacity_credits(state: AccountState) -> float:
     return _fallback_secondary_capacity_credits(state.plan_type)
 
 
-def _sequential_drain_sort_key(state: AccountState) -> tuple[float, str, str]:
+def _sequential_drain_sort_key(state: AccountState) -> tuple[float, float, str, str]:
+    # Explicit priorities drain first (ascending); unset (+inf) keeps the
+    # historical capacity-ascending order behind every explicit priority.
+    priority = state.sequential_drain_priority if state.sequential_drain_priority is not None else math.inf
     return (
+        float(priority),
         _configured_capacity_credits(state),
         _stable_tie_breaker(state.account_id),
         state.account_id,

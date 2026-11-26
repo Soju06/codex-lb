@@ -1247,6 +1247,89 @@ def test_select_account_sequential_drain_stable_with_equal_capacity_accounts():
     assert first.account.account_id == second.account.account_id
 
 
+def test_select_account_sequential_drain_priority_overrides_capacity_order():
+    states = [
+        AccountState(
+            "pro", AccountStatus.ACTIVE, used_percent=0.0, secondary_used_percent=0.0, capacity_credits=50_400.0,
+            sequential_drain_priority=1,
+        ),
+        AccountState(
+            "plus", AccountStatus.ACTIVE, used_percent=0.0, secondary_used_percent=0.0, capacity_credits=7_560.0
+        ),
+        AccountState(
+            "free", AccountStatus.ACTIVE, used_percent=0.0, secondary_used_percent=0.0, capacity_credits=1_134.0
+        ),
+    ]
+    result = select_account(states, routing_strategy="sequential_drain")
+    assert result.account is not None
+    assert result.account.account_id == "pro"
+
+
+def test_select_account_sequential_drain_priority_ascending_lower_number_first():
+    states = [
+        AccountState(
+            "second", AccountStatus.ACTIVE, used_percent=0.0, secondary_used_percent=0.0,
+            capacity_credits=1_134.0, sequential_drain_priority=2,
+        ),
+        AccountState(
+            "first", AccountStatus.ACTIVE, used_percent=0.0, secondary_used_percent=0.0,
+            capacity_credits=50_400.0, sequential_drain_priority=1,
+        ),
+    ]
+    result = select_account(states, routing_strategy="sequential_drain")
+    assert result.account is not None
+    assert result.account.account_id == "first"
+
+
+def test_select_account_sequential_drain_unset_priority_keeps_capacity_order():
+    states = [
+        AccountState(
+            "pinned", AccountStatus.ACTIVE, used_percent=0.0, secondary_used_percent=0.0,
+            capacity_credits=50_400.0, sequential_drain_priority=7,
+        ),
+        AccountState(
+            "free", AccountStatus.ACTIVE, used_percent=0.0, secondary_used_percent=0.0, capacity_credits=1_134.0
+        ),
+        AccountState(
+            "plus", AccountStatus.ACTIVE, used_percent=0.0, secondary_used_percent=0.0, capacity_credits=7_560.0
+        ),
+    ]
+    # pinned drains first despite the largest capacity; once it is quota-
+    # exhausted the rest keep the capacity ordering (free before plus).
+    first = select_account(states, routing_strategy="sequential_drain")
+    assert first.account is not None
+    assert first.account.account_id == "pinned"
+    exhausted = [AccountState(
+        "pinned", AccountStatus.QUOTA_EXCEEDED, used_percent=100.0, secondary_used_percent=100.0,
+        capacity_credits=50_400.0, sequential_drain_priority=7,
+    )]
+    second = select_account(exhausted + states[1:], routing_strategy="sequential_drain")
+    assert second.account is not None
+    assert second.account.account_id == "free"
+
+
+def test_select_account_sequential_drain_priority_ignores_other_strategies():
+    now = 1_700_000_000.0
+    states = [
+        AccountState(
+            "pinned", AccountStatus.ACTIVE, used_percent=0.0, secondary_used_percent=0.0,
+            capacity_credits=50_400.0, sequential_drain_priority=1,
+            reset_at=int(now + 300), secondary_reset_at=int(now + 5 * 24 * 3600),
+        ),
+        AccountState(
+            "free", AccountStatus.ACTIVE, used_percent=0.0, secondary_used_percent=0.0,
+            capacity_credits=1_134.0,
+            reset_at=int(now + 300), secondary_reset_at=int(now + 1 * 24 * 3600),
+        ),
+    ]
+    # reset_drain must not be reordered by the sequential-drain priority:
+    # the near-reset account wins despite the other account holding priority 1.
+    now = 1_700_000_000.0
+    result = select_account(states, now=now, routing_strategy="reset_drain")
+    assert result.account is not None
+    assert result.account.account_id == "free"
+
+
 def test_select_account_reset_drain_prefers_nearest_weekly_reset_with_remaining_quota():
     now = 1_700_000_000.0
     states = [

@@ -1945,6 +1945,9 @@ class LoadBalancer:
     def _state_for(self, account: Account) -> AccountState:
         runtime = self._runtime.setdefault(account.id, RuntimeState())
         routing_policy = _normalize_account_routing_policy(getattr(account, "routing_policy", None))
+        sequential_drain_priority = _normalize_sequential_drain_priority(
+            getattr(account, "sequential_drain_priority", None)
+        )
         return AccountState(
             account_id=account.id,
             status=account.status,
@@ -1962,6 +1965,7 @@ class LoadBalancer:
             plan_type=account.plan_type,
             capacity_credits=usage_core.capacity_for_plan(account.plan_type, "secondary"),
             routing_policy=routing_policy,
+            sequential_drain_priority=sequential_drain_priority,
             ignore_standard_quota=False,
         )
 
@@ -2226,6 +2230,14 @@ def _normalize_account_routing_policy(value: str | None) -> str:
     return _ROUTING_POLICY_NORMAL
 
 
+def _normalize_sequential_drain_priority(value: object | None) -> int | None:
+    # NULL (unset) keeps the historical capacity ordering; non-integer junk
+    # (legacy rows, defensive reads) is treated as unset rather than fatal.
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 async def _load_dashboard_additional_quota_routing_overrides() -> dict[str, str]:
     dashboard_settings = await get_settings_cache().get()
     return _parse_additional_quota_routing_policies(dashboard_settings.additional_quota_routing_policies_json)
@@ -2277,6 +2289,9 @@ def _state_from_account(
     now = REAL_CLOCK.time() if now is None else now
     tunables = routing_tunables or effective_routing_tunables()
     routing_policy = _normalize_account_routing_policy(getattr(account, "routing_policy", None))
+    sequential_drain_priority = _normalize_sequential_drain_priority(
+        getattr(account, "sequential_drain_priority", None)
+    )
     normalized_usage = _normalize_usage_inputs(
         account=account,
         primary_entry=primary_entry,
@@ -2591,6 +2606,7 @@ def _state_from_account(
         inflight_streams=runtime.inflight_streams,
         leased_tokens=runtime.leased_tokens,
         routing_policy=routing_policy,
+        sequential_drain_priority=sequential_drain_priority,
         selection_weight_multiplier=error_rate_weight_multiplier(
             runtime, now, policy=ErrorRateWeightingPolicy(enabled=tunables.error_rate_weighting_enabled)
         ),

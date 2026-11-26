@@ -587,6 +587,84 @@ async def test_update_account_limit_warmup_opt_in(async_client):
 
 
 @pytest.mark.asyncio
+async def test_set_and_clear_account_sequential_drain_priority(async_client):
+    email = "drain-priority@example.com"
+    raw_account_id = "acc_drain_priority"
+    payload = {
+        "email": email,
+        "chatgpt_account_id": raw_account_id,
+        "https://api.openai.com/auth": {"chatgpt_plan_type": "plus"},
+    }
+    auth_json = {
+        "tokens": {
+            "idToken": _encode_jwt(payload),
+            "accessToken": "access",
+            "refreshToken": "refresh",
+            "accountId": raw_account_id,
+        },
+    }
+
+    expected_account_id = generate_unique_account_id(raw_account_id, email)
+    files = {"auth_json": ("auth.json", json.dumps(auth_json), "application/json")}
+    response = await async_client.post("/api/accounts/import", files=files)
+    assert response.status_code == 200
+
+    update = await async_client.put(
+        f"/api/accounts/{expected_account_id}/sequential-drain-priority",
+        json={"sequentialDrainPriority": 3},
+    )
+    assert update.status_code == 200
+    assert update.json() == {"accountId": expected_account_id, "sequentialDrainPriority": 3}
+
+    accounts = await async_client.get("/api/accounts")
+    assert accounts.status_code == 200
+    data = accounts.json()["accounts"]
+    matched = next((account for account in data if account["accountId"] == expected_account_id), None)
+    assert matched is not None
+    assert matched["sequentialDrainPriority"] == 3
+
+    clear = await async_client.put(
+        f"/api/accounts/{expected_account_id}/sequential-drain-priority",
+        json={"sequentialDrainPriority": None},
+    )
+    assert clear.status_code == 200
+    assert clear.json() == {"accountId": expected_account_id, "sequentialDrainPriority": None}
+
+    accounts = await async_client.get("/api/accounts")
+    matched = next(
+        (account for account in accounts.json()["accounts"] if account["accountId"] == expected_account_id), None
+    )
+    assert matched is not None
+    assert matched["sequentialDrainPriority"] is None
+
+
+@pytest.mark.asyncio
+async def test_update_account_sequential_drain_priority_missing_account_returns_404(async_client):
+    response = await async_client.put(
+        "/api/accounts/missing/sequential-drain-priority",
+        json={"sequentialDrainPriority": 1},
+    )
+    assert response.status_code == 404
+    payload = response.json()
+    assert payload["error"]["code"] == "account_not_found"
+
+
+@pytest.mark.asyncio
+async def test_update_account_sequential_drain_priority_rejects_non_integer(async_client):
+    fractional = await async_client.put(
+        "/api/accounts/missing/sequential-drain-priority",
+        json={"sequentialDrainPriority": 1.5},
+    )
+    assert fractional.status_code == 422
+
+    boolean = await async_client.put(
+        "/api/accounts/missing/sequential-drain-priority",
+        json={"sequentialDrainPriority": True},
+    )
+    assert boolean.status_code == 422
+
+
+@pytest.mark.asyncio
 async def test_delete_missing_account_returns_404(async_client):
     response = await async_client.delete("/api/accounts/missing")
     assert response.status_code == 404

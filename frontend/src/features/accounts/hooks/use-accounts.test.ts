@@ -32,6 +32,18 @@ describe("useAccounts", () => {
     const queryClient = createTestQueryClient();
     const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
     let usageResetBody: unknown;
+    const sequentialDrainPriorityBodies: unknown[] = [];
+    server.use(
+      http.put("/api/accounts/:accountId/sequential-drain-priority", async ({ params, request }) => {
+        const accountId = String(params.accountId);
+        const body = (await request.json()) as { sequentialDrainPriority: number | null };
+        sequentialDrainPriorityBodies.push(body);
+        return HttpResponse.json({
+          accountId,
+          sequentialDrainPriority: body.sequentialDrainPriority,
+        });
+      }),
+    );
     server.use(
       http.post("/api/accounts/:accountId/usage-reset-credits/consume", async ({ params, request }) => {
         const accountId = String(params.accountId);
@@ -75,6 +87,21 @@ describe("useAccounts", () => {
       routingPolicy: "preserve",
     });
     expect(routingPolicyResult.routingPolicy).toBe("preserve");
+
+    const priorityResult = await result.current.sequentialDrainPriorityMutation.mutateAsync({
+      accountId: firstAccountId as string,
+      sequentialDrainPriority: 5,
+    });
+    expect(priorityResult.sequentialDrainPriority).toBe(5);
+    const clearedPriorityResult = await result.current.sequentialDrainPriorityMutation.mutateAsync({
+      accountId: firstAccountId as string,
+      sequentialDrainPriority: null,
+    });
+    expect(clearedPriorityResult.sequentialDrainPriority).toBeNull();
+    expect(sequentialDrainPriorityBodies).toEqual([
+      { sequentialDrainPriority: 5 },
+      { sequentialDrainPriority: null },
+    ]);
 
     const imported = await result.current.importMutation.mutateAsync(
       new File(["{}"], "auth.json", { type: "application/json" }),

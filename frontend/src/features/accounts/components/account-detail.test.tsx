@@ -33,6 +33,7 @@ describe("AccountDetail", () => {
         onResetCredit={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={onRoutingPolicyChange}
+        onSequentialDrainPriorityChange={vi.fn()}
         onSecurityWorkAuthorizedChange={vi.fn()}
       />,
     );
@@ -41,6 +42,44 @@ describe("AccountDetail", () => {
     await user.click(await screen.findByRole("option", { name: "Preserve" }));
 
     expect(onRoutingPolicyChange).toHaveBeenCalledWith(account.accountId, "preserve");
+  });
+
+  it("lets operators set and clear the sequential drain priority", async () => {
+    const user = userEvent.setup();
+    const onSequentialDrainPriorityChange = vi.fn();
+    const account = createAccountSummary({ sequentialDrainPriority: 7 });
+
+    renderWithClient(
+      <AccountDetail
+        account={account}
+        busy={false}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onProbe={vi.fn()}
+        onResetUsage={vi.fn()}
+        onSetAlias={vi.fn().mockResolvedValue(undefined)}
+        onDelete={vi.fn()}
+        onReauth={vi.fn()}
+        onExportAuth={vi.fn()}
+        onResetCredit={vi.fn()}
+        onLimitWarmupChange={vi.fn()}
+        onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={onSequentialDrainPriorityChange}
+        onSecurityWorkAuthorizedChange={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByRole("spinbutton", { name: "Sequential drain priority" });
+    expect(input).toHaveValue(7);
+
+    await user.clear(input);
+    await user.type(input, "12");
+    await user.tab();
+    expect(onSequentialDrainPriorityChange).toHaveBeenCalledWith(account.accountId, 12);
+
+    await user.clear(input);
+    await user.tab();
+    expect(onSequentialDrainPriorityChange).toHaveBeenCalledWith(account.accountId, null);
   });
 
   it("disables alias and proxy binding controls for read-only guests", () => {
@@ -64,6 +103,7 @@ describe("AccountDetail", () => {
         onResetCredit={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={vi.fn()}
         onSecurityWorkAuthorizedChange={vi.fn()}
         onProxyBindingSave={onProxyBindingSave}
         upstreamProxyAdmin={createUpstreamProxyAdmin({
@@ -98,6 +138,7 @@ describe("AccountDetail", () => {
         onResetCredit={vi.fn()}
         onLimitWarmupChange={vi.fn()}
         onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={vi.fn()}
         onSecurityWorkAuthorizedChange={vi.fn()}
         resetCredits={{ availableCount: 2 }}
       />,

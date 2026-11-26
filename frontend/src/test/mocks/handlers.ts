@@ -207,6 +207,10 @@ const AccountRoutingPolicyPayloadSchema = z.object({
   routingPolicy: z.enum(["normal", "burn_first", "preserve"]),
 });
 
+const AccountSequentialDrainPriorityPayloadSchema = z.object({
+  sequentialDrainPriority: z.number().int().nullable(),
+});
+
 const SettingsPayloadSchema = z.looseObject({
   stickyThreadsEnabled: z.boolean().optional(),
   upstreamStreamTransport: z
@@ -1132,6 +1136,42 @@ export const handlers = [
       return HttpResponse.json({
         accountId,
         routingPolicy: account.routingPolicy,
+      });
+    },
+  ),
+
+  http.put(
+    "/api/accounts/:accountId/sequential-drain-priority",
+    async ({ params, request }) => {
+      const accountId = String(params.accountId);
+      const account = findAccount(accountId);
+      if (!account) {
+        return HttpResponse.json(
+          {
+            error: { code: "account_not_found", message: "Account not found" },
+          },
+          { status: 404 },
+        );
+      }
+      const payload = await parseJsonBody(
+        request,
+        AccountSequentialDrainPriorityPayloadSchema,
+      );
+      if (!payload) {
+        return HttpResponse.json(
+          {
+            error: {
+              code: "validation_error",
+              message: "Invalid sequential drain priority payload",
+            },
+          },
+          { status: 422 },
+        );
+      }
+      account.sequentialDrainPriority = payload.sequentialDrainPriority;
+      return HttpResponse.json({
+        accountId,
+        sequentialDrainPriority: account.sequentialDrainPriority,
       });
     },
   ),

@@ -90,6 +90,8 @@ class AccountSummary(DashboardModel):
     seat_type: str | None = None
     plan_type: str
     routing_policy: str = Field(default="normal", pattern=r"^(normal|burn_first|preserve)$")
+    # Explicit order for the sequential_drain strategy; None = unset.
+    sequential_drain_priority: int | None = None
     status: str
     security_work_authorized: bool = False
     usage: AccountUsage | None = None
@@ -195,6 +197,26 @@ class AccountRoutingPolicyUpdateRequest(DashboardModel):
 class AccountRoutingPolicyUpdateResponse(DashboardModel):
     account_id: str
     routing_policy: str
+
+
+class AccountSequentialDrainPriorityUpdateRequest(DashboardModel):
+    # Integer or null (clear). Booleans are rejected: ``True`` would otherwise
+    # sneak through Python's ``int`` subclass relationship.
+    sequential_drain_priority: int | None = None
+
+    @field_validator("sequential_drain_priority", mode="before")
+    @classmethod
+    def _reject_bool(cls, value: object) -> object:
+        # ``bool`` is an ``int`` subclass and pydantic's lax int coercion
+        # would silently turn ``true`` into 1 before an after-validator runs.
+        if isinstance(value, bool):
+            raise ValueError("sequential_drain_priority must be an integer or null")
+        return value
+
+
+class AccountSequentialDrainPriorityUpdateResponse(DashboardModel):
+    account_id: str
+    sequential_drain_priority: int | None
 
 
 class AccountDeleteResponse(DashboardModel):

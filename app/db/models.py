@@ -105,6 +105,10 @@ class Account(Base):
         server_default=text("'normal'"),
         nullable=False,
     )
+    # Explicit order for the sequential_drain strategy; NULL = unset (the
+    # strategy falls back to effective-capacity ordering). Lower numbers are
+    # drained first. Other strategies ignore this column.
+    sequential_drain_priority: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     access_token_encrypted: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     refresh_token_encrypted: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)

@@ -88,7 +88,7 @@ describe("AccountList", () => {
     expect(screen.getByText("5065.20")).toBeInTheDocument();
     expect(screen.getByText("42.50")).toBeInTheDocument();
     expect(screen.getByText("On")).toBeInTheDocument();
-    expect(screen.getByTestId("dashboard-account-list").firstElementChild).toHaveClass("min-w-[82.5rem]");
+    expect(screen.getByTestId("dashboard-account-list").firstElementChild).toHaveClass("min-w-[80.5rem]");
   });
 
   it("renders primary idle warm-up attempts as 5h", () => {
@@ -151,10 +151,10 @@ describe("AccountList", () => {
       />,
     );
 
-    await user.click(screen.getByRole("button", { name: "Drain priority" }));
+    await user.click(screen.getByRole("button", { name: "Priority" }));
     expect(rowNames()).toEqual(["First Account", "Fifth Account", "Unset Account"]);
 
-    await user.click(screen.getByRole("button", { name: "Drain priority, sorted ascending" }));
+    await user.click(screen.getByRole("button", { name: "Priority, sorted ascending" }));
     expect(rowNames()).toEqual(["Fifth Account", "First Account", "Unset Account"]);
   });
 

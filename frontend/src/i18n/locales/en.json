@@ -688,7 +688,7 @@
   "dashboard.accountList.headers.quota": "Quota",
   "dashboard.accountList.headers.subscriptionCredits": "Subscription",
   "dashboard.accountList.headers.purchasedCredits": "Purchased",
-  "dashboard.accountList.headers.sequentialDrainPriority": "Drain priority",
+  "dashboard.accountList.headers.sequentialDrainPriority": "Priority",
   "dashboard.accountList.headers.warmup": "Warm-up",
   "dashboard.accountList.idShort": "ID {{id}}",
   "dashboard.accountList.reauthAria": "Re-authenticate {{account}}",

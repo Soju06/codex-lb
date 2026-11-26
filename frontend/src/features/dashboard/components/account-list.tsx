@@ -30,7 +30,7 @@ import {
 
 const ACCOUNT_LIST_VISIBLE_ROWS = 8;
 const ACCOUNT_LIST_ROW_HEIGHT_REM = 4.5;
-const ACCOUNT_LIST_COLUMNS = "minmax(13rem,1.3fr) 7.75rem 5rem minmax(14rem,1.2fr) 7.5rem 7.5rem minmax(8rem,0.8fr) 6.5rem 8rem";
+const ACCOUNT_LIST_COLUMNS = "minmax(13rem,1.3fr) 7.75rem 5rem minmax(14rem,1.2fr) 7.5rem 7.5rem minmax(8rem,0.8fr) 4.5rem 8rem";
 
 type AccountListProps = {
   accounts: AccountSummary[];
@@ -55,7 +55,7 @@ const SORTABLE_HEADERS: Array<{ key: AccountListSortKey; label: string }> = [
   { key: "subscriptionCredits", label: "Subscription" },
   { key: "purchasedCredits", label: "Purchased" },
   { key: "warmup", label: "Warm-up" },
-  { key: "sequentialDrainPriority", label: "Drain priority" },
+  { key: "sequentialDrainPriority", label: "Priority" },
 ];
 
 const SORTABLE_HEADER_KEY: Record<AccountListSortKey, string> = {
@@ -351,7 +351,7 @@ export function AccountList({
       className="overflow-x-auto rounded-lg border bg-card"
     >
       <div
-        className="min-w-[82.5rem] divide-y overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="min-w-[80.5rem] divide-y overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         style={{ maxHeight: `${ACCOUNT_LIST_VISIBLE_ROWS * ACCOUNT_LIST_ROW_HEIGHT_REM}rem` }}
       >
         <div

@@ -688,7 +688,7 @@
   "dashboard.accountList.headers.quota": "Quota",
   "dashboard.accountList.headers.subscriptionCredits": "구독 할당량",
   "dashboard.accountList.headers.purchasedCredits": "구매 크레딧",
-  "dashboard.accountList.headers.sequentialDrainPriority": "순차 소비 우선순위",
+  "dashboard.accountList.headers.sequentialDrainPriority": "우선순위",
   "dashboard.accountList.headers.warmup": "Warm-up",
   "dashboard.accountList.idShort": "ID {{id}}",
   "dashboard.accountList.reauthAria": "{{account}} 재인증",

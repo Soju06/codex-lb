@@ -88,7 +88,7 @@ describe("AccountList", () => {
     expect(screen.getByText("5065.20")).toBeInTheDocument();
     expect(screen.getByText("42.50")).toBeInTheDocument();
     expect(screen.getByText("On")).toBeInTheDocument();
-    expect(screen.getByTestId("dashboard-account-list").firstElementChild).toHaveClass("min-w-[76rem]");
+    expect(screen.getByTestId("dashboard-account-list").firstElementChild).toHaveClass("min-w-[82.5rem]");
   });
 
   it("renders primary idle warm-up attempts as 5h", () => {
@@ -113,6 +113,49 @@ describe("AccountList", () => {
 
     const row = screen.getByTestId("account-list-row");
     expect(within(row).getByText((text) => text.includes("Succeeded | 5h |"))).toBeInTheDocument();
+  });
+
+  it("renders the sequential drain priority with unset accounts dashed", () => {
+    render(
+      <AccountList
+        accounts={[
+          createAccountSummary({
+            accountId: "acc-priority",
+            displayName: "Priority Account",
+            sequentialDrainPriority: 3,
+          }),
+          createAccountSummary({ accountId: "acc-unset", displayName: "Unset Account", sequentialDrainPriority: null }),
+        ]}
+      />,
+    );
+
+    const rows = screen.getAllByTestId("account-list-row");
+    const priorityCell = within(rows[0]).getByTestId("account-list-drain-priority");
+    expect(priorityCell).toHaveTextContent("3");
+    expect(within(priorityCell).getByTitle("Sequential drain priority 3")).toBeInTheDocument();
+    expect(within(rows[1]).getByTestId("account-list-drain-priority")).toHaveTextContent("—");
+    expect(
+      within(rows[1]).getByTestId("account-list-drain-priority").querySelector("p"),
+    ).toHaveAttribute("title", "Sequential drain priority unset");
+  });
+
+  it("sorts by sequential drain priority with unset accounts last", async () => {
+    const user = userEvent.setup();
+    render(
+      <AccountList
+        accounts={[
+          createAccountSummary({ accountId: "acc-unset", displayName: "Unset Account", sequentialDrainPriority: null }),
+          createAccountSummary({ accountId: "acc-5", displayName: "Fifth Account", sequentialDrainPriority: 5 }),
+          createAccountSummary({ accountId: "acc-1", displayName: "First Account", sequentialDrainPriority: 1 }),
+        ]}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Drain priority" }));
+    expect(rowNames()).toEqual(["First Account", "Fifth Account", "Unset Account"]);
+
+    await user.click(screen.getByRole("button", { name: "Drain priority, sorted ascending" }));
+    expect(rowNames()).toEqual(["Fifth Account", "First Account", "Unset Account"]);
   });
 
   it("exposes account actions from list rows", async () => {

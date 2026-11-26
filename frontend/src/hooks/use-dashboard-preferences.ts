@@ -32,6 +32,7 @@ const ACCOUNT_LIST_SORT_KEYS: AccountListSortKey[] = [
   "subscriptionCredits",
   "purchasedCredits",
   "warmup",
+  "sequentialDrainPriority",
 ];
 
 function isAccountListSortKey(value: unknown): value is AccountListSortKey {

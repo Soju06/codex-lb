@@ -1348,7 +1348,7 @@ class _HTTPBridgeStreamingMixin:
                     # the very error rate this row exists to show.
                     bridge_error_code, bridge_error_message = _proxy_error_code_message(exc)
                     if bridge_error_code in _HTTP_BRIDGE_CONTINUITY_OWNER_ERROR_CODES:
-                        useragent, useragent_group, conversation_id = _request_log_client_fields(headers)
+                        useragent, useragent_group, conversation_id = _request_log_client_fields(headers, payload)
                         await self._write_stream_preflight_error(
                             account_id=None,
                             api_key=api_key,

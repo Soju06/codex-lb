@@ -97,6 +97,7 @@ from app.modules.proxy._service.websocket import mixin as websocket_mixin
 from app.modules.proxy._service.websocket import mixin as websocket_mixin_module
 from app.modules.proxy.capability_lineage_repository import CapabilityLineageRepository
 from app.modules.proxy.continuity import make_http_bridge_account_neutral_replay_key
+from app.modules.proxy.http_continuation import inferred_http_bridge_key
 from app.modules.proxy.load_balancer import (
     AccountLease,
     AccountSelection,
@@ -2544,6 +2545,93 @@ def test_request_log_useragent_fields_handle_missing_and_blank_headers(
 )
 def test_request_log_client_fields_detect_conversation(headers, expected):
     assert proxy_service._request_log_client_fields(headers)[2] == expected
+
+
+def _derived_conversation_payload(
+    *,
+    turns: int = 2,
+    conversation: str | None = None,
+    first_question: str = "first question",
+) -> ResponsesRequest:
+    history: list[dict[str, str]] = [
+        {"role": "system", "content": "system prompt"},
+        {"role": "user", "content": first_question},
+    ]
+    for index in range(turns - 1):
+        history += [
+            {"role": "assistant", "content": f"answer {index}"},
+            {"role": "user", "content": f"follow-up {index}"},
+        ]
+    extra: dict[str, Any] = {} if conversation is None else {"conversation": conversation}
+    return ResponsesRequest(model="gpt-5.4", instructions="be helpful", input=history, **extra)
+
+
+def test_request_log_client_fields_derives_history_key_for_unsupported_useragent() -> None:
+    payload = _derived_conversation_payload()
+
+    _useragent, useragent_group, conversation_id = proxy_service._request_log_client_fields(
+        {"User-Agent": "deepseek-harness/1.0"}, payload
+    )
+
+    assert useragent_group == "deepseek-harness"
+    assert conversation_id == inferred_http_bridge_key(payload)
+    assert conversation_id is not None and conversation_id.startswith("http-history:")
+
+
+def test_request_log_client_fields_header_detection_wins_over_derived_key() -> None:
+    payload = _derived_conversation_payload()
+
+    _useragent, _useragent_group, conversation_id = proxy_service._request_log_client_fields(
+        {"User-Agent": "codex/1.2", "thread-id": "conv-header"}, payload
+    )
+
+    assert conversation_id == "conv-header"
+
+
+def test_request_log_client_fields_derived_key_is_stable_across_appended_turns() -> None:
+    headers = {"User-Agent": "deepseek-harness/1.0"}
+    first = proxy_service._request_log_client_fields(headers, _derived_conversation_payload(turns=2))[2]
+    second = proxy_service._request_log_client_fields(headers, _derived_conversation_payload(turns=3))[2]
+
+    assert first is not None
+    assert first == second
+
+
+def test_request_log_client_fields_derived_key_differs_across_conversations() -> None:
+    other = _derived_conversation_payload(first_question="a different first question")
+    first = proxy_service._request_log_client_fields({}, _derived_conversation_payload())[2]
+    second = proxy_service._request_log_client_fields({}, other)[2]
+
+    assert first != second
+
+
+def test_request_log_client_fields_first_turn_without_history_stays_null() -> None:
+    payload = _derived_conversation_payload(turns=1)
+
+    assert proxy_service._request_log_client_fields({"User-Agent": "deepseek-harness/1.0"}, payload)[2] is None
+
+
+def test_request_log_client_fields_derives_conversation_kind_key_from_payload_field() -> None:
+    payload = _derived_conversation_payload(conversation="conv_payload")
+
+    _useragent, _useragent_group, conversation_id = proxy_service._request_log_client_fields(
+        {"User-Agent": "ai-sdk/1.0"}, payload
+    )
+
+    assert conversation_id == inferred_http_bridge_key(payload)
+    assert conversation_id is not None and conversation_id.startswith("http-conversation:")
+
+
+def test_request_log_client_fields_skips_fallback_without_payload() -> None:
+    assert proxy_service._request_log_client_fields({"User-Agent": "deepseek-harness/1.0"})[2] is None
+
+
+def test_request_log_client_fields_unanchorable_payload_stays_null() -> None:
+    payload = ResponsesRequest(
+        model="gpt-5.4", instructions="be helpful", input=[{"role": "user", "content": "only turn"}]
+    )
+
+    assert proxy_service._request_log_client_fields({"User-Agent": "deepseek-harness/1.0"}, payload)[2] is None
 
 
 @pytest.mark.asyncio

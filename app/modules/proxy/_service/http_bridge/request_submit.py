@@ -826,7 +826,7 @@ class _HTTPBridgeRequestSubmitMixin:
             request_state.useragent,
             request_state.useragent_group,
             request_state.conversation_id,
-        ) = _request_log_client_fields(headers)
+        ) = _request_log_client_fields(headers, payload)
         request_state.client_ip = client_ip
         return request_state, text_data
 

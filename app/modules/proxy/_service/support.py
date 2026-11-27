@@ -28,6 +28,7 @@ from app.core.openai.dispatch_recovery import LocalChatDispatchEvidence
 from app.core.openai.model_registry import get_model_registry
 from app.core.openai.models import OpenAIEvent
 from app.core.openai.parsing import classify_event_type
+from app.core.openai.requests import ResponsesRequest
 from app.core.plan_types import account_plan_matches_allowed
 from app.core.resilience.network_recovery import PROCESS_NETWORK_UNAVAILABLE_CODE
 from app.core.resilience.overload import is_local_overload_error_code
@@ -44,6 +45,7 @@ from app.modules.api_keys.service import (
 from app.modules.proxy.affinity import _AffinityPolicy
 from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.helpers import _normalize_error_code, _parse_openai_error
+from app.modules.proxy.http_continuation import inferred_http_bridge_key
 from app.modules.proxy.load_balancer import (
     AccountLease,
     AccountSelection,
@@ -660,6 +662,7 @@ def _request_log_useragent_fields(headers: Mapping[str, str]) -> tuple[str | Non
 
 def _request_log_client_fields(
     headers: Mapping[str, str],
+    payload: ResponsesRequest | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     useragent, useragent_group = _request_log_useragent_fields(headers)
     normalized_useragent = (useragent or "").strip().casefold()
@@ -671,6 +674,16 @@ def _request_log_client_fields(
                 if value and (conversation_id := value.strip()):
                     return useragent, useragent_group, conversation_id
             break
+    # Clients outside the two header families (DeepSeek Harness, ai-sdk, ...)
+    # still carry a conversation-stable identity in the request payload: the
+    # opening-context hash the bridge already derives for soft connection
+    # locality. Reusing it keeps the active-conversation statistic meaningful
+    # for that traffic without minting a second derivation. A header-detected
+    # ID above always wins, and the derived keys are namespace-prefixed
+    # (http-history:/http-conversation:) so they cannot collide with a
+    # client-supplied value.
+    if payload is not None and (derived_id := inferred_http_bridge_key(payload)) is not None:
+        return useragent, useragent_group, derived_id
     return useragent, useragent_group, None
 
 

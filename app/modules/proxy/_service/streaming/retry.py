@@ -349,7 +349,7 @@ class _StreamingRetryMixin:
         proxy = cast(_StreamingServiceProtocol, self)
         scheduler = scheduler_for(proxy)
         clock = clock_for(proxy)
-        useragent, useragent_group, conversation_id = _request_log_client_fields(headers)
+        useragent, useragent_group, conversation_id = _request_log_client_fields(headers, payload)
         request_id = ensure_request_id()
         start = clock.monotonic()
         base_settings = _facade().get_settings()

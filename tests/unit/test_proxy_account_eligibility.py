@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, cast
@@ -12,10 +13,18 @@ from app.core.balancer import AccountState, select_account
 from app.core.crypto import TokenEncryptor
 from app.db.models import Account, AccountStatus
 from app.modules.proxy._service.http_bridge.helpers import _http_bridge_session_account_active
+from app.modules.proxy.account_cache import (
+    _routing_availability_cache,
+    clear_all_account_routing_unavailable,
+)
 from app.modules.proxy.account_eligibility import stored_access_token_expires_at
 from app.modules.proxy.load_balancer import _build_states
 
 pytestmark = pytest.mark.unit
+
+
+def _seed_routing_snapshot(rows: dict[str, tuple[AccountStatus, float | None]]) -> None:
+    _routing_availability_cache._snapshot = dict(rows)
 
 
 def _jwt(*, expires_at: int) -> str:
@@ -112,3 +121,35 @@ def test_http_bridge_rejects_expired_reauth_session() -> None:
     )
 
     assert not _http_bridge_session_account_active(cast(Any, session))
+
+
+def test_http_bridge_releases_session_on_far_window_reset() -> None:
+    # A 5-hour window hours from its reset must not hold a working session:
+    # the reuse check sees the committed exhaustion and lets the next turn
+    # re-enter selection.
+    now = time.time()
+    try:
+        _seed_routing_snapshot({"far-exhausted-owner": (AccountStatus.RATE_LIMITED, now + 3600)})
+        session = SimpleNamespace(
+            account=SimpleNamespace(id="far-exhausted-owner", status=AccountStatus.ACTIVE),
+            access_token_expires_at=now + 3600,
+        )
+
+        assert not _http_bridge_session_account_active(cast(Any, session))
+    finally:
+        clear_all_account_routing_unavailable()
+
+
+def test_http_bridge_keeps_session_on_short_cooldown() -> None:
+    # A reset seconds away is a cooldown worth riding out on the warm socket.
+    now = time.time()
+    try:
+        _seed_routing_snapshot({"cooldown-owner": (AccountStatus.RATE_LIMITED, now + 30)})
+        session = SimpleNamespace(
+            account=SimpleNamespace(id="cooldown-owner", status=AccountStatus.ACTIVE),
+            access_token_expires_at=now + 3600,
+        )
+
+        assert _http_bridge_session_account_active(cast(Any, session))
+    finally:
+        clear_all_account_routing_unavailable()

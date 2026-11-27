@@ -95,17 +95,54 @@ _ROUTING_UNAVAILABLE_STATUSES = frozenset(
     }
 )
 
+# Exhaustion is not permanence: a burst cooldown measured in seconds is worth
+# riding out on the warm bridge session, while a quota window hours from its
+# reset is not. ``_EXHAUSTED_FAR_RESET_SECONDS`` draws that line at the same
+# 10 minutes ``sticky_selection.rate_limit_far_away`` already uses, so both
+# layers agree on when "wait on this account" stops being the better answer.
+_EXHAUSTED_FAR_RESET_SECONDS = 600.0
+_ROUTING_EXHAUSTED_STATUSES = frozenset(
+    {
+        AccountStatus.RATE_LIMITED,
+        AccountStatus.QUOTA_EXCEEDED,
+    }
+)
+
+
+def _snapshot_row_says_unavailable(
+    status: AccountStatus | None,
+    reset_at: float | None,
+    *,
+    now: float,
+) -> bool:
+    """Whether a committed (status, reset_at) row blocks bridge-session reuse.
+
+    Permanent statuses block as before. Exhaustion blocks only when the reset
+    horizon is far (unknown reset counts as far: an account that cannot say
+    when it recovers must not hold a working session). A near reset — a short
+    cooldown — stays reusable so the session keeps its warmth.
+    """
+    if status is None or status in _ROUTING_UNAVAILABLE_STATUSES:
+        return True
+    if status in _ROUTING_EXHAUSTED_STATUSES:
+        return reset_at is None or reset_at - now > _EXHAUSTED_FAR_RESET_SECONDS
+    return False
+
 
 class RoutingAvailabilityCache:
     """Cluster-coherent view of which accounts are unavailable for routing.
 
-    The cache keeps a snapshot of committed account statuses (``{account_id: status}``)
-    seeded at poller start and rebuilt on every ``account_routing`` bump. An account is
-    routing-unavailable when its committed status is PAUSED / DEACTIVATED, or the id
-    is absent from the snapshot (deleted), or a local mark
-    overlay entry exists (covering the same-replica window between a mark and the
-    snapshot rebuild). RATE_LIMITED and QUOTA_EXCEEDED deliberately do NOT map to
-    unavailable, preserving cooldown-state bridge-session reuse.
+    The cache keeps a snapshot of committed account rows
+    (``{account_id: (status, reset_at)}``) seeded at poller start and rebuilt on
+    every ``account_routing`` bump. An account is routing-unavailable when its
+    committed status is PAUSED / DEACTIVATED, the id is absent from the snapshot
+    (deleted), a local mark overlay entry exists (covering the same-replica
+    window between a mark and the snapshot rebuild), or it is exhausted
+    (RATE_LIMITED / QUOTA_EXCEEDED) with a far reset horizon — an unknown reset
+    or one more than ``_EXHAUSTED_FAR_RESET_SECONDS`` away. A nearer reset keeps
+    the account reusable, preserving cooldown-state bridge-session reuse for
+    short cooldowns; a far one releases the session so the next turn re-enters
+    selection instead of failing turn after turn until the window resets.
 
     When the snapshot is unseeded (unit tests, poller not running) the cache degrades
     to the historical process-local set semantics.
@@ -113,7 +150,7 @@ class RoutingAvailabilityCache:
 
     def __init__(self, session_factory: Callable[[], AsyncSession] | None = None) -> None:
         self._session_factory = session_factory
-        self._snapshot: dict[str, AccountStatus] | None = None
+        self._snapshot: dict[str, tuple[AccountStatus, float | None]] | None = None
         self._local_marks: set[str] = set()
 
     @property
@@ -127,7 +164,7 @@ class RoutingAvailabilityCache:
     def clear_unavailable(self, account_id: str) -> None:
         self._local_marks.discard(account_id)
         if self._snapshot is not None:
-            self._snapshot[account_id] = AccountStatus.ACTIVE
+            self._snapshot[account_id] = (AccountStatus.ACTIVE, None)
         _request_account_routing_bump()
 
     def is_unavailable(self, account_id: str) -> bool:
@@ -136,8 +173,11 @@ class RoutingAvailabilityCache:
         snapshot = self._snapshot
         if snapshot is None:
             return False
-        status = snapshot.get(account_id)
-        return status is None or status in _ROUTING_UNAVAILABLE_STATUSES
+        row = snapshot.get(account_id)
+        if row is None:
+            return True
+        status, reset_at = row
+        return _snapshot_row_says_unavailable(status, reset_at, now=time.time())
 
     async def refresh_from_db(self) -> None:
         """Rebuild the snapshot from committed account statuses.
@@ -155,23 +195,30 @@ class RoutingAvailabilityCache:
         ``account_routing`` invalidation callback the poller then leaves the
         namespace version unacknowledged and retries on the next poll cycle, so
         a transient failure cannot make a replica permanently miss a pause,
-        deletion, or deactivation.
+        deletion, deactivation, or the release of a far-exhausted account.
         """
         marks_before_refresh = frozenset(self._local_marks)
         factory = self._session_factory or SessionLocal
         session = factory()
         try:
-            result = await session.execute(select(Account.id, Account.status))
-            snapshot: dict[str, AccountStatus] = {account_id: status for account_id, status in result.all()}
+            result = await session.execute(select(Account.id, Account.status, Account.reset_at))
+            snapshot: dict[str, tuple[AccountStatus, float | None]] = {
+                account_id: (status, reset_at) for account_id, status, reset_at in result.all()
+            }
         finally:
             await close_session(session)
+        now = time.time()
         self._snapshot = snapshot
+        # A mark survives while the committed row still says unavailable —
+        # including a far window reset, which is the whole point of the
+        # exhaustion rule — and drops by itself once the row is routable
+        # again, so recovery needs no explicit clear.
         self._local_marks = {
             account_id
             for account_id in self._local_marks
             if account_id not in marks_before_refresh
-            or (status := snapshot.get(account_id)) is None
-            or status in _ROUTING_UNAVAILABLE_STATUSES
+            or (row := snapshot.get(account_id)) is None
+            or _snapshot_row_says_unavailable(row[0], row[1], now=now)
         }
 
     def reset(self) -> None:

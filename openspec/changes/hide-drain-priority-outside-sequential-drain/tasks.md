@@ -17,8 +17,8 @@
 
 ## 4. Verify + deploy
 
-- [ ] 4.1 Backend semantics re-confirmed strategy-scoped (`_sequential_drain_sort_key` used only by the `sequential_drain` branch; `_reset_drain_sort_key` excludes the priority) — no backend change needed.
-- [ ] 4.2 Build (`node node_modules/vite/bin/vite.js build`,产物直写 `app/static`) with a pre-build backup under `.local-deploy/drain-priority-visibility-20261128/`.
-- [ ] 4.3 Deploy: drain gates → `Stop-ScheduledTask` → `Start-ScheduledTask` → `/health/ready` 200, `draining=false`, new PID, one real request.
-- [ ] 4.4 Live confirmation: with the live strategy `sequential_drain` the column is present; a temporary read-only check that a non-drain strategy hides it is not possible without mutating settings, so the hiding path is covered by the component tests.
-- [ ] 4.5 Commit on `deploy/dispatch-recovery-20261124` (no push).
+- [x] 4.1 Backend semantics re-confirmed strategy-scoped (`_sequential_drain_sort_key` used only by the `sequential_drain` branch; `_reset_drain_sort_key` excludes the priority) — no backend change needed.
+- [x] 4.2 Build (`node node_modules/vite/bin/vite.js build`, 产物直写 `app/static`) with a pre-build backup under `.local-deploy/drain-priority-visibility-20261128/` (static-before + changed-files.sha256).
+- [x] 4.3 Deploy: frontend-only change — `app/static` is served per request (no restart needed, per the verified frontend workflow), so acceptance = the new chunks are served (index-CsvO4Jw9.js / dashboard-page-Dvz0KzPG.js both 200, dashboard chunk contains the new branch) + one real `gpt-6-luna` request HTTP 200.
+- [x] 4.4 Live confirmation: the live strategy is `sequential_drain`, so the column stays visible; the hiding path is covered by the component tests (a non-drain strategy was not switched in production, which would mutate live routing).
+- [x] 4.5 Commit `ba16587e` on `deploy/dispatch-recovery-20261124` (no push).

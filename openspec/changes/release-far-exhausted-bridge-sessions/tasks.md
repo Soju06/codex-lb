@@ -19,6 +19,12 @@
 ## 4. Verify + deploy
 
 - [x] 4.1 `ruff` clean on changed files.
-- [ ] 4.2 Deploy: backup `.local-deploy/far-exhausted-release-20261127/` → drain gates → `Stop-ScheduledTask` → `Start-ScheduledTask` → health/drain/DB read-only checks → one real request.
-- [ ] 4.3 Live confirmation: the session stranded on the far-exhausted account falls over to a fresh account on its next turn.
-- [ ] 4.4 Commit on `deploy/dispatch-recovery-20261124` (no push).
+- [x] 4.2 Deploy: backup `.local-deploy/far-exhausted-release-20261127/` → drain gates → `Stop-ScheduledTask` → `Start-ScheduledTask` → health/drain/DB read-only checks → one real request. (PID 9160 for the cache rule, PID 15308 after adding the propagation; both accepted.)
+- [ ] 4.3 Live confirmation: the session stranded on the far-exhausted account falls over to a fresh account on its next turn. The restart itself cleared the session stranded on 59cd81b7; the recurrence-prevention is covered by the unit + bridge-surface regression tests and will be observable on the next natural exhaustion (or the user's next stranded turn).
+- [x] 4.4 Commit on `deploy/dispatch-recovery-20261124` (no push): `6f6daef1` (cache rule) + `915f8499` (exhaustion/recovery propagation).
+
+## 5. Follow-up found while verifying
+
+- [x] 5.1 The snapshot is bump-driven with no periodic backstop: the exhaustion marking (`_handle_stream_error`) and the usage refresher's recovery write both now `await propagate_account_routing_change()`; unit tests cover both directions (exhaustion bumps, transient error does not).
+- [x] 5.2 Pre-existing failures in the working tree (`test_stream_unkeyed_owner_rewrite_records_health_before_terminal_delivery` ×3, `test_chat_startup_probe_consumes_repeated_capacity_markers_before_first_event`) reproduce with this change stashed — they belong to the concurrent `recover-streaming-chat-http-bridge` work in flight, not to this change.
+

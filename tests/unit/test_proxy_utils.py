@@ -621,6 +621,72 @@ async def test_usage_limit_stream_error_requests_tracked_usage_refresh(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_exhaustion_marking_propagates_the_routing_availability_bump(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A committed exhaustion must reach the routing-availability snapshot on the marking
+    itself: that snapshot is the input the bridge-session reuse release reads, and it is
+    bump-driven with no periodic backstop. Without this propagation a replica keeps serving
+    the spent account on its warm bridge session until an unrelated account_routing bump
+    happens to land — the stranding the far-exhaustion rule exists to end."""
+    load_balancer = _stream_error_load_balancer()
+    schedule = MagicMock()
+    proxy = SimpleNamespace(_load_balancer=load_balancer, _schedule_cancel_safe_cleanup=schedule)
+    propagated: list[str] = []
+    refresh = _sentinel_usage_refresh()
+
+    async def fake_propagate() -> bool:
+        propagated.append("bumped")
+        return True
+
+    monkeypatch.setattr(streaming_helpers_module, "propagate_account_routing_change", fake_propagate)
+    monkeypatch.setattr(UsageUpdater, "request_refresh", staticmethod(lambda account_id: refresh), raising=False)
+    try:
+        await streaming_helpers_module._handle_stream_error(
+            proxy,
+            cast(Account, SimpleNamespace(id="acc-exhaustion-bump")),
+            {"message": "usage limit reached"},
+            "usage_limit_reached",
+            429,
+        )
+    finally:
+        refresh.close()
+
+    load_balancer.mark_rate_limit.assert_awaited_once()
+    assert propagated == ["bumped"]
+
+
+@pytest.mark.asyncio
+async def test_transient_stream_error_does_not_propagate_the_routing_bump(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only exhaustion propagates: a transient error changes no committed status the
+    routing-availability snapshot reads, so it must not spend a durable bump."""
+    load_balancer = _stream_error_load_balancer()
+    proxy = SimpleNamespace(_load_balancer=load_balancer, _schedule_cancel_safe_cleanup=MagicMock())
+    propagated: list[str] = []
+
+    async def fake_propagate() -> bool:
+        propagated.append("bumped")
+        return True
+
+    monkeypatch.setattr(streaming_helpers_module, "propagate_account_routing_change", fake_propagate)
+
+    await streaming_helpers_module._handle_stream_error(
+        proxy,
+        cast(Account, SimpleNamespace(id="acc-transient")),
+        {"message": "server error"},
+        "server_error",
+        500,
+    )
+
+    load_balancer.record_error.assert_awaited_once()
+    load_balancer.mark_rate_limit.assert_not_awaited()
+    load_balancer.mark_quota_exceeded.assert_not_awaited()
+    assert propagated == []
+
+
+@pytest.mark.asyncio
 async def test_code_less_usage_limit_frame_requests_the_same_usage_refresh(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

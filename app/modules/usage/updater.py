@@ -32,7 +32,11 @@ from app.db.models import Account, AccountStatus, UsageHistory
 from app.db.session import get_background_session
 from app.modules.accounts.auth_manager import AccountsRepositoryPort, AuthManager, _clean_optional
 from app.modules.accounts.background_repository import BackgroundAccountsRepository
-from app.modules.proxy.account_cache import get_account_selection_cache, mark_account_routing_unavailable
+from app.modules.proxy.account_cache import (
+    get_account_selection_cache,
+    mark_account_routing_unavailable,
+    propagate_account_routing_change,
+)
 from app.modules.usage.additional_quota_keys import canonicalize_additional_quota_key
 from app.modules.usage.background_repository import BackgroundAdditionalUsageRepository, BackgroundUsageRepository
 from app.modules.usage.plan_downgrade_observations import (
@@ -952,6 +956,12 @@ class UsageUpdater:
         account.deactivation_reason = None
         account.reset_at = target_reset_at
         account.blocked_at = None
+        # The committed row is what the routing-availability snapshot reads: a
+        # recovery must reach it (and peer replicas) or the far-exhaustion
+        # release outlives the exhaustion it was raised for. The snapshot is
+        # bump-driven with no periodic backstop, so this propagation is the
+        # only thing that makes recovery visible to bridge-session reuse.
+        await propagate_account_routing_change()
 
     async def _sync_account_from_repo(self, account: Account) -> None:
         if not self._accounts_repo:

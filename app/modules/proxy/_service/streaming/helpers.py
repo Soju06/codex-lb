@@ -406,6 +406,7 @@ from app.modules.proxy._service.websocket.helpers import (
     _websocket_top_level_error_payload,  # noqa: F401
     _wrapped_websocket_error_event,  # noqa: F401
 )
+from app.modules.proxy.account_cache import propagate_account_routing_change
 from app.modules.proxy.affinity import (
     _sticky_key_from_session_header,  # noqa: F401
 )
@@ -1239,6 +1240,13 @@ async def _handle_stream_error(
         return classified
     if classified["failure_class"] == "rate_limit":
         await proxy._load_balancer.mark_rate_limit(account, error)
+        # The committed exhaustion is the input the routing-availability
+        # snapshot reads, and with it the bridge-session reuse release: a far
+        # window reset must stop holding a warm session on a spent account.
+        # The snapshot is bump-driven with no periodic backstop, so without
+        # this propagation a replica keeps serving the exhausted account until
+        # an unrelated account_routing bump happens to land.
+        await propagate_account_routing_change()
         # The refresh is owed to the account whose window is spent, and the
         # literal code is the one piece of that evidence upstream omits at will:
         # the serialized terminal frame asserts the same limit in its message
@@ -1249,6 +1257,10 @@ async def _handle_stream_error(
             _request_usage_refresh(proxy, account.id)
     elif classified["failure_class"] == "quota":
         await proxy._load_balancer.mark_quota_exceeded(account, error)
+        # Same propagation duty as the rate-limit branch: the committed
+        # exhaustion has to reach the routing-availability snapshot for the
+        # bridge-session release to fire on this replica and its peers.
+        await propagate_account_routing_change()
     elif code in PERMANENT_FAILURE_CODES:
         await proxy._load_balancer.mark_permanent_failure(account, code)
     else:

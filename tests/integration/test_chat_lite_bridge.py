@@ -344,7 +344,9 @@ def _local_dial_failure() -> ProxyResponseError:
 @pytest.mark.parametrize("preflight", [False, True], ids=["new-session", "submit-preflight"])
 async def test_chat_dispatch_recovery_exclusive_local_pre_send_failure(async_client, monkeypatch, preflight):
     upstream = _PromotionUpstreamWebSocket()
-    connects = await _install_bridge(async_client, monkeypatch, [upstream if preflight else _local_dial_failure()])
+    connects = await _install_bridge(
+        async_client, monkeypatch, [upstream] if preflight else [_local_dial_failure() for _ in range(4)]
+    )
     if preflight:
 
         async def deny_submit(_service, _session, **_kwargs):
@@ -371,7 +373,7 @@ async def test_chat_dispatch_recovery_exclusive_local_pre_send_failure(async_cli
         },
     )
 
-    assert connects == [_ACCOUNT]
+    assert connects == [_ACCOUNT] * (1 if preflight else 4)
     assert not upstream.sent_text
     assert response.status_code == (503 if preflight else 502), response.text
     error = response.json()["error"]
@@ -386,7 +388,11 @@ async def test_chat_dispatch_recovery_exclusive_local_pre_send_failure(async_cli
 
 
 async def test_chat_dispatch_recovery_does_not_claim_raw_fallback(async_client, monkeypatch):
-    connects = await _install_bridge(async_client, monkeypatch, [_local_dial_failure()])
+    from app.modules.proxy._service.http_bridge.streaming import _HTTP_BRIDGE_COOLDOWN_SUPPRESSION_ATTR
+
+    cooldown = ProxyResponseError(503, openai_error("upstream_request_timeout", "Synthetic cooldown"))
+    setattr(cooldown, _HTTP_BRIDGE_COOLDOWN_SUPPRESSION_ATTR, True)
+    connects = await _install_bridge(async_client, monkeypatch, [cooldown])
     raw_dispatches = []
 
     async def raw_stream(payload, headers, *_args, **_kwargs):

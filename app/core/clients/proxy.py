@@ -167,6 +167,7 @@ CODEX_0150_RESPONSES_WEBSOCKET_WIRE_PROFILE: Final = CodexWireProfile(
 )
 
 IGNORE_INBOUND_HEADERS = {
+    "x-codex-lb-pre-dispatch-retry",
     "authorization",
     "chatgpt-account-id",
     "content-length",

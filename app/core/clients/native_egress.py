@@ -158,6 +158,10 @@ class NativeEgressTransportError(NativeEgressError):
         self.body = body
 
 
+class NativeWebSocketOpenTimeout(NativeEgressTransportError):
+    """Python-side deadline before the helper opened the WebSocket."""
+
+
 @dataclass(frozen=True, slots=True)
 class NativeSseOptions:
     idle_timeout_seconds: float
@@ -923,7 +927,7 @@ class SubprocessNativeEgressClient:
             headers = tuple(_decode_header_pair(pair) for pair in raw_headers)
         except TimeoutError as exc:
             await self._cancel_request(request_id, generation, events)
-            raise NativeEgressTransportError(
+            raise NativeWebSocketOpenTimeout(
                 "native websocket handshake timed out",
                 failure_phase="connect",
                 retryable_same_contract=True,

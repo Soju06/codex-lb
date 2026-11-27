@@ -36,6 +36,7 @@ from app.core.balancer import (
 from app.core.balancer import (
     select_account as select_account,
 )
+from app.core.balancer.logic import USAGE_LIMIT_REACHED, pool_usage_exhaustion
 from app.core.balancer.types import UpstreamError
 from app.core.clock import REAL_CLOCK, Clock
 from app.core.config.dashboard_overrides import with_dashboard_overrides
@@ -595,6 +596,7 @@ class LoadBalancer:
         required_account_is_ownership_constraint: bool = False,
         required_continuity_owner: bool = False,
         exclude_account_ids: Collection[str] | None = None,
+        chat_quota_rejections: Mapping[str, int | float | None] | None = None,
         require_security_work_authorized: bool = False,
         budget_threshold_pct: float = 95.0,
         secondary_budget_threshold_pct: float = 100.0,
@@ -625,7 +627,10 @@ class LoadBalancer:
         # (the same one that produced ``concurrency_caps``), never re-read here.
         resilience = resolve_resilience_toggles(dashboard_settings)
 
+        quota_proof_inputs: _SelectionInputs | None = None
+
         async def load_unresolved_selection_inputs() -> _SelectionInputs:
+            nonlocal quota_proof_inputs
             selection_inputs = await self._load_selection_inputs(
                 model=model,
                 service_tier=service_tier,
@@ -690,9 +695,11 @@ class LoadBalancer:
                         selection_inputs.quota_admitted_catalog_omission_account_ids
                     ),
                 )
+            if chat_quota_rejections is not None:
+                quota_proof_inputs = selection_inputs
             if excluded_ids and selection_inputs.accounts:
                 filtered_accounts = [account for account in selection_inputs.accounts if account.id not in excluded_ids]
-                if require_security_work_authorized and not filtered_accounts:
+                if require_security_work_authorized and not filtered_accounts and chat_quota_rejections is None:
                     return _SelectionInputs(
                         accounts=[],
                         latest_primary={},
@@ -1007,6 +1014,53 @@ class LoadBalancer:
 
         if selected_snapshot is None:
             owner_restricted_selection = owner_restricted_selection or selection_error_code == "hard_affinity_saturated"
+            if chat_quota_rejections is not None and selection_error_code in {None, USAGE_LIMIT_REACHED}:
+                quota_result = None
+                if (
+                    quota_proof_inputs is not None
+                    and allow_usage_exhaustion_error
+                    and not owner_restricted_selection
+                    and required_account_id is None
+                    and traffic_class == TRAFFIC_CLASS_FOREGROUND
+                    and not circuit_breaker_open
+                    and not quota_proof_inputs.ignore_standard_quota_status
+                    and (sticky_kind is None or sticky_kind == StickySessionKind.PROMPT_CACHE)
+                ):
+                    # This view passed the same model, tier, assignment and
+                    # security gates, but retains the excluded accounts.
+                    now = self._clock.time()
+                    states, _ = _build_states(
+                        accounts=quota_proof_inputs.accounts,
+                        latest_primary=quota_proof_inputs.latest_primary,
+                        latest_secondary=quota_proof_inputs.latest_secondary,
+                        latest_monthly=quota_proof_inputs.latest_monthly,
+                        runtime={
+                            account.id: replace(self._runtime.get(account.id, RuntimeState()))
+                            for account in quota_proof_inputs.accounts
+                        },
+                        now=now,
+                        encryptor=self._encryptor,
+                        routing_tunables=tunables,
+                        soft_drain_enabled=resilience.soft_drain_enabled,
+                        log_weight_transitions=False,
+                    )
+                    quota_result = pool_usage_exhaustion(
+                        states,
+                        current=now,
+                        request_quota_rejections=chat_quota_rejections,
+                        excluded_account_ids=excluded_ids,
+                    )
+                if quota_result is not None:
+                    return AccountSelection(
+                        account=None,
+                        error_message=quota_result.error_message,
+                        error_code=USAGE_LIMIT_REACHED,
+                        resets_at=quota_result.resets_at,
+                    )
+                if selection_error_code == USAGE_LIMIT_REACHED:
+                    selection_error_code = None
+                    selection_resets_at = None
+                    error_message = "No available accounts"
             opportunistic_policy_blocked = (
                 traffic_class == TRAFFIC_CLASS_OPPORTUNISTIC
                 and error_message is not None

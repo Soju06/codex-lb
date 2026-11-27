@@ -91,6 +91,7 @@ from app.modules.proxy._service.http_bridge.accepted_replay import (
     _claim_websocket_replay_create_gate,
     _http_bridge_accepted_replay_may_exclude_account,
 )
+from app.modules.proxy._service.http_bridge.chat_recovery import _HTTPBridgeExpiredBeforeDispatch
 from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_COOLDOWN_SUPPRESSION_ATTR,
     _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR,
@@ -421,11 +422,6 @@ def _text_with_thread_cache_identity(text_data: str, identity: ThreadCacheIdenti
     return json.dumps(frame, ensure_ascii=True, separators=(",", ":"))
 
 
-class _HTTPBridgeExpiredBeforeDispatch(ProxyResponseError):
-    def __init__(self) -> None:
-        super().__init__(502, openai_error("upstream_unavailable", "HTTP responses session bridge is retiring"))
-
-
 def _maybe_select_chat_lite_bridge_frame(
     session: "_HTTPBridgeSession", request_state: _WebSocketRequestState, text_data: str
 ) -> str:
@@ -500,8 +496,17 @@ async def _send_http_bridge_request_text_with_archive_id(
     # the exact frame that will cross the websocket so the metadata cannot
     # push an otherwise-valid response.create over the upstream limit.
     _enforce_http_bridge_response_create_text_size(request_state, text_data)
+    evidence = request_state.chat_dispatch
+    if evidence is not None and evidence.retry is not None and await evidence.retry.is_disconnected():
+        raise asyncio.CancelledError
     if session.upstream_control.http_bridge_connection_expired:
         raise _HTTPBridgeExpiredBeforeDispatch()
+    if (
+        request_state.chat_recovery_enabled
+        and request_state.bridge_request_deadline is not None
+        and clock.monotonic() >= request_state.bridge_request_deadline
+    ):
+        raise ProxyResponseError(504, openai_error("upstream_request_timeout", "Chat bridge request timed out"))
     if on_send_started is not None:
         on_send_started()
     token = set_request_id(request_state.archive_request_id)
@@ -512,8 +517,8 @@ async def _send_http_bridge_request_text_with_archive_id(
         request_state.response_create_sent_at = clock.monotonic()
         session.upstream_reader_wakeup.set()
         try:
-            if request_state.chat_dispatch is not None:
-                request_state.chat_dispatch.attempts += 1
+            if evidence is not None:
+                evidence.attempts += 1
             await session.upstream.send_text(text_data)
             if request_state.chat_lite_bridge_selected:
                 logger.info("chat_lite_bridge_sent request_id=%s", request_state.archive_request_id)
@@ -1765,6 +1770,8 @@ class _HTTPBridgeRequestSubmitMixin:
             await self._release_http_bridge_admission_preregistration(session, request_state=request_state)
             if not session.upstream_close_attempted:
                 await self._retire_http_bridge_after_drain_if_ready(session)
+            if session.upstream_control.http_bridge_connection_expired:
+                raise _HTTPBridgeExpiredBeforeDispatch()
             raise ProxyResponseError(
                 502,
                 openai_error("upstream_unavailable", "HTTP responses session bridge is retiring"),
@@ -3860,7 +3867,11 @@ class _HTTPBridgeRequestSubmitMixin:
             kind=session.key.affinity_kind,
             key=session.key.affinity_key,
         )
-        if send_request and request_state.chat_lite_bridge_selected:
+        if send_request and (
+            request_state.chat_lite_bridge_selected
+            or (request_state.chat_recovery_enabled and request_state.response_create_attempt_count > 0
+                and request_state.precreated_replay_reason is None)
+        ):
             return False
         retry_text_data = text_data
         using_fresh_replay = False
@@ -3991,6 +4002,9 @@ class _HTTPBridgeRequestSubmitMixin:
         )
 
         def request_is_retryable(request_state: _WebSocketRequestState) -> bool:
+            if (request_state.chat_recovery_enabled and request_state.response_create_attempt_count > 0
+                and request_state.precreated_replay_reason is None):
+                return False
             # Inline-image bridge requests carry the dedicated frame budget.
             # Once send was attempted, no created event is not proof of non-
             # execution. Only explicit upstream rejection evidence may permit

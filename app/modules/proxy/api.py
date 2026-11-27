@@ -33,6 +33,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.convertors import Convertor, register_url_convertor
 from starlette.datastructures import Headers
+from starlette.types import Receive, Scope, Send
 from starlette.websockets import WebSocketState
 
 from app.core import usage as usage_core
@@ -135,10 +136,13 @@ from app.core.openai.chat_responses import (
     stream_chat_chunks,
 )
 from app.core.openai.dispatch_recovery import (
+    CHAT_RETRY_HEADER,
     DISPATCH_RECOVERY_FIELD,
     DISPATCH_RECOVERY_HEADER,
     ChatDispatchState,
+    ChatPreDispatchRetry,
     chat_dispatch_detail,
+    parse_chat_retry,
 )
 from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.host_models import resolve_default_host_model
@@ -4426,6 +4430,36 @@ def _raw_optional_string(raw: Mapping[str, JsonValue], key: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
+class _ChatRetryStreamingResponse(StreamingResponse):
+    """Observe disconnect even on ASGI 2.4, including before the first SSE body."""
+
+    def __init__(self, *args, retry: ChatPreDispatchRetry, close_stream: Callable[[], Awaitable[None]], **kwargs):
+        super().__init__(*args, **kwargs)
+        self._retry = retry
+        self._close_stream = close_stream
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        del scope
+        # The response, not a second poller inside the bridge, owns receive
+        # once startup hands off. Starlette's 2.4 path would only check sends.
+        self._retry.poll_disconnect = None
+        try:
+            async with anyio.create_task_group() as group:
+                async def stream_body() -> None:
+                    try:
+                        await self.stream_response(send)
+                    finally:
+                        group.cancel_scope.cancel()
+
+                group.start_soon(stream_body)
+                await self.listen_for_disconnect(receive)
+                self._retry.disconnected = True
+                group.cancel_scope.cancel()
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self._close_stream()
+
+
 @v1_router.post("/chat/completions/", include_in_schema=False)
 @v1_router.post(
     "/chat/completions",
@@ -4520,19 +4554,38 @@ async def v1_chat_completions(
             responses_payload,
             service_tier_was_enforced=service_tier_was_enforced,
         )
-        # Opportunistic admission gates subscription *account* capacity;
-        # source-routed requests use no account, so a closed/empty pool must
-        # not reject them.
+    bridge_active = False
+    chat_retry = None
+    if source is None:
+        retry_values = (
+            request.headers.getlist(CHAT_RETRY_HEADER) if payload.stream and not responses_shaped_payload else []
+        )
+        if retry_values:
+            bridge_active = await _http_bridge_active_for_request(
+                responses_payload, request.headers, api_key, preferred=True
+            )
+            if bridge_active:
+                try:
+                    if request.headers.getlist(DISPATCH_RECOVERY_HEADER):
+                        raise ValueError("The retry and dispatch recovery headers are mutually exclusive")
+                    chat_retry = parse_chat_retry(retry_values)
+                except ValueError as exc:
+                    return _logged_error_json_response(
+                        request, 400,
+                        openai_error("invalid_request_error", str(exc), error_type="invalid_request_error"),
+                        headers=rate_limit_headers,
+                    )
+                chat_retry.poll_disconnect = request.is_disconnected
         admission_denial = await _opportunistic_admission_denial(
             request, context, api_key, model=responses_payload.model
         )
         if admission_denial is not None:
             return admission_denial
-    bridge_active = (
-        await _http_bridge_active_for_request(responses_payload, request.headers, api_key, preferred=True)
-        if source is None
-        else False
-    )
+        if not retry_values:
+            # Preserve the existing no-opt-in admission/transport ordering.
+            bridge_active = await _http_bridge_active_for_request(
+                responses_payload, request.headers, api_key, preferred=True
+            )
     reservation = await _enforce_request_limits(
         api_key,
         request_model=request_model,
@@ -4585,6 +4638,8 @@ async def v1_chat_completions(
             client_ip=resolve_request_client_host(request),
             downstream_turn_state=downstream_turn_state,
             http_bridge_active=True,
+            **({"recover_streaming_chat": True} if payload.stream else {}),
+            **({"chat_retry": chat_retry} if chat_retry is not None else {}),
             **(
                 {"report_chat_dispatch": True}
                 if payload.stream and request.headers.getlist(DISPATCH_RECOVERY_HEADER) == ["1"]
@@ -4615,12 +4670,15 @@ async def v1_chat_completions(
     capacity_ready_event = _CapacityStartupReadyEvent(clock=turn_clock)
     capacity_wait_token = _bind_propagated_capacity_startup_wait(capacity_wait_event)
     capacity_ready_token = _bind_propagated_capacity_startup_ready(capacity_ready_event)
+    retry_startup_tasks: list[asyncio.Task[str]] | None = [] if chat_retry is not None else None
+    guarded_stream = stream
     try:
         stream, startup_error = await _probe_chat_stream_startup_error(
             stream,
             timeout_seconds=startup_probe_timeout,
             capacity_wait_event=capacity_wait_event,
             capacity_ready_event=capacity_ready_event,
+            handoff_task_sink=retry_startup_tasks,
             scheduler=turn_scheduler,
             clock=turn_clock,
         )
@@ -4645,21 +4703,38 @@ async def v1_chat_completions(
         stream_options = payload.stream_options
         include_usage = cursor_compat_client or bool(stream_options and stream_options.include_usage)
         chat_stream = stream_chat_chunks(
-            _stream_proxy_errors_as_response_failed(stream),
+            _stream_proxy_errors_as_response_failed(stream, preserve_quota_reset=True),
             model=responses_payload.model,
             include_usage=include_usage,
         )
         if cursor_compat_client:
             chat_stream = _stream_with_cursor_usage_fallback(chat_stream, payload)
-        return StreamingResponse(
-            inject_sse_keepalives(
-                chat_stream,
-                with_dashboard_overrides(get_settings()).sse_keepalive_interval_seconds,
-                on_keepalive=lambda: _record_stream_keepalive("chat_completions"),
-            ),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", **rate_limit_headers},
+
+        def record_chat_keepalive() -> None:
+            if chat_retry is not None:
+                chat_retry.output_started = True
+            _record_stream_keepalive("chat_completions")
+
+        body = inject_sse_keepalives(
+            chat_stream,
+            with_dashboard_overrides(get_settings()).sse_keepalive_interval_seconds,
+            on_keepalive=record_chat_keepalive,
         )
+        response_headers = {"Cache-Control": "no-cache", **rate_limit_headers}
+        if chat_retry is not None:
+            async def close_chat_retry_stream() -> None:
+                for task in retry_startup_tasks or ():
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                await _close_responses_stream_best_effort(body, action="Chat retry body")
+                await _close_responses_stream_best_effort(guarded_stream, action="Chat retry source")
+
+            return _ChatRetryStreamingResponse(
+                body, retry=chat_retry, close_stream=close_chat_retry_stream,
+                media_type="text/event-stream", headers=response_headers,
+            )
+        return StreamingResponse(body, media_type="text/event-stream", headers=response_headers)
 
     try:
         try:
@@ -8117,6 +8192,7 @@ async def _probe_chat_stream_startup_error(
     max_startup_events: int = 8,
     capacity_wait_event: asyncio.Event | None = None,
     capacity_ready_event: asyncio.Event | None = None,
+    handoff_task_sink: list[asyncio.Task[str]] | None = None,
     scheduler: Scheduler = REAL_SCHEDULER,
     clock: Clock = REAL_CLOCK,
 ) -> tuple[AsyncIterator[str], ProxyResponseError | OpenAIErrorEnvelopeModel | None]:
@@ -8132,6 +8208,8 @@ async def _probe_chat_stream_startup_error(
             clock=clock,
         )
         if not probe_done:
+            if handoff_task_sink is not None:
+                handoff_task_sink.append(first_task)
             return _prepend_items(buffered, _prepend_first_task(first_task, stream)), None
         try:
             first = first_task.result()
@@ -8282,11 +8360,14 @@ async def _close_responses_stream_best_effort(
 
 async def _stream_proxy_errors_as_response_failed(
     stream: AsyncIterator[str],
+    *,
+    preserve_quota_reset: bool = False,
 ) -> AsyncIterator[str]:
     async for line in _stream_response_error_events(
         stream,
         owns_reservation=False,
         reservation=None,
+        preserve_quota_reset=preserve_quota_reset,
     ):
         yield line
 
@@ -8301,6 +8382,7 @@ async def _stream_response_error_events(
     responses_owner_forward_dispatched_event: asyncio.Event | None = None,
     responses_owner_forward_rejected_event: asyncio.Event | None = None,
     preserve_native_failure_lifecycle: bool = False,
+    preserve_quota_reset: bool = False,
 ) -> AsyncIterator[str]:
     # ``_ResponsesReservationCleanup.scheduler`` is the cancel-safe cleanup
     # owner (none here).
@@ -8362,13 +8444,17 @@ async def _stream_response_error_events(
             # exception stores seconds.  Clients that do not implement the
             # directive safely ignore the extra comment line.
             retry_hint = f"retry: {max(1, math.ceil(exc.retry_after_seconds * 1000))}\n"
+        quota_error = error if (preserve_quota_reset and error and error.code == "usage_limit_reached") else None
         failed_event = response_failed_event(
             error.code if error and error.code else "upstream_error",
             error.message if error and error.message else "Upstream error",
             error.type if error and error.type else "server_error",
             response_id=response_id,
             error_param=error.param_state if error else None,
+            resets_at=quota_error.resets_at if quota_error else None,
         )
+        if quota_error and quota_error.resets_in_seconds is not None:
+            failed_event["response"]["error"]["resets_in_seconds"] = quota_error.resets_in_seconds
         if not local_refusal and error_code in {
             "stream_incomplete",
             "stream_idle_timeout",

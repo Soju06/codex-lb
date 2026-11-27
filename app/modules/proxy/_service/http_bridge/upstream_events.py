@@ -9,6 +9,7 @@ from typing import Any, TypeVar, cast
 
 import anyio
 
+from app.core.balancer.logic import freeze_reset_deadline
 from app.core.balancer.types import UpstreamError
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
 from app.core.clients.files import finalize_file as core_finalize_file  # noqa: F401
@@ -68,6 +69,7 @@ from app.modules.proxy._service.http_bridge.accepted_replay import (
     _http_bridge_accepted_capacity_retry_allowed,
     _stage_websocket_request_state_for_replay,
 )
+from app.modules.proxy._service.http_bridge.chat_recovery import _ChatBridgeQuotaRejected
 from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_MISSING_RESPONSE_CREATED_TIMEOUT_DETAIL,
     _await_task_deferring_cancellation,
@@ -226,6 +228,7 @@ from app.modules.proxy.continuity import is_http_bridge_account_neutral_replay
 from app.modules.proxy.helpers import (
     _normalize_error_code,
     is_upstream_model_capacity_error,
+    is_upstream_usage_limit_rejection,
 )
 from app.modules.proxy.tool_call_dedupe import (
     mark_duplicate_tool_call_downstream_event,
@@ -3044,6 +3047,71 @@ class _HTTPBridgeUpstreamEventsMixin:
                     if claimed_request_state not in claimed_terminal_request_states:
                         claimed_terminal_request_states.append(claimed_request_state)
 
+        # A quota terminal without any acceptance may hand the reservation back
+        # to the Chat consumer. Never reconnect on this shared reader task.
+        if (
+            event_type in {"error", "response.failed"}
+            and response_id is None
+            and terminal_request_state is not None
+            and terminal_request_state is matched_request_state
+            and pending_request_count == 1
+            and not has_other_pending_requests
+            and terminal_request_state.terminal_settlement_phase == "claimed"
+            and terminal_request_state.chat_quota_switch_allowed
+            and terminal_request_state.operation_id is None
+            and not terminal_request_state.operation_registered
+            and not terminal_request_state.draining_until_terminal
+            and terminal_request_state.event_queue is not None
+            and terminal_request_state.awaiting_response_created
+            and terminal_request_state.response_id is None
+            and terminal_request_state.response_event_count == 0
+            and not terminal_request_state.upstream_model_output_seen
+            and not terminal_request_state.downstream_visible
+            and terminal_request_state.last_downstream_sequence_number is None
+            and terminal_request_state.response_create_attempt_count == 1
+            and terminal_request_state.response_create_attempt is not None
+            and not terminal_request_state.response_create_attempt.disarmed
+            and not terminal_request_state.response_create_attempt.non_terminal_response_observed
+            and not is_upstream_model_capacity_error(error_message)
+        ):
+            quota_code = _normalize_error_code(
+                _websocket_event_error_code(event_type, payload),
+                _websocket_event_error_type(event_type, payload),
+            )
+            if quota_code in {"insufficient_quota", "quota_exceeded", "usage_not_included"} or (
+                is_upstream_usage_limit_rejection(error_code=quota_code, message=error_message)
+            ):
+                # Fence reuse before the gate is released. The original
+                # consumer retains the logical reservation and health queue.
+                session.upstream_control.reconnect_requested = True
+                session.upstream_control.retire_after_drain = True
+                now = clock.time()
+                error = _websocket_event_health_error(event_type, payload, error_message, now=now)
+                await self._handle_or_defer_precreated_stream_health(
+                    terminal_request_state,
+                    session.account,
+                    error,
+                    "usage_limit_reached" if quota_code in {"upstream_error", "server_error"} else quota_code,
+                )
+                self._cancel_request_state_api_key_reservation_heartbeat(terminal_request_state)
+                await _release_websocket_response_create_gate(
+                    terminal_request_state, session.response_create_gate, scheduler=scheduler
+                )
+                await self._maybe_release_idle_http_bridge_session_lease(session)
+                queue = terminal_request_state.event_queue
+                if queue is None:
+                    await self._release_websocket_request_state_reservation(terminal_request_state)
+                    return
+                terminal_request_state.chat_quota_rejection = _ChatBridgeQuotaRejected(
+                    session.account.id, freeze_reset_deadline(error, now=now)
+                )
+                lifecycle = terminal_request_state.deferred_account_backoff_lifecycle
+                if lifecycle is not None:
+                    lifecycle.settlement_owned = False
+                terminal_request_state.terminal_settlement_phase = None
+                queue.put_nowait(None)
+                return
+
         if len(grouped_previous_response_request_states) > 1:
             session.upstream_control.reconnect_requested = True
             if is_previous_response_not_found_event:
@@ -3812,6 +3880,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             if (
                 status_request_state is not None
                 and not status_request_state.chat_lite_bridge_selected
+                and not status_request_state.chat_recovery_enabled
                 and (
                     status_request_state.previous_response_id is None
                     or _http_bridge_accepted_anchored_replay_candidate(status_request_state)

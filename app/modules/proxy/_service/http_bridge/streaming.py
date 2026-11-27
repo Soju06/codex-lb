@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import logging
@@ -50,7 +51,7 @@ from app.core.metrics.prometheus import (
     stream_idle_timeout_total,
     stream_keepalive_sent_total,
 )
-from app.core.openai.dispatch_recovery import LocalChatDispatchEvidence
+from app.core.openai.dispatch_recovery import ChatPreDispatchRetry, LocalChatDispatchEvidence
 from app.core.openai.requests import (
     ResponsesRequest,
 )
@@ -80,6 +81,12 @@ from app.modules.proxy._service.compact import (
 )
 from app.modules.proxy._service.compact import (
     _sticky_key_from_compact_payload as _sticky_key_from_compact_payload,
+)
+from app.modules.proxy._service.http_bridge.chat_recovery import (
+    _chat_retryable_pre_send_transport,
+    _ChatBridgeQuotaRejected,
+    _ChatBridgeRecovery,
+    _HTTPBridgeExpiredBeforeDispatch,
 )
 from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_COOLDOWN_SUPPRESSION_ATTR,
@@ -954,6 +961,8 @@ class _HTTPBridgeStreamingMixin:
         enforce_openai_sdk_contract: bool = True,
         http_bridge_active: bool | None = None,
         report_chat_dispatch: bool = False,
+        recover_streaming_chat: bool = False,
+        chat_retry: ChatPreDispatchRetry | None = None,
         capacity_startup_wait_event: asyncio.Event | None = None,
         capacity_startup_ready_event: asyncio.Event | None = None,
     ) -> AsyncIterator[str]:
@@ -981,6 +990,8 @@ class _HTTPBridgeStreamingMixin:
             enforce_openai_sdk_contract=enforce_openai_sdk_contract,
             http_bridge_active=http_bridge_active,
             report_chat_dispatch=report_chat_dispatch,
+            recover_streaming_chat=recover_streaming_chat,
+            chat_retry=chat_retry,
             capacity_startup_wait_event=capacity_startup_wait_event,
             capacity_startup_ready_event=capacity_startup_ready_event,
         )
@@ -1008,6 +1019,8 @@ class _HTTPBridgeStreamingMixin:
         enforce_openai_sdk_contract: bool = True,
         http_bridge_active: bool | None = None,
         report_chat_dispatch: bool = False,
+        recover_streaming_chat: bool = False,
+        chat_retry: ChatPreDispatchRetry | None = None,
         capacity_startup_wait_event: asyncio.Event | None = None,
         capacity_startup_ready_event: asyncio.Event | None = None,
     ) -> AsyncIterator[str]:
@@ -1208,9 +1221,22 @@ class _HTTPBridgeStreamingMixin:
                 yield line
             return
 
+        chat_recovery = (
+            _ChatBridgeRecovery(
+                clock_for(self).monotonic() + _http_bridge_request_budget_seconds(_service_get_settings()),
+                retry=chat_retry,
+            )
+            if recover_streaming_chat
+            and not forwarded_request
+            and not _http_bridge_requires_cluster_registration(_service_get_settings())
+            else None
+        )
+        configured_retry = chat_recovery is not None and chat_recovery.retry is not None
         chat_dispatch = (
-            LocalChatDispatchEvidence()
-            if report_chat_dispatch and not forwarded_request and payload.previous_response_id is None
+            LocalChatDispatchEvidence(report=report_chat_dispatch, retry=chat_retry if configured_retry else None)
+            if (report_chat_dispatch or configured_retry)
+            and not forwarded_request
+            and payload.previous_response_id is None
             else None
         )
         request_scope_id = ensure_request_scope_id()
@@ -1250,8 +1276,11 @@ class _HTTPBridgeStreamingMixin:
                     bridge_payload=bridge_payload,
                     inline_image_request=inline_image_request_admitted,
                     **({"chat_dispatch": chat_dispatch} if chat_dispatch is not None else {}),
+                    **({"chat_recovery": chat_recovery} if chat_recovery is not None else {}),
                 ):
                     bridge_yielded_any = True
+                    if configured_retry and chat_retry is not None:
+                        chat_retry.output_started = True
                     yield line
             except ProxyResponseError as exc:
                 # A transient failure to establish the bridge's upstream
@@ -1301,7 +1330,9 @@ class _HTTPBridgeStreamingMixin:
                 prepared_anchor = getattr(exc, _HTTP_BRIDGE_PREPARED_ANCHOR_ATTR, False)
                 if (
                     bridge_yielded_any
+                    or configured_retry
                     or api_key_reservation is not None
+                    or (chat_recovery is not None and (chat_recovery.quota_rejections or chat_recovery.reconnects))
                     or not pre_submit_failure
                     or prepared_anchor
                     or (transport_failure_code is None and not cooldown_suppression)
@@ -1335,12 +1366,19 @@ class _HTTPBridgeStreamingMixin:
                         )
                     if (
                         chat_dispatch is not None
+                        and chat_dispatch.report
                         and chat_dispatch.exclusive
                         and pre_submit_failure
                         and not prepared_anchor
-                        and (exc.local_websocket_dial_failure or cooldown_suppression)
+                        and (
+                            exc.local_websocket_dial_failure
+                            or cooldown_suppression
+                            or isinstance(exc, _HTTPBridgeExpiredBeforeDispatch)
+                        )
                     ):
-                        exc.chat_dispatch_state = chat_dispatch.transport_failure() or "not_dispatched"
+                        exc.chat_dispatch_state = (
+                            chat_dispatch.transport_failure() if chat_dispatch.attempts else "not_dispatched"
+                        )
                     raise
                 if chat_dispatch is not None:
                     chat_dispatch.exclusive = False
@@ -1371,7 +1409,9 @@ class _HTTPBridgeStreamingMixin:
                         if lifecycle.settlement_confirmed:
                             await self._drain_deferred_account_error_backoffs(pending_backoffs)
                         elif not lifecycle.settlement_owned and (
-                            pending_backoffs or lifecycle.reservation != api_key_reservation
+                            pending_backoffs
+                            or lifecycle.pending_stream_health
+                            or lifecycle.reservation != api_key_reservation
                         ):
                             # Session creation can fail before the request is
                             # submitted. Until submit returns, this wrapper owns
@@ -1387,7 +1427,11 @@ class _HTTPBridgeStreamingMixin:
                                 )
                             else:
                                 lifecycle.settlement_confirmed = True
-                                await self._drain_deferred_account_error_backoffs(pending_backoffs)
+                                try:
+                                    await self._drain_deferred_account_error_backoffs(pending_backoffs)
+                                finally:
+                                    if lifecycle.pending_stream_health:
+                                        await self._apply_deferred_keyed_stream_health(lifecycle.pending_stream_health)
                 finally:
                     await _release_http_bridge_unanchored_handoffs_for_request(
                         self,
@@ -1450,6 +1494,7 @@ class _HTTPBridgeStreamingMixin:
         bridge_payload: JsonObject | None = None,
         inline_image_request: bool = False,
         chat_dispatch: LocalChatDispatchEvidence | None = None,
+        chat_recovery: _ChatBridgeRecovery | None = None,
         _denied_anchor_request_id: str | None = None,
     ) -> AsyncIterator[str]:
         scheduler = scheduler_for(self)
@@ -1512,6 +1557,14 @@ class _HTTPBridgeStreamingMixin:
             lifecycle = _DeferredAccountBackoffLifecycle(
                 reservation=reservation,
                 pending_backoffs=pending_backoffs,
+                pending_stream_health=(
+                    previous_lifecycle.pending_stream_health
+                    if chat_recovery is not None
+                    and previous_lifecycle is not None
+                    and not previous_lifecycle.settlement_owned
+                    and same_reservation
+                    else []
+                ),
             )
             deferred_account_backoff_tracker.current_lifecycle = lifecycle
             return lifecycle
@@ -1553,12 +1606,15 @@ class _HTTPBridgeStreamingMixin:
                     **frame_budget_kwargs,
                 )
             request_state.chat_dispatch = chat_dispatch
+            request_state.chat_recovery_enabled = chat_recovery is not None
             if chat_dispatch is not None and request_payload.previous_response_id is not None:
                 chat_dispatch.exclusive = False
             request_state.capacity_startup_wait_event = capacity_startup_wait_event
             request_state.capacity_startup_ready_event = capacity_startup_ready_event
             lifecycle = begin_bridge_lifecycle(request_state.api_key_reservation)
             request_state.deferred_account_error_backoffs = lifecycle.pending_backoffs
+            if chat_recovery is not None:
+                request_state.deferred_keyed_stream_health = lifecycle.pending_stream_health
             request_state.deferred_account_backoff_tracker = deferred_account_backoff_tracker
             request_state.deferred_account_backoff_lifecycle = lifecycle
             request_state.durable_owner_dead = dead_owner_anchor
@@ -2256,13 +2312,19 @@ class _HTTPBridgeStreamingMixin:
             request_state.fresh_upstream_request_text = client_full_resend_fresh_upstream_request_text
             request_state.fresh_upstream_request_is_retry_safe = True
         settings = _service_get_settings()
-        request_deadline = request_state.started_at + _http_bridge_request_budget_seconds(settings)
+        request_deadline = (
+            chat_recovery.deadline
+            if chat_recovery is not None
+            else request_state.started_at + _http_bridge_request_budget_seconds(settings)
+        )
         session_creation_headers = (
             without_http_bridge_session_affinity_headers(headers)
             if account_neutral_recovery or owner_bound_full_resend_ignores_broad_session
             else dict(headers)
         )
-        fresh_replay_excluded_account_ids: set[str] = set()
+        fresh_replay_excluded_account_ids: set[str] = set(chat_recovery.quota_rejections if chat_recovery else ())
+        if chat_recovery is not None and chat_recovery.unsent_owner is not None:
+            request_state.preferred_account_id = chat_recovery.unsent_owner
         model_transition_owner_conflict_fork_attempted = False
         unanchored_fork_spill_attempted = False
         owner_retirement_attempted = False
@@ -2657,8 +2719,22 @@ class _HTTPBridgeStreamingMixin:
             raise owner_unavailable
 
         while True:
+            if (
+                chat_recovery is not None
+                and chat_recovery.retry is not None
+                and chat_dispatch is not None
+                and (
+                    bridge_session_key.strength != "soft"
+                    or request_state.preferred_account_id is not None
+                    or request_state.hard_continuity_anchor
+                    or file_required_preferred_account
+                    or (durable_lookup is not None and durable_lookup.latest_response_id is not None)
+                    or not responses_payload_is_account_neutral_fresh_replay(effective_payload.to_payload())
+                )
+            ):
+                chat_dispatch.exclusive = False
             try:
-                session_or_forward = await self._get_or_create_http_bridge_session(
+                create = self._get_or_create_http_bridge_session(
                     bridge_session_key,
                     headers=dict(session_creation_headers),
                     affinity=affinity,
@@ -2697,14 +2773,34 @@ class _HTTPBridgeStreamingMixin:
                     request_stage=request_state.request_stage,
                     preferred_account_id=request_state.preferred_account_id,
                     preferred_account_has_continuity_provenance=preferred_account_has_continuity_provenance,
-                    fallback_on_preferred_account_unavailable=not file_required_preferred_account,
+                    fallback_on_preferred_account_unavailable=(
+                        not file_required_preferred_account
+                        and (chat_recovery is None or chat_recovery.unsent_owner is None)
+                    ),
                     request_usage_budget=request_state.request_usage_budget,
                     request_deadline=request_deadline,
                     session_header_fallback_key=session_header_fallback_key,
                     exclude_account_ids=fresh_replay_excluded_account_ids or None,
+                    **(
+                        {"chat_quota_rejections": chat_recovery.quota_rejections}
+                        if chat_recovery is not None and chat_recovery.quota_rejections
+                        else {}
+                    ),
+                    **({"configured_chat_retry": True} if chat_recovery is not None and chat_recovery.retry else {}),
                     deferred_account_backoff_lifecycle=request_state.deferred_account_backoff_lifecycle,
                     defer_account_health_writes=request_state.api_key_reservation is not None,
                 )
+                if chat_recovery is None:
+                    session_or_forward = await create
+                else:
+                    try:
+                        session_or_forward = await scheduler_for(self).wait_for(
+                            create, timeout=max(0.0, request_deadline - clock_for(self).monotonic())
+                        )
+                    except TimeoutError as exc:
+                        raise ProxyResponseError(
+                            504, openai_error("upstream_request_timeout", "Chat bridge request timed out")
+                        ) from exc
             except ProxyResponseError as exc:
                 # Session creation failed before the turn was submitted
                 # upstream; record that provenance so the outer wrapper knows
@@ -3553,7 +3649,13 @@ class _HTTPBridgeStreamingMixin:
             and bridge_session_key.affinity_kind == "prompt_cache"
             and bridge_session_key.strength == "soft"
             and not file_required_preferred_account
-            and not fresh_replay_excluded_account_ids
+            and (
+                not fresh_replay_excluded_account_ids
+                or (
+                    chat_recovery is not None
+                    and fresh_replay_excluded_account_ids == chat_recovery.quota_rejections.keys()
+                )
+            )
             and isinstance(lite_variant.input, list)
         ):
             request_state.chat_lite_bridge_prefix = (lite_variant.input[0], lite_variant.input[1])
@@ -3574,6 +3676,19 @@ class _HTTPBridgeStreamingMixin:
             request_deadline=request_deadline,
         )
         request_state.file_required_preferred_account = file_required_preferred_account
+        request_state.chat_quota_switch_allowed = (
+            chat_recovery is not None
+            and bridge_session_key.strength == "soft"
+            and session.key.strength == "soft"
+            and incoming_turn_state_header is None
+            and incoming_session_header is None
+            and (durable_lookup is None or durable_lookup.latest_response_id is None)
+            and not file_required_preferred_account
+            and request_state.preferred_account_id is None
+            and not request_state.hard_continuity_anchor
+            and not request_state.proxy_injected_previous_response_id
+            and responses_payload_is_account_neutral_fresh_replay(effective_payload.to_payload())
+        )
         request_state.bridge_soft_capacity_reroute_allowed = (
             bridge_session_key.strength == "soft"
             and request_state.previous_response_id is None
@@ -3702,6 +3817,19 @@ class _HTTPBridgeStreamingMixin:
                 yield event_block
                 yielded_any = True
         except ProxyResponseError as exc:
+            if (
+                chat_recovery is not None
+                and isinstance(exc, _HTTPBridgeExpiredBeforeDispatch)
+                and request_state.response_create_attempt_count == 0
+                and not request_state.operation_registered
+                and not request_state.recovery_attempt_claimed
+                and not request_state.operation_rebind_required
+                and not request_state.recovery_attempt_dispatched
+            ):
+                setattr(exc, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, True)
+                if not request_state.chat_quota_switch_allowed:
+                    chat_recovery.unsent_owner = session.account.id
+                raise
             if request_state.chat_lite_bridge_selected and not yielded_any:
                 raise
             if yielded_any:
@@ -4478,23 +4606,62 @@ class _HTTPBridgeStreamingMixin:
     async def _stream_via_http_bridge(
         self: Any,
         *args: Any,
+        chat_recovery: _ChatBridgeRecovery | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[str]:
-        """Run one bridge request and release its process-level anchor pins."""
+        """Run a logical bridge request; only its consumer opens replacements."""
         request_id = ensure_request_id()
-        inner_stream = self._stream_via_http_bridge_impl(
-            *args,
-            _denied_anchor_request_id=request_id,
-            **kwargs,
-        )
+        chat_dispatch: LocalChatDispatchEvidence | None = kwargs.get("chat_dispatch")
         try:
-            async for event_block in inner_stream:
-                yield event_block
+            while True:
+                if chat_recovery is not None:
+                    chat_recovery.check_deadline(clock_for(self), request_id=request_id)
+                inner_stream = self._stream_via_http_bridge_impl(
+                    *args,
+                    _denied_anchor_request_id=request_id,
+                    **({"chat_recovery": chat_recovery} if chat_recovery is not None else {}),
+                    **kwargs,
+                )
+                try:
+                    async with contextlib.aclosing(inner_stream):
+                        async for event_block in inner_stream:
+                            yield event_block
+                    return
+                except _ChatBridgeQuotaRejected as rejection:
+                    # A local keepalive can commit the HTTP stream without accepting this send.
+                    assert chat_recovery is not None
+                    chat_recovery.exclude_rejected_account(rejection, request_id=request_id)
+                except ProxyResponseError as exc:
+                    if (
+                        chat_recovery is None
+                        or not getattr(exc, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, False)
+                        or not _chat_retryable_pre_send_transport(exc, configured=chat_recovery.retry is not None)
+                    ):
+                        if chat_recovery is not None and (chat_recovery.quota_rejections or chat_recovery.reconnects):
+                            code, _ = _proxy_error_code_message(exc)
+                            logger.info("chat_bridge_recovery_stop request_id=%s reason=%s", request_id, code)
+                        raise
+                    if chat_recovery.retry is not None and (
+                        chat_dispatch is None
+                        or not chat_dispatch.exclusive
+                        or chat_dispatch.attempts != 0
+                        or chat_dispatch.accepted
+                        or getattr(exc, _HTTP_BRIDGE_PREPARED_ANCHOR_ATTR, False)
+                    ):
+                        raise
+                    await chat_recovery.backoff(
+                        exc,
+                        reason="expired_before_send" if isinstance(exc, _HTTPBridgeExpiredBeforeDispatch) else "dial",
+                        request_id=request_id,
+                        clock=clock_for(self),
+                        scheduler=scheduler_for(self),
+                    )
+        except asyncio.CancelledError:
+            if chat_recovery is not None:
+                logger.info("chat_bridge_recovery_stop request_id=%s reason=cancelled", request_id)
+            raise
         finally:
-            try:
-                await inner_stream.aclose()
-            finally:
-                _release_http_bridge_denied_anchor_fences(self, request_id)
+            _release_http_bridge_denied_anchor_fences(self, request_id)
 
     async def _reset_http_bridge_session_after_local_terminal_error(
         self: Any,
@@ -4806,7 +4973,7 @@ class _HTTPBridgeStreamingMixin:
                     )
                 lifecycle = request_state.deferred_account_backoff_lifecycle
                 if lifecycle is not None:
-                    lifecycle.settlement_owned = True
+                    lifecycle.settlement_owned = request_state.chat_quota_rejection is None
                 _signal_propagated_responses_service_cleanup_ready()
             except ProxyResponseError as exc:
                 if request_state.bridge_soft_capacity_reroute_allowed:
@@ -5432,6 +5599,8 @@ class _HTTPBridgeStreamingMixin:
                 else:
                     event_block = await event_queue.get()
                 if event_block is None:
+                    if request_state.chat_quota_rejection is not None:
+                        raise request_state.chat_quota_rejection
                     break
                 keepalive_count = 0
                 # A real upstream event means the stream is active again; do

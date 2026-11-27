@@ -7,7 +7,7 @@ import random
 import socket
 import time
 from dataclasses import dataclass
-from typing import Collection, Iterable, Literal
+from typing import Collection, Iterable, Literal, Mapping
 
 from app.core.balancer.types import FailureClass, UpstreamError
 from app.core.usage import PLAN_CAPACITY_CREDITS_SECONDARY
@@ -173,6 +173,8 @@ def pool_usage_exhaustion(
     current: float,
     ignore_standard_quota: bool = False,
     ignore_standard_quota_account_ids: Collection[str] | None = None,
+    request_quota_rejections: Mapping[str, int | float | None] | None = None,
+    excluded_account_ids: Collection[str] = (),
 ) -> SelectionResult | None:
     """Describe pool-wide subscription exhaustion without parsing retry text."""
     if ignore_standard_quota:
@@ -215,9 +217,10 @@ def pool_usage_exhaustion(
             return None
         return max(candidates)
 
+    state_list = list(states)
     eligible = [
         state
-        for state in states
+        for state in state_list
         if not state.ignore_standard_quota
         and state.account_id not in ignored_account_ids
         and state.status
@@ -226,6 +229,36 @@ def pool_usage_exhaustion(
             AccountStatus.DEACTIVATED,
         )
     ]
+    if request_quota_rejections is not None:
+        # Exclusions for transport, capacity or policy are not quota evidence.
+        if any(state.ignore_standard_quota or state.account_id in ignored_account_ids for state in state_list):
+            return None
+        excluded = set(excluded_account_ids)
+        resets: list[float] = []
+        for state in eligible:
+            account_id = state.account_id
+            if state.status == AccountStatus.REAUTH_REQUIRED:
+                return None
+            if account_id in excluded:
+                if account_id not in request_quota_rejections:
+                    return None
+                reset_at = request_quota_rejections[account_id]
+            else:
+                if not _usage_exhausted(state):
+                    return None
+                reset_at = _usage_exhausted_reset_at(state)
+            if reset_at is not None:
+                if reset_at <= current:
+                    return None
+                resets.append(reset_at)
+        if not eligible:
+            return None
+        return SelectionResult(
+            None,
+            "Account pool usage limit reached",
+            error_code=USAGE_LIMIT_REACHED,
+            resets_at=int(min(resets)) if resets else None,
+        )
     if not eligible or any(not _usage_exhausted(state) for state in eligible):
         return None
 

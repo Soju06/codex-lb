@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Literal, NoReturn, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, Protocol, cast
 
 import anyio
 
@@ -51,6 +51,9 @@ from app.modules.proxy.load_balancer import (
 )
 from app.modules.proxy.tool_call_dedupe import ToolCallDedupeKey
 from app.modules.proxy.work_admission import AdmissionLease
+
+if TYPE_CHECKING:
+    from app.modules.proxy._service.http_bridge.chat_recovery import _ChatBridgeQuotaRejected
 
 logger = logging.getLogger(__name__)
 
@@ -945,6 +948,7 @@ class _HTTPBridgeCompletedDeliveryScope:
 class _DeferredAccountBackoffLifecycle:
     reservation: ApiKeyUsageReservationData | None
     pending_backoffs: dict[str, Account] = field(default_factory=dict)
+    pending_stream_health: list[_DeferredKeyedStreamHealthPenalty] = field(default_factory=list)
     settlement_owned: bool = False
     settlement_confirmed: bool = False
 
@@ -1026,6 +1030,9 @@ class _WebSocketRequestState:
     response_create_sent_at: float | None = None
     response_create_attempt_count: int = 0
     chat_dispatch: LocalChatDispatchEvidence | None = None
+    chat_recovery_enabled: bool = False
+    chat_quota_switch_allowed: bool = False
+    chat_quota_rejection: _ChatBridgeQuotaRejected | None = None
     chat_lite_bridge_prefix: tuple[JsonValue, JsonValue] | None = None
     chat_lite_bridge_selected: bool = False
     response_create_attempt: _HTTPBridgeResponseCreateAttempt | None = None

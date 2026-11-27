@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import logging
 from collections import deque
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import replace
 from typing import Any, Literal, TypeVar, overload
 from uuid import uuid4
@@ -363,6 +363,8 @@ class _HTTPBridgeMixin(
         request_deadline: float | None = None,
         session_header_fallback_key: "_HTTPBridgeSessionKey | None" = None,
         exclude_account_ids: Collection[str] | None = None,
+        chat_quota_rejections: Mapping[str, int | float | None] | None = None,
+        configured_chat_retry: bool = False,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
     ) -> "_HTTPBridgeSession": ...
@@ -396,6 +398,8 @@ class _HTTPBridgeMixin(
         request_deadline: float | None = None,
         session_header_fallback_key: "_HTTPBridgeSessionKey | None" = None,
         exclude_account_ids: Collection[str] | None = None,
+        chat_quota_rejections: Mapping[str, int | float | None] | None = None,
+        configured_chat_retry: bool = False,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
     ) -> "_HTTPBridgeSession | _HTTPBridgeOwnerForward": ...
@@ -428,6 +432,8 @@ class _HTTPBridgeMixin(
         request_deadline: float | None = None,
         session_header_fallback_key: "_HTTPBridgeSessionKey | None" = None,
         exclude_account_ids: Collection[str] | None = None,
+        chat_quota_rejections: Mapping[str, int | float | None] | None = None,
+        configured_chat_retry: bool = False,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
     ) -> "_HTTPBridgeSession | _HTTPBridgeOwnerForward":
@@ -702,6 +708,7 @@ class _HTTPBridgeMixin(
                 reusable = (
                     not force_goal_restart_account_reselection
                     and existing is not None
+                    and (not chat_quota_rejections or existing.account.id not in chat_quota_rejections)
                     and _http_bridge_session_reusable_for_lookup(
                         session=existing,
                         key=key,
@@ -1484,6 +1491,7 @@ class _HTTPBridgeMixin(
                 if (
                     not force_goal_restart_account_reselection
                     and not session.closed
+                    and (not chat_quota_rejections or session.account.id not in chat_quota_rejections)
                     and _http_bridge_session_account_active(session)
                     and _http_bridge_session_allows_api_key(session, api_key)
                     and _http_bridge_compatible(session, request_model, request_service_tier, True)
@@ -1557,6 +1565,8 @@ class _HTTPBridgeMixin(
                     "request_usage_budget": request_usage_budget,
                     "request_deadline": request_deadline,
                     "exclude_account_ids": exclude_account_ids,
+                    **({"chat_quota_rejections": chat_quota_rejections} if chat_quota_rejections else {}),
+                    **({"configured_chat_retry": True} if configured_chat_retry else {}),
                     "deferred_account_backoff_lifecycle": deferred_account_backoff_lifecycle,
                     "defer_account_health_writes": defer_account_health_writes,
                 }
@@ -1574,6 +1584,8 @@ class _HTTPBridgeMixin(
                         "request_usage_budget",
                         "request_deadline",
                         "exclude_account_ids",
+                        "chat_quota_rejections",
+                        "configured_chat_retry",
                         "preferred_account_is_continuity_owner",
                         "deferred_account_backoff_lifecycle",
                         "defer_account_health_writes",
@@ -1723,6 +1735,8 @@ class _HTTPBridgeMixin(
         request_usage_budget: ApiKeyRequestUsageBudget | None = None,
         request_deadline: float | None = None,
         exclude_account_ids: Collection[str] | None = None,
+        chat_quota_rejections: Mapping[str, int | float | None] | None = None,
+        configured_chat_retry: bool = False,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
     ) -> "_HTTPBridgeSession":
@@ -1775,6 +1789,7 @@ class _HTTPBridgeMixin(
                 "model": request_model,
                 "service_tier": request_service_tier,
                 "exclude_account_ids": excluded_account_ids,
+                **({"chat_quota_rejections": chat_quota_rejections} if chat_quota_rejections else {}),
                 "preferred_account_id": proxy_connect_failover.preferred_account_id,
                 "preferred_account_is_continuity_owner": preferred_account_is_continuity_owner,
                 "lease_kind": "stream",
@@ -1843,7 +1858,7 @@ class _HTTPBridgeMixin(
                 )
                 break
             except ProxyResponseError as exc:
-                if await proxy_connect_failover.handle(
+                if not configured_chat_retry and await proxy_connect_failover.handle(
                     self,
                     account,
                     selected_account_lease,
@@ -1880,7 +1895,7 @@ class _HTTPBridgeMixin(
                     )
                     break
                 except ProxyResponseError as retry_exc:
-                    if await proxy_connect_failover.handle(
+                    if not configured_chat_retry and await proxy_connect_failover.handle(
                         self,
                         account,
                         selected_account_lease,

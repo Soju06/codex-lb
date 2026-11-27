@@ -30,7 +30,12 @@ import {
 
 const ACCOUNT_LIST_VISIBLE_ROWS = 8;
 const ACCOUNT_LIST_ROW_HEIGHT_REM = 4.5;
-const ACCOUNT_LIST_COLUMNS = "minmax(13rem,1.3fr) 7.75rem 5rem minmax(14rem,1.2fr) 7.5rem 7.5rem minmax(8rem,0.8fr) 4.5rem 8rem";
+// The drain-priority track (4.5rem before the actions track) only exists while
+// the routing strategy makes the priority meaningful; without it the grid
+// returns to its pre-priority shape.
+const ACCOUNT_LIST_COLUMNS = "minmax(13rem,1.3fr) 7.75rem 5rem minmax(14rem,1.2fr) 7.5rem 7.5rem minmax(8rem,0.8fr) 8rem";
+const ACCOUNT_LIST_COLUMNS_WITH_DRAIN_PRIORITY =
+  "minmax(13rem,1.3fr) 7.75rem 5rem minmax(14rem,1.2fr) 7.5rem 7.5rem minmax(8rem,0.8fr) 4.5rem 8rem";
 
 type AccountListProps = {
   accounts: AccountSummary[];
@@ -38,6 +43,11 @@ type AccountListProps = {
   sort?: AccountListSort;
   onSortChange?: (sort: AccountListSort) => void;
   onAction?: (account: AccountSummary, action: AccountAction) => void;
+  // The sequential drain priority only orders accounts under the
+  // sequential_drain strategy; under every other strategy the column and its
+  // header are omitted rather than showing a value that routing ignores.
+  // Undefined keeps the column (standalone renders and existing callers).
+  drainPriorityApplies?: boolean;
 };
 
 export type AccountListSortKey = "account" | "status" | "plan" | "quota" | "subscriptionCredits" | "purchasedCredits" | "warmup" | "sequentialDrainPriority";
@@ -304,12 +314,18 @@ export function AccountList({
   sort: controlledSort,
   onSortChange,
   onAction,
+  drainPriorityApplies = true,
 }: AccountListProps) {
   const { t } = useTranslation();
   const dateDisplayFormat = useDateDisplayFormatStore((state) => state.dateDisplayFormat);
   const blurred = usePrivacyStore((s) => s.blurred);
   const [uncontrolledSort, setUncontrolledSort] = useState<AccountListSort>(null);
   const sort = controlledSort === undefined ? uncontrolledSort : controlledSort;
+  const showDrainPriority = drainPriorityApplies;
+  const columns = showDrainPriority ? ACCOUNT_LIST_COLUMNS_WITH_DRAIN_PRIORITY : ACCOUNT_LIST_COLUMNS;
+  const visibleHeaders = SORTABLE_HEADERS.filter(
+    (header) => showDrainPriority || header.key !== "sequentialDrainPriority",
+  );
   const sortedAccounts = useMemo(() => {
     if (!sort) {
       return accounts;
@@ -351,14 +367,17 @@ export function AccountList({
       className="overflow-x-auto rounded-lg border bg-card"
     >
       <div
-        className="min-w-[80.5rem] divide-y overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className={cn(
+          "divide-y overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+          showDrainPriority ? "min-w-[80.5rem]" : "min-w-[76rem]",
+        )}
         style={{ maxHeight: `${ACCOUNT_LIST_VISIBLE_ROWS * ACCOUNT_LIST_ROW_HEIGHT_REM}rem` }}
       >
         <div
           className="sticky top-0 z-10 grid gap-3 border-b bg-card/95 px-3 py-2 text-[11px] font-medium uppercase tracking-wider text-muted-foreground backdrop-blur supports-[backdrop-filter]:bg-card/85"
-          style={{ gridTemplateColumns: ACCOUNT_LIST_COLUMNS }}
+          style={{ gridTemplateColumns: columns }}
         >
-	          {SORTABLE_HEADERS.map((header) => (
+	          {visibleHeaders.map((header) => (
 	            <SortHeader
 	              key={header.key}
 	              label={t(SORTABLE_HEADER_KEY[header.key], { defaultValue: header.label })}
@@ -403,7 +422,7 @@ export function AccountList({
               key={account.accountId}
               data-testid="account-list-row"
               className="grid min-h-[4.5rem] items-center gap-3 px-3 py-2 text-sm"
-              style={{ animationDelay: `${index * 50}ms`, gridTemplateColumns: ACCOUNT_LIST_COLUMNS }}
+              style={{ animationDelay: `${index * 50}ms`, gridTemplateColumns: columns }}
             >
               <div className="min-w-0">
                 <p className="truncate font-medium leading-tight">
@@ -437,21 +456,23 @@ export function AccountList({
 	                </p>
                 <p className="truncate text-[11px] text-muted-foreground">{warmupDetail}</p>
               </div>
-              <div className="min-w-0 text-xs" data-testid="account-list-drain-priority">
-                <p
-                  className={cn(
-                    "font-medium tabular-nums",
-                    account.sequentialDrainPriority != null ? "text-foreground" : "text-muted-foreground",
-                  )}
-                  title={
-                    account.sequentialDrainPriority != null
-                      ? t("dashboard.accountList.drainPriorityValueAria", { value: account.sequentialDrainPriority })
-                      : t("dashboard.accountList.drainPriorityUnset")
-                  }
-                >
-                  {account.sequentialDrainPriority != null ? account.sequentialDrainPriority : "—"}
-                </p>
-              </div>
+              {showDrainPriority ? (
+                <div className="min-w-0 text-xs" data-testid="account-list-drain-priority">
+                  <p
+                    className={cn(
+                      "font-medium tabular-nums",
+                      account.sequentialDrainPriority != null ? "text-foreground" : "text-muted-foreground",
+                    )}
+                    title={
+                      account.sequentialDrainPriority != null
+                        ? t("dashboard.accountList.drainPriorityValueAria", { value: account.sequentialDrainPriority })
+                        : t("dashboard.accountList.drainPriorityUnset")
+                    }
+                  >
+                    {account.sequentialDrainPriority != null ? account.sequentialDrainPriority : "—"}
+                  </p>
+                </div>
+              ) : null}
               <div className="flex flex-wrap justify-end gap-1">
                 <Button
                   type="button"

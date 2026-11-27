@@ -409,6 +409,36 @@ describe("AccountActions", () => {
     ).toHaveValue(7);
   });
 
+  it("hides the priority editor when the strategy does not apply", () => {
+    const account = createAccountSummary({ sequentialDrainPriority: 7 });
+
+    render(
+      <AccountActions
+        account={account}
+        busy={false}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onProbe={vi.fn()}
+        onDelete={vi.fn()}
+        onReauth={vi.fn()}
+        onExportAuth={vi.fn()}
+        onResetCredit={vi.fn()}
+        onSecurityWorkAuthorizedChange={vi.fn()}
+        onLimitWarmupChange={vi.fn()}
+        onRoutingPolicyChange={vi.fn()}
+        onSequentialDrainPriorityChange={vi.fn()}
+        drainPriorityApplies={false}
+      />,
+    );
+
+    expect(screen.queryByText("Sequential drain priority")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("spinbutton", { name: "Sequential drain priority" }),
+    ).not.toBeInTheDocument();
+    // The routing-policy selector stays: it applies to non-drain strategies.
+    expect(screen.getByText("Routing policy")).toBeInTheDocument();
+  });
+
   it("commits an edited sequential drain priority on blur", async () => {
     const user = userEvent.setup();
     const onSequentialDrainPriorityChange = vi.fn();

@@ -80,6 +80,12 @@ export function AccountsPage() {
   );
   const showResetCreditBadges = settingsQuery.data?.showResetCreditBadges ?? true;
   const showResetCreditExpiryBadge = settingsQuery.data?.showResetCreditExpiryBadge ?? true;
+  // The sequential drain priority only orders accounts under the
+  // sequential_drain strategy, so the editor is omitted elsewhere. While
+  // settings load the editor stays, avoiding a flash on every accounts visit.
+  const drainPriorityApplies = settingsQuery.data
+    ? settingsQuery.data.routingStrategy === "sequential_drain"
+    : true;
   const quotaDisplay = useAccountQuotaDisplayStore((s) => s.quotaDisplay);
   const sortedAccounts = useMemo(
     () => sortAccountsForDisplay(accounts, quotaDisplay, accountSortMode),
@@ -246,6 +252,7 @@ export function AccountsPage() {
                 sequentialDrainPriority,
               })
             }
+            drainPriorityApplies={drainPriorityApplies}
             onSecurityWorkAuthorizedChange={(accountId, enabled) =>
               void updateMutation.mutateAsync({
                 accountId,

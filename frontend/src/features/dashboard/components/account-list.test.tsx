@@ -139,6 +139,31 @@ describe("AccountList", () => {
     ).toHaveAttribute("title", "Sequential drain priority unset");
   });
 
+  it("hides the drain priority column when the strategy does not apply", () => {
+    render(
+      <AccountList
+        accounts={[
+          createAccountSummary({
+            accountId: "acc-priority",
+            displayName: "Priority Account",
+            sequentialDrainPriority: 3,
+          }),
+        ]}
+        drainPriorityApplies={false}
+      />,
+    );
+
+    expect(screen.queryByRole("button", { name: "Priority" })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("account-list-drain-priority")).not.toBeInTheDocument();
+    // The grid returns to its pre-priority shape: no priority track, narrower
+    // minimum width.
+    const list = screen.getByTestId("dashboard-account-list");
+    expect(list.firstElementChild).toHaveClass("min-w-[76rem]");
+    const row = screen.getByTestId("account-list-row");
+    expect(row.style.gridTemplateColumns).not.toContain("4.5rem");
+    expect(row).toHaveTextContent("Priority Account");
+  });
+
   it("sorts by sequential drain priority with unset accounts last", async () => {
     const user = userEvent.setup();
     render(

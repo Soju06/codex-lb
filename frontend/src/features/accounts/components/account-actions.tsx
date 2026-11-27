@@ -53,6 +53,11 @@ export type AccountActionsProps = {
     accountId: string,
     sequentialDrainPriority: number | null,
   ) => void;
+  // The sequential drain priority only orders accounts under the
+  // sequential_drain strategy; under every other strategy the editor is
+  // omitted rather than offering a value routing ignores. Undefined keeps it
+  // (standalone renders and existing callers).
+  drainPriorityApplies?: boolean;
 };
 
 // The backend stores the priority as a 32-bit integer, so anything wider is
@@ -95,6 +100,7 @@ export function AccountActions({
   onLimitWarmupChange,
   onRoutingPolicyChange,
   onSequentialDrainPriorityChange,
+  drainPriorityApplies = true,
 }: AccountActionsProps) {
   const { t } = useTranslation();
   const [priorityDraft, setPriorityDraft] = useState(() =>
@@ -174,45 +180,47 @@ export function AccountActions({
             </Select>
           </div>
 
-          <div className="flex flex-col gap-2 rounded-md border bg-muted/30 p-3 sm:flex-row sm:items-center sm:gap-3">
-            <div className="flex min-w-0 items-center gap-2 text-sm font-medium sm:min-w-36">
-              <ListOrdered className="h-4 w-4 text-muted-foreground" />
-              {t("accounts.actions.sequentialDrainPriority")}
-            </div>
-            <div className="min-w-0 flex-1 space-y-1">
-              <Input
-                id={priorityInputId}
-                aria-label={t("accounts.actions.sequentialDrainPriority")}
-                aria-invalid={priorityError ? true : undefined}
-                aria-describedby={priorityError ? priorityErrorId : undefined}
-                className="h-8 text-xs"
-                type="number"
-                inputMode="numeric"
-                step={1}
-                value={priorityDraft}
-                disabled={busy || readOnly}
-                onChange={(event) => {
-                  setPriorityDraft(event.target.value);
-                  setPriorityError(null);
-                }}
-                onBlur={handleSequentialDrainPriorityCommit}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    handleSequentialDrainPriorityCommit();
-                  }
-                }}
-              />
-              <p className="text-xs text-muted-foreground">
-                {t("accounts.actions.sequentialDrainPriorityHelp")}
-              </p>
-              {priorityError ? (
-                <p id={priorityErrorId} className="text-xs text-destructive">
-                  {priorityError}
+          {drainPriorityApplies ? (
+            <div className="flex flex-col gap-2 rounded-md border bg-muted/30 p-3 sm:flex-row sm:items-center sm:gap-3">
+              <div className="flex min-w-0 items-center gap-2 text-sm font-medium sm:min-w-36">
+                <ListOrdered className="h-4 w-4 text-muted-foreground" />
+                {t("accounts.actions.sequentialDrainPriority")}
+              </div>
+              <div className="min-w-0 flex-1 space-y-1">
+                <Input
+                  id={priorityInputId}
+                  aria-label={t("accounts.actions.sequentialDrainPriority")}
+                  aria-invalid={priorityError ? true : undefined}
+                  aria-describedby={priorityError ? priorityErrorId : undefined}
+                  className="h-8 text-xs"
+                  type="number"
+                  inputMode="numeric"
+                  step={1}
+                  value={priorityDraft}
+                  disabled={busy || readOnly}
+                  onChange={(event) => {
+                    setPriorityDraft(event.target.value);
+                    setPriorityError(null);
+                  }}
+                  onBlur={handleSequentialDrainPriorityCommit}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      handleSequentialDrainPriorityCommit();
+                    }
+                  }}
+                />
+                <p className="text-xs text-muted-foreground">
+                  {t("accounts.actions.sequentialDrainPriorityHelp")}
                 </p>
-              ) : null}
+                {priorityError ? (
+                  <p id={priorityErrorId} className="text-xs text-destructive">
+                    {priorityError}
+                  </p>
+                ) : null}
+              </div>
             </div>
-          </div>
+          ) : null}
         </>
       ) : null}
 

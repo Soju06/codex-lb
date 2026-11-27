@@ -49,6 +49,9 @@ export type AccountDetailProps = {
     accountId: string,
     sequentialDrainPriority: number | null,
   ) => void;
+  // Forwarded to the priority editor: the value only orders accounts under
+  // the sequential_drain strategy, so the editor is omitted elsewhere.
+  drainPriorityApplies?: boolean;
   onSecurityWorkAuthorizedChange: (accountId: string, enabled: boolean) => void;
   upstreamProxyAdmin?: UpstreamProxyAdmin | null;
   onProxyBindingSave?: (accountId: string, payload: AccountProxyBindingRequest) => Promise<unknown>;
@@ -76,6 +79,7 @@ export function AccountDetail({
   onLimitWarmupChange,
   onRoutingPolicyChange,
   onSequentialDrainPriorityChange,
+  drainPriorityApplies = true,
   onSecurityWorkAuthorizedChange,
   upstreamProxyAdmin = null,
   onProxyBindingSave,
@@ -195,6 +199,7 @@ export function AccountDetail({
         onLimitWarmupChange={onLimitWarmupChange}
         onRoutingPolicyChange={onRoutingPolicyChange}
         onSequentialDrainPriorityChange={onSequentialDrainPriorityChange}
+        drainPriorityApplies={drainPriorityApplies}
         onSecurityWorkAuthorizedChange={onSecurityWorkAuthorizedChange}
       />
     </div>

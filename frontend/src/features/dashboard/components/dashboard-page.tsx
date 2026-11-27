@@ -23,6 +23,7 @@ import { AccountList } from "@/features/dashboard/components/account-list";
 import { AccountSummaryLine } from "@/features/dashboard/components/account-summary-line";
 import { AccountViewModeToggle } from "@/features/dashboard/components/account-view-mode-toggle";
 import { DashboardLayoutControl } from "@/features/dashboard/components/dashboard-layout-control";
+import { useSettings } from "@/features/settings/hooks/use-settings";
 import { DashboardSkeleton } from "@/features/dashboard/components/dashboard-skeleton";
 import { ConversationsView } from "@/features/dashboard/components/conversations-view";
 import { ConversationTimeframeSelect } from "@/features/dashboard/components/filters/conversation-timeframe-select";
@@ -84,6 +85,13 @@ export function DashboardPage() {
   const accountListSort = useDashboardPreferencesStore((s) => s.accountListSort);
   const setAccountViewMode = useDashboardPreferencesStore((s) => s.setAccountViewMode);
   const setAccountListSort = useDashboardPreferencesStore((s) => s.setAccountListSort);
+  // The sequential drain priority orders accounts only under the
+  // sequential_drain strategy; the list drops its column everywhere else.
+  // While settings load the column stays, so a reload does not flash it away.
+  const { settingsQuery } = useSettings();
+  const drainPriorityApplies = settingsQuery.data
+    ? settingsQuery.data.routingStrategy === "sequential_drain"
+    : true;
   // Each surface follows the permission its backend route demands, not the
   // coarse `write` alias: conversations and archives need `conversations:read`,
   // account actions `accounts:write`, the API-key filter `api_keys:read`.
@@ -460,6 +468,7 @@ export function DashboardPage() {
                 sort={accountListSort}
                 onSortChange={setAccountListSort}
                 onAction={handleAccountAction}
+                drainPriorityApplies={drainPriorityApplies}
               />
             ) : (
               <AccountCards accounts={overview?.accounts ?? []} readOnly={!canWriteAccounts} onAction={handleAccountAction} />

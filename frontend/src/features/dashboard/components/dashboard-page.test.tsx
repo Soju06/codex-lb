@@ -16,6 +16,7 @@ import { useDashboard, useDashboardProjections } from "@/features/dashboard/hook
 import { useRequestLogs } from "@/features/dashboard/hooks/use-request-logs";
 import { useConversations } from "@/features/dashboard/hooks/use-conversations";
 import { REQUEST_LOG_TABLE_PREFERENCES_STORAGE_KEY } from "@/features/dashboard/hooks/use-request-log-table-preferences";
+import { DASHBOARD_LAYOUT_STORAGE_KEY } from "@/features/dashboard/hooks/use-dashboard-layout";
 import { buildDashboardView } from "@/features/dashboard/utils";
 import type { AccountListSort } from "@/features/dashboard/components/account-list";
 import type { RecentRequestsTableProps } from "@/features/dashboard/components/recent-requests-table";
@@ -192,6 +193,7 @@ describe("DashboardPage", () => {
     useConversationsMock.mockReset();
     buildDashboardViewMock.mockReset();
     window.localStorage.removeItem(REQUEST_LOG_TABLE_PREFERENCES_STORAGE_KEY);
+    window.localStorage.removeItem(DASHBOARD_LAYOUT_STORAGE_KEY);
     useDashboardPreferencesStore.setState({
       accountBurnrateEnabled: true,
       accountViewMode: "cards",
@@ -1079,6 +1081,156 @@ describe("DashboardPage", () => {
       statuses: [],
       conversationId: null,
       offset: 0,
+    });
+  });
+
+  describe("dashboard section layout", () => {
+    beforeEach(() => {
+      window.history.pushState({}, "", "/dashboard");
+    });
+
+    function expectSectionOrder(sectionIds: string[]) {
+      const elements = sectionIds.map((id) => screen.getByTestId(`dashboard-section-${id}`));
+      for (let index = 1; index < elements.length; index += 1) {
+        const relation = elements[index - 1].compareDocumentPosition(elements[index]);
+        expect(relation & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      }
+    }
+
+    it("renders every section in the default order", () => {
+      mockReadyDashboard();
+
+      renderWithProviders(<DashboardPage />);
+
+      expectSectionOrder(["stats", "usage", "accounts", "requests"]);
+    });
+
+    it("renders sections in the stored order", () => {
+      window.localStorage.setItem(
+        DASHBOARD_LAYOUT_STORAGE_KEY,
+        JSON.stringify([
+          { id: "accounts", visible: true },
+          { id: "requests", visible: true },
+          { id: "stats", visible: true },
+          { id: "usage", visible: true },
+        ]),
+      );
+      mockReadyDashboard();
+
+      renderWithProviders(<DashboardPage />);
+
+      expectSectionOrder(["accounts", "requests", "stats", "usage"]);
+    });
+
+    it("hides a section from the layout control and persists it", async () => {
+      const user = userEvent.setup();
+      mockReadyDashboard();
+
+      renderWithProviders(<DashboardPage />);
+
+      await user.click(screen.getByRole("button", { name: "Layout" }));
+      await user.click(screen.getByRole("checkbox", { name: "Overview stats" }));
+
+      expect(screen.queryByTestId("dashboard-section-stats")).not.toBeInTheDocument();
+      expect(screen.getByTestId("dashboard-section-usage")).toBeInTheDocument();
+      expect(
+        JSON.parse(window.localStorage.getItem(DASHBOARD_LAYOUT_STORAGE_KEY) ?? "[]"),
+      ).toEqual([
+        { id: "stats", visible: false },
+        { id: "usage", visible: true },
+        { id: "accounts", visible: true },
+        { id: "requests", visible: true },
+      ]);
+    });
+
+    it("moves a section up from the layout control", async () => {
+      const user = userEvent.setup();
+      mockReadyDashboard();
+
+      renderWithProviders(<DashboardPage />);
+
+      await user.click(screen.getByRole("button", { name: "Layout" }));
+      const requestsRow = screen.getByTestId("dashboard-layout-row-requests");
+      await user.click(within(requestsRow).getByRole("button", { name: "Move up" }));
+
+      expectSectionOrder(["stats", "usage", "requests", "accounts"]);
+    });
+
+    it("keeps a customized layout across remounts", async () => {
+      const user = userEvent.setup();
+      mockReadyDashboard();
+
+      const first = renderWithProviders(<DashboardPage />);
+      await user.click(screen.getByRole("button", { name: "Layout" }));
+      await user.click(screen.getByRole("checkbox", { name: "Overview stats" }));
+      first.unmount();
+
+      renderWithProviders(<DashboardPage />);
+
+      expect(screen.queryByTestId("dashboard-section-stats")).not.toBeInTheDocument();
+      expect(screen.getByTestId("dashboard-section-usage")).toBeInTheDocument();
+    });
+
+    it("restores the default layout", async () => {
+      const user = userEvent.setup();
+      window.localStorage.setItem(
+        DASHBOARD_LAYOUT_STORAGE_KEY,
+        JSON.stringify([
+          { id: "requests", visible: true },
+          { id: "stats", visible: false },
+          { id: "usage", visible: false },
+          { id: "accounts", visible: false },
+        ]),
+      );
+      mockReadyDashboard();
+
+      renderWithProviders(<DashboardPage />);
+
+      expect(screen.queryByTestId("dashboard-section-stats")).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Layout" }));
+      await user.click(screen.getByRole("button", { name: "Restore default layout" }));
+
+      expectSectionOrder(["stats", "usage", "accounts", "requests"]);
+    });
+
+    it("disables the restore action until the layout is customized", async () => {
+      const user = userEvent.setup();
+      mockReadyDashboard();
+
+      renderWithProviders(<DashboardPage />);
+
+      await user.click(screen.getByRole("button", { name: "Layout" }));
+      expect(screen.getByRole("button", { name: "Restore default layout" })).toBeDisabled();
+    });
+
+    it("refuses to hide the last visible section", async () => {
+      const user = userEvent.setup();
+      window.localStorage.setItem(
+        DASHBOARD_LAYOUT_STORAGE_KEY,
+        JSON.stringify([
+          { id: "requests", visible: true },
+          { id: "stats", visible: false },
+          { id: "usage", visible: false },
+          { id: "accounts", visible: false },
+        ]),
+      );
+      mockReadyDashboard();
+
+      renderWithProviders(<DashboardPage />);
+
+      await user.click(screen.getByRole("button", { name: "Layout" }));
+      expect(screen.getByRole("checkbox", { name: "Request logs" })).toBeDisabled();
+      expect(screen.getByRole("checkbox", { name: "Overview stats" })).not.toBeDisabled();
+    });
+
+    it("falls back to the default layout for malformed storage", () => {
+      window.localStorage.setItem(DASHBOARD_LAYOUT_STORAGE_KEY, "{not-json");
+      mockReadyDashboard();
+
+      renderWithProviders(<DashboardPage />);
+
+      expectSectionOrder(["stats", "usage", "accounts", "requests"]);
     });
   });
 });

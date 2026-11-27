@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
@@ -22,6 +22,7 @@ import { AccountCards } from "@/features/dashboard/components/account-cards";
 import { AccountList } from "@/features/dashboard/components/account-list";
 import { AccountSummaryLine } from "@/features/dashboard/components/account-summary-line";
 import { AccountViewModeToggle } from "@/features/dashboard/components/account-view-mode-toggle";
+import { DashboardLayoutControl } from "@/features/dashboard/components/dashboard-layout-control";
 import { DashboardSkeleton } from "@/features/dashboard/components/dashboard-skeleton";
 import { ConversationsView } from "@/features/dashboard/components/conversations-view";
 import { ConversationTimeframeSelect } from "@/features/dashboard/components/filters/conversation-timeframe-select";
@@ -34,6 +35,7 @@ import { UsageDonuts } from "@/features/dashboard/components/usage-donuts";
 import { WeeklyCreditsPaceCard } from "@/features/dashboard/components/weekly-credits-pace-card";
 import { useAuthStore, usePermission } from "@/features/auth/hooks/use-auth";
 import { useDashboard, useDashboardProjections } from "@/features/dashboard/hooks/use-dashboard";
+import { useDashboardLayout, type DashboardSectionId } from "@/features/dashboard/hooks/use-dashboard-layout";
 import { useConversations } from "@/features/dashboard/hooks/use-conversations";
 import { useRequestLogTablePreferences } from "@/features/dashboard/hooks/use-request-log-table-preferences";
 import { useRequestLogs } from "@/features/dashboard/hooks/use-request-logs";
@@ -71,6 +73,7 @@ export function DashboardPage() {
     setColumnWidth,
     restoreDefaultLayout,
   } = useRequestLogTablePreferences();
+  const dashboardLayout = useDashboardLayout();
   const resolvedLanguage = i18n.resolvedLanguage;
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -397,82 +400,35 @@ export function DashboardPage() {
     (dashboardView === "request-logs" && optionsQuery.error instanceof Error && optionsQuery.error.message) ||
     null;
 
-  return (
-    <div className="animate-fade-in-up space-y-8">
-      {/* Page header */}
-      <div className="flex items-start justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{t("dashboard.page.title")}</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {t("dashboard.page.subtitle")}
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          {dashboardView === "request-logs" ? (
-            <OverviewTimeframeSelect
-              value={overviewTimeframe}
-              onChange={handleOverviewTimeframeChange}
-            />
-          ) : null}
-          {dashboardView === "conversations" ? (
-            <ConversationTimeframeSelect
-              value={conversationTimeframe}
-              onChange={handleConversationTimeframeChange}
-            />
-          ) : null}
-          <button
-            type="button"
-            onClick={handleRefresh}
-            disabled={isRefreshing}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-50"
-            aria-label={t("dashboard.page.refresh")}
-            title={t("dashboard.page.refresh")}
-          >
-            <RefreshCw className={`h-4 w-4${isRefreshing ? " animate-spin" : ""}`} aria-hidden="true" />
-          </button>
-        </div>
-      </div>
-
-      {errorMessage ? <AlertMessage variant="error">{errorMessage}</AlertMessage> : null}
-
-      {(dashboardQuery.isPending || dashboardQuery.isFetching) &&
-      !view &&
-      displayedDashboardLoadError === null ? (
-        <DashboardSkeleton />
-      ) : !view ? (
-        <div className="space-y-3 rounded-xl border bg-card p-4">
-          <div role="alert">
-            <AlertMessage variant="error">{displayedDashboardLoadError ?? "Request failed"}</AlertMessage>
-          </div>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            aria-busy={overviewRetryBusy}
-            disabled={overviewRetryBusy}
-            onClick={() => {
-              const retryTimeframe = dashboardTimeframe;
-              setRetainedDashboardLoadError({
-                timeframe: retryTimeframe,
-                message: displayedDashboardLoadError ?? "Request failed",
-              });
-              setOverviewRetryTimeframe(retryTimeframe);
-              void dashboardQuery.refetch().finally(() => {
-                setOverviewRetryTimeframe((current) =>
-                  current === retryTimeframe ? null : current,
-                );
-              });
-            }}
-          >
-            {t("common.actions.retry")}
-          </Button>
-        </div>
-      ) : (
-        <>
-          <StatsGrid stats={view.stats} />
-
-          {view.weeklyCreditPace ? (
-            <div className="grid gap-4 xl:grid-cols-[minmax(0,2fr)_minmax(18rem,1fr)]">
+  function renderDashboardSection(id: DashboardSectionId): ReactNode {
+    if (!view) {
+      return null;
+    }
+    switch (id) {
+      case "stats":
+        return (
+          <section data-testid="dashboard-section-stats">
+            <StatsGrid stats={view.stats} />
+          </section>
+        );
+      case "usage":
+        return (
+          <section data-testid="dashboard-section-usage">
+            {view.weeklyCreditPace ? (
+              <div className="grid gap-4 xl:grid-cols-[minmax(0,2fr)_minmax(18rem,1fr)]">
+                <UsageDonuts
+                  primaryItems={view.primaryUsageItems}
+                  secondaryItems={view.secondaryUsageItems}
+                  primaryTotal={overview?.summary.primaryWindow.capacityCredits ?? 0}
+                  secondaryTotal={overview?.summary.secondaryWindow?.capacityCredits ?? 0}
+                  primaryCenterValue={view.primaryTotal}
+                  secondaryCenterValue={view.secondaryTotal}
+                  safeLinePrimary={view.safeLinePrimary}
+                  safeLineSecondary={view.safeLineSecondary}
+                />
+                <WeeklyCreditsPaceCard pace={view.weeklyCreditPace} />
+              </div>
+            ) : (
               <UsageDonuts
                 primaryItems={view.primaryUsageItems}
                 secondaryItems={view.secondaryUsageItems}
@@ -483,22 +439,12 @@ export function DashboardPage() {
                 safeLinePrimary={view.safeLinePrimary}
                 safeLineSecondary={view.safeLineSecondary}
               />
-              <WeeklyCreditsPaceCard pace={view.weeklyCreditPace} />
-            </div>
-          ) : (
-            <UsageDonuts
-              primaryItems={view.primaryUsageItems}
-              secondaryItems={view.secondaryUsageItems}
-              primaryTotal={overview?.summary.primaryWindow.capacityCredits ?? 0}
-              secondaryTotal={overview?.summary.secondaryWindow?.capacityCredits ?? 0}
-              primaryCenterValue={view.primaryTotal}
-              secondaryCenterValue={view.secondaryTotal}
-              safeLinePrimary={view.safeLinePrimary}
-              safeLineSecondary={view.safeLineSecondary}
-            />
-          )}
-
-          <section className="space-y-4">
+            )}
+          </section>
+        );
+      case "accounts":
+        return (
+          <section className="space-y-4" data-testid="dashboard-section-accounts">
             <div className="flex flex-wrap items-center gap-3">
               <div className="flex min-w-0 flex-wrap items-center gap-3">
                 <h2 className="text-[13px] font-medium uppercase tracking-wider text-muted-foreground">{t("accounts.page.title")}</h2>
@@ -519,8 +465,10 @@ export function DashboardPage() {
               <AccountCards accounts={overview?.accounts ?? []} readOnly={!canWriteAccounts} onAction={handleAccountAction} />
             )}
           </section>
-
-          <section className="space-y-4">
+        );
+      case "requests":
+        return (
+          <section className="space-y-4" data-testid="dashboard-section-requests">
             <div className="flex flex-wrap items-center gap-3">
               <DashboardViewSelector
                 value={dashboardView}
@@ -657,6 +605,90 @@ export function DashboardPage() {
               </>
             )}
           </section>
+        );
+      default:
+        return null;
+    }
+  }
+
+  return (
+    <div className="animate-fade-in-up space-y-8">
+      {/* Page header */}
+      <div className="flex items-start justify-between">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">{t("dashboard.page.title")}</h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {t("dashboard.page.subtitle")}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          {dashboardView === "request-logs" ? (
+            <OverviewTimeframeSelect
+              value={overviewTimeframe}
+              onChange={handleOverviewTimeframeChange}
+            />
+          ) : null}
+          {dashboardView === "conversations" ? (
+            <ConversationTimeframeSelect
+              value={conversationTimeframe}
+              onChange={handleConversationTimeframeChange}
+            />
+          ) : null}
+          <DashboardLayoutControl layout={dashboardLayout} />
+          <button
+            type="button"
+            onClick={handleRefresh}
+            disabled={isRefreshing}
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-50"
+            aria-label={t("dashboard.page.refresh")}
+            title={t("dashboard.page.refresh")}
+          >
+            <RefreshCw className={`h-4 w-4${isRefreshing ? " animate-spin" : ""}`} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      {errorMessage ? <AlertMessage variant="error">{errorMessage}</AlertMessage> : null}
+
+      {(dashboardQuery.isPending || dashboardQuery.isFetching) &&
+      !view &&
+      displayedDashboardLoadError === null ? (
+        <DashboardSkeleton />
+      ) : !view ? (
+        <div className="space-y-3 rounded-xl border bg-card p-4">
+          <div role="alert">
+            <AlertMessage variant="error">{displayedDashboardLoadError ?? "Request failed"}</AlertMessage>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-busy={overviewRetryBusy}
+            disabled={overviewRetryBusy}
+            onClick={() => {
+              const retryTimeframe = dashboardTimeframe;
+              setRetainedDashboardLoadError({
+                timeframe: retryTimeframe,
+                message: displayedDashboardLoadError ?? "Request failed",
+              });
+              setOverviewRetryTimeframe(retryTimeframe);
+              void dashboardQuery.refetch().finally(() => {
+                setOverviewRetryTimeframe((current) =>
+                  current === retryTimeframe ? null : current,
+                );
+              });
+            }}
+          >
+            {t("common.actions.retry")}
+          </Button>
+        </div>
+      ) : (
+        <>
+          {dashboardLayout.sections
+            .filter((section) => section.visible)
+            .map((section) => (
+              <Fragment key={section.id}>{renderDashboardSection(section.id)}</Fragment>
+            ))}
         </>
       )}
 

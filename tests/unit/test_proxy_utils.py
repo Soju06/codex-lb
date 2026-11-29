@@ -37357,7 +37357,9 @@ async def test_reused_direct_websocket_revalidates_conversation_ownership(
     settings = _make_proxy_settings()
     settings.stream_idle_timeout_seconds = 300.0
     settings.proxy_downstream_websocket_idle_timeout_seconds = 120.0
-    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    settings.routing_strategy = "weekly_first"
+    logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(logs))
     socket_account = _make_account("acc-ws-existing-socket")
 
     def upstream_text(payload: dict[str, object]) -> SimpleNamespace:
@@ -37490,6 +37492,11 @@ async def test_reused_direct_websocket_revalidates_conversation_ownership(
     assert affinity.require_unambiguous_account is True
     assert ownership_check.await_args.kwargs["preferred_account_id"] == socket_account.id
     assert len(upstream.sent_text) == 1
+    rejected = [row for row in logs.calls if row["error_code"] == "conversation_owner_unavailable"]
+    assert len(rejected) == 1
+    assert rejected[0]["account_id"] == socket_account.id
+    assert rejected[0]["status"] == "error"
+    assert rejected[0]["error_message"] == "Conversation owner account is ambiguous"
 
 
 @pytest.mark.asyncio

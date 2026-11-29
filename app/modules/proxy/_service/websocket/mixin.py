@@ -2406,13 +2406,21 @@ class _WebSocketMixin:
                         raise
                     if ownership_selection is not None and ownership_selection.account is None:
                         await proxy._release_websocket_request_state_reservation(request_state)
+                        error_code = ownership_selection.error_code or "conversation_owner_unavailable"
+                        error_message = ownership_selection.error_message or "Conversation owner account is unavailable"
+                        await proxy._write_websocket_connect_failure(
+                            account_id=account.id,
+                            api_key=request_state.api_key or api_key,
+                            request_state=request_state,
+                            error_code=error_code,
+                            error_message=error_message,
+                        )
                         await proxy._emit_websocket_terminal_error(
                             websocket,
                             client_send_lock=client_send_lock,
                             request_state=request_state,
-                            error_code=ownership_selection.error_code or "conversation_owner_unavailable",
-                            error_message=ownership_selection.error_message
-                            or "Conversation owner account is unavailable",
+                            error_code=error_code,
+                            error_message=error_message,
                             error_type="server_error",
                             downstream_activity=downstream_activity,
                         )

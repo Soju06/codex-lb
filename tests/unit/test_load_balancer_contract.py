@@ -981,3 +981,20 @@ async def test_non_sticky_cache_generation_change_reselects_and_releases_once(
 
     await balancer.release_account_lease(selection.lease)
     assert await balancer.account_pressure_snapshot(account.id) == (0, 0, 0.0)
+
+
+@pytest.mark.parametrize(("plan", "full"), [("free", False), ("pro", True)])
+def test_weekly_quota_respects_short_window_capacity(plan: str, full: bool) -> None:
+    account = Account(id="acct", plan_type=plan, status=AccountStatus.ACTIVE)
+    recorded_at = datetime.fromtimestamp(1_000, UTC)
+    primary = UsageHistory(
+        recorded_at=recorded_at, account_id="acct", window="primary", window_minutes=300, used_percent=100
+    )
+    weekly = UsageHistory(
+        recorded_at=recorded_at, account_id="acct", window="secondary", window_minutes=10080, used_percent=20
+    )
+
+    quota = load_balancer_module._weekly_quota(account, primary, weekly, now_epoch=1_000)
+
+    assert quota.used == 20
+    assert quota.short_window_full is full

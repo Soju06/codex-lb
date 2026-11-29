@@ -37349,8 +37349,10 @@ async def test_direct_websocket_reselects_for_owner_change_or_weekly_first(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("selection_failure", [None, RuntimeError, asyncio.CancelledError])
 async def test_reused_direct_websocket_revalidates_conversation_ownership(
     monkeypatch: pytest.MonkeyPatch,
+    selection_failure: type[BaseException] | None,
 ) -> None:
     settings = _make_proxy_settings()
     settings.stream_idle_timeout_seconds = 300.0
@@ -37459,7 +37461,7 @@ async def test_reused_direct_websocket_revalidates_conversation_ownership(
     )
     downstream = _ConversationDownstream(first_request, conversation_request)
 
-    await service.proxy_responses_websocket(
+    run = service.proxy_responses_websocket(
         cast(WebSocket, downstream),
         {},
         codex_session_affinity=False,
@@ -37467,6 +37469,20 @@ async def test_reused_direct_websocket_revalidates_conversation_ownership(
         api_key=None,
     )
 
+    if selection_failure is not None:
+        ownership_check.side_effect = selection_failure()
+        release = AsyncMock(wraps=service._release_websocket_request_state_reservation)
+        monkeypatch.setattr(service, "_release_websocket_request_state_reservation", release)
+        with pytest.raises(selection_failure):
+            await run
+        ownership_check.assert_awaited_once()
+        releases = [
+            call.args[0] for call in release.await_args_list if call.args[0].affinity_policy.require_unambiguous_account
+        ]
+        assert len(releases) == 1
+        return
+
+    await run
     connect.assert_awaited_once()
     ownership_check.assert_awaited_once()
     assert ownership_check.await_args is not None

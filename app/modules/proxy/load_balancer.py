@@ -2615,8 +2615,11 @@ def _weekly_quota(
     entry = usage.effective_secondary_entry
     weekly_used = usage.secondary_used if entry and usage_core.is_weekly_window_minutes(entry.window_minutes) else None
     has, unlimited, balance = _extract_credit_status(primary, secondary)
+    primary_used = _health_tier_primary_used(plan_type=account.plan_type, primary_used=usage.primary_used)
     return _WeeklyQuota(
-        weekly_used, (usage.primary_used or 0) >= 100, unlimited is True or (has is not False and (balance or 0) > 0)
+        weekly_used,
+        (primary_used or 0) >= 100,
+        unlimited is True or (has is not False and (balance or 0) > 0),
     )
 
 

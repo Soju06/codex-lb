@@ -18,3 +18,13 @@ Weekly-first routing SHALL prioritize eligible accounts with the highest reporte
 
 - **WHEN** an eligible account has unknown weekly usage
 - **THEN** that uncertainty prevents fallback to purchased credits.
+
+#### Scenario: Retry excludes the funded account
+
+- **WHEN** eligible account A has used 100% of weekly quota and has purchased credits, account B has used 97%, and a retry excludes B
+- **THEN** the selector SHALL evaluate subscription exhaustion across the eligible pool before retry exclusions and decline the retry.
+
+#### Scenario: A continuation requires an account owner
+
+- **WHEN** a continuation requires its original account
+- **THEN** the proxy SHALL verify that owner's funding eligibility before socket reuse and decline the continuation if the owner cannot serve it.

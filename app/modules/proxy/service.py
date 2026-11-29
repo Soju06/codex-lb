@@ -1801,6 +1801,8 @@ class ProxyService(
         try:
             with self._scheduler.fail_after(remaining_budget):
                 settings = await get_settings_cache().get()
+                if _routing_strategy(settings) == "weekly_first":
+                    routing_strategy = "weekly_first"
                 concurrency_caps = effective_account_concurrency_caps(settings)
                 routing_tunables = effective_routing_tunables(settings)  # C2-2 routing/overload
                 stream_reserve_slots = (
@@ -1877,7 +1879,7 @@ class ProxyService(
                             error_message="Preferred account is not available",
                             error_code="preferred_account_unavailable",
                         )
-                if preferred_eligible:
+                if preferred_eligible and (required_preferred_account or routing_strategy != "weekly_first"):
                     preferred_sticky_inputs = _AffinityPolicy.preferred_owner_sticky_inputs(
                         sticky_key,
                         sticky_kind,
@@ -2329,6 +2331,8 @@ def _partial_output_proxy_error_event_block(
 
 def _routing_strategy(settings: DashboardSettings) -> RoutingStrategy:
     value = getattr(settings, "routing_strategy", None) or "capacity_weighted"
+    if value == "weekly_first":
+        return "weekly_first"
     if value == "single_account":
         return "single_account"
     if value == "sequential_drain":

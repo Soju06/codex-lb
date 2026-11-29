@@ -2370,11 +2370,22 @@ class _WebSocketMixin:
                                 if key.lower() != "x-codex-turn-state"
                             }
 
+                weekly_socket_owner = False
+                if request_state is not None and upstream is not None and account is not None:
+                    routing_strategy = _facade()._routing_strategy(await _facade().get_settings_cache().get())
+                    # Account-bound continuations (including tool outputs on the
+                    # existing socket) need a funding check before socket reuse.
+                    frame_owner = request_state.replay_required_account_id or request_state.preferred_account_id
+                    weekly_socket_owner = (
+                        routing_strategy == "weekly_first"
+                        and frame_owner in (None, account.id)
+                        and not _websocket_accepted_replay_can_switch_account(request_state)
+                    )
                 if (
                     request_state is not None
                     and upstream is not None
                     and account is not None
-                    and request_state.affinity_policy.require_unambiguous_account
+                    and (request_state.affinity_policy.require_unambiguous_account or weekly_socket_owner)
                 ):
                     # Socket reuse bypasses connect-time selection. Re-run the
                     # ownership-only check for every conversation frame; the
@@ -2513,7 +2524,9 @@ class _WebSocketMixin:
                     and account is not None
                 ):
                     required_owner_id = request_state.preferred_account_id
-                    if required_owner_id is not None and required_owner_id != account.id:
+                    if (routing_strategy == "weekly_first" and not weekly_socket_owner) or (
+                        required_owner_id is not None and required_owner_id != account.id
+                    ):
                         async with pending_lock:
                             owner_switch_blocked = _websocket_owner_switch_has_other_pending_requests(
                                 request_state, pending_requests

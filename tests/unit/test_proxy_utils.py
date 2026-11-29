@@ -37162,10 +37162,14 @@ async def test_direct_websocket_drops_retired_socket_turn_state_before_bare_sess
 
 
 @pytest.mark.asyncio
-async def test_direct_websocket_preserves_client_turn_state_when_switching_to_resolved_owner(
+@pytest.mark.parametrize("weekly_movable", [False, True])
+async def test_direct_websocket_reselects_for_owner_change_or_weekly_first(
     monkeypatch: pytest.MonkeyPatch,
+    weekly_movable: bool,
 ) -> None:
     settings = _make_proxy_settings()
+    if weekly_movable:
+        settings.routing_strategy = "weekly_first"
     settings.stream_idle_timeout_seconds = 300.0
     settings.proxy_downstream_websocket_idle_timeout_seconds = 120.0
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
@@ -37273,7 +37277,7 @@ async def test_direct_websocket_preserves_client_turn_state_when_switching_to_re
         nonlocal prepared_count
         prepared_count += 1
         request_text = json.dumps(payload, separators=(",", ":"))
-        if prepared_count == 1:
+        if prepared_count == 1 or weekly_movable:
             affinity = proxy_service._AffinityPolicy(
                 key="initial-session",
                 kind=proxy_service.StickySessionKind.CODEX_SESSION,
@@ -37333,14 +37337,14 @@ async def test_direct_websocket_preserves_client_turn_state_when_switching_to_re
 
     await service.proxy_responses_websocket(
         cast(WebSocket, downstream),
-        {"x-codex-turn-state": client_turn_state},
+        {} if weekly_movable else {"x-codex-turn-state": client_turn_state},
         codex_session_affinity=True,
         openai_cache_affinity=False,
         api_key=None,
     )
 
     assert connect_accounts == [first_account.id, resolved_owner.id]
-    assert connect_headers[1]["x-codex-turn-state"] == client_turn_state
+    assert connect_headers[1].get("x-codex-turn-state") == (None if weekly_movable else client_turn_state)
     assert first_upstream.close_seen.is_set()
 
 

@@ -69,6 +69,7 @@ RoutingStrategy = Literal[
     "usage_weighted",
     "round_robin",
     "capacity_weighted",
+    "weekly_first",
     "relative_availability",
     "fill_first",
     "sequential_drain",
@@ -152,6 +153,7 @@ class AccountState:
     # neutral. The balancer derives it from the account's recent upstream
     # error rate. Deterministic strategies ignore it.
     selection_weight_multiplier: float = 1.0
+    weekly_subscription_used: float | None = None
 
 
 @dataclass
@@ -742,6 +744,18 @@ def select_account(
             _planner_cost(state, routing_costs),
             state.last_selected_at or 0.0,
             _decorrelated_tie_breaker(state.account_id, round_robin_salt),
+        )
+
+    if routing_strategy == "weekly_first":
+        ranked = [state for state in available if state.weekly_subscription_used is not None]
+        if not ranked:
+            return SelectionResult(None, "No confirmed weekly quota")
+        return SelectionResult(
+            min(
+                ranked,
+                key=lambda state: (state.weekly_subscription_used, state.last_selected_at or 0.0, state.account_id),
+            ),
+            None,
         )
 
     if routing_strategy == "single_account":

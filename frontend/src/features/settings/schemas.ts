@@ -6,6 +6,7 @@ const RoutingStrategySchema = z.enum([
   "usage_weighted",
   "round_robin",
   "capacity_weighted",
+  "weekly_first",
   "sequential_drain",
   "reset_drain",
   "single_account",

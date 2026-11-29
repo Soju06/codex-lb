@@ -5,7 +5,7 @@ import inspect
 import json
 import logging
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Iterable
 from uuid import uuid4
@@ -237,6 +237,13 @@ class _AdditionalLimitFilterResult:
 
 
 @dataclass(frozen=True, slots=True)
+class _WeeklyQuota:
+    used: float | None
+    short_window_full: bool
+    purchased_available: bool
+
+
+@dataclass(frozen=True, slots=True)
 class _SelectionInputs(SelectionInputsProtocol):
     accounts: list[Account]
     latest_primary: dict[str, UsageHistory | AdditionalUsageHistory]
@@ -261,6 +268,14 @@ class _SelectionInputs(SelectionInputsProtocol):
     # C2-3 resilience toggles: resolved once per selection from the dashboard
     # snapshot passed to ``select_account``; None = inherit the env alias.
     soft_drain_enabled: bool | None = None
+
+    # Standard quota stays independent of model-specific usage windows.
+    standard_windows: dict[str, tuple[UsageHistory | None, UsageHistory | None]] = field(default_factory=dict)
+    weekly_quota: dict[str, _WeeklyQuota] = field(default_factory=dict)
+
+    def weekly_used(self, account_id: str) -> float | None:
+        quota = self.weekly_quota.get(account_id)
+        return quota.used if quota else None
 
     @property
     def effective_continuity_owner_candidates(self) -> list[Account]:
@@ -671,25 +686,28 @@ class LoadBalancer:
                         error_message="No accounts marked as authorized for security work",
                         error_code="no_security_work_authorized_accounts",
                     )
-                selection_inputs = _SelectionInputs(
+                selection_inputs = replace(
+                    selection_inputs,
                     accounts=authorized_accounts,
-                    latest_primary=selection_inputs.latest_primary,
-                    latest_secondary=selection_inputs.latest_secondary,
-                    latest_monthly=selection_inputs.latest_monthly,
                     continuity_owner_candidates=authorized_owner_candidates,
                     sticky_mutation_authority_account_ids=authorized_mutation_account_ids,
-                    quota_planner_settings=selection_inputs.quota_planner_settings,
-                    runtime_accounts=selection_inputs.runtime_accounts,
-                    error_message=selection_inputs.error_message,
-                    error_code=selection_inputs.error_code,
-                    ignore_standard_quota_account_ids=selection_inputs.ignore_standard_quota_account_ids,
-                    ignore_standard_quota_status=selection_inputs.ignore_standard_quota_status,
-                    persist_standard_quota_status=selection_inputs.persist_standard_quota_status,
-                    routing_policy_override=selection_inputs.routing_policy_override,
-                    quota_admitted_catalog_omission_account_ids=(
-                        selection_inputs.quota_admitted_catalog_omission_account_ids
-                    ),
                 )
+            if routing_strategy == "weekly_first" and selection_inputs.accounts:
+                # Evaluate exhaustion before retry exclusions, affinity, or local
+                # capacity can shrink the pool to a paid-only singleton.
+                now_epoch = int(self._clock.time())
+                weekly_quota = {
+                    account.id: _weekly_quota(
+                        account, *selection_inputs.standard_windows.get(account.id, (None, None)), now_epoch=now_epoch
+                    )
+                    for account in selection_inputs.accounts
+                }
+                candidates = _weekly_first_candidates(selection_inputs.accounts, weekly_quota)
+                selection_inputs = replace(selection_inputs, accounts=candidates, weekly_quota=weekly_quota)
+                if not candidates:
+                    return replace(
+                        selection_inputs, error_message="No confirmed subscription quota or eligible purchased credits"
+                    )
             if excluded_ids and selection_inputs.accounts:
                 filtered_accounts = [account for account in selection_inputs.accounts if account.id not in excluded_ids]
                 if require_security_work_authorized and not filtered_accounts:
@@ -707,27 +725,7 @@ class LoadBalancer:
                         error_message="No accounts marked as authorized for security work",
                         error_code="no_security_work_authorized_accounts",
                     )
-                selection_inputs = _SelectionInputs(
-                    accounts=filtered_accounts,
-                    latest_primary=selection_inputs.latest_primary,
-                    latest_secondary=selection_inputs.latest_secondary,
-                    latest_monthly=selection_inputs.latest_monthly,
-                    continuity_owner_candidates=selection_inputs.effective_continuity_owner_candidates,
-                    sticky_mutation_authority_account_ids=(
-                        selection_inputs.effective_sticky_mutation_authority_account_ids
-                    ),
-                    quota_planner_settings=selection_inputs.quota_planner_settings,
-                    runtime_accounts=selection_inputs.runtime_accounts,
-                    error_message=selection_inputs.error_message,
-                    error_code=selection_inputs.error_code,
-                    ignore_standard_quota_account_ids=selection_inputs.ignore_standard_quota_account_ids,
-                    ignore_standard_quota_status=selection_inputs.ignore_standard_quota_status,
-                    persist_standard_quota_status=selection_inputs.persist_standard_quota_status,
-                    routing_policy_override=selection_inputs.routing_policy_override,
-                    quota_admitted_catalog_omission_account_ids=(
-                        selection_inputs.quota_admitted_catalog_omission_account_ids
-                    ),
-                )
+                selection_inputs = replace(selection_inputs, accounts=filtered_accounts)
             if required_continuity_owner:
                 assert required_account_id is not None
                 failure = _required_continuity_owner_failure(
@@ -1079,7 +1077,7 @@ class LoadBalancer:
         traffic_class: TrafficClass,
         routing_costs_by_account_id: RoutingCostsByAccount | None,
     ) -> ProbeReservation | None:
-        if routing_strategy in ("sequential_drain", "reset_drain", "single_account"):
+        if routing_strategy in ("sequential_drain", "reset_drain", "single_account", "weekly_first"):
             return None
         result = select_account(
             states,
@@ -1419,6 +1417,17 @@ class LoadBalancer:
             )
             selection_inputs = _SelectionInputs(
                 accounts=[_clone_account(account) for account in accounts],
+                standard_windows={
+                    account.id: (
+                        clone_row(standard_latest_primary[account.id])
+                        if account.id in standard_latest_primary
+                        else None,
+                        clone_row(standard_latest_secondary[account.id])
+                        if account.id in standard_latest_secondary
+                        else None,
+                    )
+                    for account in accounts
+                },
                 latest_primary={account_id: clone_row(entry) for account_id, entry in latest_primary.items()},
                 latest_secondary={account_id: clone_row(entry) for account_id, entry in latest_secondary.items()},
                 latest_monthly={account_id: clone_row(entry) for account_id, entry in latest_monthly.items()},
@@ -2597,6 +2606,35 @@ def _state_from_account(
     )
 
 
+def _weekly_quota(
+    account: Account, primary: UsageHistory | None, secondary: UsageHistory | None, *, now_epoch: int
+) -> _WeeklyQuota:
+    usage = _normalize_usage_inputs(
+        account=account, primary_entry=primary, secondary_entry=secondary, now_epoch=now_epoch
+    )
+    entry = usage.effective_secondary_entry
+    weekly_used = usage.secondary_used if entry and usage_core.is_weekly_window_minutes(entry.window_minutes) else None
+    has, unlimited, balance = _extract_credit_status(primary, secondary)
+    return _WeeklyQuota(
+        weekly_used, (usage.primary_used or 0) >= 100, unlimited is True or (has is not False and (balance or 0) > 0)
+    )
+
+
+def _weekly_first_candidates(accounts: list[Account], quota: dict[str, _WeeklyQuota]) -> list[Account]:
+    subscription = []
+    purchased = []
+    all_exhausted = True
+    for account in accounts:
+        evidence = quota[account.id]
+        if evidence.used is None or evidence.used < 100:
+            all_exhausted = False
+            if evidence.used is not None and not evidence.short_window_full:
+                subscription.append(account)
+        elif evidence.purchased_available:
+            purchased.append(account)
+    return purchased if all_exhausted else subscription
+
+
 def _normalize_usage_inputs(
     *,
     account: Account,
@@ -2964,6 +3002,7 @@ def _first_not_none(
 def _clone_selection_inputs(selection_inputs: SelectionInputs) -> SelectionInputs:
     return _SelectionInputs(
         accounts=[_clone_account(account) for account in selection_inputs.accounts],
+        standard_windows=dict(selection_inputs.standard_windows),
         latest_primary={account_id: clone_row(entry) for account_id, entry in selection_inputs.latest_primary.items()},
         latest_secondary={
             account_id: clone_row(entry) for account_id, entry in selection_inputs.latest_secondary.items()

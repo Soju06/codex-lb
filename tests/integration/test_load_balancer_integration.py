@@ -751,3 +751,58 @@ async def test_load_balancer_fill_first_cycles_through_accounts(db_setup):
     third = await balancer.select_account(routing_strategy="fill_first")
     assert third.account is not None
     assert third.account.id == accounts[1].id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("used_a", "used_b", "balance_a", "balance_b", "expected"),
+    [
+        (15, 14, 500, 500, ["b", "b"]),
+        (14, 14, 500, 500, ["a", "b"]),
+        (100, 97, 500, 500, ["b", "b"]),
+        (100, 100, 0, 500, ["b", "b"]),
+        (100, 100, 0, 0, [None, None]),
+        (100, None, 500, 0, [None, None]),
+    ],
+)
+async def test_weekly_first_subscription_pool(db_setup, used_a, used_b, balance_a, balance_b, expected):
+    from app.db.models import StickySessionKind
+
+    now = utcnow()
+    encryptor = TokenEncryptor()
+    async with _repo_factory() as repos:
+        for account_id, used, balance in [("a", used_a, balance_a), ("b", used_b, balance_b)]:
+            token = encryptor.encrypt(account_id)
+            await repos.accounts.upsert(
+                Account(
+                    id=account_id,
+                    email=f"{account_id}@example.com",
+                    plan_type="prolite",
+                    access_token_encrypted=token,
+                    refresh_token_encrypted=token,
+                    id_token_encrypted=token,
+                    last_refresh=now,
+                    status=AccountStatus.ACTIVE,
+                )
+            )
+            if used is not None:
+                await repos.usage.add_entry(
+                    account_id,
+                    used,
+                    window="primary",
+                    window_minutes=10080,
+                    credits_has=balance > 0,
+                    credits_balance=balance,
+                    recorded_at=now,
+                )
+                await repos.usage.add_entry(account_id, 0, window="secondary", window_minutes=0, recorded_at=now)
+    balancer = LoadBalancer(_repo_factory)
+    for target in expected:
+        selected = await balancer.select_account(
+            routing_strategy="weekly_first", sticky_key="movable-test", sticky_kind=StickySessionKind.PROMPT_CACHE
+        )
+        assert (selected.account.id if selected.account else None) == target
+    if used_a == 100 and used_b == 97:
+        for constraints in [{"exclude_account_ids": {"b"}}, {"required_account_id": "a"}]:
+            selected = await balancer.select_account(routing_strategy="weekly_first", **constraints)
+            assert selected.account is None

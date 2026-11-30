@@ -8,7 +8,7 @@ import os
 import socket
 import ssl
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass, field
 from types import TracebackType
 
@@ -116,7 +116,7 @@ def _build_ssl_context() -> ssl.SSLContext:
 
 @functools.cache
 def _shared_ssl_context() -> ssl.SSLContext:
-    """Return the process-wide verification context shared by every outbound connector.
+    """Return the process-wide verification context shared by aiohttp connectors.
 
     Building a context parses the system store plus the certifi bundle
     (~7 ms CPU and ~700 KB per copy), and nothing mutates the context after
@@ -127,6 +127,16 @@ def _shared_ssl_context() -> ssl.SSLContext:
     """
 
     return _build_ssl_context()
+
+
+@functools.cache
+def _shared_system_ssl_context() -> ssl.SSLContext:
+    """Reuse Python WSS system/environment trust until outbound-client close.
+
+    Keep this separate from aiohttp's certifi-augmented verification policy.
+    The context remains immutable after its first construction.
+    """
+    return ssl.create_default_context()
 
 
 def _reset_shared_ssl_context() -> None:
@@ -364,7 +374,7 @@ async def acquire_http_client() -> HttpClientLease:
 
 
 @contextlib.asynccontextmanager
-async def lease_http_client() -> AsyncIterator[HttpClient]:
+async def lease_http_client() -> AsyncGenerator[HttpClient]:
     lease = await acquire_http_client()
     try:
         yield lease.client
@@ -375,7 +385,7 @@ async def lease_http_client() -> AsyncIterator[HttpClient]:
 @contextlib.asynccontextmanager
 async def lease_http_session(
     session: aiohttp.ClientSession | None = None,
-) -> AsyncIterator[aiohttp.ClientSession]:
+) -> AsyncGenerator[aiohttp.ClientSession]:
     if session is not None:
         yield session
         return
@@ -384,7 +394,7 @@ async def lease_http_session(
 
 
 @contextlib.asynccontextmanager
-async def lease_model_source_session() -> AsyncIterator[aiohttp.ClientSession]:
+async def lease_model_source_session() -> AsyncGenerator[aiohttp.ClientSession]:
     """Lease the model-source session of the current client generation (falls back to ``session`` when ``None``).
 
     The lease is the same generation lease as ``lease_http_session``: rotation
@@ -400,7 +410,7 @@ async def lease_model_source_session() -> AsyncIterator[aiohttp.ClientSession]:
 @contextlib.asynccontextmanager
 async def lease_retry_client(
     client: RetryClient | None = None,
-) -> AsyncIterator[RetryClient]:
+) -> AsyncGenerator[RetryClient]:
     if client is not None:
         yield client
         return
@@ -413,6 +423,7 @@ async def init_http_client() -> HttpClient:
     async with _http_client_lock:
         if _http_client is not None:
             return _http_client.client
+        _shared_system_ssl_context()
         client = await _build_http_client()
         _http_client = _ManagedHttpClient(client=client)
         return client
@@ -470,6 +481,7 @@ async def close_http_client() -> None:
         _http_client = None
         _last_generationless_network_rotation_at = None
         _reset_shared_ssl_context()
+        _shared_system_ssl_context.cache_clear()
         clients = (
             *((client,) if client is not None else ()),
             *_retired_http_clients,

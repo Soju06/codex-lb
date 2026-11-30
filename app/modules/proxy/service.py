@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Literal, Mapping, NoReturn, TypeVar, cast
+from typing import Any, Literal, Mapping, NoReturn, TypeVar, cast
 
 import aiohttp
 import anyio
@@ -1459,7 +1459,7 @@ class ProxyService(
         )
 
     @asynccontextmanager
-    async def _accounts_refresh_scope(self) -> AsyncIterator[AccountsRepositoryPort]:
+    async def _accounts_refresh_scope(self) -> AsyncGenerator[AccountsRepositoryPort]:
         # A self-contained repo prevents request cancellation from closing the
         # session under AuthManager's shielded refresh and stranding a connection.
         async with self._repo_factory() as repos:
@@ -2445,10 +2445,11 @@ def _should_failover_previsible_unary_proxy_error(exc: ProxyResponseError) -> bo
         return False
     error = _parse_openai_error(exc.payload)
     error_code = _normalize_error_code(error.code if error else None, error.type if error else None)
-    error_message = error.message if error else None
-    return error_code == "upstream_unavailable" and _should_retry_transient_stream_error(
-        "upstream_unavailable",
-        error_message,
+    # Typed transport provenance takes precedence over sanitized message text.
+    return error_code == "upstream_unavailable" and (
+        exc.retryable_same_contract
+        if exc.failure_detail == "transport_error"
+        else _should_retry_transient_stream_error("upstream_unavailable", error.message if error else None)
     )
 
 

@@ -305,6 +305,14 @@ class HTTPBridgeOwnerClient:
                             # The receiver contract never transfers cleanup on a
                             # non-200 response, so the origin may safely release.
                             on_response_rejected()
+                        if 300 <= response.status < 400:
+                            raise ProxyResponseError(
+                                502,
+                                openai_error("bridge_owner_unreachable", "HTTP bridge owner returned a redirect"),
+                                failure_phase="owner_forward_status",
+                                failure_detail="owner_forward_redirect",
+                                upstream_status_code=response.status,
+                            )
                         payload_text = await response.text()
                         raise ProxyResponseError(
                             response.status,

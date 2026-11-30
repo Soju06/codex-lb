@@ -8270,9 +8270,14 @@ async def _stream_response_error_events(
         async for line in stream:
             yield line
     except ProxyResponseError as exc:
-        error_code = exc.payload.get("error", {}).get("code") if isinstance(exc.payload, dict) else None
-        transport_failure = not exc.local_pre_dispatch_refusal and error_code in SYNTHETIC_TRANSPORT_FAILURE_CODES
         await release_owned_reservation()
+        envelope = _parse_error_envelope(exc.payload)
+        error_code = envelope.error.code if envelope.error is not None else None
+        transport_failure = (
+            not exc.local_pre_dispatch_refusal
+            and isinstance(error_code, str)
+            and error_code in SYNTHETIC_TRANSPORT_FAILURE_CODES
+        )
         if preserve_native_failure_lifecycle and transport_failure:
             # Only the retry layer can publish a confirmed give-up terminal.
             raise
@@ -8281,7 +8286,6 @@ async def _stream_response_error_events(
             response_id = _response_id_from_event_payload(cast(dict[str, JsonValue], exc.payload))
         if response_id is None:
             response_id = f"resp_{uuid4().hex}"
-        envelope = _parse_error_envelope(exc.payload)
         _, envelope = _mask_previous_response_not_found_error(
             envelope,
             default_status=exc.status_code,

@@ -10078,7 +10078,19 @@ async def test_non_native_stream_emits_synthetic_transport_terminal_without_inte
 
 
 @pytest.mark.asyncio
-async def test_native_codex_stream_does_not_render_unconfirmed_raised_transport_error() -> None:
+async def test_native_codex_stream_does_not_render_unconfirmed_raised_transport_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = AsyncMock()
+    monkeypatch.setattr(proxy_api, "_release_reservation_best_effort", release)
+    parse_error_envelope = proxy_api._parse_error_envelope
+
+    def parse_after_release(payload):
+        release.assert_awaited_once()
+        return parse_error_envelope(payload)
+
+    monkeypatch.setattr(proxy_api, "_parse_error_envelope", parse_after_release)
+
     async def failed_stream() -> AsyncIterator[str]:
         yield 'data: {"type":"response.created","response":{"id":"resp_started"}}\n\n'
         raise proxy_module.ProxyResponseError(502, openai_error("upstream_request_timeout", "timed out"))
@@ -10086,7 +10098,7 @@ async def test_native_codex_stream_does_not_render_unconfirmed_raised_transport_
     stream = proxy_api._normalize_public_responses_stream(
         proxy_api._stream_response_error_events(
             failed_stream(),
-            owns_reservation=False,
+            owns_reservation=True,
             reservation=None,
             preserve_native_failure_lifecycle=True,
         ),

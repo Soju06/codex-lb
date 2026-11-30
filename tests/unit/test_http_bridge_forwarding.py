@@ -1594,9 +1594,11 @@ async def test_owner_forward_non_200_body_read_failure_keeps_rejected(
         ({}, False),
     ],
 )
+@pytest.mark.parametrize("owner_status", [502, 307, 308])
 @pytest.mark.asyncio
 async def test_owner_forward_non_200_carries_local_refusal_provenance(
     monkeypatch: pytest.MonkeyPatch,
+    owner_status: int,
     owner_headers: dict[str, str],
     expected_local_refusal: bool,
 ) -> None:
@@ -1610,7 +1612,7 @@ async def test_owner_forward_non_200_carries_local_refusal_provenance(
     """
 
     class FakeResponse:
-        status = 502
+        status = owner_status
         headers = owner_headers
 
         async def __aenter__(self) -> "FakeResponse":
@@ -1620,6 +1622,7 @@ async def test_owner_forward_non_200_carries_local_refusal_provenance(
             return None
 
         async def text(self) -> str:
+            assert owner_status == 502
             return (
                 '{"error":{"message":"The previous response anchor was rejected upstream; '
                 'retry the request.","type":"server_error","code":"stream_incomplete"}}'
@@ -1636,10 +1639,12 @@ async def test_owner_forward_non_200_carries_local_refusal_provenance(
             return None
 
         def post(self, url: str, **kwargs: object) -> FakeResponse:
-            del url, kwargs
+            del url
+            assert kwargs["allow_redirects"] is False
             return FakeResponse()
 
     monkeypatch.setattr("app.modules.proxy.http_bridge_forwarding.aiohttp.ClientSession", FakeSession)
+    rejected = []
 
     async def collect() -> None:
         client = HTTPBridgeOwnerClient()
@@ -1654,6 +1659,7 @@ async def test_owner_forward_non_200_carries_local_refusal_provenance(
                 downstream_turn_state=None,
             ),
             request_started_at=10.0,
+            on_response_rejected=lambda: rejected.append(True),
             clock=VirtualClock(monotonic_value=10.0),
         ):
             return
@@ -1662,8 +1668,15 @@ async def test_owner_forward_non_200_carries_local_refusal_provenance(
         await collect()
 
     assert exc_info.value.status_code == 502
-    assert exc_info.value.payload["error"]["code"] == "stream_incomplete"
-    assert exc_info.value.local_pre_dispatch_refusal is expected_local_refusal
+    assert rejected == [True]
+    assert exc_info.value.upstream_status_code == owner_status
+    if owner_status == 502:
+        assert exc_info.value.payload["error"]["code"] == "stream_incomplete"
+        assert exc_info.value.local_pre_dispatch_refusal is expected_local_refusal
+    else:
+        assert exc_info.value.payload["error"]["code"] == "bridge_owner_unreachable"
+        assert exc_info.value.failure_detail == "owner_forward_redirect"
+        assert not exc_info.value.local_pre_dispatch_refusal
 
 
 @pytest.mark.asyncio

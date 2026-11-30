@@ -68,6 +68,18 @@ Unconfirmed transport failures and give-up on legacy owner relays MUST abort.
 - **THEN** the proxy uses the existing owner-forward error path
 - **AND** the origin does not reclaim settlement of an acknowledged reservation
 
+#### Scenario: An owner returns a redirect status
+
+- **WHEN** the owner returns an HTTP redirect
+- **THEN** the origin MUST NOT follow it or expose a redirect to the client
+- **AND** the origin MUST report a gateway error and retain the owner status for diagnostics
+
+#### Scenario: The stream wrapper handles an error
+
+- **WHEN** the stream wrapper catches a proxy error
+- **THEN** it MUST release any reservation it still owns before classifying the error
+- **AND** only a string error code can identify a transport failure
+
 #### Scenario: Native Codex sees a truncated SSE lifecycle
 
 - **GIVEN** a native Codex HTTP request has received a non-terminal SSE event

@@ -13,11 +13,11 @@ When the native Responses path gives up on an upstream transport failure, the pr
 
 ### Requirement: Early Responses body close releases the probed stream lease
 
-When the Responses body is closed during startup handoff, the proxy MUST cancel and join pending source pulls before closing the probed source, even if the normalizer has not started.
+When the ASGI response exits during startup handoff, including after a failed header or body write, the proxy MUST cancel and join pending source pulls before closing the probed source, even if the body iterator or normalizer has not started.
 
 #### Scenario: Responses disconnect during startup handoff releases the stream lease
 
 - **GIVEN** the startup probe has begun pulling the lease-holding Responses source
-- **WHEN** the response body is closed before consuming the probed event
+- **WHEN** the ASGI writer disconnects before consuming the probed event
 - **THEN** the proxy cancels and joins any pending startup pull before closing the source
 - **AND** the account stream lease is released even if the normalizer has not started

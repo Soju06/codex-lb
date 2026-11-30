@@ -10025,6 +10025,11 @@ async def test_native_transport_failure_after_event_closes_the_upstream_stream(m
         acquired_at=0.0,
     )
     settings = _make_proxy_settings()
+    settings.http_responses_session_bridge_enabled = False
+    settings.http_responses_session_bridge_max_sessions = 256
+    settings.http_responses_session_bridge_queue_limit = 8
+    settings.http_responses_session_bridge_prompt_cache_idle_ttl_seconds = 3600
+    settings.http_responses_session_bridge_gateway_safe_mode = False
 
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
@@ -10059,7 +10064,7 @@ async def test_native_transport_failure_after_event_closes_the_upstream_stream(m
 
     chain = proxy_api._normalize_public_responses_stream(
         proxy_api._stream_response_error_events(
-            service._stream_with_retry(
+            service.stream_http_responses(
                 _make_transport_policy_payload(),
                 {"user-agent": "codex_exec/0.150.1 (Ubuntu; x86_64)", "originator": "codex_exec"},
                 codex_session_affinity=False,
@@ -10068,8 +10073,7 @@ async def test_native_transport_failure_after_event_closes_the_upstream_stream(m
                 api_key=None,
                 api_key_reservation=None,
                 suppress_text_done_events=False,
-                request_transport="http",
-                upstream_stream_transport_override=None,
+                http_bridge_active=False,
             ),
             owns_reservation=False,
             reservation=None,
@@ -45919,21 +45923,17 @@ async def test_startup_cleanup_guard_runs_after_initial_heartbeat_disconnect(
         ": keepalive\n\n",
         request_id="startup-guard-heartbeat",
     )
-    stream = proxy_api._guard_responses_startup_handoff(
-        stream,
+    guard = proxy_api._guard_responses_startup_handoff(
         startup_task=startup_task,
-        streams_to_close=(service_stream,),
+        streams_to_close=(stream,),
         reservation_cleanup=reservation_cleanup,
         responses_service_cleanup_ready_event=cleanup_ready,
         responses_owner_forward_dispatched_event=asyncio.Event(),
         responses_owner_forward_rejected_event=asyncio.Event(),
     )
 
-    assert await anext(stream) == ": keepalive\n\n"
-    close = getattr(stream, "aclose", None)
-    assert callable(close)
-    await close()
-    await asyncio.sleep(0)
+    async with guard:
+        assert await anext(stream) == ": keepalive\n\n"
 
     assert startup_task.cancelled()
     assert released == ["responses startup handoff"]
@@ -45980,20 +45980,17 @@ async def test_startup_cleanup_guard_closes_stream_when_probe_already_completed(
         ": keepalive\n\n",
         request_id="completed-probe-guard",
     )
-    stream = proxy_api._guard_responses_startup_handoff(
-        stream,
+    guard = proxy_api._guard_responses_startup_handoff(
         startup_task=None,
-        streams_to_close=(service_stream,),
+        streams_to_close=(stream,),
         reservation_cleanup=reservation_cleanup,
         responses_service_cleanup_ready_event=asyncio.Event(),
         responses_owner_forward_dispatched_event=asyncio.Event(),
         responses_owner_forward_rejected_event=asyncio.Event(),
     )
 
-    assert await anext(stream) == ": keepalive\n\n"
-    close = getattr(stream, "aclose", None)
-    assert callable(close)
-    await close()
+    async with guard:
+        assert await anext(stream) == ": keepalive\n\n"
 
     assert closed == ["service"]
     assert released == ["responses startup handoff"]

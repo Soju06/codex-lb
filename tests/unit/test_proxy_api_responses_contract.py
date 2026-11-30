@@ -2339,14 +2339,21 @@ def test_looks_like_sse_comment_block_fast_path_matches_scan() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pending_pull", [False, True], ids=["probe-completed", "probe-pending"])
-async def test_responses_disconnect_releases_probed_source(monkeypatch: pytest.MonkeyPatch, pending_pull: bool) -> None:
+@pytest.mark.parametrize("failed_send", ["http.response.start", "http.response.body"], ids=["headers", "heartbeat"])
+async def test_responses_disconnect_releases_probed_source(
+    monkeypatch: pytest.MonkeyPatch, pending_pull: bool, failed_send: str
+) -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
+
+    from starlette.requests import ClientDisconnect
+    from starlette.types import Message
 
     from app.core.openai.requests import ResponsesRequest
     from app.modules.proxy.downstream_delivery import DeliveryTracedStreamingResponse
 
     pull_started = asyncio.Event()
+    probe_task: asyncio.Task[str] | None = None
     lifecycle: list[str] = []
 
     async def stream_source() -> AsyncGenerator[str, None]:
@@ -2360,9 +2367,12 @@ async def test_responses_disconnect_releases_probed_source(monkeypatch: pytest.M
                     lifecycle.append("pull settled")
             yield 'data: {"type":"response.created"}\n\n'
         finally:
+            await asyncio.sleep(0)
             lifecycle.append("lease released")
 
     async def wait_for_probe(task: asyncio.Task[str], **_kwargs: Any) -> bool:
+        nonlocal probe_task
+        probe_task = task
         if pending_pull:
             await pull_started.wait()
             return False
@@ -2375,6 +2385,17 @@ async def test_responses_disconnect_releases_probed_source(monkeypatch: pytest.M
     monkeypatch.setattr(proxy_api_module, "_wait_for_first_stream_probe", wait_for_probe)
     monkeypatch.setattr(proxy_api_module, "_opportunistic_admission_denial", AsyncMock(return_value=None))
 
+    async def send(message: Message) -> None:
+        if message["type"] == failed_send:
+            if failed_send == "http.response.body":
+                assert message["body"] == proxy_api_module.CODEX_KEEPALIVE_FRAME.encode()
+            assert lifecycle == []
+            raise OSError("client disconnected")
+
+    async def receive() -> Message:
+        return {"type": "http.disconnect"}
+
+    response = None
     try:
         response = await proxy_api_module._stream_responses(
             cast(Any, request),
@@ -2386,14 +2407,17 @@ async def test_responses_disconnect_releases_probed_source(monkeypatch: pytest.M
             native_codex_heartbeat=True,
         )
         assert isinstance(response, DeliveryTracedStreamingResponse)
-        body = cast(Any, response.body_iterator)
-        assert await anext(body) == proxy_api_module.CODEX_KEEPALIVE_FRAME
-        assert lifecycle == []
-        await body.aclose()
+        with pytest.raises(ClientDisconnect):
+            await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
 
         expected = ["pull settled", "lease released"] if pending_pull else ["lease released"]
         assert lifecycle == expected
     finally:
+        if isinstance(response, DeliveryTracedStreamingResponse):
+            await cast(Any, response.body_iterator).aclose()
+        if probe_task is not None and not probe_task.done():
+            probe_task.cancel()
+            await asyncio.gather(probe_task, return_exceptions=True)
         await source.aclose()
 
 

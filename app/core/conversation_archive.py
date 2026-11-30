@@ -411,6 +411,24 @@ def archive_append_lock(directory: Path) -> contextlib.AbstractContextManager[No
 
 
 @contextlib.contextmanager
+def archive_append_read_lock(directory: Path) -> Generator[bool]:
+    """Hold the existing append lock without creating or writing it, when available."""
+    if os.name == "nt":
+        yield False
+        return
+    try:
+        fd = os.open(directory / _APPEND_LOCK_NAME, os.O_RDONLY)
+    except FileNotFoundError:
+        yield False
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield True
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
 def _archive_file_lock(path: Path) -> Generator[None]:
     # Keep the lock file in place: a waiter may already have opened its inode.
     fd = os.open(path, os.O_CREAT | os.O_RDWR, _ARCHIVE_FILE_MODE)
@@ -642,6 +660,10 @@ def _automatic_sealing_enabled(directory: Path) -> bool:
         return False
 
 
+def _runtime_sealing_enabled(directory: Path) -> bool:
+    return archive_enabled() and _automatic_sealing_enabled(directory)
+
+
 def _schedule_seal_of_closed_hours(active_path: Path, *, retry: bool = False) -> None:
     """Seal closed hours in the background, once per hour rollover of ``active_path``.
 
@@ -649,7 +671,7 @@ def _schedule_seal_of_closed_hours(active_path: Path, *, retry: bool = False) ->
     rollover suppression so an idle hour can seal without a further write.
     """
     directory = active_path.parent
-    if not _automatic_sealing_enabled(directory):
+    if not _runtime_sealing_enabled(directory):
         _SEALED_UP_TO.pop(directory, None)
         return
     if not retry and _SEALED_UP_TO.get(directory) == active_path.name:
@@ -662,6 +684,8 @@ def _schedule_seal_of_closed_hours(active_path: Path, *, retry: bool = False) ->
     def run() -> None:
         retry_in: float | None = None
         try:
+            if not _runtime_sealing_enabled(directory):
+                return
             _sealed, retry_in = _seal_pass(
                 directory,
                 active_stem=active_path.name.removesuffix(_GZIP_SUFFIX),
@@ -671,7 +695,7 @@ def _schedule_seal_of_closed_hours(active_path: Path, *, retry: bool = False) ->
         except Exception:
             logger.warning("Failed to seal closed conversation archive hours", exc_info=True)
         finally:
-            if not _automatic_sealing_enabled(directory):
+            if not _runtime_sealing_enabled(directory):
                 _SEALED_UP_TO.pop(directory, None)
             _SEAL_LOCK.release()
         if retry_in is not None:
@@ -681,7 +705,7 @@ def _schedule_seal_of_closed_hours(active_path: Path, *, retry: bool = False) ->
 
 
 def _arm_seal_retry(active_path: Path, delay: float, *, retry: bool = True) -> None:
-    if not _automatic_sealing_enabled(active_path.parent):
+    if not _runtime_sealing_enabled(active_path.parent):
         return
     key = (active_path, retry)
     with _SEAL_RETRY_LOCK:
@@ -713,7 +737,7 @@ def _seal_pass(
     directory: Path, *, active_stem: str, quiet_seconds: float, require_opt_in: bool = False
 ) -> tuple[int, float | None]:
     """One sealing scan; also return seconds until the soonest quiet-period skip becomes eligible."""
-    if require_opt_in and not _automatic_sealing_enabled(directory):
+    if require_opt_in and not _runtime_sealing_enabled(directory):
         return 0, None
     sealed = 0
     retry_in: float | None = None
@@ -872,11 +896,16 @@ def _seal_gzip_archive(path: Path, *, quiet_seconds: float, require_opt_in: bool
     source_signature: tuple[int, int, int, int] | None = None
     try:
         with _archive_file_lock(write_lock):
-            if require_opt_in and not _automatic_sealing_enabled(path.parent):
+            if require_opt_in and not _runtime_sealing_enabled(path.parent):
+                return False, None
+            source_signature = _file_signature(path)
+            remaining = quiet_seconds - (time.time() - source_signature[3] / 1_000_000_000)
+            if remaining > 0:
+                return False, remaining
+            if require_opt_in and not _runtime_sealing_enabled(path.parent):
                 return False, None
             if _recover_published_gzip(path, target, require_opt_in=require_opt_in):
                 return True, None
-            source_signature = _file_signature(path)
         # Only the process holding the sealer lock can own a staging file here.
         for abandoned in path.parent.glob(f"{staging_prefix}*.partial"):
             abandoned.unlink(missing_ok=True)
@@ -933,7 +962,7 @@ def _seal_gzip_archive(path: Path, *, quiet_seconds: float, require_opt_in: bool
                 if current_signature != source_signature:
                     return False, max(0.0, quiet_seconds - (time.time() - current_signature[3] / 1_000_000_000))
                 return False, None
-            if require_opt_in and not _automatic_sealing_enabled(path.parent):
+            if require_opt_in and not _runtime_sealing_enabled(path.parent):
                 return False, None
             if keep_target_content:
                 # If the process exits after replace but before unlink, do not merge the same gzip again.

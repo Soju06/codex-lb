@@ -21,9 +21,14 @@ The archive writer MUST re-encode closed hourly `.jsonl.gz` files as `.jsonl.zst
 
 #### Scenario: quiet-period file is retried
 
-- **GIVEN** a closed hour skipped because it was modified less than five minutes ago
+- **GIVEN** the gzip version observed under the append lock was modified less than five minutes ago
 - **WHEN** the quiet period elapses without further writes
 - **THEN** the sealer runs again and seals that hour
+
+#### Scenario: disabling archiving stops pending sealing
+
+- **WHEN** the effective archive setting is disabled before a queued retry or before the final archive switch
+- **THEN** the retry does not publish a sealed replacement or remove the gzip file
 
 #### Scenario: legacy daily gzip is not sealed
 
@@ -126,3 +131,19 @@ Reconciliation MUST use the gzip and zstd file versions opened for the lookup. A
 - **WHEN** a sealer exits after publishing a zstd file that incorporates late gzip appends but before removing the gzip
 - **AND** another process reads or seals that hour, including across mounts with different device numbers
 - **THEN** archive listings show the incorporated records once and subsequent writes or seals do not incorporate them again
+
+### Requirement: Archived records remain accessible across sealing and mounts
+
+The dashboard MUST resolve a previously returned hourly gzip filename to its zstd replacement if the gzip no longer exists. Reading mixed-format archives MUST NOT require write access to the archive directory.
+
+#### Scenario: pagination continues after sealing
+
+- **GIVEN** a client received an hourly gzip filename before the hour was sealed
+- **WHEN** it requests another page by that filename after sealing
+- **THEN** the reader returns the requested page from the zstd replacement
+
+#### Scenario: mixed formats on a read-only mount
+
+- **GIVEN** an archive directory on a read-only mount contains gzip and zstd records
+- **WHEN** the dashboard searches the archive by request ID
+- **THEN** the reader returns matching records without opening files for writing

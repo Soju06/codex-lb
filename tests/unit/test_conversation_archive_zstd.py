@@ -3,6 +3,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -115,6 +116,7 @@ def test_seal_does_not_overwrite_existing_zstd_file(tmp_path: Path) -> None:
 
 
 def test_hour_rollover_schedules_one_background_seal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(conversation_archive, "archive_enabled", lambda: True)
     calls: list[tuple[Path, str]] = []
     scheduled: list[Callable[[], None]] = []
     marker = tmp_path / ".enable-zstd-sealing"
@@ -154,6 +156,7 @@ def test_hour_rollover_schedules_one_background_seal(tmp_path: Path, monkeypatch
 
 
 def test_runtime_seal_does_not_publish_after_opt_in_is_revoked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(conversation_archive, "archive_enabled", lambda: True)
     source = tmp_path / "2026-04-29T10.jsonl.gz"
     content = _write_gzip_members(source, ["original"])
     _age(source, 3600)
@@ -299,22 +302,26 @@ def test_quiet_period_file_is_sealed_on_a_later_pass_without_new_writes(
     source = tmp_path / "2026-04-29T10.jsonl.gz"
     (tmp_path / ".enable-zstd-sealing").touch()
     content = _write_gzip_members(source, ["req_1"])
+    callbacks: list[Callable[[], None]] = []
+    monkeypatch.setattr(conversation_archive, "archive_enabled", lambda: True)
     monkeypatch.setattr(conversation_archive, "_SEALED_UP_TO", {})
-    monkeypatch.setattr(conversation_archive, "_SEAL_QUIET_SECONDS", 0.4)
-    monkeypatch.setattr(conversation_archive, "_SEAL_RETRY_SLACK_SECONDS", 0.1)
-
-    conversation_archive._schedule_seal_of_closed_hours(tmp_path / "2026-04-29T11.jsonl.gz")
-    time.sleep(0.1)
-    assert source.exists()  # first pass: still inside the quiet period
-
+    monkeypatch.setattr(conversation_archive, "_PENDING_SEAL_RETRIES", set())
+    monkeypatch.setattr(conversation_archive, "_SEAL_QUIET_SECONDS", 300.0)
+    monkeypatch.setattr(
+        conversation_archive.threading, "Thread", lambda *, target, **_kwargs: SimpleNamespace(start=target)
+    )
+    monkeypatch.setattr(
+        conversation_archive.threading,
+        "Timer",
+        lambda _, callback: SimpleNamespace(start=lambda: callbacks.append(callback)),
+    )
     target = tmp_path / "2026-04-29T10.jsonl.zst"
-    deadline = time.monotonic() + 10
-    while not target.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert target.exists()
-    deadline = time.monotonic() + 5
-    while source.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
+    conversation_archive._schedule_seal_of_closed_hours(tmp_path / "2026-04-29T11.jsonl.gz")
+    assert len(callbacks) == 1
+    assert source.exists() and not target.exists()
+
+    _age(source, 3600)
+    callbacks.pop()()
     assert not source.exists()
     assert _zstd_bytes(target) == content
 
@@ -325,7 +332,7 @@ import sys
 from pathlib import Path
 from app.core import conversation_archive as archive
 
-action, name = sys.argv[1:]
+action, name, *ready = sys.argv[1:]
 path = Path(name)
 archive._schedule_seal_of_closed_hours = lambda *_: None
 if action == 'crash':
@@ -338,12 +345,24 @@ elif action == 'crash_after_publish':
         return unlink(self, *args, **kwargs)
     Path.unlink = exit_before_unlink
 
-print('ready', flush=True)
+if ready:
+    Path(ready[0]).touch()
 if action == 'append':
     archive._append_record(path, {'request_id': 'req_late'})
 else:
     assert archive.seal_gzip_archive(path)
 """
+
+
+def _wait_child(child: subprocess.Popen[bytes], timeout: float = 15) -> int:
+    try:
+        return child.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # Only stop the PID emitted by the fixture.
+        if child.poll() is None:
+            os.kill(child.pid, signal.SIGTERM)
+        child.wait(timeout=5)
+        raise
 
 
 @pytest.mark.parametrize("action", ["seal", "append"])
@@ -354,14 +373,19 @@ def test_archive_switch_excludes_other_processes(tmp_path: Path, monkeypatch: py
     if action == "seal":
         _write_gzip_members(other, ["req_other"])
     replace = Path.replace
-    children: list[subprocess.Popen[str]] = []
+    children: list[subprocess.Popen[bytes]] = []
 
     def check_competing_process(self: Path, target: Path) -> Path:
-        child = subprocess.Popen([sys.executable, "-c", _CHILD, action, str(other)], stdout=subprocess.PIPE, text=True)
+        ready = tmp_path / "child.ready"
+        child = subprocess.Popen([sys.executable, "-c", _CHILD, action, str(other), str(ready)])
         children.append(child)
         print(f"archive {action} process PID {child.pid}")
-        assert child.stdout is not None
-        assert child.stdout.readline().strip() == "ready"
+        deadline = time.monotonic() + 10
+        while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not ready.exists():
+            _wait_child(child, timeout=0)
+            pytest.fail("Archive child exited before signaling readiness")
         with pytest.raises(subprocess.TimeoutExpired):
             child.wait(timeout=0.5)
         return replace(self, target)
@@ -371,8 +395,7 @@ def test_archive_switch_excludes_other_processes(tmp_path: Path, monkeypatch: py
         assert conversation_archive.seal_gzip_archive(source)
     finally:
         for child in children:
-            child.communicate(timeout=15)
-            assert child.returncode == 0
+            assert _wait_child(child) == 0
 
     assert _zstd_bytes(tmp_path / "2026-04-29T10.jsonl.zst") == content
     if action == "seal":
@@ -385,7 +408,7 @@ def test_archive_switch_excludes_other_processes(tmp_path: Path, monkeypatch: py
 def _crash_sealer(action: str, source: Path) -> None:
     with subprocess.Popen([sys.executable, "-c", _CHILD, action, str(source)]) as child:
         print(f"archive {action} process PID {child.pid}")
-        assert child.wait(timeout=15) == 73
+        assert _wait_child(child) == 73
 
 
 def test_crashed_sealers_use_distinct_staging_files(tmp_path: Path) -> None:
@@ -458,6 +481,7 @@ def test_seal_caps_compression_threads(tmp_path: Path, monkeypatch: pytest.Monke
 
 
 def test_rollover_during_an_active_seal_is_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(conversation_archive, "archive_enabled", lambda: True)
     source = tmp_path / "2026-04-29T11.jsonl.gz"
     (tmp_path / ".enable-zstd-sealing").touch()
     content = _write_gzip_members(source, ["req_1"])
@@ -531,6 +555,7 @@ def test_append_recovers_recreated_corrupt_gzip_and_caches_own_writes(
 def test_append_during_seal_arms_scheduler_retry_without_rollover(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(conversation_archive, "archive_enabled", lambda: True)
     source = tmp_path / "2026-04-29T10.jsonl.gz"
     (tmp_path / ".enable-zstd-sealing").touch()
     original = _write_gzip_members(source, ["original"])

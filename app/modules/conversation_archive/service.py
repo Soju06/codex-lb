@@ -3,6 +3,8 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import os
+import stat
 import zlib
 from collections.abc import Iterator
 from contextlib import ExitStack
@@ -15,7 +17,7 @@ from typing import IO, Any
 import zstandard
 
 from app.core.config.settings import get_settings
-from app.core.conversation_archive import archive_append_lock, gzip_is_published, zstd_stream_is_prefix_of_gzip
+from app.core.conversation_archive import archive_append_read_lock, gzip_is_published, zstd_stream_is_prefix_of_gzip
 
 _JSONL_SUFFIX = ".jsonl"
 _GZIP_JSONL_SUFFIX = ".jsonl.gz"
@@ -118,7 +120,12 @@ def _resolve_archive_file(filename: str) -> Path:
         raise ConversationArchiveInvalidFileError("Invalid conversation archive file name")
 
     path = _archive_dir() / filename
-    if not path.exists() or not path.is_file():
+    try:
+        regular = stat.S_ISREG(path.stat().st_mode)
+    except FileNotFoundError:
+        # A missing gzip can still resolve to its sealed sibling at open time.
+        regular = filename.endswith(_GZIP_JSONL_SUFFIX)
+    if not regular:
         raise ConversationArchiveNotFoundError("Conversation archive file not found")
     return path
 
@@ -141,14 +148,18 @@ def _iter_lookup_records(paths: list[Path], *, explicit: bool = False) -> Iterat
                 path = candidates[0]
                 try:
                     fh = stack.enter_context(_open_text(path))
-                except FileNotFoundError:
+                except FileNotFoundError as exc:
                     if path != gz:
-                        raise
+                        raise ConversationArchiveNotFoundError("Conversation archive file not found") from exc
+                    if not zs.is_file():
+                        raise ConversationArchiveNotFoundError("Conversation archive file not found") from exc
                     try:
                         fh = stack.enter_context(_open_text(zs))
                         path = zs
-                    except FileNotFoundError as exc:
+                    except (FileNotFoundError, IsADirectoryError) as exc:
                         raise ConversationArchiveNotFoundError("Conversation archive file not found") from exc
+                except IsADirectoryError as exc:
+                    raise ConversationArchiveNotFoundError("Conversation archive file not found") from exc
                 for record in _iter_records(fh):
                     yield path, record
                 continue
@@ -159,36 +170,9 @@ def _iter_lookup_records(paths: list[Path], *, explicit: bool = False) -> Iterat
                 for record in _iter_records(fh):
                     yield plain, record
 
-            # A singleton needs no writable lock file. If its peer appears while
-            # opening, discard that snapshot and open both under the append lock.
-            compressed = [path for path in candidates if path in (gz, zs)]
-            if not compressed:
+            if gz not in candidates and zs not in candidates:
                 continue
-            first = compressed[0]
-            peer = zs if first == gz else gz
-            pair = len(compressed) > 1 or peer.exists()
-            if not pair:
-                try:
-                    raw = stack.enter_context(first.open("rb"))
-                except FileNotFoundError:
-                    pair = True
-                else:
-                    pair = peer.exists()
-                    if not pair:
-                        fh = _text_from_binary(stack, first, raw)
-                        for record in _iter_records(fh):
-                            yield first, record
-                        continue
-                    stack.close()
-
-            with archive_append_lock(gz.parent):
-                opened: dict[Path, IO[bytes]] = {}
-                for path in (zs, gz):
-                    try:
-                        opened[path] = stack.enter_context(path.open("rb"))
-                    except FileNotFoundError:
-                        pass
-                published = gz in opened and zs in opened and gzip_is_published(gz, zs)
+            opened, published = _open_compressed_snapshot(stack, zs, gz)
             if published:
                 del opened[gz]
             elif gz in opened and zs in opened:
@@ -205,6 +189,59 @@ def _iter_lookup_records(paths: list[Path], *, explicit: bool = False) -> Iterat
                 fh = _text_from_binary(stack, path, raw)
                 for record in _iter_records(fh):
                     yield path, record
+
+
+def _open_compressed_snapshot(stack: ExitStack, zs: Path, gz: Path) -> tuple[dict[Path, IO[bytes]], bool]:
+    for _ in range(3):
+        with ExitStack() as attempt:
+            with archive_append_read_lock(gz.parent) as locked:
+                opened: dict[Path, IO[bytes]] = {}
+                versions: dict[Path, os.stat_result] = {}
+                for path in (zs, gz):
+                    try:
+                        raw = attempt.enter_context(path.open("rb", buffering=0))
+                    except (FileNotFoundError, IsADirectoryError):
+                        continue
+                    version = versions[path] = os.fstat(raw.fileno())
+                    opened[path] = attempt.enter_context(_GzipSnapshot(raw, version.st_size)) if path == gz else raw
+                published = gz in opened and zs in opened and gzip_is_published(gz, zs)
+
+            if not locked:
+                # A first writer may have created the lock while the paths were opened.
+                # Discard that pair and reopen under its lock, never create one here.
+                with archive_append_read_lock(gz.parent) as appeared:
+                    if appeared or not all(_matches_open_version(path, versions.get(path)) for path in (zs, gz)):
+                        continue
+
+            stack.enter_context(attempt.pop_all())
+            return opened, published
+    raise OSError("Conversation archive changed while opening its compressed files")
+
+
+def _matches_open_version(path: Path, version: os.stat_result | None) -> bool:
+    try:
+        current = path.stat()
+    except FileNotFoundError:
+        return version is None
+    if not stat.S_ISREG(current.st_mode):
+        return version is None
+    return (
+        version is not None
+        and os.path.samestat(current, version)
+        and current.st_size == version.st_size
+        and current.st_mtime_ns == version.st_mtime_ns
+    )
+
+
+class _GzipSnapshot(io.BufferedReader):
+    # Appends after the lock is released must not change this lookup's gzip contents.
+    def __init__(self, raw: io.FileIO, size: int) -> None:
+        super().__init__(raw)
+        self._size = size
+
+    def read(self, size: int | None = -1, /) -> bytes:
+        remaining = max(0, self._size - self.tell())
+        return super().read(remaining if size is None or size < 0 else min(size, remaining))
 
 
 def _text_from_binary(stack: ExitStack, path: Path, raw: IO[bytes]) -> IO[str]:

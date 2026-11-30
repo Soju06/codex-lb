@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import errno
 import gzip
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -186,4 +188,100 @@ async def test_review_records_reconciles_recreated_gzip_after_discovery(async_cl
 
     assert response.status_code == 200
     assert response.json()["total"] == 2
+    assert [record["extra"]["marker"] for record in response.json()["records"]] == ["original", "late"]
+
+
+@pytest.mark.asyncio
+async def test_review_records_resolves_gzip_filename_after_sealing(async_client, monkeypatch, tmp_path):
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    source.write_bytes(gzip.compress(b'{"request_id":"first"}\n{"request_id":"second"}\n'))
+    monkeypatch.setattr(conversation_archive_service, "get_settings", lambda: _ArchiveEnvironment(tmp_path))
+    url = "/api/conversation-archive/records"
+
+    first = await async_client.get(url, params={"file": source.name, "limit": 1})
+    assert first.status_code == 200
+    assert first.json()["records"][0]["fileName"] == source.name
+    assert first.json()["records"][0]["requestId"] == "first"
+    assert first.json()["hasMore"] is True
+
+    assert conversation_archive.seal_gzip_archive(source)
+    assert not source.exists()
+    second = await async_client.get(url, params={"file": source.name, "limit": 1, "offset": 1})
+    assert second.status_code == 200
+    assert second.json()["records"][0]["fileName"] == "2026-04-29T10.jsonl.zst"
+    assert second.json()["records"][0]["requestId"] == "second"
+    assert second.json()["total"] == 2
+
+    source.write_bytes(gzip.compress(b'{"request_id":"late"}\n'))
+    explicit = await async_client.get(url, params={"file": source.name})
+    assert explicit.status_code == 200
+    assert [record["requestId"] for record in explicit.json()["records"]] == ["late"]
+
+    missing = await async_client.get(url, params={"file": "2026-04-29T09.jsonl.gz"})
+    assert missing.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing_lock", [False, True])
+async def test_review_records_searches_mixed_formats_on_read_only_storage(
+    async_client, monkeypatch, tmp_path, existing_lock
+):
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    source.write_bytes(gzip.compress(b'{"request_id":"mixed","extra":{"marker":"original"}}\n'))
+    assert conversation_archive.seal_gzip_archive(source)
+    source.write_bytes(gzip.compress(b'{"request_id":"mixed","extra":{"marker":"late"}}\n'))
+    later = tmp_path / "2026-04-29T11.jsonl.gz"
+    later.write_bytes(gzip.compress(b'{"request_id":"other-hour"}\n'))
+    lock = tmp_path / ".archive-write.lock"
+    if not existing_lock:
+        lock.unlink()
+
+    open_fd = os.open
+
+    def open_read_only(path, flags, *args, **kwargs):
+        if not isinstance(path, int) and Path(os.fsdecode(path)).parent == tmp_path:
+            if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                raise OSError(errno.EROFS, "Read-only archive", path)
+        return open_fd(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_read_only)
+    monkeypatch.setattr(conversation_archive_service, "get_settings", lambda: _ArchiveEnvironment(tmp_path))
+    url = "/api/conversation-archive/records"
+
+    response = await async_client.get(url, params={"requestId": "other-hour"})
+    assert response.status_code == 200
+    assert [record["requestId"] for record in response.json()["records"]] == ["other-hour"]
+
+    mixed = await async_client.get(url, params={"requestId": "mixed"})
+    assert mixed.status_code == 200
+    assert [record["extra"]["marker"] for record in mixed.json()["records"]] == ["original", "late"]
+    assert lock.exists() is existing_lock
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="Atomic replacement of an open archive requires POSIX file semantics")
+async def test_review_records_reopens_snapshot_when_first_writer_publishes(async_client, monkeypatch, tmp_path):
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    source.write_bytes(gzip.compress(b'{"request_id":"mixed","extra":{"marker":"original"}}\n'))
+    assert conversation_archive.seal_gzip_archive(source)
+    source.write_bytes(gzip.compress(b'{"request_id":"mixed","extra":{"marker":"late"}}\n'))
+    lock = tmp_path / ".archive-write.lock"
+    lock.unlink()
+    open_path = Path.open
+    published = False
+
+    def open_after_publication(path, *args, **kwargs):
+        nonlocal published
+        if path == source and not published:
+            published = True
+            assert not lock.exists()
+            assert conversation_archive.seal_gzip_archive(source)
+        return open_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_after_publication)
+    monkeypatch.setattr(conversation_archive_service, "get_settings", lambda: _ArchiveEnvironment(tmp_path))
+    response = await async_client.get("/api/conversation-archive/records", params={"requestId": "mixed"})
+
+    assert published
+    assert response.status_code == 200
     assert [record["extra"]["marker"] for record in response.json()["records"]] == ["original", "late"]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import errno
 import gzip
 import json
@@ -1144,3 +1145,84 @@ def test_upstream_client_call_sites_are_unchanged_and_do_not_read_the_toggle():
 
 
 # end M5 conversation archive
+
+
+def test_seal_rechecks_quiet_age_after_append_lock(monkeypatch, tmp_path):
+    path = tmp_path / "2026-04-30T12.jsonl.gz"
+    _write_gzip_record(path, {"request_id": "first"})
+    os.utime(path, (1000, 1000))
+    monkeypatch.setattr(conversation_archive.time, "time", lambda: 2000.0)
+    original_lock = conversation_archive._archive_file_lock
+
+    @contextlib.contextmanager
+    def refreshed_lock(lock_path):
+        with original_lock(lock_path):
+            if lock_path.name == conversation_archive._APPEND_LOCK_NAME:
+                _write_gzip_record(path, {"request_id": "late"})
+                os.utime(path, (1990, 1990))
+            yield
+
+    monkeypatch.setattr(
+        conversation_archive, "_recover_published_gzip", lambda *args, **kwargs: pytest.fail("recovered too early")
+    )
+    monkeypatch.setattr(conversation_archive, "_archive_file_lock", refreshed_lock)
+    sealed, delay = conversation_archive._seal_pass(tmp_path, active_stem="2026-04-30T13", quiet_seconds=300)
+    assert (sealed, delay) == (0, 290.0)
+    assert path.exists()
+    assert not conversation_archive._zstd_path(path).exists()
+
+
+def test_disabled_archive_skips_queued_retry_and_allows_later_rollover(monkeypatch, tmp_path):
+    active = tmp_path / "2026-04-30T13.jsonl.gz"
+    (tmp_path / conversation_archive._SEAL_OPT_IN_NAME).touch()
+    enabled = True
+    callbacks = []
+    passes = []
+    monkeypatch.setattr(conversation_archive, "archive_enabled", lambda: enabled)
+
+    class Deferred:
+        def __init__(self, *args, target=None, **kwargs):
+            self.target = target if target is not None else args[1]
+
+        def start(self):
+            callbacks.append(self.target)
+
+    monkeypatch.setattr(conversation_archive.threading, "Timer", Deferred)
+    monkeypatch.setattr(conversation_archive.threading, "Thread", Deferred)
+    monkeypatch.setattr(conversation_archive, "_seal_pass", lambda *args, **kwargs: (passes.append(True) or 0, None))
+    conversation_archive._arm_seal_retry(active, 1)
+    enabled = False
+    callbacks.pop(0)()
+    assert not callbacks and not passes
+    conversation_archive._arm_seal_retry(active, 1)
+    assert not callbacks
+    enabled = True
+    conversation_archive._schedule_seal_of_closed_hours(active)
+    callbacks.pop(0)()
+    assert passes == [True]
+    conversation_archive._SEALED_UP_TO.pop(tmp_path, None)
+
+
+def test_disabled_archive_blocks_publication_but_manual_sealing_works(monkeypatch, tmp_path):
+    path = tmp_path / "2026-04-30T12.jsonl.gz"
+    _write_gzip_record(path, {"request_id": "first"})
+    (tmp_path / conversation_archive._SEAL_OPT_IN_NAME).touch()
+    enabled = True
+    monkeypatch.setattr(conversation_archive, "archive_enabled", lambda: enabled)
+    original_digest = conversation_archive._zstd_content_digest
+
+    def disable_before_publish(partial):
+        nonlocal enabled
+        result = original_digest(partial)
+        enabled = False
+        return result
+
+    monkeypatch.setattr(conversation_archive, "_zstd_content_digest", disable_before_publish)
+    assert conversation_archive._seal_pass(
+        tmp_path, active_stem="2026-04-30T13", quiet_seconds=0, require_opt_in=True
+    ) == (0, None)
+    assert path.exists()
+    assert not conversation_archive._zstd_path(path).exists()
+    assert conversation_archive.seal_gzip_archive(path)
+    assert not path.exists()
+    assert conversation_archive._zstd_path(path).exists()

@@ -11,6 +11,7 @@ A confirmed credit reset with fresh available quota SHALL restore eligibility in
 - **WHEN** a live sample queued before the reset refresh is persisted afterward
 - **THEN** its observation timestamp SHALL retain its earlier ordering and SHALL NOT supersede newer reset usage
 - **AND** genuinely newer live usage SHALL remain authoritative
+- **AND** a newer exhausted observation SHALL retain its timestamp even if it matches the last committed live sample
 - **AND** coalescing SHALL NOT suppress a newer observation using a fingerprint superseded by a committed snapshot
 #### Scenario: Successful usage retry after credential refresh
 - **WHEN** the first usage request is unauthorized and a later retry succeeds
@@ -21,3 +22,6 @@ A confirmed credit reset with fresh available quota SHALL restore eligibility in
 #### Scenario: Optional usage metadata
 - **WHEN** a refreshed primary window omits its duration or an older fetch supplied a secondary row
 - **THEN** valid primary evidence SHALL remain usable, and only windows recorded together in the newest snapshot SHALL constrain runtime recovery
+#### Scenario: Available sibling without a deadline
+- **WHEN** a confirmed reset restores the account and a fresh available window supplies a future reset deadline while an available sibling omits its deadline
+- **THEN** the existing router SHALL retire the recovered quota cooldown without requiring a deadline from the sibling

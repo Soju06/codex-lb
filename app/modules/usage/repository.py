@@ -898,7 +898,13 @@ class UsageRepository:
                     return None
 
                 previous_at = coalesce_since(resolved_account_id) if coalesce_since is not None else None
-                if previous_at is not None:
+                # An older poll can still be in flight; preserve the newer exhaustion in history.
+                newer_exhaustion = (
+                    previous_at is not None
+                    and recorded_at > previous_at
+                    and any(window.used_percent >= 100 for window in windows)
+                )
+                if previous_at is not None and not newer_exhaustion:
                     # A poll or another live writer can supersede the cached fingerprint.
                     newer = await self._session.scalar(
                         select(UsageHistory.id)

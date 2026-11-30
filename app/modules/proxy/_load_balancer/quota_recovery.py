@@ -30,11 +30,12 @@ def _runtime_quota_recovered(
     # not make a retained row part of the newest snapshot.
     newest = max(entry.recorded_at for entry in measured)
     measured = [entry for entry in measured if entry.recorded_at == newest]
+    if not any(entry.reset_at is not None and entry.reset_at > now for entry in measured):
+        return False
     return all(
         entry.used_percent is not None
         and 0 <= entry.used_percent < 100
-        and entry.reset_at is not None
-        and entry.reset_at > now
+        and (entry.reset_at is None or entry.reset_at > now)
         and entry.recorded_at is not None
         and entry.recorded_at.replace(tzinfo=timezone.utc).timestamp() > observed_after
         and _usage_entry_is_recent_enough(entry.recorded_at, now=now)

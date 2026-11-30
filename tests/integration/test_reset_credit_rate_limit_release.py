@@ -554,10 +554,11 @@ async def test_confirmed_reset_credit_releases_account_with_reported_raw_plan_ty
     await _assert_active(account_id)
 
 
-@pytest.mark.parametrize("older_secondary", [False, True], ids=["weekly", "older-secondary"])
+@pytest.mark.parametrize("scenario", ["weekly", "older-secondary", "no-short-deadline"])
 @pytest.mark.asyncio
-async def test_confirmed_reset_credit_restores_same_live_balancer(async_client, monkeypatch, older_secondary) -> None:
+async def test_confirmed_reset_credit_restores_same_live_balancer(async_client, monkeypatch, scenario: str) -> None:
     """A successful dashboard reset must recover the existing router, not only its DB row."""
+    older_secondary = scenario == "older-secondary"
     from collections.abc import AsyncGenerator
     from contextlib import asynccontextmanager
 
@@ -627,6 +628,16 @@ async def test_confirmed_reset_credit_restores_same_live_balancer(async_client, 
 
         monkeypatch.setattr("app.modules.usage.updater.utcnow", lambda: refresh_started)
         monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch_primary_only)
+    elif scenario == "no-short-deadline":
+
+        async def fetch_without_short_deadline(**_kwargs):
+            payload = await _fresh_weekly_usage()
+            assert payload.rate_limit and payload.rate_limit.primary_window
+            payload.rate_limit.secondary_window = payload.rate_limit.primary_window
+            payload.rate_limit.primary_window = UsageWindow(used_percent=0, limit_window_seconds=18_000)
+            return payload
+
+        monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch_without_short_deadline)
     else:
         await _patch_usage_fetch(monkeypatch)
     await _patch_dashboard_redeem(monkeypatch, code="reset", windows_reset=1)
@@ -795,6 +806,51 @@ async def test_newer_exhausted_live_usage_blocks_older_reset_poll(async_client, 
         latest = await UsageRepository(session).latest_entry_for_account(account_id, window="primary")
         assert latest is not None and latest.used_percent == 100
     await _assert_rate_limited(account_id)
+
+
+@pytest.mark.asyncio
+async def test_identical_live_exhaustion_during_poll_keeps_reset_block(async_client, monkeypatch) -> None:
+    from app.core.usage.live_snapshots import LiveRateLimitSnapshot, LiveUsageWindow
+    from app.modules.usage import live_ingest
+    from app.modules.usage.repository import UsageRepository
+
+    account_id = await _blocked_account(async_client, "duplicate-exhaustion")
+    async with SessionLocal() as session:
+        account = await session.get(Account, account_id)
+        assert account is not None and account.reset_at is not None
+        deadline = account.reset_at
+
+    poll_started = utcnow() - timedelta(seconds=2)
+    latest_live_at = poll_started + timedelta(seconds=1)
+    observed_at = poll_started - timedelta(seconds=1)
+    monkeypatch.setattr(live_ingest, "utcnow", lambda: observed_at)
+    monkeypatch.setattr("app.modules.usage.updater.utcnow", lambda: poll_started)
+    ingestor = live_ingest.LiveUsageIngestor(queue_size=8, write_min_interval_seconds=5.0)
+    exhausted = LiveRateLimitSnapshot(LiveUsageWindow(100.0, 10_080, deadline), None, None, None, None)
+
+    async def observe():
+        ingestor.publish(exhausted, account_id=account_id)
+        await ingestor._ingest(ingestor._queue.get_nowait())
+
+    async def fetch(**_kwargs):
+        nonlocal observed_at
+        observed_at = latest_live_at
+        await observe()
+        return await _fresh_weekly_usage()
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch)
+    await _patch_dashboard_redeem(monkeypatch, code="reset", windows_reset=1)
+    await _prime_dashboard_credit(account_id)
+    try:
+        await observe()
+        response = await async_client.post(f"/api/accounts/{account_id}/rate-limit-reset-credits/consume")
+        assert response.status_code == 200, response.text
+        await _assert_rate_limited(account_id)
+        async with SessionLocal() as session:
+            latest = await UsageRepository(session).latest_entry_for_account(account_id, window="primary")
+        assert latest is not None and latest.used_percent == 100 and latest.recorded_at == latest_live_at
+    finally:
+        await ingestor.stop()
 
 
 @pytest.mark.asyncio

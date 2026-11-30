@@ -135,7 +135,13 @@ class _CompactServiceProtocol(Protocol):
     ) -> str | None: ...
 
     async def _acquire_account_response_create_lease_or_overload(
-        self, *, account_id: str, request_id: str, surface: str, concurrency_caps: AccountConcurrencyCaps
+        self,
+        *,
+        account_id: str,
+        request_id: str,
+        surface: str,
+        concurrency_caps: AccountConcurrencyCaps,
+        protected_until: float | None = None,
     ) -> AccountLease: ...
 
     async def _resolve_upstream_route_for_account(
@@ -1153,6 +1159,7 @@ class _CompactMixin:
                             request_id=request_id,
                             surface="compact",
                             concurrency_caps=concurrency_caps,
+                            protected_until=deadline,
                         )
                     create_lease = await proxy._get_work_admission().acquire_response_create(compact=True)
                     route = await proxy._resolve_upstream_route_for_account(target, operation="compact")

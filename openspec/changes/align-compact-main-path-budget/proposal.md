@@ -24,9 +24,10 @@ before their upstream result arrives.
   per-request override when present, otherwise `stream_idle_timeout_seconds`.
 
 The stale-lease reclaim TTL (`proxy_account_lease_ttl_seconds`,
-`DEFAULT_LEASE_TTL_SECONDS`) is deliberately **not** changed: it is the leak
-backstop for every `response_create` lease, not only compaction, and the 900 s
-budget fits under it as-is.
+`DEFAULT_LEASE_TTL_SECONDS`) is deliberately **not** changed. For compact
+`response_create` leases, reclaim also waits until the already-established
+request deadline; the normal TTL remains a lower bound. Ordinary noncompact
+leases keep the existing TTL behavior, and stream leases are unchanged.
 
 ## Impact
 
@@ -42,5 +43,6 @@ budget fits under it as-is.
   becomes reclaimable after 930 s instead of 210 s, and an automation
   compaction may run for up to 900 s instead of 180 s. The derivation rule is
   unchanged; only the default value it reads moves.
-- Admission control: the worst-case leaked `response_create` slot recovery
-  time stays at the documented 900 s lease TTL (+60 s grace).
+- Admission control: ordinary noncompact `response_create` lease recovery
+  remains bounded by the documented 900 s lease TTL (+60 s grace). Compact
+  response-create leases also respect their established request deadline.

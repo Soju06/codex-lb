@@ -1772,6 +1772,7 @@ class ProxyService(
             else traffic_class
         )
         excluded_account_ids_set = set(exclude_account_ids or ())
+        lease_protected_until = deadline if kind == "compact" and lease_kind == "response_create" else None
 
         def log_account_id(account_id: str | None) -> str | None:
             return "<redacted>" if redact_sensitive_details and account_id is not None else account_id
@@ -1922,6 +1923,7 @@ class ProxyService(
                         budget_threshold_pct=_sticky_reallocation_primary_budget_threshold_pct(settings),
                         secondary_budget_threshold_pct=_sticky_reallocation_secondary_budget_threshold_pct(settings),
                         lease_kind=lease_kind,
+                        lease_protected_until=lease_protected_until,
                         estimated_lease_tokens=estimated_lease_tokens,
                         stream_reserve_slots=stream_reserve_slots,
                         traffic_class=effective_traffic_class,
@@ -1985,6 +1987,7 @@ class ProxyService(
                     budget_threshold_pct=_sticky_reallocation_primary_budget_threshold_pct(settings),
                     secondary_budget_threshold_pct=_sticky_reallocation_secondary_budget_threshold_pct(settings),
                     lease_kind=lease_kind,
+                    lease_protected_until=lease_protected_until,
                     estimated_lease_tokens=estimated_lease_tokens,
                     stream_reserve_slots=stream_reserve_slots,
                     traffic_class=effective_traffic_class,
@@ -2035,12 +2038,14 @@ class ProxyService(
         surface: str,
         concurrency_caps: AccountConcurrencyCaps,
         routing_tunables: RoutingTunables | None = None,
+        protected_until: float | None = None,
     ) -> AccountLease:
         lease = await self._load_balancer.acquire_account_lease(
             account_id,
             kind="response_create",
             concurrency_caps=concurrency_caps,
             routing_tunables=routing_tunables,
+            protected_until=protected_until,
         )
         if lease is not None:
             return lease

@@ -3,6 +3,7 @@
 ### Requirement: Codex compact requests are bounded by the proxy request budget
 The service MUST bound the upstream compact call by the remaining compact request budget and preserve the Codex `request_kind` in compact logs. The inherited compact budget MUST be the smaller of 900 seconds and the effective account lease TTL. Explicit compact budgets are not clamped. The core client MUST share one total deadline across routed attempts and response reads. The compact SSE idle deadline MUST use the per-request override when set, or `stream_idle_timeout_seconds` otherwise.
 
+
 #### Scenario: auto-compaction cannot hang past the proxy budget
 - **GIVEN** a Codex compact request carries `x-codex-turn-metadata` with `request_kind: "compaction"`
 - **WHEN** the service calls upstream
@@ -24,6 +25,7 @@ The service MUST bound the upstream compact call by the remaining compact reques
 #### Scenario: routed fallback shares the compact deadline
 - **GIVEN** the first endpoint fails before dispatch after consuming part of the compact budget
 - **WHEN** the next endpoint is attempted
+
 - **THEN** the fallback and its response body have only the remaining time
 
 #### Scenario: explicit smaller compact budget caps the core client

@@ -228,6 +228,7 @@ class StickySelectionOwner(Protocol):
         estimated_tokens: float,
         record_selection: bool = True,
         api_key_id: str | None = None,
+        protected_until: float | None = None,
     ) -> AccountLease: ...
 
     def _api_key_stream_fair_share_denial_locked(
@@ -357,6 +358,7 @@ class StickySelectionRequest(Generic[SelectionInputsT]):
     # owner-lookup session (see load_balancer.select_account). Consumed exactly
     # once; retries re-read fresh ownership evidence through a repo bundle.
     initial_sticky_owner_lookup: StickyOwnerLookup | None = None
+    lease_protected_until: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1080,6 +1082,7 @@ async def run_sticky_selection_path(
                             # persistence commits the recovery admission.
                             record_selection=not selected_reserved_probe,
                             api_key_id=api_key_id,
+                            protected_until=request.lease_protected_until,
                         )
 
             if not probe_reservation_invalidated:

@@ -5,7 +5,7 @@ import base64
 import hashlib
 import logging
 import secrets
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -391,7 +391,7 @@ async def _post_auth_request(
     client_session: aiohttp.ClientSession,
     url: str,
     **kwargs: Any,
-) -> AsyncIterator[aiohttp.ClientResponse]:
+) -> AsyncGenerator[aiohttp.ClientResponse]:
     """Post to the auth server, translating transport failures into ``OAuthError``.
 
     The single boundary every direct-egress OAuth exchange passes through, so a

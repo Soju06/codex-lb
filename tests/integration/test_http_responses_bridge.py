@@ -19069,3 +19069,42 @@ async def test_smart_single_turn_stays_http_before_history_promotes(async_client
     assert len(upstreams) == 1
     assert "reason=smart_single_turn" in caplog.text
     assert "reason=smart_history" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_admission_timeout_returns_429_to_creator_and_waiter(
+    async_client, app_instance, monkeypatch
+):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    await _import_account(async_client, "acc_http_bridge_creator_cancel", "http-bridge-creator-cancel@example.com")
+    service = get_proxy_service_for_app(app_instance)
+    service._http_bridge_sessions.clear()
+    service._http_bridge_inflight_sessions.clear()
+    create_started = asyncio.Event()
+
+    async def hanging_create_http_bridge_session(self, key, **_kwargs):
+        del self, key
+        if create_started.is_set():
+            # The waiter's own retry after the creator finalizes.
+            raise proxy_module.ProxyResponseError(503, proxy_module.openai_error("no_accounts", "no accounts"))
+        create_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_create_http_bridge_session", hanging_create_http_bridge_session)
+
+    payload = {
+        "model": "gpt-5.1",
+        "instructions": "Return exactly OK.",
+        "input": "creator-cancel",
+        "prompt_cache_key": "http-bridge-creator-cancel",
+    }
+    creator_task = asyncio.create_task(async_client.post("/v1/responses", json=payload))
+    await _wait_for_event(create_started)
+    waiter = await asyncio.wait_for(
+        async_client.post("/v1/responses", json=payload), timeout=_TEST_SYNC_TIMEOUT_SECONDS
+    )
+    creator = await asyncio.wait_for(creator_task, timeout=_TEST_SYNC_TIMEOUT_SECONDS)
+
+    assert waiter.status_code in (429, 503)
+    assert creator.status_code == 429
+    assert creator.json()["error"]["code"] == "capacity_exhausted_active_sessions"

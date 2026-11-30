@@ -73,6 +73,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _durable_bridge_lookup_active_owner,
     _durable_bridge_lookup_allows_local_reuse,
     _forwarded_http_bridge_session_key,
+    _http_bridge_admission_cancellation_error,
     _http_bridge_alias_target_is_stale,
     _http_bridge_allow_durable_takeover,
     _http_bridge_can_local_recover_without_ring,
@@ -127,6 +128,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _persist_http_bridge_replacement_account,
     _persistent_http_bridge_affinity,
     _plan_http_bridge_lru_capacity_closes,
+    _pop_http_bridge_inflight_marker_locked,
     _raise_if_http_bridge_creation_superseded,
     _record_bridge_drain_recovery_allowed,
     _record_bridge_first_turn_timeout,
@@ -1309,6 +1311,9 @@ class _HTTPBridgeMixin(
             except BaseException as exc:
                 if owns_creation:
                     await self._fail_http_bridge_inflight_session_creation(key, inflight_future, exc)
+                    admission_error = _http_bridge_admission_cancellation_error(inflight_future, exc)
+                    if admission_error is not None:
+                        raise admission_error from None
                 raise
             if capacity_error_after_planned_closes is not None:
                 raise capacity_error_after_planned_closes
@@ -1343,6 +1348,12 @@ class _HTTPBridgeMixin(
                         continue
                     raise
                 except TimeoutError as exc:
+                    async with self._http_bridge_lock:
+                        slot_released = _http_bridge_capacity_after_planned_closes(self, ()) < max_sessions
+                    if slot_released:
+                        # A slot freed while parked on the selected creation: admit
+                        # instead of aborting a creator that still holds its slot.
+                        continue
                     timeout_error = _http_bridge_startup_wait_timeout_error(
                         "http_bridge_capacity",
                         code="capacity_exhausted_active_sessions",
@@ -1556,7 +1567,7 @@ class _HTTPBridgeMixin(
                     if current_future is inflight_future and _http_bridge_inflight_creation_can_register(
                         inflight_future
                     ):
-                        self._http_bridge_inflight_sessions.pop(key, None)
+                        _pop_http_bridge_inflight_marker_locked(self, key)
                         if original_request_unanchored:
                             _reserve_http_bridge_unanchored_handoff(created_session, request_scope_id=request_scope_id)
                         self._http_bridge_sessions[key] = created_session
@@ -1577,6 +1588,9 @@ class _HTTPBridgeMixin(
                     session_registered=session_registered,
                     exc=exc,
                 )
+                admission_error = _http_bridge_admission_cancellation_error(inflight_future, exc)
+                if admission_error is not None:
+                    raise admission_error from None
                 raise
             assert created_session is not None
             _log_http_bridge_event(
@@ -1794,79 +1808,86 @@ class _HTTPBridgeMixin(
                 )
                 break
             except ProxyResponseError as exc:
-                if await proxy_connect_failover.handle(
-                    self,
-                    account,
-                    selected_account_lease,
-                    exc,
-                    required_account=require_preferred_account and selected_is_preferred,
-                    deferred_account_backoff_lifecycle=deferred_account_backoff_lifecycle,
-                    defer_account_health_write=defer_account_health_writes,
-                ):
-                    selected_account_lease = None
-                    continue
-                if exc.status_code != 401 or self._remaining_budget_seconds(deadline) <= 0:
-                    await self._load_balancer.release_account_lease(selected_account_lease)
-                    selected_account_lease = None
-                    raise
                 try:
-                    account = await self._ensure_fresh_with_budget(
-                        account,
-                        force=True,
-                        timeout_seconds=self._remaining_budget_seconds(deadline),
-                    )
-                    connect_headers = _websocket_safe_headers_with_turn_state(
-                        headers, _sticky_key_from_turn_state_header(headers)
-                    )
-                    upstream = await self._open_upstream_websocket_with_budget(
-                        account,
-                        connect_headers,
-                        timeout_seconds=self._remaining_budget_seconds(deadline),
-                        request_state=request_state,
-                    )
-                    _record_same_account_takeover(
-                        preferred_account_id=preferred_account_id,
-                        selected_account_id=account.id,
-                    )
-                    break
-                except ProxyResponseError as retry_exc:
                     if await proxy_connect_failover.handle(
                         self,
                         account,
                         selected_account_lease,
-                        retry_exc,
+                        exc,
                         required_account=require_preferred_account and selected_is_preferred,
                         deferred_account_backoff_lifecycle=deferred_account_backoff_lifecycle,
                         defer_account_health_write=defer_account_health_writes,
                     ):
                         selected_account_lease = None
                         continue
-                    if retry_exc.status_code != 401:
+                    if exc.status_code != 401 or self._remaining_budget_seconds(deadline) <= 0:
                         await self._load_balancer.release_account_lease(selected_account_lease)
                         selected_account_lease = None
                         raise
-                    await self._handle_proxy_error(account, retry_exc)
-                    if require_preferred_account and selected_is_preferred:
+                    try:
+                        account = await self._ensure_fresh_with_budget(
+                            account,
+                            force=True,
+                            timeout_seconds=self._remaining_budget_seconds(deadline),
+                        )
+                        connect_headers = _websocket_safe_headers_with_turn_state(
+                            headers, _sticky_key_from_turn_state_header(headers)
+                        )
+                        upstream = await self._open_upstream_websocket_with_budget(
+                            account,
+                            connect_headers,
+                            timeout_seconds=self._remaining_budget_seconds(deadline),
+                            request_state=request_state,
+                        )
+                        _record_same_account_takeover(
+                            preferred_account_id=preferred_account_id,
+                            selected_account_id=account.id,
+                        )
+                        break
+                    except ProxyResponseError as retry_exc:
+                        if await proxy_connect_failover.handle(
+                            self,
+                            account,
+                            selected_account_lease,
+                            retry_exc,
+                            required_account=require_preferred_account and selected_is_preferred,
+                            deferred_account_backoff_lifecycle=deferred_account_backoff_lifecycle,
+                            defer_account_health_write=defer_account_health_writes,
+                        ):
+                            selected_account_lease = None
+                            continue
+                        if retry_exc.status_code != 401:
+                            await self._load_balancer.release_account_lease(selected_account_lease)
+                            selected_account_lease = None
+                            raise
+                        await self._handle_proxy_error(account, retry_exc)
+                        if require_preferred_account and selected_is_preferred:
+                            await self._load_balancer.release_account_lease(selected_account_lease)
+                            selected_account_lease = None
+                            raise
+                        excluded_account_ids.add(account.id)
+                        proxy_connect_failover.preferred_account_id = None
                         await self._load_balancer.release_account_lease(selected_account_lease)
                         selected_account_lease = None
-                        raise
-                    excluded_account_ids.add(account.id)
-                    proxy_connect_failover.preferred_account_id = None
+                        continue
+                    except RefreshError as refresh_exc:
+                        if refresh_exc.is_permanent:
+                            await self._load_balancer.mark_permanent_failure(account, refresh_exc.code)
+                        if require_preferred_account and selected_is_preferred:
+                            await self._load_balancer.release_account_lease(selected_account_lease)
+                            selected_account_lease = None
+                            raise
+                        excluded_account_ids.add(account.id)
+                        proxy_connect_failover.preferred_account_id = None
+                        await self._load_balancer.release_account_lease(selected_account_lease)
+                        selected_account_lease = None
+                        continue
+                except BaseException:
+                    # Cancellation while the recovery awaits run inside this
+                    # handler would otherwise skip the sibling release below.
                     await self._load_balancer.release_account_lease(selected_account_lease)
                     selected_account_lease = None
-                    continue
-                except RefreshError as refresh_exc:
-                    if refresh_exc.is_permanent:
-                        await self._load_balancer.mark_permanent_failure(account, refresh_exc.code)
-                    if require_preferred_account and selected_is_preferred:
-                        await self._load_balancer.release_account_lease(selected_account_lease)
-                        selected_account_lease = None
-                        raise
-                    excluded_account_ids.add(account.id)
-                    proxy_connect_failover.preferred_account_id = None
-                    await self._load_balancer.release_account_lease(selected_account_lease)
-                    selected_account_lease = None
-                    continue
+                    raise
             except RefreshError as exc:
                 if exc.is_permanent:
                     await self._load_balancer.mark_permanent_failure(account, exc.code)

@@ -20,20 +20,23 @@ reason.
 For bridge capacity waiters and in-flight session creation waiters, when the
 configured proxy admission wait timeout expires the proxy MUST reject the
 request locally with HTTP 429 and a structured local-overload error envelope
-using `error.code = "capacity_exhausted_active_sessions"` unless exact-owner
-observation proves a retry-safe creator terminated inside one additional
-configured admission-wait interval. Timing out while
-observing another request's pending in-flight session creation MUST evict or
+using `error.code = "capacity_exhausted_active_sessions"` unless capacity has
+already opened or exact-marker observation proves a retry-safe creation
+released its marker within one additional configured admission-wait interval.
+Timing out while observing another request's pending in-flight session creation
+MUST evict or
 abort that in-flight marker when it is still pending so later requests can
 attempt a fresh bridge session instead of waiting on the same stalled future.
 
 If the timed-out marker records an exact non-handoff owner task, the proxy MUST
-signal only that owner and retain the aborted marker while that owner is still
-running. If that exact owner terminates within one additional configured
-admission-wait interval and the key is retry-safe, the timing-out request MUST
-retry admission. If the owner does not terminate in that interval, the proxy
-MUST return the existing structured local-overload HTTP 429 and leave the
-owner-held marker registered until that owner finalizes. The proxy MUST NOT use
+signal only that owner and retain the aborted marker while creation teardown
+is running. After cleanup, the aborted creator MUST receive the recorded local
+overload error; genuine client cancellation MUST remain cancellation. If the
+marker is released within one additional configured admission-wait interval
+and the key is retry-safe, the timing-out request MUST retry admission. If the
+marker stays registered through that interval, the proxy MUST return the
+existing structured local-overload HTTP 429 and leave the marker registered
+until teardown finishes or the stale sweeper reclaims it. The proxy MUST NOT use
 this retry path to replace generated turn-state in-flight creation. The proxy
 MUST classify generated turn-state from recorded provenance rather than key
 text; client-supplied values matching generated prefixes MUST remain explicit
@@ -56,14 +59,14 @@ session, the proxy MUST remove or settle that in-flight marker. A settled
 marker that stays registered while its owner closes the created session is a
 capacity placeholder only: an admission waiter MUST NOT adopt its terminal state
 as the waiter's own outcome and MUST NOT re-enter admission on it without
-waiting. A capacity waiter for an unrelated key MUST observe the marker's owner
-within the bounded owner-observation interval and then retry admission or
-return the structured local-overload HTTP 429; the creator's own rejection
+waiting. A capacity waiter for an unrelated key MUST wait for release of that
+exact marker within the bounded observation interval and then retry admission
+or return the structured local-overload HTTP 429; the creator's own rejection
 (for example an account quota error) MUST NOT be returned to that waiter. A
 same-key waiter MUST treat a cancelled marker the same way and MAY adopt a
 creator's terminal error. The stale in-flight sweeper MUST reclaim a settled
-marker whose owner is still running once the marker exceeds the stale
-threshold. If a session owner later finishes creation after its in-flight
+marker whose owner is still running once teardown exceeds the stale threshold.
+If a session owner later finishes creation after its in-flight
 marker was evicted, the owner MUST NOT return an unregistered bridge session to
 the caller.
 
@@ -110,8 +113,8 @@ the caller.
 - **AND** the in-flight creation does not finish before the configured proxy
   admission wait timeout
 - **THEN** the waiter is rejected locally with HTTP 429 and
-  `error.code = "capacity_exhausted_active_sessions"` unless the marker's exact
-  owner terminates within the additional bounded owner observation
+  `error.code = "capacity_exhausted_active_sessions"` unless the exact marker
+  is released within the additional bounded observation interval
 - **AND** a stalled marker without exact owner task provenance is evicted if it
   is still pending
 
@@ -121,7 +124,7 @@ the caller.
   session creation marker that records an exact non-handoff owner task
 - **AND** the in-flight creation does not finish before the configured proxy
   admission wait timeout
-- **AND** that exact owner remains running through the additional bounded owner
+- **AND** that exact marker remains registered through the additional bounded
   observation interval
 - **THEN** the waiter is rejected locally with HTTP 429 and
   `error.code = "capacity_exhausted_active_sessions"`
@@ -145,12 +148,12 @@ the caller.
 - **THEN** the in-flight marker is removed or settled
 - **AND** later requests do not remain blocked on that cancelled owner's future
 
-#### Scenario: Exact owner ends after timeout cancellation
+#### Scenario: Aborted creation releases its capacity marker
 
 - **WHEN** a capacity or same-key admission waiter times out and its exact
-  aborted owner terminates within the additional bounded wait
+  aborted creation releases its marker within the additional bounded wait
 - **THEN** the waiter retries admission if the key is retry-safe
-- **AND** no replacement creation begins before the owner terminates
+- **AND** no replacement creation begins before that marker is released
 
 #### Scenario: Exact owner resists cancellation
 
@@ -167,22 +170,22 @@ the caller.
 - **AND** its settled in-flight marker remains registered while the close runs
 - **WHEN** a request for an unrelated key waits for capacity
 - **THEN** the waiter is not returned the creator's error
-- **AND** the waiter retries admission once the creator finalizes, or returns
-  HTTP 429 `capacity_exhausted_active_sessions` when the bounded owner
-  observation expires first
+- **AND** the waiter retries admission once the marker is released, or returns
+  HTTP 429 `capacity_exhausted_active_sessions` when the bounded observation
+  expires first
 
 #### Scenario: Cancelled retained marker does not spin admission
 
 - **GIVEN** a retained in-flight marker was cancelled while its owner is still
   running
 - **WHEN** a capacity waiter or a same-key waiter selects that marker
-- **THEN** the waiter parks on the owner for at most one bounded observation
-  interval instead of re-entering admission repeatedly
+- **THEN** the waiter parks on that marker's release for at most one bounded
+  observation interval instead of re-entering admission repeatedly
 
 #### Scenario: Wedged owner cannot pin a settled marker
 
 - **GIVEN** a settled in-flight marker whose owner is still running
-- **WHEN** the marker exceeds the stale in-flight threshold
+- **WHEN** its teardown exceeds the stale in-flight threshold
 - **THEN** the stale sweeper reclaims the marker
 
 #### Scenario: Echoed generated turn-state is classified from the recorded alias

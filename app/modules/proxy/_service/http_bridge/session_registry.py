@@ -620,6 +620,8 @@ class _HTTPBridgeSessionRegistryMixin:
         for session in self._http_bridge_sessions.values():
             self._http_bridge_detached_sessions[id(session)] = session
         self._http_bridge_sessions.clear()
+        for released_future in self._http_bridge_inflight_sessions.values():
+            _http_bridge_helpers._signal_http_bridge_inflight_marker_released(released_future)
         self._http_bridge_inflight_sessions.clear()
         self._http_bridge_previous_response_index.clear()
         return sessions, inflight_futures

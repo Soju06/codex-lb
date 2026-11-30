@@ -2,7 +2,7 @@
 
 ### Requirement: Map chat requests to Responses wire format
 
-The service MUST map chat messages into the Responses request format by merging `system`/`developer` content into `instructions` and forwarding all other messages as `input`. When `response_format.type` is `json_object`, a `system` or `developer` message that mentions JSON MUST instead stay in `input` in its original position with the `developer` role, because upstream JSON mode only counts a JSON mention inside input messages and rejects the `system` role there. Tool definitions MUST be normalized to the Responses tool schema, and `tool_choice`, `reasoning_effort`, and `response_format` MUST be mapped consistently. Unsupported fields MUST not be silently ignored if they change behavior.
+The service MUST map system and developer messages to `instructions` and other messages to Responses `input`. In `json_object` mode, instruction messages mentioning JSON MUST instead stay in `input` in order as `developer` messages. The service MUST normalize tool definitions, map `tool_choice`, `reasoning_effort`, and `response_format` consistently, and MUST NOT silently ignore unsupported fields that change behavior.
 
 #### Scenario: System message normalization
 - **WHEN** the client sends a `system` message followed by a `user` message
@@ -13,6 +13,7 @@ The service MUST map chat messages into the Responses request format by merging 
 - **WHEN** the client sends `response_format: {"type":"json_object"}` with a `system` or `developer` message that instructs JSON output
 - **THEN** the mapped Responses payload keeps that message in `input` with the `developer` role
 - **AND** the mapped `instructions` value does not contain that message content
+- **AND** the retained message stays in its original position among the forwarded input messages
 
 #### Scenario: JSON object response format with an instruction that does not mention JSON
 - **WHEN** the client sends `response_format: {"type":"json_object"}` and a `system` message that does not mention JSON

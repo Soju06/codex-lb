@@ -1857,7 +1857,6 @@ class _HTTPBridgeUpstreamEventsMixin:
                 api_key=None,
                 response_create_gate=session.response_create_gate,
                 penalize_account=penalize_account,
-                account_attributable=penalize_account,
             )
             if (
                 failed_pending_count > 0

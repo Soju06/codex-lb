@@ -132,10 +132,6 @@ class NativeEgressUnavailable(NativeEgressError):
     """Raised when the optional native helper is not installed."""
 
 
-class NativeEgressCapabilityError(NativeEgressUnavailable):
-    """An installed helper cannot implement the required capabilities."""
-
-
 class NativeEgressProtocolError(NativeEgressError):
     """Raised when the helper violates the framed stream contract."""
 
@@ -1075,10 +1071,7 @@ class SubprocessNativeEgressClient:
             raise NativeEgressProtocolError("native helper capabilities have an invalid shape")
         missing = sorted(_REQUIRED_NATIVE_CAPABILITIES.difference(capabilities))
         if missing:
-            message = f"native helper is missing required capabilities: {', '.join(missing)}"
-            if missing == ["websocket_close_frame_provenance_v1"]:
-                raise NativeEgressUnavailable(message)
-            raise NativeEgressCapabilityError(message)
+            raise NativeEgressProtocolError(f"native helper is missing required capabilities: {', '.join(missing)}")
 
     async def _send_command(
         self,

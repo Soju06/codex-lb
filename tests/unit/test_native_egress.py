@@ -181,7 +181,7 @@ sys.stdin.read()
 
 
 @pytest.mark.asyncio
-async def test_subprocess_native_egress_treats_missing_capability_as_unavailable(tmp_path: Path) -> None:
+async def test_subprocess_native_egress_rejects_missing_close_provenance(tmp_path: Path) -> None:
     capabilities = sorted(native_egress_module._REQUIRED_NATIVE_CAPABILITIES - {"websocket_close_frame_provenance_v1"})
     helper = tmp_path / "native-helper"
     helper.write_text(
@@ -196,7 +196,7 @@ async def test_subprocess_native_egress_treats_missing_capability_as_unavailable
     helper.chmod(helper.stat().st_mode | stat.S_IXUSR)
     client = SubprocessNativeEgressClient(helper)
 
-    with pytest.raises(NativeEgressUnavailable, match="websocket_close_frame_provenance_v1"):
+    with pytest.raises(NativeEgressProtocolError, match="websocket_close_frame_provenance_v1"):
         await client.request(NativeEgressRequest(method="GET", url="https://example.test", headers={}))
 
     assert client._process is None
@@ -1219,7 +1219,7 @@ async def test_native_sse_capability_is_required_before_dispatch(tmp_path: Path,
     helper.chmod(helper.stat().st_mode | stat.S_IXUSR)
     client = SubprocessNativeEgressClient(helper)
     try:
-        with pytest.raises(NativeEgressUnavailable, match=capability):
+        with pytest.raises(NativeEgressProtocolError, match=capability):
             await client.request(NativeEgressRequest("GET", "https://example.test", {}, sse=NativeSseOptions(1, 1024)))
         assert client._process is None
         assert not client._streams

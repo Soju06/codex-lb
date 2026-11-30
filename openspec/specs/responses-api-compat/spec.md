@@ -10896,9 +10896,10 @@ SDK parser failure.
 - **WHEN** the bridge settles the turn
 - **THEN** it emits one terminal `response.failed` event
 - **AND** that terminal event includes a stable `response.id`
+
 ### Requirement: Scheduled retry cleanup preserves changes after selection
 
-Scheduled retry-circuit cleanup MUST delete only the observation timestamp, admission generation, consecutive-failure count and failure detail selected for that key, including a null detail. A changed value MUST prevent deletion even when the row still satisfies retention eligibility. When any selected row fails its conditional deletion, the cleanup pass MUST stop after completing that selected batch and MUST NOT select the changed row again in the same pass. Existing retention grace, tombstone retention and live-continuity protection MUST remain in force.
+Scheduled retry cleanup MUST delete a selected key only if its observation timestamp, admission generation, failure count and detail (including null) still match. A changed row MUST survive even if still eligible. If any conditional delete misses, cleanup MUST finish that batch and stop without reselecting the changed row. Existing retention grace, tombstone retention and live-continuity protection MUST remain in force.
 
 #### Scenario: Replay claims after stale selection
 - **GIVEN** cleanup selected an eligible stale retry-circuit row

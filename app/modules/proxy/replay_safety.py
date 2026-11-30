@@ -491,7 +491,8 @@ def responses_input_suffix_has_response_owned_prefix_settling_output_ids(
 
     This runs on the raw client body before any projection, so the canonical
     Responses-Lite developer position is recomputed against the raw items. A
-    prefix that cannot be parsed is reported as response-owned: the caller
+    prefix that cannot be parsed, or whose parsed pending-call manifest does
+    not match the durable record, is reported as response-owned: the caller
     treats ``True`` as "not provably clean", which is the safe verdict.
     """
 
@@ -507,9 +508,28 @@ def responses_input_suffix_has_response_owned_prefix_settling_output_ids(
     prefix_pending_calls, _prefix_seen_call_ids = prefix_state
     prefix_pending = {call_id: call_type for call_type, call_id in prefix_pending_calls}
     expected = dict(pending_tool_calls)
-    if prefix_pending != expected:
-        return False
     suffix = input_items[stored_count:]
+    if prefix_pending != expected:
+        # A parsed prefix whose pending calls differ from the durable record is
+        # not provably clean. Fail closed when an output settling either set
+        # carries a response-owned ID: projection would strip that evidence.
+        # A self-contained suffix that re-supplies its calls without IDs stays
+        # eligible for the exact-manifest path below.
+        for item in suffix:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            call_type = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE.get(item_type if isinstance(item_type, str) else "")
+            call_id = item.get("call_id")
+            if (
+                call_type is not None
+                and _is_nonblank_string(call_id)
+                and (
+                    prefix_pending.get(cast(str, call_id)) == call_type or expected.get(cast(str, call_id)) == call_type
+                )
+                and "id" in item
+            ):
+                return True
     if (
         len(suffix) == 3
         and isinstance(suffix[1], dict)

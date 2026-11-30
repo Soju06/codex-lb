@@ -1001,6 +1001,97 @@ def test_full_resend_raw_suffix_guard_fails_closed_on_unparseable_prefix() -> No
     )
 
 
+def test_full_resend_raw_suffix_guard_fails_closed_on_pending_manifest_mismatch() -> None:
+    """A parsed prefix whose pending calls differ from the durable record is not provably clean."""
+
+    stored_input: list[JsonValue] = [
+        {"role": "user", "content": "first question"},
+        {
+            "type": "function_call",
+            "call_id": "call_current",
+            "name": "lookup",
+            "arguments": "{}",
+        },
+    ]
+    suffix: list[JsonValue] = [
+        {
+            "type": "function_call_output",
+            "id": "response-owned-output-id",
+            "call_id": "call_current",
+            "output": "result",
+        },
+    ]
+
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *suffix],
+            stored_count=len(stored_input),
+            # The durable record disagrees with the parsed prefix's pending call.
+            pending_tool_calls={"call_other": "function_call"},
+        )
+        is True
+    )
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls={"call_current": "function_call"},
+        )
+        is True
+    )
+
+
+def test_full_resend_raw_suffix_guard_fails_closed_on_manifest_mismatch_with_fresh_call_present() -> None:
+    """A mismatch stays fail-closed when a settling output carries an id, even with fresh calls."""
+
+    stored_input: list[JsonValue] = [
+        {"role": "user", "content": "first question"},
+        {
+            "type": "function_call",
+            "call_id": "call_prefix",
+            "name": "lookup",
+            "arguments": "{}",
+        },
+    ]
+
+    def build_suffix(*, response_owned: bool) -> list[JsonValue]:
+        prefix_settling_output: dict[str, JsonValue] = {
+            "type": "function_call_output",
+            "call_id": "call_prefix",
+            "output": "result",
+        }
+        if response_owned:
+            prefix_settling_output["id"] = "response-owned-output-id"
+        return [
+            {
+                "type": "function_call",
+                "call_id": "call_fresh",
+                "name": "lookup",
+                "arguments": "{}",
+            },
+            prefix_settling_output,
+            {"type": "function_call_output", "call_id": "call_fresh", "output": "result"},
+        ]
+
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *build_suffix(response_owned=True)],
+            stored_count=len(stored_input),
+            # The durable record disagrees with the parsed prefix's pending call.
+            pending_tool_calls={"call_recorded": "function_call"},
+        )
+        is True
+    )
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *build_suffix(response_owned=False)],
+            stored_count=len(stored_input),
+            pending_tool_calls={"call_recorded": "function_call"},
+        )
+        is False
+    )
+
+
 def test_full_resend_tool_loop_manifest_tolerates_fresh_developer_interleave_after_historical_one() -> None:
     stored_input: list[JsonValue] = [
         {"role": "user", "content": "first question"},

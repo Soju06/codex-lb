@@ -29,9 +29,10 @@ have a nonblank `call_id`, the matching output type, no duplicate call ID, no
 The response-owned `id` check MUST inspect the raw client body before
 projection. It MUST locate the stored pending call using the canonical
 Responses-Lite `additional_tools` bundle and developer-message shape, and MUST
-fail closed when the raw prefix cannot be parsed. This rejection MUST remain
-authoritative during owner-unavailable recovery; projection MUST NOT permit
-replay to another account.
+fail closed when the raw prefix cannot be parsed, or when an output settling
+the parsed or recorded pending manifest carries a response-owned ID. This
+rejection MUST remain authoritative during owner-unavailable recovery;
+projection MUST NOT permit replay to another account.
 
 #### Scenario: Response-owned output behind a canonical Responses-Lite prefix is rejected
 

@@ -1577,6 +1577,10 @@ class _HTTPBridgeStreamingMixin:
         # classifier can report it without re-deriving the conjunction.
         durable_full_resend_context_rejection: _AccountNeutralReplayRejection | None = None
         durable_full_resend_retains_required_context_cache: bool | None = None
+        # Set when the raw response-owned-output guard refused a prefix-settling
+        # suffix. That refusal is authoritative and must survive every
+        # account-crossing recovery path, including owner retirement.
+        durable_full_resend_raw_response_owned_rejection = False
         durable_full_resend_proof = _verify_durable_full_resend(payload, durable_lookup)
         durable_full_resend_fresh_bridge_proof: _VerifiedDurableFullResend | None = None
         force_local_recovery_creation = False
@@ -1619,6 +1623,7 @@ class _HTTPBridgeStreamingMixin:
             lookup: DurableBridgeLookup,
         ) -> tuple[int | None, str | None, bool, _AccountNeutralReplayRejection | None]:
             nonlocal durable_full_resend_retains_required_context_cache
+            nonlocal durable_full_resend_raw_response_owned_rejection
             anchor_rejection = _durable_full_resend_anchor_rejection(
                 payload,
                 lookup,
@@ -1635,6 +1640,7 @@ class _HTTPBridgeStreamingMixin:
                 pending_tool_calls=pending_tool_calls,
             ):
                 durable_full_resend_retains_required_context_cache = False
+                durable_full_resend_raw_response_owned_rejection = True
                 return stored_count, lookup.latest_input_full_fingerprint, False, None
             replay_projection = project_responses_input_for_account_neutral_fresh_replay(
                 raw_input_items,
@@ -2297,6 +2303,11 @@ class _HTTPBridgeStreamingMixin:
                 # ``no_durable_lookup`` shape tracked separately.
                 return False
             if durable_lookup.account_id != retiring_account_id:
+                return False
+            # A raw response-owned-output refusal is authoritative: the body
+            # must not be rebuilt and retried on another account, so the
+            # owner-retirement rebind is closed to it too.
+            if durable_full_resend_raw_response_owned_rejection:
                 return False
             owner_retirement_attempted = True
             retired = await self._durable_bridge.retire_continuity_owner_if_unavailable(

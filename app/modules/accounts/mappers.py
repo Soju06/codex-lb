@@ -127,9 +127,7 @@ def _account_to_summary(
         monthly_usage is not None
         and usage_core.capacity_for_plan(plan_type, "monthly") is None
         and any(
-            row is not None
-            and row.window_minutes
-            and row.recorded_at > monthly_usage.recorded_at
+            row is not None and row.window_minutes and row.recorded_at > monthly_usage.recorded_at
             for row in (primary_usage, secondary_usage)
         )
     ):

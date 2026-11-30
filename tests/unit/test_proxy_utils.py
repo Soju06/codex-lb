@@ -26937,14 +26937,11 @@ async def test_prepare_websocket_response_create_request_sanitizes_injected_anch
     monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
 
     prepared = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {
-                "type": "response.create",
-                "model": "gpt-5.1",
-                "input": [*historical_input, new_input],
-            },
-        ),
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "input": [*historical_input, new_input],
+        },
         headers={"session_id": "turn_ws_injected_tool_search"},
         codex_session_affinity=True,
         openai_cache_affinity=True,
@@ -27250,15 +27247,12 @@ async def test_prepare_websocket_response_create_request_keeps_full_fresh_retry_
     monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
 
     prepared = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {
-                "type": "response.create",
-                "model": "gpt-5.1",
-                "previous_response_id": "resp_client_anchor",
-                "input": full_resend_input,
-            },
-        ),
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "previous_response_id": "resp_client_anchor",
+            "input": full_resend_input,
+        },
         headers={"session_id": "turn_ws_client_full_resend_trim"},
         codex_session_affinity=True,
         openai_cache_affinity=True,
@@ -27351,15 +27345,12 @@ async def test_prepare_websocket_response_create_request_sanitizes_tool_search_i
     monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
 
     prepared = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {
-                "type": "response.create",
-                "model": "gpt-5.1",
-                "previous_response_id": "resp_untracked",
-                "input": full_resend_input,
-            },
-        ),
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "previous_response_id": "resp_untracked",
+            "input": full_resend_input,
+        },
         headers={"session_id": "turn_ws_tool_search_full_resend_trim"},
         codex_session_affinity=True,
         openai_cache_affinity=True,

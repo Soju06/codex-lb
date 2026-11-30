@@ -4,24 +4,26 @@
 
 The origin MAY rebind an owner-forwarded HTTP bridge bootstrap request only
 after a pre-dispatch `bridge_drain_active` rejection. The bridge key MUST be a
-session-header or thread-header key, or a turn-state-header key backed by a
-session or thread header that the local creator can use as a fallback.
+session-header or thread-header key, and the incoming request MUST NOT carry a
+turn-state header.
+The origin MUST preserve the owner's rejection while a foreign lease blocks
+takeover, including when the local claim loses a race to a foreign owner.
 
 #### Scenario: Pre-dispatch drain rejection rebinds bootstrap request
 
 - **GIVEN** an owner-forward request whose bridge key is a session-header or
-  thread-header key, or a turn-state-header key with a session or thread header
-  fallback
+  thread-header key and whose incoming headers contain no turn state
 - **AND** the target owner rejects it with `bridge_drain_active` before
   dispatching upstream
 - **WHEN** the origin evaluates local bootstrap recovery
 - **THEN** it may create or reuse a local bridge session for the request
 
-### Requirement: Turn-state recovery requires a fallback header
+### Requirement: Turn-state requests preserve the drain rejection
 
-A turn-state key without a session or thread fallback MUST preserve the owner's
-retryable `bridge_drain_active` envelope. The origin MUST classify generated
-versus explicit turn state from recorded provenance, not the value's prefix.
+A request with an incoming turn-state header MUST preserve the owner's
+retryable `bridge_drain_active` envelope, even if durable lookup resolved a
+session or thread key or the client sent a fallback header. Input size and an
+unattached durable anchor do not establish that a fresh session can replay it.
 
 #### Scenario: Turn-state-only request keeps the retryable drain rejection
 

@@ -87,6 +87,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_abandonment_may_settle_circuit,
     _http_bridge_continuity_bound_without_safe_replay,
     _http_bridge_durable_lookup_allows_turn_state_takeover,
+    _http_bridge_error_code,
     _http_bridge_eventless_budget_seconds,
     _http_bridge_eventless_max_keepalive_count,
     _http_bridge_eventless_timeout_message,
@@ -2831,6 +2832,15 @@ class _HTTPBridgeStreamingMixin:
                             defer_account_health_writes=request_state.api_key_reservation is not None,
                         )
                     except ProxyResponseError as capacity_exc:
+                        if (
+                            should_attempt_bootstrap_rebind
+                            and _http_bridge_error_code(exc) == "bridge_drain_active"
+                            and _http_bridge_error_code(capacity_exc) == "bridge_instance_mismatch"
+                        ):
+                            # The claim lost a race to a live foreign lease:
+                            # surface the owner's retryable drain rejection
+                            # rather than the local ownership conflict.
+                            raise exc from capacity_exc
                         if owner_unavailable_allows_account_neutral_replay(capacity_exc):
                             switch_to_account_neutral_replay()
                             owner_forward_fresh_replay = True

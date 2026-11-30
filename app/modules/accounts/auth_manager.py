@@ -36,8 +36,8 @@ from app.db.models import Account, AccountProxyBinding, AccountStatus
 from app.db.session import get_background_session
 from app.modules.accounts.refresh_claims import RefreshClaimCoordinatorPort, get_refresh_claim_coordinator
 from app.modules.proxy.account_cache import get_account_selection_cache, mark_account_routing_unavailable
-from app.modules.proxy.work_admission import ADMISSION_WAIT_TIMEOUT_SECONDS
 from app.modules.proxy.account_eligibility import account_access_token_expires_at
+from app.modules.proxy.work_admission import ADMISSION_WAIT_TIMEOUT_SECONDS
 
 
 class AccountsRepositoryPort(Protocol):

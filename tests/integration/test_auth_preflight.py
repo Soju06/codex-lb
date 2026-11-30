@@ -4,7 +4,7 @@ import asyncio
 import base64
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import timedelta
 
@@ -29,7 +29,7 @@ def clear_refresh_state() -> None:
 
 
 @asynccontextmanager
-async def _repo_scope() -> AsyncIterator[AccountsRepository]:
+async def _repo_scope() -> AsyncGenerator[AccountsRepository]:
     async with SessionLocal() as session:
         yield AccountsRepository(session)
 
@@ -68,6 +68,43 @@ async def test_stale_preflight_does_not_recover_a_peer_session_invalidation(db_s
         manager = AuthManager(repo, refresh_repo_factory=_repo_scope)
         with pytest.raises(RefreshError):
             await manager.ensure_fresh(snapshot)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("peer_invalidated", [False, True])
+async def test_attached_preflight_uses_committed_peer_state(db_setup, monkeypatch, peer_invalidated):
+    snapshot = await _create_stale_account()
+    failure = RefreshError("refresh_token_invalidated", "Refresh token revoked", True)
+    refresh_reason = PERMANENT_FAILURE_CODES[failure.code]
+    peer_reason = PERMANENT_FAILURE_CODES["app_session_terminated"] if peer_invalidated else refresh_reason
+    rotated = TokenEncryptor().encrypt("refresh-from-peer")
+
+    async def reject_refresh(_manager: AuthManager, _account: Account) -> Account:
+        async with _repo_scope() as peer:
+            current = await peer.get_by_id(snapshot.id)
+            assert current is not None
+            current.status = AccountStatus.REAUTH_REQUIRED
+            current.deactivation_reason = peer_reason
+            current.refresh_token_encrypted = rotated
+            await peer.session.commit()
+        raise failure
+
+    monkeypatch.setattr(AuthManager, "_run_refresh", reject_refresh)
+    async with _repo_scope() as caller:
+        account = await caller.get_by_id(snapshot.id)
+        assert account is not None
+        account.deactivation_reason = refresh_reason
+        account.refresh_token_encrypted = TokenEncryptor().encrypt("pending-caller-refresh")
+        manager = AuthManager(caller, refresh_repo_factory=_repo_scope)
+        if peer_invalidated:
+            with pytest.raises(RefreshError) as raised:
+                await manager.ensure_fresh(account)
+            assert raised.value is failure
+        else:
+            assert await manager.ensure_fresh(account) is account
+            assert account.status is AccountStatus.REAUTH_REQUIRED
+        assert account.deactivation_reason == peer_reason
+        assert account.refresh_token_encrypted == rotated
 
 
 @pytest.mark.asyncio

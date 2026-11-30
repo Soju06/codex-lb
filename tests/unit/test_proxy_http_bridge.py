@@ -36885,6 +36885,7 @@ async def test_stream_http_bridge_quarantined_full_resend_stays_unanchored_when_
     # through session hydration or session-level injection, and the client's
     # payload was not prefix-trimmed against the durable stored context.
     assert "previous_response_id" not in dispatched_payload
+    assert isinstance(payload.input, list)
     assert len(dispatched_payload["input"]) == len(payload.input)
     assert fresh_session.last_completed_response_id is None
 
@@ -37041,6 +37042,7 @@ async def test_stream_http_bridge_tombstoned_full_resend_stays_unanchored(
     # through session hydration or session-level injection, and the client's
     # payload was not prefix-trimmed against the durable stored context.
     assert "previous_response_id" not in dispatched_payload
+    assert isinstance(payload.input, list)
     assert len(dispatched_payload["input"]) == len(payload.input)
     assert fresh_session.last_completed_response_id is None
 

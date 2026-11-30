@@ -2649,6 +2649,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         scheduler: Scheduler,
         clock: Clock,
     ) -> None:
+        received_at = clock.time()
         original_text = text
         error_message = _websocket_event_error_message(event_type, payload)
         is_typeless_error_event = (
@@ -3482,7 +3483,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     event_type,
                     payload,
                     retry_error_message,
-                    now=clock.time(),
+                    now=received_at,
                 ),
                 retry_error_code,
             )
@@ -3555,7 +3556,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     event_type,
                     payload,
                     retry_error_message,
-                    now=clock.time(),
+                    now=received_at,
                 ),
                 owner_pinned_quota_error,
             )
@@ -3685,7 +3686,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     event_type,
                     payload,
                     retry_error_message,
-                    now=clock.time(),
+                    now=received_at,
                 ),
                 retry_error_code,
             )

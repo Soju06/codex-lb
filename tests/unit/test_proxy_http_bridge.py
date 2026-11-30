@@ -46117,10 +46117,20 @@ async def test_http_bridge_precreated_usage_limit_freezes_relative_reset_deadlin
     monkeypatch.setattr(service, "_finalize_websocket_request_state", AsyncMock())
 
     observed_at = 1_778_790_000.25
+    now = observed_at
+
+    class DelayedPendingLock(asyncio.Lock):
+        async def acquire(self) -> bool:
+            nonlocal now
+            acquired = await super().acquire()
+            now = observed_at + 600
+            return acquired
+
+    monkeypatch.setattr(session, "pending_lock", DelayedPendingLock())
     clock = SimpleNamespace(
-        time=lambda: observed_at,
+        time=lambda: now,
         monotonic=time.monotonic,
-        now=lambda: datetime.fromtimestamp(observed_at, tz=timezone.utc),
+        now=lambda: datetime.fromtimestamp(now, tz=timezone.utc),
     )
 
     await service._process_http_bridge_upstream_text(
@@ -46141,6 +46151,7 @@ async def test_http_bridge_precreated_usage_limit_freezes_relative_reset_deadlin
         clock=clock,
     )
 
+    assert now == observed_at + 600
     assert len(request_state.deferred_keyed_stream_health) == 1
     penalty = request_state.deferred_keyed_stream_health[0]
     frozen_deadline = penalty.error.get("resets_at")

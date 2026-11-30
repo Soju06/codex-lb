@@ -112,15 +112,12 @@ transition.
 
 ### Requirement: Pre-visible rate-limit or quota rejection does not establish a transient dispatch owner
 
-Notwithstanding the account-bound retry requirement, a pre-visible rejection
-classified as rate-limit or quota MUST NOT establish a new dispatch-owner
-binding while owner registration is pending only when encrypted content is the
-body's sole account-scoped retained state. This exception MUST NOT apply to a
-body containing a file, container, vector-store, nonneutral URL, unknown
-retained item, or any other non-ciphertext account-scoped reference, even when
-that reference has no live independent owner. It also MUST NOT clear or move an
-independently established previous-response, turn-state, file, or existing
-dispatch owner.
+A classified pre-visible rate-limit or quota rejection MUST NOT bind a pending
+dispatch owner if encrypted content is the body's only account-scoped state.
+Files, containers, vector stores, nonneutral URLs, unknown retained items, and
+other account-scoped references disqualify the exception even without a live
+owner. The proxy MUST NOT clear or move an established previous-response,
+turn-state, file, or dispatch owner.
 
 #### Scenario: Classified HTTP 429 does not establish a transient owner
 

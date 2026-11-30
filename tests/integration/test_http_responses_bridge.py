@@ -13795,6 +13795,7 @@ async def test_v1_responses_http_bridge_preserves_exhausted_model_not_found_erro
     }
     assert len(connect_calls) == 1
 
+
 @pytest.mark.asyncio
 async def test_v1_responses_http_bridge_surfaces_selected_replacement_failure(async_client, monkeypatch):
     _install_bridge_settings(monkeypatch, enabled=True)

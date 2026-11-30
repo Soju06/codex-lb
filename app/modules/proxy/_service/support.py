@@ -891,6 +891,7 @@ class _StreamSettlement:
     downstream_visible: bool = False
     downstream_text_visible: bool = False
     response_id: str | None = None
+    model_rejection_retry_allowed: bool = False
     usage_settlement_transferred: bool = False
     # Monotonic instant the upstream terminal frame (``response.completed`` /
     # ``response.failed`` / ``response.incomplete`` / ``error``) was parsed by

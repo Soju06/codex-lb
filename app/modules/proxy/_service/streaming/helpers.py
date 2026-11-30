@@ -1289,19 +1289,28 @@ def _push_stream_attempt_timeout_overrides(
     )
 
 
-def _should_retry_stream_error(code: str, message: str | None = None) -> bool:
-    """Whether a pre-visible terminal frame may be retried on a sibling account.
+def _should_retry_stream_error(
+    code: str, message: str | None = None, settlement: _StreamSettlement | None = None
+) -> bool:
+    """Whether a pre-visible terminal frame may retry on a sibling account.
 
     The code allowlist cannot answer this for the serialized form of the
     usage-limit rejection: upstream sends that frame with no error code, which
-    normalizes to ``upstream_error`` and is in no transport retry list -- so a
-    frame saying the account is spent gets surfaced on the first account while
-    the identical HTTP body walks the pool. The frame's sentence is put through
-    the same predicate the health write beside it uses, because that sentence
-    is the only evidence a status-less, code-less frame carries.
+    normalizes to ``upstream_error`` and is in no transport retry list. The
+    frame's sentence is the only evidence that a status-less rejection is an
+    account usage limit. Model rejection replay also needs per-attempt state;
+    require an unaccepted response and no downstream output.
     """
-    return code in _facade()._ACCOUNT_RECOVERY_RETRY_CODES or is_upstream_usage_limit_rejection(
-        error_code=code, message=message
+    return (
+        code in _facade()._ACCOUNT_RECOVERY_RETRY_CODES
+        or is_upstream_usage_limit_rejection(error_code=code, message=message)
+        or (
+            settlement is not None
+            and settlement.model_rejection_retry_allowed
+            and code == "model_not_found"
+            and settlement.response_id is None
+            and not settlement.downstream_visible
+        )
     )
 
 

@@ -2270,7 +2270,13 @@ class _StreamingRetryMixin:
                             proxy._remaining_budget_seconds(deadline),
                         )
                         try:
-                            settlement = _StreamSettlement()
+                            settlement = _StreamSettlement(
+                                model_rejection_retry_allowed=(
+                                    allow_retry_flag
+                                    and not account_model_replay_attempted
+                                    and not _stream_owner_bound_to(account)
+                                ),
+                            )
                             register_payload_owner = _authorize_payload_dispatch(account)
                             inner_stream = proxy._stream_once(
                                 account,
@@ -2283,11 +2289,6 @@ class _StreamingRetryMixin:
                                 allow_transient_retry=(
                                     transient_retries < _facade()._MAX_TRANSIENT_SAME_ACCOUNT_RETRIES - 1
                                     or allow_retry_flag
-                                ),
-                                allow_model_rejection_retry=(
-                                    allow_retry_flag
-                                    and not account_model_replay_attempted
-                                    and not _stream_owner_bound_to(account)
                                 ),
                                 api_key=api_key,
                                 api_key_reservation=api_key_reservation,

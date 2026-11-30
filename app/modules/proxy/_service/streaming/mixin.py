@@ -478,7 +478,6 @@ class _StreamingMixin(_StreamingRetryMixin):
         affinity_observation: AffinityObservation | None = None,
         request_started_at: float,
         allow_transient_retry: bool = False,
-        allow_model_rejection_retry: bool = False,
         api_key: ApiKeyData | None,
         api_key_reservation: ApiKeyUsageReservationData | None,
         settlement: _StreamSettlement,
@@ -725,16 +724,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                             _facade()._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE,
                             upstream_error,
                         )
-                    if (
-                        allow_retry
-                        and allow_model_rejection_retry
-                        and code == "model_not_found"
-                        and response_id == request_id
-                        and not (event and event.response and event.response.id)
-                        and not settlement.downstream_visible
-                    ):
-                        raise _RetryableStreamError(code, upstream_error, exclude_account=True)
-                    if allow_retry and _facade()._should_retry_stream_error(code, error_message):
+                    if allow_retry and _facade()._should_retry_stream_error(code, error_message, settlement):
                         raise _RetryableStreamError(code, upstream_error, exclude_account=True)
                 terminal_stream_error = _TerminalStreamError(
                     error_code or code,

@@ -2,14 +2,11 @@
 
 ### Requirement: HTTP bridge parses complete WebSocket JSON documents
 
-The HTTP Responses bridge MUST interpret upstream text messages as complete
-JSON objects, independent of indentation, LF/CRLF formatting, or surrounding
-JSON whitespace. Native-interpreted and opaque frames MUST have equivalent
-classification and correlation. Conversion to SSE MUST retain a complete valid
-JSON object. Actual HTTP SSE parsing MUST remain unchanged.
-Malformed/non-object frames and objects containing non-finite floats MUST NOT
-be forwarded downstream. Native-interpreted payloads MUST enforce the same
-finite-number policy as opaque frames, including nested values.
+The HTTP Responses bridge MUST parse each upstream WebSocket text message as
+one JSON object regardless of whitespace and emit the complete object as SSE.
+Native-interpreted and opaque frames MUST have equivalent classification and
+correlation. Both paths MUST reject malformed or non-object data and objects
+with non-finite numbers. HTTP SSE parsing MUST remain unchanged.
 
 #### Scenario: Early multiline error is delivered
 

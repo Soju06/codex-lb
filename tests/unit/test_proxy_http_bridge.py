@@ -16,7 +16,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any, Mapping, cast
+from typing import Any, Literal, Mapping, cast
 from unittest.mock import ANY, AsyncMock, Mock
 
 import aiohttp
@@ -44,7 +44,7 @@ from app.core.clients.proxy_websocket import (
     UpstreamWebSocketTransportError,
     WebsocketsUpstreamWebSocket,
 )
-from app.core.clock import REAL_SCHEDULER, RealScheduler
+from app.core.clock import REAL_SCHEDULER, RealClock, RealScheduler
 from app.core.config.dashboard_overrides import dashboard_overrides_bound, with_dashboard_overrides
 from app.core.config.settings import Settings
 from app.core.errors import HTTP_BRIDGE_EVENTLESS_TIMEOUT_CODE, openai_error
@@ -45993,7 +45993,7 @@ def test_websocket_event_health_error_freezes_relative_reset_deadline() -> None:
     nor resurrect it after the observed deadline elapsed.
     """
     now = 1_778_000_000.0
-    health_error = proxy_service._websocket_event_health_error
+    health_error = websocket_helpers_module._websocket_event_health_error
 
     relative_only = health_error(
         "error",
@@ -46120,18 +46120,21 @@ async def test_http_bridge_precreated_usage_limit_freezes_relative_reset_deadlin
     now = observed_at
 
     class DelayedPendingLock(asyncio.Lock):
-        async def acquire(self) -> bool:
+        async def acquire(self) -> Literal[True]:
             nonlocal now
             acquired = await super().acquire()
             now = observed_at + 600
             return acquired
 
+    class ReceiptClock(RealClock):
+        def time(self) -> float:
+            return now
+
+        def now(self) -> datetime:
+            return datetime.fromtimestamp(now, tz=timezone.utc)
+
     monkeypatch.setattr(session, "pending_lock", DelayedPendingLock())
-    clock = SimpleNamespace(
-        time=lambda: now,
-        monotonic=time.monotonic,
-        now=lambda: datetime.fromtimestamp(now, tz=timezone.utc),
-    )
+    clock = ReceiptClock()
 
     await service._process_http_bridge_upstream_text(
         session,

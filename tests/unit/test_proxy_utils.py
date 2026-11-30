@@ -24514,16 +24514,16 @@ async def test_connect_proxy_websocket_403_preserves_required_owner_error(monkey
     if retryable and not owner_bound:
         assert result == (other, upstream)
         assert pool_select.await_count == 2
-        assert pool_select.await_args.kwargs["exclude_account_ids"] == {owner.id}
+        assert pool_select.await_args_list[-1].kwargs["exclude_account_ids"] == {owner.id}
         assert [call.args[0].id for call in open_upstream.await_args_list] == [owner.id, other.id]
         websocket_send.assert_not_awaited()
         return
     assert result == (None, None)
     pool_select.assert_awaited_once()
     open_upstream.assert_awaited_once()
-    assert open_upstream.await_args.args[0].id == owner.id
+    assert open_upstream.await_args_list[0].args[0].id == owner.id
     websocket_send.assert_awaited_once()
-    sent = json.loads(websocket_send.await_args.args[0])
+    sent = json.loads(websocket_send.await_args_list[0].args[0])
     assert sent["status"] == 403
     assert sent["error"] == payload["error"]
     assert request_logs.calls[0]["error_code"] == ("upstream_error" if retryable else "forbidden")

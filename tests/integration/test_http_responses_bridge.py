@@ -18996,7 +18996,8 @@ async def test_smart_single_turn_stays_http_before_history_promotes(async_client
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "case", ["clean", "transient", "transport", "transport_exception", "second", "events", "anchor"]
+    "case",
+    ["clean", "transient", "transport", "transport_exception", "second", "events", "anchor", "reconnect", "admission"],
 )
 @pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
 async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, path, caplog):
@@ -19032,6 +19033,28 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
         second_account=account,
         upstreams=[first, second],
     )
+    if case in {"reconnect", "admission"}:
+        reconnect = proxy_module.ProxyService._reconnect_http_bridge_session
+        acquire_lease = proxy_module.ProxyService._acquire_account_response_create_lease_or_overload
+
+        async def reconnect_with_expiry(self, session, *, request_state, **kwargs):
+            await reconnect(self, session, request_state=request_state, **kwargs)
+            deadline = request_state.bridge_request_deadline
+            assert deadline is not None and self._clock.monotonic() < deadline
+            assert not request_state.response_create_admission_reacquire_required
+            if case == "reconnect":
+                monkeypatch.setattr(self._clock, "monotonic", lambda: deadline)
+            else:
+                await self._release_request_state_account_response_create_lease(request_state)
+
+                async def acquire_with_expiry(**lease_kwargs):
+                    lease = await acquire_lease(self, **lease_kwargs)
+                    monkeypatch.setattr(self._clock, "monotonic", lambda: deadline)
+                    return lease
+
+                monkeypatch.setattr(self, "_acquire_account_response_create_lease_or_overload", acquire_with_expiry)
+
+        monkeypatch.setattr(proxy_module.ProxyService, "_reconnect_http_bridge_session", reconnect_with_expiry)
     payload = {
         "model": "gpt-5.1",
         "instructions": "Return OK",
@@ -19063,6 +19086,18 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
         assert len(first.sent_text) == len(second.sent_text) == 1
         assert "event=zero_event_replay" in caplog.text
         assert "detail=resent" in caplog.text
+    elif case in {"reconnect", "admission"}:
+        assert len(connects) == 2
+        assert len(first.sent_text) == 1
+        assert second.sent_text == []
+        if path == "/v1/responses":
+            assert response.status_code == 502
+            assert response.json()["error"]["code"] == "stream_incomplete"
+        else:
+            assert events[-1]["type"] == "response.failed"
+            assert events[-1]["response"]["error"]["code"] == "stream_incomplete"
+        assert "event=zero_event_replay" in caplog.text
+        assert "detail=refused" in caplog.text
     else:
         assert "stream_incomplete" in response.text
         assert len(connects) == (2 if case == "second" else 1)

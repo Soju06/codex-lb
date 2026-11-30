@@ -10907,6 +10907,12 @@ When a pooled HTTP Responses upstream websocket ends with a clean close, transie
 - **WHEN** upstream closes with code 1000
 - **THEN** a fresh socket receives one replay and its completed response reaches the client
 
+#### Scenario: Request deadline expires before resend
+- **GIVEN** the bridge is recovering an eligible zero-event request
+- **WHEN** reconnect or account admission consumes the remaining request budget
+- **THEN** the bridge MUST NOT send another `response.create`
+- **AND** it MUST release the account admission lease and settle the failed request
+
 #### Scenario: Replacement also closes
 - **WHEN** the replacement closes before any response event
 - **THEN** no third send occurs and stream_incomplete reaches the client

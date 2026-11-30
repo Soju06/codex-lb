@@ -4184,7 +4184,12 @@ class _HTTPBridgeRequestSubmitMixin:
                     still_owned = (
                         request_state in session.pending_requests and not request_state.draining_until_terminal
                     )
-                if not still_owned:
+                retry_deadline = request_state.bridge_request_deadline
+                if retry_deadline is None:
+                    retry_deadline = request_state.started_at + _http_bridge_request_budget_seconds(
+                        _service_get_settings()
+                    )
+                if not still_owned or clock.monotonic() >= retry_deadline:
                     await self._release_request_state_account_response_create_lease(request_state)
                     return False
             request_text = self._http_bridge_text_with_account_installation_id(session, request_state, request_text)

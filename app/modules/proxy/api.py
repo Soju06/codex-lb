@@ -1174,7 +1174,8 @@ async def codex_native_history_notes(
     context: ProxyContext = Depends(get_proxy_context),
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
 ) -> Response:
-    return await _codex_control_proxy(request, request.url.path.removeprefix("/backend-api/codex/"), context, api_key)
+    operation = request.scope["route"].path.removeprefix("/backend-api/codex/")
+    return await _codex_control_proxy(request, operation, context, api_key)
 
 
 @router.get("/agent-identities/jwks")

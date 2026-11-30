@@ -19,6 +19,11 @@ including `x-openai-encrypted-tool-arguments` and
 - **AND** returns the upstream response without local notes storage or
   decryption
 
+#### Scenario: Native operation under an ASGI mount
+
+- **WHEN** an authenticated client calls a registered native route through an ASGI mount
+- **THEN** the proxy forwards the mount-independent operation and applies body-session affinity
+
 #### Scenario: Unsupported native operation is not relayed
 
 - **WHEN** an authenticated client posts an `alpha/notes/v2/` or
@@ -57,7 +62,7 @@ Responses for the same ID and persist a separate `history_session` row.
 
 - **GIVEN** account A owns the `history_session` row for `S` and is paused
 - **AND** account B is eligible
-- **WHEN** a native notes or history call arrives for `S`
+- **WHEN** stale-session cleanup runs and a native notes or history call then arrives for `S`
 - **THEN** it fails without selecting account B
 - **AND** the stored `history_session` owner remains account A
 

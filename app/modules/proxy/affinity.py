@@ -28,7 +28,11 @@ from app.core.openai.requests import (
 from app.db.models import StickySessionKind
 from app.modules.api_keys.service import ApiKeyData
 from app.modules.proxy.replay_safety import responses_payload_is_account_neutral_fresh_replay
-from app.modules.proxy.sticky_repository import _ContinuitySource
+from app.modules.proxy.sticky_repository import (
+    _CODEX_SELECTION_KEY_PREFIX,
+    _HISTORY_SESSION_KEY_PREFIX,
+    _ContinuitySource,
+)
 from app.modules.proxy.thread_anchors import (
     build_thread_window,
     get_thread_anchor_index,
@@ -40,11 +44,6 @@ from app.modules.proxy.thread_anchors import (
 # The literal is owned by the sticky repository so the lookup parameter type
 # and this policy type can never disagree.
 _CodexSessionSource = _ContinuitySource
-# Request headers are stripped and HTTP forbids CR/LF, while PostgreSQL/SQLite
-# text keys can safely retain LF. This sentinel makes the internal namespace
-# structurally unreachable by every legacy raw header, even if its digest is
-# disclosed.
-_CODEX_SELECTION_KEY_PREFIX = "\ncodex-lb-affinity-v1"
 
 
 class _AffinitySelectionKwargs(TypedDict):
@@ -211,7 +210,7 @@ def _history_session_selection_key(key: str) -> str:
     """
 
     digest = sha256(key.encode()).hexdigest()
-    return f"{_CODEX_SELECTION_KEY_PREFIX}:history_session:{digest}"
+    return f"{_HISTORY_SESSION_KEY_PREFIX}{digest}"
 
 
 @dataclass(frozen=True, slots=True)

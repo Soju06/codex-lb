@@ -834,6 +834,39 @@ async def test_native_history_notes_routes_preserve_body_and_native_headers(
 
 
 @pytest.mark.asyncio
+async def test_mounted_native_history_uses_matched_operation_and_pins_owner(async_client, app_instance, monkeypatch):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from app.modules.proxy.affinity import _history_session_selection_key
+    from app.modules.proxy.sticky_repository import StickySessionsRepository
+
+    account_id = await _import_account(async_client, "acc_mounted_history", "mounted-history@example.com")
+    session_id = "mounted-history-session"
+    forwarded: list[str] = []
+
+    async def record_upstream(path: str, **_kwargs) -> core_proxy.CodexControlResponse:
+        forwarded.append(path)
+        return core_proxy.CodexControlResponse(status_code=200, body=b"{}", headers={})
+
+    monkeypatch.setattr(proxy_module, "core_codex_control_request", record_upstream)
+    parent = FastAPI()
+    parent.mount("/lb", app_instance)
+    async with AsyncClient(transport=ASGITransport(app=parent), base_url="http://testserver") as mounted:
+        response = await mounted.post(
+            "/lb/backend-api/codex/alpha/history/v2/list_windows", json={"context": {"session_id": session_id}}
+        )
+
+    assert response.status_code == 200, response.text
+    assert forwarded == ["alpha/history/v2/list_windows"]
+    async with SessionLocal() as session:
+        owner = await StickySessionsRepository(session).get_account_id(
+            _history_session_selection_key(session_id), kind=StickySessionKind.CODEX_SESSION
+        )
+    assert owner == account_id
+
+
+@pytest.mark.asyncio
 async def test_native_history_notes_body_session_reuses_codex_session_owner_and_never_fails_over(
     async_client,
     monkeypatch,
@@ -942,6 +975,8 @@ async def test_native_history_notes_seed_from_process_session_owner_and_fail_clo
     async_client,
     monkeypatch,
 ) -> None:
+    from datetime import datetime, timedelta, timezone
+
     from app.modules.proxy.affinity import _codex_session_selection_key, _history_session_selection_key
     from app.modules.proxy.sticky_repository import StickySessionsRepository
 
@@ -1046,6 +1081,15 @@ async def test_native_history_notes_seed_from_process_session_owner_and_fail_clo
     assert rotated_response.status_code == 200, rotated_response.text
     assert '"type":"response.completed"' in rotated_response.text, rotated_response.text
     assert response_calls[-1] == (other_upstream_id, "history-rotated-thread")
+
+    # Advance the cleanup clock past its six-hour cutoff without sleeping.
+    async with SessionLocal() as session:
+        repo = StickySessionsRepository(session)
+        await repo.upsert("retirable-history-test-control", owner_id, kind=StickySessionKind.CODEX_SESSION)
+        now = datetime.now(timezone.utc) + timedelta(hours=7)
+        await repo.purge_stale_hard_codex_session_mappings(now - timedelta(hours=6), now=now)
+        control = await repo.get_entry("retirable-history-test-control", kind=StickySessionKind.CODEX_SESSION)
+        assert control is not None and control.continuity_abandoned_at is not None
 
     # Native notes are account-local: a paused hard owner is refused without
     # changing the owner or selecting another account. Keep the normal request

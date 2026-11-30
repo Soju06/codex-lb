@@ -2,7 +2,7 @@
 
 ### Requirement: Completion cleanup distinguishes local failures from durable adoption
 
-A completed HTTP bridge response MUST preserve local quarantine failures recorded after completion processing begins, including the first eventless strike and replacement-session evidence. Successful settlement and fresh-anchor registration MUST retain existing immediate cleanup of durable-only poison adopted for that settlement. Removing that evidence MUST NOT extend or discard an intervening local failure's own deadline or count. Failed settlement or registration MUST retain existing poison protection. Quarantine capacity, TTL and unknown-key behavior MUST remain unchanged.
+Completion MUST preserve post-start local quarantine failures, including first eventless strikes and replacement evidence, with their own counts and deadlines. Successful settlement and fresh-anchor registration MUST immediately clear durable-only poison adopted for that settlement. If either fails, existing poison protection MUST remain. Capacity, TTL and unknown-key behavior MUST remain unchanged.
 
 #### Scenario: Local failure during completion
 - **WHEN** a local failure is recorded while completion waits for its pending lock, loads durable state or registers continuity

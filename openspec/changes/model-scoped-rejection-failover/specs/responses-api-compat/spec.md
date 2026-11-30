@@ -2,32 +2,12 @@
 
 ### Requirement: Pre-created WebSocket model rejection retries only movable requests
 
-A Responses WebSocket request MUST enter the existing bounded replay path only
-when it has not received `response.created`, has no downstream-visible output
-or accepted response identifier, has no other pending request, and receives a
-terminal `error` or `response.failed` event with exact code `model_not_found`.
-The replay MAY select another eligible account only when the request is
-movable. Whether the request is movable MUST be decided after the replay body
-has been prepared, against the owner pins that body still carries: an owner
-the proxy is not entitled to release (a client-supplied `previous_response_id`,
-an input-file owner, or a turn-state owner) MUST retain that owner and receive
-the original rejection without any replacement selection, while a
-proxy-injected continuity anchor whose retained fresh body is self-contained
-and account-neutral MUST be released together with its owner pin so the
-replay may move. The legacy entitlement rejection
-(`account_model_unsupported`) and exact `model_not_found` MUST take the same
-replay path, so a continuation turn keeps the failover it has on a first turn.
-A temporary forced-refresh preference alone MUST NOT make a request
-owner-bound. A completed pre-created auth refresh on the rejecting account MUST NOT consume the one
-account/model rejection move, but a second account/model rejection MUST NOT
-trigger another move even if another auth refresh occurs. A connect-phase
-`model_not_found` from a required owner MUST surface the original upstream
-status and envelope, and MUST NOT exclude the owner or turn into
-`previous_response_owner_unavailable`. If bounded replacement selection for a
-movable request is exhausted, the proxy MUST surface the rejected account's
-original status, code, message, type, and parameter instead of a generated
-no-account error. After acceptance or visible output, the existing fail-closed
-replay rules remain authoritative.
+A pre-created WebSocket request MAY use bounded replay only for terminal
+`error`/`response.failed` with exact `model_not_found`, before
+`response.created`, visible output or accepted ID, and with no other request
+pending. Account selection MUST require a movable prepared body. Keep
+non-releasable owners pinned; release a proxy anchor only when its fresh body
+is self-contained and account-neutral. After acceptance or output, fail closed.
 
 #### Scenario: Movable pre-created model rejection retries an eligible account
 
@@ -64,7 +44,16 @@ replay rules remain authoritative.
 - **AND** A returns HTTP 404 with code `model_not_found`
 - **WHEN** the connect failure is handled
 - **THEN** the client receives A's original 404 model rejection
+- **AND** account A remains pinned and is not excluded
 - **AND** no account B selection is attempted
+
+#### Scenario: Input-file owner keeps its original model rejection
+
+- **GIVEN** a pre-created WebSocket request carries an input file owned by
+  account A
+- **WHEN** A returns a terminal `model_not_found` rejection
+- **THEN** the client receives A's original rejection
+- **AND** the owner pin remains and no replacement account is selected
 
 #### Scenario: Temporary refresh preference remains movable
 
@@ -73,7 +62,8 @@ replay rules remain authoritative.
 - **WHEN** the account emits a pre-created `model_not_found`
 - **THEN** the request follows the bounded movable replay path rather than
   treating the temporary preference as an owner pin
-- **AND** another account/model rejection cannot trigger a further move
+- **AND** even after another forced refresh completes, a second
+  account/model rejection cannot trigger a further move
 
 #### Scenario: Reauthentication without refresh does not grant a model move
 

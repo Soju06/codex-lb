@@ -3725,17 +3725,21 @@ class _HTTPBridgeRequestSubmitMixin:
         admitted_failures: list[Exception] = []
         outcome = "refused"
         try:
-            if zero_event_replay:
+            if zero_event_replay or restart_reader:
+                # Reader and downstream-idle recovery share one durable
+                # decision before either can claim the replay or send.
                 async with session.pending_lock:
                     candidate = session.pending_requests[0] if len(session.pending_requests) == 1 else None
-                if candidate is None or session.liveness_settlement_owner == "send":
-                    return False
-                if request_state is not None and request_state is not candidate:
-                    return False
-                request_state = candidate
-                if candidate.operation_id is not None:
+                if zero_event_replay:
+                    if candidate is None or session.liveness_settlement_owner == "send":
+                        return False
+                    if request_state is not None and request_state is not candidate:
+                        return False
+                    request_state = candidate
+                durable_state = request_state if request_state is not None else candidate
+                if durable_state is not None and durable_state.operation_id is not None:
                     try:
-                        operation = await self._durable_bridge.get_operation(operation_id=candidate.operation_id)
+                        operation = await self._durable_bridge.get_operation(operation_id=durable_state.operation_id)
                     except Exception:
                         # Local lookup failure is not evidence against the upstream account.
                         logger.warning("HTTP bridge durable replay lookup failed", exc_info=True)

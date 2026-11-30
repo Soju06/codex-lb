@@ -2190,9 +2190,8 @@ class _HTTPBridgeMixin(
                 ):
                     preferred_candidate_id = None
                     continue
-                if selection.error_code == USAGE_LIMIT_REACHED and (
-                    required_preferred_account_id is not None or hard_close_account_bound
-                ):
+                bound_account = required_preferred_account_id is not None or hard_close_account_bound
+                if selection.error_code == USAGE_LIMIT_REACHED and bound_account:
                     complete_failed_handoff()
                     raise _http_bridge_previous_response_owner_unavailable_error()
                 if selection.error_code == USAGE_LIMIT_REACHED:
@@ -2201,7 +2200,7 @@ class _HTTPBridgeMixin(
                     complete_failed_handoff()
                     raise ProxyResponseError(status_code, error_payload)
                 try:
-                    may_wait = required_preferred_account_id is not None or not prefer_same_account
+                    may_wait = bound_account or not prefer_same_account
                     should_retry_selection = may_wait and await _sleep_for_account_selection_recovery(
                         selection,
                         request_id=request_state.request_log_id or request_state.request_id,

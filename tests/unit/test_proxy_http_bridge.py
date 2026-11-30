@@ -13161,12 +13161,16 @@ async def test_reconnect_http_bridge_session_fails_closed_when_file_pin_owner_ca
 
 
 @pytest.mark.asyncio
-async def test_reconnect_http_bridge_session_retries_transient_file_pin_owner_saturation_and_recovers(
+@pytest.mark.parametrize("file_pin", [True, False], ids=["file-pin", "turn-state"])
+async def test_reconnect_http_bridge_session_retries_transient_bound_owner_saturation_and_recovers(
     monkeypatch: pytest.MonkeyPatch,
+    file_pin: bool,
 ) -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     session = _make_bridge_session(
-        key=proxy_service._HTTPBridgeSessionKey("prompt_cache", "sid-soft-file-1011-transient", None),
+        key=proxy_service._HTTPBridgeSessionKey(
+            "prompt_cache" if file_pin else "turn_state_header", "sid-bound-1011-transient", None
+        ),
         key_value="sid-soft-file-1011-transient",
     )
     session.last_upstream_close_code = 1011
@@ -13196,8 +13200,8 @@ async def test_reconnect_http_bridge_session_retries_transient_file_pin_owner_sa
         reasoning_effort=None,
         api_key_reservation=None,
         started_at=time.monotonic(),
-        preferred_account_id=session.account.id,
-        file_required_preferred_account=True,
+        preferred_account_id=session.account.id if file_pin else None,
+        file_required_preferred_account=file_pin,
     )
     upstream = cast(Any, SimpleNamespace(response_header=lambda _name: None, close=AsyncMock()))
     monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
@@ -13211,11 +13215,14 @@ async def test_reconnect_http_bridge_session_retries_transient_file_pin_owner_sa
     monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=session.account))
     monkeypatch.setattr(service, "_open_upstream_websocket_with_budget", AsyncMock(return_value=upstream))
 
-    await service._reconnect_http_bridge_session(session, request_state=request_state)
+    await service._reconnect_http_bridge_session(
+        session, request_state=request_state, require_same_account=not file_pin, prefer_same_account=True
+    )
 
     assert len(selection_kwargs) == 2
     assert sleep_calls == 1
-    assert selection_kwargs[0]["preferred_account_is_continuity_owner"] is True
+    if file_pin:
+        assert selection_kwargs[0]["preferred_account_is_continuity_owner"] is True
     assert selection_kwargs[1]["preferred_account_id"] == session.account.id
     assert session.closed is False
 
@@ -31626,7 +31633,8 @@ async def test_http_bridge_protocol_error_without_transport_ending_still_penaliz
     )
     fail_pending = AsyncMock(return_value=True)
     monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
-    monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", AsyncMock(return_value=False))
+    retry_precreated = AsyncMock(return_value=False)
+    monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", retry_precreated)
     monkeypatch.setattr(service, "_fail_pending_websocket_requests", fail_pending)
     monkeypatch.setattr(service, "_retire_stale_pending_http_bridge_session", AsyncMock())
 
@@ -31634,6 +31642,7 @@ async def test_http_bridge_protocol_error_without_transport_ending_still_penaliz
 
     assert fail_pending.await_args is not None
     assert fail_pending.await_args.kwargs["penalize_account"] is True
+    retry_precreated.assert_awaited_once_with(session)
 
 
 @pytest.mark.asyncio

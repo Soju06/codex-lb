@@ -2077,7 +2077,9 @@ class _HTTPBridgeUpstreamEventsMixin:
             try:
                 return await session.upstream.receive()
             except UpstreamWebSocketTransportError as exc:
-                return UpstreamWebSocketMessage(kind="error", error=str(exc), error_code=exc.error_code)
+                return UpstreamWebSocketMessage(
+                    kind="error", error=str(exc), error_code=exc.error_code, transport_ended=True
+                )
 
         try:
             while True:
@@ -2367,11 +2369,14 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # account that owned it.
                 failed_socket_account = session.account
                 account_neutral = is_account_neutral_websocket_error_code(message.error_code)
+                terminal_transport_loss = message.kind == "close" or (
+                    message.kind == "error" and message.transport_ended
+                )
                 # Socket loss permits one fresh connection only before any
                 # response event or buffered output. Continuity and durable
                 # acknowledgement guards remain owned by the retry path.
                 if (
-                    message.kind in {"close", "error"}
+                    terminal_transport_loss
                     and not account_neutral
                     and archive_request_state is not None
                     and response_events_seen == 0
@@ -2379,7 +2384,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     and session.liveness_settlement_owner != "send"
                 ):
                     retried = await self._retry_http_bridge_precreated_request(session, zero_event_replay=True)
-                elif message.kind not in {"close", "error"} and not account_neutral and not accepted_response_pending:
+                elif not terminal_transport_loss and not account_neutral and not accepted_response_pending:
                     retried = await self._retry_http_bridge_precreated_request(session)
                 if retried:
                     continue
@@ -2397,7 +2402,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # binary frame also carries no close code but did not end the
                 # socket, so it keeps the existing penalty semantics.
                 account_neutral_transport_drop = (
-                    (message.kind == "close" or (message.kind == "error" and message.transport_ended))
+                    terminal_transport_loss
                     and not account_neutral
                     and _is_account_neutral_transport_drop(
                         message.close_code,

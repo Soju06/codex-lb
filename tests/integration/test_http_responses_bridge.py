@@ -19057,7 +19057,9 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
             async def send_text(self, text):
                 self.sent_text.append(text)
                 code = "upstream_keepalive_timeout" if case == "classified" else None
-                await self._messages.put(_FakeUpstreamMessage("error", error="connection reset", error_code=code))
+                await self._messages.put(
+                    _FakeUpstreamMessage("error", error="connection reset", error_code=code, transport_ended=True)
+                )
 
         if case in {"transport_exception", "classified_exception"}:
 
@@ -19293,6 +19295,38 @@ async def test_http_bridge_durable_clean_close_replay(async_client, app_instance
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["reader", "idle"])
+async def test_http_bridge_shared_admission_refuses_acknowledged_operation(app_instance, path):
+    service = get_proxy_service_for_app(app_instance)
+    request_state = SimpleNamespace(operation_id="acknowledged-op", replay_count=0)
+    session = SimpleNamespace(
+        pending_lock=asyncio.Lock(),
+        pending_requests=deque([request_state]),
+        liveness_settlement_owner=None,
+        key=SimpleNamespace(affinity_kind="session_header", affinity_key="k", strength="soft"),
+        account=SimpleNamespace(id="acct"),
+        request_model="gpt-5.1",
+    )
+    lookups: list[str] = []
+
+    async def get_operation(*, operation_id):
+        lookups.append(operation_id)
+        return SimpleNamespace(state="completed")
+
+    admitted = AsyncMock(return_value=True)
+    fake_service = SimpleNamespace(
+        _durable_bridge=SimpleNamespace(get_operation=get_operation),
+        _retry_http_bridge_precreated_request_admitted=admitted,
+    )
+    retried = await type(service)._retry_http_bridge_precreated_request(
+        fake_service, cast(Any, session), zero_event_replay=path == "reader", restart_reader=path == "idle"
+    )
+    assert retried is False
+    assert lookups == ["acknowledged-op"]
+    admitted.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_http_bridge_zero_event_replay_waits_for_briefly_saturated_file_owner(async_client, monkeypatch):
     _install_bridge_settings_with_limits(monkeypatch, enabled=True, instance_id=socket.gethostname())
     monkeypatch.setattr(proxy_support, "_HARD_AFFINITY_RECOVERY_SLEEP_SECONDS", 0.01)
@@ -19389,7 +19423,7 @@ async def test_http_bridge_zero_event_replay_respects_active_retry_circuit_coold
                     persisted_updated_at_epoch=0.0,
                 )
             )
-            await self._messages.put(_FakeUpstreamMessage("error", error="connection reset"))
+            await self._messages.put(_FakeUpstreamMessage("error", error="connection reset", transport_ended=True))
 
     first = DropIntoCooldown()
     second = _FakeBridgeUpstreamWebSocket()

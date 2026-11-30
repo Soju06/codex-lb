@@ -10874,7 +10874,8 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 
 #### Scenario: Existing replay guards remain enforced
 - **WHEN** the bridge decides on a zero-event replay
-- **THEN** continuity, durable acknowledgement, cancellation, admission and request deadline guards MUST remain enforced
+- **THEN** reader and idle recovery MUST use the same durable admission check before claiming or sending a replay; a durable acknowledgement or failed lookup forbids resend
+- **AND** continuity, cancellation, admission and request deadline guards MUST remain enforced
 
 #### Scenario: Active retry-circuit cooldown does not admit same-account replay
 - **GIVEN** an otherwise retry-safe request failed on a hard-affinity bridge key in active cooldown
@@ -10907,6 +10908,11 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 - **THEN** no replay occurs
 - **AND** the original error reaches the client
 
+#### Scenario: Nonterminal protocol errors retain protocol retry selection
+- **GIVEN** an otherwise eligible portable pre-created request on a soft bridge key
+- **WHEN** the adapter reports a protocol error without transport termination
+- **THEN** protocol-error attribution applies and retry selection excludes the failing account
+
 #### Scenario: Request deadline expires before resend
 - **GIVEN** the bridge is recovering an eligible zero-event request
 - **WHEN** reconnect or account admission consumes the remaining request budget
@@ -10931,11 +10937,11 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 - **WHEN** the bridge upstream transport closes abruptly
 - **THEN** the request fails with `stream_incomplete` and no replacement send occurs
 
-#### Scenario: Required file owner saturation keeps bounded recovery
-- **GIVEN** an eligible zero-event replay requires a live file-pin owner that is transiently saturated, with request time left
+#### Scenario: Required owner saturation keeps bounded recovery
+- **GIVEN** an eligible replay requires a briefly saturated file-pin owner or same-account hard turn-state owner and request time remains
 - **WHEN** the bridge reconnects
 - **THEN** it MUST wait within the existing bounded recovery and retry that owner without fallback
-- **AND** it MUST NOT fail immediately as `previous_response_owner_unavailable`
+- **AND** it MUST NOT immediately fail solely because the required owner is saturated
 
 #### Scenario: Expired replay is attributed to the failed socket's account
 - **GIVEN** account A's socket closed with zero events and reconnect selected account B

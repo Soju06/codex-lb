@@ -40,3 +40,8 @@ scope MUST NOT inherit the fallback key's fence.
 
 - **WHEN** the tombstone belongs to another thread or API-key scope
 - **THEN** it does not suppress an otherwise valid anchored continuation
+
+#### Scenario: Conversation-scoped deltas keep their anchor
+
+- **WHEN** a delta supplies an explicit `conversation` and only the fallback key is fenced
+- **THEN** the proxy forwards the conversation unchanged without injecting a `previous_response_id`

@@ -3273,6 +3273,7 @@ class _HTTPBridgeStreamingMixin:
             if (
                 incoming_turn_state_header is not None
                 and incoming_turn_state_header.startswith("http_turn_")
+                and not effective_payload.conversation
                 and not is_http_bridge_account_neutral_replay(
                     kind=bridge_session_key.affinity_kind, key=bridge_session_key.affinity_key
                 )

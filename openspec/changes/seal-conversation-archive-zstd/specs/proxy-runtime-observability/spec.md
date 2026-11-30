@@ -17,6 +17,11 @@ The archive writer MUST re-encode closed hourly `.jsonl.gz` files as `.jsonl.zst
 - **WHEN** the quiet period elapses without further writes
 - **THEN** the sealer runs again and seals that hour
 
+#### Scenario: rollover is retried while another seal runs
+
+- **WHEN** the first write of a later hour arrives during an existing sealing pass
+- **THEN** the writer retries that rollover without waiting for another write
+
 ### Requirement: Archive sealing preserves original records
 
 The final switch MUST exclude appends and MUST retain gzip if it changed during encoding, is unreadable, or fails verification. Before removing gzip, the sealer MUST verify the decompressed SHA-256 of the zstd output. Expected content is gzip alone if old zstd is absent or is a prefix of gzip; otherwise it is old zstd followed by gzip. A process exit during the switch MUST NOT lose records or cause them to be merged twice.
@@ -25,6 +30,12 @@ The final switch MUST exclude appends and MUST retain gzip if it changed during 
 
 - **WHEN** the re-encoded file does not match the gzip original
 - **THEN** the gzip file is kept and the partial output is removed
+
+#### Scenario: a repaired gzip is eligible again
+
+- **GIVEN** an earlier sealing pass found an unreadable gzip file
+- **WHEN** the gzip is replaced by a readable file that is eligible for sealing
+- **THEN** the next pass considers it again
 
 #### Scenario: append during sealing keeps the original
 

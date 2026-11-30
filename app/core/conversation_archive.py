@@ -87,9 +87,11 @@ _SEAL_QUIET_SECONDS = 300.0
 # Margin added to a quiet-period retry timer so the file is surely past the quiet period.
 _SEAL_RETRY_SLACK_SECONDS = 1.0
 _SEAL_LOCK = threading.Lock()
+_SEAL_RETRY_LOCK = threading.Lock()
+_PENDING_SEAL_RETRIES: set[tuple[Path, bool]] = set()
 _SEALED_UP_TO: dict[Path, str] = {}
-# Unreadable gzip files stay as they are; remember them so each process warns once.
-_UNSEALABLE: set[Path] = set()
+# Warn once per unreadable file version; a later append or repair can make it readable.
+_UNSEALABLE: dict[Path, tuple[int, int, int, int]] = {}
 
 
 # M5 conversation archive: ``dashboard_settings`` column, ``Settings`` field and
@@ -608,18 +610,14 @@ def _gzip_archive_is_readable(path: Path) -> bool:
 def _schedule_seal_of_closed_hours(active_path: Path, *, retry: bool = False) -> None:
     """Seal closed hours in the background, once per hour rollover of ``active_path``.
 
-    A pass that skipped a closed hour only because it was still inside the quiet
-    period re-arms itself with a timer for the moment that hour becomes
-    eligible, so it is sealed even when no later write arrives. ``retry`` marks
-    that timer path: it bypasses the once-per-hour suppression and, on
-    ``_SEAL_LOCK`` contention, re-arms instead of dropping the retry.
+    Retry a rollover if another pass holds the lock. Quiet-period retries bypass
+    rollover suppression so an idle hour can seal without a further write.
     """
     directory = active_path.parent
     if not retry and _SEALED_UP_TO.get(directory) == active_path.name:
         return
     if not _SEAL_LOCK.acquire(blocking=False):
-        if retry:
-            _arm_seal_retry(active_path, _SEAL_RETRY_SLACK_SECONDS)
+        _arm_seal_retry(active_path, _SEAL_RETRY_SLACK_SECONDS, retry=retry)
         return
     _SEALED_UP_TO[directory] = active_path.name
 
@@ -639,8 +637,19 @@ def _schedule_seal_of_closed_hours(active_path: Path, *, retry: bool = False) ->
     threading.Thread(target=run, name="conversation-archive-sealer", daemon=True).start()
 
 
-def _arm_seal_retry(active_path: Path, delay: float) -> None:
-    timer = threading.Timer(delay, _schedule_seal_of_closed_hours, args=(active_path,), kwargs={"retry": True})
+def _arm_seal_retry(active_path: Path, delay: float, *, retry: bool = True) -> None:
+    key = (active_path, retry)
+    with _SEAL_RETRY_LOCK:
+        if key in _PENDING_SEAL_RETRIES:
+            return
+        _PENDING_SEAL_RETRIES.add(key)
+
+    def run() -> None:
+        with _SEAL_RETRY_LOCK:
+            _PENDING_SEAL_RETRIES.remove(key)
+        _schedule_seal_of_closed_hours(active_path, retry=retry)
+
+    timer = threading.Timer(delay, run)
     timer.daemon = True
     timer.start()
 
@@ -662,12 +671,16 @@ def _seal_pass(directory: Path, *, active_stem: str, quiet_seconds: float) -> tu
     now = time.time()
     for path in sorted(directory.glob(f"*{_GZIP_SUFFIX}")):
         stem = path.name.removesuffix(_GZIP_SUFFIX)
-        if stem >= active_stem or path in _UNSEALABLE:
+        if stem >= active_stem:
             continue
         try:
-            idle = now - path.stat().st_mtime
+            signature = _file_signature(path)
         except FileNotFoundError:
             continue
+        if _UNSEALABLE.get(path) == signature:
+            continue
+        _UNSEALABLE.pop(path, None)
+        idle = now - signature[3] / 1_000_000_000
         if idle < quiet_seconds:
             remaining = quiet_seconds - idle
             retry_in = remaining if retry_in is None else min(retry_in, remaining)
@@ -759,6 +772,7 @@ def _seal_gzip_archive(path: Path) -> bool:
     staging_prefix = f".{target.name}.seal-"
     partial: Path | None = None
     write_lock = path.parent / _APPEND_LOCK_NAME
+    source_signature: tuple[int, int, int, int] | None = None
     try:
         with _archive_file_lock(write_lock):
             if _recover_published_gzip(path, target):
@@ -773,7 +787,7 @@ def _seal_gzip_archive(path: Path) -> bool:
             try:
                 keep_target_content = not zstd_is_prefix_of_gzip(path, target)
             except (EOFError, gzip.BadGzipFile, zlib.error, zstandard.ZstdError):
-                _UNSEALABLE.add(path)
+                _UNSEALABLE[path] = source_signature
                 logger.warning(
                     "Cannot reconcile conversation archive gzip with existing zstd; keeping both",
                     extra={"archive_file": str(path)},
@@ -829,7 +843,8 @@ def _seal_gzip_archive(path: Path) -> bool:
                 _publish_marker(path).unlink()
         return True
     except (EOFError, gzip.BadGzipFile, zlib.error, zstandard.ZstdError):
-        _UNSEALABLE.add(path)
+        if source_signature is not None:
+            _UNSEALABLE[path] = source_signature
         logger.warning("Cannot seal unreadable conversation archive file", extra={"archive_file": str(path)})
     except FileNotFoundError:
         pass

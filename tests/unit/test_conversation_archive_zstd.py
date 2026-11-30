@@ -8,6 +8,7 @@ import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -88,6 +89,7 @@ def test_seal_keeps_corrupt_gzip_untouched(tmp_path: Path) -> None:
     with source.open("ab") as fh:
         fh.write(b"\x1f\x8b\x08truncated-member")
     original = source.read_bytes()
+    _age(source, 3600)
 
     assert conversation_archive.seal_gzip_archive(source) is False
 
@@ -95,9 +97,8 @@ def test_seal_keeps_corrupt_gzip_untouched(tmp_path: Path) -> None:
     assert list(tmp_path.glob("*.zst")) == []
     assert list(tmp_path.glob(".*partial")) == []
     assert source in conversation_archive._UNSEALABLE
-    _age(source, 3600)
     assert conversation_archive.seal_closed_archive_hours(tmp_path, active_stem="2026-04-29T11") == 0
-    conversation_archive._UNSEALABLE.discard(source)
+    conversation_archive._UNSEALABLE.pop(source)
 
 
 def test_seal_does_not_overwrite_existing_zstd_file(tmp_path: Path) -> None:
@@ -395,3 +396,39 @@ def test_seal_caps_compression_threads(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(zstandard, "ZstdCompressionParameters", SimpleNamespace(from_level=record_thread_count))
     assert conversation_archive.seal_gzip_archive(source)
     assert threads_used and all(0 <= threads <= 2 for threads in threads_used)
+
+
+def test_rollover_during_an_active_seal_is_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "2026-04-29T11.jsonl.gz"
+    content = _write_gzip_members(source, ["req_1"])
+    _age(source, 3600)
+    monkeypatch.setattr(conversation_archive, "_SEALED_UP_TO", {})
+    monkeypatch.setattr(conversation_archive, "_SEAL_RETRY_SLACK_SECONDS", 0.05)
+    sealed = Event()
+    seal_pass = conversation_archive._seal_pass
+
+    def notify_after_pass(directory: Path, *, active_stem: str, quiet_seconds: float) -> tuple[int, float | None]:
+        result = seal_pass(directory, active_stem=active_stem, quiet_seconds=quiet_seconds)
+        sealed.set()
+        return result
+
+    monkeypatch.setattr(conversation_archive, "_seal_pass", notify_after_pass)
+    with conversation_archive._SEAL_LOCK:
+        conversation_archive._schedule_seal_of_closed_hours(tmp_path / "2026-04-29T12.jsonl.gz")
+    assert sealed.wait(timeout=2)
+    assert not source.exists()
+    assert _zstd_bytes(tmp_path / "2026-04-29T11.jsonl.zst") == content
+
+
+def test_sealer_reconsiders_a_replaced_unreadable_gzip(tmp_path: Path) -> None:
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    damaged = _write_gzip_members(source, ["req_1"])
+    source.write_bytes(gzip.compress(damaged)[:-5])
+    assert not conversation_archive.seal_gzip_archive(source)
+
+    replacement = tmp_path / "replacement"
+    recovered = _write_gzip_members(replacement, ["req_recovered"])
+    _age(replacement, 3600)
+    replacement.replace(source)
+    assert conversation_archive.seal_closed_archive_hours(tmp_path, active_stem="2026-04-29T11") == 1
+    assert _zstd_bytes(tmp_path / "2026-04-29T10.jsonl.zst") == recovered

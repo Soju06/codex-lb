@@ -1440,10 +1440,8 @@ async def test_proxy_responses_native_codex_shape_preserves_vendor_events(async_
 
 
 @pytest.mark.asyncio
-async def test_proxy_responses_native_codex_openai_shape_aborts_incomplete_transport(
-    async_client,
-    monkeypatch,
-):
+@pytest.mark.parametrize("marked", [False, True], ids=["raw-eof", "marked-give-up"])
+async def test_proxy_responses_native_codex_transport_terminal(async_client, monkeypatch, marked):
     email = "backend-native-codex-incomplete@example.com"
     raw_account_id = "acc_backend_native_codex_incomplete"
     auth_json = _make_auth_json(raw_account_id, email)
@@ -1457,6 +1455,12 @@ async def test_proxy_responses_native_codex_openai_shape_aborts_incomplete_trans
             '"response":{"id":"resp_native_codex_incomplete","object":"response","status":"in_progress",'
             '"output":[]}}\n\n'
         )
+        if marked:
+            yield (
+                'data: {"type":"response.failed","_codex_lb_synthetic_transport_failure":true,'
+                '"response":{"status":"failed","error":{"code":"upstream_request_timeout",'
+                '"message":"Proxy request budget exhausted"}}}\n\n'
+            )
 
     monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
 
@@ -1467,21 +1471,25 @@ async def test_proxy_responses_native_codex_openai_shape_aborts_incomplete_trans
         "stream": True,
         "truncation": "disabled",
     }
-    with pytest.raises(proxy_client_module.ProxyResponseError) as exc_info:
-        async with async_client.stream(
-            "POST",
-            "/backend-api/codex/responses",
-            json=payload,
-            headers={
-                "accept": "text/event-stream",
-                "originator": "codex_exec",
-                "user-agent": "codex_exec/0.150.1 (Ubuntu 24.4.0; x86_64) dumb",
-            },
-        ):
-            pass
+    headers = {
+        "accept": "text/event-stream",
+        "originator": "codex_exec",
+        "user-agent": "codex_exec/0.150.1 (Ubuntu 24.4.0; x86_64) dumb",
+    }
+    if not marked:
+        with pytest.raises(proxy_client_module.ProxyResponseError) as exc_info:
+            await async_client.post("/backend-api/codex/responses", json=payload, headers=headers)
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.payload["error"]["code"] == "stream_incomplete"
+        return
 
-    assert exc_info.value.status_code == 502
-    assert exc_info.value.payload["error"]["code"] == "stream_incomplete"
+    response = await async_client.post("/backend-api/codex/responses", json=payload, headers=headers)
+    assert response.status_code == 200
+    assert "_codex_lb_synthetic_transport_failure" not in response.text
+    assert "[DONE]" not in response.text
+    (failed,) = [event for event in _iter_sse_events(response.text.splitlines()) if event["type"] == "response.failed"]
+    assert failed["response"]["error"]["code"] == "upstream_request_timeout"
+    assert failed["response"]["error"]["message"] == "Proxy request budget exhausted"
 
 
 @pytest.mark.asyncio

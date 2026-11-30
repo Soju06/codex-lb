@@ -1,7 +1,5 @@
 ## 1. Native terminal carrier
 
-- [x] 1.1 Add the shared native give-up code, default delay, and message builder
-  with the canonical retry hint before upstream text.
 - [x] 1.2 Preserve the synthetic transport marker through retry exhaustion for
   native streams that already committed a response.
 - [x] 1.3 Translate marked transport exhaustion and equivalent native stream
@@ -12,13 +10,11 @@
 ## 2. Regression coverage
 
 - [x] 2.1 Cover marked transport and incomplete-terminal conversion.
-- [x] 2.2 Cover direct native stream exceptions, default and explicit delays,
-  and an upstream message containing a competing retry hint.
+- [x] 2.2 Cover raised transport errors with and without existing retry metadata.
 - [x] 2.3 Cover the native retry-layer committed-stream path and assert the
   original internal marker/code before public normalization.
 - [x] 2.4 Cover local refusal and non-give-up negative controls.
-- [x] 2.5 Cover closure of the marked-terminal stream chain and account-lease
-  cleanup handoff.
+- [x] 2.5 Keep the existing lease-release regression on the new terminal path.
 
 ## 3. Validation
 
@@ -27,7 +23,4 @@
 - [x] 3.3 Run Responses contract, bridge, streaming-retry, timeout-hardening,
   and transient-retry suites.
 - [ ] 3.4 Run current-head CI after publication.
-- [x] 3.5 Run strict OpenSpec validation for the change and all 66 current specs.
-- [ ] 3.6 Deploy through the overlay-preserving live helper and replay a native
-  `/backend-api/codex/responses` operation with exact response/request-log
-  readback.
+- [x] 3.5 Run strict OpenSpec validation and validate all canonical specs.

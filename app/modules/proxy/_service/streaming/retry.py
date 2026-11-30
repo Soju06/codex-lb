@@ -2432,13 +2432,8 @@ class _StreamingRetryMixin:
                                     and error_code in SYNTHETIC_TRANSPORT_FAILURE_CODES
                                     and not (isinstance(tex, ProxyResponseError) and tex.local_pre_dispatch_refusal)
                                 ):
-                                    # The response is already committed and the
-                                    # client has seen upstream bytes. Preserve
-                                    # the transport provenance for the public
-                                    # normalizer; it turns this marker into the
-                                    # one native retryable terminal event. Do
-                                    # not expose this egress code to account
-                                    # health or request-log classification.
+                                    # The native boundary needs the marker to distinguish
+                                    # exhausted transport from an unmarked disconnect.
                                     event = synthetic_transport_failure_event(event)
                                 try:
                                     yield format_sse_event(event)
@@ -3632,11 +3627,8 @@ class _StreamingRetryMixin:
                 )
                 if last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES:
                     event = synthetic_transport_failure_event(event)
-                # A committed native Responses body must receive a terminal
-                # event even when every account attempt was exhausted before
-                # the first visible frame. The normalizer translates the
-                # internal transport marker to the native retryable code.
-                yield format_sse_event(event)
+                # Native consumers can close at the terminal yield. Record any
+                # missing attempt log before the event leaves this generator.
                 if not any_attempt_logged:
                     await proxy._write_request_log(
                         affinity_observation=affinity_observation,
@@ -3658,6 +3650,7 @@ class _StreamingRetryMixin:
                         conversation_id=conversation_id,
                         client_ip=client_ip,
                     )
+                yield format_sse_event(event)
                 return
             if last_transient_exc is not None:
                 error = _parse_openai_error(last_transient_exc.payload)

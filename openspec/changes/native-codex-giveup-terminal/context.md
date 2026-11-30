@@ -19,11 +19,9 @@ upstream gave up in a retryable way. A retry layer that has exhausted its own
 transport attempts has stronger evidence and emits an internal synthetic marker;
 that marker is the handoff to the public native terminal renderer.
 
-The public `rate_limit_exceeded` code is deliberately an egress translation.
-The retry/account-health/request-log machinery continues to see and persist the
-original transport code (`stream_incomplete`, `stream_idle_timeout`,
-`upstream_request_timeout`, or `upstream_unavailable`). This prevents a client
-reconnect hint from being mistaken for provider quota exhaustion.
+The original transport code is retryable in Codex. Keeping it on the wire
+also prevents clients or chained proxies from treating a transport failure
+as quota exhaustion.
 
 ## Worked path
 
@@ -32,10 +30,5 @@ reconnect hint from being mistaken for provider quota exhaustion.
    `response.failed` carrying the original code.
 3. `_normalize_public_responses_stream` consumes the marker, emits one native
    retryable `response.failed`, and stops before forwarding `[DONE]`.
-4. Native Codex receives a named failure and its own retry parser can honor the
-   deterministic delay instead of treating the body as a silent disconnect.
-
-The same marker path must also close the suspended stream wrappers. Without
-that cascade, the retry generator's lease-release `finally` never runs and
-repeated transport deaths wedge every account at `account_stream_cap` until a
-process restart (the behavior reported in `Soju06/codex-lb#2470`).
+4. Native Codex receives the original error instead of a silent disconnect.
+   No reconnect delay is added by the proxy.

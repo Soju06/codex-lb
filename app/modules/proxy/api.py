@@ -98,6 +98,7 @@ from app.core.crypto import TokenEncryptor
 from app.core.errors import (
     HTTP_BRIDGE_EVENTLESS_TIMEOUT_CODE,
     PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE,
+    SYNTHETIC_TRANSPORT_FAILURE_CODES,
     SYNTHETIC_TRANSPORT_FAILURE_MARKER,
     OpenAIErrorEnvelope,
     OpenAIErrorParam,
@@ -8250,24 +8251,9 @@ async def _stream_response_error_events(
             yield line
     except ProxyResponseError as exc:
         error_code = exc.payload.get("error", {}).get("code") if isinstance(exc.payload, dict) else None
-        # A refusal the proxy raised before any upstream frame was sent shares
-        # its public code with the upstream transport failures below, but it is
-        # not one: it keeps the terminal event so a native Codex client is not
-        # left with a committed body that ends without one (issue #2364).
-        local_refusal = exc.local_pre_dispatch_refusal
+        transport_failure = not exc.local_pre_dispatch_refusal and error_code in SYNTHETIC_TRANSPORT_FAILURE_CODES
+        native_giveup = preserve_native_failure_lifecycle and transport_failure
         await release_owned_reservation()
-        if (
-            preserve_native_failure_lifecycle
-            and not local_refusal
-            and error_code
-            in {
-                "stream_incomplete",
-                "stream_idle_timeout",
-                "upstream_request_timeout",
-                "upstream_unavailable",
-            }
-        ):
-            raise
         response_id = None
         if isinstance(exc.payload, dict):
             response_id = _response_id_from_event_payload(cast(dict[str, JsonValue], exc.payload))
@@ -8287,22 +8273,17 @@ async def _stream_response_error_events(
             # exception stores seconds.  Clients that do not implement the
             # directive safely ignore the extra comment line.
             retry_hint = f"retry: {max(1, math.ceil(exc.retry_after_seconds * 1000))}\n"
+        public_code = error.code if error and error.code else "upstream_error"
+        if native_giveup and exc.upstream_error_code:
+            public_code = exc.upstream_error_code
         failed_event = response_failed_event(
-            error.code if error and error.code else "upstream_error",
+            public_code,
             error.message if error and error.message else "Upstream error",
             error.type if error and error.type else "server_error",
             response_id=response_id,
             error_param=error.param_state if error else None,
         )
-        if not local_refusal and error_code in {
-            "stream_incomplete",
-            "stream_idle_timeout",
-            "upstream_request_timeout",
-            "upstream_unavailable",
-        }:
-            # Marking a local refusal as a synthetic transport failure would
-            # only move the abort one layer out: the native normalizer converts
-            # a marked terminal straight back into a terminated stream.
+        if transport_failure and not native_giveup:
             failed_event = synthetic_transport_failure_event(failed_event)
         yield retry_hint + format_sse_event(failed_event)
     finally:
@@ -9165,11 +9146,21 @@ async def _normalize_public_responses_stream(
                 payload.pop(SYNTHETIC_TRANSPORT_FAILURE_MARKER, None)
                 if preserve_native_failure_lifecycle:
                     await _close_responses_stream_best_effort(stream, action="native transport failure")
-                    raise ProxyResponseError(
-                        502,
-                        openai_error("stream_incomplete", "Native upstream transport ended before a terminal event"),
-                        failure_phase="upstream",
+                    response = payload.get("response")
+                    nested_error = response.get("error") if is_json_mapping(response) else None
+                    error = _parse_error_envelope({"error": nested_error}).error
+                    yield format_sse_event(
+                        response_failed_event(
+                            error.code if error and error.code else "stream_incomplete",
+                            error.message
+                            if error and error.message
+                            else "Native upstream transport ended before a terminal event",
+                            error.type if error and error.type else "server_error",
+                            response_id=_response_id_from_event_payload(payload),
+                            error_param=error.param_state if error else None,
+                        )
                     )
+                    return
             raw_event_type = payload.get("type")
             if (
                 enforce_openai_sdk_contract

@@ -17,27 +17,17 @@ delivered before `responses_stream_terminal_delivery` recorded
 - Preserve the internal synthetic transport marker when a native stream has
   already become downstream-visible, and also when account attempts are
   exhausted before the first visible frame.
-- At the native HTTP Responses boundary, translate that marker (or an equivalent
-  exhausted transport exception) into exactly one `response.failed` event with
-  `error.code = "rate_limit_exceeded"` and a deterministic `Please try again in
-  <N>s.` hint. Put the canonical hint first so an upstream message cannot
-  override the delay parser.
-- Keep the original upstream code in account-health and request-log paths. The
-  retryable code is an egress-only native-client translation; it is not a quota
-  observation and does not change account selection.
+- Deliver one native `response.failed` with the original transport code and
+  message for marked exhaustion or an equivalent raised transport error.
+  Do not relabel it as quota exhaustion or invent a retry delay.
 - Keep an unmarked raw EOF on the existing native abort path, preserve local
   pre-dispatch refusals, and leave non-native Responses shaping unchanged.
-- Close the suspended stream-generator chain after a marked terminal so the
-  account lease and upstream transport are released instead of accumulating
-  until restart.
 
 ## Impact
 
 - Affected capability: `responses-api-compat`.
-- Affected code: native HTTP Responses retry/normalization and shared error
-  message construction.
+- Affected code: native HTTP Responses retry and normalization.
 - No new setting, migration, dependency, WebSocket relabel, or deployment
   topology change.
-- Regression coverage exercises the observed committed-stream shape, the
-  no-visible-attempt exhaustion shape, competing upstream retry hints, local
-  refusals, and non-native behavior.
+- Regression coverage exercises marked and raised transport failure, raw EOF,
+  local refusals, and non-native behavior.

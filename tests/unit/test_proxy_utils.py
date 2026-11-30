@@ -9927,45 +9927,42 @@ async def test_native_codex_stream_preserves_missing_terminal_without_synthesis(
 
 
 @pytest.mark.asyncio
-async def test_native_codex_stream_suppresses_marked_synthetic_transport_terminal() -> None:
+@pytest.mark.parametrize(
+    ("event_type", "code", "message"),
+    [
+        ("response.failed", "upstream_request_timeout", "Proxy request budget exhausted"),
+        ("response.incomplete", "stream_incomplete", "Upstream closed stream without completion"),
+    ],
+)
+async def test_native_codex_stream_emits_one_marked_transport_terminal(
+    event_type: str, code: str, message: str
+) -> None:
     async def synthetic_failure_stream() -> AsyncIterator[str]:
-        yield (
-            'data: {"type":"response.failed","_codex_lb_synthetic_transport_failure":true,'
-            '"response":{"status":"failed","error":{"code":"upstream_request_timeout",'
-            '"message":"Proxy request budget exhausted"}}}\n\n'
+        yield proxy_api.format_sse_event(
+            {
+                "type": event_type,
+                "_codex_lb_synthetic_transport_failure": True,
+                "response": {"id": "resp_transport", "error": {"code": code, "message": message}},
+            }
         )
         yield "data: [DONE]\n\n"
 
-    with pytest.raises(proxy_module.ProxyResponseError):
-        _ = [
-            event_block
-            async for event_block in proxy_api._normalize_public_responses_stream(
-                synthetic_failure_stream(),
-                enforce_openai_sdk_contract=False,
-                preserve_native_failure_lifecycle=True,
-            )
-        ]
-
-
-@pytest.mark.asyncio
-async def test_native_codex_stream_suppresses_marked_incomplete_terminal_as_eof() -> None:
-    async def synthetic_failure_stream() -> AsyncIterator[str]:
-        yield (
-            'data: {"type":"response.failed","_codex_lb_synthetic_transport_failure":true,'
-            '"response":{"status":"failed","error":{"code":"stream_incomplete",'
-            '"message":"Upstream closed stream without completion"}}}\n\n'
+    (block,) = [
+        block
+        async for block in proxy_api._normalize_public_responses_stream(
+            synthetic_failure_stream(),
+            enforce_openai_sdk_contract=False,
+            preserve_native_failure_lifecycle=True,
         )
-        yield "data: [DONE]\n\n"
-
-    with pytest.raises(proxy_module.ProxyResponseError):
-        _ = [
-            event_block
-            async for event_block in proxy_api._normalize_public_responses_stream(
-                synthetic_failure_stream(),
-                enforce_openai_sdk_contract=False,
-                preserve_native_failure_lifecycle=True,
-            )
-        ]
+    ]
+    assert not any(line.startswith("retry:") for line in block.splitlines())
+    event = cast(dict[str, Any], parse_sse_data_json(block))
+    assert event["type"] == "response.failed"
+    assert event["response"]["status"] == "failed"
+    assert "_codex_lb_synthetic_transport_failure" not in event
+    assert event["response"]["id"] == "resp_transport"
+    assert event["response"]["error"]["code"] == code
+    assert event["response"]["error"]["message"] == message
 
 
 @pytest.mark.asyncio
@@ -9991,26 +9988,33 @@ async def test_non_native_stream_emits_synthetic_transport_terminal_without_inte
 
 
 @pytest.mark.asyncio
-async def test_native_codex_stream_reraises_transport_failure_without_terminal_event() -> None:
+@pytest.mark.parametrize("retry_after", [None, 7.0])
+async def test_native_codex_stream_emits_original_raised_transport_error(retry_after: float | None) -> None:
     async def failed_stream() -> AsyncIterator[str]:
         raise proxy_module.ProxyResponseError(
             502,
             openai_error("upstream_request_timeout", "timed out"),
+            retry_after_seconds=retry_after,
         )
         yield ""  # pragma: no cover
 
-    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
-        _ = [
-            event
-            async for event in proxy_api._stream_response_error_events(
-                failed_stream(),
-                owns_reservation=False,
-                reservation=None,
-                preserve_native_failure_lifecycle=True,
-            )
-        ]
-
-    assert _proxy_error_code(exc_info.value) == "upstream_request_timeout"
+    (block,) = [
+        block
+        async for block in proxy_api._stream_response_error_events(
+            failed_stream(),
+            owns_reservation=False,
+            reservation=None,
+            preserve_native_failure_lifecycle=True,
+        )
+    ]
+    assert [line for line in block.splitlines() if line.startswith("retry:")] == (
+        [] if retry_after is None else ["retry: 7000"]
+    )
+    event = cast(dict[str, Any], parse_sse_data_json(block))
+    assert event["type"] == "response.failed"
+    assert "_codex_lb_synthetic_transport_failure" not in event
+    assert event["response"]["error"]["code"] == "upstream_request_timeout"
+    assert event["response"]["error"]["message"] == "timed out"
 
 
 @pytest.mark.asyncio
@@ -10081,39 +10085,27 @@ async def test_native_transport_failure_after_event_closes_the_upstream_stream(m
         ),
         preserve_native_failure_lifecycle=True,
     )
-    with pytest.raises(proxy_module.ProxyResponseError):
-        async for _event in chain:
-            pass
-
-    # The native give-up raises from the middle of the chain while the
-    # upstream generator is suspended at its yield. Its finally must run,
-    # and the account lease must be released.
+    events = [parse_sse_data_json(block) async for block in chain]
+    (terminal,) = [event for event in events if event is not None and event["type"] == "response.failed"]
+    response = cast(dict[str, Any], terminal["response"])
+    assert response["error"]["code"] == "upstream_request_timeout"
+    assert response["error"]["message"] == "Proxy request budget exhausted"
+    # The suspended source must still be closed when the terminal is delivered.
     assert opened
-    release_lease.assert_any_await(lease)
+    assert [call.args for call in release_lease.await_args_list].count((lease,)) == 1
     assert closed == opened
 
 
 @pytest.mark.asyncio
 async def test_native_codex_stream_surfaces_local_pre_dispatch_refusal_as_unmarked_terminal() -> None:
-    """A refusal the proxy raised before dispatch keeps its terminal event.
-
-    Regression for issue #2364: the denied-anchor fence reports the public code
-    ``stream_incomplete``, which is also how an upstream transport failure ends,
-    so without the provenance flag the native lifecycle aborted the committed
-    body and the client received nothing at all. The terminal must also stay
-    unmarked — ``_normalize_public_responses_stream`` turns a terminal marked as
-    a synthetic transport failure back into an abort for native clients.
-    """
-
-    def _refusal(*, local_pre_dispatch_refusal: bool) -> proxy_module.ProxyResponseError:
-        return proxy_module.ProxyResponseError(
-            502,
-            openai_error("stream_incomplete", "The previous response anchor was rejected upstream; retry the request."),
-            local_pre_dispatch_refusal=local_pre_dispatch_refusal,
-        )
+    """A local refusal preserves its public code and actionable message."""
 
     async def refused_stream() -> AsyncIterator[str]:
-        raise _refusal(local_pre_dispatch_refusal=True)
+        raise proxy_module.ProxyResponseError(
+            502,
+            openai_error("stream_incomplete", "The previous response anchor was rejected upstream; retry the request."),
+            local_pre_dispatch_refusal=True,
+        )
         yield ""  # pragma: no cover
 
     events = [
@@ -10137,25 +10129,6 @@ async def test_native_codex_stream_surfaces_local_pre_dispatch_refusal_as_unmark
     # client with the same dead end #2364 reported.
     assert error["message"] == "The previous response anchor was rejected upstream; retry the request."
     assert "_codex_lb_synthetic_transport_failure" not in events[0]
-
-    async def unflagged_stream() -> AsyncIterator[str]:
-        raise _refusal(local_pre_dispatch_refusal=False)
-        yield ""  # pragma: no cover
-
-    # The same error without the provenance flag still ends the native stream
-    # without a terminal: the flag is the whole of the new behaviour.
-    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
-        _ = [
-            event
-            async for event in proxy_api._stream_response_error_events(
-                unflagged_stream(),
-                owns_reservation=False,
-                reservation=None,
-                preserve_native_failure_lifecycle=True,
-            )
-        ]
-
-    assert _proxy_error_code(exc_info.value) == "stream_incomplete"
 
 
 def test_stream_startup_error_response_preserves_exact_retry_after_header() -> None:
@@ -20745,7 +20718,8 @@ async def test_stream_responses_post_yield_upstream_error_emits_terminal_failure
 
 
 @pytest.mark.asyncio
-async def test_stream_with_retry_finalizes_generated_terminal_failure_before_downstream_close(monkeypatch):
+@pytest.mark.parametrize("native", [False, True])
+async def test_stream_with_retry_finalizes_generated_terminal_failure_before_downstream_close(monkeypatch, native):
     settings = _make_proxy_settings()
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     account = _make_account("acc_retry_generated_terminal_close")
@@ -20789,7 +20763,7 @@ async def test_stream_with_retry_finalizes_generated_terminal_failure_before_dow
     payload = ResponsesRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True})
     stream = service._stream_with_retry(
         payload,
-        {"session_id": "sid-retry-generated-terminal-close"},
+        {"originator": "codex_exec"} if native else {"session_id": "sid-retry-generated-terminal-close"},
         codex_session_affinity=False,
         propagate_http_errors=False,
         openai_cache_affinity=False,
@@ -20797,13 +20771,18 @@ async def test_stream_with_retry_finalizes_generated_terminal_failure_before_dow
         api_key_reservation=reservation,
         suppress_text_done_events=False,
         request_transport="http",
-        upstream_stream_transport_override=None,
+        upstream_stream_transport_override="http" if native else None,
+        enforce_openai_sdk_contract=not native,
     )
 
     first_chunk = await anext(stream)
     terminal_chunk = await anext(stream)
     assert "response.created" in first_chunk
     assert "response.failed" in terminal_chunk
+    if native:
+        terminal = json.loads(terminal_chunk.split("data: ", 1)[1])
+        assert terminal[SYNTHETIC_TRANSPORT_FAILURE_MARKER] is True
+        assert terminal["response"]["error"]["code"] == "upstream_unavailable"
     await cast(Any, stream).aclose()
 
     assert await service.drain_persistence_tasks(timeout_seconds=1)

@@ -346,7 +346,7 @@ async def _pending_state(session: AsyncSession, account_id: str) -> tuple[bool, 
 # the ORDER BY exists purely to pin the plan.
 
 
-def _usage_history_batch(account_id: str, batch_size: int) -> Select[tuple[int]]:
+def _usage_history_batch(account_id: str, batch_size: int) -> Select[int]:
     return (
         select(UsageHistory.id)
         .where(UsageHistory.account_id >= account_id, UsageHistory.account_id <= account_id)
@@ -355,7 +355,7 @@ def _usage_history_batch(account_id: str, batch_size: int) -> Select[tuple[int]]
     )
 
 
-def _additional_usage_history_batch(account_id: str, batch_size: int) -> Select[tuple[int]]:
+def _additional_usage_history_batch(account_id: str, batch_size: int) -> Select[int]:
     return (
         select(AdditionalUsageHistory.id)
         .where(
@@ -372,7 +372,7 @@ def _additional_usage_history_batch(account_id: str, batch_size: int) -> Select[
     )
 
 
-def _request_logs_batch(account_id: str, batch_size: int) -> Select[tuple[int]]:
+def _request_logs_batch(account_id: str, batch_size: int) -> Select[int]:
     return (
         select(RequestLog.id)
         .where(RequestLog.account_id >= account_id, RequestLog.account_id <= account_id)
@@ -463,6 +463,19 @@ class AccountDeletionScheduler:
         if not self._task:
             return
         self._stop.set()
+        # Release the interval wait without depending on cancellation delivery.
+        # The loop only clears ``_wake`` AFTER passing the ``_stop`` gate, so a
+        # wake set here is sticky: whatever the loop is doing, its next wait
+        # returns at once and the loop exits on the gate instead of parking for
+        # another ``interval_seconds``. ``cancel()`` alone is not enough — a
+        # tick body can absorb it. The tick's own session teardown does: when
+        # its ``SELECT`` fails, ``get_background_session`` runs
+        # ``_safe_rollback`` on this frame, and that helper discards a
+        # ``CancelledError`` landing inside it (dropped outright by the bounded
+        # SQLite wait, re-raised into ``except BaseException: return`` on the
+        # unbounded one). A swallowed cancel would otherwise hold shutdown for
+        # the full interval, well past the drain budget.
+        self._wake.set()
         self._task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await self._task

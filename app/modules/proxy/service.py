@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Literal, Mapping, NoReturn, TypeVar, cast
+from typing import Any, Literal, Mapping, NoReturn, TypeVar, cast
 
 import aiohttp
 import anyio
@@ -444,6 +444,11 @@ from app.modules.proxy._service.response_create import (
     _inline_top_level_input_image_urls as _inline_top_level_input_image_urls,
 )
 from app.modules.proxy._service.response_create import (
+    _input_image_request_requires_http_upstream,  # noqa: F401
+    _responses_request_contains_input_image,  # noqa: F401
+    _responses_request_uses_image_generation,  # noqa: F401
+)
+from app.modules.proxy._service.response_create import (
     _input_part_is_image as _input_part_is_image,
 )
 from app.modules.proxy._service.response_create import (
@@ -478,12 +483,6 @@ from app.modules.proxy._service.response_create import (
 )
 from app.modules.proxy._service.response_create import (
     _response_output_item_done_tool_call as _response_output_item_done_tool_call,
-)
-from app.modules.proxy._service.response_create import (
-    _responses_request_contains_input_image as _responses_request_contains_input_image,
-)
-from app.modules.proxy._service.response_create import (
-    _responses_request_uses_image_generation as _responses_request_uses_image_generation,
 )
 from app.modules.proxy._service.response_create import (
     _safe_dump_slug as _safe_dump_slug,
@@ -1286,6 +1285,7 @@ class ProxyService(
         account_id: str | None = None,
         surface: str = "websocket",
         routing_tunables: RoutingTunables | None = None,
+        dashboard_settings: DashboardSettings | None = None,
     ) -> None:
         scheduler = self._scheduler
         timeout_seconds = _proxy_admission_wait_timeout_seconds()
@@ -1296,9 +1296,16 @@ class ProxyService(
         request_state.response_create_gate = response_create_gate
         request_state.response_create_gate_wait_started_at = self._clock.monotonic()
         if account_id is not None:
-            # One cached snapshot for this lease operation; a caller that already
-            # resolved the tunables for the same turn (bridge submit) passes them.
-            settings = await get_settings_cache().get()
+            # One cached snapshot for this lease operation. A caller that
+            # already resolved the row for the same turn passes it in, and then
+            # this helper awaits nothing here at all -- which the prewarm path
+            # needs: it admits its warm-up while holding the session's
+            # ``prewarm_lock``, and a cache refresh behind this read runs a DB
+            # query under a process-global lock, so one stalled refresh would
+            # suspend that critical section (issues #1971/#1972 wedged every
+            # keyed submit on exactly this pattern). Tunables resolved by the
+            # caller (bridge submit) still override the snapshot's.
+            settings = dashboard_settings if dashboard_settings is not None else await get_settings_cache().get()
             request_state.account_response_create_lease = await self._acquire_account_response_create_lease_or_overload(
                 account_id=account_id,
                 request_id=request_state.request_id,
@@ -1452,7 +1459,7 @@ class ProxyService(
         )
 
     @asynccontextmanager
-    async def _accounts_refresh_scope(self) -> AsyncIterator[AccountsRepositoryPort]:
+    async def _accounts_refresh_scope(self) -> AsyncGenerator[AccountsRepositoryPort]:
         # A self-contained repo prevents request cancellation from closing the
         # session under AuthManager's shielded refresh and stranding a connection.
         async with self._repo_factory() as repos:
@@ -2438,10 +2445,11 @@ def _should_failover_previsible_unary_proxy_error(exc: ProxyResponseError) -> bo
         return False
     error = _parse_openai_error(exc.payload)
     error_code = _normalize_error_code(error.code if error else None, error.type if error else None)
-    error_message = error.message if error else None
-    return error_code == "upstream_unavailable" and _should_retry_transient_stream_error(
-        "upstream_unavailable",
-        error_message,
+    # Typed transport provenance takes precedence over sanitized message text.
+    return error_code == "upstream_unavailable" and (
+        exc.retryable_same_contract
+        if exc.failure_detail == "transport_error"
+        else _should_retry_transient_stream_error("upstream_unavailable", error.message if error else None)
     )
 
 

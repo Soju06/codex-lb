@@ -23,7 +23,7 @@ revisionHistoryLimit: 3
 
 # @section Image parameters
 image:
-  # NOTE: Use fully qualified image names (e.g., docker.io/library/busybox:1.37)
+  # NOTE: Use fully qualified image names (e.g., docker.io/library/busybox:1.38)
   # for compatibility with cri-o runtimes that enforce short-name resolution policies.
   # @param image.registry Container image registry
   registry: ghcr.io
@@ -46,7 +46,7 @@ test:
     # @param test.image.repository Helm test pod image repository
     repository: library/busybox
     # @param test.image.tag Helm test pod image tag
-    tag: "1.37"
+    tag: "1.38"
     # @param test.image.digest Helm test pod image digest (overrides tag when set)
     digest: ""
     # @param test.image.pullPolicy Helm test pod image pull policy
@@ -483,11 +483,6 @@ dbInit:
 migration:
   # @param migration.enabled Run database migration Job on install/upgrade
   enabled: true
-  # @param migration.serviceSelectorMode Public Service selector mode during controller migration (auto keeps legacy during first upgrade/cutover and workload after cutover)
-  # DEPRECATED: part of the pre-1.13 Deployment -> StatefulSet migration shim (with the
-  # legacy-deployment-*-hook.yaml Jobs). Planned removal in the first minor release after
-  # 1.26; the Service will then always select the StatefulSet pods. See README "Upgrading".
-  serviceSelectorMode: auto
   # @param migration.backoffLimit Maximum retries before marking Job failed
   backoffLimit: 3
   # @param migration.activeDeadlineSeconds Maximum Job duration in seconds

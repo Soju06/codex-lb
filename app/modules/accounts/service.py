@@ -356,7 +356,7 @@ class AccountsService:
         reset_credit_baseline = (
             # Own session: a failed read must not abort the request transaction
             # (PostgreSQL), which the consume and the later reads still use.
-            await capture_reset_credit_baseline(BackgroundUsageRepository(), account_id) if self._usage_repo else {}
+            await capture_reset_credit_baseline(BackgroundUsageRepository(), account_id) if self._usage_repo else ()
         )
         upstream_response, account = await self._consume_usage_reset_credit(
             account, redeem_request_id=redeem_request_id

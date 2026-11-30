@@ -11,6 +11,10 @@ A confirmed credit reset with fresh available quota SHALL restore eligibility in
 - **WHEN** a live sample queued before the reset refresh is persisted afterward
 - **THEN** its observation timestamp SHALL retain its earlier ordering and SHALL NOT supersede newer reset usage
 - **AND** genuinely newer live usage SHALL remain authoritative
+- **AND** coalescing SHALL NOT suppress a newer observation using a fingerprint superseded by a committed snapshot
+#### Scenario: Successful usage retry after credential refresh
+- **WHEN** the first usage request is unauthorized and a later retry succeeds
+- **THEN** the stored observation timestamp SHALL be the start of the successful request, not the failed request
 #### Scenario: Ambiguous relative deadline
 - **WHEN** only a relative reset duration is supplied for the blocked window
 - **THEN** processing delay SHALL NOT be accepted as evidence that its absolute deadline moved

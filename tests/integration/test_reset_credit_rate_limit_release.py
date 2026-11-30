@@ -86,6 +86,7 @@ async def _blocked_account(
                 window="primary",
                 used_percent=100.0,
                 reset_at=old_deadline + window_reset_offset,
+                reset_at_is_absolute=True,
                 window_minutes=primary_minutes,
             )
         )
@@ -97,6 +98,7 @@ async def _blocked_account(
                     window=window,
                     used_percent=100.0,
                     reset_at=old_deadline,
+                    reset_at_is_absolute=True,
                     window_minutes=43_200,
                 )
             )
@@ -450,9 +452,7 @@ async def test_stale_row_from_an_older_fetch_does_not_make_the_block_ambiguous(a
         session.add(
             UsageHistory(
                 account_id=account_id,
-                recorded_at=datetime.fromtimestamp(account.blocked_at - 2 * 24 * 3600, timezone.utc).replace(
-                    tzinfo=None
-                ),
+                recorded_at=datetime.fromtimestamp(account.blocked_at + 27, timezone.utc).replace(tzinfo=None),
                 window="secondary",
                 used_percent=80.0,
                 reset_at=account.reset_at,
@@ -510,7 +510,7 @@ async def test_failed_baseline_read_still_redeems_but_keeps_account_rate_limited
             {"code": "reset", "windows_reset": 1, "credit": {"id": "credit-weekly", "status": "redeemed"}}
         )
 
-    real_latest = BackgroundUsageRepository.latest_entry_for_account
+    real_latest = BackgroundUsageRepository.latest_account_snapshot
     failures = {"left": 1}
 
     async def _latest_failing_once(self, *args, **kwargs):
@@ -519,7 +519,7 @@ async def test_failed_baseline_read_still_redeems_but_keeps_account_rate_limited
             raise OperationalError("SELECT usage_history", {}, Exception("database is locked"))
         return await real_latest(self, *args, **kwargs)
 
-    monkeypatch.setattr(BackgroundUsageRepository, "latest_entry_for_account", _latest_failing_once)
+    monkeypatch.setattr(BackgroundUsageRepository, "latest_account_snapshot", _latest_failing_once)
     if path == "service":
         from app.modules.accounts import service as accounts_service_module
 
@@ -729,6 +729,105 @@ async def test_relative_deadline_processing_delay_does_not_release_unrelated_429
     monkeypatch.setattr(updater, "fetch_usage", fetch_relative)
     # Only the derived deadline moves: simulate processing after network receipt.
     monkeypatch.setattr(updater, "_now_epoch", lambda: now + 60)
+    await _patch_dashboard_redeem(monkeypatch, code="reset", windows_reset=1)
+    await _prime_dashboard_credit(account_id)
+    response = await async_client.post(f"/api/accounts/{account_id}/rate-limit-reset-credits/consume")
+    assert response.status_code == 200, response.text
+    await _assert_rate_limited(account_id)
+
+
+@pytest.mark.parametrize("weekly_changed", [False, True])
+@pytest.mark.asyncio
+async def test_reset_matches_weekly_window_after_slot_moves(async_client, monkeypatch, weekly_changed: bool) -> None:
+    account_id = await _blocked_account(async_client, "window-slot-move")
+    async with SessionLocal() as session:
+        account = await session.get(Account, account_id)
+        assert account is not None and account.reset_at is not None
+        old_deadline = account.reset_at
+
+    async def fetch(**_kwargs):
+        return UsagePayload(
+            plan_type="pro",
+            rate_limit=RateLimitPayload(
+                primary_window=UsageWindow(used_percent=0, reset_at=old_deadline - 3600, limit_window_seconds=18_000),
+                secondary_window=UsageWindow(
+                    used_percent=0,
+                    reset_at=old_deadline + (3600 if weekly_changed else 0),
+                    limit_window_seconds=604_800,
+                ),
+            ),
+        )
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch)
+    await _patch_dashboard_redeem(monkeypatch, code="reset", windows_reset=1)
+    await _prime_dashboard_credit(account_id)
+    response = await async_client.post(f"/api/accounts/{account_id}/rate-limit-reset-credits/consume")
+    assert response.status_code == 200, response.text
+    if weekly_changed:
+        await _assert_active(account_id)
+    else:
+        await _assert_rate_limited(account_id)
+
+
+@pytest.mark.asyncio
+async def test_newer_exhausted_live_usage_blocks_older_reset_poll(async_client, monkeypatch) -> None:
+    from app.modules.usage.repository import UsageRepository, UsageWindowWrite
+
+    account_id = await _blocked_account(async_client, "newer-live-usage")
+    fetch_started = utcnow() - timedelta(seconds=2)
+
+    async def fetch(**_kwargs):
+        async with SessionLocal() as session:
+            await UsageRepository(session).add_account_snapshot(
+                account_id,
+                [UsageWindowWrite(window="primary", used_percent=100, window_minutes=10_080)],
+                recorded_at=fetch_started + timedelta(seconds=1),
+            )
+        return await _fresh_weekly_usage()
+
+    monkeypatch.setattr("app.modules.usage.updater.utcnow", lambda: fetch_started)
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch)
+    await _patch_dashboard_redeem(monkeypatch, code="reset", windows_reset=1)
+    await _prime_dashboard_credit(account_id)
+    response = await async_client.post(f"/api/accounts/{account_id}/rate-limit-reset-credits/consume")
+    assert response.status_code == 200, response.text
+    async with SessionLocal() as session:
+        latest = await UsageRepository(session).latest_entry_for_account(account_id, window="primary")
+        assert latest is not None and latest.used_percent == 100
+    await _assert_rate_limited(account_id)
+
+
+@pytest.mark.asyncio
+async def test_relative_baseline_cannot_prove_reset_of_blocked_window(async_client, monkeypatch) -> None:
+    from app.modules.usage.updater import UsageUpdater
+
+    account_id = await _blocked_account(async_client, "relative-baseline")
+    async with SessionLocal() as session:
+        account = await session.get(Account, account_id)
+        assert account is not None and account.reset_at is not None
+        deadline = account.reset_at
+
+    now = int(utcnow().replace(tzinfo=timezone.utc).timestamp())
+
+    async def fetch_relative(**_kwargs):
+        return UsagePayload(
+            plan_type="pro",
+            rate_limit=RateLimitPayload(
+                primary_window=UsageWindow(
+                    used_percent=1, reset_after_seconds=deadline - now, limit_window_seconds=604_800
+                )
+            ),
+        )
+
+    with monkeypatch.context() as clock:
+        clock.setattr("app.modules.usage.updater._now_epoch", lambda: now)
+        clock.setattr("app.modules.usage.updater.fetch_usage", fetch_relative)
+        assert await UsageUpdater(BackgroundUsageRepository()).force_refresh(account)
+
+    async def fetch_absolute(**_kwargs):
+        return await _fresh_weekly_usage(reset_at=deadline - 60)
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch_absolute)
     await _patch_dashboard_redeem(monkeypatch, code="reset", windows_reset=1)
     await _prime_dashboard_credit(account_id)
     response = await async_client.post(f"/api/accounts/{account_id}/rate-limit-reset-credits/consume")

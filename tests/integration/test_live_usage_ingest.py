@@ -936,3 +936,46 @@ async def test_queued_live_sample_retains_capture_order_after_reset_refresh(
     rows = await _usage_rows_for(account_id)
     exhausted_row = next(row for row in rows if row.used_percent == 100.0)
     assert exhausted_row.recorded_at == sampled_at
+
+
+@pytest.mark.parametrize("intervening_poll", [True, False])
+@pytest.mark.asyncio
+async def test_new_live_sample_survives_coalescing_after_delayed_write(monkeypatch, db_setup, intervening_poll) -> None:
+    from datetime import datetime, timedelta
+
+    from app.modules.usage.repository import UsageWindowWrite
+
+    del db_setup
+    account_id = "acc_live_coalescing_order"
+    base = datetime(2026, 11, 11, 12, 0, 0)
+    times = iter((base, base + timedelta(seconds=2)))
+    monkeypatch.setattr(live_ingest, "utcnow", lambda: next(times))
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(_make_account(account_id, "coalescing@example.com"))
+    ingestor = live_ingest.LiveUsageIngestor(queue_size=8, write_min_interval_seconds=5.0)
+    exhausted = LiveRateLimitSnapshot(
+        primary=LiveUsageWindow(100.0, 300, int(base.timestamp()) + 3600),
+        secondary=None,
+        credits_has=None,
+        credits_unlimited=None,
+        credits_balance=None,
+    )
+    try:
+        ingestor.publish(exhausted, account_id=account_id)
+        if intervening_poll:
+            async with SessionLocal() as session:
+                await UsageRepository(session).add_account_snapshot(
+                    account_id,
+                    [UsageWindowWrite(window="primary", used_percent=0.0, window_minutes=300)],
+                    recorded_at=base + timedelta(seconds=1),
+                )
+        await ingestor._ingest(ingestor._queue.get_nowait())
+        ingestor.publish(exhausted, account_id=account_id)
+        if not ingestor._queue.empty():
+            await ingestor._ingest(ingestor._queue.get_nowait())
+    finally:
+        await ingestor.stop()
+    async with SessionLocal() as session:
+        latest = await UsageRepository(session).latest_entry_for_account(account_id, window="primary")
+    assert latest is not None and latest.used_percent == 100
+    assert latest.recorded_at == base + timedelta(seconds=2 if intervening_poll else 0)

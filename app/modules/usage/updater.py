@@ -130,6 +130,7 @@ class AccountsRepositoryWithStatusComparePort(AccountsRepositoryPort, Protocol):
         expected_reset_at: int | None = None,
         expected_blocked_at: int | None = None,
         expected_refresh_token_encrypted: bytes | None = None,
+        expected_usage_snapshot: tuple[datetime, tuple[int, ...]] | None = None,
     ) -> bool: ...
 
 
@@ -142,7 +143,7 @@ class ResetCreditRedemption:
     """
 
     started_at: float
-    baseline_reset_at: Mapping[str, int | None]
+    baseline_reset_at: Collection[UsageHistory]
 
 
 @dataclass(frozen=True, slots=True)
@@ -616,9 +617,9 @@ class UsageUpdater:
     ) -> AccountRefreshResult:
         access_token = access_token_override or self._encryptor.decrypt(account.access_token_encrypted)
         payload: UsagePayload | None = None
-        fetch_started_at = utcnow()
         try:
             route = await _resolve_upstream_route_for_account(account, operation="usage_refresh")
+            fetch_started_at = utcnow()
             payload = await fetch_usage(
                 access_token=access_token,
                 account_id=usage_account_id,
@@ -651,6 +652,7 @@ class UsageUpdater:
             access_token = self._encryptor.decrypt(account.access_token_encrypted)
             try:
                 route = await _resolve_upstream_route_for_account(account, operation="usage_refresh")
+                fetch_started_at = utcnow()
                 payload = await fetch_usage(
                     access_token=access_token,
                     account_id=usage_account_id,
@@ -780,6 +782,7 @@ class UsageUpdater:
                     window="primary",
                     used_percent=float(primary.used_percent),
                     reset_at=_reset_at(primary.reset_at, primary.reset_after_seconds, now_epoch),
+                    reset_at_is_absolute=primary.reset_at is not None,
                     window_minutes=_window_minutes(primary.limit_window_seconds),
                     credits_has=credits_has,
                     credits_unlimited=credits_unlimited,
@@ -793,6 +796,7 @@ class UsageUpdater:
                     window="secondary",
                     used_percent=float(secondary.used_percent),
                     reset_at=_reset_at(secondary.reset_at, secondary.reset_after_seconds, now_epoch),
+                    reset_at_is_absolute=secondary.reset_at is not None,
                     window_minutes=_window_minutes(secondary.limit_window_seconds),
                 )
             )
@@ -803,6 +807,7 @@ class UsageUpdater:
                     window="monthly",
                     used_percent=float(monthly.used_percent),
                     reset_at=_reset_at(monthly.reset_at, monthly.reset_after_seconds, now_epoch),
+                    reset_at_is_absolute=monthly.reset_at is not None,
                     window_minutes=_window_minutes(monthly.limit_window_seconds),
                     credits_has=credits_has,
                     credits_unlimited=credits_unlimited,
@@ -813,13 +818,7 @@ class UsageUpdater:
         reset_credit_cleared_block = reset_credit_redemption is not None and _reset_credit_cleared_block(
             account,
             redemption=reset_credit_redemption,
-            # Relative deadlines include fetch/processing uncertainty and cannot
-            # prove that the specifically blocked window was reset.
-            fresh_reset_at={
-                slot: window.reset_at
-                for slot, window in (("primary", primary), ("secondary", secondary), ("monthly", monthly))
-                if window is not None
-            },
+            fresh_windows=tuple(window for window in (primary, secondary, monthly) if window is not None),
         )
         entries = await self._usage_repo.add_account_snapshot(
             account.id,
@@ -832,7 +831,9 @@ class UsageUpdater:
             primary=primary,
             secondary=secondary,
             monthly=monthly,
-            reset_credit_cleared_block=reset_credit_cleared_block,
+            reset_credit_snapshot=(fetch_started_at, tuple(entry.id for entry in entries if entry is not None))
+            if reset_credit_cleared_block and usage_written
+            else None,
         )
         return AccountRefreshResult(usage_written=usage_written)
 
@@ -920,10 +921,11 @@ class UsageUpdater:
         primary: UsageWindow | None,
         secondary: UsageWindow | None,
         monthly: UsageWindow | None = None,
-        reset_credit_cleared_block: bool = False,
+        reset_credit_snapshot: tuple[datetime, tuple[int, ...]] | None = None,
     ) -> None:
         if not self._auth_manager:
             return
+        expected_usage_snapshot = None
         if account.status == AccountStatus.RATE_LIMITED:
             if account.blocked_at is not None:
                 # An account marked RATE_LIMITED by an actual 429 always
@@ -944,8 +946,10 @@ class UsageUpdater:
                 cooldown_deadline = plausible_rate_limit_reset_at(account.reset_at, now=now) or (
                     float(account.blocked_at) + RATE_LIMITED_MIN_COOLDOWN_SECONDS
                 )
-                if now < cooldown_deadline and not reset_credit_cleared_block:
-                    return
+                if now < cooldown_deadline:
+                    if reset_credit_snapshot is None:
+                        return
+                    expected_usage_snapshot = reset_credit_snapshot
             long_window = monthly or secondary
             if primary is None and monthly is None:
                 return
@@ -990,6 +994,7 @@ class UsageUpdater:
             expected_deactivation_reason=account.deactivation_reason,
             expected_reset_at=account.reset_at,
             expected_blocked_at=account.blocked_at,
+            expected_usage_snapshot=expected_usage_snapshot,
         )
         if not updated:
             await self._sync_account_from_repo(account)
@@ -1410,44 +1415,22 @@ _MAIN_USAGE_WINDOWS = ("primary", "secondary", "monthly")
 _RESET_CREDIT_BLOCK_MATCH_TOLERANCE_SECONDS = 5
 
 
-async def capture_reset_credit_baseline(usage_repo: UsageRepositoryPort, account_id: str) -> dict[str, int | None]:
-    """Return each quota window's reset deadline from the newest usage fetch.
-
-    Called before the consume request is sent, so no refresh that might record
-    the post-reset deadline (on any replica, whatever its clock) can be read as
-    the baseline. Only rows from the newest fetch count: an older row left in
-    another slot (for example a secondary row from before upstream moved the
-    weekly window into the primary slot) can carry the same deadline and would
-    make the blocked window look ambiguous.
-
-    A failed read returns no baseline instead of blocking the redemption: with
-    no baseline window to bind to, the refresh keeps the cooldown.
-    """
-
+async def capture_reset_credit_baseline(
+    usage_repo: BackgroundUsageRepository, account_id: str
+) -> Collection[UsageHistory]:
+    """Read one committed snapshot before consuming the credit."""
     try:
-        rows = {
-            window: await usage_repo.latest_entry_for_account(account_id, window=window)
-            for window in _MAIN_USAGE_WINDOWS
-        }
+        return await usage_repo.latest_account_snapshot(account_id)
     except SQLAlchemyError:
         logger.warning("Reset credit baseline read failed account_id=%s", account_id, exc_info=True)
-        return {}
-    present = [row for row in rows.values() if row is not None]
-    if not present:
-        return {}
-    newest = max(row.recorded_at for row in present)
-    return {
-        window: row.reset_at
-        for window, row in rows.items()
-        if row is not None and (newest - row.recorded_at).total_seconds() <= usage_core.SIBLING_FETCH_MARGIN_SECONDS
-    }
+        return ()
 
 
 def _reset_credit_cleared_block(
     account: Account,
     *,
     redemption: ResetCreditRedemption,
-    fresh_reset_at: dict[str, int | None],
+    fresh_windows: Collection[UsageWindow],
 ) -> bool:
     """Return whether a confirmed reset credit reset the window this 429 came from.
 
@@ -1473,15 +1456,21 @@ def _reset_credit_cleared_block(
         return False
     tolerance = _RESET_CREDIT_BLOCK_MATCH_TOLERANCE_SECONDS
     matching = [
-        (window, baseline)
-        for window, baseline in redemption.baseline_reset_at.items()
-        if baseline is not None and abs(baseline - account.reset_at) <= tolerance
+        row
+        for row in redemption.baseline_reset_at
+        if row.reset_at is not None and abs(row.reset_at - account.reset_at) <= tolerance
     ]
     if len(matching) != 1:
         return False
-    window, baseline = matching[0]
-    fresh = fresh_reset_at.get(window)
-    return fresh is not None and abs(fresh - baseline) > tolerance
+    baseline = matching[0]
+    duration = baseline.window_minutes
+    if baseline.reset_at_is_absolute is not True or baseline.reset_at is None or not duration:
+        return False
+    if sum(row.window_minutes == duration for row in redemption.baseline_reset_at) != 1:
+        return False
+    # The same weekly window may move between the primary and secondary slots.
+    fresh = [window for window in fresh_windows if _window_minutes(window.limit_window_seconds) == duration]
+    return len(fresh) == 1 and fresh[0].reset_at is not None and abs(fresh[0].reset_at - baseline.reset_at) > tolerance
 
 
 def _quota_recovery_should_bypass_freshness(account: Account, *, latest: UsageHistory | None) -> bool:

@@ -56,7 +56,6 @@ async def test_postgresql_settlement_lookups_compile_for_no_key_update(
         account_id="acc_stale",
         chatgpt_account_id="workspace-current",
         windows=[UsageWindowWrite(window="primary", used_percent=25.0)],
-        should_skip=lambda _account_id: False,
     )
 
     assert resolved == "acc_current"

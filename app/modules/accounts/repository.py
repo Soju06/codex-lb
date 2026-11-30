@@ -788,8 +788,25 @@ class AccountsRepository:
         expected_reset_at: int | None = None,
         expected_blocked_at: int | None | object = _UNSET,
         expected_refresh_token_encrypted: bytes | None = None,
+        expected_usage_snapshot: tuple[datetime, tuple[int, ...]] | None = None,
     ) -> bool:
         async with sqlite_writer_section():
+            if expected_usage_snapshot is not None:
+                # Fence usage inserts before taking a fresh read of history.
+                # A status-only update on PostgreSQL does not block FK key-share locks.
+                if self._session.get_bind().dialect.name == "postgresql":
+                    await self._session.execute(select(Account.id).where(Account.id == account_id).with_for_update())
+                else:
+                    await self._session.execute(text("BEGIN IMMEDIATE"))
+                observed_at, row_ids = expected_usage_snapshot
+                latest_ids = await self._session.scalars(
+                    select(UsageHistory.id).where(
+                        UsageHistory.account_id == account_id, UsageHistory.recorded_at >= observed_at
+                    )
+                )
+                if set(latest_ids) != set(row_ids):
+                    await self._session.commit()
+                    return False
             values: dict[str, object | None] = {
                 "status": status,
                 "deactivation_reason": deactivation_reason,

@@ -2,7 +2,7 @@
 
 ### Requirement: Confirmed reset-credit refresh may release the quota block it reset
 
-Only a reply with `code="reset"` and `windows_reset > 0` permits bypassing a `RATE_LIMITED` cooldown. The refresh MUST use the pre-consume start time and newest pre-consume snapshot. The whole second of `blocked_at` MUST precede the start. `reset_at` MUST match exactly one baseline window within 5 s, and its fresh absolute reset MUST differ by more than 5 s. Otherwise keep the cooldown. Existing quota checks, `QUOTA_EXCEEDED` recovery, and ordinary refresh MUST stay unchanged.
+Only `code="reset"` with `windows_reset > 0` permits bypassing a `RATE_LIMITED` cooldown. `blocked_at`'s whole second MUST precede consume start. The newest committed pre-consume snapshot MUST bind `reset_at` within 5 s to one upstream absolute deadline. The same unambiguous duration MUST have a fresh absolute deadline changed by more than 5 s. The recovery snapshot MUST still be newest at release. Ordinary refresh, quota checks, and `QUOTA_EXCEEDED` recovery MUST stay unchanged.
 
 #### Scenario: Confirmed reset credit releases a rate-limited account with available weekly quota
 
@@ -65,3 +65,18 @@ Only a reply with `code="reset"` and `windows_reset > 0` permits bypassing a `RA
 - **WHEN** upstream confirms a reset whose window is bound to the block
 - **AND** the forced usage refresh still reports the primary quota at 100 percent
 - **THEN** the account remains `RATE_LIMITED`
+
+#### Scenario: A quota window changes slots
+
+- **WHEN** a fresh usage response moves the blocked weekly window from primary to secondary
+- **THEN** only a change to that weekly deadline proves the reset, regardless of the new primary deadline
+
+#### Scenario: The baseline deadline was synthesized or its source is unknown
+
+- **WHEN** a retained baseline `reset_at` is relative-derived or lacks upstream absolute provenance
+- **THEN** it does not authorize a cooldown bypass
+
+#### Scenario: Newer usage supersedes the reset refresh
+
+- **WHEN** a newer usage observation commits before the reset credit would clear the persisted hold
+- **THEN** the older refresh does not clear the hold

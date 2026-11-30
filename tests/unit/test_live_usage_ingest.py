@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from typing import Any
 
 import pytest
@@ -142,33 +141,6 @@ def test_live_hub_is_inert_until_registered() -> None:
 
     assert len(captured) == 1
     assert captured[0][1] == "acc-1"
-
-
-@pytest.mark.asyncio
-async def test_ingestor_throttles_identical_snapshots(monkeypatch: pytest.MonkeyPatch) -> None:
-    ingestor = live_ingest.LiveUsageIngestor(queue_size=8, write_min_interval_seconds=60.0)
-    writes: list[tuple[str, LiveRateLimitSnapshot]] = []
-
-    async def fake_ingest(item: live_ingest._QueuedSnapshot) -> None:
-        assert item.account_id is not None
-        writes.append((item.account_id, item.snapshot))
-        ingestor._last_write[item.account_id] = (live_ingest._fingerprint(item.snapshot), time.monotonic())
-
-    monkeypatch.setattr(ingestor, "_ingest", fake_ingest)
-    ingestor.start()
-    try:
-        ingestor.publish(_snapshot(), account_id="acc-throttle")
-        await asyncio.sleep(0.05)
-        # Identical snapshot inside the interval is coalesced.
-        ingestor.publish(_snapshot(), account_id="acc-throttle")
-        await asyncio.sleep(0.05)
-        # A changed snapshot writes promptly despite the interval.
-        ingestor.publish(_snapshot(primary_used=90.0), account_id="acc-throttle")
-        await asyncio.sleep(0.05)
-    finally:
-        await ingestor.stop()
-
-    assert [snap.primary.used_percent for _, snap in writes if snap.primary is not None] == [25.0, 90.0]
 
 
 @pytest.mark.asyncio

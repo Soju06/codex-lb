@@ -109,7 +109,7 @@ class LiveUsageIngestor:
     ) -> None:
         self._queue: asyncio.Queue[_QueuedSnapshot] = asyncio.Queue(maxsize=max(1, queue_size))
         self._write_min_interval_seconds = write_min_interval_seconds
-        self._last_write: dict[str, tuple[tuple[object, ...], float]] = {}
+        self._last_write: dict[str, tuple[tuple[object, ...], float, datetime]] = {}
         self._consumer: asyncio.Task[None] | None = None
         self._dropped = 0
         self._last_cache_invalidation = 0.0
@@ -126,8 +126,6 @@ class LiveUsageIngestor:
         item = _QueuedSnapshot(
             account_id=account_id, chatgpt_account_id=chatgpt_account_id, snapshot=snapshot, recorded_at=utcnow()
         )
-        if account_id is not None and self._should_skip(account_id, snapshot):
-            return
         try:
             self._queue.put_nowait(item)
         except asyncio.QueueFull:
@@ -165,14 +163,14 @@ class LiveUsageIngestor:
                 except asyncio.CancelledError:
                     pass
 
-    def _should_skip(self, account_id: str, snapshot: LiveRateLimitSnapshot) -> bool:
+    def _coalesce_since(self, account_id: str, snapshot: LiveRateLimitSnapshot) -> datetime | None:
         last = self._last_write.get(account_id)
         if last is None:
-            return False
-        fingerprint, written_at = last
-        if fingerprint != _fingerprint(snapshot):
-            return False
-        return time.monotonic() - written_at < self._write_min_interval_seconds
+            return None
+        fingerprint, written_at, observed_at = last
+        if fingerprint != _fingerprint(snapshot) or time.monotonic() - written_at >= self._write_min_interval_seconds:
+            return None
+        return observed_at
 
     async def _run(self) -> None:
         while True:
@@ -210,6 +208,7 @@ class LiveUsageIngestor:
                     window="primary",
                     used_percent=float(primary.used_percent),
                     reset_at=primary.reset_at,
+                    reset_at_is_absolute=primary.reset_at is not None,
                     window_minutes=primary.window_minutes,
                     credits_has=snapshot.credits_has,
                     credits_unlimited=snapshot.credits_unlimited,
@@ -225,6 +224,7 @@ class LiveUsageIngestor:
                     window="secondary",
                     used_percent=float(secondary.used_percent),
                     reset_at=secondary.reset_at,
+                    reset_at_is_absolute=secondary.reset_at is not None,
                     window_minutes=secondary.window_minutes,
                     credits_has=snapshot.credits_has if secondary_carries_credits else None,
                     credits_unlimited=snapshot.credits_unlimited if secondary_carries_credits else None,
@@ -237,6 +237,7 @@ class LiveUsageIngestor:
                     window="monthly",
                     used_percent=float(monthly.used_percent),
                     reset_at=monthly.reset_at,
+                    reset_at_is_absolute=monthly.reset_at is not None,
                     window_minutes=monthly.window_minutes,
                     credits_has=snapshot.credits_has,
                     credits_unlimited=snapshot.credits_unlimited,
@@ -250,11 +251,11 @@ class LiveUsageIngestor:
                 chatgpt_account_id=item.chatgpt_account_id,
                 windows=windows,
                 recorded_at=item.recorded_at,
-                should_skip=lambda resolved: self._should_skip(resolved, snapshot),
+                coalesce_since=lambda resolved: self._coalesce_since(resolved, snapshot),
             )
         if account_id is None:
             return
-        self._last_write[account_id] = (_fingerprint(snapshot), time.monotonic())
+        self._last_write[account_id] = (_fingerprint(snapshot), time.monotonic(), item.recorded_at)
         await self._invalidate_caches_throttled()
 
     async def _invalidate_caches_throttled(self) -> None:

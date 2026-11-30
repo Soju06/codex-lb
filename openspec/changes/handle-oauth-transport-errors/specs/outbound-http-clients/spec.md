@@ -1,12 +1,24 @@
 ## ADDED Requirements
 
-### Requirement: Direct-egress OAuth transport failures surface as a sanitized OAuthError
+### Requirement: Direct-egress OAuth transport failures surface as OAuthError
 
-The OAuth client SHALL translate an outbound transport failure raised while performing a direct-egress authorization-code exchange, device-code request, or device-token poll into `OAuthError` with the existing `transport_error` code. A transport failure is an `aiohttp.ClientError` (connector, proxy, TLS, or response-read failure) or an `asyncio.TimeoutError` raised around that request; it MUST NOT escape the OAuth client as an unhandled exception, and the client MUST NOT catch anything broader except that.
+The OAuth client SHALL translate an `aiohttp.ClientError` (connector, proxy, TLS, or response-read failure) or an `asyncio.TimeoutError` raised during a direct-egress authorization-code exchange, device-code request, or device-token poll into `OAuthError` with the existing `transport_error` code. Such a failure MUST NOT escape the OAuth client as an unhandled exception, and the client MUST NOT catch broader exception types.
 
-The translated error MUST carry a fixed, actionable, credential-free message telling the operator the auth server could not be reached and that network or proxy egress is the thing to check. Neither the error message nor the log record for that failure MAY include text taken from the transport exception, because an `aiohttp` transport message can embed the request URL and any proxy credentials it carries; the client SHALL log the exception class instead.
+#### Scenario: Timeout during the device-token poll
 
-HTTP status failures, invalid or missing payload fields, the `device_auth_unavailable` 404 signal, and the `authorization_pending` / `slow_down` pending signals MUST retain their existing handling and error codes.
+- **GIVEN** a direct-egress device-token poll whose `POST` raises `asyncio.TimeoutError`
+- **WHEN** the poll is attempted
+- **THEN** it raises `OAuthError` with code `transport_error` instead of letting the timeout escape
+
+#### Scenario: Routed and direct egress share one error contract
+
+- **GIVEN** the same transport failure occurring on the routed egress path
+- **WHEN** the routed exchange fails
+- **THEN** it still raises `OAuthError` with the same `transport_error` code through the existing `_codex_post` translation
+
+### Requirement: OAuth transport errors carry a fixed credential-free message
+
+The translated `transport_error` SHALL carry a fixed message telling the operator the auth server could not be reached and to check network or proxy egress. Neither that message nor the log record for the failure MAY include text from the transport exception, which can embed the request URL and proxy credentials; the client SHALL log the exception class instead.
 
 #### Scenario: Unreachable auth host during the token exchange
 
@@ -15,15 +27,12 @@ HTTP status failures, invalid or missing payload fields, the `device_auth_unavai
 - **THEN** it raises `OAuthError` with code `transport_error` and the fixed reachability message
 - **AND** the raised error and the emitted log record contain no URL, host, proxy credential, authorization code, or code verifier from the request
 
-#### Scenario: Timeout during the device-token poll
+### Requirement: Non-transport OAuth failures keep their existing handling
 
-- **GIVEN** a direct-egress device-token poll whose `POST` raises `asyncio.TimeoutError`
+HTTP status failures, invalid or missing payload fields, the `device_auth_unavailable` 404 signal, and the `authorization_pending` / `slow_down` pending signals MUST keep their existing handling and error codes.
+
+#### Scenario: Pending device-token poll is not treated as a transport failure
+
+- **GIVEN** a direct-egress device-token poll that receives the `authorization_pending` signal
 - **WHEN** the poll is attempted
-- **THEN** it raises `OAuthError` with code `transport_error` instead of letting the timeout escape
-- **AND** the HTTP-status, payload-validation, and pending-device behavior of the poll is unchanged
-
-#### Scenario: Routed and direct egress share one error contract
-
-- **GIVEN** the same transport failure occurring on the routed egress path
-- **WHEN** the routed exchange fails
-- **THEN** it still raises `OAuthError` with the same `transport_error` code through the existing `_codex_post` translation
+- **THEN** it reports the pending state as before, not `transport_error`

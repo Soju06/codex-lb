@@ -1,10 +1,8 @@
 ## ADDED Requirements
 
-### Requirement: OAuth account-add reachability failures finalize without leaking handshake credentials
+### Requirement: OAuth account-add reachability failures finalize the flow as an error
 
-When an outbound transport failure prevents the auth server from being reached, both account-add flows SHALL finalize with a usable error instead of an unhandled server error, and neither the response nor the log MAY contain the authorization code, the `state` token, the PKCE verifier, tokens, or proxy credentials.
-
-For a browser callback, the loopback callback handler MUST finalize the flow as `error` with the sanitized message — writing it durably so `/api/oauth/status` reports `error` and the dashboard stops polling — and MUST answer the callback with the OAuth error page rather than a generic server error response. For a device flow, a failure to obtain the device code MUST answer `POST /api/oauth/start` with the repo's dashboard error envelope and a non-500 status, and a failure during device-token polling MUST record the terminal `error` status rather than leaving the flow `pending`.
+When an outbound transport failure prevents the auth server from being reached during account add, the flow SHALL finalize with a usable error instead of an unhandled server error. A browser callback MUST answer with the OAuth error page and durably record `error`, so `/api/oauth/status` reports it and the dashboard stops polling. Device start MUST answer with the dashboard error envelope and a non-500 status, and device-token polling MUST record `error` instead of leaving the flow `pending`.
 
 #### Scenario: Browser callback cannot reach the auth server
 
@@ -12,7 +10,6 @@ For a browser callback, the loopback callback handler MUST finalize the flow as 
 - **WHEN** the token exchange cannot reach the auth server
 - **THEN** the callback response is the OAuth error page (not an unhandled server error)
 - **AND** the flow status becomes `error` with the reachability message, so status polling reports the error and stops
-- **AND** neither the authorization code nor the state token appears in the response body or in the logs
 
 #### Scenario: Device start cannot reach the auth server
 
@@ -27,3 +24,14 @@ For a browser callback, the loopback callback handler MUST finalize the flow as 
 - **WHEN** the poll cannot reach the auth server
 - **THEN** the flow is finalized as `error` with the sanitized message
 - **AND** the poll task does not die with an unretrieved exception
+
+### Requirement: OAuth reachability failures do not leak handshake credentials
+
+The response, the stored flow error, and the log for an OAuth reachability failure MUST NOT contain the authorization code, the `state` token, the PKCE verifier, tokens, or proxy credentials.
+
+#### Scenario: Transport error text carries the request URL and proxy credentials
+
+- **GIVEN** a pending browser OAuth flow and a callback carrying a `code` and `state`
+- **AND** a token exchange that fails with a transport error whose message holds the request URL and a `user:password@` proxy URL
+- **WHEN** the callback is handled
+- **THEN** none of the code, state, PKCE verifier, proxy credentials, or URLs appear in the callback page, the status payload, the stored flow error, or the logs

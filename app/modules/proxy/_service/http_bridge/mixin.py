@@ -2201,9 +2201,8 @@ class _HTTPBridgeMixin(
                     complete_failed_handoff()
                     raise ProxyResponseError(status_code, error_payload)
                 try:
-                    should_retry_selection = (
-                        required_preferred_account_id is not None or not prefer_same_account
-                    ) and await _sleep_for_account_selection_recovery(
+                    may_wait = required_preferred_account_id is not None or not prefer_same_account
+                    should_retry_selection = may_wait and await _sleep_for_account_selection_recovery(
                         selection,
                         request_id=request_state.request_log_id or request_state.request_id,
                         kind="http_bridge",

@@ -3734,7 +3734,12 @@ class _HTTPBridgeRequestSubmitMixin:
                     return False
                 request_state = candidate
                 if candidate.operation_id is not None:
-                    operation = await self._durable_bridge.get_operation(operation_id=candidate.operation_id)
+                    try:
+                        operation = await self._durable_bridge.get_operation(operation_id=candidate.operation_id)
+                    except Exception:
+                        # Local lookup failure is not evidence against the upstream account.
+                        logger.warning("HTTP bridge durable replay lookup failed", exc_info=True)
+                        return False
                     if operation is None or operation.state != "submitted":
                         return False
             retried = await self._retry_http_bridge_precreated_request_admitted(
@@ -3797,9 +3802,12 @@ class _HTTPBridgeRequestSubmitMixin:
         )
 
         def request_is_retryable(request_state: _WebSocketRequestState) -> bool:
+            # Reader recovery and downstream idle recovery share one replay.
+            # Leave independent terminal recovery on its existing gate.
+            if (zero_event_replay or restart_reader) and request_state.replay_count != 0:
+                return False
             if zero_event_replay and (
-                request_state.replay_count != 0
-                or request_state.response_event_count != 0
+                request_state.response_event_count != 0
                 or request_state.upstream_model_output_seen
                 or request_state.deferred_reasoning_downstream_texts
                 or request_state.pending_function_call_ids

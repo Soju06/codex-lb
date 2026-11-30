@@ -10212,9 +10212,7 @@ existing terminal fail-closed response.
 
 ### Requirement: HTTP bridge accepted replays keep a hard-capable Codex session owner eligible
 
-When the HTTP responses session bridge replays an accepted, output-free native Codex turn within its single response lifecycle (the `replay_downstream_response_id` capture of the accepted output-free capacity replay) on a hard bridge session key (`session_header`, `thread_header`, or `turn_state_header`), and the session affinity the reconnect selects with may resolve a hard `CODEX_SESSION` owner the request state does not carry -- a `CODEX_SESSION` affinity (bare session header or turn state) or any affinity that consults a raw legacy compatibility row (`legacy_selection_key`) -- the bridge MUST NOT exclude the account that accepted the turn from the replacement selection. The replay MUST reconnect through selection without that exclusion, so a resolved hard row resolves to the same owner again and the request is re-sent to it, and the reconnect MUST NOT wait on `hard_affinity_saturated` for the owner the replay itself excluded. The replacement reconnect MUST otherwise follow the established fresh hard-request path: the owner's account-scoped response-create lease is released and re-acquired for the selected account, no owner pin is installed, and the retry does not require a same-account reconnect, so a soft namespaced row may still move the replay through selection when the owner is unavailable. When that selection returns a different account, the replacement handshake MUST carry no turn state learned on the owner's socket (the modified requirement "Cross-account bridge retries clear turn-state" below applies to this unexcluded move as well).
-
-The created-only (pre-created) bridge replay after a capacity terminal MUST keep excluding the silent account exactly as before (a pre-created transport close follows the zero-event requirement below instead); a soft bridge session key MUST keep excluding the failing account so the accepted replay moves to another account; a model-fallback replay MUST keep excluding the rejecting account; and a hard session key whose affinity cannot resolve a hard owner MUST keep the exclusion. The predicate deciding whether an affinity may resolve a hard owner MUST be shared with the direct WebSocket surface.
+For accepted output-free capacity replay on a hard HTTP bridge key whose affinity can resolve a hard owner, the bridge MUST keep the accepting account eligible and use normal fresh hard-request selection. For pre-created capacity replay, soft keys, model fallback, and hard keys that cannot resolve a hard owner, it MUST keep the failing-account exclusion. Pre-created transport closes follow the zero-event requirement. Direct WebSocket and bridge MUST share the hard-owner affinity predicate.
 
 #### Scenario: Bridge bare-session accepted failure is re-sent to its hard sticky owner
 
@@ -10225,6 +10223,15 @@ The created-only (pre-created) bridge replay after a capacity terminal MUST keep
 - **THEN** the replacement selection is performed with no excluded account and resolves the raw row to the same owner
 - **AND** the request is re-sent once to that owner on a fresh socket and never to the other account
 - **AND** the client observes exactly one `response.created` and a `response.completed` carrying that id, never a `hard_affinity_saturated` selection failure or a synthetic `stream_incomplete`
+- **AND** the reconnect MUST re-acquire the account-scoped response-create lease through normal selection without setting an owner pin or waiting for saturation on a self-excluded owner
+
+#### Scenario: Accepted capacity replay follows fresh hard-request selection
+
+- **GIVEN** an accepted output-free Codex turn is eligible to replay within its single response lifecycle on a hard `session_header`, `thread_header`, or `turn_state_header` key
+- **AND** its affinity is `CODEX_SESSION` or consults a raw `legacy_selection_key` row
+- **WHEN** fresh hard-request selection returns a different account (for example, a soft namespaced owner is unavailable)
+- **THEN** the bridge MUST NOT require the accepting account and MUST NOT send the prior socket’s turn state in the replacement handshake
+
 
 #### Scenario: Created-only capacity and soft-key bridge replays keep excluding the failing account
 
@@ -10934,3 +10941,15 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 - **GIVEN** account A's socket closed with zero events and reconnect selected account B
 - **WHEN** the request deadline expires before the resend to B
 - **THEN** the failure MUST be attributed to A, and B's health and account-timeout counters MUST NOT change
+
+#### Scenario: One replay budget spans reader dispatch and downstream idle recovery
+- **GIVEN** a zero-event request has consumed its one permitted replay and its replacement socket closes cleanly
+- **WHEN** the reader's clean-close dispatch and the downstream idle-recovery caller each decide whether the request may be sent again
+- **THEN** the consumed replay budget follows the request across both callers
+- **AND** neither caller can authorize a further send, so no third `response.create` occurs
+
+#### Scenario: Failed durable lookup refuses replay and preserves clean-close settlement
+- **GIVEN** a pre-created bridge socket closes cleanly before any response event
+- **WHEN** the durable operation lookup fails while that clean close is handled
+- **THEN** the bridge refuses the replay
+- **AND** settlement keeps the original clean-close classification and applies no account penalty

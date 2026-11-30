@@ -27,6 +27,7 @@ import app.modules.proxy.service as proxy_module
 from app.core.clients.proxy import ProxyResponseError
 from app.core.clients.proxy_websocket import UpstreamWebSocketMessage as _FakeUpstreamMessage
 from app.core.clients.proxy_websocket import UpstreamWebSocketTransportError
+from app.core.clock import RealScheduler
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import Settings
 from app.core.errors import openai_error
@@ -19179,6 +19180,116 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
         assert len(first.sent_text) == (2 if case == "anchor" else 1)
         assert len(second.sent_text) == (1 if case == "second" else 0)
     assert all(account_id not in excluded for excluded in exclusions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["idle-race", "lookup-error"])
+async def test_http_bridge_durable_clean_close_replay(async_client, app_instance, monkeypatch, case):
+    instance_id = socket.gethostname()
+    _install_bridge_settings_with_limits(monkeypatch, enabled=True, instance_id=instance_id)
+    account_id = await _import_account(async_client, "durable-clean-close", "durable-close@example.com")
+    account = await _get_account(account_id)
+    service = get_proxy_service_for_app(app_instance)
+    operation_id = "durable-clean-close-operation"
+    lookup_suspended = asyncio.Event()
+    idle_checked = asyncio.Event()
+    idle_results: list[bool] = []
+
+    class DurablePrecreatedClose(_PrecreatedCloseUpstreamWebSocket):
+        async def send_text(self, text):
+            # Seed a submitted durable operation without introducing a continuity anchor.
+            session = next(iter(service._http_bridge_sessions.values()))
+            assert session.durable_session_id is not None and session.durable_owner_epoch is not None
+            operation = await service._durable_bridge.record_operation(
+                operation_id=operation_id,
+                session_id=session.durable_session_id,
+                owner_epoch=session.durable_owner_epoch,
+                instance_id=instance_id,
+                request_fingerprint=operation_id,
+                account_id=account_id,
+                model="gpt-5.1",
+                parent_response_id=None,
+            )
+            assert operation is not None and operation.state == "submitted"
+            session.pending_requests[0].operation_id = operation_id
+            await super().send_text(text)
+
+    first = DurablePrecreatedClose(close_code=1000)
+    second = _PrecreatedCloseUpstreamWebSocket(close_code=1000)
+    third = _FakeBridgeUpstreamWebSocket()
+    connects, _ = _install_two_account_bridge_failover(
+        monkeypatch, first_account=account, second_account=account, upstreams=[first, second, third]
+    )
+    get_operation = service._durable_bridge.get_operation
+
+    async def lookup(*, operation_id):
+        if case == "lookup-error" and not lookup_suspended.is_set():
+            lookup_suspended.set()
+            raise RuntimeError("local durable lookup failed")
+        if case == "idle-race" and second.sent_text and not lookup_suspended.is_set():
+            lookup_suspended.set()
+            await _wait_for_event(idle_checked)
+        return await get_operation(operation_id=operation_id)
+
+    monkeypatch.setattr(service._durable_bridge, "get_operation", lookup)
+    settle = AsyncMock(wraps=service._fail_http_bridge_reader_and_maybe_retire)
+    monkeypatch.setattr(service, "_fail_http_bridge_reader_and_maybe_retire", settle)
+
+    if case == "idle-race":
+        retry = service._retry_http_bridge_precreated_request
+
+        async def observe_idle_retry(session, **kwargs):
+            if not kwargs.get("restart_reader"):
+                return await retry(session, **kwargs)
+            assert lookup_suspended.is_set() and not idle_checked.is_set()
+            assert session.last_upstream_close_code == 1000
+            try:
+                retried = await retry(session, **kwargs)
+                idle_results.append(retried)
+                return retried
+            finally:
+                idle_checked.set()
+
+        async def wait_for_idle(awaitable, timeout):
+            if not idle_checked.is_set() and getattr(awaitable, "cr_code", None) is asyncio.Queue.get.__code__:
+                awaitable.close()
+                await _wait_for_event(lookup_suspended)
+                raise TimeoutError
+            return await asyncio.wait_for(awaitable, timeout)
+
+        scheduler = RealScheduler()
+        monkeypatch.setattr(scheduler, "wait_for", wait_for_idle)
+        monkeypatch.setattr(http_bridge_streaming_module, "scheduler_for", lambda _: scheduler)
+        monkeypatch.setattr(
+            http_bridge_streaming_module, "_http_bridge_eventless_max_keepalive_count", lambda *a, **k: 1
+        )
+        monkeypatch.setattr(service, "_http_bridge_clean_close_retry_max_count", lambda: 1)
+        monkeypatch.setattr(service, "_http_bridge_clean_close_retry_jitter_seconds", lambda: 0.0)
+        monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", observe_idle_retry)
+
+    events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.1", "instructions": "Return OK", "input": "hello", "stream": True},
+        headers={"x-codex-session-id": "durable-clean-close"},
+    )
+    assert lookup_suspended.is_set()
+    assert len(first.sent_text) == 1
+    assert third.sent_text == []
+    assert events[-1]["type"] == "response.failed"
+    if case == "idle-race":
+        assert idle_results == [False]
+        assert len(connects) == 2
+        assert len(second.sent_text) == 1
+    else:
+        assert len(connects) == 1
+        assert second.sent_text == []
+        assert events[-1]["response"]["error"]["code"] == "stream_incomplete"
+        settle.assert_awaited_once()
+        assert settle.await_args is not None
+        assert settle.await_args.kwargs["upstream_close_code"] == 1000
+        assert settle.await_args.kwargs["transport_classification"] == "websocket_close_clean"
+        assert settle.await_args.kwargs["penalize_account"] is False
 
 
 @pytest.mark.asyncio

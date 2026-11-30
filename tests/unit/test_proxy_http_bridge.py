@@ -31493,7 +31493,7 @@ async def test_http_bridge_synthetic_1006_close_stays_account_neutral(
 
     assert fail_pending.await_args is not None
     assert fail_pending.await_args.kwargs["penalize_account"] is False
-    assert drop_signals == [{"detail": "eventless_transport_drop"}]
+    assert drop_signals == [{"detail": "eventless_transport_drop", "account": session.account}]
 
 
 @pytest.mark.asyncio

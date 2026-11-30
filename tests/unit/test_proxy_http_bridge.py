@@ -30588,7 +30588,7 @@ async def test_http_bridge_liveness_timeout_is_neutral_not_replayed_and_forces_r
 
     await service._relay_http_bridge_upstream_messages(session)
 
-    retry_precreated.assert_awaited_once_with(session, zero_event_replay=True)
+    retry_precreated.assert_not_awaited()
     fail_pending.assert_awaited_once()
     fail_pending_args = fail_pending.await_args
     assert fail_pending_args is not None

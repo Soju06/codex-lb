@@ -65,81 +65,9 @@ When `upstream_stream_transport` is `"auto"` and the serialized request payload 
 - **THEN** the bridge MUST be bypassed for that request and the request MUST be sent over raw HTTP
 - **AND** subsequent smaller requests MUST continue to use the bridge normally
 
-### Requirement: Clean upstream close before any response event fails fast
+### Requirement: HTTP bridge pre-response idle recovery preserves reader ownership
 
-When the HTTP Responses bridge observes an upstream WebSocket close with
-`close_code = 1000` before any `response.*` event has been surfaced for the
-pending request, the proxy MUST preserve its existing pre-visible replay
-guards. If the request has already used exactly one eligible pre-visible
-replay and the replacement upstream WebSocket also closes cleanly before any
-response event, the proxy MAY perform exactly one additional replay. The
-additional replay MUST be hard-capped at one per request, and the configured
-maximum MUST NOT raise that cap.
-
-The proxy MUST NOT replay after downstream-visible output, after a terminal
-response event, or when continuity-sensitive request state makes replay unsafe.
-Before the additional replay, the proxy MAY sleep for bounded configured
-jitter. The proxy MUST emit a dedicated low-cardinality diagnostic event for
-the additional replay.
-
-When a downstream HTTP stream task initiates pre-response recovery while the
-upstream reader is blocked on the superseded socket, the proxy MUST cancel and
-await that reader before locally closing the socket. It MUST then start exactly
-one reader for the replacement socket. A close caused by replacing the socket
-MUST NOT be recorded as an upstream clean-close failure, MUST NOT increment the
-retry circuit, and MUST NOT retire pending work moved to the replacement. The
-cancelled reader's socket-generation finalizer MUST NOT leave the shared session
-marked closed while the replacement socket is being selected or opened, so idle
-pruning MUST NOT evict the handoff in progress.
-
-The default pre-response idle-recovery window MUST leave bounded headroom
-before the downstream client's request timeout. With the default ten-second
-keepalive interval, the proxy MUST initiate eligible recovery after no more
-than six silent intervals so replacement connection and first output can occur
-before a 120-second client deadline.
-
-The stuck pre-response watchdog MUST judge staleness using elapsed time since
-the last upstream activity and the absence of a response identifier or
-`response.created` latency, not admission flags alone. A request with a prior
-continuity anchor MUST receive at most two retire-thresholds of grace before
-being considered stale. When the watchdog skips a candidate, it MUST emit a
-low-cardinality diagnostic containing the session-closed state, candidate
-count, and pending-state verdicts.
-
-#### Scenario: clean close before response.created is not retried
-
-- **WHEN** the initial upstream HTTP responses bridge closes with `close_code = 1000` before any `response.*` event for the pending request
-- **THEN** the proxy returns HTTP 502 with `error.code = "upstream_rejected_input"`
-- **AND** does not transparently replay the pre-created request
-
-#### Scenario: clean close before response output receives one bounded additional replay
-
-- **GIVEN** an HTTP bridge request has no surfaced `response.*` events
-- **AND** its first pre-visible replay has already been used
-- **WHEN** the replacement upstream WebSocket closes with code `1000`
-- **THEN** the proxy performs one additional pre-visible replay
-- **AND** the request replay count increases by one
-- **AND** the proxy emits a `retry_precreated_clean_close` diagnostic event
-
-#### Scenario: repeated clean closes do not create an unbounded replay loop
-
-- **GIVEN** the additional clean-close replay has already been used
-- **WHEN** another upstream WebSocket closes cleanly before response output
-- **THEN** the proxy does not replay the request again
-- **AND** the existing terminal or circuit handling is used
-
-#### Scenario: visible output still prevents clean-close replay
-
-- **GIVEN** the pending request has surfaced any response event downstream
-- **WHEN** the upstream WebSocket closes with code `1000`
-- **THEN** the proxy does not replay the request
-
-#### Scenario: clean-close retry jitter is bounded
-
-- **GIVEN** clean-close retry jitter is configured
-- **WHEN** the additional clean-close replay is scheduled
-- **THEN** the delay is no greater than the configured jitter maximum
-- **AND** the hard replay cap remains one regardless of the configured value
+Downstream-initiated recovery MUST cancel and await the old reader before closing its socket, then start exactly one replacement reader. A local replacement close MUST NOT count as an upstream clean-close failure, increment the retry circuit, or retire transferred work. The old reader's finalizer MUST keep the session live during replacement selection and connection so idle pruning cannot evict it.
 
 #### Scenario: downstream idle recovery transfers reader ownership
 
@@ -176,7 +104,7 @@ count, and pending-state verdicts.
 - **AND** upstream activity has not produced a response identifier or `response.created`
 - **WHEN** the staleness threshold elapses
 - **THEN** the watchdog classifies the request as stale
-- **AND** emits pending-state verdict inputs when it skips a watchdog pass
+- **AND** emits a low-cardinality diagnostic carrying session-closed state, candidate count, and pending-state verdicts when it skips a watchdog pass
 
 ### Requirement: Durable retry-circuit state protects repeated hard-affinity failures
 
@@ -10900,10 +10828,10 @@ SDK parser failure.
 
 ### Requirement: Terminal zero-event bridge socket loss is replayed once
 
-When a pooled HTTP Responses upstream websocket ends with a clean close, transient close or unclassified transport error before any response event and without buffered or visible output for its sole pending request, the bridge MUST retire the socket and replay at most once on a fresh connection. Classified account-neutral transport errors have ambiguous delivery and MUST NOT be replayed; their original error MUST reach the client.
+A pooled HTTP Responses upstream WebSocket that ends before any response event or output MUST be retired. The bridge MUST replay an eligible zero-event failure at most once on a fresh connection; a zero-event failure on that replacement MUST NOT authorize a third send. Classified account-neutral transport errors MUST NOT be replayed. Same-account replay MUST pass ordinary retry-circuit admission; during active cooldown, no resend to the failed account.
 
 #### Scenario: Original account preferred unless unselectable
-- **GIVEN** an eligible zero-event replay whose original account is still selectable
+- **GIVEN** an eligible zero-event replay whose original account is selectable and passes ordinary retry-circuit admission
 - **WHEN** the bridge opens the fresh replay connection
 - **THEN** the original account is preferred
 - **AND** an account-bound request retains its owner
@@ -10911,6 +10839,11 @@ When a pooled HTTP Responses upstream websocket ends with a clean close, transie
 #### Scenario: Existing replay guards remain enforced
 - **WHEN** the bridge decides on a zero-event replay
 - **THEN** continuity, durable acknowledgement, cancellation, admission and request deadline guards MUST remain enforced
+
+#### Scenario: Active retry-circuit cooldown does not admit same-account replay
+- **GIVEN** an otherwise retry-safe request failed on a hard-affinity bridge key in active cooldown
+- **WHEN** the bridge considers zero-event replay and the account-switch exception applies
+- **THEN** the bridge MUST NOT resend to the failed account
 
 #### Scenario: Transport loss does not remove the continuity anchor
 - **GIVEN** a request carries previous_response_id without an existing safe continuity replay proof
@@ -10923,9 +10856,20 @@ When a pooled HTTP Responses upstream websocket ends with a clean close, transie
 - **THEN** the bridge logs event=zero_event_replay with the outcome in detail
 
 #### Scenario: Clean close before first response event
-- **GIVEN** a retry-safe unanchored request has seen zero response events and no output
+- **GIVEN** a retry-safe unanchored request has seen zero response events and no output on its initial socket, and replay admission allows recovery
 - **WHEN** upstream closes with code 1000
 - **THEN** a fresh socket receives one replay and its completed response reaches the client
+
+#### Scenario: Ineligible initial clean close preserves the existing failure
+- **GIVEN** a pre-created request is ineligible for replay and existing failure handling maps a clean close to input rejection
+- **WHEN** its initial upstream socket closes with code 1000 before any response event
+- **THEN** no replay occurs and the client receives HTTP 502 with `error.code = "upstream_rejected_input"`
+
+#### Scenario: Classified account-neutral transport error is not replayed
+- **GIVEN** a pooled socket fails with a classified account-neutral transport error before any response event
+- **WHEN** the bridge handles the failure
+- **THEN** no replay occurs
+- **AND** the original error reaches the client
 
 #### Scenario: Request deadline expires before resend
 - **GIVEN** the bridge is recovering an eligible zero-event request
@@ -10935,7 +10879,7 @@ When a pooled HTTP Responses upstream websocket ends with a clean close, transie
 
 #### Scenario: Replacement also closes
 - **WHEN** the replacement closes before any response event
-- **THEN** no third send occurs and stream_incomplete reaches the client
+- **THEN** no third send occurs and `stream_incomplete` reaches the client
 
 #### Scenario: Response progress blocks transport replay
 - **WHEN** a socket ends after any response event or buffered output

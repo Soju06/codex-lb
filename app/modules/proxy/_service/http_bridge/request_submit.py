@@ -3851,8 +3851,11 @@ class _HTTPBridgeRequestSubmitMixin:
                 ]
                 if len(retryable_candidates) == 1:
                     candidate = retryable_candidates[0]
+                    # Zero-event replay prefers the failed account, so it is
+                    # not an account switch and takes ordinary circuit admission.
                     fresh_hard_request_account_switch_candidate = (
-                        candidate.previous_response_id is None
+                        not zero_event_replay
+                        and candidate.previous_response_id is None
                         and not candidate.hard_continuity_anchor
                         and not candidate.proxy_injected_previous_response_id
                         and not candidate.file_required_preferred_account

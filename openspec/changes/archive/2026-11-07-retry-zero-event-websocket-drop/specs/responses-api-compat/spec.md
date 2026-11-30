@@ -2,10 +2,10 @@
 
 ### Requirement: Terminal zero-event bridge socket loss is replayed once
 
-When a pooled HTTP Responses upstream websocket ends with a clean close, transient close or unclassified transport error before any response event and without buffered or visible output for its sole pending request, the bridge MUST retire the socket and replay at most once on a fresh connection. Classified account-neutral transport errors have ambiguous delivery and MUST NOT be replayed; their original error MUST reach the client.
+A pooled HTTP Responses upstream WebSocket that ends before any response event or output MUST be retired. The bridge MUST replay an eligible zero-event failure at most once on a fresh connection; a zero-event failure on that replacement MUST NOT authorize a third send. Classified account-neutral transport errors MUST NOT be replayed. Same-account replay MUST pass ordinary retry-circuit admission; during active cooldown, no resend to the failed account.
 
 #### Scenario: Original account preferred unless unselectable
-- **GIVEN** an eligible zero-event replay whose original account is still selectable
+- **GIVEN** an eligible zero-event replay whose original account is selectable and passes ordinary retry-circuit admission
 - **WHEN** the bridge opens the fresh replay connection
 - **THEN** the original account is preferred
 - **AND** an account-bound request retains its owner
@@ -13,6 +13,11 @@ When a pooled HTTP Responses upstream websocket ends with a clean close, transie
 #### Scenario: Existing replay guards remain enforced
 - **WHEN** the bridge decides on a zero-event replay
 - **THEN** continuity, durable acknowledgement, cancellation, admission and request deadline guards MUST remain enforced
+
+#### Scenario: Active retry-circuit cooldown does not admit same-account replay
+- **GIVEN** an otherwise retry-safe request failed on a hard-affinity bridge key in active cooldown
+- **WHEN** the bridge considers zero-event replay and the account-switch exception applies
+- **THEN** the bridge MUST NOT resend to the failed account
 
 #### Scenario: Transport loss does not remove the continuity anchor
 - **GIVEN** a request carries previous_response_id without an existing safe continuity replay proof
@@ -25,9 +30,20 @@ When a pooled HTTP Responses upstream websocket ends with a clean close, transie
 - **THEN** the bridge logs event=zero_event_replay with the outcome in detail
 
 #### Scenario: Clean close before first response event
-- **GIVEN** a retry-safe unanchored request has seen zero response events and no output
+- **GIVEN** a retry-safe unanchored request has seen zero response events and no output on its initial socket, and replay admission allows recovery
 - **WHEN** upstream closes with code 1000
 - **THEN** a fresh socket receives one replay and its completed response reaches the client
+
+#### Scenario: Ineligible initial clean close preserves the existing failure
+- **GIVEN** a pre-created request is ineligible for replay and existing failure handling maps a clean close to input rejection
+- **WHEN** its initial upstream socket closes with code 1000 before any response event
+- **THEN** no replay occurs and the client receives HTTP 502 with `error.code = "upstream_rejected_input"`
+
+#### Scenario: Classified account-neutral transport error is not replayed
+- **GIVEN** a pooled socket fails with a classified account-neutral transport error before any response event
+- **WHEN** the bridge handles the failure
+- **THEN** no replay occurs
+- **AND** the original error reaches the client
 
 #### Scenario: Request deadline expires before resend
 - **GIVEN** the bridge is recovering an eligible zero-event request
@@ -37,7 +53,7 @@ When a pooled HTTP Responses upstream websocket ends with a clean close, transie
 
 #### Scenario: Replacement also closes
 - **WHEN** the replacement closes before any response event
-- **THEN** no third send occurs and stream_incomplete reaches the client
+- **THEN** no third send occurs and `stream_incomplete` reaches the client
 
 #### Scenario: Response progress blocks transport replay
 - **WHEN** a socket ends after any response event or buffered output
@@ -47,6 +63,47 @@ When a pooled HTTP Responses upstream websocket ends with a clean close, transie
 - **GIVEN** a request carries previous_response_id without an existing safe continuity replay proof
 - **WHEN** its socket ends without response events
 - **THEN** no fresh socket replays the request and existing continuity failure behavior remains
+
+### Requirement: HTTP bridge pre-response idle recovery preserves reader ownership
+
+Downstream-initiated recovery MUST cancel and await the old reader before closing its socket, then start exactly one replacement reader. A local replacement close MUST NOT count as an upstream clean-close failure, increment the retry circuit, or retire transferred work. The old reader's finalizer MUST keep the session live during replacement selection and connection so idle pruning cannot evict it.
+
+#### Scenario: downstream idle recovery transfers reader ownership
+
+- **GIVEN** the upstream reader is blocked on the current bridge socket
+- **AND** the downstream HTTP stream task initiates eligible pre-response recovery
+- **WHEN** the bridge replaces the upstream socket
+- **THEN** the old reader is cancelled and awaited before its socket is closed
+- **AND** the shared session remains live while the replacement socket opens
+- **AND** idle pruning retains the registered session while the handoff is in progress
+- **AND** exactly one reader owns the replacement socket
+- **AND** the local close does not open or increment the retry circuit
+- **AND** pending work remains attached to the replacement session
+
+#### Scenario: silent pre-response recovery precedes the client timeout
+
+- **GIVEN** the upstream has produced no response event
+- **AND** the default ten-second keepalive interval is active
+- **WHEN** six silent intervals elapse
+- **THEN** the proxy initiates eligible pre-response recovery
+- **AND** at least sixty seconds remain before a 120-second client request timeout
+
+#### Scenario: anchored stuck-gate grace is bounded
+
+- **GIVEN** a pending HTTP bridge request has a prior continuity anchor
+- **AND** no response identifier or `response.created` latency has been recorded
+- **WHEN** less than two retire thresholds have elapsed since the gate began waiting
+- **THEN** the watchdog does not classify the request as stale
+- **WHEN** two retire thresholds elapse without upstream activity
+- **THEN** the watchdog may classify the request as stale
+
+#### Scenario: upstream activity resolves admission-flag ambiguity
+
+- **GIVEN** a pending request has not acquired the response-created gate
+- **AND** upstream activity has not produced a response identifier or `response.created`
+- **WHEN** the staleness threshold elapses
+- **THEN** the watchdog classifies the request as stale
+- **AND** emits a low-cardinality diagnostic carrying session-closed state, candidate count, and pending-state verdicts when it skips a watchdog pass
 
 ## MODIFIED Requirements
 
@@ -207,3 +264,9 @@ The replay MUST capture the client-visible response id and arm prelude suppressi
 
 - **WHEN** the bridge upstream socket yields a protocol-invalid binary frame while an accepted request is pending
 - **THEN** the proxy MUST NOT replay the accepted request
+
+## REMOVED Requirements
+
+### Requirement: Clean upstream close before any response event fails fast
+
+**Reason**: The terminal zero-event requirement distinguishes eligible initial loss, ineligible initial clean close, and replacement loss. The reader handoff and watchdog rules are retained separately.

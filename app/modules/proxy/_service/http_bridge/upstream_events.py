@@ -2359,7 +2359,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     and not account_neutral
                     and archive_request_state is not None
                     and response_events_seen == 0
-                    and not upstream_output_observed
+                    and not getattr(archive_request_state, "upstream_model_output_seen", False)
                     and session.liveness_settlement_owner != "send"
                 ):
                     retried = await self._retry_http_bridge_precreated_request(session, zero_event_replay=True)

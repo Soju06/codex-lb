@@ -18997,7 +18997,19 @@ async def test_smart_single_turn_stays_http_before_history_promotes(async_client
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
-    ["clean", "transient", "transport", "transport_exception", "classified", "classified_exception", "second", "events", "anchor", "reconnect", "admission"],
+    [
+        "clean",
+        "transient",
+        "transport",
+        "transport_exception",
+        "classified",
+        "classified_exception",
+        "second",
+        "events",
+        "anchor",
+        "reconnect",
+        "admission",
+    ],
 )
 @pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
 async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, path, caplog):
@@ -19116,3 +19128,51 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
         assert len(first.sent_text) == (2 if case == "anchor" else 1)
         assert len(second.sent_text) == (1 if case == "second" else 0)
     assert all(account_id not in excluded for excluded in exclusions)
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_zero_event_replay_respects_active_retry_circuit_cooldown(
+    async_client, app_instance, monkeypatch, caplog
+):
+    _install_bridge_settings_with_limits(monkeypatch, enabled=True, instance_id=socket.gethostname())
+    account_id = await _import_account(async_client, "zero-event-cooldown", "zero-event-cooldown@example.com")
+    account = await _get_account(account_id)
+    service = get_proxy_service_for_app(app_instance)
+    monkeypatch.setattr(service, "_load_http_bridge_retry_circuit", AsyncMock(return_value=True))
+
+    class DropIntoCooldown(_FakeBridgeUpstreamWebSocket):
+        async def send_text(self, text):
+            self.sent_text.append(text)
+            session = next(iter(service._http_bridge_sessions.values()))
+            assert session.key.strength == "hard"
+            cast(Any, service)._http_bridge_retry_circuits[session.key] = (
+                http_bridge_retry_circuit_module._HTTPBridgeRetryCircuitState(
+                    consecutive_failures=2,
+                    cooldown_until=time.monotonic() + 60.0,
+                    last_detail="stream_incomplete",
+                    last_touched_monotonic=time.monotonic(),
+                    persisted_updated_at_epoch=0.0,
+                )
+            )
+            await self._messages.put(_FakeUpstreamMessage("error", error="connection reset"))
+
+    first = DropIntoCooldown()
+    second = _FakeBridgeUpstreamWebSocket()
+    connects, _ = _install_two_account_bridge_failover(
+        monkeypatch,
+        first_account=account,
+        second_account=account,
+        upstreams=[first, second],
+    )
+    with caplog.at_level("INFO"):
+        events = await _collect_sse_events(
+            async_client,
+            "/backend-api/codex/responses",
+            json_body={"model": "gpt-5.1", "instructions": "Return OK", "input": "hello", "stream": True},
+            headers={"x-codex-session-id": "zero-event-cooldown-session"},
+        )
+    assert events[-1]["type"] == "response.failed"
+    assert len(connects) == 1
+    assert len(first.sent_text) == 1
+    assert second.sent_text == []
+    assert "event=suppressed" in caplog.text

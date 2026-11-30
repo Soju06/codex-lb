@@ -2337,6 +2337,66 @@ def test_looks_like_sse_comment_block_fast_path_matches_scan() -> None:
         assert proxy_api_module._looks_like_sse_comment_block(event_block) is scan(event_block), repr(event_block)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending_pull", [False, True], ids=["probe-completed", "probe-pending"])
+async def test_responses_disconnect_releases_probed_source(monkeypatch: pytest.MonkeyPatch, pending_pull: bool) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.core.openai.requests import ResponsesRequest
+    from app.modules.proxy.downstream_delivery import DeliveryTracedStreamingResponse
+
+    pull_started = asyncio.Event()
+    lifecycle: list[str] = []
+
+    async def stream_source() -> AsyncIterator[str]:
+        try:
+            pull_started.set()
+            if pending_pull:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0)
+                    lifecycle.append("pull settled")
+            yield 'data: {"type":"response.created"}\n\n'
+        finally:
+            lifecycle.append("lease released")
+
+    async def wait_for_probe(task: asyncio.Task[str], **_kwargs: Any) -> bool:
+        if pending_pull:
+            await pull_started.wait()
+            return False
+        await task
+        return True
+
+    source = stream_source()
+    service = SimpleNamespace(stream_responses=lambda *_args, **_kwargs: source)
+    request = SimpleNamespace(headers={}, client=None)
+    monkeypatch.setattr(proxy_api_module, "_wait_for_first_stream_probe", wait_for_probe)
+    monkeypatch.setattr(proxy_api_module, "_opportunistic_admission_denial", AsyncMock(return_value=None))
+
+    try:
+        response = await proxy_api_module._stream_responses(
+            cast(Any, request),
+            ResponsesRequest.model_validate({"model": "gpt-5.5", "instructions": "test", "input": []}),
+            cast(Any, SimpleNamespace(service=service)),
+            None,
+            skip_limit_enforcement=True,
+            include_rate_limit_headers=False,
+            native_codex_heartbeat=True,
+        )
+        assert isinstance(response, DeliveryTracedStreamingResponse)
+        body = cast(Any, response.body_iterator)
+        assert await anext(body) == proxy_api_module.CODEX_KEEPALIVE_FRAME
+        assert lifecycle == []
+        await body.aclose()
+
+        expected = ["pull settled", "lease released"] if pending_pull else ["lease released"]
+        assert lifecycle == expected
+    finally:
+        await source.aclose()
+
+
 class _TrackedCloseStream:
     """SSE block source that records whether its ``aclose`` ran."""
 

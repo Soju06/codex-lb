@@ -46,25 +46,9 @@ backend still serves them.
 
 ### Requirement: GPT-6 Astra bootstrap metadata matches the captured upstream catalog
 
-The `gpt-6-astra` bootstrap catalog entry MUST mirror the upstream catalog
-entry bundled in OpenAI Codex release `rust-v0.158.0` for metadata fields codex-lb serves before account catalogs
-are authoritative. It MUST carry: `priority` `1`; `visibility` `"list"`;
-`context_window` `272000`;
-`max_context_window` `872000`; `minimal_client_version` `"0.153.0"`;
-`prefer_websockets` `true`; `tool_mode` `"code_mode_only"`;
-`multi_agent_version` `"v2"`; `use_responses_lite` `true`;
-`supports_reasoning_effort_updates` `true`; `supports_experimental_context` `false`;
-`apply_patch_tool_type` `"freeform"`; `web_search_tool_type`
-`"text_and_image"`; `supports_image_detail_original` `true`;
-`default_service_tier` `null`; `shell_type` `"shell_command"`; the `priority` service tier named
-`"Fast"` with description `"2x speed, increased usage"`; and
-`additional_speed_tiers` containing `"fast"`.
-
-The `gpt-6-astra` entry MUST advertise reasoning levels `low`, `medium`,
-`high`, `xhigh`, `max`, and `ultra`, with default reasoning level `low`.
-It MUST advertise every plan from the captured upstream entry, including
-`free`, `free_workspace`, `plus`, `pro`, `promax`, `ent26`, `team`,
-`business`, and `enterprise`.
+Before account catalogs are authoritative, the `gpt-6-astra` bootstrap entry
+MUST match the metadata served by codex-lb from the catalog bundled in OpenAI
+Codex `rust-v0.158.0`, including the reasoning levels and every available plan.
 
 #### Scenario: GPT-6 Astra appears in bootstrap catalog before refresh
 
@@ -74,6 +58,9 @@ It MUST advertise every plan from the captured upstream entry, including
 - **THEN** the response contains `gpt-6-astra`
 - **AND** that entry reports `context_window=272000` and `max_context_window=872000`
 - **AND** that entry reports `minimal_client_version="0.153.0"`
+- **AND** it reports `priority=1`, `visibility="list"`, and `prefer_websockets=true`
+- **AND** it reports `tool_mode="code_mode_only"`, `multi_agent_version="v2"`, and `use_responses_lite=true`
+- **AND** it reports `apply_patch_tool_type="freeform"`, `web_search_tool_type="text_and_image"`, and `supports_image_detail_original=true`
 
 #### Scenario: GPT-6 Astra exposes upstream reasoning and service-tier metadata
 
@@ -85,8 +72,9 @@ It MUST advertise every plan from the captured upstream entry, including
 - **AND** its default service tier is null
 - **AND** its shell type is `shell_command`
 - **AND** reasoning-effort updates are supported and experimental context is disabled
-- **AND** its available plans include `promax` and `ent26`
+- **AND** it advertises every plan in the captured entry, including `free`, `free_workspace`, `plus`, `pro`, `promax`, `ent26`, `team`, `business`, and `enterprise`
 - **AND** its `priority` service tier is named `Fast` with description `2x speed, increased usage`
+- **AND** its additional speed tiers contain `fast`
 
 #### Scenario: GPT-6 Astra bootstrap websocket preference is honored
 

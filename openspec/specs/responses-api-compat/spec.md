@@ -10900,7 +10900,27 @@ SDK parser failure.
 
 ### Requirement: Terminal zero-event bridge socket loss is replayed once
 
-When a pooled HTTP Responses upstream websocket ends with a clean close, transient close or unclassified transport error before any response event and without buffered or visible output for its sole pending request, the bridge MUST retire the socket and replay at most once on a fresh connection. Classified account-neutral transport errors have ambiguous delivery and MUST NOT be replayed; their original error MUST reach the client. The original account MUST remain preferred unless unselectable; account-bound requests MUST retain their owner. Existing continuity, durable acknowledgement, cancellation, admission and request deadline guards MUST remain enforced. A previous_response_id that cannot safely cross the dead socket MUST fail closed under existing continuity rules. Transport loss MUST NOT authorize anchor removal. The bridge MUST log event=zero_event_replay with the outcome in detail for replay-eligible socket loss.
+When a pooled HTTP Responses upstream websocket ends with a clean close, transient close or unclassified transport error before any response event and without buffered or visible output for its sole pending request, the bridge MUST retire the socket and replay at most once on a fresh connection. Classified account-neutral transport errors have ambiguous delivery and MUST NOT be replayed; their original error MUST reach the client.
+
+#### Scenario: Original account preferred unless unselectable
+- **GIVEN** an eligible zero-event replay whose original account is still selectable
+- **WHEN** the bridge opens the fresh replay connection
+- **THEN** the original account is preferred
+- **AND** an account-bound request retains its owner
+
+#### Scenario: Existing replay guards remain enforced
+- **WHEN** the bridge decides on a zero-event replay
+- **THEN** continuity, durable acknowledgement, cancellation, admission and request deadline guards MUST remain enforced
+
+#### Scenario: Transport loss does not remove the continuity anchor
+- **GIVEN** a request carries previous_response_id without an existing safe continuity replay proof
+- **WHEN** its socket ends without response events
+- **THEN** transport loss MUST NOT authorize anchor removal
+- **AND** the request MUST fail closed under existing continuity rules with no fresh-socket replay
+
+#### Scenario: Replay-eligible socket loss is logged
+- **WHEN** a replay-eligible socket loss occurs
+- **THEN** the bridge logs event=zero_event_replay with the outcome in detail
 
 #### Scenario: Clean close before first response event
 - **GIVEN** a retry-safe unanchored request has seen zero response events and no output

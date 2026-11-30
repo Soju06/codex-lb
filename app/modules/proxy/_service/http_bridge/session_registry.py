@@ -291,6 +291,8 @@ class _HTTPBridgeSessionRegistryMixin:
         self: _HTTPBridgeServiceProtocol,
         session: _HTTPBridgeSession,
         turn_state: str,
+        *,
+        synthesized: bool = False,
     ) -> tuple[bool, DurableBridgeAliasRegistrationReceipt | None]:
         if not _requires_durable_recovery_alias_serialization(session):
             return False, None
@@ -298,7 +300,7 @@ class _HTTPBridgeSessionRegistryMixin:
             session,
             turn_state,
             reversible=True,
-            synthesized=False,
+            synthesized=synthesized,
         )
 
     async def _register_http_bridge_turn_state_core(

@@ -710,6 +710,7 @@ _HTTP_BRIDGE_LOCAL_RESET_MESSAGE = HTTP_BRIDGE_LOCAL_RESET_MESSAGE
 T = TypeVar("T")
 
 _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR = "_codex_lb_started_at"
+_HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR = "_codex_lb_teardown_started_at"
 _HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR = "_codex_lb_owner_task"
 _HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR = "_codex_lb_abort_error"
 # Provenance marker for bridge failures raised strictly before the current
@@ -846,7 +847,7 @@ def _http_bridge_session_knows_synthesized_turn_state(
     turn_state: str,
 ) -> bool:
     return turn_state in session.synthesized_downstream_turn_state_aliases or (
-        session.downstream_turn_state == turn_state and _http_bridge_key_is_synthesized_turn_state(session.key)
+        session.key.affinity_key == turn_state and _http_bridge_key_is_synthesized_turn_state(session.key)
     )
 
 
@@ -901,6 +902,7 @@ def _abort_http_bridge_inflight_creation_locked(
     future_was_pending = not future.done()
 
     if future_was_pending:
+        setattr(future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, clock_for(service).monotonic())
         _fail_http_bridge_inflight_marker_for_waiters(future, exc)
 
     if caller_is_owner or owner_finished or not isinstance(owner_task, asyncio.Task):
@@ -1235,8 +1237,13 @@ def _cleanup_http_bridge_inflight_sessions_nowait(service: Any) -> dict[str, int
                 # finalizes the socket it still holds. Once that close exceeds
                 # the stale threshold the owner is wedged; reclaim the marker so
                 # it cannot pin capacity forever.
-                if owner_running and not is_stale:
-                    continue
+                if owner_running:
+                    teardown_started_at = getattr(future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, None)
+                    if teardown_started_at is None:
+                        teardown_started_at = now
+                        setattr(future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, now)
+                    if now - teardown_started_at < stale_after_seconds:
+                        continue
                 cleanup_reason = "owner_wedged" if owner_running else "done"
             else:
                 if isinstance(owner_task, asyncio.Task) and owner_task.done():
@@ -1834,6 +1841,8 @@ async def _settle_failed_http_bridge_creation(
         current_future = service._http_bridge_inflight_sessions.get(key)
         replacement_in_flight = current_future is not None and current_future is not inflight_future
         if current_future is inflight_future:
+            if retain_current_marker and not hasattr(inflight_future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR):
+                setattr(inflight_future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, clock_for(service).monotonic())
             if inflight_future is not None and not inflight_future.done():
                 if isinstance(exc, asyncio.CancelledError):
                     inflight_future.cancel()

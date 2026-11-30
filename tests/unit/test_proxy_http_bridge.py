@@ -24312,6 +24312,12 @@ async def test_failed_creation_close_window_does_not_leak_creator_rejection_to_c
     await asyncio.wait_for(close_started.wait(), timeout=1.0)
     retained_marker = service._http_bridge_inflight_sessions[owner_key]
     assert retained_marker.done()
+    stale_after = http_bridge_helpers_module._http_bridge_stale_inflight_seconds()
+    now = http_bridge_helpers_module.clock_for(service).monotonic()
+    setattr(retained_marker, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR, now - stale_after - 1)
+    result = http_bridge_helpers_module._cleanup_http_bridge_inflight_sessions_nowait(service)
+    assert result["cleaned"] == 0
+    assert service._http_bridge_inflight_sessions[owner_key] is retained_marker
 
     victim = admission(victim_key)
     await asyncio.sleep(0.05)
@@ -24346,11 +24352,15 @@ def test_inflight_cleanup_reclaims_settled_marker_whose_owner_is_wedged_past_sta
         stale_future.set_exception(RuntimeError("durable claim failed"))
         stale_future.exception()
         setattr(stale_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR, now - stale_after - 1.0)
+        setattr(
+            stale_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, now - stale_after
+        )
         setattr(stale_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
         fresh_future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         fresh_future.set_exception(RuntimeError("durable claim failed"))
         fresh_future.exception()
         setattr(fresh_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR, now)
+        setattr(fresh_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, now)
         setattr(fresh_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
         service._http_bridge_inflight_sessions[stale_key] = stale_future
         service._http_bridge_inflight_sessions[fresh_key] = fresh_future
@@ -49128,3 +49138,326 @@ async def test_http_bridge_reader_stamps_the_upstream_terminal_when_it_parses_th
 
     assert observed == {"terminal_at": 112.0, "finalizer_entered_at": 122.0}
     assert request_state.upstream_terminal_at == 112.0
+
+
+@pytest.mark.asyncio
+async def test_stream_via_http_bridge_durable_lookup_preserves_signed_turn_state_provenance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A signed forward whose durable row canonicalizes to the same generated
+    turn-state key must keep the generated provenance on the rebuilt key."""
+
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    turn_state = "http_turn_" + "d" * 32
+    payload = proxy_service.ResponsesRequest.model_validate({"model": "gpt-5.4", "instructions": "hi", "input": "hi"})
+    started_at = time.monotonic()
+    session_key = proxy_service._HTTPBridgeSessionKey(
+        "turn_state_header", turn_state, None, synthesized_turn_state=True
+    )
+    session = _make_bridge_session(key=session_key, key_value=turn_state)
+    session.request_model = "gpt-5.4"
+
+    def fake_prepare(
+        prepared_payload: proxy_service.ResponsesRequest,
+        _headers: dict[str, str] | Any,
+        *,
+        api_key: proxy_service.ApiKeyData | None,
+        api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
+        request_id: str,
+        client_ip: str | None = None,
+    ) -> tuple[proxy_service._WebSocketRequestState, str]:
+        del prepared_payload, api_key, api_key_reservation, request_id, client_ip
+        state = proxy_service._WebSocketRequestState(
+            request_id="req-durable-provenance",
+            model="gpt-5.4",
+            service_tier=None,
+            reasoning_effort=None,
+            api_key_reservation=None,
+            started_at=started_at,
+            event_queue=asyncio.Queue(),
+            transport="http",
+        )
+        return state, '{"type":"response.create"}'
+
+    async def fake_stream_http_bridge_session_events(
+        session: proxy_service._HTTPBridgeSession,
+        *,
+        request_state: proxy_service._WebSocketRequestState,
+        text_data: str,
+        queue_limit: int,
+        propagate_http_errors: bool,
+        downstream_turn_state: str | None,
+        request_deadline: float | None = None,
+    ):
+        del session, request_state, text_data, queue_limit, propagate_http_errors
+        del downstream_turn_state, request_deadline
+        yield 'data: {"type":"response.completed"}\n\n'
+
+    durable_lookup = DurableBridgeLookup(
+        session_id="durable-signed-session",
+        canonical_kind="turn_state_header",
+        canonical_key=turn_state,
+        api_key_scope="anonymous",
+        account_id="acc-signed-owner",
+        owner_instance_id="bridge-instance",
+        owner_epoch=1,
+        lease_expires_at=datetime.now(timezone.utc) + timedelta(seconds=60),
+        state=HttpBridgeSessionState.ACTIVE,
+        latest_turn_state=turn_state,
+        latest_response_id=None,
+    )
+    get_or_create = AsyncMock(return_value=session)
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: cast(
+            Any,
+            SimpleNamespace(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(
+                        sticky_threads_enabled=False,
+                        openai_cache_affinity_max_age_seconds=1800,
+                        http_responses_session_bridge_prompt_cache_idle_ttl_seconds=3600,
+                        http_responses_session_bridge_gateway_safe_mode=False,
+                    )
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=durable_lookup))
+    monkeypatch.setattr(service, "_prepare_http_bridge_request", fake_prepare)
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", get_or_create)
+    monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_http_bridge_session_events)
+    monkeypatch.setattr(service, "_detach_http_bridge_request", AsyncMock())
+
+    chunks = [
+        chunk
+        async for chunk in service.stream_http_responses(
+            payload,
+            {"x-codex-turn-state": turn_state},
+            codex_session_affinity=True,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            downstream_turn_state=turn_state,
+            downstream_turn_state_synthesized=True,
+            forwarded_request=True,
+            forwarded_affinity_kind="turn_state_header",
+            forwarded_affinity_key=turn_state,
+        )
+    ]
+
+    assert chunks == ['data: {"type":"response.completed"}\n\n']
+    assert get_or_create.await_args is not None
+    bridge_key = cast(proxy_service._HTTPBridgeSessionKey, get_or_create.await_args.args[0])
+    assert bridge_key.affinity_kind == "turn_state_header"
+    assert bridge_key.affinity_key == turn_state
+    assert bridge_key.synthesized_turn_state is True
+
+
+@pytest.mark.asyncio
+async def test_account_neutral_recovery_submit_records_generated_turn_state_alias() -> None:
+    """The recovery alias is published only through
+    ``_submit_http_bridge_request(..., recovery_turn_state=...)``; when the
+    request state records that the proxy minted the value, the registered alias
+    must stay classified as synthesized."""
+
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    turn_state = "http_turn_" + "e" * 32
+    key = _make_account_neutral_replay_session_key("recovery-provenance")
+    send_text = AsyncMock()
+    session = _make_bridge_session(key=key)
+    session.upstream = cast(UpstreamWebSocket, SimpleNamespace(send_text=send_text, close=AsyncMock()))
+    session.durable_session_id = "durable-recovery-provenance"
+    session.durable_owner_epoch = 4
+    service._http_bridge_sessions[key] = session
+
+    async def register_recovery_turn_state(**_kwargs: Any) -> DurableBridgeAliasRegistrationReceipt:
+        return DurableBridgeAliasRegistrationReceipt(
+            status=DurableBridgeAliasRegistration.REGISTERED,
+            session_id="durable-recovery-provenance",
+            api_key_scope="__anonymous__",
+            alias_kind="turn_state",
+            alias_value=turn_state,
+            instance_id="test-instance",
+            owner_epoch=4,
+            previous_alias_session_id=None,
+            previous_alias_owner_epoch=None,
+            previous_alias_account_id=None,
+            previous_latest_turn_state=None,
+        )
+
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            register_recovery_turn_state=register_recovery_turn_state,
+            release_live_session=AsyncMock(return_value=None),
+        ),
+    )
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-recovery-provenance",
+        model="gpt-5.6-sol",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        awaiting_response_created=True,
+        event_queue=asyncio.Queue(),
+        request_text='{"type":"response.create","model":"gpt-5.6-sol","input":"hi"}',
+        transport="http",
+        skip_request_log=True,
+        downstream_turn_state_synthesized=True,
+    )
+
+    await service._submit_http_bridge_request(
+        session,
+        request_state=request_state,
+        text_data=request_state.request_text or "{}",
+        queue_limit=8,
+        recovery_turn_state=turn_state,
+    )
+
+    assert turn_state in session.downstream_turn_state_aliases
+    assert turn_state in session.synthesized_downstream_turn_state_aliases
+
+
+@pytest.mark.asyncio
+async def test_retired_owner_rebuilt_request_state_keeps_turn_state_provenance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``retire_unavailable_continuity_owner`` rebuilds the request state with
+    ``prepare_bridge_request`` after dropping the proxy-injected anchor; the
+    rebuilt state must still carry the generated turn-state provenance."""
+
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    turn_state = "http_turn_" + "f" * 32
+    payload = proxy_service.ResponsesRequest.model_validate({"model": "gpt-5.4", "instructions": "hi", "input": "hi"})
+    started_at = time.monotonic()
+    prepared_states: list[proxy_service._WebSocketRequestState] = []
+
+    def fake_prepare(
+        prepared_payload: proxy_service.ResponsesRequest,
+        _headers: dict[str, str] | Any,
+        *,
+        api_key: proxy_service.ApiKeyData | None,
+        api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
+        request_id: str,
+        client_ip: str | None = None,
+    ) -> tuple[proxy_service._WebSocketRequestState, str]:
+        del prepared_payload, api_key, api_key_reservation, request_id, client_ip
+        state = proxy_service._WebSocketRequestState(
+            request_id="req-retired-provenance",
+            model="gpt-5.4",
+            service_tier=None,
+            reasoning_effort=None,
+            api_key_reservation=None,
+            started_at=started_at,
+            event_queue=asyncio.Queue(),
+            transport="http",
+        )
+        prepared_states.append(state)
+        return state, '{"type":"response.create"}'
+
+    session_key = proxy_service._HTTPBridgeSessionKey(
+        "turn_state_header", turn_state, None, synthesized_turn_state=True
+    )
+    session = _make_bridge_session(key=session_key, key_value=turn_state)
+    session.request_model = "gpt-5.4"
+    durable_lookup = DurableBridgeLookup(
+        session_id="retire-provenance-session",
+        canonical_kind="turn_state_header",
+        canonical_key=turn_state,
+        api_key_scope="anonymous",
+        account_id="acc-retiring-owner",
+        owner_instance_id="bridge-instance",
+        owner_epoch=1,
+        lease_expires_at=datetime.now(timezone.utc) + timedelta(seconds=60),
+        state=HttpBridgeSessionState.ACTIVE,
+        latest_turn_state=turn_state,
+        latest_response_id="resp-retire-anchor",
+    )
+    owner_unavailable = proxy_service.ProxyResponseError(
+        502,
+        proxy_service.openai_error("previous_response_owner_unavailable", "owner unavailable"),
+    )
+    get_or_create = AsyncMock(side_effect=[owner_unavailable, session])
+
+    async def fake_stream_http_bridge_session_events(
+        session: proxy_service._HTTPBridgeSession,
+        *,
+        request_state: proxy_service._WebSocketRequestState,
+        text_data: str,
+        queue_limit: int,
+        propagate_http_errors: bool,
+        downstream_turn_state: str | None,
+        request_deadline: float | None = None,
+    ):
+        del session, request_state, text_data, queue_limit, propagate_http_errors
+        del downstream_turn_state, request_deadline
+        yield 'data: {"type":"response.completed"}\n\n'
+
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: cast(
+            Any,
+            SimpleNamespace(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(
+                        sticky_threads_enabled=False,
+                        openai_cache_affinity_max_age_seconds=1800,
+                        http_responses_session_bridge_prompt_cache_idle_ttl_seconds=3600,
+                        http_responses_session_bridge_gateway_safe_mode=False,
+                    )
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=durable_lookup))
+    retire = AsyncMock(return_value=True)
+    monkeypatch.setattr(service._durable_bridge, "retire_continuity_owner_if_unavailable", retire)
+    monkeypatch.setattr(service, "_prepare_http_bridge_request", fake_prepare)
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", get_or_create)
+    monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_http_bridge_session_events)
+    monkeypatch.setattr(service, "_detach_http_bridge_request", AsyncMock())
+
+    async for _chunk in service.stream_http_responses(
+        payload,
+        {},
+        codex_session_affinity=True,
+        propagate_http_errors=False,
+        openai_cache_affinity=False,
+        api_key=None,
+        api_key_reservation=None,
+        suppress_text_done_events=False,
+        downstream_turn_state=turn_state,
+        downstream_turn_state_synthesized=True,
+    ):
+        pass
+
+    assert retire.await_count == 1
+    assert get_or_create.await_count == 2
+    assert len(prepared_states) >= 2
+    assert prepared_states[-1].downstream_turn_state_synthesized is True
+
+
+def test_http_bridge_session_promoted_alias_is_not_borrowed_as_synthesized() -> None:
+    """A session keyed by generated value A that was promoted to client-supplied
+    alias B must not classify B as generated just because the mutable
+    ``downstream_turn_state`` now equals B."""
+
+    generated = "http_turn_" + "1" * 32
+    explicit = "client-supplied-turn-state"
+    session = _make_bridge_session(
+        key=proxy_service._HTTPBridgeSessionKey("turn_state_header", generated, None, synthesized_turn_state=True),
+        key_value=generated,
+    )
+    session.downstream_turn_state = explicit
+
+    assert http_bridge_helpers_module._http_bridge_session_knows_synthesized_turn_state(session, explicit) is False
+    session.downstream_turn_state = generated
+    assert http_bridge_helpers_module._http_bridge_session_knows_synthesized_turn_state(session, generated) is True

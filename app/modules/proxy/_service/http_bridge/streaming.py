@@ -1389,6 +1389,7 @@ class _HTTPBridgeStreamingMixin:
                     request_id=request_id,
                     client_ip=client_ip,
                 )
+            request_state.downstream_turn_state_synthesized = downstream_turn_state_synthesized
             request_state.capacity_startup_wait_event = capacity_startup_wait_event
             request_state.capacity_startup_ready_event = capacity_startup_ready_event
             lifecycle = begin_bridge_lifecycle(request_state.api_key_reservation)
@@ -1766,6 +1767,11 @@ class _HTTPBridgeStreamingMixin:
                 durable_lookup.canonical_kind,
                 durable_lookup.canonical_key,
                 bridge_session_key.api_key_id,
+                synthesized_turn_state=(
+                    bridge_session_key.synthesized_turn_state
+                    and bridge_session_key.affinity_kind == durable_lookup.canonical_kind
+                    and bridge_session_key.affinity_key == durable_lookup.canonical_key
+                ),
             )
             if bridge_session_key != first_touch_circuit_key:
                 # Continuity resolved through a turn-state, previous-response,

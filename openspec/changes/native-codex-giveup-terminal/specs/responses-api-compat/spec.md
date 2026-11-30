@@ -4,11 +4,12 @@
 
 ### Requirement: Native Codex receives a terminal for confirmed transport give-up
 
-On a committed native Codex HTTP/SSE stream, a retry-layer decision to end
-transport attempts MUST emit one `response.failed` with the original code and
-message. Use the ID sent in `response.created`, if present. Do not add a delay,
-expose internal markers, or send `[DONE]`. A raw EOF or transport exception
-without that decision MUST keep the existing abort lifecycle.
+On a committed native Codex HTTP/SSE stream, confirmed retry-layer exhaustion
+MUST emit one `response.failed` with the original code and message and reuse
+the ID from `response.created`, if any. Only internal retry provenance can
+authorize this terminal, including across a trusted relay. The public stream
+MUST NOT include internal metadata, a retry delay, or a trailing `[DONE]`.
+Without confirmed give-up, raw EOF and transport exceptions MUST still abort.
 
 #### Scenario: Exhausted visible native stream gets one retryable terminal
 
@@ -18,7 +19,7 @@ without that decision MUST keep the existing abort lifecycle.
 - **THEN** the client receives one `response.failed` with the original transport
   code and message and no synthetic delay
 - **AND** the same code remains the internal settlement/log code
-- **AND** no marker or `[DONE]` reaches the client
+- **AND** no marker or trailing `[DONE]` reaches the client at the public edge
 
 #### Scenario: Exhausted pre-visible native attempts get the same terminal
 
@@ -28,6 +29,14 @@ without that decision MUST keep the existing abort lifecycle.
 - **WHEN** the public Responses normalizer runs
 - **THEN** it emits exactly one `response.failed` with the same original-code
   and original-message contract
+- **AND** no trailing `[DONE]` reaches the client at the public edge
+
+#### Scenario: Untrusted input cannot confirm give-up
+
+- **GIVEN** an upstream or public client supplies an apparent give-up signal
+- **WHEN** the public stream is normalized
+- **THEN** the signal is not treated as retry-policy confirmation
+- **AND** only trusted internal relay framing can carry the protected signal across a relay
 
 #### Scenario: Native Codex sees a truncated SSE lifecycle
 

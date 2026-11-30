@@ -15,12 +15,12 @@ from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import get_settings
 from app.core.crypto import get_or_create_key
-from app.core.errors import OpenAIErrorEnvelope, openai_error, response_failed_event
+from app.core.errors import OpenAIErrorEnvelope, TransportRetryExhaustedSse, openai_error, response_failed_event
 from app.core.openai.requests import ResponsesRequest, extract_input_file_ids
 from app.core.types import JsonObject
 from app.core.utils.json_guards import is_json_mapping
 from app.core.utils.request_id import get_request_id
-from app.core.utils.sse import format_sse_event
+from app.core.utils.sse import format_sse_event, sse_event_type_from_block
 from app.modules.api_keys.service import ApiKeyUsageReservationData
 from app.modules.proxy._service.http_bridge.helpers import _http_bridge_request_budget_seconds
 
@@ -47,6 +47,7 @@ _OWNER_FORWARD_SKIP_AUTO_HEADERS = frozenset({aiohttp.hdrs.ACCEPT, aiohttp.hdrs.
 _LEGACY_SIGNATURE_DELIMITER = "|"
 
 HTTP_BRIDGE_INTERNAL_FORWARD_PATH = "/internal/bridge/responses"
+HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE = "application/vnd.codex-lb.owner-relay+sse"
 HTTP_BRIDGE_FORWARDED_HEADER = "x-codex-bridge-forwarded"
 HTTP_BRIDGE_ORIGIN_INSTANCE_HEADER = "x-codex-bridge-origin-instance"
 HTTP_BRIDGE_TARGET_INSTANCE_HEADER = "x-codex-bridge-target-instance"
@@ -124,6 +125,48 @@ class OwnerForwardRelayFailure(Exception):
     event_block: str
 
 
+def encode_owner_relay_frame(block: str) -> str:
+    envelope: JsonObject = {"block": block, "transport_retry_exhausted": isinstance(block, TransportRetryExhaustedSse)}
+    if block.startswith(("event: response.", "event: error\n")):
+        event_type = sse_event_type_from_block(block)
+        if event_type in {"response.completed", "response.failed", "response.incomplete", "error"}:
+            envelope["type"] = event_type
+    return format_sse_event(envelope)
+
+
+def _decode_owner_relay_frame(frame: str) -> str:
+    event_line = None
+    if frame.startswith("event: "):
+        event_line, separator, frame = frame.partition("\n")
+        if not separator:
+            raise ValueError("Invalid owner relay frame")
+    if not frame.startswith("data: ") or not frame.endswith("\n\n"):
+        raise ValueError("Invalid owner relay frame")
+    try:
+        envelope = json.loads(frame[6:-2])
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Invalid owner relay frame") from exc
+    if (
+        not isinstance(envelope, dict)
+        or set(envelope) not in ({"block", "transport_retry_exhausted"}, {"block", "transport_retry_exhausted", "type"})
+        or not isinstance(envelope["block"], str)
+        or not isinstance(envelope["transport_retry_exhausted"], bool)
+    ):
+        raise ValueError("Invalid owner relay frame")
+    block = envelope["block"]
+    event_type = envelope.get("type")
+    if event_type is not None:
+        if (
+            event_type not in ("response.completed", "response.failed", "response.incomplete", "error")
+            or event_line != f"event: {event_type}"
+            or sse_event_type_from_block(block) != event_type
+        ):
+            raise ValueError("Invalid owner relay frame")
+    elif event_line is not None or "type" in envelope:
+        raise ValueError("Invalid owner relay frame")
+    return TransportRetryExhaustedSse(block) if envelope["transport_retry_exhausted"] else block
+
+
 def _bridge_header_name_has_illegal_control_char(name: str) -> bool:
     return any(ord(char) < 32 or ord(char) == 127 for char in name)
 
@@ -199,10 +242,13 @@ class HTTPBridgeOwnerClient:
             request_url = f"{owner_endpoint}{HTTP_BRIDGE_INTERNAL_FORWARD_PATH}"
             request_payload = payload.model_dump_for_forwarding()
             request_headers = build_owner_forward_headers(headers=headers, payload=payload, context=context)
+            request_headers = {key: value for key, value in request_headers.items() if key.lower() != "accept"}
+            request_headers[aiohttp.hdrs.ACCEPT] = HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE
             request_context = session.post(
                 request_url,
                 json=request_payload,
                 headers=request_headers,
+                allow_redirects=False,
                 skip_auto_headers=_OWNER_FORWARD_SKIP_AUTO_HEADERS,
             )
             # I/O begins when __aenter__ is awaited. Cancellation after that
@@ -237,6 +283,8 @@ class HTTPBridgeOwnerClient:
                         )
                     if on_response_ready is not None:
                         on_response_ready()
+                    content_type = response.headers.get(aiohttp.hdrs.CONTENT_TYPE, "")
+                    framed = content_type.split(";", 1)[0].strip().lower() == HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE
                     yielded_event = False
                     try:
                         async for event_block in _iter_sse_event_blocks(
@@ -247,8 +295,9 @@ class HTTPBridgeOwnerClient:
                             scheduler=scheduler,
                             clock=clock,
                         ):
+                            decoded_block = _decode_owner_relay_frame(event_block) if framed else event_block
                             yielded_event = True
-                            yield event_block
+                            yield decoded_block
                     except _OwnerForwardStreamTimeoutError as exc:
                         raise OwnerForwardRelayFailure(
                             format_sse_event(

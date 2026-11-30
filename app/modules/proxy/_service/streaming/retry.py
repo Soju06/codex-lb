@@ -36,7 +36,7 @@ from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler, clock_f
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.errors import (
     SYNTHETIC_TRANSPORT_FAILURE_CODES,
-    TRANSPORT_RETRY_EXHAUSTED_MARKER,
+    TransportRetryExhaustedSse,
     openai_error,
     synthetic_transport_failure_event,
 )
@@ -2428,17 +2428,15 @@ class _StreamingRetryMixin:
                                 transient_upstream_http_status = (
                                     tex.status_code if isinstance(tex, ProxyResponseError) else None
                                 )
+                                block = format_sse_event(event)
                                 if (
                                     preserve_native_failure_lifecycle
                                     and error_code in SYNTHETIC_TRANSPORT_FAILURE_CODES
                                     and not (isinstance(tex, ProxyResponseError) and tex.local_pre_dispatch_refusal)
                                 ):
-                                    # The native boundary needs the marker to distinguish
-                                    # exhausted transport from an unmarked disconnect.
-                                    event = synthetic_transport_failure_event(event)
-                                    event[TRANSPORT_RETRY_EXHAUSTED_MARKER] = True
+                                    block = TransportRetryExhaustedSse(block)
                                 try:
-                                    yield format_sse_event(event)
+                                    yield block
                                 except (asyncio.CancelledError, GeneratorExit):
                                     await _finalize_terminal_settlement_after_downstream_close(
                                         settlement,
@@ -3629,8 +3627,6 @@ class _StreamingRetryMixin:
                 )
                 if last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES:
                     event = synthetic_transport_failure_event(event)
-                    if preserve_native_failure_lifecycle:
-                        event[TRANSPORT_RETRY_EXHAUSTED_MARKER] = True
                 # Native consumers can close at the terminal yield. Record any
                 # missing attempt log before the event leaves this generator.
                 if not any_attempt_logged:
@@ -3654,7 +3650,13 @@ class _StreamingRetryMixin:
                         conversation_id=conversation_id,
                         client_ip=client_ip,
                     )
-                yield format_sse_event(event)
+                block = format_sse_event(event)
+                if (
+                    preserve_native_failure_lifecycle
+                    and last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES
+                ):
+                    block = TransportRetryExhaustedSse(block)
+                yield block
                 return
             if last_transient_exc is not None:
                 error = _parse_openai_error(last_transient_exc.payload)

@@ -56,6 +56,7 @@ from app.core.errors import (
     SYNTHETIC_TRANSPORT_FAILURE_MARKER,
     TRANSPORT_RETRY_EXHAUSTED_MARKER,
     OpenAIErrorParam,
+    TransportRetryExhaustedSse,
     openai_error,
 )
 from app.core.exceptions import ProxyReasoningEffortNotAllowed
@@ -9943,13 +9944,13 @@ async def test_native_codex_stream_emits_one_marked_transport_terminal(
     event_type: str, code: str, message: str
 ) -> None:
     async def synthetic_failure_stream() -> AsyncIterator[str]:
-        yield proxy_api.format_sse_event(
-            {
-                "type": event_type,
-                "_codex_lb_synthetic_transport_failure": True,
-                TRANSPORT_RETRY_EXHAUSTED_MARKER: True,
-                "response": {"id": "resp_transport", "error": {"code": code, "message": message}},
-            }
+        yield TransportRetryExhaustedSse(
+            proxy_api.format_sse_event(
+                {
+                    "type": event_type,
+                    "response": {"id": "resp_transport", "error": {"code": code, "message": message}},
+                }
+            )
         )
         yield "data: [DONE]\n\n"
 
@@ -10056,11 +10057,8 @@ async def test_native_transport_failure_after_event_closes_the_upstream_stream(m
         opened.append(generator_id)
         try:
             yield 'data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}\n\n'
-            yield (
-                'data: {"type":"response.failed","_codex_lb_synthetic_transport_failure":true,'
-                '"_codex_lb_transport_retry_exhausted":true,'
-                '"response":{"status":"failed","error":{"code":"upstream_request_timeout",'
-                '"message":"Proxy request budget exhausted"}}}\n\n'
+            raise proxy_module.ProxyResponseError(
+                502, openai_error("upstream_request_timeout", "Proxy request budget exhausted")
             )
         finally:
             closed.append(generator_id)
@@ -10079,6 +10077,7 @@ async def test_native_transport_failure_after_event_closes_the_upstream_stream(m
                 api_key_reservation=None,
                 suppress_text_done_events=False,
                 http_bridge_active=False,
+                enforce_openai_sdk_contract=False,
             ),
             owns_reservation=False,
             reservation=None,
@@ -20782,8 +20781,8 @@ async def test_stream_with_retry_finalizes_generated_terminal_failure_before_dow
     assert "response.failed" in terminal_chunk
     if native:
         terminal = json.loads(terminal_chunk.split("data: ", 1)[1])
-        assert terminal[SYNTHETIC_TRANSPORT_FAILURE_MARKER] is True
-        assert terminal[TRANSPORT_RETRY_EXHAUSTED_MARKER] is True
+        assert isinstance(terminal_chunk, TransportRetryExhaustedSse)
+        assert TRANSPORT_RETRY_EXHAUSTED_MARKER not in terminal
         assert terminal["response"]["error"]["code"] == "upstream_unavailable"
     await cast(Any, stream).aclose()
 

@@ -90,7 +90,12 @@ class ResponseFailedEvent(TypedDict):
     type: Literal["response.failed"]
     response: ResponseFailedResponse
     _codex_lb_synthetic_transport_failure: NotRequired[bool]
-    _codex_lb_transport_retry_exhausted: NotRequired[bool]
+
+
+class TransportRetryExhaustedSse(str):
+    """Internal SSE block produced when the native transport retry policy gives up."""
+
+    __slots__ = ()
 
 
 PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE = "Upstream websocket closed before response.completed"

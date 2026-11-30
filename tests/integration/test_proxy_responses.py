@@ -1440,7 +1440,7 @@ async def test_proxy_responses_native_codex_shape_preserves_vendor_events(async_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provenance", ["preframe-eof", "raw-eof", "core-eof", "raised", "retry-exhausted"])
+@pytest.mark.parametrize("provenance", ["preframe-eof", "raw-eof", "core-eof", "raised"])
 async def test_proxy_responses_native_codex_transport_terminal(async_client, monkeypatch, provenance):
     email = "backend-native-codex-incomplete@example.com"
     raw_account_id = "acc_backend_native_codex_incomplete"
@@ -1464,12 +1464,6 @@ async def test_proxy_responses_native_codex_transport_terminal(async_client, mon
                 502,
                 {"error": {"code": "stream_incomplete", "message": "Upstream closed stream without completion"}},
                 failure_phase="upstream",
-            )
-        if provenance == "retry-exhausted":
-            yield (
-                'data: {"type":"response.failed","_codex_lb_synthetic_transport_failure":true,'
-                '"_codex_lb_transport_retry_exhausted":true,"response":{"id":"req_proxy_timeout","status":"failed",'
-                '"error":{"code":"stream_incomplete","message":"Upstream closed stream without completion"}}}\n\n'
             )
 
     if provenance != "core-eof":

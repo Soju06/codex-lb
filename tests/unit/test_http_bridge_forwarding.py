@@ -12,6 +12,7 @@ from aiohttp.client_reqrep import ConnectionKey
 
 from app.core.clients.proxy import ProxyResponseError
 from app.core.config.settings import get_settings
+from app.core.errors import TransportRetryExhaustedSse
 from app.core.openai.requests import ResponsesRequest
 from app.modules.api_keys.service import ApiKeyUsageReservationData
 from app.modules.proxy.http_bridge_forwarding import (
@@ -22,6 +23,7 @@ from app.modules.proxy.http_bridge_forwarding import (
     HTTP_BRIDGE_CODEX_AFFINITY_HEADER,
     HTTP_BRIDGE_FILE_OWNER_HEADER,
     HTTP_BRIDGE_FORWARDED_HEADER,
+    HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE,
     HTTP_BRIDGE_LOCAL_PRE_DISPATCH_REFUSAL_HEADER,
     HTTP_BRIDGE_ORIGIN_INSTANCE_HEADER,
     HTTP_BRIDGE_ORIGINAL_UNANCHORED_HEADER,
@@ -41,6 +43,7 @@ from app.modules.proxy.http_bridge_forwarding import (
     _owner_forward_timeout,
     _OwnerForwardStreamTimeoutError,
     build_owner_forward_headers,
+    encode_owner_relay_frame,
     parse_forwarded_request,
 )
 from tests.simulation.virtual_time import VirtualClock, VirtualScheduler
@@ -1061,12 +1064,79 @@ def test_owner_forward_receive_timeout_allows_bridge_budget_beyond_proxy_budget(
     assert timeout.error_code == "stream_idle_timeout"
 
 
+@pytest.mark.parametrize("framed", [True, False])
+@pytest.mark.asyncio
+async def test_owner_forward_framed_retry_carrier_and_legacy(monkeypatch: pytest.MonkeyPatch, framed: bool) -> None:
+    block = 'event: response.failed\ndata: {"type":"response.failed","text":"héllo"}\n\n'
+    wire = encode_owner_relay_frame(TransportRetryExhaustedSse(block)) if framed else block
+    captured: dict[str, object] = {}
+
+    class FakeResponse:
+        status = 200
+        headers = {
+            "Content-Type": HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE + "; charset=utf-8" if framed else "text/event-stream"
+        }
+
+        async def __aenter__(self) -> "FakeResponse":
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        @property
+        def content(self) -> SimpleNamespace:
+            async def chunks(_: int) -> AsyncIterator[bytes]:
+                yield wire.encode("utf-8")
+
+            return SimpleNamespace(iter_chunked=chunks)
+
+    class FakeSession:
+        def __init__(self, *, timeout: aiohttp.ClientTimeout, trust_env: bool) -> None:
+            pass
+
+        async def __aenter__(self) -> "FakeSession":
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def post(self, url: str, **kwargs: object) -> FakeResponse:
+            captured.update(kwargs)
+            return FakeResponse()
+
+    monkeypatch.setattr("app.modules.proxy.http_bridge_forwarding.aiohttp.ClientSession", FakeSession)
+    context = HTTPBridgeForwardContext(
+        origin_instance="instance-a",
+        target_instance="instance-b",
+        codex_session_affinity=False,
+        downstream_turn_state=None,
+    )
+    events = [
+        event
+        async for event in HTTPBridgeOwnerClient().stream_responses(
+            owner_endpoint="http://instance-b:2455",
+            payload=_payload(),
+            headers={"accept": "text/event-stream"},
+            context=context,
+            request_started_at=10.0,
+            clock=VirtualClock(monotonic_value=10.0),
+        )
+    ]
+    assert cast(dict[str, str], captured["headers"])["Accept"] == HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE
+    assert captured["allow_redirects"] is False
+    assert events == [block]
+    assert isinstance(events[0], TransportRetryExhaustedSse) is framed
+    if framed:
+        assert wire.startswith("event: response.failed\n")
+
+
 @pytest.mark.asyncio
 async def test_owner_forward_uses_direct_session_without_env_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict[str, object] = {}
 
     class FakeResponse:
         status = 200
+        headers: dict[str, str] = {}
 
         async def __aenter__(self) -> "FakeResponse":
             return self
@@ -1150,6 +1220,7 @@ async def test_owner_forward_allows_json_content_type_for_internal_post(
 
     class FakeResponse:
         status = 200
+        headers: dict[str, str] = {}
 
         async def __aenter__(self) -> "FakeResponse":
             return self

@@ -103,6 +103,7 @@ from app.core.errors import (
     TRANSPORT_RETRY_EXHAUSTED_MARKER,
     OpenAIErrorEnvelope,
     OpenAIErrorParam,
+    TransportRetryExhaustedSse,
     is_previous_response_not_found_public_shape,
     normalize_public_error_param,
     openai_error,
@@ -291,7 +292,9 @@ from app.modules.proxy.capability_routing import required_capability_metadata_va
 from app.modules.proxy.downstream_delivery import DeliveryTracedStreamingResponse
 from app.modules.proxy.helpers import _openai_error_param, _parse_openai_error, _rate_limit_details
 from app.modules.proxy.http_bridge_forwarding import (
+    HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE,
     HTTP_BRIDGE_LOCAL_PRE_DISPATCH_REFUSAL_HEADER,
+    encode_owner_relay_frame,
     parse_forwarded_request,
 )
 from app.modules.proxy.images_observability import (
@@ -6710,21 +6713,30 @@ async def _stream_responses(
             keepalive_frame=keepalive_frame,
             on_keepalive=lambda: _record_stream_keepalive("responses"),
         )
+    media_type = "text/event-stream"
+    body = stream
+    if (
+        forwarded_request
+        and preserve_native_failure_lifecycle
+        and request.headers.get("accept") == HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE
+    ):
+        media_type = HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE
+        body = (encode_owner_relay_frame(block) async for block in stream)
     # Close the body wrappers before the source so any keepalive pull settles
     # first. The probe can start the source before the normalizer ever runs.
     startup_handoff = _guard_responses_startup_handoff(
         startup_task=startup_handoff_tasks[0] if startup_handoff_tasks else None,
-        streams_to_close=(probed_source, service_stream, stream),
+        streams_to_close=(probed_source, service_stream, stream, body),
         reservation_cleanup=reservation_cleanup,
         responses_service_cleanup_ready_event=responses_service_cleanup_ready_event,
         responses_owner_forward_dispatched_event=responses_owner_forward_dispatched_event,
         responses_owner_forward_rejected_event=responses_owner_forward_rejected_event,
     )
     return DeliveryTracedStreamingResponse(
-        stream,
+        body,
         surface="responses",
         body_context=startup_handoff,
-        media_type="text/event-stream",
+        media_type=media_type,
         headers={
             "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
@@ -9142,24 +9154,18 @@ async def _normalize_public_responses_stream(
                     yield event_block
                 continue
             parsed_payload = payload
+            transport_failure = payload.get(SYNTHETIC_TRANSPORT_FAILURE_MARKER) is True
             if SYNTHETIC_TRANSPORT_FAILURE_MARKER in payload or TRANSPORT_RETRY_EXHAUSTED_MARKER in payload:
                 payload = dict(payload)
-                transport_failure = payload.pop(SYNTHETIC_TRANSPORT_FAILURE_MARKER, None) is True
-                retry_exhausted = payload.pop(TRANSPORT_RETRY_EXHAUSTED_MARKER, None) is True
-                if preserve_native_failure_lifecycle and transport_failure:
-                    await _close_responses_stream_best_effort(stream, action="native transport failure")
-                    if not retry_exhausted:
-                        raise ProxyResponseError(
-                            502,
-                            openai_error(
-                                "stream_incomplete", "Native upstream transport ended before a terminal event"
-                            ),
-                            failure_phase="upstream",
-                        )
-                    response = payload.get("response")
-                    nested_error = response.get("error") if is_json_mapping(response) else None
-                    error = _parse_error_envelope({"error": nested_error}).error
-                    yield format_sse_event(
+                payload.pop(SYNTHETIC_TRANSPORT_FAILURE_MARKER, None)
+                payload.pop(TRANSPORT_RETRY_EXHAUSTED_MARKER, None)
+            if preserve_native_failure_lifecycle and isinstance(event_block, TransportRetryExhaustedSse):
+                await _close_responses_stream_best_effort(stream, action="native transport retry exhaustion")
+                response = payload.get("response")
+                nested_error = response.get("error") if is_json_mapping(response) else None
+                error = _parse_error_envelope({"error": nested_error}).error
+                yield TransportRetryExhaustedSse(
+                    format_sse_event(
                         response_failed_event(
                             error.code if error and error.code else "stream_incomplete",
                             error.message
@@ -9170,7 +9176,15 @@ async def _normalize_public_responses_stream(
                             error_param=error.param_state if error else None,
                         )
                     )
-                    return
+                )
+                return
+            if preserve_native_failure_lifecycle and transport_failure:
+                await _close_responses_stream_best_effort(stream, action="native transport failure")
+                raise ProxyResponseError(
+                    502,
+                    openai_error("stream_incomplete", "Native upstream transport ended before a terminal event"),
+                    failure_phase="upstream",
+                )
             raw_event_type = payload.get("type")
             if (
                 enforce_openai_sdk_contract

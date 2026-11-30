@@ -671,11 +671,21 @@ def _request_log_client_fields(
 
 
 class _RetryableStreamError(Exception):
-    def __init__(self, code: str, error: UpstreamError, *, exclude_account: bool = False) -> None:
+    def __init__(
+        self,
+        code: str,
+        error: UpstreamError,
+        *,
+        exclude_account: bool = False,
+        error_type: str | None = None,
+        error_param: OpenAIErrorParam | JsonValue = None,
+    ) -> None:
         super().__init__(code)
         self.code = code
         self.error = error
         self.exclude_account = exclude_account
+        self.error_type = error_type
+        self.error_param = error_param
 
 
 class _WebSocketConnectFailureEmitted(Exception):

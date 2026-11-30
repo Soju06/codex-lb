@@ -102,12 +102,38 @@ An unanchored HTTP bridge request that receives exact `model_not_found` before a
 
 ### Requirement: Movable streams retry pre-acceptance model frames
 
-A Responses stream receiving a first `error`/`response.failed` frame with exact `model_not_found` before `response.created` MUST use bounded account failover only when the request is movable, the frame has no response ID, and no output is visible. Owner-bound or accepted requests MUST fail closed.
+A Responses stream MAY retry exact `model_not_found` only before `response.created` or visible output, and only for account-neutral dispatches. Any non-empty top-level `response_id`, nested `response.id`, or dispatch-owner binding MUST suppress cross-account retry, including generic retry. Suppressed retries MUST surface the selected account's original terminal error.
 
 #### Scenario: ID-less model rejection frame reaches an eligible sibling
 
-- **GIVEN** a movable stream has not received `response.created` or visible output
-- **AND** account A emits an ID-less `error` frame with code `model_not_found`
+- **GIVEN** a movable, account-neutral stream has not received
+  `response.created` or visible output
+- **AND** account A emits an `error` frame with `model_not_found` and neither a
+  top-level `response_id` nor a nested `response.id`
 - **WHEN** account B is eligible
 - **THEN** the proxy retries on B and forwards B's response
 
+#### Scenario: Accepted response IDs prevent SSE replay
+
+- **GIVEN** account A emits the first `error` or `response.failed` frame with
+  `model_not_found`
+- **AND** the frame carries a non-empty top-level `response_id` or nested
+  `response.id`
+- **WHEN** another eligible account is available
+- **THEN** the proxy does not dispatch the request to another account
+- **AND** the original model rejection and accepted response ID are surfaced
+
+#### Scenario: Dispatch-owned model rejection stays with the selected account
+
+- **GIVEN** account A receives a stream request with an account-bound reasoning item
+- **AND** A emits a pre-visible `model_not_found` error without a response ID
+- **WHEN** account B is otherwise eligible
+- **THEN** the proxy does not dispatch the request to B
+- **AND** the client receives A's original error code, type, message, and parameter
+
+#### Scenario: Exhausted movable rejection preserves the upstream envelope
+
+- **GIVEN** an account-neutral stream receives `model_not_found` with `type=invalid_request_error` and `param=model`
+- **AND** no replacement account is eligible
+- **WHEN** bounded retry selection is exhausted
+- **THEN** the terminal `response.failed` preserves the original error code, type, message, and parameter

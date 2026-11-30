@@ -1,24 +1,26 @@
 ## Context
 
-The WebSocket connect loop already distinguishes a hard continuity/file owner
-from a preferred account. A pre-created terminal-event replay currently makes
-that distinction from `preferred_account_id` alone and preserves the rejected
-envelope only for the legacy entitlement alias. See `proposal.md` for the
-behavioral motivation and the delta specs for the contract.
+The model-scoped rejection is handled across direct Responses streams, compact
+requests, and pre-created WebSocket turns. Replay is safe only when the body is
+account-neutral and the upstream has not accepted a response ID or exposed
+output. Dispatch-owned payloads remain on their selected account. See the
+proposal and delta specs for the contract.
 
 ## Goals / Non-Goals
 
 **Goals:**
 
-- Reuse one required-owner predicate at connect and pre-created replay points.
-- Retain the exact upstream model-rejection envelope until a replacement
-  connection succeeds or the bounded replacement selection is exhausted.
+- Reuse one required-owner predicate at WebSocket connect and pre-created replay points.
+- Retain the exact upstream model-rejection envelope until replacement succeeds or bounded selection exhausts.
+- Gate direct SSE retries on account-neutral dispatch, both response-ID shapes, and no visible output.
+- Preserve the upstream error type and parameter when model-rejection selection exhausts.
+- Allow compact model-rejection failover only for account-neutral serialized bodies.
 
 **Non-Goals:**
 
-- Do not alter retry budgets, health accounting, accepted-response replay,
-  routing policy, or the separate overload carrier.
+- Do not change generic HTTP 5xx normalization or unrelated transient retry budgets.
 - Do not add settings, persistence, or a new retry mechanism.
+- Do not replay accepted responses or account-bound requests; keep the separate overload carrier unchanged.
 
 ## Decisions
 
@@ -46,6 +48,18 @@ behavioral motivation and the delta specs for the contract.
 4. Prove the contract at public HTTP and WebSocket routes. Unit checks remain
    supporting evidence; route tests cover temporary refresh preference,
    exhausted failover envelope preservation, and the HTTP 404 response.
+
+5. Compute direct-stream retry permission only after `_authorize_payload_dispatch`
+   returns whether an owner must be registered. A model rejection may move only
+   when the request is account-neutral and no accepted response ID or output exists.
+
+6. Carry the source error type and parameter on `_RetryableStreamError` for the
+   model-rejection path. If bounded replacement selection exhausts, build the
+   terminal `response.failed` from that original envelope; other retry paths keep
+   their existing defaults.
+
+7. Compact model rejection uses the existing account-neutral replay predicate
+   on the serialized compact request before excluding the selected account.
 
 ## Risks / Trade-offs
 

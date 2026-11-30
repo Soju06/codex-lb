@@ -12,8 +12,13 @@ pre-created terminal events without violating continuity ownership.
 
 ## What Changes
 
-- Classify the exact upstream `model_not_found` code as model-scoped for both
-  bounded pre-visible failover and account-health neutrality.
+- Classify exact `model_not_found` for bounded pre-visible failover and keep
+  account health neutral when that code reaches health handling.
+- Limit Responses SSE replay to pre-visible, account-neutral dispatches with no
+  top-level or nested response ID; preserve owner-bound errors and the original
+  envelope when replacement selection is exhausted.
+- Limit compact model-rejection failover to account-neutral payloads so
+  account-bound request state never moves to a different account.
 - Let a movable pre-created Responses WebSocket request retry that exact error
   before `response.created`; preserve the existing `invalid_request_error`
   behavior for all other ordinary invalid requests.
@@ -25,11 +30,12 @@ pre-created terminal events without violating continuity ownership.
 ### Modified Capabilities
 
 - account-routing: model-scoped rejections do not alter account health.
-- responses-api-compat: pre-created WebSocket model rejection is retryable
-  only for movable requests and only before acceptance.
+- responses-api-compat: SSE replay respects response acceptance; compact model
+  failover moves only account-neutral payloads; WebSocket retry remains limited
+  to movable requests before acceptance.
 
 ## Impact
 
-One shared proxy classification, the existing stream health funnel, and the
-existing Responses WebSocket connect and pre-created replay paths. No setting,
-schema, dashboard, or transport protocol is added.
+Shared classification, SSE replay, compact failover, stream health accounting,
+and pre-created WebSocket retry paths. No setting, schema, dashboard, or
+transport protocol is added.

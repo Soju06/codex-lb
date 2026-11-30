@@ -43,3 +43,10 @@
   reauthentication replay that never completed a forced refresh.
 - [x] 3.6 Cover exhausted HTTP bridge rejection, fresh WebSocket owner pin,
   pre-acceptance SSE replay, and model_not_found HTTP 429 burst exclusion.
+
+- [x] 3.7 Cover accepted top-level and nested SSE response IDs with an ID-less
+  failover control.
+- [x] 3.8 Cover account-bound compact model rejection and neutral compact failover.
+
+- [x] 3.9 Cover owner-bound SSE model rejection without account replay.
+- [x] 3.10 Preserve SSE error type and parameter when movable retry exhausts.

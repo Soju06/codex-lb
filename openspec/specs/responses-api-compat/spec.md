@@ -5552,6 +5552,143 @@ another proxy-generated failure.
 - **THEN** the proxy does not move the request to another account
 - **AND** it preserves the original upstream rejection
 
+### Requirement: Pre-created WebSocket model rejection retries only movable requests
+
+A pre-created WebSocket request MAY use bounded replay only for terminal
+`error`/`response.failed` with exact `model_not_found`, before
+`response.created`, visible output or accepted ID, and with no other request
+pending. Account selection MUST require a movable prepared body. Keep
+non-releasable owners pinned; release a proxy anchor only when its fresh body
+is self-contained and account-neutral. After acceptance or output, fail closed.
+
+#### Scenario: Movable pre-created model rejection retries an eligible account
+
+- **GIVEN** a movable Responses WebSocket request has been sent but has not
+  received `response.created`
+- **AND** account A emits an `error` frame with code `model_not_found`
+- **WHEN** account B is eligible
+- **THEN** the proxy retries once through the existing bounded path on B
+- **AND** it does not emit the rejection from A to the client
+
+#### Scenario: Releasable continuity anchor still moves the follow-up turn
+
+- **GIVEN** a Codex WebSocket session completed its first turn on account A
+- **AND** the follow-up repeats the history, so the proxy anchors it on the
+  completed response and retains the self-contained full resend
+- **WHEN** A emits a pre-created `error` frame with the legacy entitlement
+  message or with code `model_not_found`
+- **THEN** the proxy installs the retained full resend, releases the anchor's
+  owner pin, excludes A and replays once on eligible account B
+- **AND** the client observes only B's response lifecycle
+
+#### Scenario: Turn-state owner keeps its own pre-created model rejection
+
+- **GIVEN** a native turn-state session whose follow-up is owner-bound to
+  account A by the turn state
+- **WHEN** A emits a pre-created `error` frame with the legacy entitlement
+  message or with code `model_not_found`
+- **THEN** the client receives A's original rejection
+- **AND** A is not excluded and no replacement connect is attempted
+
+#### Scenario: Required owner surfaces its own model rejection
+
+- **GIVEN** a WebSocket connect is required to use previous-response owner A
+- **AND** A returns HTTP 404 with code `model_not_found`
+- **WHEN** the connect failure is handled
+- **THEN** the client receives A's original 404 model rejection
+- **AND** account A remains pinned and is not excluded
+- **AND** no account B selection is attempted
+
+#### Scenario: Fresh selection owner retains its connect rejection
+
+- **GIVEN** a fresh WebSocket request carries a non-neutral reasoning item
+- **AND** account A becomes its replay-required owner during selection
+- **WHEN** A returns HTTP 404 `model_not_found` while opening the upstream socket
+- **THEN** the proxy does not select another account
+- **AND** the client receives A's original model rejection
+
+#### Scenario: Input-file owner keeps its original model rejection
+
+- **GIVEN** a pre-created WebSocket request carries an input file owned by
+  account A
+- **WHEN** A returns a terminal `model_not_found` rejection
+- **THEN** the client receives A's original rejection
+- **AND** the owner pin remains and no replacement account is selected
+
+#### Scenario: Temporary refresh preference remains movable
+
+- **GIVEN** a movable request retained a preferred account only for forced
+  refresh and that refresh completed
+- **WHEN** the account emits a pre-created `model_not_found`
+- **THEN** the request follows the bounded movable replay path rather than
+  treating the temporary preference as an owner pin
+- **AND** even after another forced refresh completes, a second
+  account/model rejection cannot trigger a further move
+
+#### Scenario: Reauthentication without refresh does not grant a model move
+
+- **GIVEN** account A fails authentication and the proxy moves a pre-created
+  request to B without completing a forced refresh
+- **WHEN** B rejects the requested model before acceptance
+- **THEN** the proxy does not select a third account
+
+#### Scenario: Exhausted movable rejection retains its envelope
+
+- **GIVEN** a movable pre-created request receives HTTP 404
+  `model_not_found` from its only eligible account
+- **WHEN** bounded replacement selection cannot select another account
+- **THEN** the client receives that original HTTP 404, error code, message,
+  type, and parameter
+
+### Requirement: HTTP bridge preserves exhausted model rejection
+
+An unanchored HTTP bridge request that receives exact `model_not_found` before acceptance MUST use bounded account replay. If no replacement is eligible, the bridge MUST preserve the upstream error envelope instead of returning `stream_incomplete`.
+
+#### Scenario: Exhausted pre-created bridge rejection keeps its envelope
+
+- **GIVEN** an unanchored bridge request receives HTTP 404 `model_not_found` before acceptance
+- **AND** no replacement account is eligible
+- **WHEN** the bridge exhausts bounded replay
+- **THEN** the client receives the original status, code, message, type, and parameter
+
+### Requirement: Movable streams retry pre-acceptance model frames
+
+A Responses stream MAY retry exact `model_not_found` only before `response.created` or visible output, and only for account-neutral dispatches. Any non-empty top-level `response_id`, nested `response.id`, or dispatch-owner binding MUST suppress cross-account retry, including generic retry. Suppressed retries MUST surface the selected account's original terminal error.
+
+#### Scenario: ID-less model rejection frame reaches an eligible sibling
+
+- **GIVEN** a movable, account-neutral stream has not received
+  `response.created` or visible output
+- **AND** account A emits an `error` frame with `model_not_found` and neither a
+  top-level `response_id` nor a nested `response.id`
+- **WHEN** account B is eligible
+- **THEN** the proxy retries on B and forwards B's response
+
+#### Scenario: Accepted response IDs prevent SSE replay
+
+- **GIVEN** account A emits the first `error` or `response.failed` frame with
+  `model_not_found`
+- **AND** the frame carries a non-empty top-level `response_id` or nested
+  `response.id`
+- **WHEN** another eligible account is available
+- **THEN** the proxy does not dispatch the request to another account
+- **AND** the original model rejection and accepted response ID are surfaced
+
+#### Scenario: Dispatch-owned model rejection stays with the selected account
+
+- **GIVEN** account A receives a stream request with an account-bound reasoning item
+- **AND** A emits a pre-visible `model_not_found` error without a response ID
+- **WHEN** account B is otherwise eligible
+- **THEN** the proxy does not dispatch the request to B
+- **AND** the client receives A's original error code, type, message, and parameter
+
+#### Scenario: Exhausted movable rejection preserves the upstream envelope
+
+- **GIVEN** an account-neutral stream receives `model_not_found` with `type=invalid_request_error` and `param=model`
+- **AND** no replacement account is eligible
+- **WHEN** bounded retry selection is exhausted
+- **THEN** the terminal `response.failed` preserves the original error code, type, message, and parameter
+
 ### Requirement: Model-capacity messages are retryable transient failures
 
 When upstream returns a temporary model-capacity failure whose message says that the selected model is at capacity, the proxy MUST treat the failure as retryable transient even if the upstream error code or HTTP status would otherwise look non-retryable.

@@ -1742,7 +1742,9 @@ class _StreamingRetryMixin:
                         event = response_failed_event(
                             last_retryable_stream_error.code,
                             error_message,
+                            error_type=last_retryable_stream_error.error_type or "server_error",
                             response_id=request_id,
+                            error_param=last_retryable_stream_error.error_param,
                         )
                         yield format_sse_event(event)
                         await proxy._write_request_log(
@@ -2270,14 +2272,15 @@ class _StreamingRetryMixin:
                             proxy._remaining_budget_seconds(deadline),
                         )
                         try:
+                            register_payload_owner = _authorize_payload_dispatch(account)
                             settlement = _StreamSettlement(
                                 model_rejection_retry_allowed=(
                                     allow_retry_flag
                                     and not account_model_replay_attempted
                                     and not _stream_owner_bound_to(account)
+                                    and not register_payload_owner
                                 ),
                             )
-                            register_payload_owner = _authorize_payload_dispatch(account)
                             inner_stream = proxy._stream_once(
                                 account,
                                 payload,
@@ -3628,7 +3631,9 @@ class _StreamingRetryMixin:
                 event = response_failed_event(
                     last_retryable_stream_error.code,
                     retries_exhausted_msg,
+                    error_type=last_retryable_stream_error.error_type or "server_error",
                     response_id=request_id,
+                    error_param=last_retryable_stream_error.error_param,
                 )
                 if last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES:
                     event = synthetic_transport_failure_event(event)

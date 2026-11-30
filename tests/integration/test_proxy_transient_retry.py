@@ -972,6 +972,54 @@ async def test_compact_deactivated_workspace_fails_over_once(async_client, monke
         assert healthy.status == AccountStatus.ACTIVE
 
 
+@pytest.mark.parametrize(
+    ("input_items", "should_failover"),
+    [
+        ([{"type": "reasoning", "id": "rs_owner", "encrypted_content": "owner-bound"}], False),
+        ([], True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_compact_model_not_found_failover_requires_account_neutral_body(
+    async_client,
+    monkeypatch,
+    input_items,
+    should_failover,
+):
+    suffix = "owner" if input_items else "neutral"
+    account_a_id = f"acc_compact_model_not_found_{suffix}_a"
+    account_b_id = f"acc_compact_model_not_found_{suffix}_b"
+    await _import_account(async_client, account_a_id, f"compact-{suffix}-a@example.test")
+    await _import_account(async_client, account_b_id, f"compact-{suffix}-b@example.test")
+    seen_account_ids: list[str | None] = []
+    message = "The model `gpt-5.5` does not exist or you do not have access to it."
+
+    async def fake_compact(payload, headers, access_token, account_id):
+        del headers, access_token
+        seen_account_ids.append(account_id)
+        if account_id == account_a_id:
+            raise ProxyResponseError(
+                404,
+                openai_error("model_not_found", message, error_type="invalid_request_error"),
+                failure_phase="status",
+            )
+        return CompactResponsePayload.model_validate({"object": "response.compaction", "output": []})
+
+    monkeypatch.setattr(proxy_module, "core_compact_responses", fake_compact)
+    response = await async_client.post(
+        "/backend-api/codex/responses/compact",
+        json={"model": "gpt-5.5", "instructions": "hi", "input": input_items},
+    )
+
+    expected_account_ids = [account_a_id, account_b_id] if should_failover else [account_a_id]
+    assert seen_account_ids == expected_account_ids
+    if should_failover:
+        assert response.status_code == 200
+        assert response.json()["object"] == "response.compaction"
+    else:
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "model_not_found"
+
 @pytest.mark.asyncio
 async def test_stream_connect_phase_429_usage_limit_transparent_failover(async_client, monkeypatch):
     """Connect-phase 429/usage_limit_reached on A should fail over to B before any downstream event."""
@@ -1477,6 +1525,203 @@ async def test_stream_model_not_found_sse_frame_fails_over_before_output(async_c
     assert set(seen_account_ids) == {"acc_model_not_found_sse_a", "acc_model_not_found_sse_b"}
     events = _extract_events(lines)
     assert any(event.get("type") == "response.completed" for event in events)
+
+
+@pytest.mark.parametrize("response_id_shape", ["top_level", "nested"], ids=["top-level", "nested"])
+@pytest.mark.asyncio
+async def test_stream_model_not_found_sse_response_id_blocks_replay(
+    async_client, monkeypatch, response_id_shape
+):
+    await _import_account(async_client, "acc_model_not_found_sse_id_a", "model-not-found-sse-id-a@example.com")
+    await _import_account(async_client, "acc_model_not_found_sse_id_b", "model-not-found-sse-id-b@example.com")
+    seen_account_ids: list[str | None] = []
+    message = "The model `gpt-5.5` does not exist or you do not have access to it."
+    response_id = f"resp_accepted_{response_id_shape}"
+    upstream_error = {"type": "invalid_request_error", "code": "model_not_found", "message": message}
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        del headers, access_token, base_url, raise_for_status
+        seen_account_ids.append(account_id)
+        if account_id == "acc_model_not_found_sse_id_a":
+            if response_id_shape == "top_level":
+                frame = {"type": "error", "response_id": response_id, "error": upstream_error}
+            else:
+                frame = {
+                    "type": "response.failed",
+                    "response": {
+                        "id": response_id,
+                        "object": "response",
+                        "created_at": 1,
+                        "status": "failed",
+                        "error": upstream_error,
+                    },
+                }
+            yield _sse_event(frame)
+            return
+        yield _success_sse_event()
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.5", "instructions": "hi", "input": [], "stream": True},
+    ) as response:
+        lines = [line async for line in response.aiter_lines() if line]
+
+    assert response.status_code == 200
+    assert seen_account_ids == ["acc_model_not_found_sse_id_a"]
+    events = _extract_events(lines)
+    assert any(
+        event.get("response_id") == response_id or event.get("response", {}).get("id") == response_id
+        for event in events
+    )
+    assert any(
+        event.get("error", {}).get("code") == "model_not_found"
+        or event.get("response", {}).get("error", {}).get("code") == "model_not_found"
+        for event in events
+    )
+    assert not any(event.get("type") == "response.completed" for event in events)
+
+@pytest.mark.asyncio
+async def test_stream_model_not_found_sse_owner_bound_dispatch_preserves_rejection(async_client, monkeypatch):
+    await _import_account(
+        async_client,
+        "acc_model_not_found_sse_owner_dispatch_a",
+        "model-not-found-sse-owner-dispatch-a@example.com",
+    )
+    await _import_account(
+        async_client,
+        "acc_model_not_found_sse_owner_dispatch_b",
+        "model-not-found-sse-owner-dispatch-b@example.com",
+    )
+    seen_account_ids: list[str | None] = []
+    message = "The model `gpt-5.5` does not exist or you do not have access to it."
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        del headers, access_token, base_url, raise_for_status
+        seen_account_ids.append(account_id)
+        if len(seen_account_ids) > 1:
+            yield _success_sse_event()
+            return
+        yield _sse_event(
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "model_not_found",
+                    "message": message,
+                    "param": "model",
+                },
+            }
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    payload = {
+        "model": "gpt-5.5",
+        "instructions": "hi",
+        "input": [{"type": "reasoning", "id": "rs_model_owner", "encrypted_content": "owner-bound"}],
+        "stream": True,
+    }
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as response:
+        lines = [line async for line in response.aiter_lines() if line]
+
+    assert response.status_code == 200
+    assert len(seen_account_ids) == 1
+    events = _extract_events(lines)
+    error = next(
+        event.get("error") or event.get("response", {}).get("error")
+        for event in events
+        if event.get("error", {}).get("code") == "model_not_found"
+        or event.get("response", {}).get("error", {}).get("code") == "model_not_found"
+    )
+    assert error["code"] == "model_not_found"
+    assert error["type"] == "invalid_request_error"
+    assert error["message"] == message
+    assert error["param"] == "model"
+    assert not any(event.get("type") == "response.completed" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_stream_model_not_found_sse_exhaustion_preserves_error_envelope(async_client, monkeypatch):
+    await _import_account(
+        async_client,
+        "acc_model_not_found_sse_exhausted",
+        "model-not-found-sse-exhausted@example.com",
+    )
+    seen_account_ids: list[str | None] = []
+    message = "The model `gpt-5.5` does not exist or you do not have access to it."
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        del payload, headers, access_token, base_url, raise_for_status
+        seen_account_ids.append(account_id)
+        yield _sse_event(
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "model_not_found",
+                    "message": message,
+                    "param": "model",
+                },
+            }
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.5", "instructions": "hi", "input": [], "stream": True},
+    ) as response:
+        lines = [line async for line in response.aiter_lines() if line]
+
+    assert response.status_code == 200
+    assert len(seen_account_ids) == 1
+    events = _extract_events(lines)
+    terminal = next(event for event in events if event.get("type") == "response.failed")
+    error = terminal["response"]["error"]
+    assert error["code"] == "model_not_found"
+    assert error["type"] == "invalid_request_error"
+    assert error["message"] == message
+    assert error["param"] == "model"
+
+
+@pytest.mark.asyncio
+async def test_stream_model_not_found_sse_frame_respects_dispatch_owner(async_client, monkeypatch):
+    await _import_account(async_client, "acc_model_not_found_sse_owner_a", "model-not-found-sse-owner-a@example.com")
+    await _import_account(async_client, "acc_model_not_found_sse_owner_b", "model-not-found-sse-owner-b@example.com")
+    seen_account_ids: list[str | None] = []
+    message = "The model `gpt-5.5` does not exist or you do not have access to it."
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        del headers, access_token, base_url, raise_for_status
+        seen_account_ids.append(account_id)
+        if account_id == "acc_model_not_found_sse_owner_a":
+            raise ProxyResponseError(
+                404,
+                {
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "model_not_found",
+                        "message": message,
+                        "param": "model",
+                    }
+                },
+                failure_phase="status",
+            )
+        yield _success_sse_event()
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    payload = {
+        "model": "gpt-5.5",
+        "instructions": "hi",
+        "input": [{"type": "reasoning", "id": "rs_model_owner", "encrypted_content": "owner-bound"}],
+        "stream": True,
+    }
+    response = await async_client.post("/backend-api/codex/responses", json=payload)
+
+    assert seen_account_ids == ["acc_model_not_found_sse_owner_a"], response.text
+    assert response.status_code == 404, response.text
+    assert response.json()["error"]["code"] == "model_not_found", response.text
 
 
 @pytest.mark.asyncio

@@ -1,16 +1,17 @@
 ## MODIFIED Requirements
 
 ### Requirement: WebSocket full-resend previous-response misses retry without stale anchor
-When a direct WebSocket `response.create` request includes both `previous_response_id` and a self-contained full resend payload, the service MUST retain a safe replay body without `previous_response_id`. If upstream rejects the anchor with `previous_response_not_found` before `response.created`, the service MUST reconnect and replay the retained full payload as a fresh turn instead of forwarding the raw upstream invalid-request error. A payload that only carries incremental tool outputs for tool calls that are not also present in the same request is not self-contained and MUST NOT be replayed as a fresh turn without `previous_response_id`.
-
-A client-supplied `previous_response_id` payload counts as a full resend only when the anchor is the response this downstream connection last completed, that response's request input covered its whole context (it had no anchor, a proxy-injected anchor, or was itself a proven full resend), and the payload's input restates that stored input prefix. A completion recorded from a client-anchored delta stores only the delta, so it never proves a later anchorless replay. Clients such as Codex send `previous_response_id` with only the incremental input, so for any other anchor (one this connection never completed, such as an interrupted response, an accepted prewarm, or a response from an earlier connection) the service cannot tell a delta from a full history. It MUST NOT retain or send an anchorless replay body for such a payload, and a pre-output `previous_response_not_found` MUST reach the client so that it can resend its complete history.
-
-When the service injects a previous response anchor, it MUST carry forward context coverage from the same completion that supplied the anchor, even if a later completion updates shared continuity state while the request is being prepared.
+On a pre-output WebSocket anchor miss, the service MUST retry without the
+anchor only when the client restates the full context of this connection's
+last completed response. Otherwise it MUST NOT retain or send an anchorless
+replay body. A proxy-injected anchor MUST use coverage from the completion
+that supplied it.
 
 #### Scenario: full-resend WebSocket follow-up loses just-completed anchor
 - **WHEN** a WebSocket `/v1/responses` or `/backend-api/codex/responses` follow-up has `previous_response_id`
 - **AND** that anchor is the response this connection last completed
 - **AND** the request payload restates that response's stored input prefix, so it carries enough input to be treated as a full resend
+- **AND** the completed request was unanchored, safely proxy-anchored, or itself a proven full resend
 - **AND** upstream emits `previous_response_not_found` before assigning a response id
 - **THEN** the service reconnects the upstream WebSocket
 - **AND** it replays the same request without `previous_response_id`
@@ -36,3 +37,8 @@ When the service injects a previous response anchor, it MUST carry forward conte
 - **AND** the follow-up input restates that delta and adds new items
 - **THEN** the service MUST NOT retain an anchorless replay body for that request
 - **AND** if upstream emits `previous_response_not_found` before assigning a response id, the downstream client receives `previous_response_not_found` rather than a fresh turn that omits the earlier context
+
+#### Scenario: Another completion arrives after anchor selection
+- **WHEN** the service selects an anchor to inject
+- **AND** another completion updates shared continuity state during request preparation
+- **THEN** the selected anchor retains the coverage of its own completion

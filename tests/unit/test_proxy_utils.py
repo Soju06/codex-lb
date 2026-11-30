@@ -27335,10 +27335,7 @@ async def test_prepare_websocket_response_create_request_injected_anchor_inherit
     monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
 
     prepared = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {"type": "response.create", "model": "gpt-5.1", "input": unanchored_input},
-        ),
+        {"type": "response.create", "model": "gpt-5.1", "input": unanchored_input},
         headers={"session_id": "turn_ws_injected_coverage"},
         codex_session_affinity=True,
         openai_cache_affinity=True,
@@ -27390,15 +27387,12 @@ async def test_prepare_websocket_response_create_request_does_not_fresh_retry_un
     monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
 
     prepared = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {
-                "type": "response.create",
-                "model": "gpt-5.1",
-                "previous_response_id": "resp_interrupted_unknown_to_proxy",
-                "input": codex_delta,
-            },
-        ),
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "previous_response_id": "resp_interrupted_unknown_to_proxy",
+            "input": codex_delta,
+        },
         headers={"session_id": "turn_ws_unknown_anchor_delta"},
         codex_session_affinity=True,
         openai_cache_affinity=True,

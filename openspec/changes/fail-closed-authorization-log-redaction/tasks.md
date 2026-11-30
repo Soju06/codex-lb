@@ -9,6 +9,9 @@
 - [x] 2.2 Text and JSON formatters keep the following line
 - [x] 2.3 Existing Basic, Bearer, and Proxy-Authorization behavior is unchanged
 - [x] 2.4 Idempotence covers the new inputs
+- [x] 2.5 A quoted `"[REDACTED]"` after an unquoted key fails closed, and fields after a JSON-redacted value stay
+- [x] 2.6 A WARNING-level `Basic` credential keeps the text after its comma
+- [x] 2.7 A long whitespace run after `Authorization:` redacts in linear time
 
 ## 3. Verification
 

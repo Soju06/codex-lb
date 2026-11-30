@@ -28,14 +28,19 @@ _SENSITIVE_LOG_VALUE_PATTERNS = (
 # first ``,``/``&``, so redact to the end of the current line (#2028). Basic
 # keeps the comma bound via pattern 2. It runs before the Bearer/Basic passes
 # and skips a value only when a token those passes will redact follows the
-# scheme, or when the JSON pass already replaced the whole quoted value. A
-# malformed ``Bearer-x ...`` / ``Bearer, ...`` value, or one that arrives as a
-# literal ``Bearer [REDACTED], ...``, is therefore never mistaken for a
-# handled one. Only a double quote may follow the key so single-quoted
-# Python-repr keys stay with ``_PYTHON_REPR_SENSITIVE_LOG_VALUE_PATTERN``.
+# scheme. A malformed ``Bearer-x ...`` / ``Bearer, ...`` value, or one that
+# arrives as a literal ``Bearer [REDACTED], ...`` or ``"[REDACTED]", ...``,
+# is therefore never mistaken for a handled one. The first branch matches only
+# the exact ``"authorization": "[REDACTED]"`` shape the JSON pass writes (that
+# pass rewrites any such quoted value), and the callback keeps it unchanged.
+# Only a double quote may follow the key so single-quoted Python-repr keys stay
+# with ``_PYTHON_REPR_SENSITIVE_LOG_VALUE_PATTERN``. Possessive whitespace
+# keeps a long blank run after the separator linear: the value must start with
+# a non-space character, so giving whitespace back can never produce a match.
 _FAIL_CLOSED_AUTHORIZATION_PATTERN = re.compile(
-    r"""(?i)(authorization"?\s*[=:]\s*)"""
-    r"""(?!"\[REDACTED\]"|["']?\s*(?:bearer\s+[A-Za-z0-9._~+/=:-]|basic\s+[A-Za-z0-9+/=]))(\S.*)"""
+    r"""(?i)(?P<json_redacted>"authorization"\s*+:\s*+"\[REDACTED\]")"""
+    r"""|(?P<key>authorization"?\s*+[=:]\s*+)"""
+    r"""(?!["']?\s*+(?:bearer\s+[A-Za-z0-9._~+/=:-]|basic\s+[A-Za-z0-9+/=]))\S.*"""
 )
 _LINE_BREAKS = re.compile(r"(\r\n|\n|\r)")
 # RFC 7617 ``Basic <base64>`` token: a reversible encoding of ``user:password``
@@ -171,7 +176,7 @@ def _redact_secret_patterns_on_line(text: str) -> str:
     redacted = _JSON_SENSITIVE_LOG_VALUE_PATTERN.sub(_redact_json_secret, redacted)
     redacted = _SENSITIVE_LOG_VALUE_PATTERNS[0].sub(_redact_keyed_secret, redacted)
     # Before the token passes, so it classifies the value as it arrived.
-    redacted = _FAIL_CLOSED_AUTHORIZATION_PATTERN.sub(_redact_authorization_value, redacted)
+    redacted = _FAIL_CLOSED_AUTHORIZATION_PATTERN.sub(_redact_fail_closed_authorization, redacted)
     redacted = _SENSITIVE_LOG_VALUE_PATTERNS[1].sub(_redact_bearer_token, redacted)
     redacted = _BASIC_TOKEN_PATTERN.sub(_redact_bearer_token, redacted)
     redacted = _SENSITIVE_LOG_VALUE_PATTERNS[2].sub(_redact_authorization_value, redacted)
@@ -209,8 +214,6 @@ def redact_rendered_log_text(text: str, *, keyed_secrets: bool = True) -> str:
         redacted = text
         if "@" in text and "://" in text:
             redacted = _USERINFO_PATTERN.sub(_redact_userinfo, redacted)
-        if any(precheck in text for precheck in _BASIC_TOKEN_PRECHECKS):
-            redacted = _map_log_lines(redacted, _redact_basic_tokens_on_line)
         if _INVITE_PATH_PRECHECK in text:
             # Access logs are INFO: the path secret must be masked even when the
             # keyed pass below is skipped for cost.
@@ -219,12 +222,15 @@ def redact_rendered_log_text(text: str, *, keyed_secrets: bool = True) -> str:
             # Same reason, for the query string: the access log renders the
             # whole request line, and this route's is an authorization code.
             redacted = _map_log_lines(redacted, _redact_oidc_callback_on_line)
-        if not keyed_secrets:
-            return redacted
-        folded = text.casefold()
-        for hint in _SECRET_HINTS:
-            if hint in folded:
+        if keyed_secrets:
+            folded = text.casefold()
+            if any(hint in folded for hint in _SECRET_HINTS):
+                # Includes the Basic pass, after the authorization values are
+                # classified as they arrived; a Basic token masked here first
+                # would read as an unhandled ``Basic [REDACTED]`` value.
                 return _redact_secret_patterns(redacted)
+        if any(precheck in text for precheck in _BASIC_TOKEN_PRECHECKS):
+            redacted = _map_log_lines(redacted, _redact_basic_tokens_on_line)
         return redacted
     except Exception:
         return _REDACTION_FAILED_PLACEHOLDER
@@ -265,6 +271,12 @@ def _redact_bearer_token(match: re.Match[str]) -> str:
 
 def _redact_authorization_value(match: re.Match[str]) -> str:
     return f"{match.group(1)}{_LOG_REDACTION}"
+
+
+def _redact_fail_closed_authorization(match: re.Match[str]) -> str:
+    if match.group("json_redacted") is not None:
+        return match.group(0)
+    return f"{match.group('key')}{_LOG_REDACTION}"
 
 
 def _utc_converter(seconds: float | None) -> time.struct_time:

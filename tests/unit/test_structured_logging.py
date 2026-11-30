@@ -537,6 +537,8 @@ _FAIL_CLOSED_AUTHORIZATION_CASES = [
     # A value that arrives already reading [REDACTED] was not redacted by any pass.
     ("Authorization: Bearer [REDACTED], response=QA_SECRET", "Authorization: [REDACTED]"),
     ("Authorization: Basic [REDACTED], response=QA_SECRET", "Authorization: [REDACTED]"),
+    # A quoted marker after an unquoted key was not written by the JSON pass.
+    ('Authorization: "[REDACTED]", response=QA_SECRET', "Authorization: [REDACTED]"),
 ]
 _FAIL_CLOSED_LEAK_MARKERS = ("QA_SECRET", "response=", "Signature=", "6629fae4", "fe5f80f7")
 
@@ -559,6 +561,42 @@ def test_warning_record_fails_closed_for_non_basic_authorization(text_formatter,
     assert output.endswith(f"upstream rejected {expected}\n")
     for marker in _FAIL_CLOSED_LEAK_MARKERS:
         assert marker not in output
+
+
+def test_warning_record_keeps_fields_after_json_redacted_authorization(text_formatter):
+    output = _render(
+        text_formatter,
+        _record(
+            'upstream rejected {"authorization": "Digest u, response=QA_SECRET", "status": "failed"}',
+            level=logging.WARNING,
+        ),
+    )
+
+    assert output.endswith('upstream rejected {"authorization": "[REDACTED]", "status": "failed"}\n')
+    assert "QA_SECRET" not in output
+
+
+def test_warning_record_basic_credential_keeps_the_comma_bound(text_formatter):
+    output = _render(
+        text_formatter,
+        _record("upstream rejected Authorization: Basic dXNlcjpwYXNz, request_id=123", level=logging.WARNING),
+    )
+
+    assert output.endswith("upstream rejected Authorization: [REDACTED], request_id=123\n")
+    assert "dXNlcjpwYXNz" not in output
+
+
+def test_authorization_followed_by_long_whitespace_run_redacts_in_linear_time():
+    import time
+
+    text = "Authorization:" + " " * 50_000
+    started = time.perf_counter()
+    redacted = runtime_logging.redact_rendered_log_text(text)
+    elapsed = time.perf_counter() - started
+
+    assert redacted.startswith("Authorization:")
+    # Quadratic backtracking took about 0.3s for 8,000 spaces and grows 4x per doubling.
+    assert elapsed < 0.5
 
 
 @pytest.mark.parametrize("log_format", ["text", "json"])

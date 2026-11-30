@@ -14,7 +14,8 @@ patterns. Whether a value qualifies MUST be decided from the value as it
 arrived, before the token patterns run. Every other authorization value,
 including one whose scheme is not Bearer or Basic, one that only begins with
 `Bearer` or `Basic` without a token, one that arrives already reading
-`Bearer [REDACTED]` or `Basic [REDACTED]`, and one whose key is followed by a
+`Bearer [REDACTED]`, `Basic [REDACTED]`, or a quoted `"[REDACTED]"` after an
+unquoted key, and one whose key is followed by a
 closing double quote before the separator, MUST be redacted through the end of
 the current line. Records below WARNING MUST still skip these keyed patterns.
 
@@ -100,6 +101,14 @@ the current line. Records below WARNING MUST still skip these keyed patterns.
 
 - **GIVEN** a WARNING or higher record contains
   `Authorization: Bearer [REDACTED], response=SECRET`
+- **WHEN** the text formatter renders the record
+- **THEN** the rendered text contains `Authorization: [REDACTED]`
+- **AND** neither `response=` nor `SECRET` appears
+
+#### Scenario: A quoted marker after an unquoted key fails closed
+
+- **GIVEN** a WARNING or higher record contains
+  `Authorization: "[REDACTED]", response=SECRET`
 - **WHEN** the text formatter renders the record
 - **THEN** the rendered text contains `Authorization: [REDACTED]`
 - **AND** neither `response=` nor `SECRET` appears

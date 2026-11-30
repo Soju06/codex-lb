@@ -21,10 +21,20 @@ rendered log text. Resolves the auth-param-list and quoted-key classes of
   `Bearer-x a, response=...`, `Bearer, ...` or `Bearer "..."`) was never
   redacted by the Bearer pass and previously leaked whole; it now fails
   closed too.
-- Known limit: a value that already contains a literal `[REDACTED]` at the
-  start (`Authorization: [REDACTED], response=...`) is treated as handled.
-  The pattern cannot tell it apart from its own Basic output on a second
-  pass, and skipping it is what keeps redaction idempotent.
+- A value that arrives already reading `[REDACTED]`, quoted or not, is not
+  exempt: nothing tells it apart from text an upstream wrote, so
+  `Authorization: "[REDACTED]", response=...` renders as
+  `Authorization: [REDACTED]`. The one exemption is the exact
+  `"authorization": "[REDACTED]"` shape the JSON pass writes. That pass rewrites
+  every quoted value under that key, so the shape always holds its own output.
+- Classification sees the value as it arrived. At WARNING and above the outer
+  Basic-token pass in `redact_rendered_log_text` is skipped because the keyed
+  passes include it; otherwise `Authorization: Basic <token>, request_id=123`
+  would reach the fail-closed pattern as `Basic [REDACTED], ...` and lose
+  `request_id=123`. Records below WARNING still get the standalone Basic pass.
+- Whitespace after the separator is matched possessively. The value must start
+  with a non-space character, so backtracking into that run can never match,
+  and without it a long blank run cost quadratic time inside a logging call.
 - Only a double quote may sit between the key and the separator. Single-quoted
   Python-repr keys stay with the Python-repr pattern.
 

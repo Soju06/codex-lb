@@ -363,7 +363,7 @@ jobs:
           uv run pytest -q -ra tests/integration/test_native_routed_egress.py tests/integration/test_native_sse_egress.py tests/integration/test_native_websocket_events.py tests/integration/test_native_websocket_provenance.py tests/integration/test_native_usage_egress.py
 
       - name: Audit Rust dependencies and licenses
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
         with:
           rust-version: "1.99.1"
           command: check

@@ -5,6 +5,8 @@ When a direct WebSocket `response.create` request includes both `previous_respon
 
 A client-supplied `previous_response_id` payload counts as a full resend only when the anchor is the response this downstream connection last completed, that response's request input covered its whole context (it had no anchor, a proxy-injected anchor, or was itself a proven full resend), and the payload's input restates that stored input prefix. A completion recorded from a client-anchored delta stores only the delta, so it never proves a later anchorless replay. Clients such as Codex send `previous_response_id` with only the incremental input, so for any other anchor (one this connection never completed, such as an interrupted response, an accepted prewarm, or a response from an earlier connection) the service cannot tell a delta from a full history. It MUST NOT retain or send an anchorless replay body for such a payload, and a pre-output `previous_response_not_found` MUST reach the client so that it can resend its complete history.
 
+When the service injects a previous response anchor, it MUST carry forward context coverage from the same completion that supplied the anchor, even if a later completion updates shared continuity state while the request is being prepared.
+
 #### Scenario: full-resend WebSocket follow-up loses just-completed anchor
 - **WHEN** a WebSocket `/v1/responses` or `/backend-api/codex/responses` follow-up has `previous_response_id`
 - **AND** that anchor is the response this connection last completed

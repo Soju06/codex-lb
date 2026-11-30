@@ -27326,8 +27326,12 @@ async def test_prepare_websocket_response_create_request_injected_anchor_inherit
         {"role": "user", "content": [{"type": "input_text", "text": "new message"}]},
     ]
 
+    async def reserve_after_other_completion(*args, **kwargs):
+        continuity_state.last_completed_response_id = "resp_other_connection"
+        continuity_state.last_completed_input_covers_context = not stored_covers_context
+
     monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
-    monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", reserve_after_other_completion)
     monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
 
     prepared = await service._prepare_websocket_response_create_request(

@@ -6,8 +6,9 @@ The origin MAY rebind an owner-forwarded HTTP bridge bootstrap request only
 after a pre-dispatch `bridge_drain_active` rejection. The bridge key MUST be a
 session-header or thread-header key, and the incoming request MUST NOT carry a
 turn-state header.
-The origin MUST preserve the owner's rejection while a foreign lease blocks
-takeover, including when the local claim loses a race to a foreign owner.
+The local claim MUST NOT replace a live foreign lease, regardless of the
+earlier routing lookup. If a live foreign lease blocks the claim, the origin
+MUST preserve the owner's rejection.
 
 #### Scenario: Pre-dispatch drain rejection rebinds bootstrap request
 
@@ -15,6 +16,7 @@ takeover, including when the local claim loses a race to a foreign owner.
   thread-header key and whose incoming headers contain no turn state
 - **AND** the target owner rejects it with `bridge_drain_active` before
   dispatching upstream
+- **AND** no live foreign lease blocks the local claim
 - **WHEN** the origin evaluates local bootstrap recovery
 - **THEN** it may create or reuse a local bridge session for the request
 
@@ -37,12 +39,11 @@ unattached durable anchor do not establish that a fresh session can replay it.
 
 ### Requirement: Drain recovery must not replay a continuation or an ambiguous send
 
-The origin MUST NOT use this draining-owner bootstrap rebind for an ambiguous
-dispatch, a request with `previous_response_id`, or a failure whose public code
-does not prove draining-owner rejection. Existing bootstrap recovery for other
-owner failure codes is unchanged. An explicit previous-response continuation
-rejected with `bridge_drain_active` MUST preserve the owner's original envelope
-and MUST NOT enter generic previous-response recovery.
+Drain rebind MUST require `bridge_drain_active` and proven pre-dispatch
+failure. A receiver rejection MUST carry the trusted pre-dispatch refusal
+marker. Explicit `previous_response_id` continuations MUST preserve the drain
+rejection and MUST NOT enter generic continuation recovery. Bootstrap recovery
+for other owner error codes is unchanged.
 
 #### Scenario: Ambiguous drain failure does not rebind
 

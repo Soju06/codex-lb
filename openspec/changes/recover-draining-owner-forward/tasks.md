@@ -1,7 +1,7 @@
 ## 1. Drain Recovery
 
-- [x] 1.1 Expose pre-dispatch owner-forward outcomes (not dispatched / receiver rejected) to the recovery gate.
-- [x] 1.2 Allow bootstrap rebind for `bridge_drain_active` only on pre-dispatch rejection; turn-state keys need a session/thread fallback.
+- [x] 1.1 Require trusted pre-dispatch refusal evidence for a receiver's drain rejection.
+- [x] 1.2 Rebind only session/thread bootstrap without an incoming turn-state header. Refuse a live foreign lease at claim time.
 - [x] 1.3 Keep previous-response continuations out of the bootstrap rebind path.
 
 ## 2. Validation

@@ -2812,6 +2812,11 @@ class _HTTPBridgeStreamingMixin:
                                 (should_attempt_bootstrap_rebind or should_attempt_turn_state_takeover)
                                 and not owner_forward_fresh_replay
                             ),
+                            drain_recovery_rebind=(
+                                should_attempt_bootstrap_rebind
+                                and _owner_forward_failure_was_pre_dispatch(exc)
+                                and _http_bridge_error_code(exc) == "bridge_drain_active"
+                            ),
                             durable_lookup=durable_lookup,
                             request_stage=(
                                 request_state.request_stage

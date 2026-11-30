@@ -38,6 +38,7 @@ from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import (
     Account,
     AccountStatus,
+    ApiKeyUsageReservation,
     DashboardSettings,
     HttpBridgeSessionRecord,
     HttpBridgeSessionState,
@@ -48,6 +49,7 @@ from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
 from app.modules.proxy._service import support as proxy_support
 from app.modules.proxy._service.http_bridge import helpers as http_bridge_helpers_module
+from app.modules.proxy._service.http_bridge import mixin as http_bridge_mixin_module
 from app.modules.proxy._service.http_bridge import owner_forwarding as http_bridge_owner_forwarding_module
 from app.modules.proxy._service.http_bridge import quarantine as http_bridge_quarantine_module
 from app.modules.proxy._service.http_bridge import retry_circuit as http_bridge_retry_circuit_module
@@ -19039,6 +19041,7 @@ async def test_v1_responses_session_header_live_draining_foreign_lease_keeps_ret
                     "HTTP bridge owner is draining",
                     error_type="server_error",
                 ),
+                local_pre_dispatch_refusal=True,
             ),
             outcome=http_bridge_owner_forwarding_module._OwnerForwardOutcome.RECEIVER_REJECTED,
         )
@@ -19084,3 +19087,148 @@ async def test_v1_responses_session_header_live_draining_foreign_lease_keeps_ret
 
     assert response.status_code == 503, response.text
     assert response.json()["error"]["code"] == "bridge_drain_active"
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_session_header_trusted_drain_refusal_rebinds_locally_and_settles_reservation(
+    async_client,
+    app_instance,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A trusted pre-dispatch drain refusal with no blocking lease lets the
+    bootstrap request complete locally exactly once, on the original API-key
+    reservation, which is settled rather than released or re-reserved.
+    """
+    _install_bridge_settings_with_limits(
+        monkeypatch,
+        enabled=True,
+        instance_id="instance-b",
+        instance_ring=["instance-a", "instance-b"],
+    )
+    await _import_account(
+        async_client,
+        "acc_http_bridge_drain_rebind_route",
+        "http-bridge-drain-rebind-route@example.com",
+    )
+    response = await async_client.put("/api/settings", json={"apiKeyAuthEnabled": True})
+    assert response.status_code == 200
+    response = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "drain-rebind-route-key",
+            "limits": [{"limitType": "total_tokens", "limitWindow": "daily", "maxValue": 1_000_000}],
+        },
+    )
+    assert response.status_code == 200, response.text
+    api_key_id = response.json()["id"]
+    auth_headers = {"Authorization": f"Bearer {response.json()['key']}"}
+
+    service = get_proxy_service_for_app(app_instance)
+    session_header = "drain-rebind-route-session"
+    upstream = _FakeBridgeUpstreamWebSocket("resp_drain_rebind_route")
+    reserved_ids: list[str] = []
+    finalized_ids: list[str] = []
+    released_ids: list[str] = []
+    forward_calls = 0
+
+    api_keys_service_cls = proxy_module.ApiKeysService
+    original_enforce = api_keys_service_cls._enforce_limits_for_request_once
+    original_finalize = api_keys_service_cls.finalize_usage_reservation
+    original_release = api_keys_service_cls.release_usage_reservation
+
+    async def spy_enforce(self, key_id, **kwargs):
+        reservation = await original_enforce(self, key_id, **kwargs)
+        if reservation is not None:
+            reserved_ids.append(reservation.reservation_id)
+        return reservation
+
+    async def spy_finalize(self, reservation_id, **kwargs):
+        finalized_ids.append(reservation_id)
+        return await original_finalize(self, reservation_id, **kwargs)
+
+    async def spy_release(self, reservation_id):
+        released_ids.append(reservation_id)
+        return await original_release(self, reservation_id)
+
+    class Ring:
+        async def list_active(self, *, require_endpoint: bool = False) -> list[str]:
+            return ["instance-a", "instance-b"]
+
+        async def resolve_endpoint(self, instance_id: str) -> str:
+            assert instance_id == "instance-a"
+            return "http://instance-a"
+
+    async def fake_forward_http_bridge_request_to_owner(
+        *, owner_forward: proxy_module._HTTPBridgeOwnerForward, **_kwargs: Any
+    ) -> AsyncGenerator[str, None]:
+        nonlocal forward_calls
+        forward_calls += 1
+        raise http_bridge_owner_forwarding_module._OwnerForwardRequestError(
+            proxy_module.ProxyResponseError(
+                503,
+                proxy_module.openai_error(
+                    "bridge_drain_active",
+                    "HTTP bridge owner is draining",
+                    error_type="server_error",
+                ),
+                local_pre_dispatch_refusal=True,
+            ),
+            outcome=http_bridge_owner_forwarding_module._OwnerForwardOutcome.RECEIVER_REJECTED,
+        )
+        yield ""
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        return upstream
+
+    async def fake_ensure_fresh_with_budget(self, account, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return account
+
+    async def owner_is_instance_a(key, settings, ring_membership=None):
+        del key, settings, ring_membership
+        return "instance-a"
+
+    monkeypatch.setattr(http_bridge_mixin_module, "_http_bridge_owner_instance", owner_is_instance_a)
+    monkeypatch.setattr(api_keys_service_cls, "_enforce_limits_for_request_once", spy_enforce)
+    monkeypatch.setattr(api_keys_service_cls, "finalize_usage_reservation", spy_finalize)
+    monkeypatch.setattr(api_keys_service_cls, "release_usage_reservation", spy_release)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+    monkeypatch.setattr(service, "_forward_http_bridge_request_to_owner", fake_forward_http_bridge_request_to_owner)
+
+    original_ring = service._ring_membership
+    service._ring_membership = cast(Any, Ring())
+    try:
+        response = await async_client.post(
+            "/v1/responses",
+            headers={**auth_headers, "x-codex-session-id": session_header},
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": "continue",
+            },
+        )
+    finally:
+        service._ring_membership = original_ring
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "completed"
+    assert forward_calls == 1
+    assert len(upstream.sent_text) == 1
+    assert len(reserved_ids) == 1
+    assert finalized_ids == reserved_ids
+    assert released_ids == []
+    async with SessionLocal() as db_session:
+        reservation_stmt = select(ApiKeyUsageReservation).where(ApiKeyUsageReservation.api_key_id == api_key_id)
+        rows = (await db_session.execute(reservation_stmt)).scalars().all()
+        lease_rows = (await db_session.execute(select(HttpBridgeSessionRecord))).scalars().all()
+    assert [(row.id, row.status) for row in rows] == [(reserved_ids[0], "finalized")]
+    assert all(row.owner_instance_id == "instance-b" for row in lease_rows)

@@ -409,8 +409,14 @@ async def _service_circuit_breaker_context(
     *,
     settings: Settings | None = None,
     account_id: str | None = None,
+    deadline: asyncio.Timeout | None = None,
 ) -> AsyncGenerator[aiohttp.ClientResponse]:
-    """Wrap an async context manager with circuit breaker protection."""
+    """Wrap an async context manager with circuit breaker protection.
+
+    ``deadline`` is an enclosing ``asyncio.timeout`` scope. It cancels this
+    block before it converts to ``TimeoutError``, so an expired scope is
+    recorded here as a timeout; any other cancellation stays neutral.
+    """
     effective_settings = settings or get_settings()
     cb = _account_circuit_breaker(account_id, effective_settings)
     is_probe = False
@@ -433,6 +439,10 @@ async def _service_circuit_breaker_context(
             else:
                 await cb._record_success()
     except CircuitBreakerOpenError:
+        raise
+    except asyncio.CancelledError:
+        if cb is not None and deadline is not None and deadline.expired():
+            await _record_account_circuit_breaker_failure(cb, asyncio.TimeoutError("Request to upstream timed out"))
         raise
     except Exception as e:
         if cb is not None:
@@ -4993,6 +5003,8 @@ class _CompactCommandTransport:
             ) as python_response:
                 yield python_response
 
+        compact_deadline = asyncio.timeout(compact_timeout_seconds)
+
         @asynccontextmanager
         async def _response_context() -> AsyncGenerator[
             aiohttp.ClientResponse | NativeEgressResponse | _CodexSSEResponse
@@ -5002,6 +5014,7 @@ class _CompactCommandTransport:
                     cast(AsyncContextManager[aiohttp.ClientResponse], _direct_response_context()),
                     settings=settings,
                     account_id=self.account_id,
+                    deadline=compact_deadline,
                 ) as response:
                     yield response
                 return
@@ -5043,7 +5056,7 @@ class _CompactCommandTransport:
 
         try:
             # Native-to-aiohttp and routed fallback must share the budget with response reads.
-            async with asyncio.timeout(compact_timeout_seconds), _response_context() as resp:
+            async with compact_deadline, _response_context() as resp:
                 status_code = resp.status
                 if resp.status >= 400:
                     if self.route is not None:

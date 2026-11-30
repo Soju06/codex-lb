@@ -1142,19 +1142,19 @@ class _CompactMixin:
                 account_response_create_lease: AccountLease | None = None,
             ) -> CompactResponsePayload:
                 nonlocal route_fallback_used, route_mode, route_pool_id, route_endpoint_id
-                access_token = proxy._encryptor.decrypt(target.access_token_encrypted)
-                account_id = _header_account_id(target.chatgpt_account_id)
-                remaining_budget = _remaining_budget_seconds(proxy, deadline)
-                if remaining_budget <= 0:
-                    logger.warning(
-                        "Compact request budget exhausted before upstream call request_id=%s account_id=%s",
-                        request_id,
-                        target.id,
-                    )
-                    _raise_proxy_budget_exhausted()
                 create_lease: AdmissionLease | None = None
                 timeout_tokens: Any | None = None
                 try:
+                    access_token = proxy._encryptor.decrypt(target.access_token_encrypted)
+                    account_id = _header_account_id(target.chatgpt_account_id)
+                    remaining_budget = _remaining_budget_seconds(proxy, deadline)
+                    if remaining_budget <= 0:
+                        logger.warning(
+                            "Compact request budget exhausted before upstream call request_id=%s account_id=%s",
+                            request_id,
+                            target.id,
+                        )
+                        _raise_proxy_budget_exhausted()
                     if account_response_create_lease is None:
                         account_response_create_lease = await proxy._acquire_account_response_create_lease_or_overload(
                             account_id=target.id,

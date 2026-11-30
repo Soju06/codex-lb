@@ -13277,6 +13277,61 @@ async def test_compact_direct_native_fallback_shares_deadline(monkeypatch, compa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["deadline", "external_cancel"])
+async def test_compact_direct_breaker_records_shared_deadline_not_external_cancel(
+    monkeypatch, compact_transport_clock, trigger
+):
+    budget = 0.5
+    settings = proxy_module.get_settings().model_copy(update={"compact_request_budget_seconds": budget})
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        proxy_module,
+        "current_resilience_toggles",
+        lambda **_kwargs: SimpleNamespace(circuit_breaker_enabled=True),
+    )
+    cb = _CBStub()
+    monkeypatch.setattr(proxy_module, "get_circuit_breaker_for_account", lambda _aid: cb)
+    response = _JsonCompactResponse({"object": "response.compaction", "output": []})
+    session = _CompactSession(response)
+    owner = asyncio.current_task()
+    assert owner is not None
+
+    async def native_request(_request):
+        if trigger == "deadline":
+            await compact_transport_clock(budget + 0.1)
+        else:
+            owner.cancel()
+            await asyncio.sleep(0)
+        raise proxy_module.NativeEgressUnavailable("helper did not start")
+
+    monkeypatch.setattr(proxy_module, "discover_native_egress_client", lambda: SimpleNamespace(request=native_request))
+    payload = proxy_module.ResponsesCompactRequest.model_validate(
+        {"model": "gpt-5.1", "instructions": "hi", "input": []}
+    )
+
+    async def compact():
+        await proxy_module.compact_responses(
+            payload,
+            headers={},
+            access_token="token",
+            account_id="acc_direct",
+            session=cast(proxy_module.aiohttp.ClientSession, session),
+        )
+
+    if trigger == "deadline":
+        with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+            await compact()
+        assert _proxy_error_message(exc_info.value) == "Request to upstream timed out"
+        assert len(cb.failures) == 1
+        assert isinstance(cb.failures[0], asyncio.TimeoutError)
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await compact()
+        assert cb.failures == []
+    assert cb.successes == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_during_close", [False, True])
 async def test_compact_socks_closes_once_before_response_transfer(
     monkeypatch, compact_transport_clock, cancel_during_close

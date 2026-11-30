@@ -2,7 +2,7 @@
 
 ### Requirement: Scheduler is safe in multi-replica deployments
 
-The system MUST guarantee at-most-once execution for each due schedule slot `(job_id, scheduled_for)` across replicas. A running claim MUST be reclaimable only after it has been held longer than its own reclaim window, and that window MUST cover the larger of the compact request budget captured on the run row when the claim was made (`automation_runs.claim_budget_seconds`, stored on every fresh claim and every reclaim) and the effective budget when staleness is judged, so a later dashboard change can only widen a live claim's window, never narrow it. A run's compact request timeout MUST NOT exceed that captured budget (the core compact deadline still follows the current budget, so lowering it can end the request early but never reclaims the slot early). Rows claimed before the budget was stored (NULL) MUST fall back to the current effective compact request budget.
+Pin-aware replicas MUST execute each due schedule slot `(job_id, scheduled_for)` at most once while its owner may still be running. Each claim and reclaim MUST store its compact timeout in `automation_runs.claim_budget_seconds`. The owner's compact timeout MUST NOT exceed that pin. A claim MUST NOT be reclaimed until its age exceeds the larger of its pin (if present) and the current budget, plus 30 seconds. A rollout from pre-pin replicas MUST drain their active claims before changing the budget.
 
 #### Scenario: Two replicas contend for the same due job
 
@@ -23,19 +23,26 @@ The system MUST guarantee at-most-once execution for each due schedule slot `(jo
 - **THEN** the run is not reclaimed and no second compact ping is started for that slot
 - **AND** the run becomes reclaimable only once it has been held longer than 630 seconds
 
+#### Scenario: Budget raised and lowered again preserves a pin-aware owner's reclaim floor
+
+- **GIVEN** a running claim pinned at 60 seconds by a pin-aware replica, which executes the compact request under 60 seconds
+- **WHEN** the dashboard budget is raised to 600 seconds and then lowered to 60 seconds again, and another pin-aware replica evaluates the slot 80 seconds after the claim
+- **THEN** the claim is not reclaimed, because the owner may still be running within its pinned 60 seconds plus grace
+- **AND** the same replica reclaims it once it has been held longer than 90 seconds, re-pinning the row to the budget in effect at that moment
+
 #### Scenario: Raising the dashboard compact budget widens the window of a claim pinned lower
 
-- **GIVEN** a running claim whose captured budget is 60 seconds, held for 200 seconds
-- **WHEN** the effective compact request budget is 600 seconds (a writer that does not refresh the pin, such as a pre-upgrade replica during a rolling deploy, may be executing this claim under it)
+- **GIVEN** a running claim whose stored budget is 60 seconds, held for 200 seconds
+- **WHEN** the effective compact request budget is 600 seconds (a pre-pin writer that advanced the claim without refreshing the stored budget may be executing under it; this is a best-effort widening, not a guarantee)
 - **THEN** the claim is not reclaimed
 - **AND** it becomes reclaimable only once it has been held longer than 630 seconds
 
 #### Scenario: Legacy claim without a captured budget follows the current budget
 
-- **GIVEN** a running claim whose `claim_budget_seconds` is NULL, held for 200 seconds
+- **GIVEN** a running claim whose `claim_budget_seconds` is NULL, held for 200 seconds (outside the pin-aware guarantee)
 - **WHEN** the effective compact request budget is 600 seconds
 - **THEN** the claim is still in flight
-- **AND** once the effective budget is 60 seconds the same claim is reclaimed
+- **AND** once the effective budget is 60 seconds the same claim is reclaimed, which is the documented limit for rows no pin-aware replica stored a budget on
 
 
 #### Scenario: Default reclaim window follows the default compact budget

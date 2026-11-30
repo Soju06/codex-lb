@@ -10,6 +10,7 @@ from sqlalchemy import text
 
 import app.modules.settings.api as settings_api_module
 from app.core.auth import generate_unique_account_id
+from app.core.config.settings import Settings
 from app.core.config.settings_cache import get_settings_cache
 from app.db.models import Account, AccountStatus, DashboardSettings, ProxyEndpoint
 from app.db.session import SessionLocal
@@ -2209,9 +2210,15 @@ async def test_compact_inherited_budget_respects_explicit_environment(async_clie
 async def test_compact_inherited_budget_uses_dashboard_lease_above_startup(async_client, monkeypatch):
     from app.modules.settings import service as settings_service
 
-    startup = settings_service.get_settings().model_copy(update={"proxy_account_lease_ttl_seconds": 600.0})
+    monkeypatch.delenv("CODEX_LB_COMPACT_REQUEST_BUDGET_SECONDS", raising=False)
+    startup = Settings(_env_file=None, proxy_account_lease_ttl_seconds=600.0)
     monkeypatch.setattr(settings_service, "get_settings", lambda: startup)
     monkeypatch.setattr(settings_api_module, "get_app_settings", lambda: startup)
+    initial = await async_client.get("/api/settings")
+    assert initial.status_code == 200
+    assert initial.json()["compactRequestBudgetSeconds"] == 600
+    assert initial.json()["compactRequestBudgetInheritedSeconds"] == 600
+
     configured = await async_client.put(
         "/api/settings",
         json={

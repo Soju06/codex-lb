@@ -6019,6 +6019,82 @@ async def test_automations_scheduler_reclaim_honours_budget_pinned_at_claim_when
 
 
 @pytest.mark.asyncio
+async def test_automations_scheduler_keeps_pinned_owner_window_across_raise_and_lower_of_budget(db_setup, monkeypatch):
+    """60 -> 600 -> 60: a pin-aware owner runs under its own 60 s pin, so the window never drops below it."""
+    del db_setup
+    account = (await _create_accounts("auto-raise-lower-budget"))[0]
+    due_slot = datetime(2026, 9, 9, 1, 0, 0)
+    compact_calls: list[str | None] = []
+    compact_timeouts: list[float] = []
+
+    async def _fake_compact(*_args, **kwargs):
+        compact_calls.append(kwargs.get("account_id"))
+        return SimpleNamespace()
+
+    real_wait_for = asyncio.wait_for
+
+    async def _recording_wait_for(awaitable, timeout):
+        compact_timeouts.append(timeout)
+        return await real_wait_for(awaitable, timeout)
+
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", _fake_compact)
+    monkeypatch.setattr("app.modules.automations.service.asyncio.wait_for", _recording_wait_for)
+    job_id, run_id = await _create_claimed_scheduled_run(account=account, due_slot=due_slot, claim_budget_seconds=60.0)
+
+    try:
+        await _set_dashboard_compact_budget(600.0)
+        await _set_dashboard_compact_budget(60.0)
+        # Held 80 s: inside the owner's pinned 60 s + 30 s grace, so a second replica must not reclaim it.
+        assert await _run_due_jobs(now_utc=due_slot + timedelta(seconds=81)) == 0
+        assert compact_calls == []
+        async with SessionLocal() as session:
+            untouched_run = await AutomationsRepository(session).get_run(run_id)
+        assert untouched_run is not None
+        assert untouched_run.started_at == due_slot + timedelta(seconds=1)
+        assert untouched_run.claim_budget_seconds == 60.0
+
+        # Past the owner's pinned window the slot is reclaimed once, under the budget now in effect.
+        assert await _run_due_jobs(now_utc=due_slot + timedelta(seconds=100)) == 1
+        assert compact_calls == [account.chatgpt_account_id]
+        assert compact_timeouts == [60.0]
+        async with SessionLocal() as session:
+            runs = await AutomationsRepository(session).list_runs(job_id, limit=10)
+        assert [run.id for run in runs] == [run_id]
+        assert runs[0].status == "success"
+        assert runs[0].claim_budget_seconds == 60.0
+    finally:
+        await _set_dashboard_compact_budget(None)
+
+
+@pytest.mark.asyncio
+async def test_automations_scheduler_unrefreshed_pin_is_outside_the_pin_aware_guarantee(db_setup, monkeypatch):
+    """Documented limit: a pre-pin writer's 600 s attempt on a 60 s pin is protected only while 600 s is current."""
+    del db_setup
+    account = (await _create_accounts("auto-unrefreshed-pin"))[0]
+    due_slot = datetime(2026, 9, 9, 1, 0, 0)
+    compact_calls: list[str | None] = []
+
+    async def _fake_compact(*_args, **kwargs):
+        compact_calls.append(kwargs.get("account_id"))
+        return SimpleNamespace()
+
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", _fake_compact)
+    await _create_claimed_scheduled_run(account=account, due_slot=due_slot, claim_budget_seconds=60.0)
+
+    try:
+        await _set_dashboard_compact_budget(600.0)
+        assert await _run_due_jobs(now_utc=due_slot + timedelta(seconds=200)) == 0
+        assert compact_calls == []
+
+        # Once the budget is lowered again a snapshot cannot tell a pre-pin writer is still running.
+        await _set_dashboard_compact_budget(60.0)
+        assert await _run_due_jobs(now_utc=due_slot + timedelta(seconds=200)) == 1
+        assert compact_calls == [account.chatgpt_account_id]
+    finally:
+        await _set_dashboard_compact_budget(None)
+
+
+@pytest.mark.asyncio
 async def test_automations_scheduler_reclaim_uses_current_budget_for_legacy_row_without_pinned_budget(
     db_setup, monkeypatch
 ):

@@ -2464,3 +2464,36 @@ async def test_proxy_compact_lease_keeps_its_ttl_when_dashboard_lowers_lease_ttl
 
     assert completed.status_code == (502 if abandon_lease else 200)
     assert (await service._load_balancer.account_pressure_snapshot(account_id))[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_proxy_compact_handed_off_lease_released_when_token_decrypt_fails(async_client, monkeypatch):
+    """A decrypt failure before the upstream call must still release the compact lease."""
+    from app.dependencies import get_proxy_service_for_app
+
+    email = "compact-decrypt-fail@example.com"
+    raw_account_id = "acc_compact_decrypt_fail"
+    response = await async_client.post(
+        "/api/accounts/import",
+        files={"auth_json": ("auth.json", json.dumps(_make_auth_json(raw_account_id, email)), "application/json")},
+    )
+    assert response.status_code == 200
+    account_id = generate_unique_account_id(raw_account_id, email)
+
+    service = get_proxy_service_for_app(async_client._transport.app)
+    compact = AsyncMock()
+    monkeypatch.setattr(proxy_module, "core_compact_responses", compact)
+
+    def fail_decrypt(_encrypted: bytes) -> str:
+        raise RuntimeError("decrypt failed")
+
+    monkeypatch.setattr(service._encryptor, "decrypt", fail_decrypt)
+
+    with pytest.raises(RuntimeError, match="decrypt failed"):
+        await async_client.post(
+            "/backend-api/codex/responses/compact",
+            json={"model": "gpt-5.1", "instructions": "hi", "input": []},
+        )
+
+    compact.assert_not_awaited()
+    assert (await service._load_balancer.account_pressure_snapshot(account_id))[0] == 0

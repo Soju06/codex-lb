@@ -41,8 +41,13 @@ leases keep the existing TTL behavior, and stream leases are unchanged.
   each automation compaction runs under the same budget. With the new default
   a claim killed without an orderly release (SIGKILL, OOM, rolling restart)
   becomes reclaimable after 930 s instead of 210 s, and an automation
-  compaction may run for up to 900 s instead of 180 s. The derivation rule is
-  unchanged; only the default value it reads moves.
-- Admission control: ordinary noncompact `response_create` lease recovery
-  remains bounded by the documented 900 s lease TTL (+60 s grace). Compact
-  response-create leases also respect their established request deadline.
+  compaction may run for up to 900 s instead of 180 s. The reclaim formula
+  is unchanged: the current-budget extension can shrink, but the pin still
+  protects a pin-aware owner. Drain active pre-pin claims before changing
+  the budget during a rollout from those versions.
+- Admission control: ordinary noncompact `response_create` leases become
+  reclaimable once the 900 s lease TTL elapses, with no stream grace; the next
+  selection or acquisition reclaims them. The +60 s stream grace applies to
+  stream leases only. Compact response-create leases also keep their
+  established request deadline as a floor, so they are reclaimed no earlier
+  than that deadline.

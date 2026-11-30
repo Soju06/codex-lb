@@ -10015,13 +10015,14 @@ async def test_native_codex_stream_emits_one_marked_transport_terminal(
 ) -> None:
     async def synthetic_failure_stream() -> AsyncIterator[str]:
         yield 'data: {"type":"response.created","response":{"id":"resp_native"}}\n\n'
+        error_payload: dict[str, JsonValue] = {"code": code, "message": message, "param": ["invalid"], **metadata}
         yield TransportRetryExhaustedSse(
             proxy_api.format_sse_event(
                 {
                     "type": event_type,
                     "response": {
                         "id": "resp_transport",
-                        "error": {"code": code, "message": message, "param": ["invalid"], **metadata},
+                        "error": error_payload,
                     },
                 }
             )

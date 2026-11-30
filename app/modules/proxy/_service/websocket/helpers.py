@@ -215,6 +215,9 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_startup_wait_timeout_error as _http_bridge_startup_wait_timeout_error,
 )
 from app.modules.proxy._service.http_bridge.helpers import (
+    _http_bridge_tool_search_pair_is_self_contained as _websocket_tool_search_pair_is_self_contained,
+)
+from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_turn_state_alias_key as _http_bridge_turn_state_alias_key,
 )
 from app.modules.proxy._service.http_bridge.helpers import (
@@ -2334,6 +2337,12 @@ def _trim_websocket_previous_response_input_items(input_items: list[JsonValue]) 
         return replay_safe_input_items
     prefix = input_items[:first_output_index]
     if not all(_is_websocket_previous_response_output_item(item) for item in prefix):
+        return replay_safe_input_items
+    if any(
+        _websocket_input_item_type(item) == "tool_search_call"
+        and not _websocket_tool_search_pair_is_self_contained(input_items, index)
+        for index, item in enumerate(prefix)
+    ):
         return replay_safe_input_items
     return replay_safe_input_items[first_output_index:]
 

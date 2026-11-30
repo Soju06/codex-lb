@@ -5657,9 +5657,15 @@ def test_backend_responses_websocket_injects_interrupted_custom_tool_output_afte
     )
 
 
+@pytest.mark.parametrize(
+    "tool_search_output_call_id",
+    [None, "call_ws_tool_search", "call_other_tool_search"],
+    ids=["function-call", "matching-tool-search-pair", "mismatched-tool-search-pair"],
+)
 def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previous_response_id(
     app_instance,
     monkeypatch,
+    tool_search_output_call_id,
 ):
     fake_upstream = _FakeUpstreamWebSocket(
         [
@@ -5720,12 +5726,8 @@ def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previou
     monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect_proxy_websocket)
     monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
 
-    request_payload = {
-        "type": "response.create",
-        "model": "gpt-5.4",
-        "instructions": "",
-        "previous_response_id": "resp_prev_tool_call",
-        "input": [
+    if tool_search_output_call_id is None:
+        request_input_items = [
             {"type": "reasoning", "summary": []},
             {
                 "type": "message",
@@ -5743,7 +5745,50 @@ def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previou
                 "call_id": "call_repeat",
                 "output": "Wed May 6 16:00:00 UTC 2026",
             },
-        ],
+        ]
+        expected_input = [request_input_items[-1]]
+    else:
+        tool_search_call = {
+            "type": "tool_search_call",
+            "id": "tsc_ws_previous",
+            "call_id": "call_ws_tool_search",
+            "arguments": {"query": "lookup a result"},
+            "execution": "client",
+            "status": "completed",
+        }
+        tool_search_output = {
+            "type": "tool_search_output",
+            "id": "tso_ws_previous",
+            "call_id": tool_search_output_call_id,
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "lookup",
+                    "description": "Look up a result.",
+                    "strict": False,
+                    "parameters": {"type": "object", "properties": {}},
+                    "defer_loading": True,
+                }
+            ],
+            "execution": "client",
+            "status": "completed",
+        }
+        following_input = {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}
+        request_input_items = [tool_search_call, tool_search_output, following_input]
+        sanitized_tool_search_call = {key: value for key, value in tool_search_call.items() if key != "id"}
+        sanitized_tool_search_output = {key: value for key, value in tool_search_output.items() if key != "id"}
+        expected_input = (
+            [sanitized_tool_search_output, following_input]
+            if tool_search_output_call_id == tool_search_call["call_id"]
+            else [sanitized_tool_search_call, sanitized_tool_search_output, following_input]
+        )
+
+    request_payload = {
+        "type": "response.create",
+        "model": "gpt-5.4",
+        "instructions": "",
+        "previous_response_id": "resp_prev_tool_call",
+        "input": request_input_items,
         "stream": True,
     }
 
@@ -5757,13 +5802,7 @@ def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previou
     assert second["type"] == "response.completed"
     sent_payload = json.loads(fake_upstream.sent_text[0])
     assert sent_payload["previous_response_id"] == "resp_prev_tool_call"
-    assert sent_payload["input"] == [
-        {
-            "type": "function_call_output",
-            "call_id": "call_repeat",
-            "output": "Wed May 6 16:00:00 UTC 2026",
-        }
-    ]
+    assert sent_payload["input"] == expected_input
 
 
 def test_v1_responses_websocket_forwards_previous_response_id(app_instance, monkeypatch):

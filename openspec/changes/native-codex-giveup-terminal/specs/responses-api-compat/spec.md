@@ -4,13 +4,9 @@
 
 ### Requirement: Native Codex preserves upstream failure lifecycle
 
-For a native Codex HTTP/SSE Responses request, a raw upstream transport timeout
-or stream EOF without a terminal Responses event and without an internal
-retry-exhaustion marker MUST terminate the downstream stream without
-synthesizing `response.failed`, `error`, or `[DONE]`. The proxy MUST still
-execute reservation, request-log, account-health, and owned-resource cleanup
-before propagating the termination. Non-native and OpenAI-compatible clients
-MUST retain the existing stable terminal-error shaping.
+A raw upstream EOF MUST abort a native Codex HTTP/SSE stream without a terminal
+event or `[DONE]`, even if the core client marks the transport failure.
+Cleanup and failure accounting MUST run. Non-native shaping MUST stay unchanged.
 
 After transport retry exhaustion on a committed native Codex HTTP/SSE
 Responses stream, the proxy MUST send exactly one `response.failed` with the
@@ -21,7 +17,7 @@ the internal transport marker, or forward a trailing `[DONE]`.
 
 - **GIVEN** a native Codex HTTP request has received non-terminal upstream SSE
   events and the retry layer exhausts a transport failure
-- **WHEN** the retry layer emits one marked synthetic transport terminal
+- **WHEN** the retry layer marks the terminal as confirmed retry exhaustion
 - **THEN** the client receives one `response.failed` with the original transport
   code and message and no synthetic delay
 - **AND** the same code remains the internal settlement/log code

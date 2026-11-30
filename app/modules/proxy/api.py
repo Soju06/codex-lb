@@ -100,6 +100,7 @@ from app.core.errors import (
     PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE,
     SYNTHETIC_TRANSPORT_FAILURE_CODES,
     SYNTHETIC_TRANSPORT_FAILURE_MARKER,
+    TRANSPORT_RETRY_EXHAUSTED_MARKER,
     OpenAIErrorEnvelope,
     OpenAIErrorParam,
     is_previous_response_not_found_public_shape,
@@ -9141,11 +9142,20 @@ async def _normalize_public_responses_stream(
                     yield event_block
                 continue
             parsed_payload = payload
-            if payload.get(SYNTHETIC_TRANSPORT_FAILURE_MARKER) is True:
+            if SYNTHETIC_TRANSPORT_FAILURE_MARKER in payload or TRANSPORT_RETRY_EXHAUSTED_MARKER in payload:
                 payload = dict(payload)
-                payload.pop(SYNTHETIC_TRANSPORT_FAILURE_MARKER, None)
-                if preserve_native_failure_lifecycle:
+                transport_failure = payload.pop(SYNTHETIC_TRANSPORT_FAILURE_MARKER, None) is True
+                retry_exhausted = payload.pop(TRANSPORT_RETRY_EXHAUSTED_MARKER, None) is True
+                if preserve_native_failure_lifecycle and transport_failure:
                     await _close_responses_stream_best_effort(stream, action="native transport failure")
+                    if not retry_exhausted:
+                        raise ProxyResponseError(
+                            502,
+                            openai_error(
+                                "stream_incomplete", "Native upstream transport ended before a terminal event"
+                            ),
+                            failure_phase="upstream",
+                        )
                     response = payload.get("response")
                     nested_error = response.get("error") if is_json_mapping(response) else None
                     error = _parse_error_envelope({"error": nested_error}).error

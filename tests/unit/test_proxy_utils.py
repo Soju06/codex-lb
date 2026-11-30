@@ -52,7 +52,12 @@ from app.core.clients.proxy_websocket import (
 from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, RealScheduler
 from app.core.config.settings import Settings
 from app.core.crypto import TokenEncryptor
-from app.core.errors import SYNTHETIC_TRANSPORT_FAILURE_MARKER, OpenAIErrorParam, openai_error
+from app.core.errors import (
+    SYNTHETIC_TRANSPORT_FAILURE_MARKER,
+    TRANSPORT_RETRY_EXHAUSTED_MARKER,
+    OpenAIErrorParam,
+    openai_error,
+)
 from app.core.exceptions import ProxyReasoningEffortNotAllowed
 from app.core.openai.models import CompactResponsePayload, OpenAIResponsePayload
 from app.core.openai.parsing import parse_sse_event
@@ -9942,6 +9947,7 @@ async def test_native_codex_stream_emits_one_marked_transport_terminal(
             {
                 "type": event_type,
                 "_codex_lb_synthetic_transport_failure": True,
+                TRANSPORT_RETRY_EXHAUSTED_MARKER: True,
                 "response": {"id": "resp_transport", "error": {"code": code, "message": message}},
             }
         )
@@ -9960,6 +9966,7 @@ async def test_native_codex_stream_emits_one_marked_transport_terminal(
     assert event["type"] == "response.failed"
     assert event["response"]["status"] == "failed"
     assert "_codex_lb_synthetic_transport_failure" not in event
+    assert TRANSPORT_RETRY_EXHAUSTED_MARKER not in event
     assert event["response"]["id"] == "resp_transport"
     assert event["response"]["error"]["code"] == code
     assert event["response"]["error"]["message"] == message
@@ -10058,6 +10065,7 @@ async def test_native_transport_failure_after_event_closes_the_upstream_stream(m
             yield 'data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}\n\n'
             yield (
                 'data: {"type":"response.failed","_codex_lb_synthetic_transport_failure":true,'
+                '"_codex_lb_transport_retry_exhausted":true,'
                 '"response":{"status":"failed","error":{"code":"upstream_request_timeout",'
                 '"message":"Proxy request budget exhausted"}}}\n\n'
             )
@@ -20782,6 +20790,7 @@ async def test_stream_with_retry_finalizes_generated_terminal_failure_before_dow
     if native:
         terminal = json.loads(terminal_chunk.split("data: ", 1)[1])
         assert terminal[SYNTHETIC_TRANSPORT_FAILURE_MARKER] is True
+        assert terminal[TRANSPORT_RETRY_EXHAUSTED_MARKER] is True
         assert terminal["response"]["error"]["code"] == "upstream_unavailable"
     await cast(Any, stream).aclose()
 

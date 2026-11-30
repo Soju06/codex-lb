@@ -13,11 +13,10 @@ missing terminal event.
 
 ## Decision boundary
 
-There are two different EOFs. A raw upstream EOF with no retry-exhaustion
-marker remains the native abort lifecycle: the proxy cannot claim that the
-upstream gave up in a retryable way. A retry layer that has exhausted its own
-transport attempts has stronger evidence and emits an internal synthetic marker;
-that marker is the handoff to the public native terminal renderer.
+The core HTTP client can mark raw EOF as a synthetic transport failure. That
+marker alone keeps the native abort lifecycle. Only the retry layer adds the
+separate exhaustion signal that allows the public native terminal renderer
+to emit a failure event.
 
 The original transport code is retryable in Codex. Keeping it on the wire
 also prevents clients or chained proxies from treating a transport failure

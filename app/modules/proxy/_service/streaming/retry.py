@@ -36,6 +36,7 @@ from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler, clock_f
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.errors import (
     SYNTHETIC_TRANSPORT_FAILURE_CODES,
+    TRANSPORT_RETRY_EXHAUSTED_MARKER,
     openai_error,
     synthetic_transport_failure_event,
 )
@@ -2435,6 +2436,7 @@ class _StreamingRetryMixin:
                                     # The native boundary needs the marker to distinguish
                                     # exhausted transport from an unmarked disconnect.
                                     event = synthetic_transport_failure_event(event)
+                                    event[TRANSPORT_RETRY_EXHAUSTED_MARKER] = True
                                 try:
                                     yield format_sse_event(event)
                                 except (asyncio.CancelledError, GeneratorExit):
@@ -3627,6 +3629,8 @@ class _StreamingRetryMixin:
                 )
                 if last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES:
                     event = synthetic_transport_failure_event(event)
+                    if preserve_native_failure_lifecycle:
+                        event[TRANSPORT_RETRY_EXHAUSTED_MARKER] = True
                 # Native consumers can close at the terminal yield. Record any
                 # missing attempt log before the event leaves this generator.
                 if not any_attempt_logged:

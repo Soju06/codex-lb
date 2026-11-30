@@ -14058,11 +14058,16 @@ async def test_select_account_with_budget_rejects_continuity_owner_outside_singl
 
 
 @pytest.mark.asyncio
-async def test_select_account_with_budget_lease_preference_respects_single_account_policy(monkeypatch):
+@pytest.mark.parametrize("selected_account", ["acc-selected", "acc-lease"], ids=["disallowed", "lease-only"])
+async def test_select_account_with_budget_lease_preference_respects_single_account_policy(
+    monkeypatch, selected_account
+):
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
-    select_account = AsyncMock()
+    select_account = AsyncMock(
+        return_value=proxy_service.AccountSelection(account=None, error_message="No available accounts")
+    )
     service._load_balancer = cast(Any, SimpleNamespace(select_account=select_account))
-    settings = SimpleNamespace(routing_strategy="single_account", single_account_id="acc-selected")
+    settings = SimpleNamespace(routing_strategy="single_account", single_account_id=selected_account)
     monkeypatch.setattr(
         proxy_service, "get_settings_cache", lambda: SimpleNamespace(get=AsyncMock(return_value=settings))
     )
@@ -14079,8 +14084,16 @@ async def test_select_account_with_budget_lease_preference_respects_single_accou
     )
 
     assert selection.account is None
-    assert selection.error_code == "preferred_account_unavailable"
-    select_account.assert_not_awaited()
+    if selected_account != "acc-lease":
+        assert selection.error_code == "preferred_account_unavailable"
+        select_account.assert_not_awaited()
+    else:
+        select_account.assert_awaited_once()
+        selection_call = select_account.await_args
+        assert selection_call is not None
+        assert selection_call.kwargs["required_account_id"] == "acc-lease"
+        assert selection_call.kwargs["required_account_is_ownership_constraint"] is True
+        assert selection_call.kwargs["required_continuity_owner"] is False
 
 
 @pytest.mark.asyncio
@@ -48044,7 +48057,7 @@ async def test_idle_replay_hands_only_the_checked_request_to_admission(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["consumed", "anchored"])
+@pytest.mark.parametrize("kind", ["consumed", "anchored", "anchored_idle_no_safe_body"])
 async def test_idle_or_zero_event_replay_local_refusal_skips_durable_lookup(
     monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -48054,13 +48067,18 @@ async def test_idle_or_zero_event_replay_local_refusal_skips_durable_lookup(
         state.replay_count = 1
     else:
         state.previous_response_id = "resp_prev"
+        state.fresh_upstream_request_text = None
     session = _make_bridge_session(pending_requests=deque([state]), queued_request_count=1)
     lookup = AsyncMock(return_value=SimpleNamespace(state="submitted"))
     admit = AsyncMock(return_value=True)
     monkeypatch.setattr(service._durable_bridge, "get_operation", lookup)
     monkeypatch.setattr(service, "_retry_http_bridge_precreated_request_admitted", admit)
 
-    assert await service._retry_http_bridge_precreated_request(session, zero_event_replay=True) is False
+    idle = kind == "anchored_idle_no_safe_body"
+    assert (
+        await service._retry_http_bridge_precreated_request(session, zero_event_replay=not idle, restart_reader=idle)
+        is False
+    )
 
     lookup.assert_not_awaited()
     admit.assert_not_awaited()

@@ -19193,7 +19193,7 @@ async def test_http_bridge_durable_clean_close_replay(async_client, app_instance
     account = await _get_account(account_id)
     service = get_proxy_service_for_app(app_instance)
     operation_id = "durable-clean-close-operation"
-    lookup_suspended = asyncio.Event()
+    second_retry_entered = asyncio.Event()
     idle_checked = asyncio.Event()
     idle_results: list[bool] = []
 
@@ -19222,28 +19222,32 @@ async def test_http_bridge_durable_clean_close_replay(async_client, app_instance
     connects, _ = _install_two_account_bridge_failover(
         monkeypatch, first_account=account, second_account=account, upstreams=[first, second, third]
     )
-    get_operation = service._durable_bridge.get_operation
+    lookup_failed = False
+    if case == "lookup-error":
+        get_operation = service._durable_bridge.get_operation
 
-    async def lookup(*, operation_id):
-        if case == "lookup-error" and not lookup_suspended.is_set():
-            lookup_suspended.set()
-            raise RuntimeError("local durable lookup failed")
-        if case == "idle-race" and second.sent_text and not lookup_suspended.is_set():
-            lookup_suspended.set()
-            await _wait_for_event(idle_checked)
-        return await get_operation(operation_id=operation_id)
+        async def lookup(*, operation_id):
+            nonlocal lookup_failed
+            if not lookup_failed:
+                lookup_failed = True
+                raise RuntimeError("local durable lookup failed")
+            return await get_operation(operation_id=operation_id)
 
-    monkeypatch.setattr(service._durable_bridge, "get_operation", lookup)
+        monkeypatch.setattr(service._durable_bridge, "get_operation", lookup)
     settle = AsyncMock(wraps=service._fail_http_bridge_reader_and_maybe_retire)
     monkeypatch.setattr(service, "_fail_http_bridge_reader_and_maybe_retire", settle)
 
     if case == "idle-race":
         retry = service._retry_http_bridge_precreated_request
 
-        async def observe_idle_retry(session, **kwargs):
+        async def synchronize_retry(session, **kwargs):
             if not kwargs.get("restart_reader"):
+                if kwargs.get("zero_event_replay") and second.sent_text:
+                    # Pause before the replay-count guard, which skips the durable lookup.
+                    second_retry_entered.set()
+                    await _wait_for_event(idle_checked)
                 return await retry(session, **kwargs)
-            assert lookup_suspended.is_set() and not idle_checked.is_set()
+            assert second_retry_entered.is_set() and not idle_checked.is_set()
             assert session.last_upstream_close_code == 1000
             try:
                 retried = await retry(session, **kwargs)
@@ -19255,7 +19259,7 @@ async def test_http_bridge_durable_clean_close_replay(async_client, app_instance
         async def wait_for_idle(awaitable, timeout):
             if not idle_checked.is_set() and getattr(awaitable, "cr_code", None) is asyncio.Queue.get.__code__:
                 awaitable.close()
-                await _wait_for_event(lookup_suspended)
+                await _wait_for_event(second_retry_entered)
                 raise TimeoutError
             return await asyncio.wait_for(awaitable, timeout)
 
@@ -19267,7 +19271,7 @@ async def test_http_bridge_durable_clean_close_replay(async_client, app_instance
         )
         monkeypatch.setattr(service, "_http_bridge_clean_close_retry_max_count", lambda: 1)
         monkeypatch.setattr(service, "_http_bridge_clean_close_retry_jitter_seconds", lambda: 0.0)
-        monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", observe_idle_retry)
+        monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", synchronize_retry)
 
     events = await _collect_sse_events(
         async_client,
@@ -19275,15 +19279,16 @@ async def test_http_bridge_durable_clean_close_replay(async_client, app_instance
         json_body={"model": "gpt-5.1", "instructions": "Return OK", "input": "hello", "stream": True},
         headers={"x-codex-session-id": "durable-clean-close"},
     )
-    assert lookup_suspended.is_set()
     assert len(first.sent_text) == 1
     assert third.sent_text == []
     assert events[-1]["type"] == "response.failed"
     if case == "idle-race":
+        assert second_retry_entered.is_set()
         assert idle_results == [False]
         assert len(connects) == 2
         assert len(second.sent_text) == 1
     else:
+        assert lookup_failed
         assert len(connects) == 1
         assert second.sent_text == []
         assert events[-1]["response"]["error"]["code"] == "stream_incomplete"

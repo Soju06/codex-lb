@@ -1895,8 +1895,7 @@ class ProxyService(
                         sticky_source=preferred_sticky_inputs[4],
                         legacy_sticky_key=preferred_sticky_inputs[5],
                         legacy_continuity_source=legacy_continuity_source,
-                        # Exact ownership chooses the account; a first-ever thread
-                        # still seeds atomically without overwriting a process default.
+                        # Exact ownership chooses the account; first-ever threads still seed atomically.
                         sticky_seed_key=sticky_seed_key,
                         sticky_seed_kind=sticky_seed_kind,
                         abandon_unavailable_legacy_owner=abandon_unavailable_legacy_owner,
@@ -1915,7 +1914,8 @@ class ProxyService(
                             else scoped_account_ids
                         ),
                         required_account_id=preferred_account_id,
-                        required_account_is_ownership_constraint=required_preferred_account,
+                        required_account_is_ownership_constraint=required_preferred_account
+                        or preferred_account_is_lease_reuse,
                         required_continuity_owner=required_continuity,
                         require_unambiguous_account=require_unambiguous_account,
                         require_security_work_authorized=require_security_work_authorized,

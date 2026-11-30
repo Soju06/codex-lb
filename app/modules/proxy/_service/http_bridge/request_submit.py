@@ -275,6 +275,13 @@ class _HTTPBridgeStaleGateSnapshot:
     retry_circuit_attempt_selection: _HTTPBridgeRetryCircuitAttemptSelection
 
 
+def _http_bridge_anchor_lacks_safe_replay_body(request_state: _WebSocketRequestState) -> bool:
+    """Anchored continuations replay only from a proof-gated unanchored body."""
+    return request_state.previous_response_id is not None and not (
+        request_state.fresh_upstream_request_is_retry_safe and request_state.fresh_upstream_request_text
+    )
+
+
 def _http_bridge_cooldown_suppression_is_replay_safe(request_state: _WebSocketRequestState) -> bool:
     """Return whether a cooldown-suppressed submission is provably undispatched.
 
@@ -3748,10 +3755,13 @@ class _HTTPBridgeRequestSubmitMixin:
                     if request_state is not None and request_state is not candidate:
                         return False
                     request_state = candidate
-                    # Local refusals need no durable read: a consumed replay budget
-                    # or an anchored zero-event replay is refused whatever it returns.
-                    if candidate.replay_count != 0 or (
-                        zero_event_replay and candidate.previous_response_id is not None
+                    # Local refusals need no durable read: a consumed replay budget,
+                    # an anchored zero-event replay, or an anchor with no safe
+                    # replay body is refused whatever the lookup returns.
+                    if (
+                        candidate.replay_count != 0
+                        or (zero_event_replay and candidate.previous_response_id is not None)
+                        or _http_bridge_anchor_lacks_safe_replay_body(candidate)
                     ):
                         return False
                     checked_operation_id = candidate.operation_id
@@ -3988,9 +3998,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 # this point, not on a zero count.
                 retry_send_baselines.append((request_state, request_state.response_create_attempt_count))
             model_fallback_replay = request_state.precreated_replay_reason == _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
-            if request_state.previous_response_id is not None and not (
-                request_state.fresh_upstream_request_is_retry_safe and request_state.fresh_upstream_request_text
-            ):
+            if _http_bridge_anchor_lacks_safe_replay_body(request_state):
                 # Once a continuation is pending upstream, reconnecting without
                 # replay cannot complete the current request, while replaying it
                 # is unsafe without upstream idempotency guarantees. Proxy-

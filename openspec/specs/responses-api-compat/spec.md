@@ -1068,16 +1068,17 @@ keepalive timeouts, process-wide network failures, and liveness timeouts MUST
 remain account-neutral and use their classified error and bounded retry or
 retry-circuit handling. A frame-less terminal HTTP bridge ending MUST remain
 account-neutral regardless of response-event count or buffered model-output
-progress. Unless an existing bounded recovery before model or tool output succeeds, it MUST
-still fail the interrupted request as `stream_incomplete`. For an error-kind
+progress. Unless the zero-event transport recovery succeeds, it MUST still fail
+the interrupted request as `stream_incomplete`. For an error-kind
 message, the proxy MUST require positive adapter provenance that the transport
 ended; for close-kind messages with an absent close code, it MUST require
 positive adapter provenance that no close frame was received. Protocol errors
 or upstream-authored empty close frames without that provenance MUST retain
 their existing account-health treatment. It MUST NOT make a post-output request
 eligible for transparent redispatch, and an operation with response events or
-buffered model output MUST remain acknowledged in the durable ledger. A bounded
-in-flight retry is still allowed for lifecycle-only progress under its existing rules. Only a
+buffered model output MUST remain acknowledged in the durable ledger. HTTP bridge
+transport replay MUST NOT follow any response event, including lifecycle-only
+progress; independent accepted capacity-terminal retry remains governed by its own rules. Only a
 frame-less drop with zero response events and no buffered model output MAY
 contribute to the existing windowed eventless account drain signal; a
 post-output drop MUST NOT contribute to that signal.

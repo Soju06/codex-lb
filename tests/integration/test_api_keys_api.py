@@ -812,7 +812,8 @@ async def test_api_key_enforces_model_and_reasoning_for_responses(async_client, 
 
 
 @pytest.mark.asyncio
-async def test_api_key_rejects_disallowed_configuration_update_effort(async_client, monkeypatch):
+@pytest.mark.parametrize("later_effort", [None, "low"])
+async def test_api_key_rejects_disallowed_configuration_update_effort(async_client, monkeypatch, later_effort):
     enable = await async_client.put(
         "/api/settings",
         json={
@@ -851,6 +852,7 @@ async def test_api_key_rejects_disallowed_configuration_update_effort(async_clie
             "input": [
                 {"role": "user", "content": [{"type": "input_text", "text": "start"}]},
                 {"type": "configuration_update", "reasoning": {"effort": "max"}},
+                *([{"type": "configuration_update", "reasoning": {"effort": later_effort}}] if later_effort else []),
             ],
             "stream": False,
         },
@@ -862,7 +864,10 @@ async def test_api_key_rejects_disallowed_configuration_update_effort(async_clie
 
 
 @pytest.mark.asyncio
-async def test_api_key_rejects_configuration_update_conflicting_with_enforced_effort(async_client, monkeypatch):
+@pytest.mark.parametrize("later_effort", [None, "low"])
+async def test_api_key_rejects_configuration_update_conflicting_with_enforced_effort(
+    async_client, monkeypatch, later_effort
+):
     enable = await async_client.put(
         "/api/settings",
         json={
@@ -901,6 +906,7 @@ async def test_api_key_rejects_configuration_update_conflicting_with_enforced_ef
             "input": [
                 {"role": "user", "content": [{"type": "input_text", "text": "start"}]},
                 {"type": "configuration_update", "reasoning": {"effort": "high"}},
+                *([{"type": "configuration_update", "reasoning": {"effort": later_effort}}] if later_effort else []),
             ],
             "stream": False,
         },

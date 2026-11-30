@@ -18,17 +18,17 @@ proxy MUST reject the request before quota reservation, account or source
 selection, or upstream dispatch. The rejection MUST use HTTP 403, OpenAI error type `permission_error`, code
 `reasoning_effort_not_allowed`, and parameter `reasoning.effort`.
 
-A `configuration_update` input item is the client's most recent selection and
-applies from its position onward, so the last such item is the effective one.
+A `configuration_update` input item applies from its position onward. The
+proxy MUST authorize every update effort, even if a later item selects a
+different effort. The last update drives logging and accounting.
 Only a JSON object item whose `type` is `configuration_update` and whose
 `reasoning.effort` is a non-blank string participates. Item effort values MUST
 be trimmed and case-normalized before authorization, exactly like the
 request-level field. The item form MUST NOT be rewritten or removed: items are
-forwarded verbatim to upstream, and only the derived value drives policy,
-logging, and accounting.
+forwarded verbatim to upstream.
 
 Because items are forwarded verbatim, an API key with a non-null
-`enforcedReasoningEffort` MUST reject a request whose update item selects a
+`enforcedReasoningEffort` MUST reject a request if any update item selects a
 different effort: rewriting only the request-level field would still let the
 item apply upstream. The rejection uses the same HTTP 403,
 `reasoning_effort_not_allowed` code and `reasoning.effort` parameter.

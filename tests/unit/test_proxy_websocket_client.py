@@ -1585,21 +1585,23 @@ async def test_connect_responses_websocket_sanitizes_ws_error_payload(monkeypatc
     assert "proxy.local:8080" not in message.error
     assert message.error == "Codex upstream websocket receive failed via proxy endpoint ep_1: OSError"
     assert message.error_code is None
-    assert message.transport_ended is True
+    assert message.transport_ended is False
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("with_exception", [False, True], ids=["without-exception", "with-exception"])
-async def test_routed_websocket_error_message_defers_ordinary_code_to_relay(with_exception: bool):
-    websocket = CodexUpstreamWebSocket(
-        _FakeCodexErrorWebSocket(ConnectionResetError("upstream reset") if with_exception else None)
-    )
+@pytest.mark.parametrize(
+    "exception",
+    [None, ConnectionResetError("upstream reset"), aiohttp.ServerDisconnectedError()],
+    ids=["without-exception", "connection-reset", "server-disconnected"],
+)
+async def test_routed_websocket_error_message_defers_ordinary_code_to_relay(exception: Exception | None) -> None:
+    websocket = CodexUpstreamWebSocket(_FakeCodexErrorWebSocket(exception))
 
     message = await websocket.receive()
 
     assert message.kind == "error"
     assert message.error_code is None
-    assert message.transport_ended is with_exception
+    assert message.transport_ended is (exception is not None)
 
 
 @pytest.mark.asyncio
@@ -2507,8 +2509,11 @@ def _decode_error() -> UnicodeDecodeError:
 
 
 @pytest.mark.asyncio
-async def test_routed_adapter_decode_error_is_not_transport_end() -> None:
-    message = await CodexUpstreamWebSocket(_FakeCodexErrorWebSocket(_decode_error())).receive()
+@pytest.mark.parametrize("closed", [False, True], ids=["open", "closed"])
+async def test_routed_adapter_decode_error_is_not_transport_end(closed: bool) -> None:
+    connection = _FakeCodexErrorWebSocket(_decode_error())
+    connection.closed = closed
+    message = await CodexUpstreamWebSocket(connection).receive()
 
     assert message.kind == "error"
     assert message.close_code is None
@@ -2529,13 +2534,19 @@ async def test_routed_adapter_raised_decode_error_is_not_transport_end_even_when
 
 
 @pytest.mark.asyncio
-async def test_routed_adapter_unknown_error_origin_needs_closed_socket_for_transport_end() -> None:
-    open_socket = _FakeCodexErrorWebSocket(None)
-    closed_socket = _FakeCodexErrorWebSocket(None)
-    closed_socket.closed = True
+@pytest.mark.parametrize("exception", [None, RuntimeError("local receive error")], ids=["missing", "local"])
+@pytest.mark.parametrize("closed", [False, True], ids=["open", "closed"])
+async def test_routed_adapter_unknown_error_origin_needs_closed_socket_for_transport_end(
+    exception: Exception | None, closed: bool
+) -> None:
+    connection = _FakeCodexErrorWebSocket(exception)
+    connection.closed = closed
 
-    assert (await CodexUpstreamWebSocket(open_socket).receive()).transport_ended is False
-    assert (await CodexUpstreamWebSocket(closed_socket).receive()).transport_ended is True
+    message = await CodexUpstreamWebSocket(connection).receive()
+
+    assert message.kind == "error"
+    assert message.error_code is None
+    assert message.transport_ended is closed
 
 
 @pytest.mark.asyncio

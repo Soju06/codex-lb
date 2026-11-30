@@ -6,7 +6,7 @@
 ## 2. Implementation
 
 - [x] 2.1 Exclude `UnicodeError` from `transport_ended` in all three adapters.
-- [x] 2.2 Require a closed socket for an aiohttp `ERROR` without an exception.
+- [x] 2.2 Require a closed socket for a non-protocol aiohttp `ERROR` without a known transport cause.
 
 ## 3. Regression Coverage
 

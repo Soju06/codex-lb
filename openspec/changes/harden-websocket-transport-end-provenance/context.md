@@ -1,19 +1,18 @@
 ## Decision
 
-`transport_ended` is positive evidence that the upstream socket is gone. A
-decode failure says the peer sent bad data, not that the transport ended, and an
-`ERROR` with no exception names no cause. Both keep existing account-health
-treatment rather than being counted as account-neutral frame-less drops.
+`transport_ended` records evidence that the upstream socket is gone. An aiohttp
+`ERROR` with no known transport cause needs independent evidence that the socket
+is closed; decode and WebSocket protocol errors are excluded even then.
 
 | Adapter outcome | `transport_ended` |
 | --- | --- |
 | Close-kind message (any adapter) | true |
 | `ConnectionClosed*` (websockets) | true |
-| `ConnectionError`, `ServerDisconnectedError`, or closed socket | true |
+| aiohttp `ERROR` with `ConnectionError`, `ServerDisconnectedError`, a classified heartbeat timeout, or a classified process-network failure | true |
 | `UnicodeError` (decode failure) | false |
 | aiohttp `WebSocketError` | false |
-| aiohttp `ERROR`, no exception, socket open | false |
-| aiohttp `ERROR`, no exception, socket closed | true |
+| aiohttp `ERROR`, missing or unrecognized exception, socket open | false |
+| aiohttp `ERROR`, missing or unrecognized exception, socket closed | true |
 
 ## Native helper WebSocket protocol (as implemented)
 

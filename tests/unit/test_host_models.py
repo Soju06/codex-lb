@@ -33,3 +33,13 @@ def test_image_host_skips_luna_which_rejects_forced_image_tool(monkeypatch) -> N
     monkeypatch.setattr(host_models, "get_model_registry", lambda: registry)
 
     assert host_models.resolve_image_host_model() == "gpt-5.5"
+
+
+def test_image_host_uses_sol_fallback_when_no_candidate_qualifies(monkeypatch) -> None:
+    registry = SimpleNamespace(
+        plan_types_for_model=lambda model: {"available"} if model == "gpt-5.5" else set(),
+        is_suppressed_model=lambda model: model == "gpt-5.5",
+    )
+    monkeypatch.setattr(host_models, "get_model_registry", lambda: registry)
+
+    assert host_models.resolve_image_host_model() == "gpt-5.6-sol"

@@ -1,24 +1,23 @@
 ## MODIFIED Requirements
 
-### Requirement: Image generation is implemented as a Responses tool adapter
+### Requirement: Internal host selection
 
-The system SHALL implement `/v1/images/generations` and `/v1/images/edits` by
-issuing an internal `/v1/responses` request whose `tools` array includes
-`{"type": "image_generation", ...}`. The internal request MUST use a dedicated
-ordered Images host selection that prefers a visible, unsuppressed
-`gpt-5.6-sol` before fallback candidates and MUST remain independent from the
-default account-probe host selection. The public `gpt-image-*` model MUST remain
-in the image tool configuration and MUST NOT be replaced by the internal host
-model.
+Images generation and edit routes MUST select the first visible, unsuppressed host in this order: `gpt-5.6-sol`, `gpt-6-astra`, `gpt-5.5`. If none qualifies, they MUST use `gpt-5.6-sol`. The public image model and default account-probe host order MUST remain unchanged.
+
+#### Scenario: Cold registry prefers the current host
+- **WHEN** the registry uses the bootstrap catalog
+- **THEN** the resolver applies the same Images candidate order and fallback as for a populated registry
+
+#### Scenario: Preferred model unavailable in registry
+- **WHEN** only `gpt-5.5` has registry plan visibility without suppression
+- **THEN** the internal model is `gpt-5.5`
+
+#### Scenario: No candidate qualifies
+- **WHEN** no Images candidate has plan visibility without suppression
+- **THEN** the selected host is `gpt-5.6-sol` and existing downstream error handling applies
 
 #### Scenario: Images routes prefer an image-compatible host
-
 - **GIVEN** `gpt-5.6-sol` is visible and unsuppressed in the model registry
 - **WHEN** a client sends a valid generation or edit request
-- **THEN** the internal Responses request uses `gpt-5.6-sol` as its host model
+- **THEN** the internal Responses request uses `gpt-5.6-sol`
 - **AND** the image tool retains the publicly requested `gpt-image-*` model
-
-#### Scenario: Images host selection does not change account probes
-
-- **WHEN** Images host preference changes
-- **THEN** the default account-probe host order remains unchanged

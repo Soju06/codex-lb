@@ -68,30 +68,6 @@ class _TerminalAppendFailingDurableBridge(_FakeDurableBridge):
         return result
 
 
-class _StalledTerminalDurableBridge(_FakeDurableBridge):
-    def __init__(self) -> None:
-        super().__init__()
-        self.append_started = asyncio.Event()
-        self.append_cancelled = asyncio.Event()
-
-    async def _stall_terminal_append(self) -> bool:
-        self.append_started.set()
-        try:
-            await asyncio.Future()
-        except asyncio.CancelledError:
-            self.append_cancelled.set()
-            raise
-        raise AssertionError("stalled terminal append unexpectedly resumed")
-
-    async def append_terminal_operation_event(self, **kwargs) -> bool:
-        del kwargs
-        return await self._stall_terminal_append()
-
-    async def append_terminal_operation_chunk(self, **kwargs) -> bool:
-        del kwargs
-        return await self._stall_terminal_append()
-
-
 class _CancellationResistantTerminalDurableBridge(_FakeDurableBridge):
     def __init__(self) -> None:
         super().__init__()
@@ -467,7 +443,7 @@ async def test_terminal_append_false_requires_fallback_settlement() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("spool_format", ["rows_v1", "chunks_v2"])
 async def test_stalled_terminal_append_is_bounded_and_requires_settlement(spool_format: str) -> None:
-    durable = _StalledTerminalDurableBridge()
+    durable = _CancellationResistantTerminalDurableBridge()
     batcher = HttpBridgeOperationEventBatcher(
         durable,
         max_bytes=1024,
@@ -499,6 +475,7 @@ async def test_stalled_terminal_append_is_bounded_and_requires_settlement(spool_
     assert result.settlement_required is True
     assert batcher._contexts == {}
     assert batcher._closing_operations == set()
+    durable.release_append.set()
     await batcher.close()
 
 

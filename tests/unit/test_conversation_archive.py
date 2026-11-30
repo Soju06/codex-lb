@@ -482,9 +482,10 @@ def test_archive_recovery_check_runs_once_per_file(monkeypatch, tmp_path):
     path.write_bytes(gzip.compress(json.dumps({"request_id": "req_ok"}).encode("utf-8") + b"\n"))
     calls = 0
 
-    def fake_readable(read_path: Path) -> bool:
+    def fake_readable(read_path: Path, *, offset: int) -> bool:
         nonlocal calls
         assert read_path == path
+        assert offset == 0
         calls += 1
         return True
 
@@ -494,6 +495,96 @@ def test_archive_recovery_check_runs_once_per_file(monkeypatch, tmp_path):
     conversation_archive._append_record(path, {"request_id": "req_new_2"})
 
     assert calls == 1
+
+
+@pytest.mark.parametrize("corrupt_peer_suffix", [False, True])
+def test_alternating_replica_writes_validate_only_peer_members(monkeypatch, tmp_path, corrupt_peer_suffix):
+    path = tmp_path / "2026-04-30T12.jsonl.gz"
+    (tmp_path / ".enable-zstd-sealing").touch()
+    replica_caches = [{}, {}]
+    offsets = []
+    readable = conversation_archive._gzip_archive_is_readable
+
+    def record_offset(read_path: Path, *, offset: int) -> bool:
+        assert read_path == path
+        offsets.append(offset)
+        return readable(read_path, offset=offset)
+
+    monkeypatch.setattr(conversation_archive, "_gzip_archive_is_readable", record_offset)
+
+    def append(replica: int, request_id: str) -> int:
+        monkeypatch.setattr(conversation_archive, "_RECOVERY_CHECKED_PATHS", replica_caches[replica])
+        conversation_archive._append_record(path, {"request_id": request_id})
+        return path.stat().st_size
+
+    first_boundary = append(0, "first")
+    second_boundary = append(1, "second")
+    third_boundary = append(0, "third")
+    append(1, "fourth")
+    assert offsets == [0, first_boundary, second_boundary]
+
+    if corrupt_peer_suffix:
+        with path.open("ab") as fh:
+            fh.write(b"\x1f\x8b\x08truncated-member")
+        corrupt_bytes = path.read_bytes()
+    append(0, "fifth")
+    assert offsets == [0, first_boundary, second_boundary, third_boundary]
+    append(0, "sixth")
+    assert offsets == [0, first_boundary, second_boundary, third_boundary]
+    assert [record["request_id"] for record in _archive_records(tmp_path)] == [
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "fifth",
+        "sixth",
+    ]
+    backups = list(tmp_path.glob("*.corrupt-*"))
+    if corrupt_peer_suffix:
+        assert len(backups) == 1
+        assert backups[0].read_bytes() == corrupt_bytes
+    else:
+        assert not backups
+
+
+def test_mixed_version_growth_keeps_validated_boundary_until_opt_in(monkeypatch, tmp_path):
+    path = tmp_path / "2026-04-30T12.jsonl.gz"
+    cache = {}
+    monkeypatch.setattr(conversation_archive, "_RECOVERY_CHECKED_PATHS", cache)
+    conversation_archive._append_record(path, {"request_id": "first"})
+    boundary = cache[path.resolve()]
+    _write_gzip_record(path, {"request_id": "legacy"})
+
+    offsets = []
+    readable = conversation_archive._gzip_archive_is_readable
+
+    def record_offset(read_path: Path, *, offset: int) -> bool:
+        offsets.append(offset)
+        return readable(read_path, offset=offset)
+
+    monkeypatch.setattr(conversation_archive, "_gzip_archive_is_readable", record_offset)
+    conversation_archive._append_record(path, {"request_id": "mixed"})
+    assert offsets == []
+    assert cache[path.resolve()] == boundary
+
+    (tmp_path / ".enable-zstd-sealing").touch()
+    conversation_archive._append_record(path, {"request_id": "opted-in"})
+    assert offsets == [boundary[2]]
+    assert [record["request_id"] for record in _archive_records(tmp_path)] == ["first", "legacy", "mixed", "opted-in"]
+
+
+def test_mixed_version_growth_does_not_quarantine_an_incomplete_peer_member(tmp_path):
+    path = tmp_path / "2026-04-30T12.jsonl.gz"
+    conversation_archive._append_record(path, {"request_id": "first"})
+    partial = path.read_bytes() + b"\x1f\x8b\x08"
+    with path.open("ab") as fh:
+        fh.write(b"\x1f\x8b\x08")
+
+    conversation_archive._append_record(path, {"request_id": "mixed"})
+
+    assert path.read_bytes().startswith(partial)
+    assert path.stat().st_size > len(partial)
+    assert not list(tmp_path.glob("*.corrupt-*"))
 
 
 def test_archive_write_failure_forgets_prior_recovery_check(monkeypatch, tmp_path):

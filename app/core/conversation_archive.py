@@ -61,6 +61,7 @@ _BACKPRESSURE_WARNING_INTERVAL_SECONDS = 60.0
 _BACKPRESSURE_LAST_WARNING_AT = -_BACKPRESSURE_WARNING_INTERVAL_SECONDS
 _BACKPRESSURE_SUPPRESSED_WARNINGS = 0
 _BACKPRESSURE_WARNING_LOCK = threading.Lock()
+# The size in each validated signature is the last known good compressed boundary.
 _RECOVERY_CHECKED_PATHS: dict[Path, tuple[int, int, int, int]] = {}
 _DISK_PRESSURE_PAUSE_SECONDS = 60.0
 _DISK_PRESSURE_WARNING_INTERVAL_SECONDS = 300.0
@@ -71,6 +72,7 @@ _ARCHIVE_DIR_MODE = 0o700
 _ARCHIVE_FILE_MODE = 0o600
 _APPEND_LOCK_NAME = ".archive-write.lock"
 _SEAL_LOCK_NAME = ".archive-seal.lock"
+_SEAL_OPT_IN_NAME = ".enable-zstd-sealing"
 _GZIP_SUFFIX = ".jsonl.gz"
 _ZSTD_SUFFIX = ".jsonl.zst"
 _HOUR_STEM_FORMAT = "%Y-%m-%dT%H"
@@ -383,13 +385,16 @@ def _append_records(items: Sequence[tuple[Path, Mapping[str, Any], int]]) -> Non
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.parent.chmod(_ARCHIVE_DIR_MODE)
                 with archive_append_lock(path.parent):
-                    _recover_published_gzip(path, _zstd_path(path))
-                    _recover_corrupt_gzip_archive(path)
+                    sealing_enabled = _automatic_sealing_enabled(path.parent)
+                    if sealing_enabled:
+                        _recover_published_gzip(path, _zstd_path(path), require_opt_in=True)
+                    validated = _recover_corrupt_gzip_archive(path, validate_growth=sealing_enabled)
                     if len(records) == 1:
                         _write_gzip_jsonl_record(path, records[0])
                     else:
                         _write_gzip_jsonl_records(path, records)
-                    _RECOVERY_CHECKED_PATHS[path.resolve()] = _file_signature(path)
+                    if validated:
+                        _RECOVERY_CHECKED_PATHS[path.resolve()] = _file_signature(path)
             except Exception as exc:
                 _RECOVERY_CHECKED_PATHS.pop(path.resolve(), None)
                 if _is_disk_pressure_error(exc):
@@ -560,19 +565,29 @@ def _is_disk_pressure_error(exc: BaseException) -> bool:
     return False
 
 
-def _recover_corrupt_gzip_archive(path: Path) -> None:
+def _recover_corrupt_gzip_archive(path: Path, *, validate_growth: bool) -> bool:
+    """Return whether a successful append can advance the validated boundary."""
     resolved_path = path.resolve()
     try:
         signature = _file_signature(path)
     except FileNotFoundError:
-        return
-    if _RECOVERY_CHECKED_PATHS.get(resolved_path) == signature:
-        return
+        _RECOVERY_CHECKED_PATHS.pop(resolved_path, None)
+        return True
+    cached = _RECOVERY_CHECKED_PATHS.get(resolved_path)
+    if cached == signature:
+        return True
+    offset = 0
+    if cached is not None and cached[:2] == signature[:2] and cached[2] < signature[2]:
+        # A legacy peer may still be writing the suffix without the append lock.
+        if not validate_growth:
+            return False
+        offset = cached[2]
+    _RECOVERY_CHECKED_PATHS.pop(resolved_path, None)
     if signature[2] == 0:
-        return
-    if _gzip_archive_is_readable(path):
+        return True
+    if _gzip_archive_is_readable(path, offset=offset):
         _RECOVERY_CHECKED_PATHS[resolved_path] = signature
-        return
+        return True
 
     timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     backup = path.with_name(f"{path.name}.corrupt-{timestamp}")
@@ -600,19 +615,31 @@ def _recover_corrupt_gzip_archive(path: Path) -> None:
                 "recovered_records": recovered_count,
             },
         )
+        return True
     except Exception:
         recovered.unlink(missing_ok=True)
         logger.warning("Failed to recover corrupt conversation archive gzip", exc_info=True)
+        return False
 
 
-def _gzip_archive_is_readable(path: Path) -> bool:
+def _gzip_archive_is_readable(path: Path, *, offset: int = 0) -> bool:
     try:
-        with gzip.open(path, "rb") as fh:
-            for _chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                pass
+        with path.open("rb") as raw:
+            raw.seek(offset)
+            with gzip.GzipFile(fileobj=raw, mode="rb") as fh:
+                for _chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    pass
     except (EOFError, gzip.BadGzipFile, zlib.error):
         return False
     return True
+
+
+def _automatic_sealing_enabled(directory: Path) -> bool:
+    # Enable only after every writer sharing this directory honors the append lock.
+    try:
+        return (directory / _SEAL_OPT_IN_NAME).is_file()
+    except OSError:
+        return False
 
 
 def _schedule_seal_of_closed_hours(active_path: Path, *, retry: bool = False) -> None:
@@ -622,6 +649,9 @@ def _schedule_seal_of_closed_hours(active_path: Path, *, retry: bool = False) ->
     rollover suppression so an idle hour can seal without a further write.
     """
     directory = active_path.parent
+    if not _automatic_sealing_enabled(directory):
+        _SEALED_UP_TO.pop(directory, None)
+        return
     if not retry and _SEALED_UP_TO.get(directory) == active_path.name:
         return
     if not _SEAL_LOCK.acquire(blocking=False):
@@ -633,11 +663,16 @@ def _schedule_seal_of_closed_hours(active_path: Path, *, retry: bool = False) ->
         retry_in: float | None = None
         try:
             _sealed, retry_in = _seal_pass(
-                directory, active_stem=active_path.name.removesuffix(_GZIP_SUFFIX), quiet_seconds=_SEAL_QUIET_SECONDS
+                directory,
+                active_stem=active_path.name.removesuffix(_GZIP_SUFFIX),
+                quiet_seconds=_SEAL_QUIET_SECONDS,
+                require_opt_in=True,
             )
         except Exception:
             logger.warning("Failed to seal closed conversation archive hours", exc_info=True)
         finally:
+            if not _automatic_sealing_enabled(directory):
+                _SEALED_UP_TO.pop(directory, None)
             _SEAL_LOCK.release()
         if retry_in is not None:
             _arm_seal_retry(active_path, retry_in + _SEAL_RETRY_SLACK_SECONDS)
@@ -646,6 +681,8 @@ def _schedule_seal_of_closed_hours(active_path: Path, *, retry: bool = False) ->
 
 
 def _arm_seal_retry(active_path: Path, delay: float, *, retry: bool = True) -> None:
+    if not _automatic_sealing_enabled(active_path.parent):
+        return
     key = (active_path, retry)
     with _SEAL_RETRY_LOCK:
         if key in _PENDING_SEAL_RETRIES:
@@ -672,8 +709,12 @@ def seal_closed_archive_hours(directory: Path, *, active_stem: str, quiet_second
     return sealed
 
 
-def _seal_pass(directory: Path, *, active_stem: str, quiet_seconds: float) -> tuple[int, float | None]:
+def _seal_pass(
+    directory: Path, *, active_stem: str, quiet_seconds: float, require_opt_in: bool = False
+) -> tuple[int, float | None]:
     """One sealing scan; also return seconds until the soonest quiet-period skip becomes eligible."""
+    if require_opt_in and not _automatic_sealing_enabled(directory):
+        return 0, None
     sealed = 0
     retry_in: float | None = None
     now = time.time()
@@ -697,7 +738,9 @@ def _seal_pass(directory: Path, *, active_stem: str, quiet_seconds: float) -> tu
             remaining = quiet_seconds - idle
             retry_in = remaining if retry_in is None else min(retry_in, remaining)
             continue
-        did_seal, changed_delay = _seal_gzip_archive_locked(path, quiet_seconds=quiet_seconds)
+        did_seal, changed_delay = _seal_gzip_archive_locked(
+            path, quiet_seconds=quiet_seconds, require_opt_in=require_opt_in
+        )
         if did_seal:
             sealed += 1
         if changed_delay is not None:
@@ -735,8 +778,10 @@ def gzip_is_published(path: Path, target: Path) -> bool:
         return False
 
 
-def _recover_published_gzip(path: Path, target: Path) -> bool:
+def _recover_published_gzip(path: Path, target: Path, *, require_opt_in: bool = False) -> bool:
     published = gzip_is_published(path, target)
+    if require_opt_in and not _automatic_sealing_enabled(path.parent):
+        return False
     if published:
         path.unlink()
     _publish_marker(path).unlink(missing_ok=True)
@@ -806,10 +851,12 @@ def seal_gzip_archive(path: Path) -> bool:
     return sealed
 
 
-def _seal_gzip_archive_locked(path: Path, *, quiet_seconds: float) -> tuple[bool, float | None]:
+def _seal_gzip_archive_locked(
+    path: Path, *, quiet_seconds: float, require_opt_in: bool = False
+) -> tuple[bool, float | None]:
     try:
         with _archive_file_lock(path.parent / _SEAL_LOCK_NAME):
-            return _seal_gzip_archive(path, quiet_seconds=quiet_seconds)
+            return _seal_gzip_archive(path, quiet_seconds=quiet_seconds, require_opt_in=require_opt_in)
     except FileNotFoundError:
         return False, None
     except OSError:
@@ -817,7 +864,7 @@ def _seal_gzip_archive_locked(path: Path, *, quiet_seconds: float) -> tuple[bool
         return False, None
 
 
-def _seal_gzip_archive(path: Path, *, quiet_seconds: float) -> tuple[bool, float | None]:
+def _seal_gzip_archive(path: Path, *, quiet_seconds: float, require_opt_in: bool = False) -> tuple[bool, float | None]:
     target = _zstd_path(path)
     staging_prefix = f".{target.name}.seal-"
     partial: Path | None = None
@@ -825,7 +872,9 @@ def _seal_gzip_archive(path: Path, *, quiet_seconds: float) -> tuple[bool, float
     source_signature: tuple[int, int, int, int] | None = None
     try:
         with _archive_file_lock(write_lock):
-            if _recover_published_gzip(path, target):
+            if require_opt_in and not _automatic_sealing_enabled(path.parent):
+                return False, None
+            if _recover_published_gzip(path, target, require_opt_in=require_opt_in):
                 return True, None
             source_signature = _file_signature(path)
         # Only the process holding the sealer lock can own a staging file here.
@@ -883,6 +932,8 @@ def _seal_gzip_archive(path: Path, *, quiet_seconds: float) -> tuple[bool, float
                 )
                 if current_signature != source_signature:
                     return False, max(0.0, quiet_seconds - (time.time() - current_signature[3] / 1_000_000_000))
+                return False, None
+            if require_opt_in and not _automatic_sealing_enabled(path.parent):
                 return False, None
             if keep_target_content:
                 # If the process exits after replace but before unlink, do not merge the same gzip again.

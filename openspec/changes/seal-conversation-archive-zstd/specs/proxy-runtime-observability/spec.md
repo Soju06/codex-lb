@@ -2,14 +2,22 @@
 
 ### Requirement: Closed conversation archive hours are re-encoded as zstd
 
-The archive writer MUST re-encode closed hourly `.jsonl.gz` files as `.jsonl.zst` in the background. An hour is closed when the writer targets a later hour and the file has been idle for at least five minutes. The sealer MUST use unique staging and at most two compression worker threads. Processes sharing an archive directory MUST serialize sealing with a file lock.
+The archive writer MUST re-encode closed hourly `.jsonl.gz` files as `.jsonl.zst` in the background only when the archive directory contains an operator-created `.enable-zstd-sealing` file. An hour is closed when the writer targets a later hour and the file has been idle for at least five minutes. The sealer MUST use unique staging and at most two compression worker threads. Processes sharing an archive directory MUST serialize sealing with a file lock.
 
 #### Scenario: closed hour is sealed
 
 - **GIVEN** `2026-04-29T10.jsonl.gz` exists and the writer is appending to `2026-04-29T11.jsonl.gz`
+- **AND** the operator has enabled sealing after upgrading all writers sharing the directory
 - **WHEN** the file has been idle for five minutes
 - **THEN** `2026-04-29T10.jsonl.zst` exists with identical decompressed content
 - **AND** `2026-04-29T10.jsonl.gz` no longer exists
+
+#### Scenario: rolling upgrade leaves gzip in place
+
+- **GIVEN** writers sharing the archive directory have not all been upgraded and `.enable-zstd-sealing` is absent
+- **WHEN** a writer starts appending to a later hour
+- **THEN** no background seal replaces or unlinks the old gzip file
+- **AND** archive recording continues in gzip
 
 #### Scenario: quiet-period file is retried
 
@@ -61,6 +69,13 @@ The final switch MUST exclude appends and MUST retain gzip if it changed during 
 - **GIVEN** the writer checked an earlier gzip file at that path before it was sealed
 - **WHEN** an append encounters a recreated gzip file at that path
 - **THEN** the writer checks that file version for corruption before appending
+
+#### Scenario: a peer extends a checked gzip
+
+- **GIVEN** sealing has been enabled after all writers honor the append lock and a writer checked the gzip through a complete member boundary
+- **WHEN** another writer appends members to the same file
+- **THEN** normal recovery checks validate only bytes appended since that boundary
+- **AND** a corrupt suffix still triggers gzip recovery
 
 #### Scenario: interrupted format switch
 

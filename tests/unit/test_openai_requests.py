@@ -784,9 +784,7 @@ def test_responses_accepts_known_include_values():
 def test_responses_accepts_encrypted_output_include(
     request_class: type[ResponsesRequest] | type[V1ResponsesRequest], include: list[str]
 ) -> None:
-    request = request_class.model_validate(
-        {"model": "gpt-5.1", "instructions": "hi", "input": [], "include": include}
-    )
+    request = request_class.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "include": include})
     native_request = request.to_responses_request() if isinstance(request, V1ResponsesRequest) else request
     assert native_request.to_payload()["include"] == include
 

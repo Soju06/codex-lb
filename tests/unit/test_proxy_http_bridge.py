@@ -30938,6 +30938,7 @@ async def test_http_bridge_retry_send_network_failure_is_neutral_and_not_replaye
         awaiting_response_created=True,
         request_text='{"type":"response.create","model":"gpt-5.4","input":"hello"}',
         transport="http",
+        event_queue=asyncio.Queue(),
     )
     first_attempt = proxy_support_module._HTTPBridgeResponseCreateAttempt(ordinal=1)
     request_state.response_create_attempt_count = 1
@@ -48043,6 +48044,52 @@ async def test_idle_replay_hands_only_the_checked_request_to_admission(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["consumed", "anchored"])
+async def test_idle_or_zero_event_replay_local_refusal_skips_durable_lookup(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    state = _accepted_bridge_request_state(operation_id="op-local-refusal")
+    if kind == "consumed":
+        state.replay_count = 1
+    else:
+        state.previous_response_id = "resp_prev"
+    session = _make_bridge_session(pending_requests=deque([state]), queued_request_count=1)
+    lookup = AsyncMock(return_value=SimpleNamespace(state="submitted"))
+    admit = AsyncMock(return_value=True)
+    monkeypatch.setattr(service._durable_bridge, "get_operation", lookup)
+    monkeypatch.setattr(service, "_retry_http_bridge_precreated_request_admitted", admit)
+
+    assert await service._retry_http_bridge_precreated_request(session, zero_event_replay=True) is False
+
+    lookup.assert_not_awaited()
+    admit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_idle_replay_refused_when_acknowledged_during_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    state = _accepted_bridge_request_state(operation_id="op-acked-meanwhile")
+    session = _make_bridge_session(pending_requests=deque([state]), queued_request_count=1)
+    send = AsyncMock()
+    session.upstream = cast(UpstreamWebSocket, SimpleNamespace(send_text=send, close=AsyncMock()))
+
+    async def lookup(*, operation_id: str) -> object:
+        state.operation_persisted_response_id = "resp_created_meanwhile"
+        return SimpleNamespace(state="submitted")
+
+    reconnect = AsyncMock()
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service._durable_bridge, "get_operation", lookup)
+    monkeypatch.setattr(service, "_reconnect_http_bridge_session", reconnect)
+
+    assert await service._retry_http_bridge_precreated_request(session, restart_reader=True) is False
+
+    reconnect.assert_not_awaited()
+    send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["expired", "timeout", "cancelled"])
 async def test_idle_durable_replay_lookup_uses_remaining_request_budget(
     monkeypatch: pytest.MonkeyPatch, outcome: str
@@ -48131,6 +48178,14 @@ async def test_zero_event_replay_deadline_refusal_after_account_swap_charges_fai
     monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
     monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", reconnect_then_refuse_on_deadline)
     monkeypatch.setattr(service, "_fail_pending_websocket_requests", fail_pending)
+    original_log = http_bridge_upstream_events_module._log_http_bridge_event
+    logged_events: list[tuple[str, str | None]] = []
+
+    def record_log(event: str, key: Any, **kwargs: Any) -> None:
+        logged_events.append((event, kwargs.get("account_id")))
+        original_log(event, key, **kwargs)
+
+    monkeypatch.setattr(http_bridge_upstream_events_module, "_log_http_bridge_event", record_log)
 
     await service._relay_http_bridge_upstream_messages(session)
 
@@ -48141,3 +48196,6 @@ async def test_zero_event_replay_deadline_refusal_after_account_swap_charges_fai
     assert len(service._http_bridge_account_timeout_failures[account_b.id]) == threshold - 1
     assert session.account is account_b
     assert session.closed is True
+    failure_logs = [call for call in logged_events if call[0] == "reader_failure"]
+    assert failure_logs
+    assert all(call[1] == account_a.id for call in failure_logs)

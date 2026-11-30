@@ -10877,7 +10877,8 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 - **WHEN** the bridge decides on a zero-event replay
 - **THEN** reader and idle recovery MUST use the same durable admission check before claiming or sending a replay; a durable acknowledgement or failed lookup forbids resend
 - **AND** the durable decision MUST apply only to the exact pending request and operation checked
-- **AND** immediately before resending, the bridge MUST confirm under the pending lock that the checked request still owns the replay and its consumer queue is attached
+- **AND** the bridge MUST refuse locally ineligible requests before reading durable state, including requests that exhausted their replay budget or lack required continuity proof
+- **AND** before claiming or resending, the bridge MUST confirm under the pending lock that the checked request still owns the replay, no response progress or acknowledgement has arrived, and its consumer queue remains attached
 - **AND** continuity, cancellation, admission and request deadline guards MUST remain enforced
 
 #### Scenario: Active retry-circuit cooldown does not admit same-account replay
@@ -10951,6 +10952,7 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 - **GIVEN** account A's socket closed with zero events and reconnect selected account B
 - **WHEN** the request deadline expires before the resend to B
 - **THEN** the failure MUST be attributed to A, and B's health and account-timeout counters MUST NOT change
+- **AND** the failure log MUST name the same failed account as settlement
 
 #### Scenario: One replay budget spans reader dispatch and downstream idle recovery
 - **GIVEN** a zero-event request has consumed its one permitted replay and its replacement socket closes cleanly

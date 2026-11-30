@@ -1788,7 +1788,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         _log_http_bridge_event(
             "reader_failure",
             session.key,
-            account_id=session.account.id,
+            account_id=failed_account.id,
             model=session.request_model,
             pending_count=failed_pending_count,
             detail=error_code,

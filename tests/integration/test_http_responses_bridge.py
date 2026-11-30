@@ -19298,7 +19298,15 @@ async def test_http_bridge_durable_clean_close_replay(async_client, app_instance
 @pytest.mark.parametrize("path", ["reader", "idle"])
 async def test_http_bridge_shared_admission_refuses_acknowledged_operation(app_instance, path):
     service = get_proxy_service_for_app(app_instance)
-    request_state = SimpleNamespace(operation_id="acknowledged-op", replay_count=0)
+    request_state = proxy_module._WebSocketRequestState(
+        request_id="req-acknowledged-op",
+        model="gpt-5.1",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        operation_id="acknowledged-op",
+    )
     session = SimpleNamespace(
         pending_lock=asyncio.Lock(),
         pending_requests=deque([request_state]),

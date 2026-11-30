@@ -682,6 +682,17 @@ def _http_bridge_session_unowned_locked(
     )
 
 
+def _http_bridge_replay_progress(state: _WebSocketRequestState) -> tuple[object, ...]:
+    """Acknowledgement/progress markers that must not move between lookup and resend."""
+    return (
+        state.operation_persisted_response_id,
+        state.response_id,
+        state.response_event_count,
+        state.upstream_model_output_seen,
+        state.downstream_visible,
+    )
+
+
 class _HTTPBridgeRequestSubmitMixin:
     @staticmethod
     def _http_bridge_clean_close_retry_max_count() -> int:
@@ -3726,6 +3737,7 @@ class _HTTPBridgeRequestSubmitMixin:
         admitted_failures: list[Exception] = []
         outcome = "refused"
         checked_operation_id: str | None = None
+        checked_progress: tuple[object, ...] | None = None
         try:
             if zero_event_replay or restart_reader:
                 # Bind both recovery paths to one unambiguous request before looking it up.
@@ -3736,7 +3748,14 @@ class _HTTPBridgeRequestSubmitMixin:
                     if request_state is not None and request_state is not candidate:
                         return False
                     request_state = candidate
+                    # Local refusals need no durable read: a consumed replay budget
+                    # or an anchored zero-event replay is refused whatever it returns.
+                    if candidate.replay_count != 0 or (
+                        zero_event_replay and candidate.previous_response_id is not None
+                    ):
+                        return False
                     checked_operation_id = candidate.operation_id
+                    checked_progress = _http_bridge_replay_progress(candidate)
                 if checked_operation_id is not None:
                     remaining = _http_bridge_admission_timeout_seconds(
                         request_state, math.inf, _service_get_settings(), now=clock_for(self).monotonic()
@@ -3761,6 +3780,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 restart_reader=restart_reader,
                 zero_event_replay=zero_event_replay,
                 checked_operation_id=checked_operation_id,
+                checked_progress=checked_progress,
                 admission_claimed_leases=admission_claimed_leases,
                 retry_send_baselines=retry_send_baselines,
                 admitted_failures=admitted_failures,
@@ -3805,6 +3825,7 @@ class _HTTPBridgeRequestSubmitMixin:
         restart_reader: bool = False,
         zero_event_replay: bool = False,
         checked_operation_id: str | None = None,
+        checked_progress: tuple[object, ...] | None = None,
         admission_claimed_leases: list[float] | None = None,
         retry_send_baselines: list[tuple[_WebSocketRequestState, int]] | None = None,
         admitted_failures: list[Exception] | None = None,
@@ -3823,6 +3844,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 len(session.pending_requests) == 1
                 and session.pending_requests[0] is state
                 and state.operation_id == checked_operation_id
+                and (checked_progress is None or _http_bridge_replay_progress(state) == checked_progress)
                 and state.event_queue is not None
                 and not state.draining_until_terminal
                 and session.liveness_settlement_owner != "send"

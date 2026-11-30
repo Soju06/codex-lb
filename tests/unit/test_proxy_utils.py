@@ -4872,6 +4872,7 @@ async def test_bridge_failure_fallback_closes_retry_stream(monkeypatch):
     )
     assert await anext(stream) == "data: retry\n\n"
     assert not closed
+    assert isinstance(stream, AsyncGenerator)
     await stream.aclose()
     assert closed
 

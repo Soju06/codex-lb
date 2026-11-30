@@ -269,6 +269,7 @@ async def _record_http_bridge_account_timeout_signal(
     session: "_HTTPBridgeSession",
     *,
     detail: str = _HTTP_BRIDGE_MISSING_RESPONSE_CREATED_TIMEOUT_DETAIL,
+    account: Any = None,
 ) -> None:
     """Drain an account after repeated eventless upstream failures.
 
@@ -279,7 +280,8 @@ async def _record_http_bridge_account_timeout_signal(
     health probe succeeds.
     """
 
-    account_id = session.account.id
+    account = account if account is not None else session.account
+    account_id = account.id
     now = clock_for(service).monotonic()
     async with service._http_bridge_account_timeout_lock:
         failures = service._http_bridge_account_timeout_failures.setdefault(account_id, [])
@@ -299,7 +301,7 @@ async def _record_http_bridge_account_timeout_signal(
         # Health-tier draining starts at two transient errors. Apply exactly
         # that minimum penalty so one threshold event actually removes the
         # account from normal routing without over-counting the incident.
-        await service._load_balancer.record_errors(session.account, 2)
+        await service._load_balancer.record_errors(account, 2)
     except Exception:
         logger.warning(
             "Failed to record repeated HTTP bridge account timeout account_id=%s",
@@ -1737,7 +1739,11 @@ class _HTTPBridgeUpstreamEventsMixin:
         transport_classification: str | None = None,
         retry_circuit_attempt_selection: _HTTPBridgeRetryCircuitAttemptSelection | None = None,
         account_neutral_transport_drop: bool = False,
+        failed_account: Any = None,
     ) -> bool:
+        # Reconnect may have swapped session.account to a replacement that never
+        # received the request; settlement and health stay with the failed socket.
+        failed_account = failed_account if failed_account is not None else session.account
         scheduler = scheduler_for(self)
         session.closed = True
         async with session.pending_lock:
@@ -1848,8 +1854,8 @@ class _HTTPBridgeUpstreamEventsMixin:
             )
         try:
             reservations_settled = await self._fail_pending_websocket_requests(
-                account=session.account,
-                account_id_value=session.account.id,
+                account=failed_account,
+                account_id_value=failed_account.id,
                 pending_requests=session.pending_requests,
                 pending_lock=session.pending_lock,
                 error_code=error_code,
@@ -1878,6 +1884,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 await _record_http_bridge_account_timeout_signal(
                     self,
                     session,
+                    account=failed_account,
                     detail=(
                         "eventless_transport_drop"
                         if account_neutral_transport_drop
@@ -2267,12 +2274,14 @@ class _HTTPBridgeUpstreamEventsMixin:
                             # its retry gate would reject the request as
                             # already retired. Continuity-bound requests still
                             # fail closed in _retry_http_bridge_precreated_request.
+                            failed_socket_account = session.account
                             retried = await self._retry_http_bridge_precreated_request(session)
                             if retried:
                                 continue
                             session.closed = True
                             await self._fail_http_bridge_reader_and_maybe_retire(
                                 session,
+                                failed_account=failed_socket_account,
                                 error_code="upstream_request_timeout",
                                 error_message=receive_timeout.error_message,
                                 penalize_account=False,
@@ -2299,12 +2308,14 @@ class _HTTPBridgeUpstreamEventsMixin:
                         if not receive_cancelled:
                             raise RuntimeError("HTTP bridge upstream receive did not cancel after timeout")
                         receive_task = None
+                    failed_socket_account = session.account
                     retried = await self._retry_http_bridge_precreated_request(session)
                     if retried:
                         continue
                     async with session.lifecycle_lock:
                         await self._fail_http_bridge_reader_and_maybe_retire(
                             session,
+                            failed_account=failed_socket_account,
                             error_code=receive_timeout.error_code,
                             error_message=receive_timeout.error_message,
                             retry_circuit_attempt_selection=retry_circuit_attempt_selection,
@@ -2351,6 +2362,10 @@ class _HTTPBridgeUpstreamEventsMixin:
                 session.last_upstream_close_generation += 1
                 session.last_upstream_close_code = message.close_code
                 retried = False
+                # A replay reconnect can swap session.account before refusing
+                # on the deadline; attribute this socket's failure to the
+                # account that owned it.
+                failed_socket_account = session.account
                 account_neutral = is_account_neutral_websocket_error_code(message.error_code)
                 # Socket loss permits one fresh connection only before any
                 # response event or buffered output. Continuity and durable
@@ -2401,6 +2416,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                         break
                     await self._fail_http_bridge_reader_and_maybe_retire(
                         session,
+                        failed_account=failed_socket_account,
                         error_code=message.error_code or "stream_incomplete",
                         error_message=_upstream_websocket_disconnect_message(message),
                         upstream_close_code=message.close_code,

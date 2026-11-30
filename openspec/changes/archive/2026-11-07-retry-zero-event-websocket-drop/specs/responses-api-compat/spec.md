@@ -2,7 +2,7 @@
 
 ### Requirement: Terminal zero-event bridge socket loss is replayed once
 
-A pooled HTTP Responses upstream WebSocket that ends before any response event or output MUST be retired. The bridge MUST replay an eligible zero-event failure at most once on a fresh connection; a zero-event failure on that replacement MUST NOT authorize a third send. Classified account-neutral transport errors MUST NOT be replayed. Same-account replay MUST pass ordinary retry-circuit admission; during active cooldown, no resend to the failed account.
+A pooled HTTP Responses upstream WebSocket that ends before any response event or output MUST be retired. The bridge MUST replay an eligible zero-event failure at most once on a fresh connection, preferring the original account when it is selectable and passes ordinary retry-circuit admission; a replacement failure MUST NOT authorize a third send. Account-neutral transport errors and closes after `response.created` MUST NOT be replayed. Active cooldown forbids resend to the failed account.
 
 #### Scenario: Original account preferred unless unselectable
 - **GIVEN** an eligible zero-event replay whose original account is selectable and passes ordinary retry-circuit admission
@@ -63,6 +63,22 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 - **GIVEN** a request carries previous_response_id without an existing safe continuity replay proof
 - **WHEN** its socket ends without response events
 - **THEN** no fresh socket replays the request and existing continuity failure behavior remains
+
+#### Scenario: Transport close after acceptance is not replayed
+- **GIVEN** `response.created` was forwarded and no output was observed
+- **WHEN** the bridge upstream transport closes abruptly
+- **THEN** the request fails with `stream_incomplete` and no replacement send occurs
+
+#### Scenario: Required file owner saturation keeps bounded recovery
+- **GIVEN** an eligible zero-event replay requires a live file-pin owner that is transiently saturated, with request time left
+- **WHEN** the bridge reconnects
+- **THEN** it MUST wait within the existing bounded recovery and retry that owner without fallback
+- **AND** it MUST NOT fail immediately as `previous_response_owner_unavailable`
+
+#### Scenario: Expired replay is attributed to the failed socket's account
+- **GIVEN** account A's socket closed with zero events and reconnect selected account B
+- **WHEN** the request deadline expires before the resend to B
+- **THEN** the failure MUST be attributed to A, and B's health and account-timeout counters MUST NOT change
 
 ### Requirement: HTTP bridge pre-response idle recovery preserves reader ownership
 

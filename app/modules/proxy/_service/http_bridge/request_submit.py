@@ -3722,6 +3722,7 @@ class _HTTPBridgeRequestSubmitMixin:
         # flight — the same handback contract the submit finalizer applies.
         admission_claimed_leases: list[float] = []
         retry_send_baselines: list[tuple[_WebSocketRequestState, int]] = []
+        admitted_failures: list[Exception] = []
         outcome = "refused"
         try:
             if zero_event_replay:
@@ -3743,8 +3744,9 @@ class _HTTPBridgeRequestSubmitMixin:
                 zero_event_replay=zero_event_replay,
                 admission_claimed_leases=admission_claimed_leases,
                 retry_send_baselines=retry_send_baselines,
+                admitted_failures=admitted_failures,
             )
-            outcome = "resent" if retried else "refused"
+            outcome = "resent" if retried else ("failed" if admitted_failures else "refused")
             return retried
         except asyncio.CancelledError:
             outcome = "cancelled"
@@ -3785,6 +3787,7 @@ class _HTTPBridgeRequestSubmitMixin:
         zero_event_replay: bool = False,
         admission_claimed_leases: list[float] | None = None,
         retry_send_baselines: list[tuple[_WebSocketRequestState, int]] | None = None,
+        admitted_failures: list[Exception] | None = None,
     ) -> bool:
         clock = clock_for(self)
         clean_close_retry_max_count = self._http_bridge_clean_close_retry_max_count()
@@ -4208,6 +4211,8 @@ class _HTTPBridgeRequestSubmitMixin:
             raise
         except Exception as exc:
             request_state.clean_close_retry_result = False
+            if admitted_failures is not None:
+                admitted_failures.append(exc)
             (
                 request_state.error_http_status_override,
                 request_state.error_code_override,

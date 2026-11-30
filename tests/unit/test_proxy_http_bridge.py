@@ -31289,7 +31289,7 @@ async def test_http_bridge_abrupt_eventless_drop_stays_account_neutral_and_recor
     assert fail_pending.await_args is not None
     assert fail_pending.await_args.kwargs["error_code"] == "stream_incomplete"
     assert fail_pending.await_args.kwargs["penalize_account"] is False
-    assert drop_signals == [{"detail": "eventless_transport_drop"}]
+    assert drop_signals == [{"account": session.account, "detail": "eventless_transport_drop"}]
     retire.assert_awaited_once()
 
 
@@ -47965,3 +47965,64 @@ async def test_zero_event_replay_preserves_safety_guards(monkeypatch, blocked):
         assert session.account.id not in state.excluded_account_ids
         assert await service._retry_http_bridge_precreated_request(session, zero_event_replay=True) is False
         assert send.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_zero_event_replay_deadline_refusal_after_account_swap_charges_failed_account_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="zero-event-swap",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        transport="http",
+        awaiting_response_created=True,
+        request_text='{"type":"response.create","model":"gpt-5.4","input":"hello"}',
+    )
+    session = _make_bridge_session(
+        key_value="bridge-swap-attribution",
+        pending_requests=deque([request_state]),
+        queued_request_count=1,
+    )
+    account_a = session.account
+    account_b = cast(Any, SimpleNamespace(**{**vars(account_a), "id": "acc-replacement"}))
+    session.upstream = cast(
+        UpstreamWebSocket,
+        SimpleNamespace(
+            receive=AsyncMock(return_value=UpstreamWebSocketMessage(kind="close", close_code=1006)),
+            close=AsyncMock(),
+        ),
+    )
+
+    async def reconnect_then_refuse_on_deadline(
+        target_session: proxy_service._HTTPBridgeSession, **_kwargs: object
+    ) -> bool:
+        # Reconnect admitted B, then the request deadline refused the send.
+        target_session.account = account_b
+        return False
+
+    threshold = http_bridge_upstream_events_module._HTTP_BRIDGE_ACCOUNT_TIMEOUT_EJECTION_THRESHOLD
+    now = time.monotonic()
+    for account in (account_a, account_b):
+        service._http_bridge_account_timeout_failures[account.id] = [now] * (threshold - 1)
+    record_errors = AsyncMock()
+    service._load_balancer.record_errors = record_errors
+    original_fail_pending = service._fail_pending_websocket_requests
+    fail_pending = AsyncMock(side_effect=original_fail_pending)
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", reconnect_then_refuse_on_deadline)
+    monkeypatch.setattr(service, "_fail_pending_websocket_requests", fail_pending)
+
+    await service._relay_http_bridge_upstream_messages(session)
+
+    initial_settlement = fail_pending.await_args_list[0].kwargs
+    assert initial_settlement["account"] is account_a
+    assert initial_settlement["account_id_value"] == account_a.id
+    record_errors.assert_awaited_once_with(account_a, 2)
+    assert len(service._http_bridge_account_timeout_failures[account_b.id]) == threshold - 1
+    assert session.account is account_b
+    assert session.closed is True

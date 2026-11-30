@@ -24,10 +24,12 @@ from sqlalchemy import select, update
 import app.core.middleware.dashboard_overrides as dashboard_overrides_middleware_module
 import app.modules.proxy.load_balancer as load_balancer_module
 import app.modules.proxy.service as proxy_module
+from app.core.clients.proxy import ProxyResponseError
 from app.core.clients.proxy_websocket import UpstreamWebSocketMessage as _FakeUpstreamMessage
 from app.core.clients.proxy_websocket import UpstreamWebSocketTransportError
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import Settings
+from app.core.errors import openai_error
 from app.core.openai.model_registry import ModelRegistry
 from app.core.utils.request_id import (
     reset_request_id,
@@ -17827,6 +17829,7 @@ def _install_two_account_bridge_failover(
     first_account: Account,
     second_account: Account,
     upstreams: list[_FakeBridgeUpstreamWebSocket],
+    selection_preferences: list[str | None] | None = None,
 ) -> tuple[list[str | None], list[frozenset[str]]]:
     """Route selection to ``first_account`` until it is excluded, then to
     ``second_account``; hand out ``upstreams`` in connect order.
@@ -17873,8 +17876,9 @@ def _install_two_account_bridge_failover(
             model,
             additional_limit_name,
             api_key,
-            preferred_account_id,
         )
+        if selection_preferences is not None:
+            selection_preferences.append(preferred_account_id)
         excluded = frozenset(exclude_account_ids or ())
         selection_exclusions.append(excluded)
         chosen = second_account if first_account.id in excluded else first_account
@@ -19033,6 +19037,7 @@ async def test_smart_single_turn_stays_http_before_history_promotes(async_client
         "anchor",
         "reconnect",
         "admission",
+        "reconnect_error",
     ],
 )
 @pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
@@ -19065,12 +19070,22 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
         else:
             first = TransportDrop()
     second = _PrecreatedCloseUpstreamWebSocket(close_code=1000) if case == "second" else _FakeBridgeUpstreamWebSocket()
+    fallback_account_id = await _import_account(async_client, "zero-event-fallback", "zero-event-fallback@example.com")
+    fallback_account = await _get_account(fallback_account_id)
+    selection_preferences: list[str | None] = []
     connects, exclusions = _install_two_account_bridge_failover(
         monkeypatch,
         first_account=account,
-        second_account=account,
+        second_account=fallback_account,
         upstreams=[first, second],
+        selection_preferences=selection_preferences,
     )
+    if case == "reconnect_error":
+
+        async def failing_reconnect(self, session, *, request_state, **kwargs):
+            raise ProxyResponseError(503, openai_error("upstream_unavailable", "reconnect failed"))
+
+        monkeypatch.setattr(proxy_module.ProxyService, "_reconnect_http_bridge_session", failing_reconnect)
     if case in {"reconnect", "admission"}:
         reconnect = proxy_module.ProxyService._reconnect_http_bridge_session
         acquire_lease = proxy_module.ProxyService._acquire_account_response_create_lease_or_overload
@@ -19119,7 +19134,10 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
         assert response.status_code == 200
         _assert_single_response_lifecycle_completed(events)
         assert len(connects) == 2
-        assert connects[0] == connects[1]
+        assert connects[0] == connects[1] == account.chatgpt_account_id
+        assert fallback_account.chatgpt_account_id not in connects
+        # The reconnect selection must ask for the original account.
+        assert selection_preferences[-1] == account.id
         assert first.closed
         assert len(first.sent_text) == len(second.sent_text) == 1
         assert "event=zero_event_replay" in caplog.text
@@ -19146,12 +19164,94 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
             assert events[-1]["response"]["error"]["code"] == "stream_incomplete"
         assert "event=zero_event_replay" in caplog.text
         assert "detail=refused" in caplog.text
+    elif case == "reconnect_error":
+        assert len(connects) == 1
+        assert len(first.sent_text) == 1
+        assert second.sent_text == []
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "upstream_unavailable"
+        assert "event=zero_event_replay" in caplog.text
+        assert "detail=failed" in caplog.text
+        assert "detail=refused" not in caplog.text
     else:
         assert "stream_incomplete" in response.text
         assert len(connects) == (2 if case == "second" else 1)
         assert len(first.sent_text) == (2 if case == "anchor" else 1)
         assert len(second.sent_text) == (1 if case == "second" else 0)
     assert all(account_id not in excluded for excluded in exclusions)
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_zero_event_replay_waits_for_briefly_saturated_file_owner(async_client, monkeypatch):
+    _install_bridge_settings_with_limits(monkeypatch, enabled=True, instance_id=socket.gethostname())
+    monkeypatch.setattr(proxy_support, "_HARD_AFFINITY_RECOVERY_SLEEP_SECONDS", 0.01)
+    account_id = await _import_account(async_client, "zero-event-file-owner", "zero-event-file-owner@example.com")
+    account = await _get_account(account_id)
+    service = get_proxy_service_for_app(async_client._transport.app)
+    await service._pin_file_account("file_zero_event_owner", account.id)
+    first = _PrecreatedCloseUpstreamWebSocket(close_code=1000)
+    second = _FakeBridgeUpstreamWebSocket()
+    upstreams = [first, second]
+    connects: list[str | None] = []
+    selection_calls: list[dict[str, object]] = []
+
+    async def fake_select_account(**kwargs: object) -> AccountSelection:
+        selection_calls.append(dict(kwargs))
+        # Initial selection succeeds; the first reconnect selection finds the
+        # required owner briefly saturated; the retry succeeds.
+        if len(selection_calls) == 2:
+            return AccountSelection(
+                account=None,
+                error_message="Hard affinity owner account is unavailable",
+                error_code="hard_affinity_saturated",
+            )
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        connects.append(account_id_header)
+        return upstreams.pop(0)
+
+    monkeypatch.setattr(service._load_balancer, "select_account", fake_select_account)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Read the file."},
+                        {"type": "input_file", "file_id": "file_zero_event_owner"},
+                    ],
+                }
+            ],
+            "prompt_cache_key": "zero-event-file-owner-key",
+            "stream": True,
+        },
+    )
+
+    _assert_single_response_lifecycle_completed(events)
+    assert len(selection_calls) == 3
+    assert all(call["required_account_id"] == account.id for call in selection_calls)
+    assert connects == [account.chatgpt_account_id, account.chatgpt_account_id]
+    assert len(first.sent_text) == len(second.sent_text) == 1
 
 
 @pytest.mark.asyncio

@@ -2177,6 +2177,55 @@ async def test_settings_api_inherits_compact_budget_with_a_shorter_lease(async_c
     assert persisted["proxyAccountLeaseTtlSeconds"] == 600
     assert persisted["compactRequestBudgetSeconds"] == 600
     assert persisted["provenance"]["compact_request_budget_seconds"]["source"] == "default"
+    assert persisted["compactRequestBudgetInheritedSeconds"] == 600
+    assert persisted["provenance"]["compact_request_budget_seconds"]["default"] == 900
+
+    override = await async_client.put("/api/settings", json={"compactRequestBudgetSeconds": 500})
+    assert override.status_code == 200
+    assert override.json()["compactRequestBudgetInheritedSeconds"] == 600
+    assert override.json()["provenance"]["compact_request_budget_seconds"]["source"] == "dashboard"
+    cleared = await async_client.put("/api/settings", json={"compactRequestBudgetSeconds": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["compactRequestBudgetSeconds"] == 600
+
+
+@pytest.mark.asyncio
+async def test_compact_inherited_budget_respects_explicit_environment(async_client, monkeypatch):
+    from app.modules.settings import service as settings_service
+
+    startup = settings_service.get_settings().model_copy(update={"compact_request_budget_seconds": 700.0})
+    monkeypatch.setattr(settings_service, "get_settings", lambda: startup)
+    monkeypatch.setattr(settings_api_module, "get_app_settings", lambda: startup)
+    response = await async_client.put("/api/settings", json={"compactRequestBudgetSeconds": 800})
+    assert response.status_code == 200
+    assert response.json()["compactRequestBudgetInheritedSeconds"] == 700
+    assert response.json()["provenance"]["compact_request_budget_seconds"]["envValue"] == 700
+    cleared = await async_client.put("/api/settings", json={"compactRequestBudgetSeconds": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["compactRequestBudgetSeconds"] == 700
+
+
+@pytest.mark.asyncio
+async def test_compact_inherited_budget_uses_dashboard_lease_above_startup(async_client, monkeypatch):
+    from app.modules.settings import service as settings_service
+
+    startup = settings_service.get_settings().model_copy(update={"proxy_account_lease_ttl_seconds": 600.0})
+    monkeypatch.setattr(settings_service, "get_settings", lambda: startup)
+    monkeypatch.setattr(settings_api_module, "get_app_settings", lambda: startup)
+    configured = await async_client.put(
+        "/api/settings",
+        json={
+            "proxyAccountLeaseTtlSeconds": 900,
+            "proxyRequestBudgetSeconds": 900,
+            "transcriptionRequestBudgetSeconds": 900,
+        },
+    )
+    assert configured.status_code == 200
+    assert configured.json()["compactRequestBudgetInheritedSeconds"] == 900
+    accepted = await async_client.put("/api/settings", json={"upstreamConnectTimeoutSeconds": 700})
+    assert accepted.status_code == 200
+    rejected = await async_client.put("/api/settings", json={"upstreamConnectTimeoutSeconds": 901})
+    assert rejected.status_code == 400
 
 
 @pytest.mark.asyncio

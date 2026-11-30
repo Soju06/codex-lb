@@ -136,6 +136,7 @@ class DashboardSettingsData:
     upstream_connect_timeout_seconds: float
     proxy_request_budget_seconds: float
     compact_request_budget_seconds: float
+    compact_request_budget_inherited_seconds: float
     transcription_request_budget_seconds: float
     stream_idle_timeout_seconds: float
     proxy_downstream_websocket_idle_timeout_seconds: float
@@ -624,6 +625,13 @@ def _resolve_inheritable_settings(
 
 def _settings_data(row: DashboardSettings, totp: TotpEnrollmentSummary) -> DashboardSettingsData:
     resolved = _resolve_inheritable_settings(row)
+    startup = get_settings()
+    compact = resolved["compact_request_budget_seconds"]
+    compact_inherited = (
+        inherited_compact_budget_seconds(resolved["proxy_account_lease_ttl_seconds"].value)
+        if isinstance(startup, Settings) and "compact_request_budget_seconds" not in startup.model_fields_set
+        else compact.env_value if compact.env_value is not None else compact.default
+    )
     return DashboardSettingsData(
         sticky_threads_enabled=row.sticky_threads_enabled,
         upstream_stream_transport=row.upstream_stream_transport,
@@ -727,6 +735,7 @@ def _settings_data(row: DashboardSettings, totp: TotpEnrollmentSummary) -> Dashb
         upstream_connect_timeout_seconds=float(resolved["upstream_connect_timeout_seconds"].value),
         proxy_request_budget_seconds=float(resolved["proxy_request_budget_seconds"].value),
         compact_request_budget_seconds=float(resolved["compact_request_budget_seconds"].value),
+        compact_request_budget_inherited_seconds=float(compact_inherited),
         transcription_request_budget_seconds=float(resolved["transcription_request_budget_seconds"].value),
         stream_idle_timeout_seconds=float(resolved["stream_idle_timeout_seconds"].value),
         proxy_downstream_websocket_idle_timeout_seconds=float(

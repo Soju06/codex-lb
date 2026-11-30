@@ -13223,8 +13223,127 @@ async def test_compact_responses_preserves_stream_idle_timeout_from_direct_sse(m
     assert _proxy_error_message(exc) == "Upstream stream idle timeout"
 
 
+@pytest.fixture
+async def compact_transport_clock(monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+
+    async def advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+        # Let due timers run and deliver cancellation before the stub returns.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    return advance
+
+
 @pytest.mark.asyncio
-async def test_compact_routed_fallback_shares_the_total_deadline(monkeypatch):
+@pytest.mark.parametrize("timeout_phase", ["request", "body_read"])
+async def test_compact_direct_native_fallback_shares_deadline(monkeypatch, compact_transport_clock, timeout_phase):
+    budget = 0.02 if timeout_phase == "request" else 6.2
+    settings = proxy_module.get_settings().model_copy(update={"compact_request_budget_seconds": budget})
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: settings)
+    response = _JsonCompactResponse({"object": "response.compaction", "output": []})
+    session = _CompactSession(response)
+
+    async def native_request(_request):
+        await compact_transport_clock(0.1 if timeout_phase == "request" else 0.4)
+        raise proxy_module.NativeEgressUnavailable("helper did not start")
+
+    async def read_body(*, content_type=None):
+        if timeout_phase == "body_read":
+            await compact_transport_clock(budget - 0.4)
+        return {"object": "response.compaction", "output": []}
+
+    monkeypatch.setattr(proxy_module, "discover_native_egress_client", lambda: SimpleNamespace(request=native_request))
+    monkeypatch.setattr(response, "json", read_body)
+    payload = proxy_module.ResponsesCompactRequest.model_validate(
+        {"model": "gpt-5.1", "instructions": "hi", "input": []}
+    )
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await proxy_module.compact_responses(
+            payload,
+            headers={},
+            access_token="token",
+            account_id=None,
+            session=cast(proxy_module.aiohttp.ClientSession, session),
+        )
+
+    assert len(session.calls) == (0 if timeout_phase == "request" else 1)
+    assert exc_info.value.failure_phase == timeout_phase
+    assert _proxy_error_message(exc_info.value) == "Request to upstream timed out"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_during_close", [False, True])
+async def test_compact_socks_closes_once_before_response_transfer(
+    monkeypatch, compact_transport_clock, cancel_during_close
+):
+    budget = 0.6
+    settings = proxy_module.get_settings().model_copy(update={"compact_request_budget_seconds": budget})
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: settings)
+    monkeypatch.setattr("app.core.clients.codex.discover_native_egress_client", lambda: None)
+    monkeypatch.setattr("app.core.clients.codex._socks_proxy_connector", lambda endpoint: object())
+    route = ResolvedUpstreamRoute(
+        mode="account_bound",
+        pool_id="compact",
+        endpoint=ResolvedProxyEndpoint("primary", "http", "primary.test", 8080),
+        fallbacks=(ResolvedProxyEndpoint("fallback", "socks5", "fallback.test", 1080),),
+    )
+    owner = asyncio.current_task()
+    assert owner is not None
+    events: list[str] = []
+
+    async def primary_request(*args, **kwargs):
+        events.append("primary")
+        raise aiohttp.ConnectionTimeoutError("pre-dispatch timeout")
+
+    async def socks_request(*args, **kwargs):
+        events.append("socks")
+        if not cancel_during_close:
+            await compact_transport_clock(budget)
+        raise aiohttp.ConnectionTimeoutError("pre-dispatch timeout")
+
+    async def socks_close():
+        events.append("close started")
+        if cancel_during_close:
+            owner.cancel()
+        await asyncio.sleep(0)
+        events.append("close finished")
+
+    monkeypatch.setattr(
+        "app.core.clients.codex.aiohttp.ClientSession",
+        lambda **kwargs: SimpleNamespace(request=socks_request, close=socks_close),
+    )
+    payload = proxy_module.ResponsesCompactRequest.model_validate(
+        {"model": "gpt-5.1", "instructions": "hi", "input": []}
+    )
+
+    async def compact():
+        await proxy_module.compact_responses(
+            payload,
+            headers={},
+            access_token="token",
+            account_id=None,
+            session=cast(proxy_module.aiohttp.ClientSession, object()),
+            route=route,
+            codex_client=proxy_module.CodexClient(SimpleNamespace(request=primary_request)),
+        )
+
+    if cancel_during_close:
+        with pytest.raises(asyncio.CancelledError):
+            await compact()
+    else:
+        with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+            await compact()
+        assert _proxy_error_message(exc_info.value) == "Request to upstream timed out"
+    assert events == ["primary", "socks", "close started", "close finished"]
+
+
+@pytest.mark.asyncio
+async def test_compact_routed_fallback_shares_the_total_deadline(monkeypatch, compact_transport_clock):
     budget = 0.6
     settings = proxy_module.get_settings().model_copy(update={"compact_request_budget_seconds": budget})
     monkeypatch.setattr(proxy_module, "get_settings", lambda: settings)
@@ -13239,7 +13358,7 @@ async def test_compact_routed_fallback_shares_the_total_deadline(monkeypatch):
 
     async def request(method, url, *, proxy, **kwargs):
         attempts.append(proxy)
-        await asyncio.sleep(0.4)
+        await compact_transport_clock(0.4 if len(attempts) == 1 else budget - 0.4)
         if len(attempts) == 1:
             raise proxy_module.aiohttp.ConnectionTimeoutError("pre-dispatch timeout")
         return _compact_sse_response()
@@ -13247,6 +13366,8 @@ async def test_compact_routed_fallback_shares_the_total_deadline(monkeypatch):
     payload = proxy_module.ResponsesCompactRequest.model_validate(
         {"model": "gpt-5.1", "instructions": "hi", "input": []}
     )
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
     with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
         await proxy_module.compact_responses(
             payload,
@@ -13262,6 +13383,7 @@ async def test_compact_routed_fallback_shares_the_total_deadline(monkeypatch):
 
     assert attempts == [route.endpoint.proxy_url, route.fallbacks[0].proxy_url]
     assert _proxy_error_message(exc_info.value) == "Request to upstream timed out"
+    assert loop.time() - started_at == pytest.approx(budget)
 
 
 @pytest.mark.asyncio

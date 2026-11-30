@@ -320,6 +320,7 @@ def _dashboard_settings_response(settings, *, principal: DashboardPrincipal) -> 
         upstream_connect_timeout_seconds=settings.upstream_connect_timeout_seconds,
         proxy_request_budget_seconds=settings.proxy_request_budget_seconds,
         compact_request_budget_seconds=settings.compact_request_budget_seconds,
+        compact_request_budget_inherited_seconds=settings.compact_request_budget_inherited_seconds,
         transcription_request_budget_seconds=settings.transcription_request_budget_seconds,
         stream_idle_timeout_seconds=settings.stream_idle_timeout_seconds,
         proxy_downstream_websocket_idle_timeout_seconds=settings.proxy_downstream_websocket_idle_timeout_seconds,

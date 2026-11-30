@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Codex compact requests are bounded by the proxy request budget
-The service MUST bound the upstream compact call by the remaining compact request budget and preserve the Codex `request_kind` in compact logs. The inherited compact budget MUST be the smaller of 900 seconds and the effective account lease TTL. Explicit compact budgets are not clamped. The core client MUST share one total deadline across routed attempts and response reads. The compact SSE idle deadline MUST use the per-request override when set, or `stream_idle_timeout_seconds` otherwise.
+The service MUST bound the upstream compact call by the remaining compact request budget and preserve the Codex `request_kind` in compact logs. If unset, the compact budget MUST be the smaller of 900 seconds and the effective account lease TTL. Explicit budgets are not clamped. The core client MUST use one total deadline across direct and routed attempts and response reads. The compact SSE idle deadline MUST use the per-request override when set, or `stream_idle_timeout_seconds` otherwise.
 
 
 #### Scenario: auto-compaction cannot hang past the proxy budget
@@ -21,6 +21,21 @@ The service MUST bound the upstream compact call by the remaining compact reques
 - **GIVEN** an installation has a 600-second lease TTL from the environment or persisted dashboard settings and no explicit compact budget
 - **WHEN** it resolves timeout settings after upgrade
 - **THEN** its compact budget is 600 seconds and its lease TTL is unchanged
+
+#### Scenario: Dashboard shows and validates the inherited compact fallback
+- **GIVEN** the effective lease TTL is 600 seconds and the environment does not explicitly set a compact budget
+- **WHEN** the dashboard shows the inherited compact budget or validates clearing an explicit dashboard override
+- **THEN** it uses 600 seconds for both display and validation
+
+#### Scenario: Direct transport fallback shares the compact deadline
+- **GIVEN** the direct native transport becomes unavailable after consuming part of the compact budget
+- **WHEN** the direct Python fallback is attempted
+- **THEN** the fallback and its response body have only the remaining time
+
+#### Scenario: Compact deadline expires before SOCKS response headers
+- **GIVEN** a routed compact request opens a per-attempt Python SOCKS session
+- **WHEN** its total deadline expires before the response transfers ownership of the session
+- **THEN** the attempt closes the session
 
 #### Scenario: routed fallback shares the compact deadline
 - **GIVEN** the first endpoint fails before dispatch after consuming part of the compact budget

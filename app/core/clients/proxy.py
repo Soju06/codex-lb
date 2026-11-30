@@ -5042,9 +5042,8 @@ class _CompactCommandTransport:
                             raise cancellation
 
         try:
-            # Routed fallback may make more than one attempt with the same transport timeout.
-            routed_timeout = compact_timeout_seconds if self.route is not None else None
-            async with asyncio.timeout(routed_timeout), _response_context() as resp:
+            # Native-to-aiohttp and routed fallback must share the budget with response reads.
+            async with asyncio.timeout(compact_timeout_seconds), _response_context() as resp:
                 status_code = resp.status
                 if resp.status >= 400:
                     if self.route is not None:

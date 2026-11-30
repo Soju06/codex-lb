@@ -182,6 +182,7 @@ class DashboardSettingsResponse(DashboardModel):
     upstream_connect_timeout_seconds: float
     proxy_request_budget_seconds: float
     compact_request_budget_seconds: float
+    compact_request_budget_inherited_seconds: float
     transcription_request_budget_seconds: float
     stream_idle_timeout_seconds: float
     proxy_downstream_websocket_idle_timeout_seconds: float

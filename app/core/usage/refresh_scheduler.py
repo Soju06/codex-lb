@@ -25,6 +25,7 @@ from app.modules.limit_warmup.reset_evidence import recover_current_reset_eviden
 from app.modules.limit_warmup.service import (
     LimitWarmupService,
     StreamingLimitWarmupSender,
+    UsageResetEvidence,
     usage_reset_confirmed,
 )
 from app.modules.proxy.account_cache import get_account_selection_cache
@@ -281,7 +282,7 @@ class UsageRefreshScheduler:
                         before_monthly=before_monthly,
                         after_monthly=after_monthly,
                     )
-                    persisted_reset_evidence: dict[str, object] = {}
+                    persisted_reset_evidence: dict[tuple[str, str], UsageResetEvidence] = {}
                     if fetch_succeeded:
                         persisted_reset_evidence = await recover_current_reset_evidence(
                             accounts=refreshed_selected_accounts,

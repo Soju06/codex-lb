@@ -134,7 +134,7 @@ async def test_scheduler_repository_path_scopes_selected_account_history_and_fol
             self,
             accounts: list[Account],
             latest_usage: dict[str, UsageHistory],
-        ) -> bool:
+        ) -> AccountRefreshResult:
             updater_calls.append(([account.id for account in accounts], set(latest_usage)))
             return AccountRefreshResult(usage_written=True, fetch_succeeded=True)
 
@@ -239,7 +239,7 @@ async def test_scheduler_recovers_rate_limited_free_before_monthly_reset_warmup(
             self,
             accounts: list[Account],
             latest_usage: dict[str, UsageHistory],
-        ) -> bool:
+        ) -> AccountRefreshResult:
             assert [candidate.id for candidate in accounts] == [account.id]
             assert set(latest_usage) == {account.id}
             async with SessionLocal() as session:
@@ -335,7 +335,7 @@ async def test_scheduler_warms_confirmed_paid_to_free_plan_transition(
             self,
             accounts: list[Account],
             latest_usage: dict[str, UsageHistory],
-        ) -> bool:
+        ) -> AccountRefreshResult:
             assert [candidate.id for candidate in accounts] == [account.id]
             assert accounts[0].plan_type == "plus"
             accounts[0].plan_type = "free"
@@ -491,7 +491,7 @@ async def test_scheduler_restart_uses_anchored_persisted_evidence(
             self,
             accounts: list[Account],
             latest_usage: dict[str, UsageHistory],
-        ) -> bool:
+        ) -> AccountRefreshResult:
             assert [candidate.id for candidate in accounts] == [account.id]
             async with SessionLocal() as session:
                 await UsageRepository(session).add_entry(
@@ -591,7 +591,7 @@ async def test_scheduler_recovers_rate_limited_pro_after_early_weekly_reset(
             self,
             accounts: list[Account],
             latest_usage: dict[str, UsageHistory],
-        ) -> bool:
+        ) -> AccountRefreshResult:
             del latest_usage
             assert [candidate.id for candidate in accounts] == [account.id]
             async with SessionLocal() as session:

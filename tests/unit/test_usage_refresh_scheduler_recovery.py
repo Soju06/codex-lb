@@ -1350,7 +1350,7 @@ async def test_refresh_once_closes_read_session_before_usage_fetch(monkeypatch: 
             self,
             accounts: list[Account],
             latest_usage: dict[str, UsageHistory],
-        ) -> bool:
+        ) -> AccountRefreshResult:
             assert accounts == [account]
             assert latest_usage == {}
             assert session_closed is True
@@ -1512,7 +1512,7 @@ async def test_refresh_slices_scope_queries_and_followups_to_selected_account(
             self,
             selected_accounts: list[Account],
             latest_usage: dict[str, UsageHistory],
-        ) -> bool:
+        ) -> AccountRefreshResult:
             assert open_sessions == 0
             assert len(selected_accounts) == 1
             selected = selected_accounts[0]

@@ -3034,7 +3034,9 @@ async def test_usage_updater_deactivated_workspace_excludes_only_its_record(monk
     accounts_repo.accounts_by_id.update({unavailable.id: unavailable, healthy.id: healthy})
     updater = UsageUpdater(StubUsageRepository(), accounts_repo=accounts_repo)
 
-    assert await updater.refresh_accounts([unavailable], latest_usage={}) is False
+    result = await updater.refresh_accounts([unavailable], latest_usage={})
+    assert result.usage_written is False
+    assert result.fetch_succeeded is False
     assert unavailable.status == AccountStatus.DEACTIVATED
     assert unavailable.deactivation_reason == "Usage API error: HTTP 402 - Workspace has been deactivated"
     assert healthy.status == AccountStatus.ACTIVE

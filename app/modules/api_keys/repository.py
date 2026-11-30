@@ -1229,10 +1229,11 @@ def _counter_after_delta(delta: int) -> ColumnElement[int]:
     threshold = MAX_CREDIT_UNITS - max(delta, 0)
     return case(
         (
-            (ApiKeyLimit.limit_type == LimitType.CREDITS) & (ApiKeyLimit.current_value >= threshold),
-            MAX_CREDIT_UNITS,
+            (ApiKeyLimit.limit_type == LimitType.CREDITS)
+            & (ApiKeyLimit.current_value >= literal(threshold, BigInteger)),
+            literal(MAX_CREDIT_UNITS, BigInteger),
         ),
-        else_=ApiKeyLimit.current_value + delta,
+        else_=ApiKeyLimit.current_value + literal(delta, BigInteger),
     )
 
 

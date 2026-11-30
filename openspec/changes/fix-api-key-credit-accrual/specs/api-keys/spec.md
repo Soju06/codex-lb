@@ -51,7 +51,7 @@ Public maximum, used and remaining fields MUST retain integer whole-credit units
 
 ### Requirement: Credit history reconstruction
 
-A new credit rule without `resetUsage` MUST reconstruct that key's current-window non-warmup logs by model and requested tier; missing requested tier means Standard. It MUST include failed requests with reported tokens and reject unpriced token-bearing history. Editing a matching rule MUST preserve its fractional counter and reset time.
+A new credit rule without `resetUsage` MUST reconstruct that key's current-window non-warmup logs by model and requested tier; missing requested tier means Standard. It MUST include failed requests with reported tokens and reject unpriced token-bearing history. Editing a matching rule MUST preserve its fractional counter and reset time unless `resetUsage` is true.
 
 #### Scenario: History and matching-rule edits preserve fractions
 - **WHEN** a credit rule is added after cached, uncached and failed token-bearing requests
@@ -150,9 +150,10 @@ When a submitted API key limit rule does not match an existing rule by `limit_ty
 - **AND** the PATCH succeeds without clearing the concurrent usage state
 
 ### Requirement: Limit update with usage state preservation
-When updating API key limits, the system SHALL preserve existing usage state (`current_value`, `reset_at`) for unchanged limit rules. Limit comparison key is `(limit_type, limit_window, model_filter)`.
+When updating API key limits without `resetUsage`, the system SHALL preserve existing usage state (`current_value`, `reset_at`) for unchanged limit rules. Limit comparison key is `(limit_type, limit_window, model_filter)`.
 
-- Matching existing rule: `current_value` and `reset_at` SHALL be preserved; only `max_value` is updated
+- Matching existing rule without `resetUsage`: `current_value` and `reset_at` SHALL be preserved; only `max_value` is updated
+- Matching existing rule with `resetUsage`: `current_value=0` and fresh `reset_at`
 - New rule (no match) without `resetUsage`: `current_value` SHALL be initialized from the API key's existing request-log usage in the new rule's current window, with a fresh `reset_at`. Token and cost rules SHALL count successful requests only; credit rules SHALL also count failed requests with reported token usage
 - New rule (no match) with `resetUsage`: `current_value=0` and fresh `reset_at`
 - Removed rule (in existing but not in update): row is deleted
@@ -168,11 +169,13 @@ Usage reset SHALL only occur via an explicit action (`resetUsage` field or dedic
 #### Scenario: Same policy re-submission preserves usage state
 
 - **WHEN** an API key PATCH includes `limits` with identical rules (same type/window/filter/max_value)
+- **AND** `resetUsage` is not true
 - **THEN** existing `current_value` and `reset_at` are unchanged
 
 #### Scenario: max_value adjustment preserves counters
 
 - **WHEN** an API key PATCH changes only `max_value` for an existing matched limit rule
+- **AND** `resetUsage` is not true
 - **THEN** that rule's existing `current_value` and `reset_at` are unchanged
 
 #### Scenario: Adding a new limit backfills current-window usage

@@ -6,10 +6,12 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select
 
+from app.core.usage.credit_pricing import MAX_CREDIT_UNITS
 from app.core.utils.time import utcnow
 from app.db.models import ApiKeyLimit, ApiKeyUsageReservationItem, LimitType, RequestLog
 from app.db.session import SessionLocal
 from app.modules.accounts.usage_time_rollup import WARMUP_REQUEST_KINDS
+from app.modules.api_keys import repository as api_keys_repository
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import (
     ApiKeyCreateData,
@@ -296,18 +298,20 @@ async def test_credit_backfill_matches_cached_and_failed_settlement_and_preserve
 
 
 @pytest.mark.asyncio
-async def test_credit_backfill_saturates_the_combined_model_groups(async_client) -> None:
+async def test_credit_backfill_saturates_the_combined_model_groups(async_client, monkeypatch) -> None:
+    # Price two in-range token groups above the ceiling without overflowing the token columns.
+    monkeypatch.setattr(api_keys_repository, "credit_units_for_usage", lambda *_a, **_kw: MAX_CREDIT_UNITS // 2 + 1)
     async with SessionLocal() as session:
         service = ApiKeysService(ApiKeysRepository(session))
         created = await service.create_key(ApiKeyCreateData(name="credit-history-ceiling", allowed_models=None))
-        for model, tokens in [("gpt-6-astra", 2**50), ("gpt-5.6-sol", 1)]:
+        for model in ("gpt-6-astra", "gpt-5.6-sol"):
             session.add(
                 RequestLog(
                     api_key_id=created.id,
                     request_id=model,
                     model=model,
                     status="success",
-                    input_tokens=tokens,
+                    input_tokens=1,
                     output_tokens=0,
                     requested_at=utcnow() - timedelta(minutes=1),
                 )
@@ -321,7 +325,7 @@ async def test_credit_backfill_saturates_the_combined_model_groups(async_client)
             ),
         )
         stored = await session.scalar(select(ApiKeyLimit.current_value).where(ApiKeyLimit.api_key_id == created.id))
-        assert stored == 2**63 - 1
+        assert stored == MAX_CREDIT_UNITS
 
 
 @pytest.mark.asyncio

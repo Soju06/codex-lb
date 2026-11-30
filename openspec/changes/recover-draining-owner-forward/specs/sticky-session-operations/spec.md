@@ -35,11 +35,12 @@ versus explicit turn state from recorded provenance, not the value's prefix.
 
 ### Requirement: Drain recovery must not replay a continuation or an ambiguous send
 
-The origin MUST NOT use bootstrap rebind for an ambiguous dispatch, a request
-with `previous_response_id`, or a failure whose public code does not prove
-draining-owner rejection. An explicit previous-response continuation rejected
-with `bridge_drain_active` MUST preserve the owner's original envelope and MUST
-NOT enter generic previous-response recovery.
+The origin MUST NOT use this draining-owner bootstrap rebind for an ambiguous
+dispatch, a request with `previous_response_id`, or a failure whose public code
+does not prove draining-owner rejection. Existing bootstrap recovery for other
+owner failure codes is unchanged. An explicit previous-response continuation
+rejected with `bridge_drain_active` MUST preserve the owner's original envelope
+and MUST NOT enter generic previous-response recovery.
 
 #### Scenario: Ambiguous drain failure does not rebind
 

@@ -8,6 +8,7 @@ from typing import Any, TypeVar, cast
 
 import anyio
 
+from app.core.balancer.logic import freeze_reset_deadline
 from app.core.balancer.types import UpstreamError
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
 from app.core.clients.files import finalize_file as core_finalize_file  # noqa: F401
@@ -133,6 +134,7 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _websocket_event_error_code,
     _websocket_event_error_message,
     _websocket_event_error_param,
+    _websocket_event_error_payload,
     _websocket_event_error_type,
     _websocket_owner_pinned_quota_error_code,
     _websocket_precreated_auth_error_code,
@@ -213,7 +215,6 @@ from app.modules.proxy._service.warmup import (
 from app.modules.proxy._service.warmup import (
     _WarmupUsageSnapshot as _WarmupUsageSnapshot,
 )
-from app.modules.proxy._service.websocket.helpers import _websocket_event_health_error
 from app.modules.proxy.affinity import (
     _extract_model_class,
 )
@@ -231,6 +232,23 @@ from app.modules.proxy.tool_call_dedupe import (
 )
 
 logger = logging.getLogger("app.modules.proxy.service")
+
+
+def _websocket_event_health_error(
+    event_type: str | None,
+    payload: dict[str, JsonValue] | None,
+    message: str | None,
+    now: float,
+) -> UpstreamError:
+    # Anchor relative reset hints before deferred health writes can shift them.
+    error: UpstreamError = {"message": message or "Upstream error"}
+    details = _websocket_event_error_payload(event_type, payload)
+    if isinstance(details, dict):
+        deadline = freeze_reset_deadline(cast(UpstreamError, details), now=now)
+        if deadline is not None:
+            error["resets_at"] = deadline
+    return error
+
 
 _HTTP_BRIDGE_RECOVERY_SETTLEMENT_RETRY_DELAYS = (
     0.25,

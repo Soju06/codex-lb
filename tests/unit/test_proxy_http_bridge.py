@@ -45993,7 +45993,7 @@ def test_websocket_event_health_error_freezes_relative_reset_deadline() -> None:
     nor resurrect it after the observed deadline elapsed.
     """
     now = 1_778_000_000.0
-    health_error = websocket_helpers_module._websocket_event_health_error
+    health_error = http_bridge_upstream_events_module._websocket_event_health_error
 
     relative_only = health_error(
         "error",

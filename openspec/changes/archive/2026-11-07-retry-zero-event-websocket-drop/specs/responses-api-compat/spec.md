@@ -9,10 +9,13 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 - **WHEN** the bridge opens the fresh replay connection
 - **THEN** the original account is preferred
 - **AND** an account-bound request retains its owner
+- **AND** reusing a stream lease for a preference MUST NOT override current routing restrictions or allow selecting an account that the lease does not cover
 
 #### Scenario: Existing replay guards remain enforced
 - **WHEN** the bridge decides on a zero-event replay
 - **THEN** reader and idle recovery MUST use the same durable admission check before claiming or sending a replay; a durable acknowledgement or failed lookup forbids resend
+- **AND** the durable decision MUST apply only to the exact pending request and operation checked
+- **AND** immediately before resending, the bridge MUST confirm under the pending lock that the checked request still owns the replay and its consumer queue is attached
 - **AND** continuity, cancellation, admission and request deadline guards MUST remain enforced
 
 #### Scenario: Active retry-circuit cooldown does not admit same-account replay
@@ -53,9 +56,10 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 
 #### Scenario: Request deadline expires before resend
 - **GIVEN** the bridge is recovering an eligible zero-event request
-- **WHEN** reconnect or account admission consumes the remaining request budget
+- **WHEN** reconnect, account admission, or the durable lookup consumes the remaining request budget
 - **THEN** the bridge MUST NOT send another `response.create`
 - **AND** it MUST release the account admission lease and settle the failed request
+- **AND** the durable lookup MUST be bounded by the time remaining before the request deadline
 
 #### Scenario: Replacement also closes
 - **WHEN** the replacement closes before any response event

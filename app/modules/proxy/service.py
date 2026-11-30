@@ -1747,6 +1747,7 @@ class ProxyService(
         exclude_account_ids: Collection[str] | None = None,
         preferred_account_id: str | None = None,
         preferred_account_is_continuity_owner: bool = False,
+        preferred_account_is_lease_reuse: bool = False,
         preferred_account_overrides_single_account_routing: bool = False,
         require_security_work_authorized: bool = False,
         lease_kind: Literal["response_create", "stream"] | None = None,
@@ -1816,9 +1817,8 @@ class ProxyService(
                     settings, lease_kind=lease_kind, request_stage=request_stage
                 )
                 api_key_id = api_key.id if api_key is not None else None
-                required_preferred_account = (
-                    preferred_account_id is not None and not fallback_on_preferred_account_unavailable
-                )
+                fallback_or_reuse = fallback_on_preferred_account_unavailable or preferred_account_is_lease_reuse
+                required_preferred_account = preferred_account_id is not None and not fallback_or_reuse
                 required_continuity = required_preferred_account and preferred_account_is_continuity_owner
                 single_account_routing_id: str | None = None
                 if _routing_strategy(settings) == "single_account" and (

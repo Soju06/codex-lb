@@ -14058,6 +14058,32 @@ async def test_select_account_with_budget_rejects_continuity_owner_outside_singl
 
 
 @pytest.mark.asyncio
+async def test_select_account_with_budget_lease_preference_respects_single_account_policy(monkeypatch):
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    select_account = AsyncMock()
+    service._load_balancer = cast(Any, SimpleNamespace(select_account=select_account))
+    settings = SimpleNamespace(routing_strategy="single_account", single_account_id="acc-selected")
+    monkeypatch.setattr(
+        proxy_service, "get_settings_cache", lambda: SimpleNamespace(get=AsyncMock(return_value=settings))
+    )
+
+    selection = await service._select_account_with_budget(
+        time.monotonic() + 60.0,
+        request_id="req-lease-policy",
+        kind="stream",
+        request_stage="reattach",
+        preferred_account_id="acc-lease",
+        preferred_account_is_lease_reuse=True,
+        lease_kind="stream",
+        fallback_on_preferred_account_unavailable=False,
+    )
+
+    assert selection.account is None
+    assert selection.error_code == "preferred_account_unavailable"
+    select_account.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_select_account_with_budget_required_preferred_does_not_fallback_when_excluded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -47923,7 +47949,7 @@ async def test_http_bridge_reader_stamps_the_upstream_terminal_when_it_parses_th
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "blocked", [None, "events", "buffered", "second", "anchor", "acknowledged", "draining", "cancelled"]
+    "blocked", [None, "events", "buffered", "second", "anchor", "acknowledged", "draining", "cancelled", "detached"]
 )
 async def test_zero_event_replay_preserves_safety_guards(monkeypatch, blocked):
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
@@ -47936,6 +47962,7 @@ async def test_zero_event_replay_preserves_safety_guards(monkeypatch, blocked):
         started_at=time.monotonic(),
         transport="http",
         awaiting_response_created=True,
+        event_queue=asyncio.Queue(),
         request_text='{"type":"response.create","model":"gpt-5.4","input":"hello"}',
         account_response_create_lease=cast(Any, object()),
     )
@@ -47961,19 +47988,98 @@ async def test_zero_event_replay_preserves_safety_guards(monkeypatch, blocked):
     session.upstream = cast(UpstreamWebSocket, SimpleNamespace(send_text=send, close=AsyncMock()))
 
     async def reconnect_without_consumer(*args, **kwargs):
-        session.pending_requests.clear()
+        async with session.pending_lock:
+            if blocked == "detached":
+                state.event_queue = None
+            else:
+                session.pending_requests.clear()
 
-    reconnect = AsyncMock(side_effect=reconnect_without_consumer if blocked == "cancelled" else None)
+    reconnect = AsyncMock(side_effect=reconnect_without_consumer if blocked in {"cancelled", "detached"} else None)
     monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
     monkeypatch.setattr(service, "_reconnect_http_bridge_session", reconnect)
     monkeypatch.setattr(service, "_release_request_state_account_response_create_lease", AsyncMock())
-    assert await service._retry_http_bridge_precreated_request(session, zero_event_replay=True) is (blocked is None)
+    assert await service._retry_http_bridge_precreated_request(
+        session, zero_event_replay=blocked != "detached", restart_reader=blocked == "detached"
+    ) is (blocked is None)
     assert send.await_count == (1 if blocked is None else 0)
+    if blocked == "detached":
+        reconnect.assert_awaited_once()
+        assert session.pending_requests[0] is state
+        assert not state.draining_until_terminal
+        assert state.clean_close_retry_result is False
+        assert not state.clean_close_retry_in_progress
     if blocked is None:
         assert state.preferred_account_id == session.account.id
         assert session.account.id not in state.excluded_account_ids
         assert await service._retry_http_bridge_precreated_request(session, zero_event_replay=True) is False
         assert send.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending_count", [1, 2])
+async def test_idle_replay_hands_only_the_checked_request_to_admission(
+    monkeypatch: pytest.MonkeyPatch, pending_count: int
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    state = _accepted_bridge_request_state(operation_id="op-checked")
+    states = [state, _accepted_bridge_request_state(operation_id="op-other")][:pending_count]
+    session = _make_bridge_session(pending_requests=deque(states), queued_request_count=pending_count)
+    lookup = AsyncMock(return_value=SimpleNamespace(state="submitted"))
+    admit = AsyncMock(return_value=True)
+    monkeypatch.setattr(service._durable_bridge, "get_operation", lookup)
+    monkeypatch.setattr(service, "_retry_http_bridge_precreated_request_admitted", admit)
+
+    assert await service._retry_http_bridge_precreated_request(session, restart_reader=True) is (pending_count == 1)
+
+    if pending_count == 1:
+        lookup.assert_awaited_once_with(operation_id="op-checked")
+        admit.assert_awaited_once()
+        assert admit.await_args is not None
+        assert admit.await_args.kwargs["request_state"] is state
+        assert admit.await_args.kwargs["checked_operation_id"] == "op-checked"
+    else:
+        lookup.assert_not_awaited()
+        admit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["expired", "timeout", "cancelled"])
+async def test_idle_durable_replay_lookup_uses_remaining_request_budget(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    clock = VirtualClock(monotonic_value=100.0)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock)
+    state = _accepted_bridge_request_state(
+        started_at=99.0,
+        bridge_request_deadline=100.0 if outcome == "expired" else 104.0,
+        operation_id="op-budget",
+    )
+    session = _make_bridge_session(pending_requests=deque([state]), queued_request_count=1)
+    lookup = AsyncMock(side_effect=asyncio.CancelledError if outcome == "cancelled" else TimeoutError)
+    admit = AsyncMock()
+
+    async def wait_for(awaitable: Awaitable[object], *, timeout: float) -> object:
+        assert timeout == 4.0
+        return await awaitable
+
+    timed_wait = AsyncMock(side_effect=wait_for)
+    monkeypatch.setattr(service, "_scheduler", SimpleNamespace(wait_for=timed_wait))
+    monkeypatch.setattr(service._durable_bridge, "get_operation", lookup)
+    monkeypatch.setattr(service, "_retry_http_bridge_precreated_request_admitted", admit)
+
+    if outcome == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await service._retry_http_bridge_precreated_request(session, restart_reader=True)
+    else:
+        assert await service._retry_http_bridge_precreated_request(session, restart_reader=True) is False
+
+    if outcome == "expired":
+        timed_wait.assert_not_awaited()
+        lookup.assert_not_called()
+    else:
+        timed_wait.assert_awaited_once()
+        lookup.assert_awaited_once_with(operation_id="op-budget")
+    admit.assert_not_awaited()
 
 
 @pytest.mark.asyncio

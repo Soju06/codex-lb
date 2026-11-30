@@ -2140,7 +2140,8 @@ class _HTTPBridgeMixin(
                 raise
 
         while True:
-            reuse_current_account_lease = preferred_candidate_id == session.account.id and bool(session.account_lease)
+            reuse_lease = preferred_candidate_id == session.account.id and bool(session.account_lease)
+            lease_preference = reuse_lease and not (hard_close_account_bound or required_preferred_account_id)
             try:
                 selection = await self._select_account_with_budget_for_stream(
                     deadline,
@@ -2156,17 +2157,16 @@ class _HTTPBridgeMixin(
                     service_tier=session.request_service_tier,
                     exclude_account_ids=excluded_account_ids,
                     preferred_account_id=preferred_candidate_id,
+                    preferred_account_is_lease_reuse=lease_preference,
                     preferred_account_is_continuity_owner=account_neutral_recovery or file_owner,
                     preferred_account_overrides_single_account_routing=file_owner,
                     require_security_work_authorized=require_security_work_authorized,
-                    lease_kind=None if reuse_current_account_lease else "stream",
+                    lease_kind=None if reuse_lease else "stream",
                     estimated_lease_tokens=_estimated_lease_tokens_from_request_usage_budget(
                         request_state.request_usage_budget
                     ),
-                    fallback_on_preferred_account_unavailable=(
-                        not reuse_current_account_lease
-                        and not hard_close_account_bound
-                        and required_preferred_account_id is None
+                    fallback_on_preferred_account_unavailable=not (
+                        reuse_lease or hard_close_account_bound or required_preferred_account_id
                     ),
                 )
             except BaseException:
@@ -2183,7 +2183,7 @@ class _HTTPBridgeMixin(
                     complete_failed_handoff()
                     raise _http_bridge_previous_response_owner_unavailable_error()
                 if (
-                    reuse_current_account_lease
+                    reuse_lease
                     and not hard_close_account_bound
                     and required_preferred_account_id is None
                     and self._remaining_budget_seconds(deadline) > 0
@@ -2250,9 +2250,7 @@ class _HTTPBridgeMixin(
                 complete_failed_handoff()
                 raise _http_bridge_previous_response_owner_unavailable_error()
             selected_account_lease = (
-                session.account_lease
-                if reuse_current_account_lease and account.id == session.account.id
-                else selection.lease
+                session.account_lease if reuse_lease and account.id == session.account.id else selection.lease
             )
             selected_account_model_replacement = (
                 request_state.precreated_replay_reason == _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE

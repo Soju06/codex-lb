@@ -3,6 +3,8 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import subprocess
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -267,3 +269,129 @@ def test_quiet_period_file_is_sealed_on_a_later_pass_without_new_writes(
         time.sleep(0.05)
     assert not source.exists()
     assert _zstd_bytes(target) == content
+
+
+_CHILD = """
+import os
+import sys
+from pathlib import Path
+from app.core import conversation_archive as archive
+
+action, name = sys.argv[1:]
+path = Path(name)
+archive._schedule_seal_of_closed_hours = lambda *_: None
+if action == 'crash':
+    archive._zstd_content_digest = lambda _: os._exit(73)
+elif action == 'crash_after_publish':
+    unlink = Path.unlink
+    def exit_before_unlink(self, *args, **kwargs):
+        if self == path:
+            os._exit(73)
+        return unlink(self, *args, **kwargs)
+    Path.unlink = exit_before_unlink
+
+print('ready', flush=True)
+if action == 'append':
+    archive._append_record(path, {'request_id': 'req_late'})
+else:
+    assert archive.seal_gzip_archive(path)
+"""
+
+
+@pytest.mark.parametrize("action", ["seal", "append"])
+def test_archive_switch_excludes_other_processes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str) -> None:
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    content = _write_gzip_members(source, ["req_1"])
+    other = tmp_path / "2026-04-29T09.jsonl.gz" if action == "seal" else source
+    if action == "seal":
+        _write_gzip_members(other, ["req_other"])
+    replace = Path.replace
+    children: list[subprocess.Popen[str]] = []
+
+    def check_competing_process(self: Path, target: Path) -> Path:
+        child = subprocess.Popen([sys.executable, "-c", _CHILD, action, str(other)], stdout=subprocess.PIPE, text=True)
+        children.append(child)
+        print(f"archive {action} process PID {child.pid}")
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "ready"
+        with pytest.raises(subprocess.TimeoutExpired):
+            child.wait(timeout=0.5)
+        return replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", check_competing_process)
+    try:
+        assert conversation_archive.seal_gzip_archive(source)
+    finally:
+        for child in children:
+            child.communicate(timeout=15)
+            assert child.returncode == 0
+
+    assert _zstd_bytes(tmp_path / "2026-04-29T10.jsonl.zst") == content
+    if action == "seal":
+        assert not other.exists()
+        assert b"req_other" in _zstd_bytes(tmp_path / "2026-04-29T09.jsonl.zst")
+    else:
+        assert gzip.decompress(source.read_bytes()) == b'{"request_id":"req_late"}\n'
+
+
+def _crash_sealer(action: str, source: Path) -> None:
+    with subprocess.Popen([sys.executable, "-c", _CHILD, action, str(source)]) as child:
+        print(f"archive {action} process PID {child.pid}")
+        assert child.wait(timeout=15) == 73
+
+
+def test_crashed_sealers_use_distinct_staging_files(tmp_path: Path) -> None:
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    target = tmp_path / "2026-04-29T10.jsonl.zst"
+    content = _write_gzip_members(source, ["req_1"])
+    staging_names = []
+    for _ in range(2):
+        _crash_sealer("crash", source)
+        (staging,) = tmp_path.glob(".*partial")
+        staging_names.append(staging.name)
+        assert gzip.decompress(source.read_bytes()) == content
+        assert not target.exists()
+    assert staging_names[0] != staging_names[1]
+    assert conversation_archive.seal_gzip_archive(source)
+    assert _zstd_bytes(target) == content
+    assert not source.exists()
+    assert list(tmp_path.glob(".*partial")) == []
+
+
+def test_merge_crash_after_publish_does_not_duplicate_late_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    target = tmp_path / "2026-04-29T10.jsonl.zst"
+    expected = _write_gzip_members(source, ["req_1"])
+    assert conversation_archive.seal_gzip_archive(source)
+    expected += _write_gzip_members(source, ["req_late"])
+    _crash_sealer("crash_after_publish", source)
+    monkeypatch.setattr(
+        conversation_archive_service, "get_settings", lambda: SimpleNamespace(conversation_archive_dir=tmp_path)
+    )
+    page = conversation_archive_service.read_archive_records(filename=None, limit=10, offset=0)
+    assert [record["request_id"] for record in page.records] == ["req_1", "req_late"]
+
+    monkeypatch.setattr(conversation_archive, "_schedule_seal_of_closed_hours", lambda *_: None)
+    conversation_archive._append_record(source, {"request_id": "req_after_crash"})
+    assert conversation_archive.seal_gzip_archive(source)
+    assert _zstd_bytes(target) == expected + b'{"request_id":"req_after_crash"}\n'
+    assert not source.exists()
+
+
+def test_seal_caps_compression_threads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    _write_gzip_members(source, ["req_1"])
+    from_level = zstandard.ZstdCompressionParameters.from_level
+    threads_used: list[int] = []
+
+    def record_thread_count(
+        level: int, *, window_log: int, enable_ldm: bool, threads: int
+    ) -> zstandard.ZstdCompressionParameters:
+        threads_used.append(threads)
+        return from_level(level, window_log=window_log, enable_ldm=enable_ldm, threads=threads)
+
+    monkeypatch.setattr(zstandard, "ZstdCompressionParameters", SimpleNamespace(from_level=record_thread_count))
+    assert conversation_archive.seal_gzip_archive(source)
+    assert threads_used and all(0 <= threads <= 2 for threads in threads_used)

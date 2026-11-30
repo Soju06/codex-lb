@@ -24,8 +24,8 @@ The conversation archive writer MUST re-encode a closed hourly `.jsonl.gz` file 
 
 #### Scenario: append during sealing keeps the original
 
-- **WHEN** the gzip file changes (size or mtime) between the start of re-encoding and the swap, which runs under the archive write lock
-- **THEN** the gzip file and its new records are kept, the partial output is removed, and a later pass seals it again
+- **WHEN** the gzip file changes between the start of re-encoding and the final switch
+- **THEN** the gzip file and its new records are kept and the staging output is removed
 
 #### Scenario: interrupted format switch
 
@@ -45,3 +45,18 @@ The conversation archive writer MUST re-encode a closed hourly `.jsonl.gz` file 
 - **GIVEN** a closed hour skipped because it was modified less than five minutes ago
 - **WHEN** the quiet period elapses without further writes
 - **THEN** the sealer runs again and seals that hour
+
+#### Scenario: archive directory is shared across processes
+
+- **GIVEN** multiple archive processes share a directory on a filesystem supporting file locks
+- **WHEN** a process seals an hour
+- **THEN** it uses a unique staging file and no more than two compression worker threads
+- **AND** no other process seals in that directory until the first releases the sealer lock
+- **AND** gzip appends cannot interleave with checking the source and publishing its replacement
+
+#### Scenario: process exits during sealing
+
+- **WHEN** a sealer exits before publishing the verified zstd file
+- **THEN** the gzip remains intact and another sealer can use its own staging file
+- **WHEN** a sealer exits after publishing a zstd file that incorporates late gzip appends but before removing the gzip
+- **THEN** archive listings show the incorporated records once and subsequent writes or seals do not incorporate them again

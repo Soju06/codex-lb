@@ -13,7 +13,7 @@ from typing import IO, Any
 import zstandard
 
 from app.core.config.settings import get_settings
-from app.core.conversation_archive import zstd_is_prefix_of_gzip
+from app.core.conversation_archive import gzip_is_published, zstd_is_prefix_of_gzip
 
 _JSONL_SUFFIX = ".jsonl"
 _GZIP_JSONL_SUFFIX = ".jsonl.gz"
@@ -106,15 +106,7 @@ def _archive_paths_for_lookup(
 
 
 def _one_archive_per_hour(paths: list[Path]) -> list[Path]:
-    """Never serve one hour's records twice while a gzip -> zstd switch is pending.
-
-    Both ``X.jsonl.gz`` and ``X.jsonl.zst`` exist after an interrupted seal (the
-    gzip still holds everything the zstd holds): read the gzip only. If the zstd
-    is not a prefix of the gzip (late appends recreated the gzip after sealing),
-    the files hold different records and both are read. Unreadable files keep
-    both listed, so nothing is ever hidden. The sealer removes the redundant
-    file on its next pass.
-    """
+    """Prefer the complete file when a format switch leaves two copies of the same records."""
     present = set(paths)
     superseded: set[Path] = set()
     for path in paths:
@@ -124,7 +116,9 @@ def _one_archive_per_hour(paths: list[Path]) -> list[Path]:
         if gzip_path not in present:
             continue
         try:
-            if zstd_is_prefix_of_gzip(gzip_path, path):
+            if gzip_is_published(gzip_path, path):
+                superseded.add(gzip_path)
+            elif zstd_is_prefix_of_gzip(gzip_path, path):
                 superseded.add(path)
         except (OSError, EOFError, gzip.BadGzipFile, zlib.error, zstandard.ZstdError):
             continue

@@ -11,6 +11,7 @@ import logging
 import os
 import queue
 import shutil
+import tempfile
 import threading
 import time
 import zlib
@@ -26,6 +27,11 @@ from app.core.config.inheritable import resolve_inheritable
 from app.core.config.settings import Settings, get_settings
 from app.core.config.settings_cache import get_settings_cache
 from app.core.utils.request_id import get_request_id
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +69,8 @@ _DISK_PRESSURE_LAST_WARNING_AT = -_DISK_PRESSURE_WARNING_INTERVAL_SECONDS
 _DISK_PRESSURE_LOCK = threading.Lock()
 _ARCHIVE_DIR_MODE = 0o700
 _ARCHIVE_FILE_MODE = 0o600
+_APPEND_LOCK_NAME = ".archive-write.lock"
+_SEAL_LOCK_NAME = ".archive-seal.lock"
 _GZIP_SUFFIX = ".jsonl.gz"
 _ZSTD_SUFFIX = ".jsonl.zst"
 _HOUR_STEM_FORMAT = "%Y-%m-%dT%H"
@@ -71,6 +79,7 @@ _HOUR_STEM_FORMAT = "%Y-%m-%dT%H"
 # need no ``--long`` / ``max_window_size`` override.
 _ZSTD_LEVEL = 9
 _ZSTD_WINDOW_LOG = 27
+_ZSTD_THREADS = 2
 _ZSTD_CHUNK_BYTES = 1024 * 1024
 # A closed hour is only sealed once nothing touched it for this long, so a
 # replica with a slightly lagging clock can still finish its last append.
@@ -371,11 +380,13 @@ def _append_records(items: Sequence[tuple[Path, Mapping[str, Any], int]]) -> Non
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.parent.chmod(_ARCHIVE_DIR_MODE)
-                _recover_corrupt_gzip_archive(path)
-                if len(records) == 1:
-                    _write_gzip_jsonl_record(path, records[0])
-                else:
-                    _write_gzip_jsonl_records(path, records)
+                with _archive_file_lock(path.parent / _APPEND_LOCK_NAME):
+                    _recover_published_gzip(path, _zstd_path(path))
+                    _recover_corrupt_gzip_archive(path)
+                    if len(records) == 1:
+                        _write_gzip_jsonl_record(path, records[0])
+                    else:
+                        _write_gzip_jsonl_records(path, records)
             except Exception as exc:
                 _RECOVERY_CHECKED_PATHS.discard(path.resolve())
                 if _is_disk_pressure_error(exc):
@@ -385,6 +396,27 @@ def _append_records(items: Sequence[tuple[Path, Mapping[str, Any], int]]) -> Non
 
     for path in grouped:
         _schedule_seal_of_closed_hours(path)
+
+
+@contextlib.contextmanager
+def _archive_file_lock(path: Path) -> Generator[None]:
+    # Keep the lock file in place: a waiter may already have opened its inode.
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, _ARCHIVE_FILE_MODE)
+    try:
+        if os.name == "nt":
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.EACCES:
+                        raise
+                    time.sleep(0.05)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def _serialized_record_size(record: Mapping[str, Any]) -> int:
@@ -645,9 +677,34 @@ def _seal_pass(directory: Path, *, active_stem: str, quiet_seconds: float) -> tu
     return sealed, retry_in
 
 
-def _file_signature(path: Path) -> tuple[int, int]:
+def _file_signature(path: Path) -> tuple[int, int, int, int]:
     stat = path.stat()
-    return stat.st_size, stat.st_mtime_ns
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _zstd_path(path: Path) -> Path:
+    return path.with_name(path.name.removesuffix(_GZIP_SUFFIX) + _ZSTD_SUFFIX)
+
+
+def _publish_marker(path: Path) -> Path:
+    return path.with_name(f".{path.name}.published")
+
+
+def gzip_is_published(path: Path, target: Path) -> bool:
+    """Check whether a published zstd file already contains this exact late gzip file."""
+    try:
+        pair = json.loads(_publish_marker(path).read_bytes())
+        return pair == [list(_file_signature(path)), list(_file_signature(target))]
+    except (FileNotFoundError, ValueError):
+        return False
+
+
+def _recover_published_gzip(path: Path, target: Path) -> bool:
+    published = gzip_is_published(path, target)
+    if published:
+        path.unlink()
+    _publish_marker(path).unlink(missing_ok=True)
+    return published
 
 
 def _read_exact(reader: Any, size: int) -> bytes:
@@ -686,26 +743,31 @@ def zstd_is_prefix_of_gzip(gzip_path: Path, zstd_path: Path) -> bool:
 
 
 def seal_gzip_archive(path: Path) -> bool:
-    """Re-encode one gzip archive file as zstd and drop the original only after a content check.
-
-    Invariants (losing archive records is the one unacceptable outcome):
-
-    * The decompressed bytes of the new file are hashed and compared with the
-      decompressed bytes of the gzip original before the original is removed.
-    * The final swap (``replace`` + ``unlink``) runs under ``_WRITE_LOCK`` and only
-      if the gzip file still has the size/mtime it had when reading started; an
-      append that landed meanwhile keeps the gzip file and the next pass seals
-      it again.
-    * If a ``.jsonl.zst`` for the hour already exists (interrupted switch, or
-      late appends recreated the gzip), it is never overwritten with less: when
-      it is a prefix of the gzip content the new file replaces it, otherwise the
-      gzip content is appended to it as one more zstd frame.
-    * A corrupt or unreadable original or any mismatch leaves the gzip file untouched.
-    """
-    target = path.with_name(path.name.removesuffix(_GZIP_SUFFIX) + _ZSTD_SUFFIX)
-    partial = path.with_name(f".{target.name}.partial")
+    """Seal one hour, excluding other sealers in the same archive directory."""
     try:
-        target_signature: tuple[int, int] | None = None
+        with _archive_file_lock(path.parent / _SEAL_LOCK_NAME):
+            return _seal_gzip_archive(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        logger.warning("Failed to seal conversation archive file", extra={"archive_file": str(path)}, exc_info=True)
+        return False
+
+
+def _seal_gzip_archive(path: Path) -> bool:
+    target = _zstd_path(path)
+    staging_prefix = f".{target.name}.seal-"
+    partial: Path | None = None
+    write_lock = path.parent / _APPEND_LOCK_NAME
+    try:
+        with _archive_file_lock(write_lock):
+            if _recover_published_gzip(path, target):
+                return True
+            source_signature = _file_signature(path)
+        # Only the process holding the sealer lock can own a staging file here.
+        for abandoned in path.parent.glob(f"{staging_prefix}*.partial"):
+            abandoned.unlink(missing_ok=True)
+        target_signature: tuple[int, int, int, int] | None = None
         keep_target_content = False
         if target.exists():
             try:
@@ -718,13 +780,13 @@ def seal_gzip_archive(path: Path) -> bool:
                 )
                 return False
             target_signature = _file_signature(target)
-        source_signature = _file_signature(path)
         source_digest = hashlib.sha256()
         params = zstandard.ZstdCompressionParameters.from_level(
-            _ZSTD_LEVEL, window_log=_ZSTD_WINDOW_LOG, enable_ldm=True, threads=-1
+            _ZSTD_LEVEL, window_log=_ZSTD_WINDOW_LOG, enable_ldm=True, threads=_ZSTD_THREADS
         )
         compressor = zstandard.ZstdCompressor(compression_params=params)
-        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, _ARCHIVE_FILE_MODE)
+        fd, staging_name = tempfile.mkstemp(prefix=staging_prefix, suffix=".partial", dir=path.parent)
+        partial = Path(staging_name)
         with os.fdopen(fd, "wb") as out:
             if keep_target_content:
                 with target.open("rb") as existing:
@@ -746,9 +808,8 @@ def seal_gzip_archive(path: Path) -> bool:
             logger.warning(
                 "Sealed conversation archive failed verification; keeping gzip file", extra={"archive_file": str(path)}
             )
-            partial.unlink(missing_ok=True)
             return False
-        with _WRITE_LOCK:
+        with _archive_file_lock(write_lock):
             unchanged = _file_signature(path) == source_signature and (
                 _file_signature(target) == target_signature if target_signature is not None else not target.exists()
             )
@@ -756,10 +817,16 @@ def seal_gzip_archive(path: Path) -> bool:
                 logger.info(
                     "Conversation archive changed while sealing; keeping gzip file", extra={"archive_file": str(path)}
                 )
-                partial.unlink(missing_ok=True)
                 return False
+            if keep_target_content:
+                # If the process exits after replace but before unlink, do not merge the same gzip again.
+                _publish_marker(path).write_text(
+                    json.dumps([source_signature, _file_signature(partial)]), encoding="utf-8"
+                )
             partial.replace(target)
             path.unlink()
+            if keep_target_content:
+                _publish_marker(path).unlink()
         return True
     except (EOFError, gzip.BadGzipFile, zlib.error, zstandard.ZstdError):
         _UNSEALABLE.add(path)
@@ -768,7 +835,9 @@ def seal_gzip_archive(path: Path) -> bool:
         pass
     except Exception:
         logger.warning("Failed to seal conversation archive file", extra={"archive_file": str(path)}, exc_info=True)
-    partial.unlink(missing_ok=True)
+    finally:
+        if partial is not None:
+            partial.unlink(missing_ok=True)
     return False
 
 

@@ -197,10 +197,37 @@ class UpstreamWebSocketMessage:
     close_reason: str | None = None
     error: str | None = None
     error_code: str | None = None
+    failure_phase: str | None = None
     responses_interpreted: bool = False
     event_type: str | None = None
     payload: dict[str, JsonValue] | None = None
     routing: NativeWebSocketRoutingMetadata | None = None
+
+
+# Helper phases are untrusted strings. Only stable transport classifications
+# may reach request logs; raw errors can contain credentials or peer payloads.
+_NATIVE_WEBSOCKET_FAILURE_PHASES = frozenset(
+    {
+        "cancelled",
+        "connect",
+        "consumer_backpressure",
+        "helper_exit",
+        "helper_read",
+        "helper_write",
+        "liveness_timeout",
+        "protocol",
+        "request",
+        "shutdown",
+        "timeout",
+        "websocket",
+        "websocket_receive",
+        "websocket_send",
+    }
+)
+
+
+def normalize_native_websocket_failure_phase(phase: object) -> str | None:
+    return phase if isinstance(phase, str) and phase in _NATIVE_WEBSOCKET_FAILURE_PHASES else None
 
 
 class UpstreamWebSocketTransportError(RuntimeError):
@@ -424,44 +451,33 @@ class NativeUpstreamWebSocket:
 
     def __init__(self, websocket: NativeEgressWebSocket) -> None:
         self._websocket = websocket
-        self._received_events = 0
-        self._received_bytes = 0
 
     async def send_text(self, text: str) -> None:
         try:
             await self._websocket.send_text(text)
         except NativeEgressError as exc:
-            raise self._transport_error(exc, operation="send") from None
+            raise _native_websocket_transport_error(exc, operation="send") from None
 
     async def send_bytes(self, data: bytes) -> None:
         try:
             await self._websocket.send_bytes(data)
         except NativeEgressError as exc:
-            raise self._transport_error(exc, operation="send") from None
+            raise _native_websocket_transport_error(exc, operation="send") from None
 
     async def receive(self) -> UpstreamWebSocketMessage:
         try:
             message = await self._websocket.receive()
         except NativeEgressError as exc:
-            error = self._transport_error(exc, operation="receive")
+            error = _native_websocket_transport_error(exc, operation="receive")
             return UpstreamWebSocketMessage(
                 kind="error",
                 error=str(error),
                 error_code=_relay_receive_error_code(error.error_code),
+                failure_phase=normalize_native_websocket_failure_phase(
+                    exc.failure_phase if isinstance(exc, NativeEgressTransportError) else "protocol"
+                ),
             )
-        detail = None
-        if message.kind in {"text", "binary"}:
-            self._received_events += 1
-            self._received_bytes += (
-                len(message.text.encode("utf-8")) if message.text is not None else len(message.data or b"")
-            )
-        elif message.kind == "close":
-            detail = self._failure_detail(
-                f"phase=websocket_close close_code={message.close_code!r} close_reason={message.close_reason!r}"
-            )
-            logger.info("native websocket closed: %s", detail)
         return UpstreamWebSocketMessage(
-            error=detail,
             kind=message.kind,
             text=message.text,
             data=message.data,
@@ -472,15 +488,6 @@ class NativeUpstreamWebSocket:
             payload=message.payload,
             routing=message.routing,
         )
-
-    def _transport_error(self, exc: NativeEgressError, *, operation: str) -> UpstreamWebSocketTransportError:
-        error = _native_websocket_transport_error(exc, operation=operation)
-        detail = self._failure_detail(str(error))
-        logger.warning("native websocket failure: %s", detail)
-        return UpstreamWebSocketTransportError(detail, error_code=error.error_code)
-
-    def _failure_detail(self, detail: str) -> str:
-        return f"{detail} received_events={self._received_events} received_bytes={self._received_bytes}"
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         await self._websocket.close(code=code, reason=reason)
@@ -495,15 +502,14 @@ def _native_websocket_transport_error(
     operation: str,
 ) -> UpstreamWebSocketTransportError:
     phase = exc.failure_phase if isinstance(exc, NativeEgressTransportError) else "protocol"
-    detail = f"Upstream websocket {operation} failed (phase={phase} close_code=None close_reason=None): {exc}"
     if phase == "liveness_timeout":
         return UpstreamWebSocketTransportError(
-            detail,
+            f"Upstream websocket {operation} failed",
             error_code=UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
         )
-    account_neutral = phase in {"helper_exit", "helper_read", "helper_write", "shutdown", "consumer_backpressure"}
+    account_neutral = phase in {"helper_exit", "helper_read", "helper_write", "shutdown"}
     return UpstreamWebSocketTransportError(
-        detail,
+        f"Upstream websocket {operation} failed",
         error_code=PROCESS_NETWORK_UNAVAILABLE_CODE if account_neutral else "upstream_unavailable",
     )
 
@@ -1122,8 +1128,14 @@ async def _connect_upstream_websocket(
     )
     proxy_url = resolve_websocket_proxy_from_env(url, proxy_env) if settings.upstream_websocket_trust_env else None
     try:
-        subprotocol_kwargs = {"subprotocols": cast(Sequence[Subprotocol], subprotocols)} if subprotocols else {}
-        ssl_kwargs = {"ssl": _shared_system_ssl_context()} if urlparse(url).scheme == "wss" else {}
+        # Optional kwargs are only passed when set; the heterogeneous values are
+        # unpacked, so type them as Any instead of letting the dict value type
+        # be checked against every ``connect`` parameter.
+        optional_kwargs: dict[str, Any] = {}
+        if subprotocols:
+            optional_kwargs["subprotocols"] = cast(Sequence[Subprotocol], subprotocols)
+        if urlparse(url).scheme == "wss":
+            optional_kwargs["ssl"] = _shared_system_ssl_context()
         response = await websocket_connect(
             url,
             origin=origin,
@@ -1137,8 +1149,7 @@ async def _connect_upstream_websocket(
             # the direct path's default offer aligned with the routed aiohttp
             # path (``compress=15`` above).
             compression="deflate",
-            **subprotocol_kwargs,
-            **ssl_kwargs,
+            **optional_kwargs,
         )
     except asyncio.TimeoutError as exc:
         raise ProxyResponseError(

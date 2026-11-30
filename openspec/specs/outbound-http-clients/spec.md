@@ -834,8 +834,6 @@ buffered. A burst exceeding the per-request queue capacity MUST complete without
 data loss when its consumer keeps draining. A stalled consumer MUST retain a
 bounded queue and fail independently without blocking sibling requests.
 
-Credit-controlled WebSockets MUST use the native WebSocket receive-credit contract instead of overflow-based failure. Their accepted data MUST remain buffered until consumed or explicitly closed by the caller.
-
 #### Scenario: Buffered burst with active consumer
 
 - **GIVEN** a helper emits more events than the queue capacity in one buffered burst
@@ -1078,8 +1076,6 @@ Native HTTP egress MUST preserve the caller's compression-negotiation presence a
 ### Requirement: Native helper stream events are bounded per request by a byte budget
 
 Events the native egress helper emits for one request MUST be buffered between the shared helper reader and that request's consumer in a per-request queue bounded by a queued-payload byte budget (32 MiB) together with an event-count cap (4096). Queued bytes MUST be released as the consumer drains. A burst of small framed events or a body made of large chunks that fits the byte budget MUST NOT fail a consumer that is still draining. Only when a request's queue exceeds its budget MAY the reader fail that request with `consumer_backpressure`, drop its queued events, cancel the helper-side request, and continue serving other requests.
-
-Credit-controlled WebSockets MUST use the native WebSocket receive-credit contract instead of overflow-based failure. Their accepted data MUST remain buffered until consumed or explicitly closed by the caller.
 
 #### Scenario: Burst of small framed events drains without failure
 
@@ -1390,22 +1386,23 @@ When the effective transport is unconditionally HTTP and the Python HTTP client 
 - **THEN** preparation MUST skip full-body serialization for the unused WebSocket size decision, including when the request is below the WebSocket byte budget
 - **AND** the real upstream MUST receive exactly the existing serialized HTTP body
 
-### Requirement: Native WebSocket consumers control upstream reads
-The adapter MUST require `websocket_receive_credit_v1` before dispatch. Each socket MUST allow only one unconsumed data message across IPC. The helper MUST pause upstream reads when its receive credit is exhausted and resume when Python consumes the message. Accepted frames MUST NOT be discarded on consumer delay. Local send, close, cancellation and sibling operations MUST remain available during the pause. Pausing MUST NOT produce a pong timeout caused by the locally paused reader.
+### Requirement: Native WebSocket delivery buffers bounded bursts
 
-#### Scenario: Fast upstream and slow consumer
-- **WHEN** upstream sends more than 64 data messages while the consumer pauses
-- **THEN** the consumer receives every message in order after resuming
-- **AND** no consumer-backpressure terminal replaces the response
+The native WebSocket delivery queue MUST accept ordered frame bursts within a 32 MiB queued-payload budget and 4096-message cap. It MUST charge UTF-8 text, the duplicated interpreted Responses payload, binary bytes and close reasons, and MUST release the charge on dequeue. A single frame at an empty queue MAY exceed the byte budget only within the existing transport frame-size limit. Saturation MUST fail and cancel only the affected native request with consumer_backpressure, preserving sibling requests and the shared helper. Delivery buffering MUST NOT block the pump from handling send or close acknowledgments.
 
-#### Scenario: Paused socket does not block peers or shutdown
-- **WHEN** one socket has exhausted receive credit
-- **THEN** another socket can receive and acknowledge sends
-- **AND** the paused socket can close or cancel without draining its data
+#### Scenario: Relay drains a buffered response burst
+- **GIVEN** a native helper emits more than 64 small ordered Responses frames within the delivery budget
+- **WHEN** the relay yields between frames for processing and downstream delivery
+- **THEN** every frame reaches downstream in order, including response.completed
+- **AND** no consumer_backpressure failure replaces the response
 
-### Requirement: Native WebSocket failures retain transport provenance
-Native relay errors and logs MUST retain the failure phase, supplied close code and reason, and counts of data events and UTF-8 text/binary payload bytes received from that socket. Counters MUST exclude IPC metadata and control frames. Missing close details MUST remain unknown. Consumer-backpressure and helper failures MUST remain distinguishable from remote transport errors.
+#### Scenario: Consumer stalls past a delivery bound
+- **GIVEN** a WebSocket consumer stops draining
+- **WHEN** queued payload bytes or message count exceeds its bound
+- **THEN** only that request is failed and cancelled
+- **AND** sibling requests and their send acknowledgments remain usable
 
-#### Scenario: Failure after data
-- **WHEN** native egress fails after delivering data to the relay
-- **THEN** the client-visible disconnect detail and log contain the phase, close details and socket payload counters
+#### Scenario: Buffered frames precede command acknowledgments
+- **GIVEN** more than 64 frames are buffered within the delivery budget
+- **WHEN** the helper acknowledges a send or a close
+- **THEN** the acknowledgment completes without waiting for downstream to drain those frames

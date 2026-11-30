@@ -8,7 +8,7 @@ import logging
 import math
 import os
 import shutil
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -39,7 +39,6 @@ _REQUIRED_NATIVE_CAPABILITIES = frozenset(
         "websocket_responses_events_v1",
         "websocket_responses_routing_v1",
         "websocket_send_ack",
-        "websocket_receive_credit_v1",
     }
 )
 _NATIVE_EVENT_LINE_LIMIT = 24 * 1024 * 1024
@@ -54,7 +53,6 @@ _NATIVE_EVENT_LINE_LIMIT = 24 * 1024 * 1024
 # the shared reader hostage.
 _NATIVE_STREAM_QUEUE_LIMIT = 4096
 _NATIVE_STREAM_QUEUE_BYTES_LIMIT = 32 * 1024 * 1024
-_NATIVE_WEBSOCKET_MESSAGE_QUEUE_LIMIT = 64
 _NATIVE_CANCEL_TIMEOUT_SECONDS = 2.0
 _NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS = 30.0
 
@@ -84,20 +82,16 @@ def _event_payload_size(item: object) -> int:
     return 0
 
 
-class _BoundedEventQueue(asyncio.Queue[dict[str, object] | BaseException]):
-    """``asyncio.Queue`` whose ``full()`` also trips on a queued-bytes budget.
+class _BoundedPayloadQueue[T](asyncio.Queue[T]):
+    """Nonblocking delivery with independent item-count and payload-byte bounds."""
 
-    ``put_nowait`` consults ``full()`` before enqueueing, so the reader's
-    existing ``QueueFull`` handling covers both the event cap and the byte
-    budget without any change to the put/get call sites.
-    """
-
-    def __init__(self, *, max_events: int, max_bytes: int) -> None:
+    def __init__(self, *, max_events: int, max_bytes: int, payload_size: Callable[[T], int]) -> None:
         super().__init__(maxsize=max_events)
         self._max_bytes = max_bytes
+        self._payload_size = payload_size
         self.queued_bytes = 0
 
-    def put_nowait(self, item: dict[str, object] | BaseException) -> None:
+    def put_nowait(self, item: T) -> None:
         # The byte budget is enforced against the projected total, so a queue
         # just under budget rejects an event that would carry it past, while a
         # zero-byte event (``end``/``error``/``cancelled`` or a failure object)
@@ -105,19 +99,24 @@ class _BoundedEventQueue(asyncio.Queue[dict[str, object] | BaseException]):
         # response is never discarded at the boundary. An event arriving at an
         # empty queue is always accepted (the SSE event size cap bounds it
         # separately) so a lone large chunk is never a failure.
-        size = _event_payload_size(item)
+        size = self._payload_size(item)
         if size and not self.empty() and self.queued_bytes + size > self._max_bytes:
             raise asyncio.QueueFull
         super().put_nowait(item)
 
-    def _put(self, item: dict[str, object] | BaseException) -> None:
+    def _put(self, item: T) -> None:
         super()._put(item)
-        self.queued_bytes += _event_payload_size(item)
+        self.queued_bytes += self._payload_size(item)
 
-    def _get(self) -> dict[str, object] | BaseException:
+    def _get(self) -> T:
         item = super()._get()
-        self.queued_bytes -= _event_payload_size(item)
+        self.queued_bytes -= self._payload_size(item)
         return item
+
+
+class _BoundedEventQueue(_BoundedPayloadQueue[dict[str, object] | BaseException]):
+    def __init__(self, *, max_events: int, max_bytes: int) -> None:
+        super().__init__(max_events=max_events, max_bytes=max_bytes, payload_size=_event_payload_size)
 
 
 def _new_stream_queue() -> _BoundedEventQueue:
@@ -210,6 +209,25 @@ class NativeWebSocketMessage:
     event_type: str | None = None
     payload: dict[str, JsonValue] | None = None
     routing: NativeWebSocketRoutingMetadata | None = None
+
+
+def _websocket_message_payload_size(item: NativeWebSocketMessage | BaseException) -> int:
+    if isinstance(item, BaseException):
+        return 0
+    size = len(item.data) if item.data is not None else 0
+    if item.text is not None:
+        # Interpreted frames retain both the original JSON and its payload.
+        size += len(item.text.encode("utf-8")) * (2 if item.responses_interpreted else 1)
+    if item.close_reason is not None:
+        size += len(item.close_reason.encode("utf-8"))
+    if item.event_type is not None:
+        size += len(item.event_type.encode("utf-8"))
+    if item.routing is not None:
+        if item.routing.payload_response_id is not None:
+            size += len(item.routing.payload_response_id.encode("utf-8", errors="surrogatepass"))
+        if item.routing.sequence_number is not None:
+            size += len(str(item.routing.sequence_number))
+    return size
 
 
 class NativeEgressClient(Protocol):
@@ -451,13 +469,16 @@ class NativeEgressWebSocket:
         self._request_id = request_id
         self._generation = generation
         self._events = events
-        self._messages: asyncio.Queue[NativeWebSocketMessage | BaseException] = asyncio.Queue(
-            maxsize=_NATIVE_WEBSOCKET_MESSAGE_QUEUE_LIMIT
+        # Relay processing can yield several times per frame. Use the same
+        # bounded burst budget as helper dispatch instead of failing at 64
+        # small deltas. Never await queue capacity here: the pump also owns
+        # command acknowledgments, which must progress with a stalled receiver.
+        self._messages = _BoundedPayloadQueue[NativeWebSocketMessage | BaseException](
+            max_events=_NATIVE_STREAM_QUEUE_LIMIT,
+            max_bytes=_NATIVE_STREAM_QUEUE_BYTES_LIMIT,
+            payload_size=_websocket_message_payload_size,
         )
         self._pending: dict[str, asyncio.Future[None]] = {}
-        self._return_receive_credit = False
-        self._receive_lock = asyncio.Lock()
-        self._credit_dispatch_failure: NativeEgressTransportError | None = None
         self._command_sequence = 0
         self._completed = False
         self._closing = False
@@ -478,54 +499,14 @@ class NativeEgressWebSocket:
         )
 
     async def receive(self) -> NativeWebSocketMessage:
-        async with self._receive_lock:
-            return await self._receive_one()
-
-    async def _receive_one(self) -> NativeWebSocketMessage:
-        if self._credit_dispatch_failure is not None:
-            raise self._credit_dispatch_failure
         if self._completed and self._messages.empty():
             raise self._terminal_failure or NativeEgressTransportError(
                 "native websocket is closed",
                 failure_phase="websocket_receive",
             )
-        if self._return_receive_credit and not self._completed:
-            try:
-                cancellation = await _await_cleanup_deferring_cancellation(
-                    self._client._send_command(
-                        self._process,
-                        self._generation,
-                        {"type": "websocket_consumed", "request_id": self._request_id},
-                    )
-                )
-            except Exception as exc:
-                # The helper may already have received the command even if
-                # drain failed. Replaying credit could admit two frames.
-                failure = NativeEgressTransportError(
-                    "native websocket receive credit dispatch failed",
-                    failure_phase="websocket_receive",
-                )
-                try:
-                    await asyncio.wait_for(
-                        self._client._abort_request(self._request_id, self._generation, self._events),
-                        timeout=_NATIVE_CANCEL_TIMEOUT_SECONDS,
-                    )
-                except (TimeoutError, NativeEgressError):
-                    pass
-                finally:
-                    self._pump_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await self._pump_task
-                    self._credit_dispatch_failure = failure
-                    self._finish()
-                raise failure from exc
-            self._return_receive_credit = False
-            if cancellation is not None:
-                raise cancellation
         item = await self._messages.get()
         if isinstance(item, BaseException):
             raise item
-        self._return_receive_credit = item.kind in {"text", "binary"}
         return item
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
@@ -734,6 +715,9 @@ class NativeEgressWebSocket:
         try:
             self._messages.put_nowait(message)
         except asyncio.QueueFull as exc:
+            while not self._messages.empty():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    self._messages.get_nowait()
             raise NativeEgressTransportError(
                 "native websocket consumer exceeded the bounded message queue",
                 failure_phase="consumer_backpressure",
@@ -948,7 +932,6 @@ class SubprocessNativeEgressClient:
                     ),
                     "proxy_url": request.proxy_url,
                     "interpret_responses": request.interpret_responses,
-                    "receive_credit": True,
                 },
             )
             item = await asyncio.wait_for(events.get(), timeout=request.connect_timeout_seconds)
@@ -1239,12 +1222,9 @@ class SubprocessNativeEgressClient:
         ]
         for request_id, events in failed:
             self._streams.pop(request_id, None)
-            # Credit-controlled WebSockets always have room for the terminal;
-            # retain their accepted data even when the helper exits.
-            if events.full():
-                while not events.empty():
-                    with contextlib.suppress(asyncio.QueueEmpty):
-                        events.get_nowait()
+            while not events.empty():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    events.get_nowait()
             with contextlib.suppress(asyncio.QueueFull):
                 events.put_nowait(failure)
 

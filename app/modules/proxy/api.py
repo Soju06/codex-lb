@@ -9055,6 +9055,7 @@ async def _normalize_public_responses_stream(
         # we synthesize a ``response.created`` snapshot from the terminal event's
         # ``response`` envelope so the SDK parser can complete the stream.
         created_emitted = False
+        native_response_id: str | None = None
         # Anonymous pre-created events cannot be made SDK-safe until a response
         # envelope arrives: the public OpenAI SDK requires response.created first.
         # Buffer them temporarily. Once an envelope arrives, replay only lightweight
@@ -9166,7 +9167,7 @@ async def _normalize_public_responses_stream(
                             if error and error.message
                             else "Native upstream transport ended before a terminal event",
                             error.type if error and error.type else "server_error",
-                            response_id=_response_id_from_event_payload(payload),
+                            response_id=native_response_id or _response_id_from_event_payload(payload),
                             error_param=error.param_state if error else None,
                         )
                     )
@@ -9212,6 +9213,8 @@ async def _normalize_public_responses_stream(
             )
             if synthetic_created is not None and synthetic_created_sequence is not None:
                 synthetic_created["sequence_number"] = synthetic_created_sequence
+            if preserve_native_failure_lifecycle and native_response_id is None and event_type == "response.created":
+                native_response_id = _response_id_from_event_payload(normalized_payload)
             if not enforce_openai_sdk_contract and event_type in {"error", "response.failed"}:
                 terminal_seen = True
                 if normalized_payload is parsed_payload:
@@ -9233,6 +9236,8 @@ async def _normalize_public_responses_stream(
                     yield format_sse_event(synthetic_created)
                     created_emitted = True
                     response_id = _response_id_from_event_payload(synthetic_created)
+                    if preserve_native_failure_lifecycle and native_response_id is None:
+                        native_response_id = response_id
                     for formatted_payload in buffered_pre_created_payloads_to_replay(response_id):
                         yield formatted_payload
                 elif _should_buffer_public_pre_created_event(event_type):

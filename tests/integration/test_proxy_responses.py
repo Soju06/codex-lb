@@ -1460,7 +1460,7 @@ async def test_proxy_responses_native_codex_transport_terminal(async_client, mon
         if provenance == "retry-exhausted":
             yield (
                 'data: {"type":"response.failed","_codex_lb_synthetic_transport_failure":true,'
-                '"_codex_lb_transport_retry_exhausted":true,"response":{"status":"failed",'
+                '"_codex_lb_transport_retry_exhausted":true,"response":{"id":"req_proxy_timeout","status":"failed",'
                 '"error":{"code":"stream_incomplete","message":"Upstream closed stream without completion"}}}\n\n'
             )
 
@@ -1529,7 +1529,11 @@ async def test_proxy_responses_native_codex_transport_terminal(async_client, mon
     assert "_codex_lb_synthetic_transport_failure" not in response.text
     assert "_codex_lb_transport_retry_exhausted" not in response.text
     assert "[DONE]" not in response.text
-    (failed,) = [event for event in _iter_sse_events(response.text.splitlines()) if event["type"] == "response.failed"]
+    events = list(_iter_sse_events(response.text.splitlines()))
+    (started,) = [event for event in events if event["type"] == "response.created"]
+    (failed,) = [event for event in events if event["type"] == "response.failed"]
+    assert started["response"]["id"] == "resp_native_codex_incomplete"
+    assert failed["response"]["id"] == started["response"]["id"]
     assert failed["response"]["error"]["code"] == "stream_incomplete"
     assert failed["response"]["error"]["message"] == "Upstream closed stream without completion"
 

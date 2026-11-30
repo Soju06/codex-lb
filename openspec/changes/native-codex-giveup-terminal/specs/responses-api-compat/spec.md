@@ -12,6 +12,7 @@ After transport retry exhaustion on a committed native Codex HTTP/SSE
 Responses stream, the proxy MUST send exactly one `response.failed` with the
 original transport code and message. It MUST NOT invent a retry delay, expose
 the internal transport marker, or forward a trailing `[DONE]`.
+The failure MUST use the ID already sent in `response.created`, if present.
 
 #### Scenario: Exhausted visible native stream gets one retryable terminal
 

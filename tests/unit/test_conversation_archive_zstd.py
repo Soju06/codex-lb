@@ -432,3 +432,78 @@ def test_sealer_reconsiders_a_replaced_unreadable_gzip(tmp_path: Path) -> None:
     replacement.replace(source)
     assert conversation_archive.seal_closed_archive_hours(tmp_path, active_stem="2026-04-29T11") == 1
     assert _zstd_bytes(tmp_path / "2026-04-29T10.jsonl.zst") == recovered
+
+
+def test_review_truncated_zstd_keeps_both_files(tmp_path: Path) -> None:
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    late = _write_gzip_members(source, ["late"])
+    target = tmp_path / "2026-04-29T10.jsonl.zst"
+    damaged = zstandard.ZstdCompressor().compress(b"original" * 100)[:-1]
+    target.write_bytes(damaged)
+
+    assert not conversation_archive.seal_gzip_archive(source)
+    assert target.read_bytes() == damaged
+    assert gzip.decompress(source.read_bytes()) == late
+
+
+def test_review_recovers_publication_with_a_different_mount_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    target = tmp_path / "2026-04-29T10.jsonl.zst"
+    content = _write_gzip_members(source, ["original"])
+    assert conversation_archive.seal_gzip_archive(source)
+    content += _write_gzip_members(source, ["late"])
+    _crash_sealer("crash_after_publish", source)
+    signature = conversation_archive._file_signature
+
+    def remounted(path: Path) -> tuple[int, int, int, int]:
+        device, inode, size, mtime = signature(path)
+        return device + 1, inode, size, mtime
+
+    monkeypatch.setattr(conversation_archive, "_file_signature", remounted)
+    assert conversation_archive.seal_gzip_archive(source)
+    assert not source.exists()
+    assert _zstd_bytes(target) == content
+
+
+def test_review_pagination_order_survives_late_gzip_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    _write_gzip_members(source, ["original"])
+    assert conversation_archive.seal_gzip_archive(source)
+    _write_gzip_members(source, ["late"])
+    monkeypatch.setattr(
+        conversation_archive_service, "get_settings", lambda: SimpleNamespace(conversation_archive_dir=tmp_path)
+    )
+
+    first = conversation_archive_service.read_archive_records(filename=None, limit=1, offset=0)
+    assert conversation_archive.seal_gzip_archive(source)
+    second = conversation_archive_service.read_archive_records(filename=None, limit=1, offset=1)
+    assert [first.records[0]["request_id"], second.records[0]["request_id"]] == ["original", "late"]
+
+
+def test_review_scan_leaves_legacy_daily_gzip(tmp_path: Path) -> None:
+    daily = tmp_path / "2026-04-29.jsonl.gz"
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    _write_gzip_members(daily, ["legacy"])
+    _write_gzip_members(source, ["hourly"])
+    _age(daily, 3600)
+    _age(source, 3600)
+
+    assert conversation_archive.seal_closed_archive_hours(tmp_path, active_stem="2026-04-29T11") == 1
+    assert daily.exists()
+    assert not source.exists()
+
+
+def test_review_seals_after_conflicting_zstd_is_repaired(tmp_path: Path) -> None:
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    late = _write_gzip_members(source, ["late"])
+    _age(source, 3600)
+    target = tmp_path / "2026-04-29T10.jsonl.zst"
+    target.write_bytes(b"invalid zstd")
+    assert conversation_archive.seal_closed_archive_hours(tmp_path, active_stem="2026-04-29T11") == 0
+
+    original = b'{"request_id":"original"}\n'
+    target.write_bytes(zstandard.ZstdCompressor().compress(original))
+    assert conversation_archive.seal_closed_archive_hours(tmp_path, active_stem="2026-04-29T11") == 1
+    assert _zstd_bytes(target) == original + late

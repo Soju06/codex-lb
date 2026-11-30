@@ -17,6 +17,12 @@ The archive writer MUST re-encode closed hourly `.jsonl.gz` files as `.jsonl.zst
 - **WHEN** the quiet period elapses without further writes
 - **THEN** the sealer runs again and seals that hour
 
+#### Scenario: legacy daily gzip is not sealed
+
+- **GIVEN** the directory contains an idle legacy daily `.jsonl.gz` file
+- **WHEN** the writer scans for closed hours
+- **THEN** the daily file remains readable under its original filename
+
 #### Scenario: rollover is retried while another seal runs
 
 - **WHEN** the first write of a later hour arrives during an existing sealing pass
@@ -37,6 +43,13 @@ The final switch MUST exclude appends and MUST retain gzip if it changed during 
 - **WHEN** the gzip is replaced by a readable file that is eligible for sealing
 - **THEN** the next pass considers it again
 
+#### Scenario: the existing zstd is incomplete
+
+- **GIVEN** the zstd file for a closed hour ends inside a frame
+- **WHEN** the sealer checks the gzip and zstd files
+- **THEN** both files are kept unchanged
+- **AND** the next eligible scan reconsiders the hour after the zstd is repaired
+
 #### Scenario: append during sealing keeps the original
 
 - **WHEN** the gzip file changes between the start of re-encoding and the final switch
@@ -52,7 +65,7 @@ The final switch MUST exclude appends and MUST retain gzip if it changed during 
 #### Scenario: late appends after sealing
 
 - **GIVEN** a gzip file recreated for an hour that already has a `.jsonl.zst` with different content
-- **THEN** the reader reads both files
+- **THEN** the reader serves the zstd records before the late gzip records, in the same pagination order as after sealing
 - **AND** the sealer appends the gzip content to the zstd file as another frame, verifies the combined content, and removes the gzip
 
 #### Scenario: process exits before publication
@@ -78,7 +91,14 @@ The reader MUST accept `.jsonl.zst` wherever it accepts `.jsonl.gz` or legacy `.
 - **WHEN** an authenticated dashboard admin opens request details or lists archive records
 - **THEN** records from both files are returned
 
+#### Scenario: publication overlaps a lookup
+
+- **GIVEN** a lookup selects the gzip file of a closed hour
+- **WHEN** sealing publishes zstd before the reader opens the gzip file
+- **THEN** the reader returns the hour's records once from its replacement
+
 #### Scenario: process exits after late append publication
 
 - **WHEN** a sealer exits after publishing a zstd file that incorporates late gzip appends but before removing the gzip
+- **AND** another process reads or seals that hour, including across mounts with different device numbers
 - **THEN** archive listings show the incorporated records once and subsequent writes or seals do not incorporate them again

@@ -5,15 +5,17 @@ import io
 import json
 import zlib
 from collections.abc import Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import groupby
 from pathlib import Path
 from typing import IO, Any
 
 import zstandard
 
 from app.core.config.settings import get_settings
-from app.core.conversation_archive import gzip_is_published, zstd_is_prefix_of_gzip
+from app.core.conversation_archive import archive_append_lock, gzip_is_published, zstd_is_prefix_of_gzip
 
 _JSONL_SUFFIX = ".jsonl"
 _GZIP_JSONL_SUFFIX = ".jsonl.gz"
@@ -52,19 +54,18 @@ def read_archive_records(
     total = 0
     end = offset + limit
 
-    for path in sorted(paths, key=lambda item: item.name):
-        for record in _iter_records(path):
-            if not _record_matches(
-                record,
-                direction=direction,
-                kind=kind,
-                transport=transport,
-                request_id=request_id,
-            ):
-                continue
-            if offset <= total < end:
-                records.append({**record, "_archive_file": path.name})
-            total += 1
+    for path, record in _iter_lookup_records(paths):
+        if not _record_matches(
+            record,
+            direction=direction,
+            kind=kind,
+            transport=transport,
+            request_id=request_id,
+        ):
+            continue
+        if offset <= total < end:
+            records.append({**record, "_archive_file": path.name})
+        total += 1
 
     return ConversationArchivePage(
         records=records,
@@ -144,19 +145,55 @@ def _resolve_archive_file(filename: str) -> Path:
     return path
 
 
-def _iter_records(path: Path) -> Iterator[dict[str, Any]]:
+def _archive_order(path: Path) -> tuple[str, int]:
+    # The sealer concatenates the original zstd before the late gzip records.
+    for order, suffix in enumerate((_JSONL_SUFFIX, _ZSTD_JSONL_SUFFIX, _GZIP_JSONL_SUFFIX)):
+        if path.name.endswith(suffix):
+            return path.name.removesuffix(suffix), order
+    return path.name, 0
+
+
+def _iter_lookup_records(paths: list[Path]) -> Iterator[tuple[Path, dict[str, Any]]]:
+    for stem, group in groupby(sorted(paths, key=_archive_order), key=lambda path: _archive_order(path)[0]):
+        with ExitStack() as stack:
+            candidates = list(group)
+            gz = candidates[0].with_name(stem + _GZIP_JSONL_SUFFIX)
+            zs = candidates[0].with_name(stem + _ZSTD_JSONL_SUFFIX)
+            if gz in candidates and zs in candidates:
+                # Keep selection and opens together, but do not hold the lock during reads.
+                with archive_append_lock(gz.parent):
+                    if not gz.exists() or gzip_is_published(gz, zs):
+                        candidates.remove(gz)
+                    opened = [(path, stack.enter_context(_open_text(path))) for path in candidates]
+            else:
+                opened = []
+                for path in candidates:
+                    try:
+                        opened.append((path, stack.enter_context(_open_text(path))))
+                    except FileNotFoundError:
+                        if path != gz:
+                            raise
+                        try:
+                            opened.append((zs, stack.enter_context(_open_text(zs))))
+                        except FileNotFoundError as exc:
+                            raise ConversationArchiveNotFoundError("Conversation archive file not found") from exc
+            for path, fh in opened:
+                for record in _iter_records(fh):
+                    yield path, record
+
+
+def _iter_records(fh: IO[str]) -> Iterator[dict[str, Any]]:
     try:
-        with _open_text(path) as fh:
-            for line in fh:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    parsed = json.loads(stripped)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(parsed, dict):
-                    yield parsed
+        for line in fh:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                yield parsed
     except (EOFError, gzip.BadGzipFile, zlib.error, zstandard.ZstdError):
         return
 

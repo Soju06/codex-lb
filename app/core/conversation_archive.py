@@ -382,7 +382,7 @@ def _append_records(items: Sequence[tuple[Path, Mapping[str, Any], int]]) -> Non
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.parent.chmod(_ARCHIVE_DIR_MODE)
-                with _archive_file_lock(path.parent / _APPEND_LOCK_NAME):
+                with archive_append_lock(path.parent):
                     _recover_published_gzip(path, _zstd_path(path))
                     _recover_corrupt_gzip_archive(path)
                     if len(records) == 1:
@@ -398,6 +398,10 @@ def _append_records(items: Sequence[tuple[Path, Mapping[str, Any], int]]) -> Non
 
     for path in grouped:
         _schedule_seal_of_closed_hours(path)
+
+
+def archive_append_lock(directory: Path) -> contextlib.AbstractContextManager[None]:
+    return _archive_file_lock(directory / _APPEND_LOCK_NAME)
 
 
 @contextlib.contextmanager
@@ -671,7 +675,11 @@ def _seal_pass(directory: Path, *, active_stem: str, quiet_seconds: float) -> tu
     now = time.time()
     for path in sorted(directory.glob(f"*{_GZIP_SUFFIX}")):
         stem = path.name.removesuffix(_GZIP_SUFFIX)
-        if stem >= active_stem:
+        try:
+            hour = datetime.strptime(stem, _HOUR_STEM_FORMAT)
+        except ValueError:
+            continue
+        if hour.strftime(_HOUR_STEM_FORMAT) != stem or stem >= active_stem:
             continue
         try:
             signature = _file_signature(path)
@@ -707,7 +715,15 @@ def gzip_is_published(path: Path, target: Path) -> bool:
     """Check whether a published zstd file already contains this exact late gzip file."""
     try:
         pair = json.loads(_publish_marker(path).read_bytes())
-        return pair == [list(_file_signature(path)), list(_file_signature(target))]
+        # A filesystem's file ID is shared; the device number belongs to the local mount.
+        source_id = list(_file_signature(path)[1:])
+        target_id = list(_file_signature(target)[1:])
+        return pair == [source_id, target_id] or (
+            isinstance(pair, list)
+            and len(pair) == 2
+            and all(isinstance(version, list) and len(version) == 4 for version in pair)
+            and [version[1:] for version in pair] == [source_id, target_id]
+        )
     except (FileNotFoundError, ValueError):
         return False
 
@@ -732,6 +748,25 @@ def _read_exact(reader: Any, size: int) -> bytes:
     return b"".join(parts)
 
 
+def _complete_zstd_chunks(path: Path) -> Generator[bytes]:
+    # Small compressed chunks bound the output allocation even for RLE blocks.
+    dctx = zstandard.ZstdDecompressor()
+    decoder = dctx.decompressobj()
+    complete = False
+    with path.open("rb") as raw:
+        while compressed := raw.read(1024):
+            while compressed:
+                if complete:
+                    decoder = dctx.decompressobj()
+                output = decoder.decompress(compressed)
+                complete = decoder.eof
+                compressed = decoder.unused_data
+                if output:
+                    yield output
+    if not complete:
+        raise zstandard.ZstdError("Incomplete zstd frame")
+
+
 def zstd_is_prefix_of_gzip(gzip_path: Path, zstd_path: Path) -> bool:
     """Whether the decompressed ``zstd_path`` content is a leading prefix of the decompressed ``gzip_path``.
 
@@ -741,18 +776,12 @@ def zstd_is_prefix_of_gzip(gzip_path: Path, zstd_path: Path) -> bool:
     must be kept as well). Raises ``zstandard.ZstdError`` / gzip errors when a
     file is unreadable; callers then keep both files.
     """
-    with (
-        gzip.open(gzip_path, "rb") as gz,
-        zstd_path.open("rb") as raw,
-        zstandard.ZstdDecompressor().stream_reader(raw, read_across_frames=True) as zs,
-    ):
-        while True:
-            expected = _read_exact(zs, _ZSTD_CHUNK_BYTES)
-            actual = _read_exact(gz, len(expected))
-            if actual != expected:
-                return False
-            if len(expected) < _ZSTD_CHUNK_BYTES:
-                return True
+    matches = True
+    with gzip.open(gzip_path, "rb") as gz:
+        for expected in _complete_zstd_chunks(zstd_path):
+            if matches and _read_exact(gz, len(expected)) != expected:
+                matches = False
+    return matches
 
 
 def seal_gzip_archive(path: Path) -> bool:
@@ -787,7 +816,6 @@ def _seal_gzip_archive(path: Path) -> bool:
             try:
                 keep_target_content = not zstd_is_prefix_of_gzip(path, target)
             except (EOFError, gzip.BadGzipFile, zlib.error, zstandard.ZstdError):
-                _UNSEALABLE[path] = source_signature
                 logger.warning(
                     "Cannot reconcile conversation archive gzip with existing zstd; keeping both",
                     extra={"archive_file": str(path)},
@@ -835,7 +863,7 @@ def _seal_gzip_archive(path: Path) -> bool:
             if keep_target_content:
                 # If the process exits after replace but before unlink, do not merge the same gzip again.
                 _publish_marker(path).write_text(
-                    json.dumps([source_signature, _file_signature(partial)]), encoding="utf-8"
+                    json.dumps([source_signature[1:], _file_signature(partial)[1:]]), encoding="utf-8"
                 )
             partial.replace(target)
             path.unlink()
@@ -858,9 +886,8 @@ def _seal_gzip_archive(path: Path) -> bool:
 
 def _zstd_content_digest(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as fh, zstandard.ZstdDecompressor().stream_reader(fh, read_across_frames=True) as reader:
-        for chunk in iter(lambda: reader.read(_ZSTD_CHUNK_BYTES), b""):
-            digest.update(chunk)
+    for chunk in _complete_zstd_chunks(path):
+        digest.update(chunk)
     return digest.hexdigest()
 
 

@@ -10,6 +10,7 @@ from app.core import conversation_archive
 from app.core.cache.invalidation import NAMESPACE_SETTINGS, CacheInvalidationPoller
 from app.core.config.settings_cache import SettingsCache, get_settings_cache
 from app.db.session import SessionLocal
+from app.modules.conversation_archive import service as conversation_archive_service
 
 pytestmark = pytest.mark.integration
 
@@ -141,3 +142,25 @@ async def test_open_stream_replica_stops_recording_after_a_peer_disables_it(
     assert conversation_archive.archive_enabled() is False
     _archive_one("frame-after-disable")
     assert [record["extra"] for record in _records(tmp_path)] == [{"marker": "open-stream-frame"}]
+
+
+@pytest.mark.asyncio
+async def test_review_records_endpoint_survives_archive_publication(async_client, monkeypatch, tmp_path):
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    source.write_bytes(gzip.compress(b'{"request_id":"sealed-during-lookup"}\n'))
+    monkeypatch.setattr(conversation_archive_service, "get_settings", lambda: _ArchiveEnvironment(tmp_path))
+    select = conversation_archive_service._archive_paths_for_lookup
+
+    def select_then_seal(**kwargs):
+        paths = select(**kwargs)
+        if source.exists():
+            assert source in paths
+            assert conversation_archive.seal_gzip_archive(source)
+        return paths
+
+    monkeypatch.setattr(conversation_archive_service, "_archive_paths_for_lookup", select_then_seal)
+    response = await async_client.get("/api/conversation-archive/records", params={"file": source.name})
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 1
+    assert response.json()["records"][0]["requestId"] == "sealed-during-lookup"

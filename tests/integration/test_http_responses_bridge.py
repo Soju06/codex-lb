@@ -16680,7 +16680,6 @@ async def test_v1_responses_http_bridge_quarantines_reattach_that_streams_withou
 
     session_headers = {"x-codex-session-id": "quarantine-silent-reattach"}
     historical_input = [
-        {"role": "user", "content": [{"type": "input_text", "text": "leading question"}]},
         {
             "type": "additional_tools",
             "role": "developer",
@@ -16691,6 +16690,7 @@ async def test_v1_responses_http_bridge_quarantines_reattach_that_streams_withou
             "role": "developer",
             "content": [{"type": "input_text", "text": "canonical Lite instructions"}],
         },
+        {"role": "user", "content": [{"type": "input_text", "text": "leading question"}]},
         {
             "role": "user",
             "content": [{"type": "input_text", "text": "first question"}],
@@ -16745,7 +16745,7 @@ async def test_v1_responses_http_bridge_quarantines_reattach_that_streams_withou
             json={
                 "model": "gpt-5.1",
                 "instructions": "Return exactly OK.",
-                "input": full_resend,
+                "input": [*historical_input, full_resend[-1]],
             },
             headers=session_headers,
         ),

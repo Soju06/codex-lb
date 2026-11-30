@@ -14,7 +14,7 @@ from app.core.openai.models import OpenAIError
 from app.core.plan_types import normalize_rate_limit_plan_type
 from app.core.types import JsonValue
 from app.core.usage.types import UsageWindowRow, UsageWindowSummary
-from app.db.models import Account, AccountStatus, UsageHistory
+from app.db.models import Account, AccountStatus, AdditionalUsageHistory, UsageHistory
 from app.modules.proxy.types import (
     CreditStatusDetailsData,
     RateLimitStatusDetailsData,
@@ -437,3 +437,39 @@ def _upstream_error_from_openai(error: OpenAIError | None) -> UpstreamError:
     if isinstance(resets_in_seconds, (int, float)):
         payload["resets_in_seconds"] = resets_in_seconds
     return payload
+
+
+def _monthly_entry_supersedes_secondary(
+    monthly_entry: UsageHistory | None,
+    secondary_entry: UsageHistory | AdditionalUsageHistory | None,
+) -> bool:
+    """Check whether an observed monthly row is the current long-window signal.
+
+    Plans without a monthly credit-capacity estimate still report observed
+    monthly exhaustion after reclassification; such a row is routing-relevant
+    when no secondary row exists or the monthly snapshot is at least as fresh
+    as the secondary one.
+    """
+    if monthly_entry is None or monthly_entry.used_percent is None:
+        return False
+    if secondary_entry is None:
+        return True
+    monthly_recorded = getattr(monthly_entry, "recorded_at", None)
+    secondary_recorded = getattr(secondary_entry, "recorded_at", None)
+    if monthly_recorded is None or secondary_recorded is None:
+        return False
+    return monthly_recorded >= secondary_recorded
+
+
+def select_long_window_entry(
+    *,
+    account: Account,
+    monthly_entry: UsageHistory | None,
+    secondary_entry: UsageHistory | AdditionalUsageHistory | None,
+) -> UsageHistory | AdditionalUsageHistory | None:
+    if monthly_entry is not None and usage_core.capacity_for_plan(account.plan_type, "monthly") is not None:
+        return monthly_entry
+    if _monthly_entry_supersedes_secondary(monthly_entry, secondary_entry):
+        assert monthly_entry is not None
+        return monthly_entry
+    return secondary_entry

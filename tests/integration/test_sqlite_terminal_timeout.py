@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.core.scheduling import leader_election
 from app.db.models import Base, HttpBridgeOperationRecord, HttpBridgeSessionRecord
 from app.db.session import _configure_sqlite_engine, _sqlite_file_async_engine_kwargs, close_session
+from app.db.sqlite_utils import sqlalchemy_sqlite_url
 from app.modules.proxy.durable_bridge_coordinator import DurableBridgeSessionCoordinator
 from app.modules.proxy.http_bridge_event_batcher import HttpBridgeOperationEventBatcher
 
@@ -25,17 +26,19 @@ async def test_terminal_timeout_releases_writer_for_bridge_and_leader(
     tmp_path: Path, monkeypatch, spool_format
 ) -> None:
     """A real transcript timeout releases SQLite writes and preserves settlement fences."""
-    path = tmp_path / "bridge.db"
-    engine = create_async_engine(f"sqlite+aiosqlite:///{path}", **_sqlite_file_async_engine_kwargs())
+    path = tmp_path / "bridge%20test.db"
+    url = sqlalchemy_sqlite_url(f"sqlite+aiosqlite:///{path}")
+    engine = create_async_engine(url, **_sqlite_file_async_engine_kwargs())
     _configure_sqlite_engine(engine.sync_engine, enable_wal=True)
-    entered = threading.Event()
+    entered = asyncio.Event()
+    loop = asyncio.get_running_loop()
     release = threading.Event()
     retained_errors: list[BaseException] = []
     returning_inserts: list[str] = []
 
     def pause_write() -> int:
         """Keep the transcript INSERT executing until its persistence deadline expires."""
-        entered.set()
+        loop.call_soon_threadsafe(entered.set)
         assert release.wait(5)
         return 1
 
@@ -75,6 +78,8 @@ async def test_terminal_timeout_releases_writer_for_bridge_and_leader(
             await close_session(session)
 
     monkeypatch.setattr(leader_election, "get_background_session", background_session)
+    settings = leader_election.get_settings().model_copy(update={"leader_election_enabled": True})
+    monkeypatch.setattr(leader_election, "get_settings", lambda: settings)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     async with sessions() as session:
@@ -103,21 +108,32 @@ async def test_terminal_timeout_releases_writer_for_bridge_and_leader(
     table = "http_bridge_operation_events" if spool_format == "rows_v1" else "http_bridge_operation_event_chunks"
     async with engine.begin() as connection:
         await connection.execute(text(f"CREATE TRIGGER stall BEFORE INSERT ON {table} BEGIN SELECT pause_write(); END"))
-    append = asyncio.create_task(
-        batcher.append_terminal_event(
-            operation_id="operation",
-            session_id="session",
-            instance_id="instance",
-            owner_epoch=1,
-            event_text='data: {"type":"response.completed"}\n\n',
-            max_bytes=4096,
-            state="completed",
-        )
-    )
+    retained_tasks: list[asyncio.Task] = []
+    wait = asyncio.wait
+
+    async def wait_for_terminal_insert(tasks, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
+        if len(tasks) == 1 and next(iter(tasks)).get_name() == "http-bridge-terminal-spool-operation":
+            # Expire the batcher's wait only after SQLite starts the INSERT.
+            await asyncio.wait_for(entered.wait(), 5)
+            retained_tasks.extend(tasks)
+            timeout = 0
+        return await wait(tasks, timeout=timeout, return_when=return_when)
+
     try:
-        assert await asyncio.to_thread(entered.wait, 5)
-        retained_tasks = tuple(batcher._terminal_append_tasks)
-        result = await asyncio.wait_for(append, 2)
+        with monkeypatch.context() as timeout_patch:
+            timeout_patch.setattr(asyncio, "wait", wait_for_terminal_insert)
+            result = await asyncio.wait_for(
+                batcher.append_terminal_event(
+                    operation_id="operation",
+                    session_id="session",
+                    instance_id="instance",
+                    owner_epoch=1,
+                    event_text='data: {"type":"response.completed"}\n\n',
+                    max_bytes=4096,
+                    state="completed",
+                ),
+                timeout=8,
+            )
         assert not result.persisted
         assert result.settlement_required
         release.set()
@@ -159,9 +175,10 @@ async def test_terminal_timeout_releases_writer_for_bridge_and_leader(
         )
         leader = leader_election.LeaderElection("after-timeout")
         assert await leader.try_acquire()
+        with closing(sqlite3.connect(path)) as independent:
+            assert independent.execute("SELECT leader_id FROM scheduler_leader").fetchall() == [("after-timeout",)]
         await leader.release()
     finally:
         release.set()
-        await asyncio.gather(append, return_exceptions=True)
         await batcher.close()
         await engine.dispose()

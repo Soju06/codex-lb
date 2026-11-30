@@ -53,8 +53,16 @@ Unconfirmed transport failures and give-up on legacy owner relays MUST abort.
 
 - **GIVEN** a tracked terminal has an SSE retry directive before its event line
 - **WHEN** a framed owner relay writes the complete frame
-- **THEN** owner delivery accounting recognizes the terminal
+- **THEN** owner delivery accounting recognizes the terminal using SSE's CR, LF,
+  and CRLF line boundaries only
 - **AND** the origin receives the original retry directive and terminal
+
+#### Scenario: A negotiated owner relay frame cannot be decoded
+
+- **GIVEN** the owner has acknowledged the forwarded request
+- **WHEN** a malformed or truncated negotiated frame cannot be decoded
+- **THEN** the proxy uses the existing owner-forward error path
+- **AND** the origin does not reclaim settlement of an acknowledged reservation
 
 #### Scenario: Native Codex sees a truncated SSE lifecycle
 

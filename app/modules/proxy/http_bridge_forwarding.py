@@ -20,7 +20,7 @@ from app.core.openai.requests import ResponsesRequest, extract_input_file_ids
 from app.core.types import JsonObject
 from app.core.utils.json_guards import is_json_mapping
 from app.core.utils.request_id import get_request_id
-from app.core.utils.sse import format_sse_event, sse_event_type_from_block
+from app.core.utils.sse import format_sse_event, split_sse_lines, sse_event_type_from_block
 from app.modules.api_keys.service import ApiKeyUsageReservationData
 from app.modules.proxy._service.http_bridge.helpers import _http_bridge_request_budget_seconds
 
@@ -135,7 +135,7 @@ def _relay_terminal_event_type(block: str) -> str | None:
     event_type = sse_event_type_from_block(block)
     if event_type is not None:
         return event_type if event_type in _RELAY_TERMINAL_TYPES else None
-    for line in block.splitlines():
+    for line in split_sse_lines(block):
         if line.startswith("event: "):
             candidate = line[len("event: ") :]
             if candidate in _RELAY_TERMINAL_TYPES:
@@ -326,6 +326,17 @@ class HTTPBridgeOwnerClient:
                                 )
                             )
                         )
+                    except ValueError as exc:
+                        if not framed:
+                            raise
+                        # Frame validation and UTF-8 decoding both raise ValueError.
+                        raise ProxyResponseError(
+                            503,
+                            openai_error("bridge_owner_unreachable", "HTTP bridge owner request failed"),
+                            failure_phase="owner_forward",
+                            failure_detail="relay_decode",
+                            failure_exception_type=type(exc).__name__,
+                        ) from exc
                     if not yielded_event:
                         yield format_sse_event(
                             response_failed_event(

@@ -14,6 +14,7 @@ from app.core.clients.proxy import ProxyResponseError
 from app.core.config.settings import get_settings
 from app.core.errors import TransportRetryExhaustedSse
 from app.core.openai.requests import ResponsesRequest
+from app.core.utils.sse import split_sse_lines
 from app.modules.api_keys.service import ApiKeyUsageReservationData
 from app.modules.proxy.http_bridge_forwarding import (
     HTTP_BRIDGE_AFFINITY_KEY_HEADER,
@@ -1064,9 +1065,14 @@ def test_owner_forward_receive_timeout_allows_bridge_budget_beyond_proxy_budget(
     assert timeout.error_code == "stream_idle_timeout"
 
 
-@pytest.mark.parametrize("framed", [True, False])
+@pytest.mark.parametrize(
+    ("framed", "decode_fault"),
+    [(True, None), (False, None), (True, "structure"), (True, "utf8"), (False, "utf8")],
+)
 @pytest.mark.asyncio
-async def test_owner_forward_framed_retry_carrier_and_legacy(monkeypatch: pytest.MonkeyPatch, framed: bool) -> None:
+async def test_owner_forward_framed_retry_carrier_and_legacy(
+    monkeypatch: pytest.MonkeyPatch, framed: bool, decode_fault: str | None
+) -> None:
     block = 'retry: 1000\nevent: response.failed\ndata: {"type":"response.failed","text":"héllo"}\n\n'
     wire = encode_owner_relay_frame(TransportRetryExhaustedSse(block)) if framed else block
     captured: dict[str, object] = {}
@@ -1087,6 +1093,8 @@ async def test_owner_forward_framed_retry_carrier_and_legacy(monkeypatch: pytest
         def content(self) -> SimpleNamespace:
             async def chunks(_: int) -> AsyncIterator[bytes]:
                 yield wire.encode("utf-8")
+                if decode_fault == "utf8":
+                    raise UnicodeDecodeError("utf-8", b"", 0, 0, "injected decode failure")
 
             return SimpleNamespace(iter_chunked=chunks)
 
@@ -1105,29 +1113,69 @@ async def test_owner_forward_framed_retry_carrier_and_legacy(monkeypatch: pytest
             return FakeResponse()
 
     monkeypatch.setattr("app.modules.proxy.http_bridge_forwarding.aiohttp.ClientSession", FakeSession)
+    if decode_fault == "structure":
+
+        def fail_decode(_: str) -> str:
+            raise ValueError("injected frame validation failure")
+
+        monkeypatch.setattr("app.modules.proxy.http_bridge_forwarding._decode_owner_relay_frame", fail_decode)
     context = HTTPBridgeForwardContext(
         origin_instance="instance-a",
         target_instance="instance-b",
         codex_session_affinity=False,
         downstream_turn_state=None,
     )
-    events = [
-        event
-        async for event in HTTPBridgeOwnerClient().stream_responses(
-            owner_endpoint="http://instance-b:2455",
-            payload=_payload(),
-            headers={"accept": "text/event-stream"},
-            context=context,
-            request_started_at=10.0,
-            clock=VirtualClock(monotonic_value=10.0),
-        )
-    ]
+    ready = False
+
+    def on_response_ready() -> None:
+        nonlocal ready
+        ready = True
+
+    stream = HTTPBridgeOwnerClient().stream_responses(
+        owner_endpoint="http://instance-b:2455",
+        payload=_payload(),
+        headers={"accept": "text/event-stream"},
+        context=context,
+        request_started_at=10.0,
+        on_response_ready=on_response_ready,
+        clock=VirtualClock(monotonic_value=10.0),
+    )
+    events = []
+    if decode_fault is None:
+        events = [event async for event in stream]
+    elif framed:
+        with pytest.raises(ProxyResponseError) as exc_info:
+            async for event in stream:
+                events.append(event)
+        assert exc_info.value.status_code == 503
+        assert exc_info.value.payload["error"]["code"] == "bridge_owner_unreachable"
+        assert exc_info.value.payload["error"]["message"] == "HTTP bridge owner request failed"
+        assert exc_info.value.failure_phase == "owner_forward"
+        assert exc_info.value.failure_detail == "relay_decode"
+    else:
+        with pytest.raises(UnicodeDecodeError):
+            async for event in stream:
+                events.append(event)
+    assert ready
     assert cast(dict[str, str], captured["headers"])["Accept"] == HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE
     assert captured["allow_redirects"] is False
+    if decode_fault == "structure":
+        assert events == []
+        return
     assert events == [block]
     assert isinstance(events[0], TransportRetryExhaustedSse) is framed
     if framed:
         assert wire.startswith("event: response.failed\n")
+
+
+@pytest.mark.parametrize("line_ending", ["\r", "\n", "\r\n"])
+def test_owner_relay_terminal_accounting_uses_sse_lines(line_ending: str) -> None:
+    data = 'data: {"type":"response.completed","text":"héllo\u2028world\u2029again"}'
+    lines = ["retry: 1000", "event: response.completed", data, "", ""]
+    block = line_ending.join(lines)
+
+    assert split_sse_lines(block) == lines
+    assert encode_owner_relay_frame(block).startswith("event: response.completed\n")
 
 
 @pytest.mark.asyncio

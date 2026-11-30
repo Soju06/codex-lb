@@ -22,6 +22,12 @@ _SSE_LINE_BOUNDARY = re.compile(r"\r\n|\r|\n")
 SSE_KEEPALIVE_FRAME = ": keepalive\n\n"
 CODEX_KEEPALIVE_FRAME = 'event: codex.keepalive\ndata: {"type":"codex.keepalive"}\n\n'
 
+
+def split_sse_lines(text: str) -> list[str]:
+    """Split on CR, LF, or CRLF without splitting Unicode text."""
+    return _SSE_LINE_BOUNDARY.split(text)
+
+
 # The exact single-event shape ``format_sse_event`` emits (and the upstream
 # Codex backend sends): a leading ``event: <type>`` line, one JSON-object
 # ``data:`` line, LF-only framing, and a blank-line terminator. Blocks that
@@ -276,7 +282,7 @@ def extract_sse_data(event_block: str) -> str | None:
 
 def _extract_sse_data_lines(event_block: str) -> list[str] | None:
     data_lines: list[str] = []
-    for raw_line in _SSE_LINE_BOUNDARY.split(event_block):
+    for raw_line in split_sse_lines(event_block):
         if not raw_line:
             continue
         if raw_line.startswith(":"):

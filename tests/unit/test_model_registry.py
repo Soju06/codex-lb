@@ -264,16 +264,19 @@ def test_prefers_websockets_uses_bootstrap_fallback_when_uninitialized():
     assert registry.prefers_websockets("gpt-5.1") is False
 
 
-def test_fallback_client_version_covers_every_bootstrap_minimal_client_version():
+def test_fallback_client_version_covers_every_bootstrap_minimal_client_version(monkeypatch: pytest.MonkeyPatch):
     """Degraded-startup refresh must still request Astra (spec: Fallback client version requirement)."""
     from app.core.clients.codex_version_snapshot import CODEX_VERSION
 
     def as_tuple(version: str) -> tuple[int, ...]:
         return tuple(int(part) for part in version.split("."))
 
+    monkeypatch.setenv("CODEX_LB_MODEL_REGISTRY_CLIENT_VERSION", "0.144.0")
+    shipped_default = Settings.model_fields["model_registry_client_version"].default
+    assert isinstance(shipped_default, str)
     highest = max(as_tuple(v) for v in EXPECTED_BOOTSTRAP_MINIMAL_CLIENT_VERSIONS.values() if v)
     assert as_tuple(CODEX_VERSION) >= highest
-    assert as_tuple(Settings().model_registry_client_version) >= highest
+    assert as_tuple(shipped_default) >= highest
 
 
 def test_bootstrap_models_include_representative_upstream_metadata():

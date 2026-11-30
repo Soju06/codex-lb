@@ -453,6 +453,7 @@ def responses_input_suffix_matches_pending_tool_calls(
     if not prefix_pending and not responses_input_items_are_self_contained_fresh_replay(suffix):
         return False
     suffix_calls: dict[str, str] = {}
+    suffix_output_order: list[tuple[str, str]] = []
     suffix_outputs: dict[str, str] = {}
     for item in cast(list[dict[str, JsonValue]], suffix):
         item_type = cast(str, item["type"])
@@ -475,9 +476,11 @@ def responses_input_suffix_matches_pending_tool_calls(
                 or not _tool_output_is_self_contained(item_type, item)
             ):
                 return False
-            suffix_outputs[call_id_str] = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE[item_type]
+            output_call_type = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE[item_type]
+            suffix_outputs[call_id_str] = output_call_type
+            suffix_output_order.append((output_call_type, call_id_str))
     if prefix_pending:
-        return not suffix_calls and suffix_outputs == expected
+        return not suffix_calls and suffix_output_order == list(prefix_pending_calls)
     return suffix_calls == expected and suffix_outputs == expected
 
 
@@ -489,14 +492,13 @@ def responses_input_suffix_has_response_owned_prefix_settling_output_ids(
 ) -> bool:
     """Return whether raw prefix-settling outputs carry response-owned IDs.
 
-    This runs on the raw client body before any projection, so the canonical
-    Responses-Lite developer position is recomputed against the raw items. A
-    prefix that cannot be parsed, or whose parsed pending-call manifest does
-    not match the durable record, is reported as response-owned: the caller
-    treats ``True`` as "not provably clean", which is the safe verdict.
+    This runs on the raw client body before projection, so the canonical
+    Responses-Lite developer position is recomputed against the raw items. An
+    unparseable prefix fails closed; an ID is rejected only on an output that
+    settles a call pending in that raw prefix.
     """
 
-    if stored_count <= 0 or len(input_items) <= stored_count or not pending_tool_calls:
+    if stored_count <= 0 or len(input_items) <= stored_count:
         return False
     prefix_state = _direct_tool_call_prefix_state(
         input_items[:stored_count],
@@ -507,29 +509,9 @@ def responses_input_suffix_has_response_owned_prefix_settling_output_ids(
         return True
     prefix_pending_calls, _prefix_seen_call_ids = prefix_state
     prefix_pending = {call_id: call_type for call_type, call_id in prefix_pending_calls}
-    expected = dict(pending_tool_calls)
+    if not prefix_pending and not pending_tool_calls:
+        return False
     suffix = input_items[stored_count:]
-    if prefix_pending != expected:
-        # A parsed prefix whose pending calls differ from the durable record is
-        # not provably clean. Fail closed when an output settling either set
-        # carries a response-owned ID: projection would strip that evidence.
-        # A self-contained suffix that re-supplies its calls without IDs stays
-        # eligible for the exact-manifest path below.
-        for item in suffix:
-            if not isinstance(item, dict):
-                continue
-            item_type = item.get("type")
-            call_type = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE.get(item_type if isinstance(item_type, str) else "")
-            call_id = item.get("call_id")
-            if (
-                call_type is not None
-                and _is_nonblank_string(call_id)
-                and (
-                    prefix_pending.get(cast(str, call_id)) == call_type or expected.get(cast(str, call_id)) == call_type
-                )
-                and "id" in item
-            ):
-                return True
     if (
         len(suffix) == 3
         and isinstance(suffix[1], dict)
@@ -543,9 +525,13 @@ def responses_input_suffix_has_response_owned_prefix_settling_output_ids(
         item_type = item.get("type")
         call_type = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE.get(item_type if isinstance(item_type, str) else "")
         call_id = item.get("call_id")
-        if call_type is not None and _is_nonblank_string(call_id) and expected.get(cast(str, call_id)) == call_type:
-            if "id" in item:
-                return True
+        if (
+            call_type is not None
+            and _is_nonblank_string(call_id)
+            and prefix_pending.get(cast(str, call_id)) == call_type
+            and "id" in item
+        ):
+            return True
     return False
 
 
@@ -592,7 +578,11 @@ def _direct_tool_call_prefix_state(
                 continue
             return None
         if item_type in _TOOL_CALL_TYPES:
-            if item.get("status") not in (None, "completed"):
+            if (
+                item.get("status") not in (None, "completed")
+                or not _caller_is_self_contained(item)
+                or not _tool_call_is_self_contained(item_type, item)
+            ):
                 return None
             call_id = item.get("call_id")
             if not _is_nonblank_string(call_id) or call_id in seen_call_ids:

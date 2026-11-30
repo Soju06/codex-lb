@@ -740,6 +740,60 @@ def test_full_resend_suffix_accepts_outputs_for_pending_calls_in_stored_prefix()
     )
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("caller", {"type": "program"}, id="non-direct-caller"),
+        pytest.param("arguments", ["not", "a string"], id="malformed-call-payload"),
+    ],
+)
+def test_full_resend_prefix_pending_call_requires_self_contained_shape(field: str, value: JsonValue) -> None:
+    stored_call: dict[str, JsonValue] = {
+        "type": "function_call",
+        "call_id": "call_current",
+        "name": "lookup",
+        "arguments": "{}",
+    }
+    stored_call[field] = value
+    stored_input: list[JsonValue] = [
+        {"role": "user", "content": "first question"},
+        stored_call,
+    ]
+    suffix: list[JsonValue] = [
+        {"type": "function_call_output", "call_id": "call_current", "output": "result"},
+    ]
+
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            [*stored_input, *suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls={"call_current": "function_call"},
+        )
+        is False
+    )
+
+
+def test_full_resend_suffix_rejects_out_of_order_prefix_settling_outputs() -> None:
+    stored_input: list[JsonValue] = [
+        {"role": "user", "content": "first question"},
+        {"type": "function_call", "call_id": "call_a", "name": "lookup", "arguments": "{}"},
+        {"type": "function_call", "call_id": "call_b", "name": "lookup", "arguments": "{}"},
+    ]
+    suffix: list[JsonValue] = [
+        {"type": "function_call_output", "call_id": "call_b", "output": "result b"},
+        {"type": "function_call_output", "call_id": "call_a", "output": "result a"},
+    ]
+
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            [*stored_input, *suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls={"call_a": "function_call", "call_b": "function_call"},
+        )
+        is False
+    )
+
+
 def test_full_resend_suffix_rejects_outputs_without_matching_pending_prefix_call() -> None:
     stored_input: list[JsonValue] = [{"role": "user", "content": "first question"}]
     suffix: list[JsonValue] = [

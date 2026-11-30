@@ -1599,7 +1599,7 @@ async def test_routed_websocket_error_message_defers_ordinary_code_to_relay(with
 
     assert message.kind == "error"
     assert message.error_code is None
-    assert message.transport_ended is True
+    assert message.transport_ended is with_exception
 
 
 @pytest.mark.asyncio
@@ -2500,3 +2500,52 @@ async def test_live_connector_preserves_version_specific_alpha_without_synthesis
     assert lowered.get("openai-alpha") == supplied_alpha
     assert "openai-beta" not in lowered
     assert "sec-websocket-protocol" not in lowered
+
+
+def _decode_error() -> UnicodeDecodeError:
+    return UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+
+@pytest.mark.asyncio
+async def test_routed_adapter_decode_error_is_not_transport_end() -> None:
+    message = await CodexUpstreamWebSocket(_FakeCodexErrorWebSocket(_decode_error())).receive()
+
+    assert message.kind == "error"
+    assert message.close_code is None
+    assert message.transport_ended is False
+
+
+@pytest.mark.asyncio
+async def test_routed_adapter_raised_decode_error_is_not_transport_end_even_when_closed() -> None:
+    class RaisingWebSocket(_FakeCodexWebSocket):
+        async def receive(self) -> aiohttp.WSMessage:
+            self.closed = True
+            raise _decode_error()
+
+    message = await CodexUpstreamWebSocket(RaisingWebSocket()).receive()
+
+    assert message.kind == "error"
+    assert message.transport_ended is False
+
+
+@pytest.mark.asyncio
+async def test_routed_adapter_unknown_error_origin_needs_closed_socket_for_transport_end() -> None:
+    open_socket = _FakeCodexErrorWebSocket(None)
+    closed_socket = _FakeCodexErrorWebSocket(None)
+    closed_socket.closed = True
+
+    assert (await CodexUpstreamWebSocket(open_socket).receive()).transport_ended is False
+    assert (await CodexUpstreamWebSocket(closed_socket).receive()).transport_ended is True
+
+
+@pytest.mark.asyncio
+async def test_direct_adapter_decode_error_is_not_transport_end_even_when_closed() -> None:
+    connection = SimpleNamespace(
+        recv=AsyncMock(side_effect=_decode_error()),
+        state=State.CLOSED,
+    )
+
+    message = await WebsocketsUpstreamWebSocket(cast(Any, connection)).receive()
+
+    assert message.kind == "error"
+    assert message.transport_ended is False

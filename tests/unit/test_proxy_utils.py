@@ -18445,9 +18445,13 @@ async def test_stream_responses_route_health_failure_keeps_one_terminal(
         error: UpstreamError,
         code: str,
         http_status: int | None = None,
+        *,
+        upstream_http_status: int | None = None,
     ) -> object:
         del error, http_status
         assert failed_account is account
+        if not keyed:
+            assert upstream_http_status == 429
         order.append(f"health:{code}")
         raise RuntimeError("injected post-terminal health write failure")
 

@@ -1140,7 +1140,7 @@ keepalive timeouts, process-wide network failures, and liveness timeouts MUST
 remain account-neutral and use their classified error and bounded retry or
 retry-circuit handling. A frame-less terminal HTTP bridge ending MUST remain
 account-neutral regardless of response-event count or buffered model-output
-progress. Unless an existing bounded pre-created recovery succeeds, it MUST
+progress. Unless an existing bounded recovery before model or tool output succeeds, it MUST
 still fail the interrupted request as `stream_incomplete`. For an error-kind
 message, the proxy MUST require positive adapter provenance that the transport
 ended; for close-kind messages with an absent close code, it MUST require
@@ -1148,7 +1148,8 @@ positive adapter provenance that no close frame was received. Protocol errors
 or upstream-authored empty close frames without that provenance MUST retain
 their existing account-health treatment. It MUST NOT make a post-output request
 eligible for transparent redispatch, and an operation with response events or
-buffered model output MUST remain acknowledged rather than recoverable. Only a
+buffered model output MUST remain acknowledged in the durable ledger. A bounded
+in-flight retry is still allowed for lifecycle-only progress under its existing rules. Only a
 frame-less drop with zero response events and no buffered model output MAY
 contribute to the existing windowed eventless account drain signal; a
 post-output drop MUST NOT contribute to that signal.
@@ -1173,7 +1174,7 @@ replay succeeds.
 
 #### Scenario: frame-less HTTP bridge drop after output remains account-neutral
 
-- **GIVEN** an HTTP bridge request has emitted response events or buffered model output
+- **GIVEN** an HTTP bridge request has emitted model or tool output or buffered a reasoning prelude
 - **WHEN** its adapter reports a close-kind ending with no received close frame or an error-kind transport ending
 - **AND** no upstream-authored close frame was received
 - **THEN** the request fails once with `stream_incomplete`
@@ -8381,7 +8382,7 @@ the remaining eligible accounts with fallback enabled.
 
 ### Requirement: Abrupt eventless upstream websocket drops remain account-neutral
 
-When an HTTP bridge upstream websocket ends with a terminal transport message (a close or receive error) that carries no upstream-authored close frame, no established account-neutral transport classification (process-network, liveness-timeout, keepalive-timeout), and no application-layer output was observed for the pending requests (zero response events and no buffered reasoning prelude), the proxy MUST NOT write per-drop account error-health (`record_error`) for that unclassified `stream_incomplete` drop. The synthetic abnormal-closure code 1006, which RFC 6455 reserves and which adapters synthesize locally when the socket dies without a close frame, MUST be treated as frame-less. When such a drop settles its pending requests as failures, the proxy MUST record it into the windowed eventless account failure signal so that repeated eventless drops on the same account within the window still apply the drain penalty; drops recovered by the bounded pre-created replay keep their existing behavior, and drops already covered by an established account-neutral transport classification keep their existing contract and are not added to the signal. A failure that carries an upstream-authored close frame (including non-clean codes), occurs after application-layer output was observed, or arrives as a non-terminal protocol-invalid frame (for example a binary message) MUST keep the existing account penalty semantics. The per-bridge retry circuit MUST still record the failure at bridge scope.
+A terminal HTTP bridge drop with proven frame-less transport provenance MUST NOT write per-drop account error-health (`record_error`), even after model output. A locally synthesized 1006 is frame-less. The proxy MUST record a settled drop in the existing windowed account-drain signal only if it observed zero response events and no buffered model output, and no established account-neutral transport classification already applies. Drops recovered by bounded replay and classified neutral failures retain their existing handling. The per-bridge retry circuit MUST still record the settled failure at bridge scope.
 
 #### Scenario: Sporadic frame-less drops do not strand a continuity-bound conversation
 
@@ -8397,9 +8398,9 @@ When an HTTP bridge upstream websocket ends with a terminal transport message (a
 - **WHEN** the third drop is recorded
 - **THEN** the windowed eventless failure signal applies the minimum drain penalty so new turns avoid the account until its health probe succeeds
 
-#### Scenario: Close frames and observed-output drops keep the account penalty
+#### Scenario: Attributable close frames and protocol errors keep the account penalty
 
-- **GIVEN** an upstream websocket ending that carries an upstream-authored close frame (for example 1008 or 1011) before any response event, or a frame-less drop after application-layer output was observed (streamed response events or a buffered reasoning prelude), or a non-terminal protocol-invalid binary frame
+- **GIVEN** an upstream-authored close frame that is not covered by an account-neutral exception, or a non-terminal protocol-invalid frame
 - **WHEN** the reader failure path settles the pending requests
 - **THEN** the account penalty semantics are unchanged from before this change
 

@@ -20,9 +20,10 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from websockets.asyncio.server import serve as websocket_serve
 from websockets.datastructures import Headers
-from websockets.exceptions import ConnectionClosedError, InvalidHandshake, InvalidProxy, InvalidStatus
+from websockets.exceptions import ConcurrencyError, ConnectionClosedError, InvalidHandshake, InvalidProxy, InvalidStatus
 from websockets.frames import Close
 from websockets.http11 import Response
+from websockets.protocol import State
 
 import app.core.clients.http as http_module
 import app.core.clients.proxy_websocket as proxy_websocket_module
@@ -285,6 +286,31 @@ async def test_live_direct_adapter_preserves_abnormal_close_code_and_reason() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("routed", [False, True], ids=["direct", "routed"])
+async def test_open_websocket_reader_error_is_not_transport_end(routed: bool) -> None:
+    connection = SimpleNamespace(
+        recv=AsyncMock(side_effect=[ConcurrencyError("recv already pending"), "still open"]),
+        receive=AsyncMock(
+            side_effect=[
+                RuntimeError("Concurrent call to receive() is not allowed"),
+                aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, "still open", None),
+            ]
+        ),
+        closed=False,
+        state=State.OPEN,
+        exception=lambda: None,
+    )
+    websocket = (
+        CodexUpstreamWebSocket(cast(Any, connection)) if routed else WebsocketsUpstreamWebSocket(cast(Any, connection))
+    )
+
+    error = await websocket.receive()
+    assert error.kind == "error"
+    assert error.transport_ended is False
+    assert (await websocket.receive()).text == "still open"
+
+
+@pytest.mark.asyncio
 async def test_direct_adapter_classifies_keepalive_timeout() -> None:
     class Connection:
         async def recv(self):
@@ -389,6 +415,7 @@ async def test_native_error_event_retains_reset_vs_protocol_provenance(phase: st
     assert message.close_code is None
     assert message.close_frame_received is False
     assert message.transport_ended is (phase == "transport")
+    assert message.failure_phase == phase
 
 
 @pytest.mark.asyncio
@@ -726,6 +753,8 @@ async def test_native_direct_websocket_denial_does_not_open_python_transport(mon
 @pytest.mark.asyncio
 async def test_direct_websocket_network_send_and_receive_are_typed_and_rotate_without_reconnect(monkeypatch):
     class _NetworkFailureConnection(_FakeConnection):
+        state = State.OPEN
+
         async def send(self, data: str | bytes) -> None:
             del data
             raise OSError(errno.ENETUNREACH, "Network is unreachable")

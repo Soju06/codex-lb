@@ -22,6 +22,7 @@ from websockets.exceptions import (
     InvalidProxy,
     InvalidStatus,
 )
+from websockets.protocol import State
 from websockets.typing import Origin, Subprotocol
 
 from app.core.clients.codex import (
@@ -221,6 +222,7 @@ _NATIVE_WEBSOCKET_FAILURE_PHASES = frozenset(
         "request",
         "shutdown",
         "timeout",
+        "transport",
         "websocket",
         "websocket_receive",
         "websocket_send",
@@ -428,7 +430,7 @@ class WebsocketsUpstreamWebSocket:
                 kind="error",
                 error=codex_transport_error_message("websocket receive", None, exc),
                 error_code=_relay_receive_error_code(error_code),
-                transport_ended=True,
+                transport_ended=self._connection.state is State.CLOSED or isinstance(exc, ConnectionError),
             )
 
         if isinstance(message, str):
@@ -573,7 +575,8 @@ class CodexUpstreamWebSocket:
                 kind="error",
                 error=codex_transport_error_message("websocket receive", self._endpoint_id, classification_exc),
                 error_code=_relay_receive_error_code(error_code),
-                transport_ended=True,
+                transport_ended=self._websocket.closed
+                or isinstance(classification_exc, (ConnectionError, aiohttp.ServerDisconnectedError)),
             )
         if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED):
             liveness_exception = _aiohttp_stored_liveness_exception(self._websocket)

@@ -20,9 +20,9 @@ pytestmark = pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ending,phase", [("reset", "transport"), ("invalid_frame", "protocol")])
 async def test_native_websocket_reset_and_invalid_frame_provenance(ending: str, phase: str) -> None:
-    helper = os.environ.get("CODEX_LB_TEST_NATIVE_HELPER")
+    helper = os.environ.get("CODEX_LB_NATIVE_EGRESS_TEST_BINARY")
     if not helper:
-        pytest.skip("set CODEX_LB_TEST_NATIVE_HELPER to the candidate-built worker")
+        pytest.skip("set CODEX_LB_NATIVE_EGRESS_TEST_BINARY to the candidate-built worker")
 
     async def upstream(socket):
         await socket.recv()

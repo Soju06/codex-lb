@@ -1,23 +1,63 @@
-## ADDED Requirements
+## MODIFIED Requirements
 
-### Requirement: Multi-agent namespace tools reach capable HTTP sources
+### Requirement: Source-routed Responses tools are capability-filtered
 
-When a source model declares a non-blank string `multi_agent_version`, the Responses request projection MUST preserve `type: namespace` tool declarations and matching tool choices while forwarding to that source. A source model without that declaration MUST continue to drop namespace tools unless it explicitly opts into `namespace` via `experimental_supported_tools`.
+When forwarding a Responses request to an OpenAI-compatible source, the proxy MUST forward `function` tools unchanged and MUST drop non-`function` tools the
+source model has not declared support for. A source model declares support in
+its `raw_metadata_json`: `"supports_search_tool": true` keeps web-search tools
+(`web_search`, including the `web_search_preview` alias), and
+`"experimental_supported_tools"` MAY list additional supported tool types.
+A non-blank string `multi_agent_version` declares support for `namespace`
+tools and matching tool choices.
+When only some tools are dropped, a `tool_choice` that references a dropped
+tool MUST be removed so the forwarded payload never names a tool that is not
+present; `function`-typed choices MUST be preserved. When all tools are
+dropped, `tools`, `tool_choice`, and `parallel_tool_calls` MUST be removed
+together. Whenever a hosted tool is dropped, `include` entries specific to
+that tool type (for example `web_search_call.*` for `web_search`,
+`file_search_call.*` for `file_search`, `code_interpreter_call.*` for
+`code_interpreter`, and `computer_call_output.*` for computer-use tools) MUST
+be pruned from the forwarded payload; non-tool-specific entries (for example
+`reasoning.encrypted_content`) MUST be kept, and the `include` field MUST be
+removed entirely when pruning empties it. This filtering MUST apply on every
+source-routed Responses surface (`/backend-api/codex/responses` and
+`/v1/responses`).
 
-#### Scenario: Collaboration tools are forwarded to a v2 source
+#### Scenario: Codex-only tools are dropped for a plain source model
 
-- **GIVEN** a source model declares `multi_agent_version=v2`
+- **GIVEN** a Responses-capable source model with no tool capability opt-ins
+- **WHEN** a Responses request with a `function` tool, a `namespace` tool, and a `web_search` tool is forwarded to it
+- **THEN** the forwarded payload contains only the `function` tool
 
-- **AND** a request contains a `type: namespace` collaboration tool
+#### Scenario: Search-capable source models keep web-search tools
 
-- **WHEN** codex-lb forwards the request over HTTP
+- **GIVEN** a source model whose `raw_metadata_json` sets `"supports_search_tool": true`
+- **WHEN** a Responses request with a `function` tool and a `web_search` tool is forwarded to it
+- **THEN** the forwarded payload contains both tools
+- **AND** a `tool_choice` of `{"type": "web_search"}` is preserved
 
-- **THEN** the namespace tool remains in the upstream `tools` list
+#### Scenario: tool_choice referencing a dropped tool is removed
 
-#### Scenario: Undeclared namespace tools remain filtered
+- **GIVEN** a source model with no tool capability opt-ins
+- **WHEN** a Responses request with a `function` tool, a `web_search` tool, and `tool_choice` `{"type": "web_search"}` is forwarded to it
+- **THEN** the forwarded payload contains only the `function` tool
+- **AND** the forwarded payload contains no `tool_choice` key
 
-- **GIVEN** a source model does not declare `multi_agent_version`
+#### Scenario: include entries of a dropped tool are pruned
 
-- **WHEN** a request contains a namespace tool
+- **GIVEN** a source model with no tool capability opt-ins
+- **WHEN** a Responses request with a `function` tool, a `web_search` tool, and `include` `["web_search_call.action.sources", "reasoning.encrypted_content"]` is forwarded to it
+- **THEN** the forwarded payload contains only the `function` tool
+- **AND** the forwarded payload's `include` contains only `"reasoning.encrypted_content"`
 
-- **THEN** codex-lb omits that tool from the upstream request
+#### Scenario: Dropping every tool removes the tool-only fields
+
+- **GIVEN** a source model with no tool capability opt-ins
+- **WHEN** a Responses request whose tools are all unsupported is forwarded to it
+- **THEN** the forwarded payload contains no `tools`, `tool_choice`, or `parallel_tool_calls` keys
+
+#### Scenario: Collaboration tools are forwarded to a capable HTTP source
+
+- **GIVEN** a source model declares `multi_agent_version: "v2"`
+- **WHEN** codex-lb forwards a Responses request with a `namespace` tool and a matching tool choice
+- **THEN** the forwarded payload preserves the namespace tool and its tool choice

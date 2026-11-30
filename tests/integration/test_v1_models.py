@@ -244,6 +244,21 @@ async def test_v1_models_with_client_version_includes_model_messages(async_clien
     assert entries["gpt-5.3-codex"]["model_messages"] == model_messages
 
 
+@pytest.mark.parametrize("path", ["/backend-api/codex/models", "/v1/models?client_version=0.153.0"])
+@pytest.mark.asyncio
+async def test_bootstrap_astra_preserves_pinned_model_messages(async_client, path):
+    get_model_registry()._snapshot = None
+    response = await async_client.get(path)
+    assert response.status_code == 200
+    entries = {entry["slug"]: entry for entry in response.json()["models"]}
+    astra = entries["gpt-6-astra"]
+    messages = astra["model_messages"]
+    canonical = json.dumps(messages, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    assert sha256(canonical.encode()).hexdigest() == "b2a7764e8e4966f865ca68fc8ff5ed992a9dfb81f42d6cdf75c7e9b9faf8f779"
+    assert astra["base_instructions"] == messages["instructions_template"]
+    assert "model_messages" not in entries["gpt-5.6-sol"]
+
+
 @pytest.mark.asyncio
 async def test_v1_models_with_empty_client_version_keeps_openai_shape(async_client):
     await _populate_test_registry()

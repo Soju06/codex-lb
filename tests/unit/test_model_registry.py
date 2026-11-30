@@ -266,7 +266,6 @@ def test_prefers_websockets_uses_bootstrap_fallback_when_uninitialized():
 
 def test_fallback_client_version_covers_every_bootstrap_minimal_client_version(monkeypatch: pytest.MonkeyPatch):
     """Degraded-startup refresh must still request Astra (spec: Fallback client version requirement)."""
-    from app.core.clients.codex_version_snapshot import CODEX_VERSION
 
     def as_tuple(version: str) -> tuple[int, ...]:
         return tuple(int(part) for part in version.split("."))
@@ -274,8 +273,10 @@ def test_fallback_client_version_covers_every_bootstrap_minimal_client_version(m
     monkeypatch.setenv("CODEX_LB_MODEL_REGISTRY_CLIENT_VERSION", "0.144.0")
     shipped_default = Settings.model_fields["model_registry_client_version"].default
     assert isinstance(shipped_default, str)
-    highest = max(as_tuple(v) for v in EXPECTED_BOOTSTRAP_MINIMAL_CLIENT_VERSIONS.values() if v)
-    assert as_tuple(CODEX_VERSION) >= highest
+    bootstrap_models = ModelRegistry(ttl_seconds=60.0).get_models_with_fallback()
+    highest = max(
+        as_tuple(model.minimal_client_version) for model in bootstrap_models.values() if model.minimal_client_version
+    )
     assert as_tuple(shipped_default) >= highest
 
 

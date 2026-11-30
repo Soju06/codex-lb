@@ -6,7 +6,7 @@ import contextlib
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, cast
@@ -2859,10 +2859,10 @@ async def test_loser_browser_callback_honors_durable_success_not_error(monkeypat
 def _oauth_transport_failure() -> aiohttp.ClientConnectorError:
     """The failure aiohttp raises when the auth host cannot be reached."""
 
-    # Built from ``_fields``: the key's fields differ across supported aiohttp
-    # versions (``server_hostname`` is newer than the 3.13.4 floor).
-    key_fields = dict.fromkeys(ConnectionKey._fields) | {"host": "auth.openai.com", "port": 443, "is_ssl": True}
-    return aiohttp.ClientConnectorError(ConnectionKey(**key_fields), OSError("Connection refused"))
+    key = ConnectionKey(
+        host="auth.openai.com", port=443, is_ssl=True, ssl=True, proxy=None, proxy_auth=None, proxy_headers_hash=None
+    )
+    return aiohttp.ClientConnectorError(key, OSError("Connection refused"))
 
 
 class _RaisingOAuthPost:
@@ -2929,7 +2929,7 @@ def _install_oauth_http_boundary(monkeypatch, respond: Callable[[str], Any]) -> 
             return respond(url)
 
     @contextlib.asynccontextmanager
-    async def _lease(_session: Any = None) -> AsyncIterator[_BoundarySession]:
+    async def _lease(_session: Any = None) -> AsyncGenerator[_BoundarySession]:
         yield _BoundarySession()
 
     monkeypatch.setattr(oauth_client_module, "lease_http_session", _lease)

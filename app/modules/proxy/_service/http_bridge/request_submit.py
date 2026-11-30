@@ -3756,12 +3756,16 @@ class _HTTPBridgeRequestSubmitMixin:
                         return False
                     request_state = candidate
                     # Local refusals need no durable read: a consumed replay budget,
-                    # an anchored zero-event replay, or an anchor with no safe
-                    # replay body is refused whatever the lookup returns.
+                    # an anchored zero-event replay, an anchor with no safe replay
+                    # body, or a detached consumer that cleared the event queue or
+                    # marked the request draining is refused whatever the lookup
+                    # returns, and the stalled lookup must not eat the request budget.
                     if (
                         candidate.replay_count != 0
                         or (zero_event_replay and candidate.previous_response_id is not None)
                         or _http_bridge_anchor_lacks_safe_replay_body(candidate)
+                        or candidate.event_queue is None
+                        or candidate.draining_until_terminal
                     ):
                         return False
                     checked_operation_id = candidate.operation_id

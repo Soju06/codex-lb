@@ -48057,7 +48057,9 @@ async def test_idle_replay_hands_only_the_checked_request_to_admission(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["consumed", "anchored", "anchored_idle_no_safe_body"])
+@pytest.mark.parametrize(
+    "kind", ["consumed", "anchored", "anchored_idle_no_safe_body", "detached_event_queue", "draining"]
+)
 async def test_idle_or_zero_event_replay_local_refusal_skips_durable_lookup(
     monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -48065,6 +48067,10 @@ async def test_idle_or_zero_event_replay_local_refusal_skips_durable_lookup(
     state = _accepted_bridge_request_state(operation_id="op-local-refusal")
     if kind == "consumed":
         state.replay_count = 1
+    elif kind == "detached_event_queue":
+        state.event_queue = None
+    elif kind == "draining":
+        state.draining_until_terminal = True
     else:
         state.previous_response_id = "resp_prev"
         state.fresh_upstream_request_text = None

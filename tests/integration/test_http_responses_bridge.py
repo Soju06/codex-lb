@@ -19311,6 +19311,7 @@ async def test_http_bridge_shared_admission_refuses_acknowledged_operation(app_i
         api_key_reservation=None,
         started_at=time.monotonic(),
         operation_id="acknowledged-op",
+        event_queue=asyncio.Queue(),
     )
     session = SimpleNamespace(
         pending_lock=asyncio.Lock(),

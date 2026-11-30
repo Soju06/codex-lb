@@ -15,7 +15,7 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 - **WHEN** the bridge decides on a zero-event replay
 - **THEN** reader and idle recovery MUST use the same durable admission check before claiming or sending a replay; a durable acknowledgement or failed lookup forbids resend
 - **AND** the durable decision MUST apply only to the exact pending request and operation checked
-- **AND** the bridge MUST refuse locally ineligible requests before reading durable state, including requests that exhausted their replay budget or lack required continuity proof
+- **AND** the bridge MUST refuse locally ineligible requests before reading durable state, including requests that exhausted their replay budget, lack required continuity proof, or are detached or draining
 - **AND** before claiming or resending, the bridge MUST confirm under the pending lock that the checked request still owns the replay, no response progress or acknowledgement has arrived, and its consumer queue remains attached
 - **AND** continuity, cancellation, admission and request deadline guards MUST remain enforced
 
@@ -64,7 +64,9 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 
 #### Scenario: Replacement also closes
 - **WHEN** the replacement closes before any response event
-- **THEN** no third send occurs and `stream_incomplete` reaches the client
+- **THEN** no third send occurs
+- **AND** a classified terminal error reaches the client unchanged
+- **AND** an unclassified replacement close fails the request with `stream_incomplete`
 
 #### Scenario: Response progress blocks transport replay
 - **WHEN** a socket ends after any response event or buffered output

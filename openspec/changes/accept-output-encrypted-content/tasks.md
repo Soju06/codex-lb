@@ -5,5 +5,5 @@
 
 ## 2. Verification
 
-- [ ] 2.1 Run focused tests, lint, and strict OpenSpec validation.
+- [x] 2.1 Run focused tests, lint, and strict OpenSpec validation.
 - [ ] 2.2 Verify synced requirements and reference context, then archive.

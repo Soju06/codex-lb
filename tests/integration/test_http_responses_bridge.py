@@ -18997,7 +18997,7 @@ async def test_smart_single_turn_stays_http_before_history_promotes(async_client
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
-    ["clean", "transient", "transport", "transport_exception", "second", "events", "anchor", "reconnect", "admission"],
+    ["clean", "transient", "transport", "transport_exception", "classified", "classified_exception", "second", "events", "anchor", "reconnect", "admission"],
 )
 @pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
 async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, path, caplog):
@@ -19009,19 +19009,21 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
         first = _CreatedThenCloseUpstreamWebSocket()
     elif case == "anchor":
         first = _CompleteThenPrecreatedCloseUpstreamWebSocket()
-    elif case in {"transport", "transport_exception"}:
+    elif case in {"transport", "transport_exception", "classified", "classified_exception"}:
 
         class TransportDrop(_FakeBridgeUpstreamWebSocket):
             async def send_text(self, text):
                 self.sent_text.append(text)
-                await self._messages.put(_FakeUpstreamMessage("error", error="connection reset"))
+                code = "upstream_keepalive_timeout" if case == "classified" else None
+                await self._messages.put(_FakeUpstreamMessage("error", error="connection reset", error_code=code))
 
-        if case == "transport_exception":
+        if case in {"transport_exception", "classified_exception"}:
 
             class RaisedTransportDrop(TransportDrop):
                 async def receive(self):
                     await super().receive()
-                    raise UpstreamWebSocketTransportError("connection reset", error_code="upstream_unavailable")
+                    code = "upstream_keepalive_timeout" if case == "classified_exception" else "upstream_unavailable"
+                    raise UpstreamWebSocketTransportError("connection reset", error_code=code)
 
             first = RaisedTransportDrop()
         else:
@@ -19086,6 +19088,16 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
         assert len(first.sent_text) == len(second.sent_text) == 1
         assert "event=zero_event_replay" in caplog.text
         assert "detail=resent" in caplog.text
+    elif case in {"classified", "classified_exception"}:
+        assert len(connects) == 1
+        assert len(first.sent_text) == 1
+        assert second.sent_text == []
+        if path == "/v1/responses":
+            assert response.status_code == 502
+            assert response.json()["error"]["code"] == "upstream_keepalive_timeout"
+        else:
+            assert events[-1]["type"] == "response.failed"
+            assert events[-1]["response"]["error"]["code"] == "upstream_keepalive_timeout"
     elif case in {"reconnect", "admission"}:
         assert len(connects) == 2
         assert len(first.sent_text) == 1

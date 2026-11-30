@@ -2356,6 +2356,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # acknowledgement guards remain owned by the retry path.
                 if (
                     message.kind in {"close", "error"}
+                    and not account_neutral
                     and archive_request_state is not None
                     and response_events_seen == 0
                     and not upstream_output_observed

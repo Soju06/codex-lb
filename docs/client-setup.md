@@ -45,9 +45,9 @@ and an explicit `model_catalog_url`. Without both, Codex uses its bundled
 model list and can omit models that codex-lb already advertises. Selecting
 a model with `model = "..."` does not itself refresh the picker.
 
-The examples include both settings. Keep each catalog URL on the same host
-and port as its provider's `base_url`; update both when using a remote
-installation. Merge these keys into existing `[features]` and provider
+The examples use loopback HTTP. For a remote installation, use HTTPS for
+both URLs and keep them on the same origin (scheme, host, and port). Merge
+these keys into existing `[features]` and provider
 tables rather than duplicating the tables, then fully quit and reopen the
 Codex app. See the [model discovery context](https://github.com/Soju06/codex-lb/blob/main/openspec/specs/model-catalog-compat/context.md#codex-client-discovery)
 for the client-side conditions and verification scope.

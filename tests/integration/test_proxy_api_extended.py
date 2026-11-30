@@ -879,6 +879,65 @@ async def test_native_history_notes_body_session_reuses_codex_session_owner_and_
 
 
 @pytest.mark.asyncio
+async def test_concurrent_first_native_history_calls_dispatch_only_to_claimed_owner(async_client, monkeypatch) -> None:
+    from app.modules.proxy.affinity import _history_session_selection_key
+    from app.modules.proxy.load_balancer import LoadBalancer
+    from app.modules.proxy.sticky_repository import StickySessionsRepository
+
+    upstream_a = "acc_history_race_a"
+    upstream_b = "acc_history_race_b"
+    account_a = await _import_account(async_client, upstream_a, "history-race-a@example.com")
+    account_b = await _import_account(async_client, upstream_b, "history-race-b@example.com")
+    session_id = "native-history-first-call-race"
+    both_selected = asyncio.Event()
+    winner_dispatched = asyncio.Event()
+    candidates: list[str] = []
+    upstream_accounts: list[str] = []
+    select = LoadBalancer._select_with_stickiness
+
+    async def select_distinct_candidate(self, **kwargs):
+        candidate = (account_a, account_b)[len(candidates)]
+        candidates.append(candidate)
+        kwargs["states"] = [state for state in kwargs["states"] if state.account_id == candidate]
+        outcome = await select(self, **kwargs)
+        assert outcome.selection.account is not None and outcome.selection.account.account_id == candidate
+        if candidate == account_a:
+            await both_selected.wait()
+        else:
+            both_selected.set()
+            await winner_dispatched.wait()
+        return outcome
+
+    async def record_upstream(_path: str, *, account_id: str, **_kwargs) -> core_proxy.CodexControlResponse:
+        upstream_accounts.append(account_id)
+        if account_id == upstream_a:
+            winner_dispatched.set()
+        return core_proxy.CodexControlResponse(status_code=200, body=b"{}", headers={})
+
+    monkeypatch.setattr(LoadBalancer, "_select_with_stickiness", select_distinct_candidate)
+    monkeypatch.setattr(proxy_module, "core_codex_control_request", record_upstream)
+
+    async def post():
+        return await async_client.post(
+            "/backend-api/codex/alpha/history/v2/list_windows", json={"context": {"session_id": session_id}}
+        )
+
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(post())
+        second = tasks.create_task(post())
+
+    assert upstream_accounts == [upstream_a, upstream_a]
+    assert first.result().status_code == second.result().status_code == 200
+    async with SessionLocal() as session:
+        owner = await StickySessionsRepository(session).get_account_id(
+            _history_session_selection_key(session_id), kind=StickySessionKind.CODEX_SESSION
+        )
+    assert owner == account_a
+    assert (await post()).status_code == 200
+    assert upstream_accounts == [upstream_a, upstream_a, upstream_a]
+
+
+@pytest.mark.asyncio
 async def test_native_history_notes_seed_from_process_session_owner_and_fail_closed_when_it_is_unavailable(
     async_client,
     monkeypatch,

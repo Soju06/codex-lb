@@ -45,6 +45,14 @@ Responses for the same ID and persist a separate `history_session` row.
 - **THEN** the proxy selects account A
 - **AND** persists account A as the `history_session` owner of `S`
 
+#### Scenario: Concurrent first calls cannot split ownership
+
+- **GIVEN** two first calls for the same session select different accounts
+- **WHEN** one call claims the history owner before dispatch
+- **THEN** the other call MUST NOT overwrite the claim or dispatch to a different account
+- **AND** the other call may dispatch only if selection admits the winning account within its scope
+- **AND** no call retries upstream on another account
+
 #### Scenario: History owner is unavailable
 
 - **GIVEN** account A owns the `history_session` row for `S` and is paused

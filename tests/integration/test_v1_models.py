@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from hashlib import sha256
 
 import pytest
 
@@ -301,6 +302,9 @@ async def test_backend_codex_models_uses_bootstrap_upstream_metadata(async_clien
 
     astra = entries["gpt-6-astra"]
     assert astra["display_name"] == "GPT-6-Astra"
+    assert sha256(astra["base_instructions"].encode()).hexdigest() == (
+        "35bd51b5f577cb7b24cd5f4629e49e37cb724ab57754ce6f8f202001635bab8a"
+    )
     assert astra["context_window"] == 272_000
     assert astra["max_context_window"] == 872_000
     assert astra["default_reasoning_level"] == "low"

@@ -6,6 +6,7 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
+from pathlib import Path
 
 import anyio
 
@@ -211,6 +212,7 @@ def _bootstrap_model(
     visibility: str = "list",
     shell_type: str = "shell_command",
     priority: int = 0,
+    base_instructions: str = "",
     raw: dict[str, JsonValue] | None = None,
 ) -> UpstreamModel:
     raw_fields: dict[str, JsonValue] = {
@@ -227,6 +229,7 @@ def _bootstrap_model(
         slug=slug,
         display_name=display_name,
         description=description or display_name,
+        base_instructions=base_instructions,
         context_window=context_window,
         input_modalities=input_modalities,
         supported_reasoning_levels=reasoning_levels,
@@ -297,11 +300,7 @@ def _gpt56_raw(
 
 
 def _gpt6_astra_raw() -> dict[str, JsonValue]:
-    """Raw fields from OpenAI Codex rust-v0.158.0 models-manager/models.json.
-
-    The large instruction payload is intentionally not bundled; live upstream
-    registry refresh remains authoritative when available.
-    """
+    """Raw fields from OpenAI Codex rust-v0.158.0 models-manager/models.json."""
     return {
         "apply_patch_tool_type": "freeform",
         "web_search_tool_type": "text_and_image",
@@ -365,6 +364,7 @@ _BOOTSTRAP_STATIC_MODELS: tuple[UpstreamModel, ...] = (
         shell_type="shell_command",
         priority=1,
         available_in_plans=_BOOTSTRAP_GPT6_ASTRA_AVAILABLE_IN_PLANS,
+        base_instructions=Path(__file__).with_name("gpt-6-astra-instructions.txt").read_text(encoding="utf-8"),
         raw=_gpt6_astra_raw(),
     ),
     _bootstrap_model(

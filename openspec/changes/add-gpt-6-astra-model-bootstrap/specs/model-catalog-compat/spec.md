@@ -61,6 +61,7 @@ Codex `rust-v0.158.0`, including the reasoning levels and every available plan.
 - **AND** it reports `priority=1`, `visibility="list"`, and `prefer_websockets=true`
 - **AND** it reports `tool_mode="code_mode_only"`, `multi_agent_version="v2"`, and `use_responses_lite=true`
 - **AND** it reports `apply_patch_tool_type="freeform"`, `web_search_tool_type="text_and_image"`, and `supports_image_detail_original=true`
+- **AND** `base_instructions` contains the Astra instruction template captured from `rust-v0.158.0`
 
 #### Scenario: GPT-6 Astra exposes upstream reasoning and service-tier metadata
 

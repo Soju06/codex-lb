@@ -6,6 +6,7 @@ import contextlib
 import json
 import logging
 import time
+import traceback
 from collections.abc import AsyncGenerator, Callable
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ import pytest
 from aiohttp import ClientSession, web
 from aiohttp.client_reqrep import ConnectionKey
 from fastapi.responses import JSONResponse
+from python_socks import ProxyConnectionError, ProxyError
 
 import app.modules.oauth.service as oauth_module
 from app.core.auth import generate_unique_account_id
@@ -2958,6 +2960,17 @@ def _install_oauth_http_boundary(monkeypatch, respond: Callable[[str], Any]) -> 
             id="tls",
         ),
         pytest.param(_UnreadableBodyOAuthPost, "ClientPayloadError", id="body-read"),
+        # SOCKS egress goes through aiohttp-socks, whose errors are not aiohttp.ClientError.
+        pytest.param(
+            lambda: _RaisingOAuthPost(ProxyConnectionError("Could not connect to proxy proxy.invalid:1080")),
+            "ProxyConnectionError",
+            id="socks-connect",
+        ),
+        pytest.param(
+            lambda: _RaisingOAuthPost(ProxyError("Authentication failed", 1)),
+            "ProxyError",
+            id="socks-negotiation",
+        ),
     ],
 )
 async def test_browser_callback_transport_failure_finalizes_error_page(monkeypatch, caplog, make_post, exception_name):
@@ -3071,6 +3084,14 @@ async def test_browser_callback_transport_failure_does_not_leak_secrets(monkeypa
         record.error_message or "",
         caplog.text,
     ]
+    # A caller that logs the raised error with its traceback must not print the
+    # transport message either, so the OAuth error does not chain it.
+    with pytest.raises(OAuthError) as raised:
+        await oauth_client_module.exchange_authorization_code(
+            code=code, code_verifier=verifier, allow_direct_egress=True
+        )
+    surfaces.append("".join(traceback.format_exception(raised.value)))
+
     for secret in (code, state_token, verifier, proxy_user, proxy_secret, proxy_host, request_url):
         for surface in surfaces:
             assert secret not in surface

@@ -1,6 +1,6 @@
 ## 1. Client-layer translation
 
-- [x] 1.1 Add `_post_auth_request` to `app/core/clients/oauth.py`: translate `aiohttp.ClientError` and `asyncio.TimeoutError` raised by the leased `POST` into `OAuthError("transport_error", <fixed message>)`, logging the exception class only.
+- [x] 1.1 Add `_post_auth_request` to `app/core/clients/oauth.py`: translate `aiohttp.ClientError`, `asyncio.TimeoutError`, and the `python-socks` SOCKS proxy errors raised by the leased `POST` into `OAuthError("transport_error", <fixed message>)` raised `from None`, logging the exception class only.
 - [x] 1.2 Route the authorization-code exchange, device-code request, and device-token poll direct-egress posts through it; leave the routed `_codex_post` path and all status/payload/pending handling unchanged.
 
 ## 2. Verification

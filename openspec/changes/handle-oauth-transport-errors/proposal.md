@@ -4,7 +4,8 @@ Outbound OAuth connection failures escape as unhandled HTTP 500s in both
 account-add flows. On the direct-egress path `exchange_authorization_code`,
 `request_device_code`, and `exchange_device_token` call
 `aiohttp.ClientSession.post` themselves, so a transport failure
-(`aiohttp.ClientError` such as `ClientConnectorError`, or `asyncio.TimeoutError`)
+(`aiohttp.ClientError` such as `ClientConnectorError`, `asyncio.TimeoutError`, or a
+SOCKS proxy error from `python-socks`)
 is not translated into the module's own `OAuthError`. The routed path already
 does this through `_codex_post` / `CodexTransportError`.
 

@@ -14,6 +14,7 @@ from urllib.parse import quote, urlencode
 
 import aiohttp
 from pydantic import ValidationError
+from python_socks import ProxyConnectionError, ProxyError
 
 from app.core.auth.models import DeviceCodePayload, OAuthTokenPayload
 from app.core.clients.codex import (
@@ -403,14 +404,18 @@ async def _post_auth_request(
     try:
         async with client_session.post(url, **kwargs) as resp:
             yield resp
-    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-        # Class name only: aiohttp transport messages embed the target URL.
+    except (aiohttp.ClientError, asyncio.TimeoutError, ProxyConnectionError, ProxyError) as exc:
+        # The shared session dials SOCKS proxies through aiohttp-socks, whose
+        # connect and negotiation errors are not aiohttp.ClientError (its
+        # timeout is a TimeoutError). Class name only: transport messages embed
+        # the target URL and proxy credentials.
         logger.warning(
             "OAuth transport failure request_id=%s exception_type=%s",
             get_request_id(),
             type(exc).__name__,
         )
-        raise OAuthError(OAUTH_TRANSPORT_ERROR_CODE, OAUTH_TRANSPORT_ERROR_MESSAGE) from exc
+        # Unchained so no traceback logged further up prints that message.
+        raise OAuthError(OAUTH_TRANSPORT_ERROR_CODE, OAUTH_TRANSPORT_ERROR_MESSAGE) from None
 
 
 async def _codex_post(

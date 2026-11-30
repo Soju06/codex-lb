@@ -25,14 +25,18 @@ and never as a flow that stays `pending` forever.
   the target URL, and a proxy URL can carry credentials; the response body and the
   log line therefore carry no text from the exception. The full failure still reaches
   operators through the exception class and the request id.
-- **The cause chain stays, but stays internal.** `OAuthError` is raised `from exc`, so
-  the original aiohttp exception remains reachable through `__cause__` for debugging.
-  It may embed the request URL and proxy credentials, so it must never be rendered to
-  clients or logged with a full traceback at this boundary; the current handlers log
-  only the class name.
-- **Catch `aiohttp.ClientError` and `asyncio.TimeoutError` only.** Not `Exception`:
-  a programming error inside the exchange must stay a 500, and
-  `asyncio.CancelledError` (a `BaseException`) must keep propagating.
+- **No cause chain.** `OAuthError` is raised `from None`. A caller that logs it with
+  `logger.exception` (the manual-callback route does, when finalizing fails) would
+  otherwise print the chained aiohttp exception, whose text can hold the request URL
+  and a proxy URL with its password. The exception class in the warning log line is
+  what remains for debugging.
+- **Catch the transport error types only.** These are `aiohttp.ClientError`,
+  `asyncio.TimeoutError`, and the `python-socks` `ProxyConnectionError` and
+  `ProxyError`. The shared session dials SOCKS proxies through `aiohttp-socks`, whose
+  connect and negotiation failures are not `aiohttp.ClientError`; its
+  `ProxyTimeoutError` is already a `TimeoutError`. Not `Exception`: a programming
+  error inside the exchange must stay a 500, and `asyncio.CancelledError` (a
+  `BaseException`) must keep propagating.
 - **No new knob.** A timeout already exists (`OAUTH_TIMEOUT_SECONDS`); there is
   nothing for an operator to configure to make an unreachable host reachable.
 

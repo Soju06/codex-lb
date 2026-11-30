@@ -18,6 +18,7 @@ Unconfirmed transport failures and give-up on legacy owner relays MUST abort.
 - **WHEN** the retry layer marks the terminal as confirmed retry exhaustion
 - **THEN** the client receives one `response.failed` with the original transport
   code and message and no synthetic delay
+- **AND** the terminal retains the sanitized error metadata from the retry layer
 - **AND** the same code remains the internal settlement/log code
 - **AND** no marker or trailing `[DONE]` reaches the client at the public edge
 
@@ -60,7 +61,8 @@ Unconfirmed transport failures and give-up on legacy owner relays MUST abort.
 #### Scenario: A negotiated owner relay frame cannot be decoded
 
 - **GIVEN** the owner has acknowledged the forwarded request
-- **WHEN** a malformed or truncated negotiated frame cannot be decoded
+- **WHEN** a negotiated frame is truncated, malformed, or its exhaustion metadata
+  does not agree with the enclosed `response.failed` event
 - **THEN** the proxy uses the existing owner-forward error path
 - **AND** the origin does not reclaim settlement of an acknowledged reservation
 

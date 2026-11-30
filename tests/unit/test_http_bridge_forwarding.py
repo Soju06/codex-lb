@@ -39,10 +39,12 @@ from app.modules.proxy.http_bridge_forwarding import (
     HTTPBridgeOwnerClient,
     _bridge_forward_signature,
     _bridge_forward_tools_bound_signature,
+    _decode_owner_relay_frame,
     _iter_sse_event_blocks,
     _owner_forward_receive_timeout,
     _owner_forward_timeout,
     _OwnerForwardStreamTimeoutError,
+    _validate_relay_retry_exhaustion,
     build_owner_forward_headers,
     encode_owner_relay_frame,
     parse_forwarded_request,
@@ -1166,6 +1168,31 @@ async def test_owner_forward_framed_retry_carrier_and_legacy(
     assert isinstance(events[0], TransportRetryExhaustedSse) is framed
     if framed:
         assert wire.startswith("event: response.failed\n")
+
+
+@pytest.mark.parametrize(
+    ("event_type", "payload_type"),
+    [
+        (None, "response.failed"),
+        ("response.completed", "response.completed"),
+        ("response.failed", "response.completed"),
+        ("response.failed", None),
+    ],
+)
+def test_owner_relay_retry_exhaustion_requires_failure_metadata(
+    event_type: str | None, payload_type: str | None
+) -> None:
+    with pytest.raises(ValueError, match="Invalid owner relay frame"):
+        _validate_relay_retry_exhaustion(event_type, {"type": payload_type} if payload_type is not None else None)
+
+
+def test_owner_relay_ordinary_terminal_stays_plain() -> None:
+    block = 'event: response.failed\ndata: {"type":"response.failed"}\n\n'
+
+    decoded = _decode_owner_relay_frame(encode_owner_relay_frame(block))
+
+    assert decoded == block
+    assert type(decoded) is str
 
 
 @pytest.mark.parametrize("line_ending", ["\r", "\n", "\r\n"])

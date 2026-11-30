@@ -290,7 +290,12 @@ from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
 from app.modules.proxy.capability_routing import required_capability_metadata_values
 from app.modules.proxy.downstream_delivery import DeliveryTracedStreamingResponse
-from app.modules.proxy.helpers import _openai_error_param, _parse_openai_error, _rate_limit_details
+from app.modules.proxy.helpers import (
+    _apply_error_metadata,
+    _openai_error_param,
+    _parse_openai_error,
+    _rate_limit_details,
+)
 from app.modules.proxy.http_bridge_forwarding import (
     HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE,
     HTTP_BRIDGE_LOCAL_PRE_DISPATCH_REFUSAL_HEADER,
@@ -9168,19 +9173,17 @@ async def _normalize_public_responses_stream(
                 response = payload.get("response")
                 nested_error = response.get("error") if is_json_mapping(response) else None
                 error = _parse_error_envelope({"error": nested_error}).error
-                yield TransportRetryExhaustedSse(
-                    format_sse_event(
-                        response_failed_event(
-                            error.code if error and error.code else "stream_incomplete",
-                            error.message
-                            if error and error.message
-                            else "Native upstream transport ended before a terminal event",
-                            error.type if error and error.type else "server_error",
-                            response_id=native_response_id or _response_id_from_event_payload(payload),
-                            error_param=error.param_state if error else None,
-                        )
-                    )
+                event = response_failed_event(
+                    error.code if error and error.code else "stream_incomplete",
+                    error.message
+                    if error and error.message
+                    else "Native upstream transport ended before a terminal event",
+                    error.type if error and error.type else "server_error",
+                    response_id=native_response_id or _response_id_from_event_payload(payload),
+                    error_param=error.param_state if error else None,
                 )
+                _apply_error_metadata(event["response"]["error"], error)
+                yield TransportRetryExhaustedSse(format_sse_event(event))
                 return
             if preserve_native_failure_lifecycle and (transport_failure or confirmed_give_up):
                 await _close_responses_stream_best_effort(stream, action="native transport failure")

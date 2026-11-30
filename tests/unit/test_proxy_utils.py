@@ -9934,27 +9934,43 @@ async def test_native_codex_stream_preserves_missing_terminal_without_synthesis(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("event_type", "code", "message"),
+    ("event_type", "code", "message", "metadata", "expected_metadata"),
     [
-        ("response.failed", "upstream_request_timeout", "Proxy request budget exhausted"),
-        ("response.incomplete", "stream_incomplete", "Upstream closed stream without completion"),
+        (
+            "response.failed",
+            "upstream_request_timeout",
+            "Proxy request budget exhausted",
+            {"plan_type": "plus", "resets_at": 1_800_000_000, "resets_in_seconds": 0.5},
+            {"plan_type": "plus", "resets_at": 1_800_000_000, "resets_in_seconds": 0.5},
+        ),
+        (
+            "response.incomplete",
+            "stream_incomplete",
+            "Upstream closed stream without completion",
+            {"plan_type": 1, "resets_at": "invalid timestamp", "resets_in_seconds": None},
+            {},
+        ),
     ],
 )
 async def test_native_codex_stream_emits_one_marked_transport_terminal(
-    event_type: str, code: str, message: str
+    event_type: str, code: str, message: str, metadata: dict[str, JsonValue], expected_metadata: dict[str, JsonValue]
 ) -> None:
     async def synthetic_failure_stream() -> AsyncIterator[str]:
+        yield 'data: {"type":"response.created","response":{"id":"resp_native"}}\n\n'
         yield TransportRetryExhaustedSse(
             proxy_api.format_sse_event(
                 {
                     "type": event_type,
-                    "response": {"id": "resp_transport", "error": {"code": code, "message": message}},
+                    "response": {
+                        "id": "resp_transport",
+                        "error": {"code": code, "message": message, "param": ["invalid"], **metadata},
+                    },
                 }
             )
         )
         yield "data: [DONE]\n\n"
 
-    (block,) = [
+    created, block = [
         block
         async for block in proxy_api._normalize_public_responses_stream(
             synthetic_failure_stream(),
@@ -9962,15 +9978,21 @@ async def test_native_codex_stream_emits_one_marked_transport_terminal(
             preserve_native_failure_lifecycle=True,
         )
     ]
+    assert parse_sse_data_json(created) == {"type": "response.created", "response": {"id": "resp_native"}}
+    assert isinstance(block, TransportRetryExhaustedSse)
     assert not any(line.startswith("retry:") for line in block.splitlines())
     event = cast(dict[str, Any], parse_sse_data_json(block))
     assert event["type"] == "response.failed"
     assert event["response"]["status"] == "failed"
     assert "_codex_lb_synthetic_transport_failure" not in event
     assert TRANSPORT_RETRY_EXHAUSTED_MARKER not in event
-    assert event["response"]["id"] == "resp_transport"
-    assert event["response"]["error"]["code"] == code
-    assert event["response"]["error"]["message"] == message
+    assert event["response"]["id"] == "resp_native"
+    assert event["response"]["error"] == {
+        "code": code,
+        "message": message,
+        "type": "server_error",
+        **expected_metadata,
+    }
 
 
 @pytest.mark.asyncio

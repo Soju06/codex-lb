@@ -20,7 +20,7 @@ from app.core.openai.requests import ResponsesRequest, extract_input_file_ids
 from app.core.types import JsonObject
 from app.core.utils.json_guards import is_json_mapping
 from app.core.utils.request_id import get_request_id
-from app.core.utils.sse import format_sse_event, split_sse_lines, sse_event_type_from_block
+from app.core.utils.sse import format_sse_event, parse_sse_data_json, split_sse_lines, sse_event_type_from_block
 from app.modules.api_keys.service import ApiKeyUsageReservationData
 from app.modules.proxy._service.http_bridge.helpers import _http_bridge_request_budget_seconds
 
@@ -151,6 +151,11 @@ def encode_owner_relay_frame(block: str) -> str:
     return format_sse_event(envelope)
 
 
+def _validate_relay_retry_exhaustion(event_type: str | None, payload: JsonObject | None) -> None:
+    if event_type != "response.failed" or payload is None or payload.get("type") != event_type:
+        raise ValueError("Invalid owner relay frame")
+
+
 def _decode_owner_relay_frame(frame: str) -> str:
     event_line = None
     if frame.startswith("event: "):
@@ -182,7 +187,10 @@ def _decode_owner_relay_frame(frame: str) -> str:
             raise ValueError("Invalid owner relay frame")
     elif event_line is not None or "type" in envelope:
         raise ValueError("Invalid owner relay frame")
-    return TransportRetryExhaustedSse(block) if envelope["transport_retry_exhausted"] else block
+    if envelope["transport_retry_exhausted"]:
+        _validate_relay_retry_exhaustion(event_type, parse_sse_data_json(block))
+        return TransportRetryExhaustedSse(block)
+    return block
 
 
 def _bridge_header_name_has_illegal_control_char(name: str) -> bool:

@@ -9988,8 +9988,8 @@ async def test_non_native_stream_emits_synthetic_transport_terminal_without_inte
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retry_after", [None, 7.0])
-async def test_native_codex_stream_emits_original_raised_transport_error(retry_after: float | None) -> None:
+@pytest.mark.parametrize("retry_after", [None, 7])
+async def test_native_codex_stream_emits_original_raised_transport_error(retry_after: int | None) -> None:
     async def failed_stream() -> AsyncIterator[str]:
         raise proxy_module.ProxyResponseError(
             502,

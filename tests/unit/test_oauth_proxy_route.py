@@ -60,7 +60,7 @@ async def test_targeted_oauth_uses_local_account_routing_policy(
     expected_pool: str | None,
 ) -> None:
     @asynccontextmanager
-    async def fake_background_session() -> AsyncIterator[AsyncSession]:
+    async def fake_background_session() -> AsyncGenerator[AsyncSession]:
         async with session_factory() as session:
             yield session
 
@@ -100,7 +100,7 @@ async def test_targeted_oauth_rejects_unknown_account_before_resolving_route(
     session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     @asynccontextmanager
-    async def fake_background_session() -> AsyncIterator[AsyncSession]:
+    async def fake_background_session() -> AsyncGenerator[AsyncSession]:
         async with session_factory() as session:
             yield session
 

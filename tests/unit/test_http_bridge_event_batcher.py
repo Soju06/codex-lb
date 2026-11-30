@@ -116,15 +116,16 @@ class _StalledDrainDurableBridge(_FakeDurableBridge):
         super().__init__()
         self.append_started = asyncio.Event()
         self.append_cancelled = asyncio.Event()
+        self.release_append = asyncio.Event()
 
     async def _stall_pending_append(self) -> bool:
         self.append_started.set()
         try:
-            await asyncio.Future()
+            await self.release_append.wait()
         except asyncio.CancelledError:
             self.append_cancelled.set()
             raise
-        raise AssertionError("stalled pending append unexpectedly resumed")
+        return False
 
     async def append_operation_events(self, **kwargs) -> bool:
         del kwargs
@@ -628,6 +629,7 @@ async def test_stalled_pending_drain_is_bounded_and_requires_settlement(spool_fo
         assert batcher._pending_count == 0
         assert batcher._pending_bytes == 0
     finally:
+        durable.release_append.set()
         await batcher.close()
 
 

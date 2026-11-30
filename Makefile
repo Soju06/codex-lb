@@ -59,7 +59,11 @@ POSTGRES_PYTEST_TARGETS := \
 	tests/integration/test_migrations.py::test_usage_history_autovacuum_tuning_migration_sets_and_resets_reloptions_postgresql \
 	tests/integration/test_migrations.py::test_model_source_pins_index_migration_repairs_invalid_leftover_postgresql \
 	tests/integration/test_migrations.py::test_model_source_pins_kind_expires_index_repairs_invalid_leftover_postgresql \
-	tests/integration/test_migrations.py::test_request_logs_live_facet_index_migration_repairs_invalid_leftover_postgresql
+	tests/integration/test_migrations.py::test_request_logs_live_facet_index_migration_repairs_invalid_leftover_postgresql \
+	tests/integration/test_scim_v2_users.py::test_a_patch_meets_the_length_caps_a_replace_meets \
+	tests/integration/test_dashboard_users_api.py::test_concurrent_admin_mutations_keep_exactly_one_admin \
+	tests/integration/test_dashboard_users_api.py::test_key_reactivation_never_leaves_active_keys_on_a_disabled_owner \
+	tests/integration/test_dashboard_users_api.py::test_key_patch_that_also_renames_orders_the_owner_before_the_key
 SHELL := bash
 
 .PHONY: help
@@ -205,7 +209,7 @@ package: frontend-build
 	uv sync --frozen --no-dev
 	uv run python -c "import app; import app.main; print('import ok')"
 	rm -rf build dist *.egg-info
-	uvx --from build==1.3.0 python -m build
+	uvx --from build==1.6.1 python -m build
 	uv run python scripts/verify-wheel-assets.py
 
 .PHONY: docker
@@ -257,7 +261,7 @@ helm-kubeconform:
 helm-check: helm-lint helm-template helm-kubeconform
 
 helm-smoke-kind:
-	kind create cluster --name codex-lb-smoke --image kindest/node:v1.35.0 --wait 120s
+	kind create cluster --name codex-lb-smoke --image kindest/node:v1.35.8 --wait 120s
 	docker build -t ghcr.io/soju06/codex-lb:ci .
 	kind load docker-image ghcr.io/soju06/codex-lb:ci --name codex-lb-smoke
 	KUBE_CONTEXT=kind-codex-lb-smoke IMAGE_REGISTRY=ghcr.io IMAGE_REPOSITORY=soju06/codex-lb IMAGE_TAG=ci ./scripts/helm-kind-smoke.sh bundled

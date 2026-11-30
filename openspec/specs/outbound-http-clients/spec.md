@@ -3,7 +3,9 @@
 ## Purpose
 
 Define outbound HTTP client behavior so upstream OAuth and API calls use stable headers, personas, and proxy handling.
+
 ## Requirements
+
 ### Requirement: OAuth authorize requests use a configurable originator persona
 Browser OAuth authorize requests MUST include an `originator` query parameter. The service MUST default that parameter to `codex_chatgpt_desktop` and MUST let operators override it through configuration when they need a different first-party Codex persona.
 
@@ -1344,3 +1346,63 @@ terminals as part of this metadata transfer.
 - **WHEN** an upstream object contains an integer over 640 digits anywhere in its payload
 - **THEN** the helper delivers the original text through the opaque path without embedding raw numeric metadata
 - **AND** other exchanges remain usable on the same helper even if Python rejects that frame
+
+### Requirement: Python WSS connections reuse system verification context
+
+The Python `websockets` fallback for upstream `wss://` connections MUST reuse a system-default SSL verification context across separate connections and outbound-client refreshes within one initialized application lifecycle. The context MUST preserve `ssl.create_default_context()` system/environment trust, certificate validation and hostname checking, and MUST NOT add the aiohttp client's certifi roots. Initialization MUST make the context available before ordinary request handshakes, and full outbound-client close followed by initialization MUST rebuild it from the then-current trust inputs. Plain `ws://` connections MUST receive no server-TLS context. Existing proxy resolution, native/routed transport selection and handshake cancellation cleanup MUST remain unchanged.
+
+#### Scenario: Separate secure connections reuse the verification context
+- **WHEN** multiple Python WSS connections open during one lifecycle, including after shared HTTP-client refresh
+- **THEN** they use the same system verification context without rebuilding its trust store per handshake
+- **AND** close followed by reinitialization uses a newly constructed system context
+
+#### Scenario: Trust and hostname validation remain effective
+- **WHEN** the Python WSS fallback connects to a server trusted by the configured system/default roots with a matching hostname
+- **THEN** the TLS handshake succeeds
+- **AND** an untrusted chain or mismatched hostname is rejected without disabling verification or adding certifi roots
+
+#### Scenario: Plain WebSocket and cancellation behavior are preserved
+- **WHEN** the Python fallback opens a `ws://` connection or its handshake is cancelled
+- **THEN** a plain connection is not given an SSL context
+- **AND** cancellation preserves the existing transport cleanup and propagation behavior
+
+### Requirement: Responses HTTP preparation serializes only for active consumers
+
+When the effective transport is unconditionally HTTP and the Python HTTP client does not need a pre-serialized body for an active consumer, Responses preparation MUST NOT serialize a full WebSocket-shaped request for a size decision that cannot affect that transport or serialize a full selected payload that no consumer uses. The transmitted HTTP body, metadata finalization and existing headers MUST remain unchanged. WS-eligible transport selection MUST retain its current exact-byte budget and fallback semantics. Enabled payload tracing, native request-body generation, archive ownership and payload-mutating fallback paths MUST retain their current contents and behavior.
+
+#### Scenario: Python HTTP with inactive preparatory-string consumers
+- **WHEN** a large Responses request uses explicit Python HTTP with raw payload tracing inactive
+- **THEN** preparation performs no unused full-body serialization for WS size selection or an unused selected payload string
+- **AND** the real upstream receives exactly the existing serialized HTTP body
+
+#### Scenario: A consumer requires a serialized payload
+- **WHEN** native transport, raw payload tracing or WS-eligible size/send handling requires a full payload string
+- **THEN** the required serialization remains available with current contents
+- **AND** payload changes before a later consumer are reflected without reusing stale bytes
+
+#### Scenario: Auto image-generation requests are unconditionally HTTP
+
+- **WHEN** an auto-transport Responses request includes an image-generation tool and uses the Python HTTP client with raw payload tracing inactive
+- **THEN** preparation MUST skip full-body serialization for the unused WebSocket size decision, including when the request is below the WebSocket byte budget
+- **AND** the real upstream MUST receive exactly the existing serialized HTTP body
+
+### Requirement: Native WebSocket delivery buffers bounded bursts
+
+The native WebSocket delivery queue MUST accept ordered frame bursts within a 32 MiB queued-payload budget and 4096-message cap. It MUST charge UTF-8 text, the duplicated interpreted Responses payload, binary bytes and close reasons, and MUST release the charge on dequeue. A single frame at an empty queue MAY exceed the byte budget only within the existing transport frame-size limit. Saturation MUST fail and cancel only the affected native request with consumer_backpressure, preserving sibling requests and the shared helper. Delivery buffering MUST NOT block the pump from handling send or close acknowledgments.
+
+#### Scenario: Relay drains a buffered response burst
+- **GIVEN** a native helper emits more than 64 small ordered Responses frames within the delivery budget
+- **WHEN** the relay yields between frames for processing and downstream delivery
+- **THEN** every frame reaches downstream in order, including response.completed
+- **AND** no consumer_backpressure failure replaces the response
+
+#### Scenario: Consumer stalls past a delivery bound
+- **GIVEN** a WebSocket consumer stops draining
+- **WHEN** queued payload bytes or message count exceeds its bound
+- **THEN** only that request is failed and cancelled
+- **AND** sibling requests and their send acknowledgments remain usable
+
+#### Scenario: Buffered frames precede command acknowledgments
+- **GIVEN** more than 64 frames are buffered within the delivery budget
+- **WHEN** the helper acknowledges a send or a close
+- **THEN** the acknowledgment completes without waiting for downstream to drain those frames

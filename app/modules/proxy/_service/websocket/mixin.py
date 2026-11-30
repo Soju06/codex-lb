@@ -5,10 +5,11 @@ import json
 import logging
 import sys
 from collections import deque
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any, Iterator, Mapping, NoReturn, cast
+from typing import Any, Mapping, NoReturn, cast
 
 import aiohttp
 import anyio
@@ -63,6 +64,7 @@ from app.core.clients.proxy_websocket import (
     filter_inbound_websocket_headers,
     is_account_neutral_websocket_error_code,
     is_upstream_message_too_big_close_code,
+    normalize_native_websocket_failure_phase,
 )
 from app.core.clock import Clock, Scheduler, clock_for, scheduler_for
 from app.core.errors import (
@@ -676,7 +678,7 @@ async def _close_downstream_after_sequenced_replay_refusal(
 
 
 @contextmanager
-def _websocket_archive_request_context(request_id: str | None) -> Iterator[None]:
+def _websocket_archive_request_context(request_id: str | None) -> Generator[None]:
     token = set_request_id(request_id)
     try:
         yield
@@ -1328,6 +1330,12 @@ async def _process_upstream_websocket_transport_end(
             _facade().logger.debug("Failed to close upstream websocket for replay", exc_info=True)
         return True
 
+    failure_phase = normalize_native_websocket_failure_phase(getattr(message, "failure_phase", None))
+    if failure_phase is not None:
+        for state in reader_owned:
+            # Continuity and bridge classifications carry stronger provenance.
+            if state.failure_phase_override is None:
+                state.failure_phase_override = failure_phase
     sequenced_downstream_replay_refused = "sequenced_downstream_frame" in replay_refusal_reasons
     await proxy._fail_pending_websocket_requests(
         account=account,
@@ -6499,11 +6507,10 @@ class _WebSocketMixin:
             settlement.record_success = False
         if event_type in {"response.failed", "error"}:
             _observe_terminal_stream_error_frame(error_code, error_message)
-            settlement.account_health_error = _facade()._should_penalize_stream_error(error_code) and not getattr(
-                request_state,
-                "account_health_error_handled",
-                False,
-            )
+            settlement.account_health_error = _facade()._should_penalize_stream_error(
+                error_code,
+                error_message,
+            ) and not getattr(request_state, "account_health_error_handled", False)
         if (
             request_state.suppressed_duplicate_tool_call
             and error_code == _facade()._SUPPRESSED_DUPLICATE_TOOL_CALL_ERROR_CODE

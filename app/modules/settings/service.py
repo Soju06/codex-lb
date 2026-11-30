@@ -630,7 +630,9 @@ def _settings_data(row: DashboardSettings, totp: TotpEnrollmentSummary) -> Dashb
     compact_inherited = (
         inherited_compact_budget_seconds(resolved["proxy_account_lease_ttl_seconds"].value)
         if isinstance(startup, Settings) and "compact_request_budget_seconds" not in startup.model_fields_set
-        else compact.env_value if compact.env_value is not None else compact.default
+        else compact.env_value
+        if compact.env_value is not None
+        else compact.default
     )
     return DashboardSettingsData(
         sticky_threads_enabled=row.sticky_threads_enabled,

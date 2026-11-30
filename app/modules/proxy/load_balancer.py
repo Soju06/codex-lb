@@ -798,16 +798,8 @@ class LoadBalancer:
             or (sticky_key is not None and sticky_kind is not None)
         )
         if needs_owner_lookups:
-            # One shared session serves the legacy/seed/first-sticky owner
-            # lookups. The SELECTs stay separate on purpose so the per-source
-            # predicate semantics of get_account_id_and_abandonment (tombstone
-            # visibility, max_age handling) are untouched; the saving is the
-            # 2-3 extra pool checkouts + session create/teardown lifecycles
-            # per request. Each later source still starts a fresh read
-            # transaction (release_read_snapshot): on SQLite/WAL the shared
-            # session would otherwise pin one snapshot at the first SELECT
-            # and hide a hard sticky or seed owner committed concurrently
-            # between the reads, letting selection overwrite that mapping.
+            # Share a session to save pool checkouts, but keep separate SELECTs for tombstone and age rules.
+            # Release each read snapshot so SQLite/WAL does not hide concurrent sticky or seed writes.
             async with self._repo_factory() as repos:
                 owner_snapshot_pinned = False
                 if legacy_sticky_key is not None:

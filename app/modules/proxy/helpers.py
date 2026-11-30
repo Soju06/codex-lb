@@ -191,11 +191,11 @@ def classify_upstream_failure(
     )
 
 
-def is_upstream_burst_rejection(*, failure_class: FailureClass, http_status: int | None) -> bool:
-    """True for a code-less upstream HTTP 429: a per-account burst/concurrency
-    rejection that ``classify_upstream_failure`` files as ``retryable_transient``
-    (coded 429s land in ``rate_limit`` / ``quota`` and are not bursts)."""
-    return http_status == 429 and failure_class == "retryable_transient"
+def is_upstream_burst_rejection(
+    *, failure_class: FailureClass, http_status: int | None, error_code: str | None = None
+) -> bool:
+    """Return true for transient 429 bursts, excluding model-scoped rejection."""
+    return error_code != "model_not_found" and http_status == 429 and failure_class == "retryable_transient"
 
 
 def _header_account_id(account_id: str | None) -> str | None:

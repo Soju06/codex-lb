@@ -41,3 +41,5 @@
   turn-state owner control that surfaces the original rejection.
 - [x] 3.5 Cover a second model rejection after successful refresh and a
   reauthentication replay that never completed a forced refresh.
+- [x] 3.6 Cover exhausted HTTP bridge rejection, fresh WebSocket owner pin,
+  pre-acceptance SSE replay, and model_not_found HTTP 429 burst exclusion.

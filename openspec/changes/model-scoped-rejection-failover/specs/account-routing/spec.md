@@ -17,6 +17,14 @@ codes remain non-retryable.
 - **AND** a subsequent request for a model either account supports remains
   eligible for normal routing
 
+#### Scenario: HTTP 429 model rejection does not engage burst backoff
+
+- **GIVEN** upstream returns HTTP 429 with exact code `model_not_found`
+- **WHEN** a keyed or owner-bound stream handles the rejection
+- **THEN** the account's error count and burst backoff remain unchanged
+- **AND** the owner-bound request is not retried as a burst
+
+
 #### Scenario: Ordinary invalid request remains terminal
 
 - **GIVEN** upstream returns `invalid_request_error` with a code other than

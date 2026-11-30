@@ -10885,6 +10885,80 @@ def test_backend_responses_websocket_exhausted_model_not_found_preserves_origina
     }
 
 
+def test_backend_responses_websocket_rechecks_owner_after_account_selection(app_instance, monkeypatch):
+    account = SimpleNamespace(id="acct_ws_non_neutral_owner", security_work_authorized=False)
+    selections: list[tuple[set[str], bool]] = []
+    message = "The model `gpt-5.5` does not exist or you do not have access to it."
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def select_account(self, deadline, **kwargs):
+        del self, deadline
+        excluded = set(kwargs.get("exclude_account_ids") or set())
+        require_preferred_account = not kwargs.get("fallback_on_preferred_account_unavailable", True)
+        selections.append((excluded, require_preferred_account))
+        if excluded:
+            return SimpleNamespace(
+                account=None,
+                error_code="no_accounts",
+                error_message="No active accounts available",
+                lease=None,
+                hard_affinity_owner_excluded=False,
+            )
+        return SimpleNamespace(
+            account=account,
+            error_code=None,
+            error_message=None,
+            lease=None,
+            hard_affinity_owner_excluded=False,
+        )
+
+    async def reject_connect(self, selected_account, headers, **kwargs):
+        del headers, kwargs
+        assert selected_account.id == account.id
+        payload = proxy_module.openai_error("model_not_found", message, error_type="invalid_request_error")
+        payload["error"]["param"] = "model"
+        raise proxy_module.ProxyResponseError(404, payload)
+
+    async def classify_connect_error(self, selected_account, exc):
+        del selected_account, exc
+        return {"failure_class": "retryable_transient"}
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(proxy_module.ProxyService, "_try_open_websocket_connect_attempt", reject_connect)
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_websocket_connect_error", classify_connect_error)
+
+    request = _websocket_response_create("keep this reasoning request on its selected account")
+    request["input"] = [{"type": "reasoning", "id": "rs_owner", "encrypted_content": "owner-bound"}]
+    with TestClient(app_instance) as client:
+        with client.websocket_connect("/backend-api/codex/responses") as websocket:
+            websocket.send_text(json.dumps(request))
+            event = json.loads(websocket.receive_text())
+
+    assert event == {
+        "type": "error",
+        "status": 404,
+        "error": {
+            "type": "invalid_request_error",
+            "code": "model_not_found",
+            "message": message,
+            "param": "model",
+        },
+    }
+    assert selections == [(set(), False)]
+
+
 def test_backend_responses_websocket_previous_response_usage_limit_returns_upstream_unavailable(
     app_instance,
     monkeypatch,

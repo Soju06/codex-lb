@@ -726,6 +726,7 @@ class _StreamingRetryMixin:
                 burst_cooldown_recorded = is_upstream_burst_rejection(
                     failure_class=classified["failure_class"],
                     http_status=http_status,
+                    error_code=failed_code,
                 )
                 if burst_cooldown_recorded:
                     # Replica-local runtime state only (no DB write, no
@@ -2283,6 +2284,11 @@ class _StreamingRetryMixin:
                                     transient_retries < _facade()._MAX_TRANSIENT_SAME_ACCOUNT_RETRIES - 1
                                     or allow_retry_flag
                                 ),
+                                allow_model_rejection_retry=(
+                                    allow_retry_flag
+                                    and not account_model_replay_attempted
+                                    and not _stream_owner_bound_to(account)
+                                ),
                                 api_key=api_key,
                                 api_key_reservation=api_key_reservation,
                                 settlement=settlement,
@@ -2627,6 +2633,7 @@ class _StreamingRetryMixin:
                                 burst = is_upstream_burst_rejection(
                                     failure_class=classified["failure_class"],
                                     http_status=tex.status_code,
+                                    error_code=code,
                                 )
                                 if resilience.deterministic_failover_enabled:
                                     action = failover_decision(
@@ -3361,6 +3368,7 @@ class _StreamingRetryMixin:
                             burst = is_upstream_burst_rejection(
                                 failure_class=classified["failure_class"],
                                 http_status=retry_exc.status_code,
+                                error_code=current_error_code,
                             )
                             if retry_exc.status_code == 401 and candidates_remaining > 0:
                                 action = "failover_next"

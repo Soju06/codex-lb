@@ -47,6 +47,15 @@ is self-contained and account-neutral. After acceptance or output, fail closed.
 - **AND** account A remains pinned and is not excluded
 - **AND** no account B selection is attempted
 
+#### Scenario: Fresh selection owner retains its connect rejection
+
+- **GIVEN** a fresh WebSocket request carries a non-neutral reasoning item
+- **AND** account A becomes its replay-required owner during selection
+- **WHEN** A returns HTTP 404 `model_not_found` while opening the upstream socket
+- **THEN** the proxy does not select another account
+- **AND** the client receives A's original model rejection
+
+
 #### Scenario: Input-file owner keeps its original model rejection
 
 - **GIVEN** a pre-created WebSocket request carries an input file owned by
@@ -79,3 +88,26 @@ is self-contained and account-neutral. After acceptance or output, fail closed.
 - **WHEN** bounded replacement selection cannot select another account
 - **THEN** the client receives that original HTTP 404, error code, message,
   type, and parameter
+
+### Requirement: HTTP bridge preserves exhausted model rejection
+
+An unanchored HTTP bridge request that receives exact `model_not_found` before acceptance MUST use bounded account replay. If no replacement is eligible, the bridge MUST preserve the upstream error envelope instead of returning `stream_incomplete`.
+
+#### Scenario: Exhausted pre-created bridge rejection keeps its envelope
+
+- **GIVEN** an unanchored bridge request receives HTTP 404 `model_not_found` before acceptance
+- **AND** no replacement account is eligible
+- **WHEN** the bridge exhausts bounded replay
+- **THEN** the client receives the original status, code, message, type, and parameter
+
+### Requirement: Movable streams retry pre-acceptance model frames
+
+A Responses stream receiving a first `error`/`response.failed` frame with exact `model_not_found` before `response.created` MUST use bounded account failover only when the request is movable, the frame has no response ID, and no output is visible. Owner-bound or accepted requests MUST fail closed.
+
+#### Scenario: ID-less model rejection frame reaches an eligible sibling
+
+- **GIVEN** a movable stream has not received `response.created` or visible output
+- **AND** account A emits an ID-less `error` frame with code `model_not_found`
+- **WHEN** account B is eligible
+- **THEN** the proxy retries on B and forwards B's response
+

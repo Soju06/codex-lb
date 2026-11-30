@@ -3600,7 +3600,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     )
                     event_block = f"data: {rewritten_text}\n\n"
         elif (
-            retry_error_code == _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
+            retry_error_code in {_ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE, "model_not_found"}
             and not is_previous_response_not_found_event
             and status_request_state is not None
             and _websocket_auth_request_can_switch_account(status_request_state)

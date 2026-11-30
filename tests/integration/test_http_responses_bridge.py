@@ -691,6 +691,29 @@ class _ErrorOnlyUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
         )
 
 
+class _ModelNotFoundOnlyUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
+    async def send_text(self, text: str) -> None:
+        self.sent_text.append(text)
+        await self._messages.put(
+            _FakeUpstreamMessage(
+                "text",
+                text=json.dumps(
+                    {
+                        "type": "error",
+                        "status": 404,
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": "model_not_found",
+                            "message": "The model `gpt-5.5` does not exist or you do not have access to it.",
+                            "param": "model",
+                        },
+                    },
+                    separators=(",", ":"),
+                ),
+            )
+        )
+
+
 class _RateLimitErrorUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
     async def send_text(self, text: str) -> None:
         self.sent_text.append(text)
@@ -13717,6 +13740,60 @@ async def test_v1_responses_http_bridge_retries_stale_account_model_route_on_ano
     assert first_payload == second_payload
     handle_stream_error.assert_not_awaited()
 
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_preserves_exhausted_model_not_found_error(async_client, monkeypatch):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_model_not_found_only",
+        "http-bridge-model-not-found-only@example.com",
+    )
+    account = await _get_account(account_id)
+    upstream = _ModelNotFoundOnlyUpstreamWebSocket()
+    connect_calls: list[str | None] = []
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline
+        excluded = set(cast(set[str], kwargs.get("exclude_account_ids") or set()))
+        if account.id in excluded:
+            return AccountSelection(account=None, error_message="No eligible accounts", error_code="no_accounts")
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        connect_calls.append(account_id_header)
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    response = await async_client.post(
+        "/v1/responses",
+        json={"model": "gpt-5.5", "input": "hello", "stream": True},
+    )
+    assert response.status_code == 404
+    assert response.json() == {
+        "error": {
+            "code": "model_not_found",
+            "message": "The model `gpt-5.5` does not exist or you do not have access to it.",
+            "param": "model",
+            "type": "invalid_request_error",
+        }
+    }
+    assert len(connect_calls) == 1
 
 @pytest.mark.asyncio
 async def test_v1_responses_http_bridge_surfaces_selected_replacement_failure(async_client, monkeypatch):

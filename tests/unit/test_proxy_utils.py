@@ -13224,6 +13224,47 @@ async def test_compact_responses_preserves_stream_idle_timeout_from_direct_sse(m
 
 
 @pytest.mark.asyncio
+async def test_compact_routed_fallback_shares_the_total_deadline(monkeypatch):
+    budget = 0.6
+    settings = proxy_module.get_settings().model_copy(update={"compact_request_budget_seconds": budget})
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: settings)
+    monkeypatch.setattr("app.core.clients.codex.discover_native_egress_client", lambda: None)
+    route = ResolvedUpstreamRoute(
+        mode="account_bound",
+        pool_id="compact",
+        endpoint=ResolvedProxyEndpoint("primary", "http", "primary.test", 8080),
+        fallbacks=(ResolvedProxyEndpoint("fallback", "http", "fallback.test", 8080),),
+    )
+    attempts = []
+
+    async def request(method, url, *, proxy, **kwargs):
+        attempts.append(proxy)
+        await asyncio.sleep(0.4)
+        if len(attempts) == 1:
+            raise proxy_module.aiohttp.ConnectionTimeoutError("pre-dispatch timeout")
+        return _compact_sse_response()
+
+    payload = proxy_module.ResponsesCompactRequest.model_validate(
+        {"model": "gpt-5.1", "instructions": "hi", "input": []}
+    )
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await proxy_module.compact_responses(
+            payload,
+            headers={},
+            access_token="token",
+            account_id="acc_1",
+            session=cast(proxy_module.aiohttp.ClientSession, object()),
+            route=route,
+            codex_client=proxy_module.CodexClient(
+                cast(proxy_module.aiohttp.ClientSession, SimpleNamespace(request=request))
+            ),
+        )
+
+    assert attempts == [route.endpoint.proxy_url, route.fallbacks[0].proxy_url]
+    assert _proxy_error_message(exc_info.value) == "Request to upstream timed out"
+
+
+@pytest.mark.asyncio
 async def test_compact_responses_preserves_stream_event_too_large_from_routed_sse(monkeypatch):
     class Settings:
         upstream_base_url = "https://chatgpt.com/backend-api"

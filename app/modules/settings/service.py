@@ -20,7 +20,7 @@ from app.core.config.inheritable import InheritableValue as InheritableValue
 from app.core.config.inheritable import SettingScalar as SettingScalar
 from app.core.config.inheritable import SettingSource as SettingSource
 from app.core.config.inheritable import resolve_inheritable as resolve_inheritable
-from app.core.config.settings import Settings, get_settings
+from app.core.config.settings import Settings, get_settings, inherited_compact_budget_seconds
 from app.core.config.spool_retention import OPERATION_SPOOL_RETENTION_SETTING
 from app.core.conversation_archive import CONVERSATION_ARCHIVE_SETTING
 from app.core.resilience.toggles import RESILIENCE_TOGGLE_SETTINGS
@@ -590,6 +590,15 @@ def _resolve_inheritable_settings(
     resolved: dict[str, InheritableValue[Any]] = {
         name: _resolve_environment_inheritable(row, name) for name in _ENVIRONMENT_INHERITABLE_SETTINGS
     }
+    startup = get_settings()
+    compact = resolved["compact_request_budget_seconds"]
+    if row.compact_request_budget_seconds is None and (
+        isinstance(startup, Settings) and "compact_request_budget_seconds" not in startup.model_fields_set
+    ):
+        budget = inherited_compact_budget_seconds(resolved["proxy_account_lease_ttl_seconds"].value)
+        resolved["compact_request_budget_seconds"] = InheritableValue(
+            budget, "default", compact.env_value, compact.default
+        )
     # A stale or hand-edited column value is not a valid decision, so it is
     # normalized away before it can reach the pattern-constrained settings
     # response and fail ``GET /api/settings`` for every setting at once. A

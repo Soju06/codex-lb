@@ -5042,7 +5042,9 @@ class _CompactCommandTransport:
                             raise cancellation
 
         try:
-            async with _response_context() as resp:
+            # Routed fallback may make more than one attempt with the same transport timeout.
+            routed_timeout = compact_timeout_seconds if self.route is not None else None
+            async with asyncio.timeout(routed_timeout), _response_context() as resp:
                 status_code = resp.status
                 if resp.status >= 400:
                     if self.route is not None:
@@ -5237,8 +5239,11 @@ class _CompactCommandTransport:
                 include_permanent_dns=not is_proxy_endpoint_failure(exc),
             )
             error_message = message
-            retryable_same_contract = is_pre_dispatch_connection_failure(exc)
-            failure_phase = "connect" if retryable_same_contract else "request"
+            retryable_same_contract = status_code is None and is_pre_dispatch_connection_failure(exc)
+            if status_code is not None:
+                failure_phase = "body_read"
+            else:
+                failure_phase = "connect" if retryable_same_contract else "request"
             failure_detail = message
             failure_exception_type = type(exc).__name__
             raise ProxyResponseError(
@@ -5248,6 +5253,7 @@ class _CompactCommandTransport:
                 retryable_same_contract=retryable_same_contract,
                 failure_detail=failure_detail,
                 failure_exception_type=failure_exception_type,
+                upstream_status_code=status_code,
                 failed_session=_failed_shared_session_for_process_network_error(error_code, self.session),
             ) from exc
         except OSError as exc:

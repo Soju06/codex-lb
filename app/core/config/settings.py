@@ -26,6 +26,11 @@ from app.core.utils.proxy_env import outbound_proxy_env_configured
 logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parents[3]
+DEFAULT_COMPACT_REQUEST_BUDGET_SECONDS = 900.0
+
+
+def inherited_compact_budget_seconds(lease_ttl_seconds: float) -> float:
+    return min(DEFAULT_COMPACT_REQUEST_BUDGET_SECONDS, lease_ttl_seconds)
 
 
 def _resolve_env_files() -> tuple[Path, ...]:
@@ -326,7 +331,7 @@ class Settings(BaseSettings):
     # T3 → dashboard (deprecated env alias, remove next minor)
     http_responses_stream_request_budget_seconds: float = Field(default=7200.0, gt=0)
     # T3 → dashboard (deprecated env alias, remove next minor)
-    compact_request_budget_seconds: float = Field(default=900.0, gt=0)
+    compact_request_budget_seconds: float = Field(default=DEFAULT_COMPACT_REQUEST_BUDGET_SECONDS, gt=0)
     # T3 → dashboard (deprecated env alias, remove next minor)
     stream_idle_timeout_seconds: float = Field(default=7200.0, gt=0)
     # T3 → dashboard (deprecated env alias, remove next minor)
@@ -718,6 +723,14 @@ class Settings(BaseSettings):
         if isinstance(value, dict):
             return _validate_context_window_entries(value)
         raise TypeError("model_context_window_overrides must be a JSON object string or dict")
+
+    @model_validator(mode="after")
+    def _bound_inherited_compact_budget(self) -> "Settings":
+        if "compact_request_budget_seconds" not in self.model_fields_set:
+            budget = inherited_compact_budget_seconds(self.proxy_account_lease_ttl_seconds)
+            # A derived default must not become an explicit setting.
+            object.__setattr__(self, "compact_request_budget_seconds", budget)
+        return self
 
     @model_validator(mode="after")
     def _apply_data_dir_defaults(self) -> "Settings":

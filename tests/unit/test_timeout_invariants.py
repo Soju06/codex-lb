@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.core.config.dashboard_overrides import effective_settings
 from app.core.config.settings import Settings, get_settings
 from app.core.timeout_invariants import (
     TIMEOUT_INVARIANT_RULES,
@@ -25,6 +26,22 @@ def test_default_settings_satisfy_timeout_invariants() -> None:
     settings = Settings()
     assert len(TIMEOUT_INVARIANT_RULES) == 13
     assert find_timeout_invariant_violations(settings) == []
+
+
+@pytest.mark.parametrize("source", ["env", "dashboard"])
+def test_inherited_compact_budget_preserves_existing_lease_ttl(monkeypatch, source: str) -> None:
+    monkeypatch.delenv("CODEX_LB_COMPACT_REQUEST_BUDGET_SECONDS", raising=False)
+    monkeypatch.delenv("CODEX_LB_PROXY_ACCOUNT_LEASE_TTL_SECONDS", raising=False)
+    if source == "env":
+        monkeypatch.setenv("CODEX_LB_PROXY_ACCOUNT_LEASE_TTL_SECONDS", "600")
+    settings = Settings(_env_file=None)
+    if source == "dashboard":
+        from app.db.models import DashboardSettings
+
+        settings = effective_settings(DashboardSettings(proxy_account_lease_ttl_seconds=600), settings)
+
+    assert settings.compact_request_budget_seconds == 600
+    validate_timeout_invariants(settings, strict=True)
 
 
 def _timeout_settings(**overrides: float | bool) -> SimpleNamespace:

@@ -2148,11 +2148,13 @@ async def test_dashboard_overload_isolation_window_controls_the_balancer_without
 async def test_settings_api_rejects_dashboard_lease_ttl_below_request_budgets(async_client):
     """The dashboard lease TTL is held to the ``account-lease-ttl-covers-*`` invariants.
 
-    With the default 600 s proxy and 900 s compact request budgets a 120 s TTL
+    With the 600 s proxy budget and an explicit 900 s compact budget, a 120 s TTL
     would let stale reclaim take a response-create lease away from a healthy
     request, so the write is rejected by the same PUT-time check the C2-1
     timeouts use and nothing is stored.
     """
+    configured = await async_client.put("/api/settings", json={"compactRequestBudgetSeconds": 900})
+    assert configured.status_code == 200
     response = await async_client.put("/api/settings", json={"proxyAccountLeaseTtlSeconds": 120})
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "timeout_invariant_violation"
@@ -2165,6 +2167,16 @@ async def test_settings_api_rejects_dashboard_lease_ttl_below_request_budgets(as
     accepted = await async_client.put("/api/settings", json={"proxyAccountLeaseTtlSeconds": 900})
     assert accepted.status_code == 200
     assert accepted.json()["proxyAccountLeaseTtlSeconds"] == 900.0
+
+
+@pytest.mark.asyncio
+async def test_settings_api_inherits_compact_budget_with_a_shorter_lease(async_client):
+    response = await async_client.put("/api/settings", json={"proxyAccountLeaseTtlSeconds": 600})
+    assert response.status_code == 200
+    persisted = (await async_client.get("/api/settings")).json()
+    assert persisted["proxyAccountLeaseTtlSeconds"] == 600
+    assert persisted["compactRequestBudgetSeconds"] == 600
+    assert persisted["provenance"]["compact_request_budget_seconds"]["source"] == "default"
 
 
 @pytest.mark.asyncio

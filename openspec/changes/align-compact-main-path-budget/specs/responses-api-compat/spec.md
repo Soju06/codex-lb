@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Codex compact requests are bounded by the proxy request budget
-When `/backend-api/codex/responses/compact` is called for Codex auto-compaction, the service MUST bound the upstream compact call by the remaining proxy compact request budget. That budget (the dashboard `compact_request_budget_seconds`) is the only total cap on the upstream compact call; there is no separate upstream compact timeout setting. The default `compact_request_budget_seconds` MUST be 900 seconds so that, after the settlement reserve, a valid long compaction receives an upstream window of about 870 seconds rather than 150 seconds, and that default MUST NOT exceed the default `proxy_account_lease_ttl_seconds` (`account-lease-ttl-covers-compact-budget`). The core compact client MUST apply the configured `compact_request_budget_seconds` as its total timeout when no per-request remaining-budget override is present, and the smaller of the configured budget and the override when both are present. The compact SSE idle deadline MUST be governed by the per-request override when present and otherwise by `stream_idle_timeout_seconds`; it MUST NOT be replaced by the configured compact budget. The service MUST preserve Codex turn metadata `request_kind` in compact request logs so auto-compaction failures are distinguishable from normal user turns.
+The service MUST bound the upstream compact call by the remaining compact request budget and preserve the Codex `request_kind` in compact logs. The inherited compact budget MUST be the smaller of 900 seconds and the effective account lease TTL. Explicit compact budgets are not clamped. The core client MUST share one total deadline across routed attempts and response reads. The compact SSE idle deadline MUST use the per-request override when set, or `stream_idle_timeout_seconds` otherwise.
 
 #### Scenario: auto-compaction cannot hang past the proxy budget
 - **GIVEN** a Codex compact request carries `x-codex-turn-metadata` with `request_kind: "compaction"`
@@ -16,6 +16,16 @@ When `/backend-api/codex/responses/compact` is called for Codex auto-compaction,
 - **THEN** the remaining-budget override pushed to the core client is 870 seconds (900 minus the 30-second settlement reserve)
 - **AND** the proxy does not impose the former 150-second upstream window
 
+#### Scenario: an existing shorter lease TTL caps the inherited budget
+- **GIVEN** an installation has a 600-second lease TTL from the environment or persisted dashboard settings and no explicit compact budget
+- **WHEN** it resolves timeout settings after upgrade
+- **THEN** its compact budget is 600 seconds and its lease TTL is unchanged
+
+#### Scenario: routed fallback shares the compact deadline
+- **GIVEN** the first endpoint fails before dispatch after consuming part of the compact budget
+- **WHEN** the next endpoint is attempted
+- **THEN** the fallback and its response body have only the remaining time
+
 #### Scenario: explicit smaller compact budget caps the core client
 - **GIVEN** an operator configures `compact_request_budget_seconds` below the default
 - **WHEN** the core compact client starts an upstream call
@@ -24,7 +34,7 @@ When `/backend-api/codex/responses/compact` is called for Codex auto-compaction,
 - **AND** cancellation and timeout settlement remain unchanged
 
 #### Scenario: compact idle and total deadlines remain independent
-- **GIVEN** a compact request has an explicit remaining total-timeout override
+- **GIVEN** a compact request may have a remaining total-timeout override
 - **WHEN** the core compact client starts an SSE upstream call
-- **THEN** the overall request deadline uses the remaining total-timeout override
+- **THEN** the overall request deadline uses the configured compact budget shortened by any smaller per-request override
 - **AND** the SSE idle deadline uses that explicit override, or `stream_idle_timeout_seconds` when no override is present

@@ -844,6 +844,22 @@ def _proposed_timeout_settings(payload: DashboardSettingsUpdateRequest, current,
             proposed[name] = float(value)
         else:
             proposed[name] = float(getattr(current, name))
+    compact_name = "compact_request_budget_seconds"
+    if compact_name in payload.model_fields_set:
+        inherits_default = (
+            payload.compact_request_budget_seconds is None
+            and isinstance(startup_settings, settings_module.Settings)
+            and compact_name not in startup_settings.model_fields_set
+        )
+    else:
+        inherits_default = current.provenance[compact_name].source == "default" and (
+            not isinstance(startup_settings, settings_module.Settings)
+            or compact_name not in startup_settings.model_fields_set
+        )
+    if inherits_default:
+        proposed[compact_name] = settings_module.inherited_compact_budget_seconds(
+            proposed["proxy_account_lease_ttl_seconds"]
+        )
     return proposed
 
 

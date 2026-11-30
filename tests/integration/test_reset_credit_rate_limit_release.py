@@ -41,8 +41,9 @@ async def _blocked_account(
     window_reset_offset: int = 0,
     extra_windows: tuple[str, ...] = (),
     plan_type: str = "pro",
+    primary_minutes: int = 10_080,
 ) -> str:
-    """Import an account and persist a weekly-primary 429 block.
+    """Import an account and persist a primary-window 429 block.
 
     ``window_reset_offset`` shifts the usage row's ``reset_at`` away from the
     account's persisted deadline (a block not derived from that window);
@@ -85,7 +86,7 @@ async def _blocked_account(
                 window="primary",
                 used_percent=100.0,
                 reset_at=old_deadline + window_reset_offset,
-                window_minutes=10_080,
+                window_minutes=primary_minutes,
             )
         )
         for window in extra_windows:
@@ -553,10 +554,11 @@ async def test_confirmed_reset_credit_releases_account_with_reported_raw_plan_ty
     await _assert_active(account_id)
 
 
+@pytest.mark.parametrize("older_secondary", [False, True], ids=["weekly", "older-secondary"])
 @pytest.mark.asyncio
-async def test_confirmed_reset_credit_restores_same_live_balancer(async_client, monkeypatch) -> None:
+async def test_confirmed_reset_credit_restores_same_live_balancer(async_client, monkeypatch, older_secondary) -> None:
     """A successful dashboard reset must recover the existing router, not only its DB row."""
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator
     from contextlib import asynccontextmanager
 
     from app.modules.accounts.repository import AccountsRepository
@@ -568,7 +570,7 @@ async def test_confirmed_reset_credit_restores_same_live_balancer(async_client, 
     from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
 
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[ProxyRepositories]:
+    async def repo_factory() -> AsyncGenerator[ProxyRepositories]:
         async with SessionLocal() as session:
             yield ProxyRepositories(
                 accounts=AccountsRepository(session),
@@ -579,7 +581,9 @@ async def test_confirmed_reset_credit_restores_same_live_balancer(async_client, 
                 additional_usage=AdditionalUsageRepository(session),
             )
 
-    account_id = await _blocked_account(async_client, "same-live-balancer")
+    account_id = await _blocked_account(
+        async_client, "same-live-balancer", primary_minutes=300 if older_secondary else 10_080
+    )
     balancer = LoadBalancer(repo_factory)
     async with SessionLocal() as session:
         account = await session.get(Account, account_id)
@@ -590,7 +594,8 @@ async def test_confirmed_reset_credit_restores_same_live_balancer(async_client, 
     # Exercise the real 429 path so the same router retains its local cooldown.
     # Backdate only the event clock, avoiding sleeps while satisfying the
     # redemption fence that deliberately rejects a block in the consume second.
-    event_time = time.time() - 10
+    refresh_started = utcnow()
+    event_time = refresh_started.replace(tzinfo=timezone.utc).timestamp() - (2 if older_secondary else 10)
     with monkeypatch.context() as clock:
         clock.setattr("time.time", lambda: event_time)
         await balancer.mark_rate_limit(
@@ -599,7 +604,31 @@ async def test_confirmed_reset_credit_restores_same_live_balancer(async_client, 
     blocked = await balancer.select_account(account_ids={account_id})
     assert blocked.account is None
 
-    await _patch_usage_fetch(monkeypatch)
+    if older_secondary:
+
+        async def fetch_primary_only(**_kwargs):
+            # An older fetch can settle after the pre-consume baseline was read.
+            async with SessionLocal() as session:
+                session.add(
+                    UsageHistory(
+                        account_id=account_id,
+                        window="secondary",
+                        recorded_at=refresh_started - timedelta(seconds=3),
+                        used_percent=10.0,
+                        reset_at=old_deadline + 3600,
+                        window_minutes=10_080,
+                    )
+                )
+                await session.commit()
+            payload = await _fresh_weekly_usage()
+            assert payload.rate_limit and payload.rate_limit.primary_window
+            payload.rate_limit.primary_window.limit_window_seconds = 18_000
+            return payload
+
+        monkeypatch.setattr("app.modules.usage.updater.utcnow", lambda: refresh_started)
+        monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch_primary_only)
+    else:
+        await _patch_usage_fetch(monkeypatch)
     await _patch_dashboard_redeem(monkeypatch, code="reset", windows_reset=1)
     await _prime_dashboard_credit(account_id)
     response = await async_client.post(f"/api/accounts/{account_id}/rate-limit-reset-credits/consume")

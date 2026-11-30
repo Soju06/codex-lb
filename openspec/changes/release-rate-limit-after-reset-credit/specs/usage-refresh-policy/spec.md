@@ -2,7 +2,7 @@
 
 ### Requirement: Confirmed reset-credit refresh may release the quota block it reset
 
-A forced usage refresh triggered by an upstream reset-credit redemption MUST receive the time the redemption request was started, read before the consume request is sent, and only when upstream reports `code == "reset"` and `windows_reset > 0`. The refresh MUST bypass a `RATE_LIMITED` account's persisted cooldown deadline only when all of the following hold: the whole second of `blocked_at` precedes that start time; the account's persisted `reset_at` matches, within five seconds, the baseline reset deadline of exactly one quota window, where the baseline is captured before the consume request is sent and includes only rows from the newest usage fetch; and the fresh usage snapshot reports that window with a reset deadline more than five seconds away from its baseline deadline. After the bypass, the existing quota availability checks MUST still apply. In every other case the account MUST remain rate-limited until its cooldown ends. This exception MUST NOT change `QUOTA_EXCEEDED` recovery or ordinary usage refresh behavior.
+Only a reply with `code="reset"` and `windows_reset > 0` permits bypassing a `RATE_LIMITED` cooldown. The refresh MUST use the pre-consume start time and newest pre-consume snapshot. The whole second of `blocked_at` MUST precede the start. `reset_at` MUST match exactly one baseline window within 5 s, and its fresh absolute reset MUST differ by more than 5 s. Otherwise keep the cooldown. Existing quota checks, `QUOTA_EXCEEDED` recovery, and ordinary refresh MUST stay unchanged.
 
 #### Scenario: Confirmed reset credit releases a rate-limited account with available weekly quota
 

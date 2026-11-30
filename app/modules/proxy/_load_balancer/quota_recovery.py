@@ -26,17 +26,10 @@ def _runtime_quota_recovered(
     measured = [entry for entry in entries if entry is not None]
     if not measured or any(entry.recorded_at is None for entry in measured):
         return False
-    # Omitted windows retain historical rows. Only siblings of the newest
-    # fetch describe the snapshot that authorized persisted recovery. Keep the
-    # canonical sibling tolerance used by reset-baseline capture: historical
-    # rows can differ slightly in timing/precision. This conservatively retains
-    # nearby exhausted siblings rather than silently discarding them.
+    # An atomic snapshot stamps its windows together. A nearby timestamp does
+    # not make a retained row part of the newest snapshot.
     newest = max(entry.recorded_at for entry in measured)
-    measured = [
-        entry
-        for entry in measured
-        if (newest - entry.recorded_at).total_seconds() <= usage_core.SIBLING_FETCH_MARGIN_SECONDS
-    ]
+    measured = [entry for entry in measured if entry.recorded_at == newest]
     return all(
         entry.used_percent is not None
         and 0 <= entry.used_percent < 100

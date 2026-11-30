@@ -16,4 +16,4 @@ A confirmed credit reset with fresh available quota SHALL restore eligibility in
 - **THEN** processing delay SHALL NOT be accepted as evidence that its absolute deadline moved
 #### Scenario: Optional usage metadata
 - **WHEN** a refreshed primary window omits its duration or an older fetch supplied a secondary row
-- **THEN** valid primary evidence SHALL remain usable and only applicable sibling windows SHALL constrain recovery
+- **THEN** valid primary evidence SHALL remain usable, and only windows recorded together in the newest snapshot SHALL constrain runtime recovery

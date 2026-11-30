@@ -64,7 +64,7 @@ def test_runtime_recovery_preserves_non_quota_backoff_history():
 
 @pytest.mark.parametrize(
     "secondary_age,secondary_used,expected_recovered",
-    [(30, 100.0, True), (30, 0.0, True), (3, 100.0, False), (1, 100.0, False), (-1, 100.0, False), (1, 0.0, True)],
+    [(30, 100.0, True), (30, 0.0, True), (3, 100.0, True), (1, 100.0, False), (-1, 100.0, False), (1, 0.0, True)],
 )
 def test_runtime_recovery_uses_only_latest_fetch_siblings(secondary_age, secondary_used, expected_recovered):
     now = 1_800_000_000.0

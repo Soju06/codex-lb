@@ -364,15 +364,16 @@ existing response contract including `actorIp`, `details`, and `requestId`.
 
 ### Requirement: TOTP normalization accepts only ASCII digits
 
-The system SHALL retain only ASCII digits (`0` through `9`) when normalizing
-TOTP codes. A normalized code whose length is not six MUST be rejected as an
-invalid code without raising a server error. Existing formatting tolerance for
-ASCII codes, time-window verification, and replay protection MUST remain intact.
+The system SHALL reject TOTP input containing any non-ASCII decimal digit
+before applying formatting normalization. The normalized code MUST contain
+exactly six ASCII digits; invalid input MUST be rejected without raising a
+server error. Formatting tolerance, time-window verification, and replay
+protection MUST remain intact.
 
 #### Scenario: Unicode digits do not crash setup or verification
 
 - **GIVEN** an eligible password-authenticated session
-- **WHEN** TOTP setup confirmation or configured TOTP verification receives six fullwidth or Arabic-Indic digits, or a six-character mixture of ASCII and non-ASCII digits
+- **WHEN** TOTP setup confirmation or configured TOTP verification receives input containing any non-ASCII decimal digit
 - **THEN** the endpoint returns HTTP 400 with error code `invalid_totp_code`
 - **AND** no TOTP enrollment or replay counter is advanced
 

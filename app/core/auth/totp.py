@@ -69,6 +69,8 @@ def _normalize_secret(secret: str) -> str:
 
 
 def _normalize_code(code: str) -> str:
+    if any(ch.isdecimal() and not ch.isascii() for ch in code):
+        return ""
     return "".join(ch for ch in code if ch in "0123456789")
 
 

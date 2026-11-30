@@ -5,9 +5,14 @@ import base64
 import pyotp
 import pytest
 
-from app.core.auth.totp import build_otpauth_uri, generate_totp_secret, verify_totp_code
+from app.core.auth.totp import _normalize_code, build_otpauth_uri, generate_totp_secret, verify_totp_code
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("code", ["1-２", "١ 2"])
+def test_normalization_does_not_discard_non_ascii_decimal_digits(code: str) -> None:
+    assert _normalize_code(code) == ""
 
 
 def test_generate_totp_secret_is_valid_base32() -> None:

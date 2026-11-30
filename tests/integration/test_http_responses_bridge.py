@@ -6096,10 +6096,22 @@ async def test_v1_responses_http_bridge_trims_replayed_apply_patch_previous_resp
     assert second_upstream_payload["input"] == [replayed_apply_patch_output, next_user_message]
 
 
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "output-only",
+        "matching-pair",
+        "mismatched-pair",
+        "incomplete-pair",
+        "server-owned-pair",
+        "anchored-full-prefix",
+    ],
+)
 @pytest.mark.asyncio
 async def test_v1_responses_http_bridge_trims_replayed_tool_search_previous_response_prefix(
     async_client,
     monkeypatch,
+    scenario,
 ):
     _install_bridge_settings(monkeypatch, enabled=True)
     account_id = await _import_account(
@@ -6167,12 +6179,41 @@ async def test_v1_responses_http_bridge_trims_replayed_tool_search_previous_resp
     monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
     monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
 
+    original_user_message = {"role": "user", "content": [{"type": "input_text", "text": "find context"}]}
+    call_execution = "server" if scenario == "server-owned-pair" else "client"
+    replayed_tool_search_call = {
+        "id": "tsc_replay",
+        "type": "tool_search_call",
+        "status": "in_progress" if scenario == "incomplete-pair" else "completed",
+        "call_id": "call_search_1",
+        "execution": call_execution,
+        "arguments": {"query": "find context"},
+    }
+    replayed_tool_search_output = {
+        "id": "tso_replay",
+        "type": "tool_search_output",
+        "call_id": "call_search_2" if scenario == "mismatched-pair" else "call_search_1",
+        "tools": [],
+        "status": "completed",
+        "execution": call_execution,
+    }
+    next_user_message = {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}
+    first_input = [original_user_message]
+    if scenario == "anchored-full-prefix":
+        first_input.extend([replayed_tool_search_call, replayed_tool_search_output])
+    if scenario == "output-only":
+        second_input = [replayed_tool_search_output, next_user_message]
+    elif scenario == "anchored-full-prefix":
+        second_input = [*first_input, next_user_message]
+    else:
+        second_input = [replayed_tool_search_call, replayed_tool_search_output, next_user_message]
+
     first = await async_client.post(
         "/v1/responses",
         json={
             "model": "gpt-5.1",
             "instructions": "Search the tools.",
-            "input": [{"role": "user", "content": [{"type": "input_text", "text": "find context"}]}],
+            "input": first_input,
             "prompt_cache_key": "http-bridge-tool-search-trim-1",
         },
     )
@@ -6180,27 +6221,13 @@ async def test_v1_responses_http_bridge_trims_replayed_tool_search_previous_resp
     first_body = first.json()
     assert first_body["id"] == "resp_bridge_1"
 
-    replayed_tool_search_call = {
-        "id": "tsc_replay",
-        "type": "tool_search_call",
-        "status": "completed",
-        "call_id": "call_search_1",
-    }
-    replayed_tool_search_output = {
-        "id": "tso_replay",
-        "type": "tool_search_output",
-        "call_id": "call_search_1",
-        "tools": [],
-        "status": "completed",
-    }
-    next_user_message = {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}
     second = await async_client.post(
         "/v1/responses",
         json={
             "model": "gpt-5.1",
             "instructions": "Search the tools.",
             "previous_response_id": first_body["id"],
-            "input": [replayed_tool_search_output, next_user_message],
+            "input": second_input,
             "prompt_cache_key": "http-bridge-tool-search-trim-1",
         },
     )
@@ -6210,15 +6237,15 @@ async def test_v1_responses_http_bridge_trims_replayed_tool_search_previous_resp
     assert len(fake_upstream.sent_text) == 2
     second_upstream_payload = json.loads(fake_upstream.sent_text[1])
     assert second_upstream_payload["previous_response_id"] == "resp_bridge_1"
-    assert second_upstream_payload["input"] == [
-        {
-            "type": "tool_search_output",
-            "call_id": "call_search_1",
-            "tools": [],
-            "status": "completed",
-        },
-        next_user_message,
-    ]
+    sanitized_call = {key: value for key, value in replayed_tool_search_call.items() if key != "id"}
+    sanitized_output = {key: value for key, value in replayed_tool_search_output.items() if key != "id"}
+    if scenario == "anchored-full-prefix":
+        expected_input = [next_user_message]
+    elif scenario in {"output-only", "matching-pair"}:
+        expected_input = [sanitized_output, next_user_message]
+    else:
+        expected_input = [sanitized_call, sanitized_output, next_user_message]
+    assert second_upstream_payload["input"] == expected_input
     assert replayed_tool_search_call["id"] == "tsc_replay"
 
 
@@ -15208,6 +15235,28 @@ async def test_backend_responses_http_bridge_replays_verified_full_resend_after_
     full_resend = [
         *historical_input,
         *(
+            [
+                {
+                    "id": "tsc_retry",
+                    "type": "tool_search_call",
+                    "status": "completed",
+                    "call_id": "call_search_retry",
+                    "execution": "client",
+                    "arguments": {"query": "search context"},
+                },
+                {
+                    "id": "tso_retry",
+                    "type": "tool_search_output",
+                    "call_id": "call_search_retry",
+                    "tools": [],
+                    "status": "completed",
+                    "execution": "client",
+                },
+            ]
+            if replay_case == "owner-bound-tool-history"
+            else []
+        ),
+        *(
             []
             if not owner_bound_replay
             else [
@@ -15277,7 +15326,13 @@ async def test_backend_responses_http_bridge_replays_verified_full_resend_after_
         "previous_response_id": first_response_id,
         "stream": True,
     }
-    expected_replay_input = proxy_module.ResponsesRequest.model_validate(second_payload).to_payload()["input"]
+    replay_payload_input = proxy_module.ResponsesRequest.model_validate(second_payload).to_payload()["input"]
+    expected_replay_input = [
+        {key: value for key, value in item.items() if key != "id"}
+        if isinstance(item, dict) and item.get("type") in {"tool_search_call", "tool_search_output"}
+        else item
+        for item in cast(list[Any], replay_payload_input)
+    ]
     if inactive_unknown_journal:
         failed_response = await async_client.post(
             "/backend-api/codex/responses",

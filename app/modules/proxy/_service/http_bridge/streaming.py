@@ -3255,6 +3255,7 @@ class _HTTPBridgeStreamingMixin:
                         "conversation history or start a new conversation.",
                     ),
                 )
+        raw_incoming_input = untrimmed_effective_payload.input
         incoming_input = effective_payload.input
         stored_count = session.last_completed_input_count
         stored_fingerprint = session.last_completed_input_prefix_fingerprint
@@ -3266,16 +3267,19 @@ class _HTTPBridgeStreamingMixin:
             has_previous_response_id
             and stored_count > 0
             and stored_fingerprint is not None
+            and isinstance(raw_incoming_input, list)
             and isinstance(incoming_input, list)
-            and len(incoming_input) > stored_count
+            and len(raw_incoming_input) == len(incoming_input)
+            and len(raw_incoming_input) > stored_count
         ):
-            incoming_input_list = cast(list[JsonValue], incoming_input)
+            incoming_input_list = cast(list[JsonValue], raw_incoming_input)
+            submit_input_list = cast(list[JsonValue], incoming_input)
             incoming_prefix_fingerprint = _fingerprint_input_items(incoming_input_list[:stored_count])
             if incoming_prefix_fingerprint == stored_fingerprint:
                 store_context_trim_applied = True
                 store_context_original_count = len(incoming_input_list)
                 store_context_original_fingerprint = _fingerprint_input_items(incoming_input_list)
-                submit_payload = effective_payload.model_copy(update={"input": incoming_input_list[stored_count:]})
+                submit_payload = effective_payload.model_copy(update={"input": submit_input_list[stored_count:]})
                 logger.info(
                     "store_context_input_trimmed request_id=%s original_items=%s trimmed_to=%s previous_response_id=%s",
                     request_id,

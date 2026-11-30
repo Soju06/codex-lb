@@ -854,6 +854,7 @@ _TOOL: _Switch = _Switch(
                 "description": _Text(),
                 "parameters": _SCHEMA,
                 "strict": _Scalar(),
+                "defer_loading": _Scalar(),
             }
         ),
         "custom": _Obj(
@@ -868,6 +869,7 @@ _TOOL: _Switch = _Switch(
                         "definition": _Text(),
                     }
                 ),
+                "defer_loading": _Scalar(),
             }
         ),
         "web_search": _WEB_SEARCH_TOOL,

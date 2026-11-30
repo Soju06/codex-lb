@@ -1109,7 +1109,11 @@ def _contains_account_scoped_input_state(value: JsonValue) -> bool:
             pending.extend(
                 nested
                 for key, nested in current.items()
-                if not (key == "tools" and item_type in {"additional_tools", "tool_search_output"})
+                if not (
+                    key == "tools"
+                    and isinstance(item_type, str)
+                    and item_type in {"additional_tools", "tool_search_output"}
+                )
             )
         elif isinstance(current, list):
             pending.extend(current)

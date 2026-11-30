@@ -8,7 +8,7 @@ The operator explicitly approved publishing the focused patch, isolated rehearsa
 - Branch: `mustafa0x:fix/http-bridge-reacquire-caps`
 - Implementation: `3430707595c5c62ea947b9daff79faa6aaf6c613`
 - Exact-head CodeRabbit review covered all 13 changed files and found no actionable comments; zero review threads. Review run `c89418fe-9891-4404-b329-91b171b2668c`.
-- Cloud run `37056334712`: test suites, PostgreSQL tests/migrations, lint, typing, OpenSpec, package, and browser smoke passed. **Docker build / CI Required failed** because Trivy reports two HIGH advisories in unchanged `urllib3 2.7.0` (`CVE-2026-97687`, `CVE-2026-97689`, fixed in 2.8.0). This is a real outstanding dependency security gate, not a flaky network check. It has not been bypassed or described as green; the PR remains draft and unmerged.
+- Cloud run `37056334712`: test suites, PostgreSQL tests/migrations, lint, typing, OpenSpec, package, and browser smoke passed. **Docker build failed** because Trivy reported two HIGH advisories in unchanged `urllib3 2.7.0` (`CVE-2026-97687`, `CVE-2026-97689`, fixed in 2.8.0). **CI Required failed** because Docker build failed. This dependency security gate was not bypassed; the PR remained draft and unmerged.
 
 This operational hotfix retains the deployed dependencies byte-for-byte and adds no new dependency exposure. It corrects an incident on the existing base; it is not a dependency remediation release. The separately scoped security update remains necessary before an upstream merge/release can claim all gates are green.
 

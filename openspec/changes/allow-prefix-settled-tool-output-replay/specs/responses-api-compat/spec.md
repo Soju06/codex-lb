@@ -2,47 +2,42 @@
 
 ### Requirement: Prefix-settled suffix matches the pending tool manifest
 
-An account-neutral full-resend proof MUST accept an output-only suffix that
-settles the exact pending direct-tool-call manifest in a verified stored
-prefix. Prefix calls MUST have a direct caller and self-contained call payload;
-outputs MUST settle them in prefix order. In this mode, the suffix MUST
-contain no new calls. Each output MUST have a nonblank `call_id`, the matching
-output type, no duplicate call ID, no `id`, and only account-neutral fields.
+Account-neutral replay MUST match an output-only suffix to the exact pending-call manifest in a verified stored prefix. Missing or legacy call identity MUST fail closed.
 
 #### Scenario: Suffix settles pending calls from the stored prefix
 
 - **GIVEN** the verified stored prefix contains a supported direct tool call
-- **AND** the durable pending-tool manifest names that call ID and call type
+- **AND** the manifest binds the call's versioned identity over its type and applicable payload fields (`name`/`arguments`, `input`, `operation`, or `patch`).
+- **AND** a prefix call already settled in the stored prefix needs no direct caller
 - **WHEN** the fresh suffix contains the matching direct tool output and no
   fresh tool call
 - **THEN** account-neutral replay proof succeeds
 
 #### Scenario: Malformed prefix-settling output fails closed
 
-- **GIVEN** the verified stored prefix contains a supported direct tool call
-- **WHEN** the prefix call has a non-direct caller or malformed payload, outputs
-  settle calls out of order, or the fresh suffix contains an orphan or duplicate
-  output, a missing call ID, mismatched output type, response-owned output ID,
-  or fresh tool call
-- **THEN** account-neutral replay proof fails
+- **GIVEN** the verified prefix contains a supported pending tool call
+- **WHEN** the call is not direct or self-contained, its versioned manifest identity is missing, legacy, or mismatched, outputs are out of prefix order or wrong type, or the suffix contains a new call, orphan or duplicate output, blank `call_id`, response-owned `id`, or account-scoped field
+- **THEN** account-neutral replay proof fails closed
 
 ### Requirement: Raw response-owned output rejection survives recovery
 
-The response-owned `id` check MUST inspect the raw client body before
-projection. It MUST locate calls pending in the raw prefix using the canonical
-Responses-Lite `additional_tools` bundle and developer-message shape, and MUST
-fail closed when the raw prefix cannot be parsed, or when an output settling a
-call pending in that raw prefix carries a response-owned ID. This rejection
-MUST remain authoritative during owner-unavailable recovery; projection MUST
-NOT permit replay to another account.
+The raw guard MUST inspect unprojected input and reject unparseable prefixes or response-owned IDs on outputs settling calls in the verified prefix or manifest. Normalization MUST preserve tool-role `id` until this guard runs. After refusal, recovery MUST preserve owner/account boundaries and report `account_scoped_input`.
 
 #### Scenario: Response-owned output behind a canonical Responses-Lite prefix is rejected
 
 - **GIVEN** the verified stored prefix starts with the `additional_tools`
   bundle and its developer message and ends with the pending direct tool call
+- **AND** the durable pending-tool manifest is absent or names that call
 - **WHEN** the fresh suffix settles that call with an output carrying an `id`
 - **THEN** account-neutral replay proof fails
-- **AND** the same suffix without the `id` is accepted
+- **AND** the raw guard does not reject the same suffix without the `id`
+
+#### Scenario: Unparseable raw prefix fails closed
+
+- **GIVEN** raw prefix content cannot be parsed under the canonical contract
+- **WHEN** recovery classifies replay eligibility
+- **THEN** the raw guard refuses replay and preserves the durable owner
+
 
 #### Scenario: Fresh suffix output IDs do not count as prefix settlement
 
@@ -52,9 +47,24 @@ NOT permit replay to another account.
 - **THEN** the prefix-settling ID guard does not reject that output
   independently of the exact-manifest replay proof
 
+#### Scenario: Recorded-only output ID is rejected
+
+- **GIVEN** the raw prefix has no pending call and the durable manifest names a call
+- **WHEN** the suffix has its ID-bearing output but no preceding matching fresh call
+- **THEN** the prefix-settling ID guard rejects the output
+
 #### Scenario: Owner-unavailable recovery keeps response-owned output rejected
 
 - **GIVEN** the verified stored prefix contains a pending direct tool call
 - **AND** its settling suffix output carries a response-owned `id`
 - **WHEN** the previous response owner is unavailable
 - **THEN** no replacement account receives the replay
+
+#### Scenario: Turn-state refresh after raw rejection can reattach to the same account
+
+- **GIVEN** a full resend is rejected for account-neutral replay because its
+  settling output carries a response-owned `id`
+- **WHEN** owner forwarding fails and a released turn-state row otherwise
+  qualifies for takeover
+- **THEN** recovery can reattach with that output only if the refreshed row
+  names the same account as the current durable row

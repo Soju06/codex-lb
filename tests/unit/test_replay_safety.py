@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import cast
+
 import pytest
 
 from app.core.openai.requests import ResponsesRequest
@@ -9,6 +11,7 @@ from app.modules.proxy.continuity import (
     make_http_bridge_account_neutral_replay_key,
 )
 from app.modules.proxy.replay_safety import (
+    durable_tool_call_identity,
     project_responses_input_for_account_neutral_fresh_replay,
     responses_input_suffix_has_response_owned_prefix_settling_output_ids,
     responses_input_suffix_matches_pending_tool_calls,
@@ -734,10 +737,37 @@ def test_full_resend_suffix_accepts_outputs_for_pending_calls_in_stored_prefix()
         responses_input_suffix_matches_pending_tool_calls(
             [*stored_input, *suffix],
             stored_count=len(stored_input),
-            pending_tool_calls={"call_current": "function_call"},
+            pending_tool_calls={"call_current": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[1])))},
         )
         is True
     )
+
+def test_prefix_settlement_requires_exact_durable_call_identity() -> None:
+    call: dict[str, JsonValue] = {"type": "function_call", "call_id": "c", "name": "lookup", "arguments": "{}"}
+    output: JsonValue = {"type": "function_call_output", "call_id": "c", "output": "ok"}
+    identity = cast(str, durable_tool_call_identity(call))
+    assert responses_input_suffix_matches_pending_tool_calls([call, output], stored_count=1, pending_tool_calls={"c": identity})
+    assert not responses_input_suffix_matches_pending_tool_calls([call, output], stored_count=1, pending_tool_calls={"c": "function_call"})
+    changed = {**call, "arguments": "{\"x\":1}"}
+    assert not responses_input_suffix_matches_pending_tool_calls([changed, output], stored_count=1, pending_tool_calls={"c": identity})
+
+
+def test_settled_historical_nondirect_call_does_not_block_retained_answer() -> None:
+    items: list[JsonValue] = [
+        {"type": "function_call", "call_id": "c", "caller": {"type": "program"}},
+        {"type": "function_call_output", "call_id": "c", "output": "ok"},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "answer"}]},
+        {"role": "user", "content": "next"},
+    ]
+    assert responses_input_suffix_retains_prior_output(items, stored_count=2)
+
+
+def test_tool_role_normalization_preserves_id_evidence() -> None:
+    request = ResponsesRequest.model_validate({"model": "test", "instructions": "", "input": [
+        {"role": "tool", "tool_call_id": "c", "content": "ok", "id": "item"},
+    ]})
+    assert isinstance(request.input, list)
+    assert request.input[0] == {"type": "function_call_output", "call_id": "c", "output": "ok", "id": "item"}
 
 
 @pytest.mark.parametrize(
@@ -904,7 +934,7 @@ def test_full_resend_suffix_accepts_prefix_settling_output_status(status: str) -
         responses_input_suffix_matches_pending_tool_calls(
             [*stored_input, *suffix],
             stored_count=len(stored_input),
-            pending_tool_calls={"call_current": "apply_patch_call"},
+            pending_tool_calls={"call_current": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[1])))},
         )
         is True
     )
@@ -971,13 +1001,18 @@ def test_full_resend_raw_suffix_preserves_prefix_settling_output_id_evidence() -
         responses_input_suffix_matches_pending_tool_calls(
             projection.input_items,
             stored_count=projection.stored_prefix_count,
-            pending_tool_calls={"call_current": "function_call"},
+            pending_tool_calls={
+                "call_current": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[1])))
+            },
         )
         is True
     )
 
 
-def test_full_resend_raw_suffix_detects_prefix_settling_output_id_behind_canonical_lite_prefix() -> None:
+@pytest.mark.parametrize("pending_tool_calls", [None, {"call_current": "function_call"}])
+def test_full_resend_raw_suffix_detects_prefix_settling_output_id_behind_canonical_lite_prefix(
+    pending_tool_calls: dict[str, str] | None,
+) -> None:
     """The raw guard must recompute the canonical Responses-Lite developer slot itself."""
 
     stored_input: list[JsonValue] = [
@@ -1017,7 +1052,7 @@ def test_full_resend_raw_suffix_detects_prefix_settling_output_id_behind_canonic
         responses_input_suffix_has_response_owned_prefix_settling_output_ids(
             [*stored_input, *response_owned_suffix],
             stored_count=len(stored_input),
-            pending_tool_calls={"call_current": "function_call"},
+            pending_tool_calls=pending_tool_calls,
         )
         is True
     )
@@ -1025,7 +1060,7 @@ def test_full_resend_raw_suffix_detects_prefix_settling_output_id_behind_canonic
         responses_input_suffix_has_response_owned_prefix_settling_output_ids(
             [*stored_input, *clean_suffix],
             stored_count=len(stored_input),
-            pending_tool_calls={"call_current": "function_call"},
+            pending_tool_calls=pending_tool_calls,
         )
         is False
     )
@@ -1053,6 +1088,41 @@ def test_full_resend_raw_suffix_guard_fails_closed_on_unparseable_prefix() -> No
         )
         is True
     )
+
+
+def test_full_resend_raw_suffix_guard_rejects_recorded_only_id_without_fresh_call() -> None:
+    """Do not lose the recorded-manifest ID rejection when no fresh call is supplied."""
+
+    stored_input: list[JsonValue] = [{"role": "user", "content": "first question"}]
+    recorded_only_suffix: list[JsonValue] = [
+        {
+            "type": "function_call_output",
+            "id": "response-owned-output-id",
+            "call_id": "call_recorded",
+            "output": "result",
+        },
+    ]
+    fresh_call_suffix: list[JsonValue] = [
+        {"type": "function_call", "call_id": "call_recorded", "name": "lookup", "arguments": "{}"},
+        {
+            "type": "function_call_output",
+            "id": "response-owned-output-id",
+            "call_id": "call_recorded",
+            "output": "result",
+        },
+    ]
+    pending = {"call_recorded": "function_call"}
+
+    assert responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+        [*stored_input, *recorded_only_suffix],
+        stored_count=len(stored_input),
+        pending_tool_calls=pending,
+    ) is True
+    assert responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+        [*stored_input, *fresh_call_suffix],
+        stored_count=len(stored_input),
+        pending_tool_calls=pending,
+    ) is False
 
 
 def test_full_resend_raw_suffix_guard_fails_closed_on_pending_manifest_mismatch() -> None:
@@ -1144,6 +1214,27 @@ def test_full_resend_raw_suffix_guard_fails_closed_on_manifest_mismatch_with_fre
         )
         is False
     )
+    recorded_output: list[JsonValue] = [
+        {
+            "type": "function_call_output",
+            "id": "response-owned-output-id",
+            "call_id": "call_recorded",
+            "output": "result",
+        },
+    ]
+    assert responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+        [*stored_input, *build_suffix(response_owned=False), *recorded_output],
+        stored_count=len(stored_input),
+        pending_tool_calls={"call_recorded": "function_call"},
+    ) is True
+    recorded_output_without_id: list[JsonValue] = [
+        {"type": "function_call_output", "call_id": "call_recorded", "output": "result"},
+    ]
+    assert responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+        [*stored_input, *build_suffix(response_owned=False), *recorded_output_without_id],
+        stored_count=len(stored_input),
+        pending_tool_calls={"call_recorded": "function_call"},
+    ) is False
 
 
 def test_full_resend_tool_loop_manifest_tolerates_fresh_developer_interleave_after_historical_one() -> None:

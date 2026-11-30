@@ -455,7 +455,7 @@ class _VerifiedDurableFullResend:
             return None
         input_items = cast(list[JsonValue], payload.input)
         pending_tool_calls = durable_lookup.latest_pending_tool_calls
-        if pending_tool_calls is not None and responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+        if responses_input_suffix_has_response_owned_prefix_settling_output_ids(
             input_items,
             stored_count=stored_count,
             pending_tool_calls=pending_tool_calls,
@@ -1622,7 +1622,6 @@ class _HTTPBridgeStreamingMixin:
         def classify_durable_full_resend(
             lookup: DurableBridgeLookup,
         ) -> tuple[int | None, str | None, bool, _AccountNeutralReplayRejection | None]:
-            nonlocal durable_full_resend_retains_required_context_cache
             nonlocal durable_full_resend_raw_response_owned_rejection
             anchor_rejection = _durable_full_resend_anchor_rejection(
                 payload,
@@ -1633,14 +1632,13 @@ class _HTTPBridgeStreamingMixin:
             if anchor_rejection is not None or stored_count is None or not isinstance(payload.input, list):
                 return None, None, False, anchor_rejection or "anchor_metadata_missing"
             raw_input_items = cast(list[JsonValue], payload.input)
-            pending_tool_calls = lookup.latest_pending_tool_calls
-            if pending_tool_calls is not None and responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            if responses_input_suffix_has_response_owned_prefix_settling_output_ids(
                 raw_input_items,
                 stored_count=stored_count,
-                pending_tool_calls=pending_tool_calls,
+                pending_tool_calls=lookup.latest_pending_tool_calls,
             ):
-                durable_full_resend_retains_required_context_cache = False
                 durable_full_resend_raw_response_owned_rejection = True
+            if durable_full_resend_raw_response_owned_rejection:
                 return stored_count, lookup.latest_input_full_fingerprint, False, None
             replay_projection = project_responses_input_for_account_neutral_fresh_replay(
                 raw_input_items,
@@ -2129,6 +2127,9 @@ class _HTTPBridgeStreamingMixin:
                 return False
             if not isinstance(payload.input, list):
                 durable_full_resend_context_rejection = "input_not_itemized"
+                return False
+            if durable_full_resend_raw_response_owned_rejection:
+                durable_full_resend_context_rejection = "account_scoped_input"
                 return False
             if durable_full_resend_retains_required_context_cache is None:
                 eligibility_projection = project_responses_input_for_account_neutral_fresh_replay(
@@ -2725,11 +2726,17 @@ class _HTTPBridgeStreamingMixin:
                                 exc_info=True,
                             )
                         else:
+                            if durable_full_resend_raw_response_owned_rejection and (
+                                durable_lookup is None
+                                or durable_lookup.account_id is None
+                                or fresh_turn_state_lookup is None
+                                or fresh_turn_state_lookup.account_id != durable_lookup.account_id
+                            ):
+                                raise
                             if _http_bridge_durable_lookup_allows_turn_state_takeover(fresh_turn_state_lookup):
                                 durable_lookup = fresh_turn_state_lookup
                                 durable_full_resend_context_rejection = None
                                 durable_full_resend_retains_required_context_cache = None
-                                durable_full_resend_raw_response_owned_rejection = False
                                 durable_full_resend_fresh_payload = None
                                 durable_full_resend_is_account_neutral = None
                                 if fresh_turn_state_lookup is None:

@@ -5067,10 +5067,11 @@ def test_durable_tool_call_manifest_requires_complete_added_and_done_lifecycle()
     )
 
     record("response.output_item.done", "call_2")
-    assert http_bridge_upstream_events_module._durable_pending_tool_call_manifest(
-        state,
-        {"type": "response.completed", "response": {"output": []}},
-    ) == {"call_1": "function_call", "call_2": "function_call"}
+    manifest = http_bridge_upstream_events_module._durable_pending_tool_call_manifest(
+        state, {"type": "response.completed", "response": {"output": []}}
+    )
+    assert manifest == state.pending_tool_call_identities
+    assert manifest is not None and set(manifest) == {"call_1", "call_2"}
 
     duplicate_state = proxy_service._WebSocketRequestState(
         request_id="req-duplicate-manifest",
@@ -15384,6 +15385,14 @@ async def test_stream_via_http_bridge_preserves_only_safe_trimmable_full_resend_
                 "status": "completed",
             },
         ]
+        pending_tool_calls = {
+            "call-prefix": cast(
+                str,
+                http_bridge_upstream_events_module.durable_tool_call_identity(
+                    cast(dict[str, proxy_service.JsonValue], stored_input_items[1])
+                ),
+            )
+        }
     else:
         stored_input_items = cast(
             list[proxy_service.JsonValue],
@@ -15883,7 +15892,14 @@ def test_verified_durable_full_resend_checks_prefix_settling_output_ids_behind_c
         latest_input_item_count=len(stored_input_items),
         latest_input_full_fingerprint=proxy_service._fingerprint_input_items(stored_input_items),
         model="gpt-5.4",
-        latest_pending_tool_calls={"call-1": "function_call"},
+        latest_pending_tool_calls={
+            "call-1": cast(
+                str,
+                http_bridge_upstream_events_module.durable_tool_call_identity(
+                    cast(dict[str, proxy_service.JsonValue], stored_input_items[2])
+                ),
+            )
+        },
     )
 
     verified = http_bridge_streaming_module._verify_durable_full_resend(payload, durable_lookup)
@@ -17405,14 +17421,17 @@ async def test_stream_via_http_bridge_proves_fallback_owner_key_before_legacy_fo
         "takeover_context_matches",
         "takeover_account_id",
         "refresh_prefix",
+        "raw_response_owned_output",
     ),
     [
-        pytest.param(False, True, True, "acc-1", False, id="local-create-safe-resend"),
-        pytest.param(True, True, True, "acc-1", False, id="owner-forward-safe-resend"),
-        pytest.param(True, False, True, "acc-1", False, id="owner-forward-unsafe-resend"),
-        pytest.param(True, False, True, "acc-2", False, id="owner-forward-refreshed-account"),
-        pytest.param(True, False, False, "acc-1", False, id="owner-forward-refreshed-prefix-mismatch"),
-        pytest.param(True, True, True, "acc-1", True, id="owner-forward-refreshed-prefix-rejects-stale-cache"),
+        pytest.param(False, True, True, "acc-1", False, False, id="local-create-safe-resend"),
+        pytest.param(True, True, True, "acc-1", False, False, id="owner-forward-safe-resend"),
+        pytest.param(True, False, True, "acc-1", False, False, id="owner-forward-unsafe-resend"),
+        pytest.param(True, False, True, "acc-2", False, False, id="owner-forward-refreshed-account"),
+        pytest.param(True, False, True, "acc-2", False, True, id="owner-forward-refreshed-account-raw-output"),
+        pytest.param(True, False, True, "acc-1", False, True, id="owner-forward-same-account-raw-output"),
+        pytest.param(True, False, False, "acc-1", False, False, id="owner-forward-refreshed-prefix-mismatch"),
+        pytest.param(True, True, True, "acc-1", True, False, id="owner-forward-refreshed-prefix-rejects-stale-cache"),
     ],
 )
 async def test_stream_via_http_bridge_preserves_context_after_owner_unavailable(
@@ -17422,15 +17441,21 @@ async def test_stream_via_http_bridge_preserves_context_after_owner_unavailable(
     takeover_context_matches: bool,
     takeover_account_id: str,
     refresh_prefix: bool,
+    raw_response_owned_output: bool,
 ) -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
-    prefix_items = [{"role": "user", "content": "one"}]
+    prefix_items: list[proxy_service.JsonValue] = [{"role": "user", "content": "one"}]
+    settled_output = {"type": "function_call_output", "call_id": "call_lookup", "output": "found"}
+    if raw_response_owned_output:
+        prefix_items.append({"type": "function_call", "call_id": "call_lookup", "name": "lookup", "arguments": "{}"})
     retained_output = {
         "type": "message",
         "role": "assistant",
         "content": [{"type": "output_text", "text": "two"}],
     }
     input_items = [*prefix_items]
+    if raw_response_owned_output:
+        input_items.append({**settled_output, "id": "fc_owner_output"})
     if retains_prior_output:
         input_items.append(retained_output)
     input_items.append({"role": "user", "content": "three"})
@@ -17585,9 +17610,16 @@ async def test_stream_via_http_bridge_preserves_context_after_owner_unavailable(
         latest_response_id="resp_latest",
         latest_input_item_count=len(prefix_items),
         latest_input_full_fingerprint=proxy_service._fingerprint_input_items(payload_prefix_items),
+        latest_pending_tool_calls={"call_lookup": "function_call"} if raw_response_owned_output else None,
     )
     takeover_prefix_items: list[proxy_service.JsonValue] = [*payload_prefix_items]
-    if refresh_prefix:
+    if raw_response_owned_output:
+        assert http_bridge_streaming_module.responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            cast(list[proxy_service.JsonValue], payload.input),
+            stored_count=len(prefix_items),
+            pending_tool_calls={"call_lookup": "function_call"},
+        )
+    elif refresh_prefix:
         takeover_prefix_items.append(cast(proxy_service.JsonValue, retained_output))
     takeover_lookup = replace(
         durable_lookup,
@@ -17598,6 +17630,7 @@ async def test_stream_via_http_bridge_preserves_context_after_owner_unavailable(
         latest_input_full_fingerprint=(
             proxy_service._fingerprint_input_items(takeover_prefix_items) if takeover_context_matches else "f" * 64
         ),
+        latest_pending_tool_calls=None,
     )
     monkeypatch.setattr(
         service._durable_bridge,
@@ -17649,11 +17682,16 @@ async def test_stream_via_http_bridge_preserves_context_after_owner_unavailable(
             )
         ]
 
-    if not takeover_context_matches:
+    if not takeover_context_matches or (
+        raw_response_owned_output and takeover_account_id != durable_lookup.account_id
+    ):
         with pytest.raises(ProxyResponseError) as exc_info:
             await collect_chunks()
-        assert exc_info.value.payload["error"]["code"] == "bridge_owner_unreachable"
+        assert exc_info.value is owner_unavailable
         assert get_or_create_calls == 1
+        if raw_response_owned_output:
+            assert prepared_previous_response_ids == [None]
+            assert forwarded_payloads == [payload]
         return
 
     if refresh_prefix:
@@ -28756,9 +28794,13 @@ async def test_stream_via_http_bridge_projects_plaintext_durable_full_resend_whe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pending_tool_calls", [{"call_old": "function_call"}, None], ids=["manifest", "no-manifest"])
+@pytest.mark.parametrize("tool_role", [False, True])
 async def test_stream_via_http_bridge_raw_response_owned_rejection_blocks_owner_retirement(
     db_setup: bool,
     monkeypatch: pytest.MonkeyPatch,
+    pending_tool_calls: dict[str, str] | None,
+    tool_role: bool,
 ) -> None:
     """A raw response-owned-output refusal must not retire and retry another account."""
 
@@ -28786,13 +28828,14 @@ async def test_stream_via_http_bridge_raw_response_owned_rejection_blocks_owner_
             "instructions": "hi",
             "input": [
                 *historical_input,
-                {
+                ({"role": "tool", "tool_call_id": "call_old", "id": "fc_owner_output", "content": "old output"}
+                 if tool_role else {
                     "type": "function_call_output",
                     "id": "fc_owner_output",
                     "call_id": "call_old",
                     "output": "old output",
                     "internal_chat_message_metadata_passthrough": owner_metadata,
-                },
+                }),
                 {
                     "role": "user",
                     "content": [{"type": "input_text", "text": "next question"}],
@@ -28815,7 +28858,7 @@ async def test_stream_via_http_bridge_raw_response_owned_rejection_blocks_owner_
         latest_response_id="resp_completed_anchor",
         latest_input_item_count=len(historical_input),
         latest_input_full_fingerprint=proxy_service._fingerprint_input_items(historical_input),
-        latest_pending_tool_calls={"call_old": "function_call"},
+        latest_pending_tool_calls=pending_tool_calls,
     )
     owner_unavailable = ProxyResponseError(
         502,
@@ -28870,6 +28913,8 @@ async def test_stream_via_http_bridge_raw_response_owned_rejection_blocks_owner_
     monkeypatch.setattr(service, "_resolve_file_account_for_responses", AsyncMock(return_value=None))
     monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", AsyncMock(return_value="acc-owner"))
     monkeypatch.setattr(service, "_get_or_create_http_bridge_session", get_or_create)
+    rejected_metric = Mock()
+    monkeypatch.setattr(http_bridge_streaming_module, "_record_continuity_replay_rejected", rejected_metric)
     monkeypatch.setattr(
         service._durable_bridge,
         "retire_continuity_owner_if_unavailable",
@@ -28897,6 +28942,7 @@ async def test_stream_via_http_bridge_raw_response_owned_rejection_blocks_owner_
     assert exc_info.value is owner_unavailable
     retire.assert_not_awaited()
     assert get_or_create.await_count == 1
+    rejected_metric.assert_called_with(surface="http_bridge", reason="account_scoped_input")
 
 
 @pytest.mark.asyncio

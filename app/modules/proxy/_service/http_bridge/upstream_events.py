@@ -221,6 +221,7 @@ from app.modules.proxy.helpers import (
     _normalize_error_code,
     is_upstream_model_capacity_error,
 )
+from app.modules.proxy.replay_safety import durable_tool_call_identity
 from app.modules.proxy.tool_call_dedupe import (
     mark_duplicate_tool_call_downstream_event,
     rewrite_parallel_tool_call_text,
@@ -940,6 +941,10 @@ def _record_http_bridge_tool_call_lifecycle(
         request_state.tool_call_manifest_invalid = True
         return
     target[call_id] = item_type
+    if event_type == "response.output_item.done":
+        identity = durable_tool_call_identity(item)
+        if identity is not None:
+            request_state.pending_tool_call_identities[call_id] = identity
 
 
 def _response_completed_tool_call_types(payload: dict[str, JsonValue] | None) -> dict[str, str] | None:
@@ -979,7 +984,20 @@ def _durable_pending_tool_call_manifest(
         return None
     if terminal_calls and terminal_calls != request_state.pending_tool_call_types:
         return None
-    return dict(request_state.pending_tool_call_types)
+    response = payload.get("response") if isinstance(payload, dict) else None
+    output = response.get("output") if isinstance(response, dict) else None
+    if isinstance(output, list):
+        for item in output:
+            if isinstance(item, dict) and isinstance(item.get("call_id"), str) and item.get("call_id") in terminal_calls:
+                call_id = item.get("call_id")
+                if isinstance(call_id, str) and durable_tool_call_identity(item) != (
+                    request_state.pending_tool_call_identities.get(call_id)
+                ):
+                    return None
+    return {
+        call_id: request_state.pending_tool_call_identities.get(call_id, call_type)
+        for call_id, call_type in request_state.pending_tool_call_types.items()
+    }
 
 
 _SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE = "security_work_authorization_required"

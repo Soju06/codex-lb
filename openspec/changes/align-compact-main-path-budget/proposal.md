@@ -38,13 +38,14 @@ leases keep the existing TTL behavior, and stream leases are unchanged.
 - Automations (coupled consequence, acknowledged here): the scheduler's run
   reclaim window is `max(30, max(pinned, current budget) + 30)`
   (`automations` spec, "Scheduler is safe in multi-replica deployments"), and
-  each automation compaction runs under the same budget. With the new default
-  a claim killed without an orderly release (SIGKILL, OOM, rolling restart)
-  becomes reclaimable after 930 s instead of 210 s, and an automation
-  compaction may run for up to 900 s instead of 180 s. The reclaim formula
-  is unchanged: the current-budget extension can shrink, but the pin still
-  protects a pin-aware owner. Drain active pre-pin claims before changing
-  the budget during a rollout from those versions.
+  all account attempts share one deadline anchored to the persisted claim start.
+  Predispatch and retry delays consume this budget; settlement remains outside
+  the compact timeout. With the new default a claim killed without an orderly
+  release (SIGKILL, OOM, rolling restart) becomes reclaimable after 930 s
+  instead of 210 s. The reclaim formula is unchanged: the current-budget
+  extension can shrink, but the pin still protects a pin-aware owner. Drain
+  active pre-pin claims before changing the budget during a rollout from those
+  versions.
 - Admission control: ordinary noncompact `response_create` leases become
   reclaimable once the 900 s lease TTL elapses, with no stream grace; the next
   selection or acquisition reclaims them. The +60 s stream grace applies to

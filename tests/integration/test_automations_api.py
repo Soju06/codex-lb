@@ -607,7 +607,8 @@ async def test_automations_run_now_times_out_hung_compact_ping(async_client, mon
     compact_call_started = asyncio.Event()
     compact_call_cancelled = asyncio.Event()
 
-    monkeypatch.setenv("CODEX_LB_COMPACT_REQUEST_BUDGET_SECONDS", "0.01")
+    # Leave room for claim setup so this exercises cancellation of an in-flight request.
+    monkeypatch.setenv("CODEX_LB_COMPACT_REQUEST_BUDGET_SECONDS", "0.5")
     get_settings.cache_clear()
 
     async def _hung_compact(*_args, **_kwargs):
@@ -3648,6 +3649,61 @@ async def test_automations_scheduler_skips_ineligible_snapshot_accounts_without_
 
 
 @pytest.mark.asyncio
+async def test_scheduler_retry_uses_claim_wide_deadline(db_setup, monkeypatch):
+    del db_setup
+    accounts = await _create_accounts("auto-deadline-a", "auto-deadline-b")
+    now = utcnow()
+    due_slot = now.replace(second=0, microsecond=0)
+    calls = []
+    second_completed = False
+    elapsed = 0.0
+    monkeypatch.setattr("app.modules.automations.service.time", SimpleNamespace(monotonic=lambda: elapsed))
+
+    async def fake_compact(*_args, **kwargs):
+        nonlocal elapsed, second_completed
+        calls.append(kwargs["account_id"])
+        if len(calls) == 1:
+            elapsed += 0.25
+            raise ProxyResponseError(429, openai_error("usage_limit_reached", "limit"))
+        try:
+            await asyncio.sleep(0.3)
+        except asyncio.CancelledError:
+            elapsed += 0.125
+            raise
+        second_completed = True
+        return SimpleNamespace()
+
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", fake_compact)
+    async with SessionLocal() as session:
+        repository = AutomationsRepository(session)
+        service = AutomationsService(repository, AccountsRepository(session))
+        job = await repository.create_job(
+            name="Claim deadline",
+            enabled=True,
+            include_paused_accounts=False,
+            schedule_type="daily",
+            schedule_time=due_slot.strftime("%H:%M"),
+            schedule_timezone="UTC",
+            schedule_days=["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+            schedule_threshold_minutes=0,
+            model="gpt-5.3-codex",
+            reasoning_effort=None,
+            prompt="ping",
+            account_ids=[account.id for account in accounts],
+        )
+        await _set_job_updated_at(job.id, due_slot)
+        executed = await service.run_due_jobs(
+            now_utc=now, dashboard_settings=DashboardSettings(compact_request_budget_seconds=0.375)
+        )
+        runs = await repository.list_runs_for_cycle_key(cycle_key=_scheduled_cycle_key(job.id, due_slot))
+
+    assert executed == 2
+    assert calls == [account.chatgpt_account_id for account in accounts]
+    assert not second_completed
+    assert [run.status for run in runs] == ["failed", "failed"]
+
+
+@pytest.mark.asyncio
 async def test_automations_scheduler_fails_over_for_retryable_forced_cycle_slot_failure(
     async_client,
     monkeypatch,
@@ -6026,6 +6082,7 @@ async def test_automations_scheduler_keeps_pinned_owner_window_across_raise_and_
     due_slot = datetime(2026, 9, 9, 1, 0, 0)
     compact_calls: list[str | None] = []
     compact_timeouts: list[float] = []
+    monkeypatch.setattr("app.modules.automations.service.time", SimpleNamespace(monotonic=lambda: 0.0))
 
     async def _fake_compact(*_args, **kwargs):
         compact_calls.append(kwargs.get("account_id"))

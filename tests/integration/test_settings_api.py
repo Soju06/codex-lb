@@ -2218,6 +2218,27 @@ async def test_compact_inherited_budget_uses_dashboard_lease_above_startup(async
     assert initial.status_code == 200
     assert initial.json()["compactRequestBudgetSeconds"] == 600
     assert initial.json()["compactRequestBudgetInheritedSeconds"] == 600
+    initial_provenance = initial.json()["provenance"]["compact_request_budget_seconds"]
+    assert initial_provenance == {
+        "source": "default",
+        "envValue": 900,
+        "default": 900,
+    }
+
+    override = await async_client.put("/api/settings", json={"compactRequestBudgetSeconds": 500})
+    assert override.status_code == 200
+    assert override.json()["compactRequestBudgetSeconds"] == 500
+    assert override.json()["compactRequestBudgetInheritedSeconds"] == 600
+    assert override.json()["provenance"]["compact_request_budget_seconds"] == {
+        "source": "dashboard",
+        "envValue": 900,
+        "default": 900,
+    }
+    cleared = await async_client.put("/api/settings", json={"compactRequestBudgetSeconds": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["compactRequestBudgetSeconds"] == 600
+    assert cleared.json()["compactRequestBudgetInheritedSeconds"] == 600
+    assert cleared.json()["provenance"]["compact_request_budget_seconds"] == initial_provenance
 
     configured = await async_client.put(
         "/api/settings",

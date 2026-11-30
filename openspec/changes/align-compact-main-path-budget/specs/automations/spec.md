@@ -2,7 +2,7 @@
 
 ### Requirement: Scheduler is safe in multi-replica deployments
 
-Pin-aware replicas MUST execute each due schedule slot `(job_id, scheduled_for)` at most once while its owner may still be running. Each claim and reclaim MUST store its compact timeout in `automation_runs.claim_budget_seconds`. The owner's compact timeout MUST NOT exceed that pin. A claim MUST NOT be reclaimed until its age exceeds the larger of its pin (if present) and the current budget, plus 30 seconds. A rollout from pre-pin replicas MUST drain their active claims before changing the budget.
+Replicas implementing the shared claim deadline MUST execute each due schedule slot `(job_id, scheduled_for)` at most once while its owner may still be sending a compact request. Each claim and reclaim MUST store its compact budget in `automation_runs.claim_budget_seconds`. All account attempts share one execution deadline at the persisted claim start plus that pin; predispatch and retry delays consume the same budget, and no compact request may be dispatched after the deadline. A claim MUST NOT be reclaimed until its age exceeds the larger of its pin (if present) and the current budget, plus 30 seconds. The no-overlap guarantee begins after active claims from older replicas that granted a full budget per attempt have drained. A rollout from pre-pin replicas MUST also drain their active claims before changing the budget.
 
 #### Scenario: Two replicas contend for the same due job
 
@@ -25,8 +25,8 @@ Pin-aware replicas MUST execute each due schedule slot `(job_id, scheduled_for)`
 
 #### Scenario: Budget raised and lowered again preserves a pin-aware owner's reclaim floor
 
-- **GIVEN** a running claim pinned at 60 seconds by a pin-aware replica, which executes the compact request under 60 seconds
-- **WHEN** the dashboard budget is raised to 600 seconds and then lowered to 60 seconds again, and another pin-aware replica evaluates the slot 80 seconds after the claim
+- **GIVEN** a running claim pinned at 60 seconds by a replica enforcing the shared deadline
+- **WHEN** the dashboard budget is raised to 600 seconds and then lowered to 60 seconds again, and another replica evaluates the slot 80 seconds after the claim
 - **THEN** the claim is not reclaimed, because the owner may still be running within its pinned 60 seconds plus grace
 - **AND** the same replica reclaims it once it has been held longer than 90 seconds, re-pinning the row to the budget in effect at that moment
 

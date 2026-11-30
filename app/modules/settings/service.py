@@ -541,9 +541,17 @@ _RETENTION_DISABLED_DAYS = 0
 
 def _resolve_environment_inheritable(row: DashboardSettings, name: str) -> InheritableValue[Any]:
     default = Settings.model_fields[name].default
+    startup = get_settings()
+    # Startup may derive the compact budget from the lease TTL. That value is not an env input.
+    if (
+        name == "compact_request_budget_seconds"
+        and isinstance(startup, Settings)
+        and name not in startup.model_fields_set
+    ):
+        return resolve_inheritable(row.compact_request_budget_seconds, default, default)
     # ``Settings`` always carries every field; startup-settings fakes in tests
     # may carry only the fields they exercise, so fall back to the code default.
-    return resolve_inheritable(getattr(row, name), getattr(get_settings(), name, default), default)
+    return resolve_inheritable(getattr(row, name), getattr(startup, name, default), default)
 
 
 def _resolve_environment_toggle(row: DashboardSettings, name: str) -> InheritableValue[bool]:

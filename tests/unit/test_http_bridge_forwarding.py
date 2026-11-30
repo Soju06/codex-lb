@@ -12,9 +12,10 @@ from aiohttp.client_reqrep import ConnectionKey
 
 from app.core.clients.proxy import ProxyResponseError
 from app.core.config.settings import get_settings
-from app.core.errors import TransportRetryExhaustedSse
+from app.core.errors import TransportRetryExhaustedSse, response_failed_event
 from app.core.openai.requests import ResponsesRequest
-from app.core.utils.sse import split_sse_lines
+from app.core.types import JsonObject, JsonValue
+from app.core.utils.sse import format_sse_event, split_sse_lines
 from app.modules.api_keys.service import ApiKeyUsageReservationData
 from app.modules.proxy.http_bridge_forwarding import (
     HTTP_BRIDGE_AFFINITY_KEY_HEADER,
@@ -1075,7 +1076,7 @@ def test_owner_forward_receive_timeout_allows_bridge_budget_beyond_proxy_budget(
 async def test_owner_forward_framed_retry_carrier_and_legacy(
     monkeypatch: pytest.MonkeyPatch, framed: bool, decode_fault: str | None
 ) -> None:
-    block = 'retry: 1000\nevent: response.failed\ndata: {"type":"response.failed","text":"héllo"}\n\n'
+    block = "retry: 1000\n" + format_sse_event(response_failed_event("stream_incomplete", "héllo", created_at=0))
     wire = encode_owner_relay_frame(TransportRetryExhaustedSse(block)) if framed else block
     captured: dict[str, object] = {}
 
@@ -1184,6 +1185,36 @@ def test_owner_relay_retry_exhaustion_requires_failure_metadata(
 ) -> None:
     with pytest.raises(ValueError, match="Invalid owner relay frame"):
         _validate_relay_retry_exhaustion(event_type, {"type": payload_type} if payload_type is not None else None)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        [],
+        {},
+        {"error": []},
+        {"error": {"message": "Upstream error"}},
+        {"error": {"code": [], "message": "Upstream error"}},
+        {"error": {"code": "invalid_request_error", "message": "Upstream error"}},
+        {"error": {"code": "stream_incomplete"}},
+        {"error": {"code": "stream_incomplete", "message": 42}},
+        {"error": {"code": "stream_incomplete", "message": ""}},
+    ],
+)
+def test_owner_relay_retry_exhaustion_requires_transport_error(response: JsonValue) -> None:
+    payload: JsonObject = {"type": "response.failed", "response": response}
+    with pytest.raises(ValueError, match="Invalid owner relay frame"):
+        _validate_relay_retry_exhaustion("response.failed", payload)
+
+
+@pytest.mark.parametrize("message", ["Upstream disconnected", " "])
+def test_owner_relay_retry_exhaustion_accepts_producer_message(message: str) -> None:
+    payload: JsonObject = {
+        "type": "response.failed",
+        "response": {"error": {"code": "stream_incomplete", "message": message}},
+    }
+    _validate_relay_retry_exhaustion("response.failed", payload)
 
 
 def test_owner_relay_ordinary_terminal_stays_plain() -> None:

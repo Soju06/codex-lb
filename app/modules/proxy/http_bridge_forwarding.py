@@ -15,7 +15,13 @@ from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import get_settings
 from app.core.crypto import get_or_create_key
-from app.core.errors import OpenAIErrorEnvelope, TransportRetryExhaustedSse, openai_error, response_failed_event
+from app.core.errors import (
+    SYNTHETIC_TRANSPORT_FAILURE_CODES,
+    OpenAIErrorEnvelope,
+    TransportRetryExhaustedSse,
+    openai_error,
+    response_failed_event,
+)
 from app.core.openai.requests import ResponsesRequest, extract_input_file_ids
 from app.core.types import JsonObject
 from app.core.utils.json_guards import is_json_mapping
@@ -153,6 +159,15 @@ def encode_owner_relay_frame(block: str) -> str:
 
 def _validate_relay_retry_exhaustion(event_type: str | None, payload: JsonObject | None) -> None:
     if event_type != "response.failed" or payload is None or payload.get("type") != event_type:
+        raise ValueError("Invalid owner relay frame")
+    response = payload.get("response")
+    error = response.get("error") if is_json_mapping(response) else None
+    if not is_json_mapping(error):
+        raise ValueError("Invalid owner relay frame")
+    code, message = error.get("code"), error.get("message")
+    if not isinstance(code, str) or code not in SYNTHETIC_TRANSPORT_FAILURE_CODES:
+        raise ValueError("Invalid owner relay frame")
+    if not isinstance(message, str) or not message:
         raise ValueError("Invalid owner relay frame")
 
 

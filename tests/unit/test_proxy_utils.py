@@ -4819,6 +4819,64 @@ async def test_core_inline_input_image_urls_converts_top_level_input_image(monke
 
 
 @pytest.mark.asyncio
+async def test_bridge_failure_fallback_closes_retry_stream(monkeypatch):
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    settings = _make_proxy_settings()
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        proxy_service,
+        "_http_bridge_runtime_config",
+        lambda _dashboard_settings, _app_settings: proxy_service._HTTPBridgeRuntimeConfig(
+            enabled=True,
+            idle_ttl_seconds=30.0,
+            codex_idle_ttl_seconds=30.0,
+            max_sessions=8,
+            queue_limit=16,
+            prompt_cache_idle_ttl_seconds=30.0,
+            gateway_safe_mode=False,
+        ),
+    )
+    monkeypatch.setattr(http_bridge_streaming_module, "upstream_websocket_transport_recently_failed", lambda: False)
+    monkeypatch.setattr(service, "_resolve_file_account_for_responses", AsyncMock(return_value=None))
+    closed = False
+
+    async def failed_bridge(*args, **kwargs):
+        error = proxy_module.ProxyResponseError(502, openai_error("upstream_unavailable", "unavailable"))
+        setattr(error, http_bridge_streaming_module._HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, True)
+        setattr(error, http_bridge_streaming_module._HTTP_BRIDGE_COOLDOWN_SUPPRESSION_ATTR, True)
+        raise error
+        yield
+
+    async def retry(*args, **kwargs):
+        nonlocal closed
+        assert kwargs["upstream_stream_transport_override"] == "http"
+        try:
+            yield "data: retry\n\n"
+            yield "data: later\n\n"
+        finally:
+            closed = True
+
+    monkeypatch.setattr(service, "_stream_via_http_bridge", failed_bridge)
+    monkeypatch.setattr(service, "_stream_with_retry", retry)
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.5", "instructions": "hi", "input": "hello"})
+    stream = service._stream_http_bridge_or_retry(
+        payload,
+        {},
+        codex_session_affinity=False,
+        propagate_http_errors=False,
+        openai_cache_affinity=False,
+        api_key=None,
+        api_key_reservation=None,
+        suppress_text_done_events=False,
+    )
+    assert await anext(stream) == "data: retry\n\n"
+    assert not closed
+    await stream.aclose()
+    assert closed
+
+
+@pytest.mark.asyncio
 async def test_stream_http_bridge_or_retry_bypasses_bridge_for_input_image(monkeypatch):
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))

@@ -1259,8 +1259,8 @@ class _HTTPBridgeStreamingMixin:
             "stream_responses http bridge upstream unavailable; retrying over http upstream transport request_id=%s",
             request_id,
         )
-        stream_with_retry = cast(Callable[..., AsyncIterator[str]], self._stream_with_retry)
-        async for line in stream_with_retry(
+        stream_with_retry = cast(Callable[..., AsyncGenerator[str, None]], self._stream_with_retry)
+        retry_stream = stream_with_retry(
             payload,
             headers,
             codex_session_affinity=codex_session_affinity,
@@ -1275,8 +1275,10 @@ class _HTTPBridgeStreamingMixin:
             upstream_stream_transport_override="http",
             client_ip=client_ip,
             enforce_openai_sdk_contract=enforce_openai_sdk_contract,
-        ):
-            yield line
+        )
+        async with aclosing(retry_stream):
+            async for line in retry_stream:
+                yield line
 
     async def _stream_via_http_bridge_impl(
         self: Any,

@@ -164,3 +164,26 @@ async def test_review_records_endpoint_survives_archive_publication(async_client
     assert response.status_code == 200
     assert response.json()["total"] == 1
     assert response.json()["records"][0]["requestId"] == "sealed-during-lookup"
+
+
+@pytest.mark.asyncio
+async def test_review_records_reconciles_recreated_gzip_after_discovery(async_client, monkeypatch, tmp_path):
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    source.write_bytes(gzip.compress(b'{"request_id":"shared","extra":{"marker":"original"}}\n'))
+    assert conversation_archive.seal_gzip_archive(source)
+    source.write_bytes(gzip.compress(b'{"request_id":"shared","extra":{"marker":"original"}}\n'))
+    monkeypatch.setattr(conversation_archive_service, "get_settings", lambda: _ArchiveEnvironment(tmp_path))
+    select = conversation_archive_service._archive_paths_for_lookup
+
+    def select_then_publish(**kwargs):
+        paths = select(**kwargs)
+        assert conversation_archive.seal_gzip_archive(source)
+        source.write_bytes(gzip.compress(b'{"request_id":"shared","extra":{"marker":"late"}}\n'))
+        return paths
+
+    monkeypatch.setattr(conversation_archive_service, "_archive_paths_for_lookup", select_then_publish)
+    response = await async_client.get("/api/conversation-archive/records", params={"requestId": "shared"})
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 2
+    assert [record["extra"]["marker"] for record in response.json()["records"]] == ["original", "late"]

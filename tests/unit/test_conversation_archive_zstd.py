@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
@@ -432,6 +433,91 @@ def test_sealer_reconsiders_a_replaced_unreadable_gzip(tmp_path: Path) -> None:
     replacement.replace(source)
     assert conversation_archive.seal_closed_archive_hours(tmp_path, active_stem="2026-04-29T11") == 1
     assert _zstd_bytes(tmp_path / "2026-04-29T10.jsonl.zst") == recovered
+
+
+def test_append_recovers_recreated_corrupt_gzip_and_caches_own_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    monkeypatch.setattr(conversation_archive, "_schedule_seal_of_closed_hours", lambda _path: None)
+    checks: list[Path] = []
+    readable = conversation_archive._gzip_archive_is_readable
+
+    def count_checks(path: Path) -> bool:
+        checks.append(path)
+        return readable(path)
+
+    monkeypatch.setattr(conversation_archive, "_gzip_archive_is_readable", count_checks)
+    _write_gzip_members(source, ["original"])
+    conversation_archive._append_record(source, {"request_id": "first"})
+    conversation_archive._append_record(source, {"request_id": "second"})
+    assert checks == [source]
+    assert conversation_archive.seal_gzip_archive(source)
+
+    recovered = _write_gzip_members(source, ["recreated"])
+    with source.open("ab") as fh:
+        fh.write(b"\x1f\x8b\x08truncated-member")
+    conversation_archive._append_record(source, {"request_id": "after-recovery"})
+    assert checks == [source, source]
+    assert gzip.decompress(source.read_bytes()) == recovered + b'{"request_id":"after-recovery"}\n'
+    assert list(tmp_path.glob("*.corrupt-*"))
+
+
+def test_append_during_seal_arms_scheduler_retry_without_rollover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    original = _write_gzip_members(source, ["original"])
+    _age(source, 3600)
+    active = tmp_path / "2026-04-29T11.jsonl.gz"
+    retries: list[tuple[float, Callable[[], None]]] = []
+    digest = conversation_archive._zstd_content_digest
+    late: list[bytes] = []
+
+    def append_during_encoding(path: Path) -> str:
+        late.append(_write_gzip_members(source, ["late"]))
+        monkeypatch.setattr(conversation_archive, "_zstd_content_digest", digest)
+        return digest(path)
+
+    class ImmediateThread:
+        def __init__(self, *, target: Callable[[], None], **_kwargs: object) -> None:
+            self.target = target
+
+        def start(self) -> None:
+            self.target()
+
+    class CapturedTimer:
+        def __init__(self, delay: float, callback: Callable[[], None]) -> None:
+            self.delay = delay
+            self.callback = callback
+            self.daemon = False
+
+        def start(self) -> None:
+            retries.append((self.delay, self.callback))
+
+    monkeypatch.setattr(conversation_archive.threading, "Thread", ImmediateThread)
+    monkeypatch.setattr(conversation_archive.threading, "Timer", CapturedTimer)
+    monkeypatch.setattr(conversation_archive, "_SEALED_UP_TO", {})
+    monkeypatch.setattr(conversation_archive, "_PENDING_SEAL_RETRIES", set())
+    monkeypatch.setattr(conversation_archive, "_SEAL_QUIET_SECONDS", 300.0)
+    monkeypatch.setattr(conversation_archive, "_zstd_content_digest", append_during_encoding)
+
+    conversation_archive._schedule_seal_of_closed_hours(active)
+    assert len(retries) == 1 and retries[0][0] > 0
+    assert source.exists()
+    _age(source, 3600)
+    retries[0][1]()
+    assert not source.exists()
+    assert _zstd_bytes(tmp_path / "2026-04-29T10.jsonl.zst") == original + late[0]
+
+
+def test_unchanged_corrupt_gzip_does_not_schedule_retry(tmp_path: Path) -> None:
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    source.write_bytes(b"\x1f\x8b\x08truncated-member")
+    _age(source, 3600)
+    assert conversation_archive._seal_pass(tmp_path, active_stem="2026-04-29T11", quiet_seconds=300) == (0, None)
+    assert conversation_archive._seal_pass(tmp_path, active_stem="2026-04-29T11", quiet_seconds=300) == (0, None)
+    conversation_archive._UNSEALABLE.pop(source)
 
 
 def test_review_truncated_zstd_keeps_both_files(tmp_path: Path) -> None:

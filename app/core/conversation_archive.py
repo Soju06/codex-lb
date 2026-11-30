@@ -19,7 +19,7 @@ from collections.abc import Generator, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import IO, Any, Final
 
 import zstandard
 
@@ -61,7 +61,7 @@ _BACKPRESSURE_WARNING_INTERVAL_SECONDS = 60.0
 _BACKPRESSURE_LAST_WARNING_AT = -_BACKPRESSURE_WARNING_INTERVAL_SECONDS
 _BACKPRESSURE_SUPPRESSED_WARNINGS = 0
 _BACKPRESSURE_WARNING_LOCK = threading.Lock()
-_RECOVERY_CHECKED_PATHS: set[Path] = set()
+_RECOVERY_CHECKED_PATHS: dict[Path, tuple[int, int, int, int]] = {}
 _DISK_PRESSURE_PAUSE_SECONDS = 60.0
 _DISK_PRESSURE_WARNING_INTERVAL_SECONDS = 300.0
 _DISK_PRESSURE_PAUSED_UNTIL = 0.0
@@ -389,8 +389,9 @@ def _append_records(items: Sequence[tuple[Path, Mapping[str, Any], int]]) -> Non
                         _write_gzip_jsonl_record(path, records[0])
                     else:
                         _write_gzip_jsonl_records(path, records)
+                    _RECOVERY_CHECKED_PATHS[path.resolve()] = _file_signature(path)
             except Exception as exc:
-                _RECOVERY_CHECKED_PATHS.discard(path.resolve())
+                _RECOVERY_CHECKED_PATHS.pop(path.resolve(), None)
                 if _is_disk_pressure_error(exc):
                     _pause_archive_for_disk_pressure(path, exc)
                     return
@@ -561,13 +562,16 @@ def _is_disk_pressure_error(exc: BaseException) -> bool:
 
 def _recover_corrupt_gzip_archive(path: Path) -> None:
     resolved_path = path.resolve()
-    if resolved_path in _RECOVERY_CHECKED_PATHS:
+    try:
+        signature = _file_signature(path)
+    except FileNotFoundError:
         return
-
-    if not path.exists() or path.stat().st_size == 0:
+    if _RECOVERY_CHECKED_PATHS.get(resolved_path) == signature:
+        return
+    if signature[2] == 0:
         return
     if _gzip_archive_is_readable(path):
-        _RECOVERY_CHECKED_PATHS.add(resolved_path)
+        _RECOVERY_CHECKED_PATHS[resolved_path] = signature
         return
 
     timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -587,7 +591,7 @@ def _recover_corrupt_gzip_archive(path: Path) -> None:
                 recovered_count += 1
         path.replace(backup)
         recovered.replace(path)
-        _RECOVERY_CHECKED_PATHS.add(resolved_path)
+        _RECOVERY_CHECKED_PATHS[resolved_path] = _file_signature(path)
         logger.warning(
             "Recovered readable conversation archive prefix from corrupt gzip file",
             extra={
@@ -693,8 +697,11 @@ def _seal_pass(directory: Path, *, active_stem: str, quiet_seconds: float) -> tu
             remaining = quiet_seconds - idle
             retry_in = remaining if retry_in is None else min(retry_in, remaining)
             continue
-        if seal_gzip_archive(path):
+        did_seal, changed_delay = _seal_gzip_archive_locked(path, quiet_seconds=quiet_seconds)
+        if did_seal:
             sealed += 1
+        if changed_delay is not None:
+            retry_in = changed_delay if retry_in is None else min(retry_in, changed_delay)
     return sealed, retry_in
 
 
@@ -748,23 +755,36 @@ def _read_exact(reader: Any, size: int) -> bytes:
     return b"".join(parts)
 
 
-def _complete_zstd_chunks(path: Path) -> Generator[bytes]:
+def _complete_zstd_stream_chunks(raw: IO[bytes]) -> Generator[bytes]:
     # Small compressed chunks bound the output allocation even for RLE blocks.
     dctx = zstandard.ZstdDecompressor()
     decoder = dctx.decompressobj()
     complete = False
-    with path.open("rb") as raw:
-        while compressed := raw.read(1024):
-            while compressed:
-                if complete:
-                    decoder = dctx.decompressobj()
-                output = decoder.decompress(compressed)
-                complete = decoder.eof
-                compressed = decoder.unused_data
-                if output:
-                    yield output
+    while compressed := raw.read(1024):
+        while compressed:
+            if complete:
+                decoder = dctx.decompressobj()
+            output = decoder.decompress(compressed)
+            complete = decoder.eof
+            compressed = decoder.unused_data
+            if output:
+                yield output
     if not complete:
         raise zstandard.ZstdError("Incomplete zstd frame")
+
+
+def _complete_zstd_chunks(path: Path) -> Generator[bytes]:
+    with path.open("rb") as raw:
+        yield from _complete_zstd_stream_chunks(raw)
+
+
+def zstd_stream_is_prefix_of_gzip(gz: gzip.GzipFile, raw: IO[bytes]) -> bool:
+    """Compare open streams without closing them, validating all zstd frames."""
+    matches = True
+    for expected in _complete_zstd_stream_chunks(raw):
+        if matches and _read_exact(gz, len(expected)) != expected:
+            matches = False
+    return matches
 
 
 def zstd_is_prefix_of_gzip(gzip_path: Path, zstd_path: Path) -> bool:
@@ -776,27 +796,28 @@ def zstd_is_prefix_of_gzip(gzip_path: Path, zstd_path: Path) -> bool:
     must be kept as well). Raises ``zstandard.ZstdError`` / gzip errors when a
     file is unreadable; callers then keep both files.
     """
-    matches = True
-    with gzip.open(gzip_path, "rb") as gz:
-        for expected in _complete_zstd_chunks(zstd_path):
-            if matches and _read_exact(gz, len(expected)) != expected:
-                matches = False
-    return matches
+    with gzip.open(gzip_path, "rb") as gz, zstd_path.open("rb") as raw:
+        return zstd_stream_is_prefix_of_gzip(gz, raw)
 
 
 def seal_gzip_archive(path: Path) -> bool:
     """Seal one hour, excluding other sealers in the same archive directory."""
+    sealed, _retry_in = _seal_gzip_archive_locked(path, quiet_seconds=0)
+    return sealed
+
+
+def _seal_gzip_archive_locked(path: Path, *, quiet_seconds: float) -> tuple[bool, float | None]:
     try:
         with _archive_file_lock(path.parent / _SEAL_LOCK_NAME):
-            return _seal_gzip_archive(path)
+            return _seal_gzip_archive(path, quiet_seconds=quiet_seconds)
     except FileNotFoundError:
-        return False
+        return False, None
     except OSError:
         logger.warning("Failed to seal conversation archive file", extra={"archive_file": str(path)}, exc_info=True)
-        return False
+        return False, None
 
 
-def _seal_gzip_archive(path: Path) -> bool:
+def _seal_gzip_archive(path: Path, *, quiet_seconds: float) -> tuple[bool, float | None]:
     target = _zstd_path(path)
     staging_prefix = f".{target.name}.seal-"
     partial: Path | None = None
@@ -805,7 +826,7 @@ def _seal_gzip_archive(path: Path) -> bool:
     try:
         with _archive_file_lock(write_lock):
             if _recover_published_gzip(path, target):
-                return True
+                return True, None
             source_signature = _file_signature(path)
         # Only the process holding the sealer lock can own a staging file here.
         for abandoned in path.parent.glob(f"{staging_prefix}*.partial"):
@@ -820,7 +841,7 @@ def _seal_gzip_archive(path: Path) -> bool:
                     "Cannot reconcile conversation archive gzip with existing zstd; keeping both",
                     extra={"archive_file": str(path)},
                 )
-                return False
+                return False, None
             target_signature = _file_signature(target)
         source_digest = hashlib.sha256()
         params = zstandard.ZstdCompressionParameters.from_level(
@@ -850,16 +871,19 @@ def _seal_gzip_archive(path: Path) -> bool:
             logger.warning(
                 "Sealed conversation archive failed verification; keeping gzip file", extra={"archive_file": str(path)}
             )
-            return False
+            return False, None
         with _archive_file_lock(write_lock):
-            unchanged = _file_signature(path) == source_signature and (
+            current_signature = _file_signature(path)
+            unchanged = current_signature == source_signature and (
                 _file_signature(target) == target_signature if target_signature is not None else not target.exists()
             )
             if not unchanged:
                 logger.info(
                     "Conversation archive changed while sealing; keeping gzip file", extra={"archive_file": str(path)}
                 )
-                return False
+                if current_signature != source_signature:
+                    return False, max(0.0, quiet_seconds - (time.time() - current_signature[3] / 1_000_000_000))
+                return False, None
             if keep_target_content:
                 # If the process exits after replace but before unlink, do not merge the same gzip again.
                 _publish_marker(path).write_text(
@@ -869,7 +893,7 @@ def _seal_gzip_archive(path: Path) -> bool:
             path.unlink()
             if keep_target_content:
                 _publish_marker(path).unlink()
-        return True
+        return True, None
     except (EOFError, gzip.BadGzipFile, zlib.error, zstandard.ZstdError):
         if source_signature is not None:
             _UNSEALABLE[path] = source_signature
@@ -881,7 +905,7 @@ def _seal_gzip_archive(path: Path) -> bool:
     finally:
         if partial is not None:
             partial.unlink(missing_ok=True)
-    return False
+    return False, None
 
 
 def _zstd_content_digest(path: Path) -> str:

@@ -15,7 +15,7 @@ from typing import IO, Any
 import zstandard
 
 from app.core.config.settings import get_settings
-from app.core.conversation_archive import archive_append_lock, gzip_is_published, zstd_is_prefix_of_gzip
+from app.core.conversation_archive import archive_append_lock, gzip_is_published, zstd_stream_is_prefix_of_gzip
 
 _JSONL_SUFFIX = ".jsonl"
 _GZIP_JSONL_SUFFIX = ".jsonl.gz"
@@ -54,7 +54,7 @@ def read_archive_records(
     total = 0
     end = offset + limit
 
-    for path, record in _iter_lookup_records(paths):
+    for path, record in _iter_lookup_records(paths, explicit=filename is not None):
         if not _record_matches(
             record,
             direction=direction,
@@ -84,12 +84,10 @@ def _archive_paths_for_lookup(
         return [_resolve_archive_file(filename)]
     directory = _archive_dir()
     if requested_at is None:
-        return _one_archive_per_hour(list(_iter_archive_paths(directory)))
+        return list(_iter_archive_paths(directory))
 
     if request_id is not None:
-        return _one_archive_per_hour(
-            sorted(path for path in _iter_archive_paths(directory) if path.exists() and path.is_file())
-        )
+        return sorted(path for path in _iter_archive_paths(directory) if path.exists() and path.is_file())
 
     requested_at_utc = requested_at.astimezone(UTC)
     hourly_stems = [(requested_at_utc + timedelta(hours=delta)).strftime("%Y-%m-%dT%H") for delta in (-1, 0, 1)]
@@ -103,27 +101,7 @@ def _archive_paths_for_lookup(
         candidates.extend(directory / f"{stem}{suffix}" for suffix in _ARCHIVE_SUFFIXES)
     for stem in daily_stems:
         candidates.extend(directory / f"{stem}{suffix}" for suffix in _ARCHIVE_SUFFIXES)
-    return _one_archive_per_hour([path for path in candidates if path.exists() and path.is_file()])
-
-
-def _one_archive_per_hour(paths: list[Path]) -> list[Path]:
-    """Prefer the complete file when a format switch leaves two copies of the same records."""
-    present = set(paths)
-    superseded: set[Path] = set()
-    for path in paths:
-        if not path.name.endswith(_ZSTD_JSONL_SUFFIX):
-            continue
-        gzip_path = path.with_name(path.name.removesuffix(_ZSTD_JSONL_SUFFIX) + _GZIP_JSONL_SUFFIX)
-        if gzip_path not in present:
-            continue
-        try:
-            if gzip_is_published(gzip_path, path):
-                superseded.add(gzip_path)
-            elif zstd_is_prefix_of_gzip(gzip_path, path):
-                superseded.add(path)
-        except (OSError, EOFError, gzip.BadGzipFile, zlib.error, zstandard.ZstdError):
-            continue
-    return [path for path in paths if path not in superseded]
+    return [path for path in candidates if path.exists() and path.is_file()]
 
 
 def _archive_dir() -> Path:
@@ -153,33 +131,88 @@ def _archive_order(path: Path) -> tuple[str, int]:
     return path.name, 0
 
 
-def _iter_lookup_records(paths: list[Path]) -> Iterator[tuple[Path, dict[str, Any]]]:
+def _iter_lookup_records(paths: list[Path], *, explicit: bool = False) -> Iterator[tuple[Path, dict[str, Any]]]:
     for stem, group in groupby(sorted(paths, key=_archive_order), key=lambda path: _archive_order(path)[0]):
+        candidates = list(group)
+        gz = candidates[0].with_name(stem + _GZIP_JSONL_SUFFIX)
+        zs = candidates[0].with_name(stem + _ZSTD_JSONL_SUFFIX)
         with ExitStack() as stack:
-            candidates = list(group)
-            gz = candidates[0].with_name(stem + _GZIP_JSONL_SUFFIX)
-            zs = candidates[0].with_name(stem + _ZSTD_JSONL_SUFFIX)
-            if gz in candidates and zs in candidates:
-                # Keep selection and opens together, but do not hold the lock during reads.
-                with archive_append_lock(gz.parent):
-                    if not gz.exists() or gzip_is_published(gz, zs):
-                        candidates.remove(gz)
-                    opened = [(path, stack.enter_context(_open_text(path))) for path in candidates]
-            else:
-                opened = []
-                for path in candidates:
+            if explicit:
+                path = candidates[0]
+                try:
+                    fh = stack.enter_context(_open_text(path))
+                except FileNotFoundError:
+                    if path != gz:
+                        raise
                     try:
-                        opened.append((path, stack.enter_context(_open_text(path))))
-                    except FileNotFoundError:
-                        if path != gz:
-                            raise
-                        try:
-                            opened.append((zs, stack.enter_context(_open_text(zs))))
-                        except FileNotFoundError as exc:
-                            raise ConversationArchiveNotFoundError("Conversation archive file not found") from exc
-            for path, fh in opened:
+                        fh = stack.enter_context(_open_text(zs))
+                        path = zs
+                    except FileNotFoundError as exc:
+                        raise ConversationArchiveNotFoundError("Conversation archive file not found") from exc
                 for record in _iter_records(fh):
                     yield path, record
+                continue
+
+            plain = next((path for path in candidates if path.name.endswith(_JSONL_SUFFIX)), None)
+            if plain is not None:
+                fh = stack.enter_context(_open_text(plain))
+                for record in _iter_records(fh):
+                    yield plain, record
+
+            # A singleton needs no writable lock file. If its peer appears while
+            # opening, discard that snapshot and open both under the append lock.
+            compressed = [path for path in candidates if path in (gz, zs)]
+            if not compressed:
+                continue
+            first = compressed[0]
+            peer = zs if first == gz else gz
+            pair = len(compressed) > 1 or peer.exists()
+            if not pair:
+                try:
+                    raw = stack.enter_context(first.open("rb"))
+                except FileNotFoundError:
+                    pair = True
+                else:
+                    pair = peer.exists()
+                    if not pair:
+                        fh = _text_from_binary(stack, first, raw)
+                        for record in _iter_records(fh):
+                            yield first, record
+                        continue
+                    stack.close()
+
+            with archive_append_lock(gz.parent):
+                opened: dict[Path, IO[bytes]] = {}
+                for path in (zs, gz):
+                    try:
+                        opened[path] = stack.enter_context(path.open("rb"))
+                    except FileNotFoundError:
+                        pass
+                published = gz in opened and zs in opened and gzip_is_published(gz, zs)
+            if published:
+                del opened[gz]
+            elif gz in opened and zs in opened:
+                try:
+                    with gzip.GzipFile(fileobj=opened[gz], mode="rb") as uncompressed:
+                        prefix = zstd_stream_is_prefix_of_gzip(uncompressed, opened[zs])
+                    if prefix:
+                        del opened[zs]
+                except (OSError, EOFError, gzip.BadGzipFile, zlib.error, zstandard.ZstdError):
+                    pass
+                for raw in opened.values():
+                    raw.seek(0)
+            for path, raw in opened.items():
+                fh = _text_from_binary(stack, path, raw)
+                for record in _iter_records(fh):
+                    yield path, record
+
+
+def _text_from_binary(stack: ExitStack, path: Path, raw: IO[bytes]) -> IO[str]:
+    if path.name.endswith(_ZSTD_JSONL_SUFFIX):
+        reader = zstandard.ZstdDecompressor().stream_reader(raw, read_across_frames=True, closefd=False)
+    else:
+        reader = gzip.GzipFile(fileobj=raw, mode="rb")
+    return stack.enter_context(io.TextIOWrapper(reader, encoding="utf-8"))
 
 
 def _iter_records(fh: IO[str]) -> Iterator[dict[str, Any]]:

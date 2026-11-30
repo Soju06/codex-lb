@@ -463,7 +463,6 @@ def test_archive_path_expands_user_home(monkeypatch, tmp_path):
 
 def test_archive_writer_recovers_corrupt_gzip_tail_before_append(tmp_path):
     path = tmp_path / "2026-04-30.jsonl.gz"
-    conversation_archive._RECOVERY_CHECKED_PATHS.discard(path.resolve())
     path.write_bytes(
         gzip.compress(json.dumps({"request_id": "req_ok", "payload": "old"}).encode("utf-8") + b"\n")
         + b"not a complete gzip member"
@@ -480,7 +479,6 @@ def test_archive_writer_recovers_corrupt_gzip_tail_before_append(tmp_path):
 
 def test_archive_recovery_check_runs_once_per_file(monkeypatch, tmp_path):
     path = tmp_path / "2026-04-30T12.jsonl.gz"
-    conversation_archive._RECOVERY_CHECKED_PATHS.discard(path.resolve())
     path.write_bytes(gzip.compress(json.dumps({"request_id": "req_ok"}).encode("utf-8") + b"\n"))
     calls = 0
 
@@ -501,7 +499,6 @@ def test_archive_recovery_check_runs_once_per_file(monkeypatch, tmp_path):
 def test_archive_write_failure_forgets_prior_recovery_check(monkeypatch, tmp_path):
     path = tmp_path / "2026-04-30T12.jsonl.gz"
     path.write_bytes(gzip.compress(json.dumps({"request_id": "req_ok"}).encode("utf-8") + b"\n"))
-    conversation_archive._RECOVERY_CHECKED_PATHS.discard(path.resolve())
 
     conversation_archive._append_record(path, {"request_id": "req_new_1"})
     assert path.resolve() in conversation_archive._RECOVERY_CHECKED_PATHS

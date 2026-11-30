@@ -54,6 +54,13 @@ The final switch MUST exclude appends and MUST retain gzip if it changed during 
 
 - **WHEN** the gzip file changes between the start of re-encoding and the final switch
 - **THEN** the gzip file and its new records are kept and the staging output is removed
+- **AND** the sealer retries after the changed file becomes quiet, without waiting for another rollover
+
+#### Scenario: a sealed gzip path is reused
+
+- **GIVEN** the writer checked an earlier gzip file at that path before it was sealed
+- **WHEN** an append encounters a recreated gzip file at that path
+- **THEN** the writer checks that file version for corruption before appending
 
 #### Scenario: interrupted format switch
 
@@ -84,6 +91,8 @@ The final switch MUST exclude appends and MUST retain gzip if it changed during 
 ### Requirement: Archive readers recognize both formats
 
 The reader MUST accept `.jsonl.zst` wherever it accepts `.jsonl.gz` or legacy `.jsonl`. When a process exit leaves redundant gzip and zstd copies, archive listings MUST return the affected records once.
+
+Reconciliation MUST use the gzip and zstd file versions opened for the lookup. Any append lock held for opening MUST be released before decompressing or comparing records.
 
 #### Scenario: reader serves both formats
 

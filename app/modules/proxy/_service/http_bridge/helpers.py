@@ -3450,9 +3450,7 @@ def _http_bridge_payload_without_previous_response_id(payload: ResponsesRequest)
     replay_safe_input_items = [_strip_http_bridge_replayed_tool_search_id(item) for item in payload.input]
     if payload.previous_response_id is None and replay_safe_input_items == payload.input:
         return payload
-    return payload.model_copy(
-        update={"previous_response_id": None, "input": replay_safe_input_items}
-    )
+    return payload.model_copy(update={"previous_response_id": None, "input": replay_safe_input_items})
 
 
 def _http_bridge_previous_response_error_envelope(

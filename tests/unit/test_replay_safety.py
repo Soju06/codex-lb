@@ -2482,7 +2482,7 @@ def test_full_resend_tool_loop_manifest_rejects_call_id_reused_from_unsupported_
                     "arguments": {"type": ["string", "null"], "tools": []},
                 }
             ]
-        }
+        },
     ],
 )
 def test_account_neutral_fresh_replay_rejects_owner_scoped_or_unknown_state(

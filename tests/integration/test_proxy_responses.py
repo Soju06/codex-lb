@@ -1440,7 +1440,7 @@ async def test_proxy_responses_native_codex_shape_preserves_vendor_events(async_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provenance", ["raw-eof", "core-eof", "retry-exhausted"])
+@pytest.mark.parametrize("provenance", ["preframe-eof", "raw-eof", "core-eof", "raised", "retry-exhausted"])
 async def test_proxy_responses_native_codex_transport_terminal(async_client, monkeypatch, provenance):
     email = "backend-native-codex-incomplete@example.com"
     raw_account_id = "acc_backend_native_codex_incomplete"
@@ -1456,7 +1456,15 @@ async def test_proxy_responses_native_codex_transport_terminal(async_client, mon
     )
 
     async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **_kw):
+        if provenance == "preframe-eof":
+            return
         yield created
+        if provenance == "raised":
+            raise proxy_client_module.ProxyResponseError(
+                502,
+                {"error": {"code": "stream_incomplete", "message": "Upstream closed stream without completion"}},
+                failure_phase="upstream",
+            )
         if provenance == "retry-exhausted":
             yield (
                 'data: {"type":"response.failed","_codex_lb_synthetic_transport_failure":true,'
@@ -1517,7 +1525,7 @@ async def test_proxy_responses_native_codex_transport_terminal(async_client, mon
             await runner.cleanup()
         return
 
-    if provenance == "raw-eof":
+    if provenance in {"raw-eof", "preframe-eof"}:
         with pytest.raises(proxy_client_module.ProxyResponseError) as exc_info:
             await async_client.post("/backend-api/codex/responses", json=payload, headers=headers)
         assert exc_info.value.status_code == 502

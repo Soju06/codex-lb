@@ -9995,33 +9995,26 @@ async def test_non_native_stream_emits_synthetic_transport_terminal_without_inte
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retry_after", [None, 7])
-async def test_native_codex_stream_emits_original_raised_transport_error(retry_after: int | None) -> None:
+async def test_native_codex_stream_does_not_render_unconfirmed_raised_transport_error() -> None:
     async def failed_stream() -> AsyncIterator[str]:
-        raise proxy_module.ProxyResponseError(
-            502,
-            openai_error("upstream_request_timeout", "timed out"),
-            retry_after_seconds=retry_after,
-        )
-        yield ""  # pragma: no cover
+        yield 'data: {"type":"response.created","response":{"id":"resp_started"}}\n\n'
+        raise proxy_module.ProxyResponseError(502, openai_error("upstream_request_timeout", "timed out"))
 
-    (block,) = [
-        block
-        async for block in proxy_api._stream_response_error_events(
+    stream = proxy_api._normalize_public_responses_stream(
+        proxy_api._stream_response_error_events(
             failed_stream(),
             owns_reservation=False,
             reservation=None,
             preserve_native_failure_lifecycle=True,
-        )
-    ]
-    assert [line for line in block.splitlines() if line.startswith("retry:")] == (
-        [] if retry_after is None else ["retry: 7000"]
+        ),
+        enforce_openai_sdk_contract=False,
+        preserve_native_failure_lifecycle=True,
     )
-    event = cast(dict[str, Any], parse_sse_data_json(block))
-    assert event["type"] == "response.failed"
-    assert "_codex_lb_synthetic_transport_failure" not in event
-    assert event["response"]["error"]["code"] == "upstream_request_timeout"
-    assert event["response"]["error"]["message"] == "timed out"
+    created = cast(dict[str, Any], parse_sse_data_json(await anext(stream)))
+    assert created["response"]["id"] == "resp_started"
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await anext(stream)
+    assert _proxy_error_code(exc_info.value) == "upstream_request_timeout"
 
 
 @pytest.mark.asyncio

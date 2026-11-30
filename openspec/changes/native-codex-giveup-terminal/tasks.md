@@ -2,15 +2,15 @@
 
 - [x] 1.2 Preserve the synthetic transport marker through retry exhaustion for
   native streams that already committed a response.
-- [x] 1.3 Translate marked transport exhaustion and equivalent native stream
-  exceptions into one public retryable `response.failed` event.
+- [x] 1.3 Render one public `response.failed` only for confirmed retry-layer
+  give-up; preserve the native abort for unconfirmed transport exceptions.
 - [x] 1.4 Keep local pre-dispatch refusals, unmarked raw EOF, non-native shaping,
   and internal account-health/request-log error codes unchanged.
 
 ## 2. Regression coverage
 
 - [x] 2.1 Cover marked transport and incomplete-terminal conversion.
-- [x] 2.2 Cover raised transport errors with and without existing retry metadata.
+- [x] 2.2 Cover pre-frame EOF and raised failures through the public stream.
 - [x] 2.3 Cover the native retry-layer committed-stream path and assert the
   original internal marker/code before public normalization.
 - [x] 2.4 Cover local refusal and non-give-up negative controls.

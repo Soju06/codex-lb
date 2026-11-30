@@ -18,8 +18,8 @@ delivered before `responses_stream_terminal_delivery` recorded
   already become downstream-visible, and also when account attempts are
   exhausted before the first visible frame.
 - Deliver one native `response.failed` with the original transport code and
-  message for marked exhaustion or an equivalent raised transport error.
-  Do not relabel it as quota exhaustion or invent a retry delay.
+  message only when the retry layer confirms give-up. Do not relabel it as quota
+  exhaustion or invent a retry delay.
 - Keep an unmarked raw EOF on the existing native abort path, preserve local
   pre-dispatch refusals, and leave non-native Responses shaping unchanged.
 

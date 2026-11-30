@@ -8253,8 +8253,10 @@ async def _stream_response_error_events(
     except ProxyResponseError as exc:
         error_code = exc.payload.get("error", {}).get("code") if isinstance(exc.payload, dict) else None
         transport_failure = not exc.local_pre_dispatch_refusal and error_code in SYNTHETIC_TRANSPORT_FAILURE_CODES
-        native_giveup = preserve_native_failure_lifecycle and transport_failure
         await release_owned_reservation()
+        if preserve_native_failure_lifecycle and transport_failure:
+            # Only the retry layer can publish a confirmed give-up terminal.
+            raise
         response_id = None
         if isinstance(exc.payload, dict):
             response_id = _response_id_from_event_payload(cast(dict[str, JsonValue], exc.payload))
@@ -8274,17 +8276,14 @@ async def _stream_response_error_events(
             # exception stores seconds.  Clients that do not implement the
             # directive safely ignore the extra comment line.
             retry_hint = f"retry: {max(1, math.ceil(exc.retry_after_seconds * 1000))}\n"
-        public_code = error.code if error and error.code else "upstream_error"
-        if native_giveup and exc.upstream_error_code:
-            public_code = exc.upstream_error_code
         failed_event = response_failed_event(
-            public_code,
+            error.code if error and error.code else "upstream_error",
             error.message if error and error.message else "Upstream error",
             error.type if error and error.type else "server_error",
             response_id=response_id,
             error_param=error.param_state if error else None,
         )
-        if transport_failure and not native_giveup:
+        if transport_failure:
             failed_event = synthetic_transport_failure_event(failed_event)
         yield retry_hint + format_sse_event(failed_event)
     finally:

@@ -1,18 +1,14 @@
 # responses-api-compat Delta
 
-## MODIFIED Requirements
+## ADDED Requirements
 
-### Requirement: Native Codex preserves upstream failure lifecycle
+### Requirement: Native Codex receives a terminal for confirmed transport give-up
 
-A raw upstream EOF MUST abort a native Codex HTTP/SSE stream without a terminal
-event or `[DONE]`, even if the core client marks the transport failure.
-Cleanup and failure accounting MUST run. Non-native shaping MUST stay unchanged.
-
-After transport retry exhaustion on a committed native Codex HTTP/SSE
-Responses stream, the proxy MUST send exactly one `response.failed` with the
-original transport code and message. It MUST NOT invent a retry delay, expose
-the internal transport marker, or forward a trailing `[DONE]`.
-The failure MUST use the ID already sent in `response.created`, if present.
+On a committed native Codex HTTP/SSE stream, a retry-layer decision to end
+transport attempts MUST emit one `response.failed` with the original code and
+message. Use the ID sent in `response.created`, if present. Do not add a delay,
+expose internal markers, or send `[DONE]`. A raw EOF or transport exception
+without that decision MUST keep the existing abort lifecycle.
 
 #### Scenario: Exhausted visible native stream gets one retryable terminal
 
@@ -40,12 +36,11 @@ The failure MUST use the ID already sent in `response.created`, if present.
 - **THEN** downstream closes without a synthetic terminal event or `[DONE]`
 - **AND** proxy cleanup and failure accounting still complete
 
-#### Scenario: Raised transport failure carries its original error
+#### Scenario: An empty upstream stream does not prove exhaustion
 
-- **GIVEN** a committed native Codex HTTP stream raises a transport error
-- **WHEN** the proxy emits the terminal event
-- **THEN** the event carries the original transport code and message
-- **AND** any SSE retry directive comes from existing retry metadata
+- **GIVEN** upstream closes before sending its first SSE frame
+- **WHEN** the native stream path propagates its transport exception
+- **THEN** the client receives neither a terminal event nor `[DONE]`
 
 #### Scenario: Local refusal remains a normal terminal
 

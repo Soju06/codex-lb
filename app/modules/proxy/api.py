@@ -14,7 +14,6 @@ from collections.abc import (
     Coroutine,
     Generator,
     Iterable,
-    Iterator,
     Mapping,
 )
 from contextlib import asynccontextmanager, contextmanager

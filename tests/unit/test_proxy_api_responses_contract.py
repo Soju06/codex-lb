@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any, cast
 
 import anyio
@@ -2349,7 +2349,7 @@ async def test_responses_disconnect_releases_probed_source(monkeypatch: pytest.M
     pull_started = asyncio.Event()
     lifecycle: list[str] = []
 
-    async def stream_source() -> AsyncIterator[str]:
+    async def stream_source() -> AsyncGenerator[str, None]:
         try:
             pull_started.set()
             if pending_pull:

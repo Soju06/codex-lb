@@ -575,8 +575,8 @@ class CodexUpstreamWebSocket:
                 kind="error",
                 error=codex_transport_error_message("websocket receive", self._endpoint_id, classification_exc),
                 error_code=_relay_receive_error_code(error_code),
-                transport_ended=self._websocket.closed
-                or isinstance(classification_exc, (ConnectionError, aiohttp.ServerDisconnectedError)),
+                transport_ended=isinstance(classification_exc, (ConnectionError, aiohttp.ServerDisconnectedError))
+                or self._websocket.closed,
             )
         if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED):
             liveness_exception = _aiohttp_stored_liveness_exception(self._websocket)

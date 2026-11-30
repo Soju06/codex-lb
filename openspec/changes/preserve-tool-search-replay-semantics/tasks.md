@@ -12,6 +12,11 @@
   forwarding while preserving one terminal trigger, including the V1
   pre-hoist check.
 
+
+- [x] 1.5 Match recovery fingerprints against the unanchored client input before projection.
+- [x] 1.6 Preserve the original client-history fingerprint across sanitized WebSocket retries.
+- [x] 1.7 Enforce unique one-to-one tool-search call/output matching without repeated suffix scans.
+- [x] 1.8 Treat malformed status values as non-completion markers and fail closed.
 ## 2. Regression coverage
 
 - [x] 2.1 Cover tool-search replay in account-neutral predicates with the
@@ -26,7 +31,14 @@
 - [x] 2.6 Cover WebSocket owner-loss failover delivering the upstream-shaped
   tool-search pair to the replacement account.
 
+- [x] 2.7 Cover recovery lookup with original client IDs before outbound ID stripping.
+- [x] 2.8 Cover WebSocket continuity after a sanitized retry and original-ID next-turn resend.
+- [x] 2.9 Cover duplicate/unmatched tool-search pairs and non-string status without exceptions.
+- [x] 2.10 Correct trim-test fixtures to include dictionary call arguments; preserve the accepted `tools` list, expected output, and following input.
+
 ## 3. Validation
 
 - [x] 3.1 Run focused proxy replay and compact-trigger tests.
 - [x] 3.2 Run strict OpenSpec validation for this change.
+
+- [x] 3.3 Run the targeted safe tests, including the two previously hosted-failing trim tests locally, and strict changed-folder OpenSpec validation; do not rerun the hosted CI workflow.

@@ -22,8 +22,12 @@ behind a trailing developer message.
   may group such declarations. String `output`, missing `tools`, failed
   status, server execution, MCP/hosted/container-bound declarations, and
   nested namespaces fail closed.
-- Strip response-owned tool-search item ids before HTTP bridge and WebSocket
-  fresh retries, keeping the anchored upstream body prefix-trimmed.
+- Strip response-owned tool-search item ids from upstream retry bodies while
+  retaining the original unanchored client-input identity for recovery lookup
+  and future WebSocket continuity matching.
+- Require unique one-to-one tool-search call/output pairing and index matches
+  once per request instead of rescanning each remaining input suffix.
+- Treat malformed completion statuses as non-markers without raising exceptions.
 - Reject a V1 compact request whose trigger is not the last top-level item
   before the trailing-message hoist can normalize it away.
 

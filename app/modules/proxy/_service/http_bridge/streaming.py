@@ -95,6 +95,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_is_previous_response_owner_unavailable,
     _http_bridge_models_compatible,
     _http_bridge_owner_lookup_unavailable_error_envelope,
+    _http_bridge_payload_for_recovery_attempt_lookup,
     _http_bridge_payload_looks_like_full_resend,
     _http_bridge_payload_without_previous_response_id,
     _http_bridge_previous_response_error_envelope,
@@ -1660,7 +1661,7 @@ class _HTTPBridgeStreamingMixin:
                 if durable_lookup is not None:
                     try:
                         _fresh_state, fresh_replay_text = prepare_bridge_request(
-                            _http_bridge_payload_without_previous_response_id(payload)
+                            _http_bridge_payload_for_recovery_attempt_lookup(payload)
                         )
                         del _fresh_state
                         durable_recovery_attempt_fingerprint = durable_bridge_hash(fresh_replay_text)

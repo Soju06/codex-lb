@@ -48459,6 +48459,7 @@ def test_trim_http_bridge_previous_response_input_items_handles_tool_search_repl
             "type": "tool_search_call",
             "id": "tsc_replay",
             "call_id": "call_search_1",
+            "arguments": {},
             "status": "completed",
         },
         {
@@ -48512,6 +48513,7 @@ def test_trim_websocket_previous_response_input_items_handles_tool_search_replay
             "type": "tool_search_call",
             "id": "tsc_replay",
             "call_id": "call_search_1",
+            "arguments": {},
             "status": "completed",
         },
         {
@@ -48533,6 +48535,111 @@ def test_trim_websocket_previous_response_input_items_handles_tool_search_replay
         },
         input_items[2],
     ]
+
+
+@pytest.mark.parametrize(
+    "trim",
+    [
+        proxy_service._trim_http_bridge_previous_response_input_items,
+        proxy_service._trim_websocket_previous_response_input_items,
+    ],
+)
+@pytest.mark.parametrize(
+    "pair_items",
+    [
+        [
+            {"type": "tool_search_call", "id": "call_a", "call_id": "same", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_call", "id": "call_b", "call_id": "same", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_output", "id": "out_a", "call_id": "same", "tools": []},
+        ],
+        [
+            {"type": "tool_search_call", "id": "call_a", "call_id": "same", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_output", "id": "out_a", "call_id": "same", "tools": []},
+            {"type": "tool_search_output", "id": "out_b", "call_id": "same", "tools": []},
+        ],
+        [
+            {"type": "tool_search_call", "id": "call_a", "call_id": "expected", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_output", "id": "out_a", "call_id": "other", "tools": []},
+        ],
+        [
+            {"type": "tool_search_call", "id": "call_a", "call_id": "first", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_call", "id": "call_b", "call_id": "second", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_output", "id": "out_b", "call_id": "second", "tools": []},
+            {"type": "tool_search_output", "id": "out_a", "call_id": "first", "tools": []},
+        ],
+    ],
+    ids=["duplicate-call", "duplicate-output", "unmatched-output", "misordered-output"],
+)
+def test_tool_search_trim_keeps_ambiguous_pairs(
+    trim: Callable[[list[JsonValue]], list[JsonValue]],
+    pair_items: list[JsonValue],
+) -> None:
+    following_input = {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}
+    input_items = [*pair_items, following_input]
+
+    trimmed = trim(input_items)
+
+    expected = [
+        {key: value for key, value in item.items() if key != "id"}
+        if isinstance(item, dict) and item.get("type") in {"tool_search_call", "tool_search_output"}
+        else item
+        for item in input_items
+    ]
+    assert trimmed == expected
+
+
+def test_tool_search_trim_accepts_multiple_ordered_pairs() -> None:
+    input_items: list[JsonValue] = [
+        {"type": "tool_search_call", "id": "call_a", "call_id": "first", "arguments": {}, "status": "completed"},
+        {"type": "tool_search_call", "id": "call_b", "call_id": "second", "arguments": {}, "status": "completed"},
+        {"type": "tool_search_output", "id": "out_a", "call_id": "first", "tools": []},
+        {"type": "tool_search_output", "id": "out_b", "call_id": "second", "tools": []},
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+
+    trimmed = proxy_service._trim_http_bridge_previous_response_input_items(input_items)
+
+    assert trimmed == [
+        {"type": "tool_search_output", "call_id": "first", "tools": []},
+        {"type": "tool_search_output", "call_id": "second", "tools": []},
+        input_items[4],
+    ]
+
+
+@pytest.mark.parametrize(
+    "trim",
+    [
+        proxy_service._trim_http_bridge_previous_response_input_items,
+        proxy_service._trim_websocket_previous_response_input_items,
+    ],
+)
+@pytest.mark.parametrize("malformed_item", ["call", "output"])
+def test_tool_search_trim_rejects_non_string_status(
+    trim: Callable[[list[JsonValue]], list[JsonValue]],
+    malformed_item: str,
+) -> None:
+    call: dict[str, JsonValue] = {
+        "type": "tool_search_call",
+        "call_id": "call_search_1",
+        "arguments": {},
+        "status": "completed",
+    }
+    output: dict[str, JsonValue] = {
+        "type": "tool_search_output",
+        "call_id": "call_search_1",
+        "tools": [],
+    }
+    if malformed_item == "call":
+        call["status"] = []
+    else:
+        output["status"] = []
+    input_items: list[JsonValue] = [
+        call,
+        output,
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+
+    assert trim(input_items) == input_items
 
 
 def test_trim_websocket_previous_response_input_items_strips_output_first_tool_search_id():

@@ -6427,7 +6427,10 @@ def test_backend_responses_websocket_replays_tool_search_pair_to_replacement_acc
     )
     replacement_upstream = _SequencedUpstreamWebSocket(
         [],
-        deferred_message_batches=[_websocket_response_batch("resp_ws_tool_search_replay")],
+        deferred_message_batches=[
+            _websocket_response_batch("resp_ws_tool_search_replay"),
+            _websocket_response_batch("resp_ws_tool_search_followup"),
+        ],
     )
     accounts = {
         "owner": SimpleNamespace(id="acct_ws_tool_search_owner", codex_installation_id="owner-installation"),
@@ -6523,6 +6526,7 @@ def test_backend_responses_websocket_replays_tool_search_pair_to_replacement_acc
         "status": "completed",
     }
     followup_input = {"role": "user", "content": [{"type": "input_text", "text": "continue with that result"}]}
+    next_followup_input = {"role": "user", "content": [{"type": "input_text", "text": "continue to the next step"}]}
     expected_replay_input = [
         historical_input,
         {key: value for key, value in tool_search_call.items() if key != "id"},
@@ -6567,6 +6571,24 @@ def test_backend_responses_websocket_replays_tool_search_pair_to_replacement_acc
             )
             replay_created = json.loads(websocket.receive_text())
             replay_completed = json.loads(websocket.receive_text())
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "input": [
+                            historical_input,
+                            tool_search_call,
+                            tool_search_output,
+                            followup_input,
+                            next_followup_input,
+                        ],
+                        "stream": True,
+                    }
+                )
+            )
+            next_created = json.loads(websocket.receive_text())
+            next_completed = json.loads(websocket.receive_text())
 
     assert replay_created["type"] == "response.created"
     assert replay_created["response"]["id"] == "resp_ws_tool_search_replay"
@@ -6591,6 +6613,12 @@ def test_backend_responses_websocket_replays_tool_search_pair_to_replacement_acc
     assert "previous_response_id" not in replay_payload
     assert replay_payload["input"] == expected_replay_input
     assert replay_payload["client_metadata"] == {"x-codex-installation-id": "replacement-installation"}
+    assert next_created["type"] == "response.created"
+    assert next_created["response"]["id"] == "resp_ws_tool_search_followup"
+    assert next_completed["type"] == "response.completed"
+    next_turn_payload = json.loads(replacement_upstream.sent_text[1])
+    assert next_turn_payload["previous_response_id"] == "resp_ws_tool_search_replay"
+    assert next_turn_payload["input"] == [next_followup_input]
 
 
 def test_v1_responses_websocket_masks_invalid_request_previous_response_not_found_without_retry(

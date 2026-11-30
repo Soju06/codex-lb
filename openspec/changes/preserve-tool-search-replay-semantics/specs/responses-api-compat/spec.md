@@ -1,8 +1,8 @@
 ## ADDED Requirements
 
-### Requirement: Completed tool-search replay stays portable only when client-owned
+### Requirement: Client-owned tool-search pairs are portable only when complete
 
-Replay safety MUST treat a completed `tool_search_call` / `tool_search_output` pair as account-neutral only when the pair is self-contained and any declared execution owner is `client`. HTTP bridge and WebSocket retries MAY trim the call only after the pair passes this predicate, and MUST preserve its matching output and following user input.
+Replay safety MUST treat a completed `tool_search_call` / `tool_search_output` pair as account-neutral only if both items are self-contained, uniquely matched by a nonblank `call_id` in input order, and any declared execution owner is `client`. Duplicate or ambiguous IDs, unmatched items, malformed pair shapes, and non-string statuses MUST fail closed.
 
 #### Scenario: Client-owned tool-search pair can move accounts
 
@@ -30,12 +30,38 @@ Replay safety MUST treat a completed `tool_search_call` / `tool_search_output` p
 - **WHEN** the proxy evaluates the replay for account-neutral retry
 - **THEN** the replay is rejected as non-portable
 
+#### Scenario: Tool-search call/output matches are unique
+
+- **GIVEN** a candidate trimmed prefix contains duplicate tool-search calls with the same `call_id`, or the input contains duplicate, missing, or misordered matching tool-search outputs
+- **WHEN** the proxy evaluates the prefix for account-neutral retry
+- **THEN** the replay is rejected as non-portable and no ambiguous pair is trimmed
+
+#### Scenario: Malformed status is not a completion marker
+
+- **GIVEN** a tool-search item lacks a usable string `id` and has a non-string `status`
+- **WHEN** the proxy evaluates the item for completed replay state
+- **THEN** the replay fails closed without raising an exception
+
+### Requirement: Replay trimming preserves complete tool-search pairs
+
+HTTP bridge and WebSocket retries MAY trim a replayed `tool_search_call` only after the pair-safety predicate passes. They MUST retain its unique matching output and following user input in order; ambiguous pairs MUST never be trimmed.
+
 #### Scenario: Retry preserves the matching output and following input
 
 - **GIVEN** a completed client-owned tool-search pair passes the replay-safety predicate and a user input follows the pair
 - **WHEN** an HTTP bridge or WebSocket retry trims the replayed call
 - **THEN** the matching output and following user input remain in order
 
+### Requirement: WebSocket retry preserves client-history identity
+
+After a WebSocket retry strips response-owned item IDs from an upstream body, the proxy MUST retain the original full-resend client's item count and fingerprint so the next turn's resend with original IDs matches the stored prefix.
+
+#### Scenario: Sanitized WebSocket retry preserves client history identity
+
+- **GIVEN** a WebSocket full resend contains the client's original item IDs and the proxy injects a continuity anchor
+- **AND** a successful upstream retry strips response-owned IDs from its retry body
+- **WHEN** the client resends the same history with its original IDs on the next turn
+- **THEN** the proxy matches the stored prefix using the original client-input item count and fingerprint and retains the continuity anchor
 
 ### Requirement: Compact triggers are terminal and singular
 
@@ -77,7 +103,7 @@ The canonical Responses compact endpoint MUST forward one terminal `compaction_t
 
 ### Requirement: Verified full resend can recover from selection-time owner loss
 
-An HTTP bridge request MAY move from an unavailable continuity owner to another account only after a typed pre-visible `continuity_owner_unavailable` account-selection result, which the HTTP bridge maps to `previous_response_owner_unavailable`, and positive durable proof that the request contains the complete retained input history. A missing durable owner is not a selector result and MUST fail closed without replay. The durable row MUST provide a positive input-item count and full fingerprint, and the corresponding raw prefix of the incoming list-shaped input MUST match both before any projection occurs.
+An HTTP bridge request MAY move from an unavailable continuity owner to another account only after a typed pre-visible `continuity_owner_unavailable` account-selection result, which the HTTP bridge maps to `previous_response_owner_unavailable`, and positive durable proof that the request contains the complete retained input history. A missing durable owner is not a selector result and MUST fail closed without replay. The durable row MUST provide a positive input-item count and full fingerprint, and the raw prefix of the incoming list-shaped client input MUST match both before proxy-anchor insertion, upstream ID sanitization, or any other projection; the lookup MUST use the same canonical client-input representation from which the stored fingerprint was computed, including client-supplied `id` fields when present.
 
 After the raw prefix proof, the service MUST construct a deterministic plaintext projection by omitting `reasoning` and `web_search_call` items and removing upstream `id` fields from every retained input item. Completed client-owned `tool_search_call` / `tool_search_output` pairs that pass the replay-safety predicate MUST remain in the projection with response-owned IDs stripped, so the replacement account receives the tool-search result instead of rerunning or losing it. Retained `internal_chat_message_metadata_passthrough` MUST contain only a nonblank string `turn_id` when present. The projected suffix after the projected prefix MUST contain a completed assistant `output_text` or `refusal` boundary with nonblank content followed by nonblank fresh text or valid fresh file/image input. The suffix MAY contain multiple intervening turns only when every non-final user-input sequence is followed by another completed assistant boundary and the final sequence ends in fresh input. Direct intrinsic calls MAY precede an assistant boundary only when terminal completed or failed outputs settle every represented call in order. A call at the end of the verified raw prefix MAY be settled by its matching output at the start of the suffix. A direct-call/output sequence alone MUST NOT prove completeness because the persisted metadata does not identify omitted parallel calls. A matching prefix followed only by new user input, empty content, tool-call-only output, in-progress or partial retained output, duplicate, unmatched, or unresolved calls, or misordered call output MUST fail closed.
 

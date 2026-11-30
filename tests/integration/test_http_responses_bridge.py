@@ -58,7 +58,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _reserve_http_bridge_unanchored_handoff,
 )
 from app.modules.proxy.affinity import _codex_session_selection_key
-from app.modules.proxy.durable_bridge_repository import DurableBridgeRepository
+from app.modules.proxy.durable_bridge_repository import DurableBridgeRepository, durable_bridge_hash
 from app.modules.proxy.load_balancer import (
     CONTINUITY_OWNER_UNAVAILABLE,
     AccountSelection,
@@ -14940,6 +14940,7 @@ async def test_v1_responses_http_bridge_rebinds_after_upstream_previous_response
     "replay_case",
     [
         "account-neutral",
+        "inactive-unknown-tool-search-journal",
         "forwarded-account-neutral",
         "owner-bound-tool-history",
         "forwarded-owner-bound-tool-history",
@@ -14972,6 +14973,7 @@ async def test_backend_responses_http_bridge_replays_verified_full_resend_after_
     _install_bridge_settings(monkeypatch, enabled=True)
     account_neutral = replay_case in {
         "account-neutral",
+        "inactive-unknown-tool-search-journal",
         "forwarded-account-neutral",
         "pending-tool-manifest",
         "account-neutral-newer-circuit-before-submit",
@@ -15001,6 +15003,7 @@ async def test_backend_responses_http_bridge_replays_verified_full_resend_after_
     inactive_unknown_journal = replay_case in {
         "inactive-unknown-journal",
         "inactive-unknown-owner-bound-journal",
+        "inactive-unknown-tool-search-journal",
     }
     pending_tool_manifest = replay_case == "pending-tool-manifest"
     newer_circuit_before_submit = replay_case in {
@@ -15204,11 +15207,23 @@ async def test_backend_responses_http_bridge_replays_verified_full_resend_after_
             )
 
         monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", lookup_inactive_unknown_target)
-        monkeypatch.setattr(
-            service._durable_bridge,
-            "lookup_recovery_attempt",
-            AsyncMock(return_value=SimpleNamespace()),
-        )
+        recovery_lookup = AsyncMock(return_value=SimpleNamespace())
+        monkeypatch.setattr(service._durable_bridge, "lookup_recovery_attempt", recovery_lookup)
+        prepared_recovery_texts: list[str] = []
+        original_prepare_recovery_request = service._prepare_http_bridge_request
+
+        def capture_recovery_request(request_payload, *args, **kwargs):
+            request_state, request_text = original_prepare_recovery_request(request_payload, *args, **kwargs)
+            if (
+                replay_case == "inactive-unknown-tool-search-journal"
+                and request_payload.previous_response_id is None
+                and isinstance(request_payload.input, list)
+                and any(isinstance(item, dict) and item.get("id") == "tsc_retry" for item in request_payload.input)
+            ):
+                prepared_recovery_texts.append(request_text)
+            return request_state, request_text
+
+        monkeypatch.setattr(service, "_prepare_http_bridge_request", capture_recovery_request)
         claim_live_session = AsyncMock(side_effect=AssertionError("inactive UNKNOWN journal must not be claimed"))
         mark_recovery_attempt_replayed = AsyncMock(
             side_effect=AssertionError("inactive UNKNOWN journal must not be replayed")
@@ -15253,7 +15268,7 @@ async def test_backend_responses_http_bridge_replays_verified_full_resend_after_
                     "execution": "client",
                 },
             ]
-            if replay_case == "owner-bound-tool-history"
+            if replay_case in {"owner-bound-tool-history", "inactive-unknown-tool-search-journal"}
             else []
         ),
         *(
@@ -15347,6 +15362,19 @@ async def test_backend_responses_http_bridge_replays_verified_full_resend_after_
         assert alternate_upstream.sent_text == []
         claim_live_session.assert_not_awaited()
         mark_recovery_attempt_replayed.assert_not_awaited()
+        if replay_case == "inactive-unknown-tool-search-journal":
+            assert recovery_lookup.await_count == 1
+            lookup_call = recovery_lookup.await_args
+            assert lookup_call is not None
+            assert len(prepared_recovery_texts) == 1
+            prepared_payload = json.loads(prepared_recovery_texts[0])
+            prepared_input = prepared_payload["input"]
+            assert isinstance(prepared_input, list)
+            prepared_ids = [item.get("id") for item in prepared_input if isinstance(item, dict)]
+            assert "tsc_retry" in prepared_ids
+            assert "tso_retry" in prepared_ids
+            assert prepared_payload.get("previous_response_id") is None
+            assert lookup_call.kwargs["request_fingerprint"] == durable_bridge_hash(prepared_recovery_texts[0])
         return
     if account_neutral and newer_circuit_before_submit:
         failed_response = await async_client.post(

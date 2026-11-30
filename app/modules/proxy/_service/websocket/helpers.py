@@ -215,7 +215,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_startup_wait_timeout_error as _http_bridge_startup_wait_timeout_error,
 )
 from app.modules.proxy._service.http_bridge.helpers import (
-    _http_bridge_tool_search_pair_is_self_contained as _websocket_tool_search_pair_is_self_contained,
+    _http_bridge_tool_search_pairs_are_self_contained as _websocket_tool_search_pairs_are_self_contained,
 )
 from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_turn_state_alias_key as _http_bridge_turn_state_alias_key,
@@ -587,6 +587,7 @@ def _install_fresh_replay_body(
     ``previous_response_id``): the fresh body is still what goes upstream,
     but it stays with the owner the anchored body was bound to.
     """
+    preserve_original_client_history_identity = request_state.proxy_injected_previous_response_id
     replay_required_account_id = request_state.replay_required_account_id or request_state.preferred_account_id
     turn_state_owner_account_id = (
         request_state.preferred_account_id
@@ -601,7 +602,8 @@ def _install_fresh_replay_body(
     request_state.proxy_injected_previous_response_id = False
     request_state.fresh_upstream_request_is_retry_safe = False
     request_state.responses_lite_model = request_state.fresh_upstream_request_responses_lite_model
-    _refresh_websocket_request_input_fingerprint_from_text(request_state)
+    if not preserve_original_client_history_identity:
+        _refresh_websocket_request_input_fingerprint_from_text(request_state)
     return fresh_request_text
 
 
@@ -2338,11 +2340,7 @@ def _trim_websocket_previous_response_input_items(input_items: list[JsonValue]) 
     prefix = input_items[:first_output_index]
     if not all(_is_websocket_previous_response_output_item(item) for item in prefix):
         return replay_safe_input_items
-    if any(
-        _websocket_input_item_type(item) == "tool_search_call"
-        and not _websocket_tool_search_pair_is_self_contained(input_items, index)
-        for index, item in enumerate(prefix)
-    ):
+    if not _websocket_tool_search_pairs_are_self_contained(input_items, first_output_index):
         return replay_safe_input_items
     return replay_safe_input_items[first_output_index:]
 

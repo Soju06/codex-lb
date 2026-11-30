@@ -19004,9 +19004,11 @@ async def test_smart_single_turn_stays_http_before_history_promotes(async_client
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("framed", [True, False])
 async def test_owner_forward_confirmed_retry_give_up_yields_single_failed_event_without_done(
     async_client,
     monkeypatch,
+    framed,
 ):
     """A typed retry-layer give-up crosses the real owner route and client as one failed event.
 
@@ -19025,6 +19027,7 @@ async def test_owner_forward_confirmed_retry_give_up_yields_single_failed_event_
         HTTP_BRIDGE_INTERNAL_FORWARD_PATH,
         HTTPBridgeForwardContext,
         HTTPBridgeOwnerClient,
+        build_owner_forward_headers,
     )
 
     owner_settings = _make_app_settings(
@@ -19065,6 +19068,26 @@ async def test_owner_forward_confirmed_retry_give_up_yields_single_failed_event_
 
     monkeypatch.setattr(proxy_module.ProxyService, "stream_http_responses", owner_service_stream)
 
+    payload = proxy_module.ResponsesRequest.model_validate(
+        {"model": "gpt-5.3-codex-spark", "instructions": "Return exactly OK.", "input": "hello"}
+    )
+    context = HTTPBridgeForwardContext(
+        origin_instance="instance-b",
+        target_instance="instance-a",
+        codex_session_affinity=False,
+        downstream_turn_state=None,
+    )
+    headers = {"x-request-id": "origin-request", "user-agent": "codex_exec/0.153.4"}
+    if not framed:
+        with pytest.raises(proxy_module.ProxyResponseError) as exc:
+            await async_client.post(
+                HTTP_BRIDGE_INTERNAL_FORWARD_PATH,
+                json=payload.model_dump_for_forwarding(),
+                headers=build_owner_forward_headers(headers=headers, payload=payload, context=context),
+            )
+        assert exc.value.payload["error"]["code"] == "stream_incomplete"
+        return
+
     seen_accept: list[str] = []
     owner_content_types: list[str] = []
     dropped_headers = {"host", "content-length", "connection", "transfer-encoding", "accept-encoding"}
@@ -19090,19 +19113,10 @@ async def test_owner_forward_confirmed_retry_give_up_yields_single_failed_event_
         site = web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
         port = runner.addresses[0][1]
-        payload = proxy_module.ResponsesRequest.model_validate(
-            {"model": "gpt-5.3-codex-spark", "instructions": "Return exactly OK.", "input": "hello"}
-        )
-        context = HTTPBridgeForwardContext(
-            origin_instance="instance-b",
-            target_instance="instance-a",
-            codex_session_affinity=False,
-            downstream_turn_state=None,
-        )
         owner_stream = HTTPBridgeOwnerClient().stream_responses(
             owner_endpoint=f"http://127.0.0.1:{port}",
             payload=payload,
-            headers={"x-request-id": "origin-request", "user-agent": "codex_exec/0.153.4"},
+            headers=headers,
             context=context,
             request_started_at=time.monotonic(),
         )

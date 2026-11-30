@@ -4,12 +4,12 @@
 
 ### Requirement: Native Codex receives a terminal for confirmed transport give-up
 
-On a committed native Codex HTTP/SSE stream, confirmed retry-layer exhaustion
-MUST emit one `response.failed` with the original code and message and reuse
-the ID from `response.created`, if any. Only internal retry provenance can
-authorize this terminal, including across a trusted relay. The public stream
-MUST NOT include internal metadata, a retry delay, or a trailing `[DONE]`.
-Without confirmed give-up, raw EOF and transport exceptions MUST still abort.
+For committed native Codex HTTP/SSE streams, direct or on a negotiated framed
+owner relay, confirmed transport give-up MUST send one `response.failed` with
+the original error and reuse the ID from `response.created`, if present.
+The public stream MUST NOT contain internal metadata, a retry delay, or `[DONE]`
+for that terminal. Only internal transport retry decisions authorize it.
+Unconfirmed transport failures and give-up on legacy owner relays MUST abort.
 
 #### Scenario: Exhausted visible native stream gets one retryable terminal
 
@@ -37,6 +37,24 @@ Without confirmed give-up, raw EOF and transport exceptions MUST still abort.
 - **WHEN** the public stream is normalized
 - **THEN** the signal is not treated as retry-policy confirmation
 - **AND** only trusted internal relay framing can carry the protected signal across a relay
+
+#### Scenario: Refresh claim contention does not confirm transport give-up
+
+- **GIVEN** account attempts end in local refresh-claim contention without a Responses transport attempt
+- **THEN** the native stream does not synthesize a give-up terminal
+
+#### Scenario: Legacy origin has not negotiated private framing
+
+- **GIVEN** the owner is streaming to a legacy origin without negotiated relay framing
+- **WHEN** its transport retry policy gives up
+- **THEN** the owner aborts the stream without a synthetic give-up terminal or `[DONE]`
+
+#### Scenario: Retry directive before a forwarded terminal
+
+- **GIVEN** a tracked terminal has an SSE retry directive before its event line
+- **WHEN** a framed owner relay writes the complete frame
+- **THEN** owner delivery accounting recognizes the terminal
+- **AND** the origin receives the original retry directive and terminal
 
 #### Scenario: Native Codex sees a truncated SSE lifecycle
 

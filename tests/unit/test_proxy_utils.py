@@ -16415,6 +16415,59 @@ async def test_stream_with_retry_surfaces_selected_replacement_failure_after_acc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True])
+async def test_stream_with_retry_refresh_contention_exhaustion_preserves_lifecycle(monkeypatch, native):
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    accounts = [_make_account("acc_claim_first"), _make_account("acc_claim_second")]
+    select_account = AsyncMock(
+        side_effect=[AccountSelection(account=account, error_message=None) for account in accounts]
+    )
+    ensure_fresh = AsyncMock(
+        side_effect=proxy_service.RefreshError("refresh_claim_timeout", "peer holds claim", False, transport_error=True)
+    )
+    stream_once = MagicMock(side_effect=AssertionError("claim contention must not reach Responses transport"))
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", len(accounts))
+    monkeypatch.setattr(streaming_retry_module.ProcessNetworkRecovery, "wait", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", ensure_fresh)
+    monkeypatch.setattr(service, "_stream_once", stream_once)
+
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True})
+    stream = proxy_api._normalize_public_responses_stream(
+        service._stream_with_retry(
+            payload,
+            {"originator": "codex_exec"} if native else {},
+            codex_session_affinity=False,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            request_transport="http",
+            upstream_stream_transport_override="http",
+            enforce_openai_sdk_contract=not native,
+        ),
+        enforce_openai_sdk_contract=not native,
+        preserve_native_failure_lifecycle=native,
+    )
+
+    if native:
+        with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+            await anext(stream)
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.payload["error"]["code"] == "stream_incomplete"
+    else:
+        events = [json.loads(chunk.split("data: ", 1)[1]) async for chunk in stream]
+        assert [event["type"] for event in events] == ["response.created", "response.failed"]
+        assert events[-1]["response"]["error"]["code"] == "upstream_unavailable"
+    assert ensure_fresh.await_count == len(accounts)
+    stream_once.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("propagate_http_errors", "budget_expires"),
     [(False, False), (True, False), (False, True)],

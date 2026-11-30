@@ -6682,6 +6682,11 @@ async def _stream_responses(
                     **_owner_forward_local_refusal_headers(startup_error, forwarded_request=forwarded_request),
                 },
             )
+    framed_owner_relay = (
+        forwarded_request
+        and preserve_native_failure_lifecycle
+        and request.headers.get("accept") == HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE
+    )
     stream = _normalize_public_responses_stream(
         _stream_response_error_events(
             stream,
@@ -6695,6 +6700,7 @@ async def _stream_responses(
         ),
         enforce_openai_sdk_contract=enforce_openai_sdk_contract,
         preserve_native_failure_lifecycle=preserve_native_failure_lifecycle,
+        allow_confirmed_transport_give_up=not forwarded_request or framed_owner_relay,
     )
     service_stream = stream
     use_codex_keepalive = native_codex_heartbeat or not enforce_openai_sdk_contract
@@ -6715,11 +6721,7 @@ async def _stream_responses(
         )
     media_type = "text/event-stream"
     body = stream
-    if (
-        forwarded_request
-        and preserve_native_failure_lifecycle
-        and request.headers.get("accept") == HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE
-    ):
+    if framed_owner_relay:
         media_type = HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE
         body = (encode_owner_relay_frame(block) async for block in stream)
     # Close the body wrappers before the source so any keepalive pull settles
@@ -9022,6 +9024,7 @@ async def _normalize_public_responses_stream(
     enforce_openai_sdk_contract: bool = True,
     forward_unparseable_data: bool = False,
     preserve_native_failure_lifecycle: bool = False,
+    allow_confirmed_transport_give_up: bool = True,
 ) -> AsyncGenerator[str, None]:
     """Normalize upstream SSE for public-contract and native Codex clients.
 
@@ -9159,7 +9162,8 @@ async def _normalize_public_responses_stream(
                 payload = dict(payload)
                 payload.pop(SYNTHETIC_TRANSPORT_FAILURE_MARKER, None)
                 payload.pop(TRANSPORT_RETRY_EXHAUSTED_MARKER, None)
-            if preserve_native_failure_lifecycle and isinstance(event_block, TransportRetryExhaustedSse):
+            confirmed_give_up = isinstance(event_block, TransportRetryExhaustedSse)
+            if preserve_native_failure_lifecycle and confirmed_give_up and allow_confirmed_transport_give_up:
                 await _close_responses_stream_best_effort(stream, action="native transport retry exhaustion")
                 response = payload.get("response")
                 nested_error = response.get("error") if is_json_mapping(response) else None
@@ -9178,7 +9182,7 @@ async def _normalize_public_responses_stream(
                     )
                 )
                 return
-            if preserve_native_failure_lifecycle and transport_failure:
+            if preserve_native_failure_lifecycle and (transport_failure or confirmed_give_up):
                 await _close_responses_stream_best_effort(stream, action="native transport failure")
                 raise ProxyResponseError(
                     502,

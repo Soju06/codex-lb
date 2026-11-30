@@ -125,12 +125,29 @@ class OwnerForwardRelayFailure(Exception):
     event_block: str
 
 
+_RELAY_TERMINAL_TYPES = frozenset({"response.completed", "response.failed", "response.incomplete", "error"})
+
+
+def _relay_terminal_event_type(block: str) -> str | None:
+    """Extract a terminal event type from an inner relay block, tolerating
+    leading SSE directives (e.g. ``retry:``) before the ``event:`` line that
+    the canonical single-event shape does not allow."""
+    event_type = sse_event_type_from_block(block)
+    if event_type is not None:
+        return event_type if event_type in _RELAY_TERMINAL_TYPES else None
+    for line in block.splitlines():
+        if line.startswith("event: "):
+            candidate = line[len("event: ") :]
+            if candidate in _RELAY_TERMINAL_TYPES:
+                return candidate
+    return None
+
+
 def encode_owner_relay_frame(block: str) -> str:
     envelope: JsonObject = {"block": block, "transport_retry_exhausted": isinstance(block, TransportRetryExhaustedSse)}
-    if block.startswith(("event: response.", "event: error\n")):
-        event_type = sse_event_type_from_block(block)
-        if event_type in {"response.completed", "response.failed", "response.incomplete", "error"}:
-            envelope["type"] = event_type
+    event_type = _relay_terminal_event_type(block)
+    if event_type is not None:
+        envelope["type"] = event_type
     return format_sse_event(envelope)
 
 
@@ -157,9 +174,10 @@ def _decode_owner_relay_frame(frame: str) -> str:
     event_type = envelope.get("type")
     if event_type is not None:
         if (
-            event_type not in ("response.completed", "response.failed", "response.incomplete", "error")
+            not isinstance(event_type, str)
+            or event_type not in _RELAY_TERMINAL_TYPES
             or event_line != f"event: {event_type}"
-            or sse_event_type_from_block(block) != event_type
+            or _relay_terminal_event_type(block) != event_type
         ):
             raise ValueError("Invalid owner relay frame")
     elif event_line is not None or "type" in envelope:

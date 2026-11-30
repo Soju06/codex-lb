@@ -1067,7 +1067,7 @@ def test_owner_forward_receive_timeout_allows_bridge_budget_beyond_proxy_budget(
 @pytest.mark.parametrize("framed", [True, False])
 @pytest.mark.asyncio
 async def test_owner_forward_framed_retry_carrier_and_legacy(monkeypatch: pytest.MonkeyPatch, framed: bool) -> None:
-    block = 'event: response.failed\ndata: {"type":"response.failed","text":"héllo"}\n\n'
+    block = 'retry: 1000\nevent: response.failed\ndata: {"type":"response.failed","text":"héllo"}\n\n'
     wire = encode_owner_relay_frame(TransportRetryExhaustedSse(block)) if framed else block
     captured: dict[str, object] = {}
 

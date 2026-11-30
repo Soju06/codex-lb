@@ -528,6 +528,7 @@ class _StreamingRetryMixin:
         file_preferred_account_id: str | None = rewritten_file_account_id
         require_preferred_account = False
         last_retryable_stream_error: _RetryableStreamError | None = None
+        last_retryable_error_is_transport = False
         # (account, error, code, http_status, retry_count, retry_after_seconds,
         #  burst_cooldown_recorded): a queued keyed health write. The burst
         # cooldown is replica-local runtime state with no reservation-ordering
@@ -2077,6 +2078,7 @@ class _StreamingRetryMixin:
                                     await _release_tracked_stream_lease(current_account_lease)
                                     current_account_lease = None
                                     excluded_account_ids.add(account.id)
+                                    last_retryable_error_is_transport = False
                                     last_retryable_stream_error = _RetryableStreamError(
                                         "upstream_unavailable",
                                         {
@@ -2101,10 +2103,6 @@ class _StreamingRetryMixin:
                                 await _release_tracked_stream_lease(current_account_lease)
                                 current_account_lease = None
                                 message = exc.message or "Account refresh is temporarily unavailable; retry later."
-                                last_retryable_stream_error = _RetryableStreamError(
-                                    "upstream_unavailable",
-                                    {"message": message},
-                                )
                                 await proxy._write_stream_preflight_error(
                                     affinity_observation=affinity_observation,
                                     account_id=account.id,
@@ -2168,6 +2166,7 @@ class _StreamingRetryMixin:
                             )
                             await _release_tracked_stream_lease(current_account_lease)
                             current_account_lease = None
+                            last_retryable_error_is_transport = True
                             last_retryable_stream_error = _RetryableStreamError(
                                 "upstream_unavailable",
                                 {"message": message},
@@ -2186,6 +2185,7 @@ class _StreamingRetryMixin:
                                 {"message": message},
                                 "upstream_unavailable",
                             )
+                            last_retryable_error_is_transport = True
                             last_retryable_stream_error = _RetryableStreamError(
                                 "upstream_unavailable",
                                 {"message": message},
@@ -2815,6 +2815,7 @@ class _StreamingRetryMixin:
                             if isinstance(tex, _TransientStreamError) and (
                                 tex.preserve_on_selection_exhausted or error_code == "stream_incomplete"
                             ):
+                                last_retryable_error_is_transport = True
                                 last_retryable_stream_error = _RetryableStreamError(
                                     error_code,
                                     error_payload,
@@ -2884,6 +2885,7 @@ class _StreamingRetryMixin:
                         continue
                     await _handle_or_defer_keyed_stream_health(account, exc.error, exc.code)
                     last_retryable_stream_error = exc
+                    last_retryable_error_is_transport = True
                     if exc.exclude_account:
                         await _release_tracked_stream_lease(current_account_lease)
                         current_account_lease = None
@@ -3017,6 +3019,7 @@ class _StreamingRetryMixin:
                                         await _release_tracked_stream_lease(current_account_lease)
                                         current_account_lease = None
                                         excluded_account_ids.add(account.id)
+                                        last_retryable_error_is_transport = False
                                         last_retryable_stream_error = _RetryableStreamError(
                                             "upstream_unavailable",
                                             {
@@ -3039,10 +3042,6 @@ class _StreamingRetryMixin:
                                     message = (
                                         refresh_exc.message
                                         or "Account refresh is temporarily unavailable; retry later."
-                                    )
-                                    last_retryable_stream_error = _RetryableStreamError(
-                                        "upstream_unavailable",
-                                        {"message": message},
                                     )
                                     await proxy._write_stream_preflight_error(
                                         affinity_observation=affinity_observation,
@@ -3103,6 +3102,7 @@ class _StreamingRetryMixin:
                                     {"message": message},
                                     "upstream_unavailable",
                                 )
+                                last_retryable_error_is_transport = True
                                 last_retryable_stream_error = _RetryableStreamError(
                                     "upstream_unavailable",
                                     {"message": message},
@@ -3261,6 +3261,7 @@ class _StreamingRetryMixin:
                             if getattr(retry_exc, _POST_REFRESH_TRANSIENT_EXHAUSTED_ATTR, False):
                                 transient_error_payload = _stream_settlement_error_payload(settlement)
                                 last_transient_exc = retry_exc
+                                last_retryable_error_is_transport = True
                                 last_retryable_stream_error = _RetryableStreamError(
                                     settlement.error_code or error_code or "upstream_error",
                                     transient_error_payload,
@@ -3653,6 +3654,7 @@ class _StreamingRetryMixin:
                 block = format_sse_event(event)
                 if (
                     preserve_native_failure_lifecycle
+                    and last_retryable_error_is_transport
                     and last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES
                 ):
                     block = TransportRetryExhaustedSse(block)

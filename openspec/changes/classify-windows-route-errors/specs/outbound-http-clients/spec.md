@@ -2,16 +2,7 @@
 
 ### Requirement: Windows route failures classify with POSIX parity
 
-The service MUST classify a typed Windows error as a host-route failure only
-when it is the Windows form of a host-route errno that is already classified on
-POSIX. Typed winerror 1231 (`ERROR_NETWORK_UNREACHABLE`, the `ENETUNREACH`
-form) and 1232 (`ERROR_HOST_UNREACHABLE`, the `EHOSTUNREACH` form) MUST be
-classified as host-route failures. Windows errors that report a peer reset,
-timeout, refusal, or abort, including 64 (`ERROR_NETNAME_DELETED`) and 121
-(`ERROR_SEM_TIMEOUT`), MUST remain account and endpoint attributed, as
-`ECONNRESET`, `ETIMEDOUT`, `ECONNREFUSED`, and `ECONNABORTED` are. Windows
-classification MUST come from the typed `winerror` field, not message text, and
-MUST NOT by itself prove that dispatch did not occur.
+The service MUST classify typed Windows host-route errors 1231 and 1232 as host-route failures, equivalent to `ENETUNREACH` and `EHOSTUNREACH`. Windows peer resets, timeouts, refusals, and aborts MUST remain account and endpoint attributed. Classification MUST use the typed `winerror` field rather than message text, and MUST NOT by itself establish that dispatch did not occur.
 
 #### Scenario: Ambiguous Windows route failure retires transport without replay
 

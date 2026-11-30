@@ -19185,6 +19185,108 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("progress", [True, False])
+async def test_http_bridge_idle_lookup_preserves_reader_progress(async_client, app_instance, monkeypatch, progress):
+    _install_bridge_settings_with_limits(monkeypatch, enabled=True, instance_id=socket.gethostname())
+    account_id = await _import_account(async_client, "idle-progress", "idle-progress@example.com")
+    account = await _get_account(account_id)
+    service = get_proxy_service_for_app(app_instance)
+
+    class PendingUpstream(_SilentUpstreamWebSocket):
+        async def send_text(self, text):
+            await super().send_text(text)
+            session = next(iter(service._http_bridge_sessions.values()))
+            session.pending_requests[0].operation_id = "idle-progress-operation"
+
+    upstream = PendingUpstream()
+    connects, _ = _install_two_account_bridge_failover(
+        monkeypatch, first_account=account, second_account=account, upstreams=[upstream]
+    )
+    lookup_called = False
+
+    async def lookup(*, operation_id):
+        nonlocal lookup_called
+        assert operation_id == "idle-progress-operation"
+        lookup_called = True
+        if progress:
+            session = next(iter(service._http_bridge_sessions.values()))
+            state = session.pending_requests[0]
+            await upstream._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.created",
+                            "response": {"id": "resp_idle_progress", "object": "response", "status": "in_progress"},
+                        }
+                    ),
+                )
+            )
+
+            async def wait_for_reader():
+                while state.response_event_count == 0:
+                    await asyncio.sleep(0)
+
+            await asyncio.wait_for(wait_for_reader(), timeout=_TEST_SYNC_TIMEOUT_SECONDS)
+        return SimpleNamespace(state="submitted" if progress else "acknowledged")
+
+    retry = service._retry_http_bridge_precreated_request
+
+    async def retry_then_complete(session, **kwargs):
+        result = await retry(session, **kwargs)
+        if progress and kwargs.get("restart_reader"):
+            assert result is False
+            await upstream._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.completed",
+                            "response": {
+                                "id": "resp_idle_progress",
+                                "object": "response",
+                                "status": "completed",
+                                "output": [],
+                            },
+                        }
+                    ),
+                )
+            )
+        return result
+
+    scheduler = RealScheduler()
+    forced_idle = False
+
+    async def wait_for_idle(awaitable, timeout):
+        nonlocal forced_idle
+        if not forced_idle and getattr(awaitable, "cr_code", None) is asyncio.Queue.get.__code__:
+            forced_idle = True
+            awaitable.close()
+            raise TimeoutError
+        return await asyncio.wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(scheduler, "wait_for", wait_for_idle)
+    monkeypatch.setattr(http_bridge_streaming_module, "scheduler_for", lambda _: scheduler)
+    monkeypatch.setattr(http_bridge_streaming_module, "_http_bridge_eventless_max_keepalive_count", lambda *a, **k: 1)
+    monkeypatch.setattr(service._durable_bridge, "get_operation", lookup)
+    monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", retry_then_complete)
+
+    events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.1", "instructions": "Return OK", "input": "hello", "stream": True},
+        headers={"x-codex-session-id": "idle-progress"},
+    )
+    assert forced_idle and lookup_called
+    assert len(connects) == len(upstream.sent_text) == 1
+    if progress:
+        assert [event["type"] for event in events] == ["response.created", "response.completed"]
+    else:
+        assert events[-1]["type"] == "response.failed"
+        assert events[-1]["response"]["error"]["code"] == "bridge_eventless_timeout"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["idle-race", "lookup-error"])
 async def test_http_bridge_durable_clean_close_replay(async_client, app_instance, monkeypatch, case):
     instance_id = socket.gethostname()

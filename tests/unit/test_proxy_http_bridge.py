@@ -6028,7 +6028,9 @@ async def test_retry_http_bridge_precreated_request_replays_accepted_lifecycle_a
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     request_state = _accepted_bridge_request_state(
         request_id="req-accepted-close",
-        account_response_create_lease=cast(Any, object()),
+        account_response_create_lease=proxy_service.AccountLease(
+            "lease-accepted-close", "acc-bridge", "response_create", time.monotonic()
+        ),
     )
     session = _make_bridge_session(
         key=proxy_service._HTTPBridgeSessionKey("request", "bridge-accepted-close", None),
@@ -6080,7 +6082,9 @@ async def test_retry_http_bridge_precreated_request_replays_an_accepted_anchored
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     request_state = _accepted_anchored_bridge_request_state(
         request_id="req-accepted-anchored-retry",
-        account_response_create_lease=cast(Any, object()),
+        account_response_create_lease=proxy_service.AccountLease(
+            "lease-accepted-anchored-retry", "acc-bridge", "response_create", time.monotonic()
+        ),
     )
     session = _make_bridge_session(
         key=proxy_service._HTTPBridgeSessionKey("request", "bridge-accepted-anchored-retry", None),
@@ -30405,7 +30409,9 @@ async def test_retry_http_bridge_precreated_request_consumes_each_clean_close_on
         request_text='{"type":"response.create","model":"gpt-5.4","input":"hello"}',
         transport="http",
         replay_count=1,
-        account_response_create_lease=cast(Any, object()),
+        account_response_create_lease=proxy_service.AccountLease(
+            "lease-clean-close-generation", "acc-bridge", "response_create", time.monotonic()
+        ),
     )
     session = _make_bridge_session(
         key=proxy_service._HTTPBridgeSessionKey("session_header", "bridge-clean-generation", None),
@@ -30587,6 +30593,47 @@ async def test_retry_http_bridge_fresh_hard_request_excludes_silent_account(
     assert reconnect_call is not None
     assert reconnect_call.kwargs["request_state"] is request_state
     release_lease.assert_awaited_once_with(old_lease)
+
+
+@pytest.mark.asyncio
+async def test_retry_http_bridge_precreated_replaces_lease_owned_by_other_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    old_lease = proxy_service.AccountLease("lease-a", "acc-a", "response_create", time.monotonic())
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-lease-owner",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        awaiting_response_created=True,
+        request_text='{"type":"response.create","model":"gpt-5.4","input":"hello"}',
+        transport="http",
+        account_response_create_lease=old_lease,
+    )
+    session = _make_bridge_session(
+        key_value="bridge-lease-owner",
+        pending_requests=deque([request_state]),
+        queued_request_count=1,
+    )
+    session.account = cast(Any, SimpleNamespace(id="acc-b", status=AccountStatus.ACTIVE))
+    session.last_upstream_close_code = 1011
+    session.upstream = cast(Any, SimpleNamespace(send_text=AsyncMock(), close=AsyncMock()))
+    new_lease = proxy_service.AccountLease("lease-b", "acc-b", "response_create", time.monotonic())
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service, "_reconnect_http_bridge_session", AsyncMock())
+    release_lease = AsyncMock()
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", release_lease)
+    acquire = AsyncMock(return_value=new_lease)
+    monkeypatch.setattr(service, "_acquire_account_response_create_lease_or_overload", acquire)
+
+    assert await service._retry_http_bridge_precreated_request(session) is True
+    release_lease.assert_awaited_once_with(old_lease)
+    assert acquire.await_args is not None
+    assert acquire.await_args.kwargs["account_id"] == "acc-b"
+    assert request_state.account_response_create_lease is new_lease
 
 
 @pytest.mark.asyncio
@@ -47978,7 +48025,9 @@ async def test_zero_event_replay_preserves_safety_guards(monkeypatch, blocked):
         awaiting_response_created=True,
         event_queue=asyncio.Queue(),
         request_text='{"type":"response.create","model":"gpt-5.4","input":"hello"}',
-        account_response_create_lease=cast(Any, object()),
+        account_response_create_lease=proxy_service.AccountLease(
+            "lease-zero-event", "acc-bridge", "response_create", time.monotonic()
+        ),
     )
     if blocked == "events":
         state.response_event_count = 1

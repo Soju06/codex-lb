@@ -4209,6 +4209,20 @@ class _HTTPBridgeRequestSubmitMixin:
                     request_state=request_state,
                     **reconnect_reader_kwargs,
                 )
+            # The reconnect may have selected a different account than the one
+            # that issued the held lease. Release the stale lease so the
+            # acquisition below admits the selected account within its caps.
+            held_lease = request_state.account_response_create_lease
+            if held_lease is not None and held_lease.account_id != session.account.id:
+                await self._release_request_state_account_response_create_lease(request_state)
+                stale_deadline = request_state.bridge_request_deadline
+                if stale_deadline is None:
+                    stale_deadline = request_state.started_at + _http_bridge_request_budget_seconds(
+                        _service_get_settings()
+                    )
+                if clock.monotonic() >= stale_deadline:
+                    request_state.clean_close_retry_result = False
+                    return False
             if request_state.account_response_create_lease is None:
                 current_settings = await _service_get_settings_cache().get()
                 request_state.account_response_create_lease = (

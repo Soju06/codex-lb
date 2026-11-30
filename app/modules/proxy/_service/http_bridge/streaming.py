@@ -4951,6 +4951,15 @@ class _HTTPBridgeStreamingMixin:
                                         keepalive_sent = False
                                         yielded_any = False
                                         continue
+                                    if (
+                                        not event_queue.empty()
+                                        or request_state.response_id
+                                        or request_state.replay_downstream_response_id
+                                        or request_state.response_event_count > 0
+                                        or request_state.latency_response_created_ms is not None
+                                    ):
+                                        keepalive_count = 0
+                                        continue
                                 retry_cooldown_seconds = await self._http_bridge_precreated_retry_cooldown_seconds(
                                     session
                                 )
@@ -5081,6 +5090,15 @@ class _HTTPBridgeStreamingMixin:
                                                 continue
                                             yield terminal_event
                                             break
+                                    if not retried and (
+                                        not event_queue.empty()
+                                        or request_state.response_id
+                                        or request_state.replay_downstream_response_id
+                                        or request_state.response_event_count > 0
+                                        or request_state.latency_response_created_ms is not None
+                                    ):
+                                        keepalive_count = 0
+                                        continue
                                     if retried:
                                         logger.info(
                                             "HTTP bridge stream idle recovery retried after circuit cooldown "

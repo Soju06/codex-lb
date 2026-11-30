@@ -2261,7 +2261,7 @@ def _make_test_account(
 def _make_test_usage(
     account_id: str = "a",
     window: str = "secondary",
-    used_percent: float = 10.0,
+    used_percent: float | None = 10.0,
     reset_at: int | None = None,
     recorded_at: datetime | None = None,
     window_minutes: int | None = None,
@@ -3750,8 +3750,18 @@ def test_state_from_account_rate_limited_checks_primary_freshness(monkeypatch):
     assert state.status == AccountStatus.RATE_LIMITED
 
 
-@pytest.mark.parametrize("primary_used,secondary_used", [(10.0, 100.0), (100.0, 10.0), (100.0, 100.0)])
-def test_state_from_account_fresh_exhausted_usage_keeps_unexpired_rate_limit(monkeypatch, primary_used, secondary_used):
+@pytest.mark.parametrize(
+    "primary_used,secondary_used,secondary_age",
+    [
+        (10.0, 100.0, 10),
+        (100.0, 10.0, 10),
+        (100.0, 100.0, 10),
+        pytest.param(None, 10.0, 140, id="null-primary-stale-secondary"),
+    ],
+)
+def test_state_from_account_keeps_rate_limit_without_available_fresh_usage(
+    monkeypatch, primary_used, secondary_used, secondary_age
+):
     now = 1_700_000_000.0
     blocked = now - 130.0
     future_reset = int(now + 3600)
@@ -3772,7 +3782,7 @@ def test_state_from_account_fresh_exhausted_usage_keeps_unexpired_rate_limit(mon
         window="secondary",
         used_percent=secondary_used,
         reset_at=int(now + 5 * 24 * 3600),
-        recorded_at=_epoch_to_naive_utc(now - 10),
+        recorded_at=_epoch_to_naive_utc(now - secondary_age),
     )
 
     state = _state_from_account(

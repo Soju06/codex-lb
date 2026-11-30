@@ -28,6 +28,8 @@ def _rate_limited_freshness_entry(
         and capacity_for_plan(account.plan_type, "monthly") is None
     ):
         long_window_entry = None
+    if long_window_entry is not None and long_window_entry.used_percent is None:
+        return None
     if capacity_for_plan(account.plan_type, "primary") == 0.0:
         # A synthetic primary row is not an applicable quota window for these
         # plans, so it cannot prove that the usable long window refreshed after
@@ -47,7 +49,7 @@ def _rate_limited_freshness_entry(
         and long_window_entry.recorded_at > primary_entry.recorded_at
     ):
         return long_window_entry
-    return primary_entry
+    return primary_entry if primary_entry.used_percent is not None else None
 
 
 def _usage_entry_recorded_after_block(entry: _UsageWindowEntry | None, blocked_at: float) -> bool:

@@ -714,6 +714,7 @@ _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR = "_codex_lb_teardown_started_at"
 _HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR = "_codex_lb_owner_task"
 _HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR = "_codex_lb_abort_error"
 _HTTP_BRIDGE_INFLIGHT_RELEASED_ATTR = "_codex_lb_released"
+_HTTP_BRIDGE_INFLIGHT_OWNER_OR_RELEASE_ATTR = "_codex_lb_owner_or_release"
 _HTTP_BRIDGE_INFLIGHT_OWNER_CANCELLED_ATTR = "_codex_lb_owner_cancelled_by_abort"
 # Provenance marker for bridge failures raised strictly before the current
 # request dispatched upstream. Only exceptions carrying this attribute are
@@ -971,20 +972,26 @@ async def _wait_for_http_bridge_retained_owner(
     # The slot is free once the exact marker is released, even while the
     # creator's request task keeps running (for example a raw-HTTP fallback).
     released = getattr(future, _HTTP_BRIDGE_INFLIGHT_RELEASED_ATTR, None)
-    watched: list[asyncio.Future[Any]] = []
     shared: asyncio.Future[Any] = owner_task
-    first_done: asyncio.Future[None] | None = None
     if isinstance(released, asyncio.Future):
-        first_done = asyncio.get_running_loop().create_future()
-        shared = first_done
+        owner_or_release: asyncio.Future[None] | None = getattr(
+            future, _HTTP_BRIDGE_INFLIGHT_OWNER_OR_RELEASE_ATTR, None
+        )
+        if owner_or_release is None:
+            notification: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
-        def _signal_first(_: Any, _first_done: asyncio.Future[None] = first_done) -> None:
-            if not _first_done.done():
-                _first_done.set_result(None)
+            # Detach the other source at completion, not on each observer's exit.
+            def _signal_first(done: asyncio.Future[Any]) -> None:
+                if not notification.done():
+                    other = released if done is owner_task else owner_task
+                    other.remove_done_callback(_signal_first)
+                    notification.set_result(None)
 
-        watched = [owner_task, released]
-        for watched_future in watched:
-            watched_future.add_done_callback(_signal_first)
+            owner_task.add_done_callback(_signal_first)
+            released.add_done_callback(_signal_first)
+            setattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_OR_RELEASE_ATTR, notification)
+            owner_or_release = notification
+        shared = owner_or_release
     try:
         await wait_on_shared_future(shared, timeout=timeout, scheduler=scheduler)
     except TimeoutError:
@@ -1000,9 +1007,6 @@ async def _wait_for_http_bridge_retained_owner(
         raise
     except BaseException:
         return True
-    finally:
-        for watched_future in watched:
-            watched_future.remove_done_callback(_signal_first)
     return True
 
 
@@ -1910,10 +1914,10 @@ async def _settle_failed_http_bridge_creation(
     async with service._http_bridge_lock:
         current_future = service._http_bridge_inflight_sessions.get(key)
         replacement_in_flight = current_future is not None and current_future is not inflight_future
-        if current_future is inflight_future:
+        if current_future is not None and current_future is inflight_future:
             if retain_current_marker and not hasattr(inflight_future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR):
                 setattr(inflight_future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, clock_for(service).monotonic())
-            if inflight_future is not None and not inflight_future.done():
+            if not inflight_future.done():
                 if isinstance(exc, asyncio.CancelledError):
                     inflight_future.cancel()
                 else:

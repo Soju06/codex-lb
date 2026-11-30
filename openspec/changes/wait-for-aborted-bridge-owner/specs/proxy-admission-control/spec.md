@@ -66,9 +66,18 @@ or return the structured local-overload HTTP 429; the creator's own rejection
 same-key waiter MUST treat a cancelled marker the same way and MAY adopt a
 creator's terminal error. The stale in-flight sweeper MUST reclaim a settled
 marker whose owner is still running once teardown exceeds the stale threshold.
+Waiters observing the same retained marker MUST share its owner-or-release
+notification so adding or timing out a waiter does not add or remove callbacks
+on either underlying future.
 If a session owner later finishes creation after its in-flight
 marker was evicted, the owner MUST NOT return an unregistered bridge session to
 the caller.
+
+If creation fails after opening a session, the creator MUST close that session
+even if it never registered a marker. An interrupted creation MUST release any
+selected account lease not handed off to a session, including interruption
+during refresh-failure handling. If creation is interrupted after detaching
+sessions for teardown, every detached session MUST still have a cleanup owner.
 
 #### Scenario: Gate contention queues within the bridge request budget
 

@@ -10,3 +10,4 @@
 - [x] 2.2 Cover cancellation-resistant owners remaining capacity-owned while the waiter returns 429.
 - [x] 2.3 Cover settled retained markers: unrelated capacity waiters never inherit the creator's rejection, cancelled markers do not spin, wedged owners are reclaimed by the sweeper.
 - [x] 2.4 Cover echoed generated turn-state classified from the recorded alias through the streaming entry point, and forwarded keys carrying signed provenance.
+- [x] 2.5 Verify failed creations without a marker, shared retained-marker notification, cancellation during permanent refresh failure, and cancellation with multiple detached sessions.

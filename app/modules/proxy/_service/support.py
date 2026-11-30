@@ -98,6 +98,9 @@ _MODEL_OUTPUT_EVENT_TYPES = frozenset(
         "response.output_tool_call.delta",
     }
 )
+_UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE = (
+    "Upstream websocket closed with code 1009 (message too big): a message exceeded a size limit."
+)
 _WEBSOCKET_FULL_REPLAY_WAIT_MIN_ITEMS = 20
 _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS = 0.05
 _HARD_HTTP_BRIDGE_AFFINITY_KINDS = frozenset(

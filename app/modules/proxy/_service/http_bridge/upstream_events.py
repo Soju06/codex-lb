@@ -128,7 +128,6 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _service_get_settings,
     _service_tier_from_event_payload,
     _upstream_websocket_disconnect_message,
-    _upstream_websocket_payload_too_large_message,
     _websocket_auth_request_can_switch_account,
     _websocket_downstream_response_id,
     _websocket_event_error_code,
@@ -162,6 +161,7 @@ from app.modules.proxy._service.support import (
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
     _MODEL_OUTPUT_EVENT_TYPES,
     _PENDING_TOOL_CALL_ITEM_TYPES,
+    _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _account_capacity_wait_payload,
     _clear_websocket_deferred_reasoning_downstream_texts,
@@ -2404,7 +2404,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                             else message.error_code or "stream_incomplete"
                         ),
                         error_message=(
-                            _upstream_websocket_payload_too_large_message()
+                            _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
                             if payload_too_large_close
                             else _upstream_websocket_disconnect_message(message)
                         ),

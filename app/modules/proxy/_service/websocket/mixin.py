@@ -339,6 +339,7 @@ from app.modules.proxy._service.support import (
     _MODEL_OUTPUT_EVENT_TYPES,
     _REQUEST_TRANSPORT_HTTP,
     _REQUEST_TRANSPORT_WEBSOCKET,
+    _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _account_capacity_wait_payload,
     _clear_websocket_precreated_replay_fallback,
@@ -435,7 +436,6 @@ from app.modules.proxy._service.websocket.helpers import (
     _serialize_websocket_error_event,
     _trim_websocket_previous_response_input_items,
     _upstream_websocket_disconnect_message,
-    _upstream_websocket_payload_too_large_message,
     _websocket_accepted_replay_can_switch_account,
     _websocket_accepted_replay_may_exclude_account,
     _websocket_auth_failure_requires_reauth,
@@ -1344,7 +1344,7 @@ async def _process_upstream_websocket_transport_end(
         pending_lock=anyio.Lock(),
         error_code=message_error_code or "stream_incomplete",
         error_message=(
-            _upstream_websocket_payload_too_large_message()
+            _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
             if payload_too_large_close
             else _upstream_websocket_disconnect_message(message)
         ),

@@ -2,67 +2,44 @@
 
 ### Requirement: Completed tool-search replay stays portable only when client-owned
 
-The Responses replay-safety predicate MUST treat a completed
-`tool_search_call` / `tool_search_output` pair as account-neutral only when the
-pair is self-contained and any declared execution owner is `client`. The call
-MUST carry dictionary `arguments` free of account-scoped or MCP state. The
-output MUST carry a `tools` list and MUST NOT carry an `output` field, MUST
-NOT be `failed`, and MUST NOT declare `execution: "server"` or any other
-non-client owner. Every `tools` element MUST be a loadable tool declaration in
-the shape Codex serializes: a `function` or `custom` declaration that passes
-the declared-tool account-neutrality rules (with an optional boolean
-`defer_loading`), or a `namespace` with a nonblank `name`, optional string
-`description`, and a `tools` list of such `function`/`custom` declarations.
-Any other element, including MCP, hosted, or container-bound declarations and
-nested namespaces, MUST fail closed. The HTTP bridge and WebSocket retry paths
-MAY trim a replayed tool-search call after this predicate succeeds, but MUST
-preserve its matching output and following user input.
+Replay safety MUST treat a completed `tool_search_call` / `tool_search_output` pair as account-neutral only when the pair is self-contained and any declared execution owner is `client`. HTTP bridge and WebSocket retries MAY trim the call only after the pair passes this predicate, and MUST preserve its matching output and following user input.
 
 #### Scenario: Client-owned tool-search pair can move accounts
 
-- **GIVEN** replay input containing a completed `tool_search_call` with
-  dictionary `arguments`
-- **AND** a matching completed `tool_search_output` whose `tools` list holds
-  `function` declarations and a `namespace` of deferred `function`
-  declarations, as Codex serializes them
-- **AND** both items either omit `execution` or declare `execution: "client"`
-- **WHEN** the proxy evaluates the replay for account-neutral retry
-- **THEN** the tool-search pair is accepted as portable replay state
+- **GIVEN** a completed `tool_search_call` with dictionary `arguments` that contain no account-scoped or MCP state
+- **AND** its matching completed `tool_search_output` has no `output` field and has a `tools` list of loadable `function` or `custom` declarations, optionally with boolean `defer_loading`, or a `namespace` with nonblank `name`, optional string `description`, and a list of valid `function` / `custom` declarations
+- **AND** both items omit `execution` or declare `execution: "client"`
+- **WHEN** the proxy evaluates the pair for account-neutral retry
+- **THEN** the pair is accepted as portable replay state
 
-#### Scenario: Server-owned tool-search output fails closed
+#### Scenario: Non-client tool-search owner fails closed
 
-- **GIVEN** replay input containing a completed client-owned
-  `tool_search_call`
-- **AND** its matching completed `tool_search_output` declares
-  `execution: "server"`
+- **GIVEN** a completed `tool_search_call` / `tool_search_output` pair where either item declares `execution` as `server` or another non-client value
 - **WHEN** the proxy evaluates the replay for account-neutral retry
 - **THEN** the replay is rejected as non-portable
 
 #### Scenario: Discovered tool declaration carries account-scoped state
 
-- **GIVEN** replay input containing a completed client-owned tool-search pair
-- **AND** its `tool_search_output.tools` contains an MCP declaration, a
-  container-bound declaration, an unknown field, or a `namespace` nesting one
-  of those
+- **GIVEN** a completed client-owned tool-search pair whose `tools` list contains MCP, hosted, container-bound, unknown, malformed, or nested-namespace declarations
 - **WHEN** the proxy evaluates the replay for account-neutral retry
 - **THEN** the replay is rejected as non-portable
 
 #### Scenario: Tool-search output uses a shape Codex does not emit
 
-- **GIVEN** replay input whose `tool_search_output` carries a string `output`
-  or omits `tools`
+- **GIVEN** replay input whose `tool_search_output` omits `tools`, carries an `output` field, or is marked `failed`
 - **WHEN** the proxy evaluates the replay for account-neutral retry
 - **THEN** the replay is rejected as non-portable
 
+#### Scenario: Retry preserves the matching output and following input
+
+- **GIVEN** a completed client-owned tool-search pair passes the replay-safety predicate and a user input follows the pair
+- **WHEN** an HTTP bridge or WebSocket retry trims the replayed call
+- **THEN** the matching output and following user input remain in order
+
+
 ### Requirement: Compact triggers are terminal and singular
 
-The canonical Responses compact endpoint MUST forward one terminal
-`compaction_trigger` unchanged. It MUST reject duplicate triggers and
-non-terminal trigger states before dispatching upstream work. The OpenAI
-compatible `/v1/responses/compact` endpoint MUST retain its existing duplicate
-terminal trigger normalization for compatible clients, but MUST reject a
-request that contains a `compaction_trigger` whose last top-level input item
-is not a trigger before the trailing developer/system hoist can hide it.
+The canonical Responses compact endpoint MUST forward one terminal `compaction_trigger` unchanged and reject duplicate or non-terminal triggers before upstream dispatch. The OpenAI-compatible `/v1/responses/compact` endpoint MUST retain normalization of duplicate terminal triggers and reject input whose last item is not a trigger before trailing developer/system hoisting.
 
 #### Scenario: One terminal trigger is forwarded
 
@@ -71,10 +48,16 @@ is not a trigger before the trailing developer/system hoist can hide it.
 - **WHEN** the proxy forwards the request upstream
 - **THEN** that trigger remains in the forwarded input
 
-#### Scenario: Duplicate trigger is rejected before upstream work
+#### Scenario: Canonical duplicate trigger is rejected before upstream work
 
-- **GIVEN** a compact request whose input contains more than one
-  `compaction_trigger`
+- **GIVEN** a canonical Responses compact request whose input contains more than one `compaction_trigger`
+- **WHEN** the proxy validates the request
+- **THEN** it returns a client error before dispatching upstream work
+
+
+#### Scenario: Canonical compact rejects a non-terminal trigger
+
+- **GIVEN** a canonical Responses compact request with a `compaction_trigger` followed by a non-trigger input item
 - **WHEN** the proxy validates the request
 - **THEN** it returns a client error before dispatching upstream work
 
@@ -88,11 +71,8 @@ is not a trigger before the trailing developer/system hoist can hide it.
 
 #### Scenario: OpenAI-compatible compact rejects a trigger hidden by a trailing developer message
 
-- **WHEN** a client calls `POST /v1/responses/compact` with a
-  `compaction_trigger` followed by a trailing developer message
-- **THEN** codex-lb returns HTTP 400 with `param: "input"` before dispatching
-  upstream work
-
+- **WHEN** a client calls `POST /v1/responses/compact` with a `compaction_trigger` followed by a trailing developer or system message
+- **THEN** codex-lb returns HTTP 400 with `param: "input"` before dispatching upstream work
 ## MODIFIED Requirements
 
 ### Requirement: Verified full resend can recover from selection-time owner loss

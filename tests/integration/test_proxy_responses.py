@@ -21,8 +21,8 @@ import app.modules.proxy.service as proxy_module
 from app.core.auth import generate_unique_account_id
 from app.core.auth.refresh import RefreshError, TokenRefreshResult
 from app.core.config.settings import Settings
-from app.core.http_protocol import HTTP_DISCONNECTED_STATE
 from app.core.crypto import TokenEncryptor
+from app.core.http_protocol import HTTP_DISCONNECTED_STATE
 from app.core.openai.models import CompactResponsePayload
 from app.core.openai.requests import ResponsesRequest
 from app.core.types import JsonValue

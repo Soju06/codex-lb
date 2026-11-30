@@ -2,7 +2,7 @@
 
 ### Requirement: Closed conversation archive hours are re-encoded as zstd
 
-The conversation archive writer MUST re-encode a closed hourly `.jsonl.gz` file as `.jsonl.zst` in the background. An hour is closed when the writer targets a later hour and the file has not been modified for at least five minutes. The `.jsonl.gz` original MUST be removed only after the decompressed SHA-256 of the new file equals the decompressed SHA-256 of the expected content: the gzip content when no `.jsonl.zst` exists for that hour or the existing one is a prefix of the gzip content, otherwise the existing `.jsonl.zst` content followed by the gzip content. The writer MUST leave the gzip file in place when it is unreadable, or when verification fails. The swap MUST be skipped if the gzip file changed while it was being re-encoded. An existing `.jsonl.zst` for the same hour MUST never be replaced by less content. The archive reader MUST accept `.jsonl.zst` files wherever it accepts `.jsonl.gz` and legacy `.jsonl` files.
+The archive writer MUST re-encode closed hourly `.jsonl.gz` files as `.jsonl.zst` in the background. An hour is closed when the writer targets a later hour and the file has been idle for at least five minutes. The sealer MUST use unique staging and at most two compression worker threads. Processes sharing an archive directory MUST serialize sealing with a file lock.
 
 #### Scenario: closed hour is sealed
 
@@ -11,16 +11,20 @@ The conversation archive writer MUST re-encode a closed hourly `.jsonl.gz` file 
 - **THEN** `2026-04-29T10.jsonl.zst` exists with identical decompressed content
 - **AND** `2026-04-29T10.jsonl.gz` no longer exists
 
+#### Scenario: quiet-period file is retried
+
+- **GIVEN** a closed hour skipped because it was modified less than five minutes ago
+- **WHEN** the quiet period elapses without further writes
+- **THEN** the sealer runs again and seals that hour
+
+### Requirement: Archive sealing preserves original records
+
+The final switch MUST exclude appends and MUST retain gzip if it changed during encoding, is unreadable, or fails verification. Before removing gzip, the sealer MUST verify the decompressed SHA-256 of the zstd output. Expected content is gzip alone if old zstd is absent or is a prefix of gzip; otherwise it is old zstd followed by gzip. A process exit during the switch MUST NOT lose records or cause them to be merged twice.
+
 #### Scenario: verification failure keeps the original
 
 - **WHEN** the re-encoded file does not match the gzip original
 - **THEN** the gzip file is kept and the partial output is removed
-
-#### Scenario: reader serves both formats
-
-- **GIVEN** one hour stored as `.jsonl.zst` and another as `.jsonl.gz`
-- **WHEN** an authenticated dashboard admin opens request details or lists archive records
-- **THEN** records from both files are returned
 
 #### Scenario: append during sealing keeps the original
 
@@ -40,11 +44,10 @@ The conversation archive writer MUST re-encode a closed hourly `.jsonl.gz` file 
 - **THEN** the reader reads both files
 - **AND** the sealer appends the gzip content to the zstd file as another frame, verifies the combined content, and removes the gzip
 
-#### Scenario: quiet-period file is retried
+#### Scenario: process exits before publication
 
-- **GIVEN** a closed hour skipped because it was modified less than five minutes ago
-- **WHEN** the quiet period elapses without further writes
-- **THEN** the sealer runs again and seals that hour
+- **WHEN** a sealer exits before publishing the verified zstd file
+- **THEN** the gzip remains intact and another sealer can use its own staging file
 
 #### Scenario: archive directory is shared across processes
 
@@ -54,9 +57,17 @@ The conversation archive writer MUST re-encode a closed hourly `.jsonl.gz` file 
 - **AND** no other process seals in that directory until the first releases the sealer lock
 - **AND** gzip appends cannot interleave with checking the source and publishing its replacement
 
-#### Scenario: process exits during sealing
+### Requirement: Archive readers recognize both formats
 
-- **WHEN** a sealer exits before publishing the verified zstd file
-- **THEN** the gzip remains intact and another sealer can use its own staging file
+The reader MUST accept `.jsonl.zst` wherever it accepts `.jsonl.gz` or legacy `.jsonl`. When a process exit leaves redundant gzip and zstd copies, archive listings MUST return the affected records once.
+
+#### Scenario: reader serves both formats
+
+- **GIVEN** one hour stored as `.jsonl.zst` and another as `.jsonl.gz`
+- **WHEN** an authenticated dashboard admin opens request details or lists archive records
+- **THEN** records from both files are returned
+
+#### Scenario: process exits after late append publication
+
 - **WHEN** a sealer exits after publishing a zstd file that incorporates late gzip appends but before removing the gzip
 - **THEN** archive listings show the incorporated records once and subsequent writes or seals do not incorporate them again

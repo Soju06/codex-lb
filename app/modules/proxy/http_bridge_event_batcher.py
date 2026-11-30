@@ -595,18 +595,14 @@ class HttpBridgeOperationEventBatcher:
     async def _drain_terminal_tasks(self, tasks: tuple[asyncio.Task[Any], ...], *, kind: str) -> None:
         if not tasks:
             return
-        for task in tasks:
-            task.cancel()
+        if kind == "finalize":
+            for task in tasks:
+                task.cancel()
         _, pending = await asyncio.wait(tasks, timeout=max(self._terminal_append_timeout_seconds, 0.0))
         if not pending:
             return
-        # A cancelled append/finalize whose session rollback/close is shielded
-        # behind the SQLite writer absorbs the cancellation and keeps owning an
-        # AsyncSession until the durable layer's own bounded teardown returns.
-        # Dropping it from the tracking set here would leave a live task to be
-        # destroyed with the event loop; own it to completion instead, as the
-        # pre-batcher handler did when it awaited the write directly. The
-        # durable layer bounds a wedged SQLite teardown, so this cannot hang.
+        # Keep owning unfinished writes before database teardown. The first wait
+        # sets the warning threshold; it does not cancel an in-flight append.
         logger.warning(
             "HTTP bridge terminal %s tasks still pending after close bound; awaiting completion "
             "count=%d timeout_seconds=%.1f task_names=%s",
@@ -615,4 +611,4 @@ class HttpBridgeOperationEventBatcher:
             self._terminal_append_timeout_seconds,
             sorted(task.get_name() for task in pending),
         )
-        await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.wait(pending)

@@ -25,3 +25,10 @@ or rewrite a settled outcome.
 - **THEN** the cancellation propagates to the caller
 - **AND** the append is not cancelled and runs to completion
 - **AND** another connection can then take the SQLite writer slot
+
+#### Scenario: Shutdown drains a retained terminal append
+
+- **GIVEN** a terminal append is still running after its caller stopped waiting
+- **WHEN** the event spooler closes for shutdown
+- **THEN** the spooler waits for the append to finish without cancelling it
+- **AND** the append releases the SQLite writer slot before the spooler closes

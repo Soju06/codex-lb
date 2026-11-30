@@ -16,6 +16,11 @@ shape (an `additional_tools` bundle followed by its developer message) when
 locating the stored pending call, and MUST fail closed when the raw stored
 prefix cannot be parsed.
 
+The raw-body rejection MUST remain authoritative through owner-unavailable
+recovery; projection MUST NOT strip the evidence and permit a replacement
+account to receive the replay.
+
+
 #### Scenario: Suffix settles pending calls from the stored prefix
 
 - **GIVEN** the verified stored prefix contains a supported direct tool call
@@ -31,6 +36,13 @@ prefix cannot be parsed.
 - **WHEN** the fresh suffix settles that call with an output carrying an `id`
 - **THEN** account-neutral replay proof fails
 - **AND** the same suffix without the `id` is accepted
+
+#### Scenario: Owner-unavailable recovery keeps response-owned output rejected
+
+- **GIVEN** the verified stored prefix contains a pending direct tool call
+- **AND** its settling suffix output carries a response-owned `id`
+- **WHEN** the previous response owner is unavailable
+- **THEN** no replacement account receives the replay
 
 #### Scenario: Malformed prefix-settling output fails closed
 

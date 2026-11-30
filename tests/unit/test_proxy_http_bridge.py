@@ -28323,15 +28323,18 @@ async def test_stream_via_http_bridge_fails_closed_before_file_affinity_when_pre
         ("orphan_output", False, None),
         ("response_owned_developer", False, None),
         ("response_owned_stored_developer", False, None),
+        ("response_owned_prefix_output_id", False, None),
         ("missing_owner", False, None),
     ],
 )
 async def test_stream_via_http_bridge_projects_plaintext_durable_full_resend_when_owner_is_unavailable(
+    db_setup: bool,
     monkeypatch: pytest.MonkeyPatch,
     unsafe_replay_input: str | None,
     replace_retired_gate: bool,
     stored_model: str | None,
 ) -> None:
+    del db_setup
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     account_neutral_classifier = Mock(
         wraps=http_bridge_streaming_module._http_bridge_payload_is_account_neutral_fresh_replay
@@ -28395,12 +28398,14 @@ async def test_stream_via_http_bridge_projects_plaintext_durable_full_resend_whe
             "internal_chat_message_metadata_passthrough": owner_metadata,
         }
     )
-    retained_boundary_output: proxy_service.JsonValue = {
+    retained_boundary_output: dict[str, proxy_service.JsonValue] = {
         "type": "function_call_output",
         "call_id": "call_old",
         "output": "old output",
         "internal_chat_message_metadata_passthrough": owner_metadata,
     }
+    if unsafe_replay_input == "response_owned_prefix_output_id":
+        retained_boundary_output["id"] = "fc_owner_output"
     new_input: proxy_service.JsonValue = {
         "role": "user",
         "content": [{"type": "input_text", "text": "next question"}],
@@ -28482,6 +28487,9 @@ async def test_stream_via_http_bridge_projects_plaintext_durable_full_resend_whe
         latest_response_id="resp_completed_anchor",
         latest_input_item_count=len(historical_input),
         latest_input_full_fingerprint=proxy_service._fingerprint_input_items(historical_input),
+        latest_pending_tool_calls=(
+            {"call_old": "function_call"} if unsafe_replay_input == "response_owned_prefix_output_id" else None
+        ),
         model=stored_model,
     )
     owner_unavailable = ProxyResponseError(
@@ -28620,6 +28628,7 @@ async def test_stream_via_http_bridge_projects_plaintext_durable_full_resend_whe
             "missing_prior_output",
             "orphan_output",
             "response_owned_developer",
+            "response_owned_prefix_output_id",
             "response_owned_stored_developer",
         }:
             account_neutral_classifier.assert_not_called()

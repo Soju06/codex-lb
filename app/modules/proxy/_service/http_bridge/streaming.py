@@ -1618,6 +1618,7 @@ class _HTTPBridgeStreamingMixin:
         def classify_durable_full_resend(
             lookup: DurableBridgeLookup,
         ) -> tuple[int | None, str | None, bool, _AccountNeutralReplayRejection | None]:
+            nonlocal durable_full_resend_retains_required_context_cache
             anchor_rejection = _durable_full_resend_anchor_rejection(
                 payload,
                 lookup,
@@ -1633,6 +1634,7 @@ class _HTTPBridgeStreamingMixin:
                 stored_count=stored_count,
                 pending_tool_calls=pending_tool_calls,
             ):
+                durable_full_resend_retains_required_context_cache = False
                 return stored_count, lookup.latest_input_full_fingerprint, False, None
             replay_projection = project_responses_input_for_account_neutral_fresh_replay(
                 raw_input_items,

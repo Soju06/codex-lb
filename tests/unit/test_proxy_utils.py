@@ -6,7 +6,6 @@ import gc
 import hashlib
 import json
 import logging
-import re
 import socket
 import ssl
 import sys
@@ -9928,7 +9927,7 @@ async def test_native_codex_stream_preserves_missing_terminal_without_synthesis(
 
 
 @pytest.mark.asyncio
-async def test_native_codex_stream_translates_marked_synthetic_transport_terminal() -> None:
+async def test_native_codex_stream_suppresses_marked_synthetic_transport_terminal() -> None:
     async def synthetic_failure_stream() -> AsyncIterator[str]:
         yield (
             'data: {"type":"response.failed","_codex_lb_synthetic_transport_failure":true,'
@@ -9937,34 +9936,19 @@ async def test_native_codex_stream_translates_marked_synthetic_transport_termina
         )
         yield "data: [DONE]\n\n"
 
-    events = [
-        event_block
-        async for event_block in proxy_api._normalize_public_responses_stream(
-            synthetic_failure_stream(),
-            enforce_openai_sdk_contract=False,
-            preserve_native_failure_lifecycle=True,
-        )
-    ]
-
-    # codex-lb has already given up: rather than re-raising (which would
-    # close the already-200'd stream with zero bytes), it must emit exactly
-    # one terminal ``response.failed`` naming a retryable code, then end the
-    # stream (the ``data: [DONE]`` upstream sent after the marked event is
-    # never reached/forwarded).
-    assert len(events) == 1
-    payload = parse_sse_data_json(events[0])
-    assert payload is not None
-    assert payload["type"] == "response.failed"
-    response = cast(dict[str, JsonValue], payload["response"])
-    error = cast(dict[str, JsonValue], response["error"])
-    assert error["code"] == "rate_limit_exceeded"
-    error_message = cast(str, error["message"])
-    assert re.match(r"^Please try again in 5s\. ", error_message)
-    assert "upstream_request_timeout" in error_message
+    with pytest.raises(proxy_module.ProxyResponseError):
+        _ = [
+            event_block
+            async for event_block in proxy_api._normalize_public_responses_stream(
+                synthetic_failure_stream(),
+                enforce_openai_sdk_contract=False,
+                preserve_native_failure_lifecycle=True,
+            )
+        ]
 
 
 @pytest.mark.asyncio
-async def test_native_codex_stream_translates_marked_incomplete_terminal() -> None:
+async def test_native_codex_stream_suppresses_marked_incomplete_terminal_as_eof() -> None:
     async def synthetic_failure_stream() -> AsyncIterator[str]:
         yield (
             'data: {"type":"response.failed","_codex_lb_synthetic_transport_failure":true,'
@@ -9973,66 +9957,15 @@ async def test_native_codex_stream_translates_marked_incomplete_terminal() -> No
         )
         yield "data: [DONE]\n\n"
 
-    events = [
-        event_block
-        async for event_block in proxy_api._normalize_public_responses_stream(
-            synthetic_failure_stream(),
-            enforce_openai_sdk_contract=False,
-            preserve_native_failure_lifecycle=True,
-        )
-    ]
-
-    assert len(events) == 1
-    payload = parse_sse_data_json(events[0])
-    assert payload is not None
-    assert payload["type"] == "response.failed"
-    response = cast(dict[str, JsonValue], payload["response"])
-    error = cast(dict[str, JsonValue], response["error"])
-    assert error["code"] == "rate_limit_exceeded"
-    error_message = cast(str, error["message"])
-    assert re.match(r"^Please try again in 5s\. ", error_message)
-    assert "stream_incomplete" in error_message
-
-
-@pytest.mark.asyncio
-async def test_native_giveup_closes_the_inner_stream_chain() -> None:
-    class ClosableStream:
-        def __init__(self) -> None:
-            self.closed = False
-            self._blocks = iter(
-                [
-                    'data: {"type":"response.failed","_codex_lb_synthetic_transport_failure":true,'
-                    '"response":{"status":"failed","error":{"code":"stream_incomplete",'
-                    '"message":"Native upstream transport ended before a terminal event"}}}\n\n',
-                    "data: [DONE]\n\n",
-                ]
+    with pytest.raises(proxy_module.ProxyResponseError):
+        _ = [
+            event_block
+            async for event_block in proxy_api._normalize_public_responses_stream(
+                synthetic_failure_stream(),
+                enforce_openai_sdk_contract=False,
+                preserve_native_failure_lifecycle=True,
             )
-
-        def __aiter__(self) -> "ClosableStream":
-            return self
-
-        async def __anext__(self) -> str:
-            try:
-                return next(self._blocks)
-            except StopIteration as exc:
-                raise StopAsyncIteration from exc
-
-        async def aclose(self) -> None:
-            self.closed = True
-
-    source = ClosableStream()
-    iterator = proxy_api._normalize_public_responses_stream(
-        source,
-        enforce_openai_sdk_contract=False,
-        preserve_native_failure_lifecycle=True,
-    )
-
-    event = await iterator.__anext__()
-    payload = parse_sse_data_json(event)
-    assert payload is not None
-    assert payload["type"] == "response.failed"
-    await cast(Any, iterator).aclose()
-    assert source.closed is True
+        ]
 
 
 @pytest.mark.asyncio
@@ -10058,85 +9991,30 @@ async def test_non_native_stream_emits_synthetic_transport_terminal_without_inte
 
 
 @pytest.mark.asyncio
-async def test_native_codex_stream_emits_retryable_terminal_event_instead_of_reraising() -> None:
-    class FailingClosableStream:
-        def __init__(self) -> None:
-            self.closed = False
-
-        def __aiter__(self) -> "FailingClosableStream":
-            return self
-
-        async def __anext__(self) -> str:
-            raise proxy_module.ProxyResponseError(
-                502,
-                openai_error("upstream_request_timeout", "timed out; try again in 99s"),
-                retry_after_seconds=7,
-            )
-
-        async def aclose(self) -> None:
-            self.closed = True
-
-    failed_stream = FailingClosableStream()
-
-    events = [
-        event
-        async for event in proxy_api._stream_response_error_events(
-            failed_stream,
-            owns_reservation=False,
-            reservation=None,
-            preserve_native_failure_lifecycle=True,
-        )
-    ]
-
-    # Starlette has already sent the 200 by the time codex-lb gives up here,
-    # so a bare re-raise used to close the stream with zero bytes (the
-    # "Stream disconnected before completion" symptom). It must instead
-    # surface exactly one named, retryable terminal event.
-    assert len(events) == 1
-    payload = parse_sse_data_json(events[0])
-    assert payload is not None
-    assert payload["type"] == "response.failed"
-    response = cast(dict[str, JsonValue], payload["response"])
-    error = cast(dict[str, JsonValue], response["error"])
-    assert error["code"] == "rate_limit_exceeded"
-    error_message = cast(str, error["message"])
-    assert "upstream_request_timeout" in error_message
-    assert "timed out; try again in 99s" in error_message
-    assert re.match(r"^Please try again in 7s\. ", error_message)
-    assert failed_stream.closed is True
-
-
-@pytest.mark.asyncio
-async def test_native_codex_stream_error_events_default_retry_delay_when_unknown() -> None:
+async def test_native_codex_stream_reraises_transport_failure_without_terminal_event() -> None:
     async def failed_stream() -> AsyncIterator[str]:
         raise proxy_module.ProxyResponseError(
             502,
-            openai_error("stream_idle_timeout", "idle too long"),
+            openai_error("upstream_request_timeout", "timed out"),
         )
         yield ""  # pragma: no cover
 
-    events = [
-        event
-        async for event in proxy_api._stream_response_error_events(
-            failed_stream(),
-            owns_reservation=False,
-            reservation=None,
-            preserve_native_failure_lifecycle=True,
-        )
-    ]
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        _ = [
+            event
+            async for event in proxy_api._stream_response_error_events(
+                failed_stream(),
+                owns_reservation=False,
+                reservation=None,
+                preserve_native_failure_lifecycle=True,
+            )
+        ]
 
-    assert len(events) == 1
-    payload = parse_sse_data_json(events[0])
-    assert payload is not None
-    response = cast(dict[str, JsonValue], payload["response"])
-    error = cast(dict[str, JsonValue], response["error"])
-    assert error["code"] == "rate_limit_exceeded"
-    error_message = cast(str, error["message"])
-    assert re.match(r"^Please try again in 5s\. ", error_message)
+    assert _proxy_error_code(exc_info.value) == "upstream_request_timeout"
 
 
 @pytest.mark.asyncio
-async def test_native_giveup_terminal_releases_the_account_lease_through_the_real_chain(monkeypatch):
+async def test_native_transport_failure_after_event_closes_the_upstream_stream(monkeypatch) -> None:
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
     account = _make_account("acc_native_giveup_lease")
@@ -10147,6 +10025,11 @@ async def test_native_giveup_terminal_releases_the_account_lease_through_the_rea
         acquired_at=0.0,
     )
     settings = _make_proxy_settings()
+    settings.http_responses_session_bridge_enabled = False
+    settings.http_responses_session_bridge_max_sessions = 256
+    settings.http_responses_session_bridge_queue_limit = 8
+    settings.http_responses_session_bridge_prompt_cache_idle_ttl_seconds = 3600
+    settings.http_responses_session_bridge_gateway_safe_mode = False
 
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
@@ -10160,80 +10043,54 @@ async def test_native_giveup_terminal_releases_the_account_lease_through_the_rea
     release_lease = AsyncMock()
     monkeypatch.setattr(service._load_balancer, "release_account_lease", release_lease)
 
-    async def failing_stream(*args, **kwargs):
+    opened: list[int] = []
+    closed: list[int] = []
+
+    async def stream_then_transport_failure(*args, **kwargs):
         del args, kwargs
-        raise proxy_module.ProxyResponseError(
-            502,
-            openai_error("upstream_request_timeout", "timed out; try again in 99s"),
-            retry_after_seconds=7,
-        )
-        yield ""  # pragma: no cover
+        generator_id = len(opened)
+        opened.append(generator_id)
+        try:
+            yield 'data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}\n\n'
+            yield (
+                'data: {"type":"response.failed","_codex_lb_synthetic_transport_failure":true,'
+                '"response":{"status":"failed","error":{"code":"upstream_request_timeout",'
+                '"message":"Proxy request budget exhausted"}}}\n\n'
+            )
+        finally:
+            closed.append(generator_id)
 
-    monkeypatch.setattr(proxy_service, "core_stream_responses", failing_stream)
+    monkeypatch.setattr(proxy_service, "core_stream_responses", stream_then_transport_failure)
 
-    events = [
-        event
-        async for event in proxy_api._normalize_public_responses_stream(
-            proxy_api._stream_response_error_events(
-                service._stream_with_retry(
-                    _make_transport_policy_payload(),
-                    {"user-agent": "codex_exec/0.150.1 (Ubuntu; x86_64)", "originator": "codex_exec"},
-                    codex_session_affinity=False,
-                    propagate_http_errors=False,
-                    openai_cache_affinity=False,
-                    api_key=None,
-                    api_key_reservation=None,
-                    suppress_text_done_events=False,
-                    request_transport="http",
-                    upstream_stream_transport_override=None,
-                ),
-                owns_reservation=False,
-                reservation=None,
-                preserve_native_failure_lifecycle=True,
+    chain = proxy_api._normalize_public_responses_stream(
+        proxy_api._stream_response_error_events(
+            service.stream_http_responses(
+                _make_transport_policy_payload(),
+                {"user-agent": "codex_exec/0.150.1 (Ubuntu; x86_64)", "originator": "codex_exec"},
+                codex_session_affinity=False,
+                propagate_http_errors=False,
+                openai_cache_affinity=False,
+                api_key=None,
+                api_key_reservation=None,
+                suppress_text_done_events=False,
+                http_bridge_active=False,
             ),
-            preserve_native_failure_lifecycle=True,
-        )
-    ]
-
-    terminal = [e for e in events if (parse_sse_data_json(e) or {}).get("type") == "response.failed"]
-    assert terminal, events
-    # The give-up terminal must not leak the account lease: consuming the
-    # wrapped stream to completion closes the inner retry generator, whose
-    # cleanup releases every tracked stream lease.
-    release_lease.assert_any_await(lease)
-
-
-@pytest.mark.asyncio
-async def test_native_codex_stream_error_events_unaffected_for_non_giveup_codes() -> None:
-    """Errors outside the overload/transport-failure set are untouched by
-    this patch: they keep going through the pre-existing terminal-event path
-    with their own code (not relabeled to rate_limit_exceeded, and not
-    re-raised -- only the four give-up codes are special-cased for native
-    clients)."""
-
-    async def failed_stream() -> AsyncIterator[str]:
-        raise proxy_module.ProxyResponseError(
-            502,
-            openai_error("bridge_continuity_persistence_failed", "retry the request"),
-        )
-        yield ""  # pragma: no cover
-
-    events = [
-        event
-        async for event in proxy_api._stream_response_error_events(
-            failed_stream(),
             owns_reservation=False,
             reservation=None,
             preserve_native_failure_lifecycle=True,
-        )
-    ]
+        ),
+        preserve_native_failure_lifecycle=True,
+    )
+    with pytest.raises(proxy_module.ProxyResponseError):
+        async for _event in chain:
+            pass
 
-    assert len(events) == 1
-    payload = parse_sse_data_json(events[0])
-    assert payload is not None
-    response = cast(dict[str, JsonValue], payload["response"])
-    error = cast(dict[str, JsonValue], response["error"])
-    assert error["code"] == "bridge_continuity_persistence_failed"
+    # The native give-up raises from the middle of the chain while the
+    # upstream generator is suspended at its yield. Its finally must run,
+    # and the account lease must be released.
+    assert opened
+    release_lease.assert_any_await(lease)
+    assert closed == opened
 
 
 @pytest.mark.asyncio
@@ -10244,8 +10101,8 @@ async def test_native_codex_stream_surfaces_local_pre_dispatch_refusal_as_unmark
     ``stream_incomplete``, which is also how an upstream transport failure ends,
     so without the provenance flag the native lifecycle aborted the committed
     body and the client received nothing at all. The terminal must also stay
-    unmarked — proxy-owned refusals must not be relabeled as exhausted upstream
-    transport.
+    unmarked — ``_normalize_public_responses_stream`` turns a terminal marked as
+    a synthetic transport failure back into an abort for native clients.
     """
 
     def _refusal(*, local_pre_dispatch_refusal: bool) -> proxy_module.ProxyResponseError:
@@ -10285,24 +10142,20 @@ async def test_native_codex_stream_surfaces_local_pre_dispatch_refusal_as_unmark
         raise _refusal(local_pre_dispatch_refusal=False)
         yield ""  # pragma: no cover
 
-    # An observed upstream transport failure now gets the same named terminal
-    # even without the local-refusal provenance flag. The flag still matters
-    # because it keeps a proxy-owned refusal on the original public code and
-    # prevents synthetic transport marking.
-    unflagged_events = [
-        parse_sse_data_json(event)
-        async for event in proxy_api._stream_response_error_events(
-            unflagged_stream(),
-            owns_reservation=False,
-            reservation=None,
-            preserve_native_failure_lifecycle=True,
-        )
-    ]
-    assert len(unflagged_events) == 1
-    assert unflagged_events[0] is not None
-    unflagged_response = cast(dict[str, JsonValue], unflagged_events[0]["response"])
-    unflagged_error = cast(dict[str, JsonValue], unflagged_response["error"])
-    assert unflagged_error["code"] == "rate_limit_exceeded"
+    # The same error without the provenance flag still ends the native stream
+    # without a terminal: the flag is the whole of the new behaviour.
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        _ = [
+            event
+            async for event in proxy_api._stream_response_error_events(
+                unflagged_stream(),
+                owns_reservation=False,
+                reservation=None,
+                preserve_native_failure_lifecycle=True,
+            )
+        ]
+
+    assert _proxy_error_code(exc_info.value) == "stream_incomplete"
 
 
 def test_stream_startup_error_response_preserves_exact_retry_after_header() -> None:
@@ -20956,70 +20809,6 @@ async def test_stream_with_retry_finalizes_generated_terminal_failure_before_dow
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     settle_stream_usage.assert_awaited_once()
     record_success.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_native_stream_with_retry_keeps_exhausted_transport_marker(monkeypatch):
-    """A native committed stream must hand transport provenance to the API edge."""
-    settings = _make_proxy_settings()
-    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
-    account = _make_account("acc_native_retry_generated_terminal")
-    reservation = ApiKeyUsageReservationData(
-        reservation_id="resv_native_retry_generated_terminal",
-        key_id="key_native_retry_generated_terminal",
-        model="gpt-5.1",
-    )
-
-    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
-    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
-    monkeypatch.setattr(streaming_retry_module.ProcessNetworkRecovery, "wait", AsyncMock(return_value=None))
-    settle_stream_usage = AsyncMock(return_value=True)
-    monkeypatch.setattr(service, "_settle_stream_api_key_usage", settle_stream_usage)
-    monkeypatch.setattr(
-        service,
-        "_select_account_with_budget_compatible",
-        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
-    )
-    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=account))
-
-    async def fake_stream_once(*args: object, **kwargs: object):
-        settlement = cast(proxy_service._StreamSettlement, kwargs["settlement"])
-        settlement.downstream_visible = True
-        settlement.response_id = "resp_native_retry_generated_terminal"
-        yield (
-            'data: {"type":"response.created","response":{"id":"resp_native_retry_generated_terminal",'
-            '"status":"in_progress","output":[]}}\n\n'
-        )
-        raise streaming_retry_module._TransientStreamError(
-            "upstream_unavailable",
-            {"message": "transport exploded after first event"},
-        )
-
-    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
-    payload = ResponsesRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True})
-    stream = service._stream_with_retry(
-        payload,
-        {"originator": "codex_exec"},
-        codex_session_affinity=False,
-        propagate_http_errors=False,
-        openai_cache_affinity=False,
-        api_key=None,
-        api_key_reservation=reservation,
-        suppress_text_done_events=False,
-        request_transport="http",
-        upstream_stream_transport_override="http",
-        enforce_openai_sdk_contract=False,
-    )
-
-    first_chunk = await anext(stream)
-    terminal_chunk = await anext(stream)
-    assert "response.created" in first_chunk
-    terminal = json.loads(terminal_chunk.split("data: ", 1)[1])
-    assert terminal["type"] == "response.failed"
-    assert terminal[SYNTHETIC_TRANSPORT_FAILURE_MARKER] is True
-    assert terminal["response"]["error"]["code"] == "upstream_unavailable"
-    await cast(Any, stream).aclose()
-    settle_stream_usage.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -46134,21 +45923,17 @@ async def test_startup_cleanup_guard_runs_after_initial_heartbeat_disconnect(
         ": keepalive\n\n",
         request_id="startup-guard-heartbeat",
     )
-    stream = proxy_api._guard_responses_startup_handoff(
-        stream,
+    guard = proxy_api._guard_responses_startup_handoff(
         startup_task=startup_task,
-        streams_to_close=(service_stream,),
+        streams_to_close=(stream,),
         reservation_cleanup=reservation_cleanup,
         responses_service_cleanup_ready_event=cleanup_ready,
         responses_owner_forward_dispatched_event=asyncio.Event(),
         responses_owner_forward_rejected_event=asyncio.Event(),
     )
 
-    assert await anext(stream) == ": keepalive\n\n"
-    close = getattr(stream, "aclose", None)
-    assert callable(close)
-    await close()
-    await asyncio.sleep(0)
+    async with guard:
+        assert await anext(stream) == ": keepalive\n\n"
 
     assert startup_task.cancelled()
     assert released == ["responses startup handoff"]
@@ -46195,20 +45980,17 @@ async def test_startup_cleanup_guard_closes_stream_when_probe_already_completed(
         ": keepalive\n\n",
         request_id="completed-probe-guard",
     )
-    stream = proxy_api._guard_responses_startup_handoff(
-        stream,
+    guard = proxy_api._guard_responses_startup_handoff(
         startup_task=None,
-        streams_to_close=(service_stream,),
+        streams_to_close=(stream,),
         reservation_cleanup=reservation_cleanup,
         responses_service_cleanup_ready_event=asyncio.Event(),
         responses_owner_forward_dispatched_event=asyncio.Event(),
         responses_owner_forward_rejected_event=asyncio.Event(),
     )
 
-    assert await anext(stream) == ": keepalive\n\n"
-    close = getattr(stream, "aclose", None)
-    assert callable(close)
-    await close()
+    async with guard:
+        assert await anext(stream) == ": keepalive\n\n"
 
     assert closed == ["service"]
     assert released == ["responses startup handoff"]
@@ -46559,19 +46341,17 @@ def test_classify_upstream_close_clean_for_clean_close_before_any_response_event
     assert proxy_service._classify_upstream_close(1011, response_events_seen=0) == "transient"
 
 
-def test_account_neutral_transport_drop_requires_no_close_frame_and_no_response_events():
-    # Issue #1754: only a frame-less drop before any application-layer
-    # response event is account-neutral; any close frame or streamed events
-    # keep the account penalty semantics.
-    assert proxy_service._is_account_neutral_transport_drop(None, response_events_seen=0) is True
-    assert proxy_service._is_account_neutral_transport_drop(None, response_events_seen=8) is False
-    assert proxy_service._is_account_neutral_transport_drop(1000, response_events_seen=0) is False
-    assert proxy_service._is_account_neutral_transport_drop(1008, response_events_seen=0) is False
-    assert proxy_service._is_account_neutral_transport_drop(1011, response_events_seen=0) is False
+def test_account_neutral_transport_drop_requires_no_upstream_close_frame():
+    assert proxy_service._is_account_neutral_transport_drop(None) is True
+    assert proxy_service._is_account_neutral_transport_drop(None, close_frame_received=True) is False
+    assert proxy_service._is_account_neutral_transport_drop(1000) is True
+    assert proxy_service._is_account_neutral_transport_drop(1000, close_frame_received=True) is False
+    assert proxy_service._is_account_neutral_transport_drop(1008) is False
+    assert proxy_service._is_account_neutral_transport_drop(1011) is False
     # RFC 6455 reserves 1006: it never travels in an actual close frame, so a
     # synthesized abnormal-closure code counts as frame-less.
-    assert proxy_service._is_account_neutral_transport_drop(1006, response_events_seen=0) is True
-    assert proxy_service._is_account_neutral_transport_drop(1006, response_events_seen=1) is False
+    assert proxy_service._is_account_neutral_transport_drop(1006) is True
+    assert proxy_service._is_account_neutral_transport_drop(1006, close_frame_received=True) is False
 
 
 @pytest.mark.asyncio

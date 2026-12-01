@@ -13,7 +13,7 @@ excluded on both paths.
 | Close-kind message (any adapter) | true |
 | `ConnectionClosed*` (websockets) | true |
 | aiohttp returned `ERROR` with `ConnectionError`, `ServerDisconnectedError`, a classified heartbeat timeout, or a classified process-network failure | true |
-| `UnicodeError` (decode failure), returned or raised | false |
+| `UnicodeError` (decode failure), returned or raised (raised coverage is the direct adapter's `recv()` raising `UnicodeError`, as mocked) | false |
 | aiohttp returned `ERROR` carrying `aiohttp.WebSocketError` | false |
 | aiohttp returned `ERROR`, missing or unrecognized exception, socket open | false |
 | aiohttp returned `ERROR`, missing or unrecognized exception, socket closed | true |
@@ -55,7 +55,10 @@ Helper events, one JSON object per line, each with `request_id`:
   `connect`).
 - `cancelled`.
 
-`websocket_close` and `websocket_error` are terminal. Failure phase `transport`
+`websocket_close` is terminal. Python ends its session event reader on
+`websocket_error`, but a command-scoped helper error (`command_id`, emitted
+when a send or close command fails) is not proof that the upstream socket
+closed. Failure phase `transport`
 is a peer reset without a close handshake (tungstenite
 `ResetWithoutClosingHandshake`) or an I/O error; `protocol` is any other frame
 violation, including invalid UTF-8. Python maps `protocol` to
@@ -65,6 +68,9 @@ logs; unknown phases are dropped.
 
 ## Example
 
-A websockets connection raises `UnicodeDecodeError` after the state turns
-`CLOSED`. The adapter returns an error message with `transport_ended=False`, so
-the bridge does not treat it as a frame-less drop.
+The direct websockets adapter's `recv()` raises `UnicodeDecodeError` after the
+state turns `CLOSED` (the regression mocks that raise). The adapter returns an
+error message with `transport_ended=False`, so the bridge does not treat it as a
+frame-less drop. This records the covered decode exception path only; it is not
+a claim about how the real `websockets` dependency or wire data reports decode
+faults.

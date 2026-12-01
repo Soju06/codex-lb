@@ -5,9 +5,9 @@ relies on `UpstreamWebSocketMessage.transport_ended`. Three gaps remain in how
 adapters set it, and the native helper contract it depends on is documented only
 in code.
 
-- A receive-side decode failure (`UnicodeError`) is a peer protocol violation,
-  but adapters reported it as an ended transport. With no close code it would
-  then be counted as a frame-less, account-neutral drop.
+- A `UnicodeError` raised by the direct adapter's `recv` is a decode failure,
+  not evidence the socket ended. With no close code such a drop is counted
+  frame-less and account-neutral.
 - An aiohttp `ERROR` with a missing or unrecognized exception does not show
   that the socket ended.
 - The native helper WebSocket wire contract (events, close provenance, failure
@@ -15,7 +15,8 @@ in code.
 
 ## What Changes
 
-- Receive-side decode errors do not set `transport_ended`.
+- A `UnicodeError` raised by receive, or carried on an `ERROR` message it
+  returns, does not set `transport_ended`.
 - An aiohttp `ERROR` returned by receive with no known transport cause requires
   an observably closed socket; decode failures and the `WebSocketError` it
   carries are excluded even then.

@@ -2550,7 +2550,7 @@ async def test_routed_adapter_unknown_error_origin_needs_closed_socket_for_trans
 
 
 @pytest.mark.asyncio
-async def test_direct_adapter_decode_error_is_not_transport_end_even_when_closed() -> None:
+async def test_direct_adapter_recv_raising_unicode_decode_error_on_closed_socket_is_not_transport_end() -> None:
     connection = SimpleNamespace(
         recv=AsyncMock(side_effect=_decode_error()),
         state=State.CLOSED,

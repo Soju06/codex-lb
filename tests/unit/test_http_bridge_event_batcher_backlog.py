@@ -74,6 +74,12 @@ async def _enqueue(batcher: HttpBridgeOperationEventBatcher, operation_id: str, 
     )
 
 
+@pytest.mark.parametrize("batch_size", [0, -1])
+def test_batcher_rejects_nonpositive_batch_size(batch_size: int) -> None:
+    with pytest.raises(ValueError, match="batch_size must be positive"):
+        HttpBridgeOperationEventBatcher(_RecordingWriter(expected_batches=0), max_bytes=1024, batch_size=batch_size)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("spool_format", ["rows_v1", "chunks_v2"])
 async def test_background_drains_quiet_backlog_in_ordered_bounded_fair_passes(spool_format: str) -> None:

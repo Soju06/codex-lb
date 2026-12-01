@@ -87,6 +87,8 @@ class HttpBridgeOperationEventBatcher:
     ) -> None:
         if spool_format not in {HTTP_BRIDGE_SPOOL_FORMAT_ROWS_V1, HTTP_BRIDGE_SPOOL_FORMAT_CHUNKS_V2}:
             raise ValueError("unsupported durable bridge operation spool format")
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
         self._durable_bridge = durable_bridge
         self._max_bytes = max_bytes
         self._batch_size = batch_size

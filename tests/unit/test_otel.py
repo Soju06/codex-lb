@@ -901,6 +901,8 @@ async def test_lifespan_marks_bridge_membership_stale_and_records_clean_shutdown
     shutdown_events: list[str] = []
 
     async def _close_db() -> bool:
+        if http_close_stalls:
+            assert main.shutdown_state.pending_http_client_closes()
         shutdown_events.append("close_db")
         if dispose_failure:
             raise RuntimeError("dispose failed")
@@ -985,10 +987,11 @@ async def test_lifespan_marks_bridge_membership_stale_and_records_clean_shutdown
                     assert startup_module._startup_complete is True
         mark_dead.assert_called_once()
         close_db.assert_awaited_once()
+        close_http_client.assert_awaited_once()
         assert close_cancelled is False
     finally:
         close_gate.set()
-        retained = set(getattr(main, "_abandoned_http_client_closes", ()))
+        retained = main.shutdown_state.pending_http_client_closes()
         if retained:
             await asyncio.gather(*retained, return_exceptions=True)
 

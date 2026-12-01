@@ -275,6 +275,7 @@ The managed HTTP client close MUST force-close each client and then wait for its
 - **THEN** the close step returns once its deadline elapses
 - **AND** the abandoned close is left running rather than cancelled
 - **AND** shutdown continues to process-death marking and database disposal
+- **AND** if the close remains pending after lifespan, the server waits only within its existing process-exit deadline
 
 #### Scenario: A prompt close is awaited normally
 

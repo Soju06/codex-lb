@@ -338,12 +338,12 @@ async def test_close_http_client_within_returns_when_close_wedged(
     assert cancelled is False
 
     # The coordinator owns the abandoned wait until it completes.
-    retained = set(app_main._abandoned_http_client_closes)
+    retained = shutdown_state.pending_http_client_closes()
     assert len(retained) == 1
     gate.set()
     await asyncio.gather(*retained)
     await asyncio.sleep(0)
-    assert not app_main._abandoned_http_client_closes
+    assert not shutdown_state.pending_http_client_closes()
 
 
 @pytest.mark.asyncio
@@ -383,7 +383,7 @@ async def test_close_http_client_within_swallows_self_cancellation(monkeypatch: 
 
     monkeypatch.setattr(app_main, "close_http_client", cancelled_close)
     await _close_http_client_within(1)
-    assert not app_main._abandoned_http_client_closes
+    assert not shutdown_state.pending_http_client_closes()
 
 
 @pytest.mark.asyncio
@@ -398,14 +398,14 @@ async def test_abandoned_http_client_close_reports_late_error(
 
     monkeypatch.setattr(app_main, "close_http_client", delayed_failure)
     await _close_http_client_within(0)
-    retained = set(app_main._abandoned_http_client_closes)
+    retained = shutdown_state.pending_http_client_closes()
     assert len(retained) == 1
     with caplog.at_level(logging.WARNING, logger="app.main"):
         gate.set()
         await asyncio.gather(*retained, return_exceptions=True)
         await asyncio.sleep(0)
     assert "Managed HTTP client close finished with error" in caplog.text
-    assert not app_main._abandoned_http_client_closes
+    assert not shutdown_state.pending_http_client_closes()
 
 
 @pytest.fixture(autouse=True)

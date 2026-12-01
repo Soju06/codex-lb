@@ -265,6 +265,7 @@ def responses_input_items_are_self_contained_fresh_replay(input_items: list[Json
     unsettled_call_ids_by_type: dict[str, set[str]] = {item_type: set() for item_type in _TOOL_CALL_TYPES}
     seen_call_ids: set[str] = set()
     settled_call_ids: set[str] = set()
+    pending_tool_search_call_ids: deque[str] = deque()
     for item in input_items:
         if not isinstance(item, dict):
             return False
@@ -280,6 +281,8 @@ def responses_input_items_are_self_contained_fresh_replay(input_items: list[Json
             return False
         call_id_value = item.get("call_id")
         call_id = call_id_value if isinstance(call_id_value, str) and call_id_value else None
+        if item_type in {"tool_search_call", "tool_search_output"} and not _is_nonblank_string(call_id_value):
+            return False
         if item_type in _TOOL_CALL_TYPES:
             if (
                 call_id is None
@@ -290,6 +293,8 @@ def responses_input_items_are_self_contained_fresh_replay(input_items: list[Json
                 return False
             seen_call_ids.add(call_id)
             unsettled_call_ids_by_type[item_type].add(call_id)
+            if item_type == "tool_search_call":
+                pending_tool_search_call_ids.append(call_id)
             continue
         call_item_type = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE.get(item_type or "")
         if call_item_type is not None:
@@ -301,6 +306,9 @@ def responses_input_items_are_self_contained_fresh_replay(input_items: list[Json
                 or not _tool_output_is_self_contained(item_type or "", item)
             ):
                 return False
+            if call_item_type == "tool_search_call":
+                if not pending_tool_search_call_ids or pending_tool_search_call_ids.popleft() != call_id:
+                    return False
             unsettled_call_ids_by_type[call_item_type].remove(call_id)
             settled_call_ids.add(call_id)
     return all(not call_ids for call_ids in unsettled_call_ids_by_type.values())
@@ -641,7 +649,7 @@ def _tool_call_is_self_contained(item_type: str, item: Mapping[str, JsonValue]) 
         arguments = item.get("arguments")
         return (
             isinstance(arguments, dict)
-            and item.get("execution") in (None, "client")
+            and ("execution" not in item or item.get("execution") == "client")
             and not _contains_account_scoped_input_state(arguments)
             and not _contains_mcp_tool_state(arguments)
         )
@@ -700,7 +708,7 @@ def _tool_output_is_self_contained(item_type: str, item: Mapping[str, JsonValue]
         # ``output`` field, so any other shape cannot originate from Codex.
         return (
             item.get("status") != "failed"
-            and item.get("execution") in (None, "client")
+            and ("execution" not in item or item.get("execution") == "client")
             and _tool_search_output_tools_are_account_neutral(item.get("tools"))
         )
     output = item.get("output")
@@ -875,8 +883,7 @@ def _loadable_tool_spec_is_account_neutral(tool: Mapping[str, JsonValue], *, all
         )
     if not _is_one_of(tool_type, _ACCOUNT_NEUTRAL_TOOL_SEARCH_LOADABLE_TOOL_TYPES):
         return False
-    defer_loading = tool.get("defer_loading")
-    if defer_loading is not None and not isinstance(defer_loading, bool):
+    if "defer_loading" in tool and not isinstance(tool.get("defer_loading"), bool):
         return False
     declaration = {key: value for key, value in tool.items() if key != "defer_loading"}
     return _tool_declaration_is_account_neutral(declaration)

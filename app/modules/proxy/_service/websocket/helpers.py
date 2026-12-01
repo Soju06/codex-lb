@@ -587,7 +587,7 @@ def _install_fresh_replay_body(
     ``previous_response_id``): the fresh body is still what goes upstream,
     but it stays with the owner the anchored body was bound to.
     """
-    preserve_original_client_history_identity = request_state.proxy_injected_previous_response_id
+    preserve_original_client_history_identity = request_state.fresh_upstream_request_preserves_client_history
     replay_required_account_id = request_state.replay_required_account_id or request_state.preferred_account_id
     turn_state_owner_account_id = (
         request_state.preferred_account_id
@@ -601,6 +601,7 @@ def _install_fresh_replay_body(
         request_state.replay_required_account_id = None if account_neutral else replay_required_account_id
     request_state.proxy_injected_previous_response_id = False
     request_state.fresh_upstream_request_is_retry_safe = False
+    request_state.fresh_upstream_request_preserves_client_history = False
     request_state.responses_lite_model = request_state.fresh_upstream_request_responses_lite_model
     if not preserve_original_client_history_identity:
         _refresh_websocket_request_input_fingerprint_from_text(request_state)

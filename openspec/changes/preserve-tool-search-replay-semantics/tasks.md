@@ -17,6 +17,15 @@
 - [x] 1.6 Preserve the original client-history fingerprint across sanitized WebSocket retries.
 - [x] 1.7 Enforce unique one-to-one tool-search call/output matching without repeated suffix scans.
 - [x] 1.8 Treat malformed status values as non-completion markers and fail closed.
+- [x] 1.9 Preserve client-history fingerprints for client-supplied `previous_response_id` anchors.
+  Leave the existing proxy-injected-anchor behavior unchanged.
+- [x] 1.10 Check full-input tool-search IDs before trimming.
+  A removable-prefix call ID must be unique across every tool-search call;
+  if ambiguous, retain the full input and do not trim.
+- [x] 1.11 Enforce nonblank tool-search IDs and presence-aware fields.
+  Matching outputs must follow their calls in input order; a present
+  `execution` must equal `"client"`; present `defer_loading` must be boolean.
+  Preserve replay rules for every other item kind.
 ## 2. Regression coverage
 
 - [x] 2.1 Cover tool-search replay in account-neutral predicates with the
@@ -42,3 +51,4 @@
 - [x] 3.2 Run strict OpenSpec validation for this change.
 
 - [x] 3.3 Run the targeted safe tests, including the two previously hosted-failing trim tests locally, and strict changed-folder OpenSpec validation; do not rerun the hosted CI workflow.
+- [ ] 3.4 Run existing focused ordinary replay and WebSocket continuity tests without adding adversarial fixtures.

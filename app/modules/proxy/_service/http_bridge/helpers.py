@@ -1165,6 +1165,14 @@ def _http_bridge_tool_search_pairs_are_self_contained(
         else:
             output_by_call_id[call_id] = (output_index, output)
 
+    suffix_call_ids = {
+        item.get("call_id")
+        for item in input_items[prefix_end:]
+        if isinstance(item, dict)
+        and _http_bridge_input_item_type(item) == "tool_search_call"
+        and isinstance(item.get("call_id"), str)
+    }
+
     seen_call_ids: set[str] = set()
     previous_output_index = -1
     for call_index in range(prefix_end):
@@ -1176,7 +1184,12 @@ def _http_bridge_tool_search_pairs_are_self_contained(
         if "status" in call and not isinstance(call.get("status"), str):
             return False
         call_id = call.get("call_id")
-        if not isinstance(call_id, str) or not call_id.strip() or call_id in seen_call_ids:
+        if (
+            not isinstance(call_id, str)
+            or not call_id.strip()
+            or call_id in seen_call_ids
+            or call_id in suffix_call_ids
+        ):
             return False
         seen_call_ids.add(call_id)
         indexed_output = output_by_call_id.get(call_id)

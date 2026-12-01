@@ -27604,7 +27604,7 @@ async def test_prepare_websocket_response_create_request_fills_interrupted_pendi
         },
     ]
     assert upstream_payload["input"][2:] == interrupted_input
-    assert prepared.request_state.input_item_count == 4
+    assert prepared.request_state.input_item_count == len(interrupted_input)
 
 
 @pytest.mark.parametrize(
@@ -48574,8 +48574,8 @@ def test_tool_search_trim_keeps_ambiguous_pairs(
     trim: Callable[[list[JsonValue]], list[JsonValue]],
     pair_items: list[JsonValue],
 ) -> None:
-    following_input = {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}
-    input_items = [*pair_items, following_input]
+    following_input: JsonValue = {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}
+    input_items: list[JsonValue] = [*pair_items, following_input]
 
     trimmed = trim(input_items)
 

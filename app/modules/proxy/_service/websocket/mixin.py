@@ -3241,6 +3241,7 @@ class _WebSocketMixin:
         previous_response_trimmed_input_fingerprint: str | None = None
         client_full_resend_payload: ResponsesRequest | None = None
         client_full_resend_input_items: list[JsonValue] | None = None
+        previous_response_input_items: list[JsonValue] | None = None
         client_full_resend_retry_safe = False
         if responses_payload.previous_response_id is not None and isinstance(responses_payload.input, list):
             previous_response_input_items = cast(list[JsonValue], responses_payload.input)
@@ -3260,7 +3261,15 @@ class _WebSocketMixin:
                 )
                 responses_payload = responses_payload.model_copy(update={"input": trimmed_input_items})
         full_resend_client_metadata = client_metadata
-        if client_full_resend_retry_safe and client_full_resend_input_items is not None:
+        if (
+            client_full_resend_retry_safe
+            and client_full_resend_input_items is not None
+            and previous_response_input_items is not None
+        ):
+            previous_response_trimmed_input_count = len(previous_response_input_items)
+            previous_response_trimmed_input_fingerprint = _facade()._fingerprint_input_items(
+                previous_response_input_items
+            )
             if trusted_incremental_responses_lite and client_metadata is not None:
                 # The transparent fresh replay clears ``previous_response_id``
                 # and this input carries no ``additional_tools`` prefix, so the
@@ -3414,6 +3423,11 @@ class _WebSocketMixin:
                     cast(list[JsonValue], original_full_resend_input)
                 )
             )
+            request_state.fresh_upstream_request_preserves_client_history = (
+                request_state.fresh_upstream_request_is_retry_safe
+                and original_input_item_count is not None
+                and original_input_fingerprint is not None
+            )
             if not request_state.fresh_upstream_request_is_retry_safe:
                 request_state.fresh_upstream_request_text = None
             request_state.fresh_upstream_request_responses_lite_model = (
@@ -3456,6 +3470,11 @@ class _WebSocketMixin:
                 transport=_REQUEST_TRANSPORT_WEBSOCKET,
             )
             request_state.fresh_upstream_request_is_retry_safe = request_state.fresh_upstream_request_text is not None
+            request_state.fresh_upstream_request_preserves_client_history = (
+                request_state.fresh_upstream_request_is_retry_safe
+                and request_state.input_item_count > 0
+                and request_state.input_full_fingerprint is not None
+            )
             # A marker-only trusted incremental frame yields a fresh body with
             # the reserved marker stripped, so the replay must not be treated
             # as a Lite request when it is accepted upstream.

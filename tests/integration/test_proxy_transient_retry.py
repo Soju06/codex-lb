@@ -27,7 +27,7 @@ import app.modules.proxy.service as proxy_module
 from app.core.auth import generate_unique_account_id
 from app.core.clients.proxy import ProxyResponseError
 from app.core.clock import RealScheduler
-from app.core.errors import openai_error
+from app.core.errors import OpenAIErrorDetail, OpenAIErrorEnvelope, openai_error
 from app.core.openai.models import CompactResponsePayload
 from app.core.usage.models import RateLimitPayload, UsagePayload, UsageWindow
 from app.core.utils.request_id import get_request_id
@@ -1517,11 +1517,12 @@ async def test_stream_comment_keepalive_before_completion(async_client, monkeypa
 async def test_stream_later_model_frame_supersedes_http_failure(async_client, monkeypatch):
     await _import_account(async_client, "acc_order_a", "order-a@example.com")
     await _import_account(async_client, "acc_order_b", "order-b@example.com")
+    _record_burst_backoff_sleeps(monkeypatch)
     seen: list[str | None] = []
 
     async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
         seen.append(account_id)
-        if account_id == "acc_order_a":
+        if account_id == seen[0]:
             raise ProxyResponseError(500, openai_error("server_error", "Earlier failure"), failure_phase="status")
         yield _sse_event(
             {
@@ -1593,6 +1594,259 @@ async def test_stream_later_http_500_supersedes_model_frame(async_client, app_in
     assert seen[0] not in seen[1:]
     terminal = next(event for event in _extract_events(lines) if event.get("type") == "response.failed")
     assert terminal["response"]["error"] == {"code": "server_error", "type": "server_error", "message": message}
+
+
+def _trace_stream_selections(
+    service, monkeypatch, timeline: list[tuple[str, str | None]]
+) -> list[tuple[frozenset[str], str | None]]:
+    select_account = service._select_account_with_budget_compatible
+    eligibility: list[tuple[frozenset[str], str | None]] = []
+
+    async def traced_select(deadline, **kwargs):
+        eligibility.append((frozenset(kwargs["exclude_account_ids"]), kwargs["preferred_account_id"]))
+        selection = await select_account(deadline, **kwargs)
+        timeline.append(("select", selection.account.id if selection.account else None))
+        return selection
+
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", traced_select)
+    return eligibility
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["disabled", "post_refresh", "owner_bound", "no_replacement", "budget_exhausted", "replacement_rejects"]
+)
+async def test_stream_model_rejection_policy_after_refresh_or_disabled(async_client, app_instance, monkeypatch, mode):
+    from app.dependencies import get_proxy_service_for_app
+
+    account_ids = {"acc_policy_a": await _import_account(async_client, "acc_policy_a", "policy-a@example.com")}
+    if mode != "no_replacement":
+        account_ids["acc_policy_b"] = await _import_account(async_client, "acc_policy_b", "policy-b@example.com")
+    if mode == "replacement_rejects":
+        account_ids["acc_policy_c"] = await _import_account(async_client, "acc_policy_c", "policy-c@example.com")
+    service = get_proxy_service_for_app(app_instance)
+    timeline: list[tuple[str, str | None]] = []
+    eligibility = _trace_stream_selections(service, monkeypatch, timeline)
+    attempts = 0
+    budget_exhausted = False
+    error: OpenAIErrorDetail = {
+        "code": "model_not_found",
+        "type": "invalid_request_error",
+        "message": "No model",
+        "param": "model",
+    }
+    replacement_error: OpenAIErrorDetail = {
+        **error,
+        "message": "No model on replacement",
+        "param": "replacement_model",
+    }
+    if mode == "disabled":
+        settings = await async_client.put("/api/settings", json={"deterministicFailoverEnabled": False})
+        assert settings.status_code == 200
+        assert settings.json()["deterministicFailoverEnabled"] is False
+        assert settings.json()["provenance"]["deterministic_failover_enabled"]["source"] == "dashboard"
+    else:
+
+        async def fresh(account, **kwargs):
+            if kwargs.get("force"):
+                timeline.append(("force_refresh", account.id))
+            return account
+
+        monkeypatch.setattr(service, "_ensure_fresh_with_budget", fresh)
+    if mode == "budget_exhausted":
+        remaining = service._remaining_budget_seconds
+        monkeypatch.setattr(
+            service, "_remaining_budget_seconds", lambda deadline: 0 if budget_exhausted else remaining(deadline)
+        )
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        nonlocal attempts, budget_exhausted
+        attempts += 1
+        selected_id = account_ids[account_id]
+        if mode != "disabled" and attempts == 1:
+            timeline.append(("post_401", selected_id))
+            raise ProxyResponseError(401, openai_error("invalid_api_key", "Expired"), failure_phase="status")
+        try:
+            if attempts == 3 and mode == "post_refresh":
+                timeline.append(("post_success", selected_id))
+                yield _success_sse_event()
+            elif attempts == 3 and mode == "replacement_rejects":
+                timeline.append(("post_model_rejection", selected_id))
+                yield _sse_event({"type": "error", "error": replacement_error})
+            else:
+                timeline.append(("post_model_rejection", selected_id))
+                budget_exhausted = mode == "budget_exhausted"
+                if mode in {"disabled", "no_replacement"}:
+                    flat_error = {key: value for key, value in error.items() if key != "type"}
+                    yield _sse_event({"type": "error", **flat_error})
+                else:
+                    yield _sse_event({"type": "error", "error": error})
+        finally:
+            timeline.append(("close", selected_id))
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    input_items = (
+        [{"type": "reasoning", "id": "rs_refresh_owner", "encrypted_content": "owner-bound"}]
+        if mode == "owner_bound"
+        else []
+    )
+    payload = proxy_module.ResponsesRequest.model_validate(
+        {"model": "gpt-5.5", "instructions": "hi", "input": input_items, "stream": True}
+    )
+    lines = [line async for block in service.stream_responses(payload, {}) for line in block.splitlines()]
+    events = _extract_events(lines)
+    first = timeline[0][1]
+    assert first is not None and first in account_ids.values()
+    expected_timeline: list[tuple[str, str | None]] = [("select", first)]
+    expected_eligibility: list[tuple[frozenset[str], str | None]] = [(frozenset(), None)]
+    if mode != "disabled":
+        expected_timeline.extend([("post_401", first), ("force_refresh", first)])
+    expected_timeline.extend([("post_model_rejection", first), ("close", first)])
+
+    if mode in {"post_refresh", "replacement_rejects", "no_replacement"}:
+        expected_eligibility.append((frozenset({first}), None))
+        if mode == "no_replacement":
+            expected_timeline.append(("select", None))
+        else:
+            _, replacement_id = timeline[len(expected_timeline)]
+            assert replacement_id in set(account_ids.values()) - {first}
+            replacement_attempt = "post_success" if mode == "post_refresh" else "post_model_rejection"
+            expected_timeline.extend(
+                [("select", replacement_id), (replacement_attempt, replacement_id), ("close", replacement_id)]
+            )
+    assert timeline == expected_timeline
+    assert eligibility == expected_eligibility
+
+    if mode == "post_refresh":
+        assert [event["type"] for event in events] == ["response.completed"]
+    else:
+        (terminal,) = events
+        surfaced_error = terminal["response"]["error"] if terminal["type"] == "response.failed" else terminal["error"]
+        if mode in {"disabled", "no_replacement"}:
+            assert surfaced_error["param"] == "model"
+        assert surfaced_error == (replacement_error if mode == "replacement_rejects" else error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["flat", "comment", "capacity"])
+async def test_stream_model_rejection_first_frame_variants(async_client, monkeypatch, shape):
+    await _import_account(async_client, "acc_variant_a", "variant-a@example.com")
+    await _import_account(async_client, "acc_variant_b", "variant-b@example.com")
+    seen = []
+    message = "The selected model is at capacity." if shape == "capacity" else "Model unavailable"
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen.append(account_id)
+        if len(seen) > 1:
+            yield _success_sse_event()
+            return
+        if shape == "comment":
+            yield ": keepalive\n\n"
+        error = {"code": "model_not_found", "message": message, "param": "model"}
+        yield _sse_event(
+            {"type": "error", **error}
+            if shape == "flat"
+            else {"type": "error", "error": {"type": "invalid_request_error", **error}}
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.5", "instructions": "hi", "input": [], "stream": True},
+    ) as response:
+        lines = [line async for line in response.aiter_lines() if line]
+    events = _extract_events(lines)
+    if shape == "capacity":
+        assert len(seen) == 1
+        assert not any(event.get("type") == "response.completed" for event in events)
+    else:
+        assert len(seen) == 2 and seen[0] != seen[1]
+        assert any(event.get("type") == "response.completed" for event in events)
+        assert not any(event.get("type") == "response.failed" for event in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [False, True])
+@pytest.mark.parametrize("propagate_http_errors", [False, True])
+async def test_stream_http_model_rejection_exhaustion_preserves_sse(
+    async_client, app_instance, monkeypatch, replacement, propagate_http_errors
+):
+    from app.dependencies import get_proxy_service_for_app
+
+    account_ids = {
+        "acc_http_exhausted": await _import_account(async_client, "acc_http_exhausted", "http-exhausted@example.com")
+    }
+    if replacement:
+        account_ids["acc_http_replacement"] = await _import_account(
+            async_client, "acc_http_replacement", "http-replacement@example.com"
+        )
+        account_ids["acc_http_spare"] = await _import_account(async_client, "acc_http_spare", "http-spare@example.com")
+    service = get_proxy_service_for_app(app_instance)
+    timeline: list[tuple[str, str | None]] = []
+    eligibility = _trace_stream_selections(service, monkeypatch, timeline)
+    attempts = 0
+    error: OpenAIErrorDetail = {
+        "code": "model_not_found",
+        "type": "invalid_request_error",
+        "message": "No model",
+        "param": "model",
+    }
+    replacement_error: OpenAIErrorDetail = {
+        "code": "server_error",
+        "type": "server_error",
+        "message": "Replacement failed",
+        "param": "input",
+    }
+    error_envelope: OpenAIErrorEnvelope = {"error": error}
+    replacement_error_envelope: OpenAIErrorEnvelope = {"error": replacement_error}
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        nonlocal attempts
+        attempts += 1
+        selected_id = account_ids[account_id]
+        try:
+            if attempts == 1:
+                timeline.append(("post_404", selected_id))
+                raise ProxyResponseError(404, error_envelope, failure_phase="status")
+            timeline.append(("post_503", selected_id))
+            raise ProxyResponseError(503, replacement_error_envelope, failure_phase="status")
+        finally:
+            timeline.append(("close", selected_id))
+        yield
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    payload = proxy_module.ResponsesRequest.model_validate(
+        {"model": "gpt-5.5", "instructions": "hi", "input": [], "stream": True}
+    )
+    stream = service.stream_responses(payload, {}, propagate_http_errors=propagate_http_errors)
+    expected_error = replacement_error if replacement else error
+    if propagate_http_errors:
+        with pytest.raises(ProxyResponseError) as raised:
+            assert not [block async for block in stream]
+        assert raised.value.status_code == (503 if replacement else 404)
+        assert raised.value.payload == {"error": expected_error}
+    else:
+        lines = [line async for block in stream for line in block.splitlines()]
+        (terminal,) = _extract_events(lines)
+        assert terminal["type"] == "response.failed"
+        assert terminal["response"]["error"] == expected_error
+    first = timeline[0][1]
+    assert first is not None and first in account_ids.values()
+    expected_timeline: list[tuple[str, str | None]] = [("select", first), ("post_404", first), ("close", first)]
+    expected_eligibility: list[tuple[frozenset[str], str | None]] = [(frozenset(), None), (frozenset({first}), None)]
+    if replacement:
+        _, replacement_id = timeline[len(expected_timeline)]
+        assert replacement_id in set(account_ids.values()) - {first}
+        expected_timeline.extend([("select", replacement_id), ("post_503", replacement_id), ("close", replacement_id)])
+        _, spare_id = timeline[len(expected_timeline)]
+        assert spare_id in set(account_ids.values()) - {first, replacement_id}
+        expected_timeline.extend([("select", spare_id), ("post_503", spare_id), ("close", spare_id)])
+        expected_eligibility.append((frozenset({first, replacement_id}), None))
+    else:
+        expected_timeline.append(("select", None))
+    assert timeline == expected_timeline
+    assert eligibility == expected_eligibility
 
 
 @pytest.mark.asyncio

@@ -1023,6 +1023,13 @@ class _StreamingRetryMixin:
 
             while True:
                 settlement.reset()
+                settlement.model_rejection_retry_allowed = (
+                    can_try_other_account
+                    and resilience.deterministic_failover_enabled
+                    and not account_model_replay_attempted
+                    and not _stream_owner_bound_to(account)
+                    and not _authorize_payload_dispatch(account)
+                )
                 # Rebind per attempt: a capacity keepalive may have handed this
                 # generator to another task since the request-entry binding.
                 set_resilience_toggles(resilience)
@@ -1242,7 +1249,7 @@ class _StreamingRetryMixin:
                     conversation_id=conversation_id,
                     client_ip=client_ip,
                 )
-            return format_sse_event(event)
+            return format_sse_event({**event, "status_code": exc.status_code})
 
         async def _retry_account_model_rejection(
             exc: ProxyResponseError,
@@ -1271,6 +1278,9 @@ class _StreamingRetryMixin:
             )
             can_try_other_account = bool(
                 not account_model_replay_attempted
+                and resilience.deterministic_failover_enabled
+                and proxy._remaining_budget_seconds(deadline) > 0
+                and not _stream_owner_bound_to(account)
                 and attempt < max_attempts - 1
                 and (
                     can_move_verified_owner
@@ -1374,6 +1384,8 @@ class _StreamingRetryMixin:
             for attempt in range(max_attempts):
                 remaining_budget = proxy._remaining_budget_seconds(deadline)
                 if remaining_budget <= 0:
+                    if last_account_model_rejection is not None:
+                        break
                     await _drain_pending_post_refresh_penalty_on_terminal(settlement)
                     _facade().logger.warning(
                         "Proxy request budget exhausted before retry request_id=%s attempt=%s",
@@ -1732,6 +1744,9 @@ class _StreamingRetryMixin:
                     await _drain_pending_post_refresh_penalty_on_terminal(settlement)
                     if propagate_http_errors and last_transient_exc is not None:
                         raise last_transient_exc
+                    if last_retryable_stream_error is None and last_transient_exc is not None:
+                        yield _render_http_stream_error(last_transient_exc)
+                        return
                     if isinstance(last_retryable_stream_error, ProxyResponseError):
                         yield _render_http_stream_error(last_retryable_stream_error)
                         return
@@ -2273,7 +2288,8 @@ class _StreamingRetryMixin:
                             register_payload_owner = _authorize_payload_dispatch(account)
                             settlement = _StreamSettlement(
                                 model_rejection_retry_allowed=(
-                                    allow_retry_flag
+                                    resilience.deterministic_failover_enabled
+                                    and allow_retry_flag
                                     and not account_model_replay_attempted
                                     and not _stream_owner_bound_to(account)
                                     and not register_payload_owner
@@ -2724,6 +2740,8 @@ class _StreamingRetryMixin:
                                         retry_after_seconds=tex.retry_after_seconds,
                                     )
                                     last_transient_exc = tex
+                                    if code == "model_not_found":
+                                        last_retryable_stream_error = tex
                                     transient_failed_account_id = account.id
                                     await _release_tracked_stream_lease(current_account_lease)
                                     current_account_lease = None
@@ -2894,6 +2912,7 @@ class _StreamingRetryMixin:
                         continue
                     await _handle_or_defer_keyed_stream_health(account, exc.error, exc.code)
                     if exc.code == "model_not_found":
+                        account_model_replay_attempted = True
                         last_transient_exc = None
                         last_pre_dispatch_transport_error = None
                     last_retryable_stream_error = exc
@@ -3214,6 +3233,18 @@ class _StreamingRetryMixin:
                                 _, close_cancellation = await _await_task_deferring_cancellation(close_task)
                                 if close_cancellation is not None:
                                     raise close_cancellation
+                        except _RetryableStreamError as exc:
+                            await _handle_or_defer_keyed_stream_health(account, exc.error, exc.code)
+                            last_transient_exc = None
+                            last_pre_dispatch_transport_error = None
+                            last_retryable_stream_error = exc
+                            await _release_tracked_stream_lease(current_account_lease)
+                            current_account_lease = None
+                            excluded_account_ids.add(account.id)
+                            if proxy._remaining_budget_seconds(deadline) <= 0:
+                                break
+                            account_model_replay_attempted = True
+                            continue
                         except ProxyResponseError as retry_exc:
                             if _must_abort_native_transport_failure(
                                 retry_exc,
@@ -3589,7 +3620,11 @@ class _StreamingRetryMixin:
                         error_param=error_param,
                     )
                     _apply_error_metadata(event["response"]["error"], error)
-                    yield format_sse_event(event)
+                    yield (
+                        format_sse_event({**event, "status_code": exc.status_code})
+                        if account.id == account_model_replacement_account_id
+                        else format_sse_event(event)
+                    )
                     return
                 except RefreshError as exc:
                     if exc.is_permanent:

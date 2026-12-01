@@ -305,6 +305,7 @@ from app.modules.proxy._service.support import (
     _WEBSOCKET_FULL_REPLAY_WAIT_MIN_ITEMS,  # noqa: F401
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _event_type_from_payload,
+    _finalize_ttft_latency_ms,
     _RequestLogFailureMetadata,
     _signal_propagated_capacity_startup_ready,
     _StreamSettlement,
@@ -408,6 +409,7 @@ from app.modules.proxy._service.websocket.helpers import (
 from app.modules.proxy.affinity import (
     _sticky_key_from_session_header,  # noqa: F401
 )
+from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.durable_bridge_coordinator import (
     DurableBridgeLookup as DurableBridgeLookup,
 )
@@ -871,7 +873,7 @@ def _rewrite_malformed_stream_error_event(
     event_payload: dict[str, JsonValue] | None,
     response_id: str,
 ) -> tuple[str, OpenAIEvent | None, dict[str, JsonValue] | None, str | None] | None:
-    """Rewrite a schema-less upstream ``error`` frame under the SDK contract.
+    """Normalize a flat model rejection before the SDK malformed-error fallback.
 
     A malformed frame like ``{"type":"error","message":"..."}`` classifies as
     ``error`` but carries no error envelope (``event`` is None or has no
@@ -880,9 +882,20 @@ def _rewrite_malformed_stream_error_event(
     frame is not a malformed error (well-formed errors keep their
     envelope-driven handling).
     """
-    if not enforce_openai_sdk_contract or event_type != "error":
+    if event_type != "error":
         return None
     if (event is not None and event.error is not None) or not isinstance(event_payload, dict):
+        return None
+    if event_payload.get("code") == "model_not_found" and (
+        enforce_openai_sdk_contract
+        or not is_upstream_model_capacity_error(_websocket_event_error_message(event_type, event_payload))
+    ):
+        error = {key: event_payload[key] for key in ("code", "message", "param") if key in event_payload}
+        error["type"] = "invalid_request_error"
+        normalized = {**event_payload, "error": error}
+        block = format_sse_event(normalized)
+        return block, parse_sse_event(block), normalized, event_type
+    if not enforce_openai_sdk_contract:
         return None
     message_value = event_payload.get("message")
     message = message_value.strip() if isinstance(message_value, str) and message_value.strip() else "Upstream error"
@@ -1314,6 +1327,7 @@ def _should_retry_stream_error(
         or (
             settlement is not None
             and settlement.model_rejection_retry_allowed
+            and not is_upstream_model_capacity_error(message)
             and code == "model_not_found"
             and settlement.response_id is None
             and not settlement.downstream_visible
@@ -1332,3 +1346,105 @@ def _upstream_turn_state_from_socket(upstream: UpstreamWebSocket | None) -> str 
         return None
     stripped = value.strip()
     return stripped or None
+
+
+async def _finalize_stream_request_log(
+    *,
+    proxy: Any,
+    affinity_observation: AffinityObservation | None,
+    account_id_value: str,
+    api_key: ApiKeyData | None,
+    request_id: str,
+    response_id: str,
+    model: str | None,
+    attempt_started_at: float,
+    status: str,
+    error_code: str | None,
+    error_message: str | None,
+    usage: ResponseUsage | None,
+    settlement: _StreamSettlement,
+    service_tier: str | None,
+    requested_service_tier: str | None,
+    actual_service_tier: str | None,
+    latency_first_token_ms: int | None,
+    latency_queue_ms: int,
+    ttft_reasoning_deltas: dict[tuple[str | None, int | None, int | None], Any],
+    clock: Clock,
+    session_id: str | None,
+    failure_metadata: _RequestLogFailureMetadata,
+    route_trace: UpstreamProxyRouteTrace,
+    route: ResolvedUpstreamRoute | None,
+    useragent: str | None,
+    useragent_group: str | None,
+    conversation_id: str | None,
+    client_ip: str | None,
+    request_transport: str,
+    upstream_stream_transport: str | None,
+    reasoning_effort: Any,
+    route_fail_closed_reason: str | None,
+) -> None:
+    """Derive usage/token totals, stamp the settlement, and emit the stream request log."""
+    input_tokens = usage.input_tokens if usage else None
+    output_tokens = usage.output_tokens if usage else None
+    cached_input_tokens = usage.input_tokens_details.cached_tokens if usage and usage.input_tokens_details else None
+    reasoning_tokens = usage.output_tokens_details.reasoning_tokens if usage and usage.output_tokens_details else None
+    if latency_first_token_ms is None:
+        latency_first_token_ms = _finalize_ttft_latency_ms(
+            ttft_reasoning_deltas, attempt_started_at, now=clock.monotonic()
+        )
+    settlement.status = status
+    settlement.service_tier = service_tier
+    settlement.input_tokens = input_tokens
+    settlement.output_tokens = output_tokens
+    settlement.cached_input_tokens = cached_input_tokens
+    if settlement.error_code is None:
+        settlement.error_code = error_code
+    settlement.error_message = error_message
+    if route_trace.endpoint_id is not None:
+        upstream_proxy_fallback_used = route_trace.fallback_used
+    elif route is not None:
+        upstream_proxy_fallback_used = False
+    else:
+        upstream_proxy_fallback_used = None
+    await proxy._write_request_log(
+        affinity_observation=affinity_observation,
+        account_id=account_id_value,
+        api_key=api_key,
+        request_id=response_id,
+        archive_request_id=request_id,
+        model=model,
+        latency_ms=int((clock.monotonic() - attempt_started_at) * 1000),
+        status=status,
+        error_code=error_code,
+        error_message=error_message,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cached_input_tokens=cached_input_tokens,
+        reasoning_tokens=reasoning_tokens,
+        reasoning_effort=reasoning_effort,
+        transport=request_transport,
+        upstream_transport=upstream_stream_transport,
+        service_tier=service_tier,
+        requested_service_tier=requested_service_tier,
+        actual_service_tier=actual_service_tier,
+        latency_first_token_ms=latency_first_token_ms,
+        latency_queue_ms=latency_queue_ms,
+        latency_upstream_send_ms=0,
+        latency_upstream_terminal_ms=_upstream_terminal_latency_ms(settlement, attempt_started_at),
+        session_id=session_id,
+        failure_phase=failure_metadata.failure_phase,
+        failure_detail=failure_metadata.failure_detail,
+        failure_exception_type=failure_metadata.failure_exception_type,
+        upstream_status_code=failure_metadata.upstream_status_code,
+        upstream_error_code=failure_metadata.upstream_error_code,
+        bridge_stage=failure_metadata.bridge_stage,
+        upstream_proxy_route_mode=route_trace.mode or (route.mode if route is not None else None),
+        upstream_proxy_pool_id=route_trace.pool_id or (route.pool_id if route is not None else None),
+        upstream_proxy_endpoint_id=route_trace.endpoint_id or (route.endpoint_id if route else None),
+        upstream_proxy_fallback_used=upstream_proxy_fallback_used,
+        upstream_proxy_fail_closed_reason=route_fail_closed_reason,
+        useragent=useragent,
+        useragent_group=useragent_group,
+        conversation_id=conversation_id,
+        client_ip=client_ip,
+    )

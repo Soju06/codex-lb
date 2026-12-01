@@ -72,7 +72,7 @@ async def test_drain_stop_and_status_reject_spoofed_loopback_from_remote_peer(ap
 @pytest.mark.parametrize("forwarded", [False, True])
 async def test_drain_control_allows_loopback_transport_peer(app_instance, monkeypatch, raw_peer, forwarded):
     _trust_every_forwarding_peer(monkeypatch)
-    headers = {"X-Forwarded-For": "203.0.113.24"} if forwarded else {}
+    headers = {"X-Forwarded-For": "127.0.0.1"} if forwarded else {}
 
     async with _client(app_instance, (raw_peer, 50000)) as client:
         started = await client.post("/internal/drain/start", headers=headers)

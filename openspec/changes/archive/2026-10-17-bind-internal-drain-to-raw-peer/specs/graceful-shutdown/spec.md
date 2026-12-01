@@ -2,7 +2,7 @@
 
 ### Requirement: Internal drain control authorizes the raw socket peer
 
-The unauthenticated `/internal/drain/start`, `/internal/drain/stop`, and `/internal/drain/status` endpoints MUST authorize the caller against the launcher-preserved raw socket peer. A forwarded-client projection MUST NOT satisfy that authorization, regardless of which peers `FORWARDED_ALLOW_IPS` trusts. A request whose raw peer is not a loopback address MUST be rejected with 403, and MUST NOT begin drain, commit the shutdown barrier, or report drain state. If raw-peer capture is unavailable the request MUST be rejected on the same terms. A loopback raw peer MUST remain authorized even when the request also carries a forwarded client address.
+The unauthenticated internal drain endpoints MUST require both a launcher-preserved loopback socket peer and a resolved loopback client. A forwarded-client projection MUST NOT substitute for the raw peer. Missing or non-loopback addresses MUST yield 403 without reading or changing drain state.
 
 #### Scenario: Spoofed loopback from a remote peer is rejected
 
@@ -20,12 +20,15 @@ The unauthenticated `/internal/drain/start`, `/internal/drain/stop`, and `/inter
 - **THEN** the drain-stop endpoint responds 403
 - **AND** the drain-status endpoint responds 403
 
-#### Scenario: Loopback caller stays authorized when a forwarded address is present
+#### Scenario: Drain access requires local peer and client
 
-- **WHEN** forwarding projection trusts every peer
-- **AND** a loopback caller requests drain status with a remote forwarded client address
-- **THEN** the request is authorized
-- **AND** the response reports current drain state
+- **WHEN** a loopback socket peer carries a resolved non-loopback client address
+- **THEN** the drain endpoints respond 403 without reading or changing drain state
+
+#### Scenario: Local client stays authorized
+
+- **WHEN** both the socket peer and resolved client are loopback
+- **THEN** drain status reports current drain state
 
 #### Scenario: Missing raw-peer capture fails closed
 

@@ -17,10 +17,8 @@ does not shadow `/internal/`, and the health router carries no dependencies.
 The shipped preStop helper is not affected. `LocalDrainClient.start_drain`
 sends only the drain-deadline header and `get_status` sends none, so there is
 no forwarded address for the projection to adopt and its transport peer stays
-loopback whatever `FORWARDED_ALLOW_IPS` says. A loopback caller that did arrive
-with a forwarded address would be projected away from loopback and refused, so
-the requirement pins that case to keep this change from introducing the denial
-it does not currently have.
+loopback whatever `FORWARDED_ALLOW_IPS` says. A resolved non-loopback client
+is still refused even when its transport peer is loopback.
 
 Example: with `FORWARDED_ALLOW_IPS=*`, a request from 203.0.113.24 carrying
 `X-Forwarded-For: 127.0.0.1` and `x-codex-lb-drain-deadline-monotonic: 1.0`
@@ -28,6 +26,4 @@ previously committed the one-way shutdown barrier. `stop_drain()` then answers
 409, so the replica served 503 until it was restarted. It is now rejected with
 403 before any shutdown state is touched.
 
-The guard continues to authorize a local reverse proxy by its loopback transport
-peer. Deployments must not expose internal routes through that proxy unless
-intended; requiring a different trust policy is outside this narrow change.
+A local reverse proxy satisfies the transport check, not the client check.

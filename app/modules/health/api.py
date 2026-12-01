@@ -35,14 +35,9 @@ def _is_internal_client_host(client_host: str | None) -> bool:
 
 
 def _require_internal_client(request: Request) -> None:
-    """Authorize drain control from the transport peer, not the projected client.
-
-    ``request.client`` carries Uvicorn's forwarded projection, so a remote
-    caller can present a loopback address here whenever ``FORWARDED_ALLOW_IPS``
-    trusts its peer. These endpoints are unauthenticated, so they resolve the
-    launcher-preserved socket peer and fail closed when it is unavailable.
-    """
-    if not _is_internal_client_host(raw_socket_peer_host(request)):
+    """Require both a loopback socket peer and a loopback resolved client."""
+    client_host = request.client.host if request.client is not None else None
+    if not (_is_internal_client_host(raw_socket_peer_host(request)) and _is_internal_client_host(client_host)):
         raise HTTPException(status_code=403, detail="Internal access required")
 
 

@@ -28,6 +28,16 @@ def _drain_request(host: str, *, headers: dict[str, str] | None = None, proxy_se
     return Request(scope)
 
 
+def test_drain_requires_resolved_client_address() -> None:
+    from app.modules.health.api import _require_internal_client
+
+    request = _drain_request("127.0.0.1")
+    request.scope["client"] = None
+    with pytest.raises(HTTPException) as error:
+        _require_internal_client(request)
+    assert error.value.status_code == 403
+
+
 def _bridge_ring_ok():
     from app.modules.health.schemas import BridgeRingInfo
 

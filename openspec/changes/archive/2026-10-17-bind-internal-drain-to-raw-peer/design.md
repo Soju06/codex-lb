@@ -6,13 +6,12 @@ metadata, but these three routes previously inspected the projected address.
 
 ## Decisions
 
-Use the existing raw_socket_peer_host helper in one shared guard before any
-deadline parsing, state mutation or bridge calls. Reuse the existing loopback
-classifier so address semantics remain unchanged. Missing capture denies access.
+Use one shared guard before deadline parsing, state mutation or bridge calls.
+Reuse the loopback classifier for both the raw peer and the resolved client.
+Missing either address denies access.
 
 Preserve the standard health routes, response schemas, drain deadline handling
-and local preStop calls. A local reverse proxy remains a loopback transport peer;
-this patch does not create a separate authentication policy for such a proxy.
+and local preStop calls. A local reverse proxy still needs a local resolved client.
 
 ## Verification
 

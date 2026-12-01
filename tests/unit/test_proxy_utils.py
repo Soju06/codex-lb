@@ -16563,6 +16563,96 @@ async def test_stream_with_retry_refresh_contention_exhaustion_preserves_lifecyc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("settlement_confirmed", [True, False])
+async def test_stream_with_retry_native_exhaustion_gates_terminal_on_settlement(
+    monkeypatch,
+    settlement_confirmed: bool,
+):
+    """A native retry-exhaustion terminal is only emitted once keyed settlement confirms.
+
+    Regression for review P2 #1: when post-refresh penalties are still pending at
+    exhaustion and the reservation cannot settle, the client must not receive the
+    ``TransportRetryExhaustedSse`` confirmation; it falls back to the plain
+    non-native terminal instead.
+    """
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account = _make_account("acc_native_exhaustion_settle")
+    api_key = _make_api_key_data("key_native_exhaustion_settle")
+    reservation = proxy_service.ApiKeyUsageReservationData(
+        reservation_id="resv_native_exhaustion_settle",
+        key_id=api_key.id,
+        model="gpt-5.1",
+    )
+
+    async def settle_usage(
+        settled_api_key: ApiKeyData | None,
+        settled_reservation: proxy_service.ApiKeyUsageReservationData | None,
+        stream_settlement: proxy_service._StreamSettlement,
+        *_args: object,
+        **kwargs: object,
+    ) -> bool:
+        assert settled_api_key is api_key
+        assert settled_reservation is reservation
+        assert kwargs.get("wait_for_settlement") is True
+        stream_settlement.usage_settlement_transferred = True
+        return settlement_confirmed
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 1)
+    monkeypatch.setattr(streaming_retry_module.ProcessNetworkRecovery, "wait", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        service,
+        "_select_account_with_budget_compatible",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    monkeypatch.setattr(
+        service,
+        "_ensure_fresh_with_budget",
+        AsyncMock(side_effect=lambda selected, **_kwargs: selected),
+    )
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", settle_usage)
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+    monkeypatch.setattr(service, "_write_request_log", AsyncMock())
+
+    async def fake_stream_once(*_args: object, **_kwargs: object):
+        raise streaming_retry_module._RetryableStreamError(
+            "upstream_unavailable",
+            cast(UpstreamError, {"message": "Proxy request budget exhausted"}),
+        )
+        yield ""  # pragma: no cover
+
+    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True})
+    blocks = [
+        block
+        async for block in service._stream_with_retry(
+            payload,
+            {"originator": "codex_exec"},
+            codex_session_affinity=False,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=api_key,
+            api_key_reservation=reservation,
+            suppress_text_done_events=False,
+            enforce_openai_sdk_contract=False,
+            request_transport="http",
+            upstream_stream_transport_override="http",
+        )
+    ]
+    if not settlement_confirmed:
+        assert blocks == []
+        return
+    assert len(blocks) == 1
+    assert isinstance(blocks[0], TransportRetryExhaustedSse)
+    failed = json.loads(str(blocks[0]).split("data: ", 1)[1])
+    assert failed["type"] == "response.failed"
+    assert failed["response"]["error"]["code"] == "upstream_unavailable"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("propagate_http_errors", "budget_expires"),
     [(False, False), (True, False), (False, True)],
@@ -52952,8 +53042,10 @@ async def test_submit_http_bridge_request_checks_queue_before_inlining(monkeypat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("confirmed", [False, True], ids=["ordinary", "confirmed"])
-async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch, confirmed: bool):
+@pytest.mark.parametrize(
+    ("confirmed", "trailer_failed"), [(False, False), (True, False), (False, True)], ids=["eof", "confirmed", "trailer"]
+)
+async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch, confirmed: bool, trailer_failed: bool):
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     original_url = "https://example.com/forwarded.png"
     payload = ResponsesRequest.model_validate(
@@ -52972,6 +53064,8 @@ async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch, conf
     )
     forwarded_payloads: list[ResponsesRequest] = []
     completed = 'data: {"type":"response.completed","response":{"id":"resp_forward","status":"completed"}}\n\n'
+    if trailer_failed:
+        completed = "event: response.completed\n" + completed
     failed = TransportRetryExhaustedSse(
         'data: {"type":"response.failed","response":{"id":"resp_forward",'
         '"error":{"code":"stream_incomplete","message":"Retry budget exhausted"}}}\n\n'
@@ -52983,6 +53077,8 @@ async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch, conf
             yield failed if confirmed else completed
             if confirmed:
                 pytest.fail("owner relay was read past the confirmed terminal")
+            if trailer_failed:
+                raise proxy_service.ProxyResponseError(502, {}, failure_detail="relay_decode")
         finally:
             client_closed()
 
@@ -53062,8 +53158,9 @@ async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch, conf
         assert [chunk async for chunk in stream] == [completed]
 
     client_closed.assert_called_once_with()
-    assert outcomes.mock_calls == [mock_call.labels(outcome="success"), mock_call.labels().inc()]
-    assert [call.args[0] for call in bridge_log.call_args_list] == ["owner_forward_start", "owner_forward_success"]
+    outcome = "fail" if trailer_failed else "success"
+    assert outcomes.mock_calls == [mock_call.labels(outcome=outcome), mock_call.labels().inc()]
+    assert [call.args[0] for call in bridge_log.call_args_list] == ["owner_forward_start", f"owner_forward_{outcome}"]
     latency.observe.assert_called_once()
     inline.assert_not_awaited()
     assert len(forwarded_payloads) == 1

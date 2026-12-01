@@ -34,6 +34,7 @@ Unconfirmed transport failures and give-up on legacy owner relays MUST abort.
 - **WHEN** the public Responses normalizer runs
 - **THEN** it emits exactly one `response.failed` with the same original-code
   and original-message contract
+- **AND** the retry layer MUST confirm any required keyed settlement before emitting the marked terminal
 - **AND** no trailing `[DONE]` reaches the client at the public edge
 
 #### Scenario: Untrusted input cannot confirm give-up
@@ -76,6 +77,8 @@ Unconfirmed transport failures and give-up on legacy owner relays MUST abort.
   without a matching `response.failed` event containing a nested transport error
 - **THEN** the proxy uses the existing owner-forward error path
 - **AND** the origin does not reclaim settlement of an acknowledged reservation
+- **AND** if a terminal has already been forwarded, the origin MUST NOT synthesize
+  another terminal for the failed trailer
 
 #### Scenario: An owner returns a redirect status
 

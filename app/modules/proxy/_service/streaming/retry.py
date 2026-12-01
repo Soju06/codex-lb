@@ -808,6 +808,8 @@ class _StreamingRetryMixin:
 
         async def _drain_pending_post_refresh_penalty_on_terminal(
             current_settlement: _StreamSettlement,
+            *,
+            settlement_order_required: bool = False,
         ) -> bool:
             nonlocal post_refresh_transient_replacement_selected, settled
             if pending_post_refresh_transient_penalties or deferred_account_error_backoffs:
@@ -818,6 +820,10 @@ class _StreamingRetryMixin:
                     post_refresh_transient_replacement_selected = True
                 settled = await _settle_stream_usage_before_pending_penalty(current_settlement)
                 return settled
+            if settlement_order_required and not settled:
+                return await _settle_stream_usage_before_pending_penalty(
+                    current_settlement, settlement_order_required=True
+                )
             return True
 
         async def _finalize_terminal_settlement_after_downstream_close(
@@ -3607,7 +3613,18 @@ class _StreamingRetryMixin:
                     )
                     yield format_sse_event(event)
                     return
-            await _drain_pending_post_refresh_penalty_on_terminal(settlement)
+            confirmed_native_exhaustion = (
+                preserve_native_failure_lifecycle
+                and last_retryable_error_is_transport
+                and last_retryable_stream_error is not None
+                and last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES
+                and last_account_model_rejection is None
+                and not (propagate_http_errors and last_transient_exc is not None)
+                and last_pre_dispatch_transport_error is None
+            )
+            settled_at_exhaustion = await _drain_pending_post_refresh_penalty_on_terminal(
+                settlement, settlement_order_required=confirmed_native_exhaustion
+            )
             # When HTTP error propagation is enabled and the last failure was
             # a transient 500, re-raise to preserve the upstream status/payload.
             if last_account_model_rejection is not None:
@@ -3659,11 +3676,9 @@ class _StreamingRetryMixin:
                         client_ip=client_ip,
                     )
                 block = format_sse_event(event)
-                if (
-                    preserve_native_failure_lifecycle
-                    and last_retryable_error_is_transport
-                    and last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES
-                ):
+                if confirmed_native_exhaustion:
+                    if not settled_at_exhaustion:
+                        return
                     block = TransportRetryExhaustedSse(block)
                 yield block
                 return

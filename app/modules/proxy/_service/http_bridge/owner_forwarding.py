@@ -158,6 +158,7 @@ from app.modules.proxy.durable_bridge_coordinator import (
 from app.modules.proxy.http_bridge_forwarding import (
     HTTPBridgeForwardContext,
     OwnerForwardRelayFailure,
+    _relay_terminal_event_type,
 )
 
 logger = logging.getLogger("app.modules.proxy.service")
@@ -460,6 +461,7 @@ class _HTTPBridgeOwnerForwardingMixin:
 
         forward_outcome = _OwnerForwardOutcome.NOT_DISPATCHED
         forwarded_any = False
+        forwarded_terminal = False
         forwarded_confirmed_terminal = False
         forwarded_response_id: str | None = None
 
@@ -522,6 +524,7 @@ class _HTTPBridgeOwnerForwardingMixin:
                     if event_type == "response.failed" and forwarded_response_id is None:
                         forwarded_response_id = get_request_id()
                     forwarded_confirmed_terminal = isinstance(event_block, TransportRetryExhaustedSse)
+                    forwarded_terminal = forwarded_terminal or _relay_terminal_event_type(event_block) is not None
                     yield event_block
         except GeneratorExit:
             # Native normalization closes the relay as soon as it has this terminal.
@@ -572,6 +575,8 @@ class _HTTPBridgeOwnerForwardingMixin:
                 model_class=_extract_model_class(payload.model) if payload.model else None,
                 owner_check_applied=True,
             )
+            if forwarded_terminal and exc.failure_detail == "relay_decode":
+                return
             if forwarded_any:
                 terminal_response_id = forwarded_response_id or get_request_id() or "unknown"
                 yield _partial_output_proxy_error_event_block(

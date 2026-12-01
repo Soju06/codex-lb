@@ -8,6 +8,10 @@ Completion MUST preserve post-start local quarantine failures, including first e
 - **WHEN** a local failure is recorded while completion waits for its pending lock, loads durable state or registers continuity
 - **THEN** cleanup preserves that failure's quarantine or strike behavior
 
+#### Scenario: First strike during completion with an older quarantine
+- **WHEN** a first eventless strike arrives during a successful completion that has authority to clear an older quarantine
+- **THEN** cleanup clears the older quarantine and retains the strike for the next eventless timeout
+
 #### Scenario: Retry adopts durable-only poison
 - **WHEN** the initial load fails and settlement's retry adopts durable-only poison
 - **AND** settlement and fresh-anchor registration succeed

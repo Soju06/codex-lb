@@ -33,9 +33,12 @@ def _assert_survives(service, session, evidence, deadline):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("evidence", ["poison", "weaker", "first-strike"])
+@pytest.mark.parametrize(
+    ("evidence", "older_quarantine"),
+    [("poison", False), ("weaker", False), ("first-strike", False), ("first-strike", True)],
+)
 async def test_failure_before_completion_pending_lock_survives(
-    async_client, app_instance, promotion_transport, monkeypatch, evidence
+    async_client, app_instance, promotion_transport, monkeypatch, evidence, older_quarantine
 ):
     service = get_proxy_service_for_app(app_instance)
     process = service._process_http_bridge_upstream_text
@@ -63,6 +66,9 @@ async def test_failure_before_completion_pending_lock_survives(
         if json.loads(text).get("type") != "response.completed":
             return await process(session, text, *args, **kwargs)
         original = session
+        if older_quarantine:
+            arm(service, session, "weaker")
+            assert session.quarantined
         lock = session.pending_lock
         session.pending_lock = InjectingLock(session)
         try:
@@ -74,6 +80,11 @@ async def test_failure_before_completion_pending_lock_survives(
     await complete(async_client)
     assert injected and original is not None
     _assert_survives(service, original, evidence, deadline)
+    if older_quarantine:
+        assert not original.quarantined
+        assert not quarantine._http_bridge_session_key_quarantined(service, original.key)
+        arm(service, original, "first-strike")
+        assert quarantine._http_bridge_session_key_quarantined(service, original.key)
 
 
 @pytest.mark.asyncio

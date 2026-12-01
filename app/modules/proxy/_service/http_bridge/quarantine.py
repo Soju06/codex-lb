@@ -437,8 +437,9 @@ def _record_http_bridge_quarantine_eventless_timeout(service: Any, session: _HTT
     # not be resurrected into a "consecutive" second strike hours later.
     _prune_http_bridge_quarantine_registry(registry, now)
     entry = registry.setdefault(session.key, _HTTPBridgeQuarantineEntry())
-    entry.generation = _next_http_bridge_quarantine_generation(service)
-    entry.local_failure_generation = entry.generation
+    entry.local_failure_generation = _next_http_bridge_quarantine_generation(service)
+    if entry.quarantined_until <= now:
+        entry.generation = entry.local_failure_generation
     entry.owner_ref = weakref.ref(session)
     entry.consecutive_eventless_timeouts += 1
     entry.last_touched_monotonic = now
@@ -481,6 +482,21 @@ def _clear_http_bridge_quarantine(
             return False
         if local_cutoff is not None and entry.local_failure_generation > local_cutoff:
             if entry.reason != _HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON:
+                # A first strike records fresh evidence without rearming an
+                # active quarantine. Only clear the older, captured arm.
+                if (
+                    entry.consecutive_eventless_timeouts == 1
+                    and entry.generation <= local_cutoff
+                    and entry.generation == captured_generation
+                ):
+                    registry[key] = _HTTPBridgeQuarantineEntry(
+                        generation=entry.local_failure_generation,
+                        owner_ref=entry.owner_ref,
+                        local_failure_generation=entry.local_failure_generation,
+                        consecutive_eventless_timeouts=1,
+                        last_touched_monotonic=entry.last_touched_monotonic,
+                    )
+                    return True
                 return False
         if entry.quarantined_until <= now:
             if local_cutoff is None:

@@ -45985,6 +45985,28 @@ def test_owner_forward_failure_allows_local_recovery_only_for_safe_outcomes() ->
         _OwnerForwardRequestError(base, outcome=_OwnerForwardOutcome.RECEIVER_ACKNOWLEDGED)
     )
 
+    redirect = proxy_module.ProxyResponseError(
+        502,
+        openai_error("bridge_owner_unreachable", "HTTP bridge owner returned a redirect"),
+        failure_phase="owner_forward_status",
+        failure_detail="owner_forward_redirect",
+        upstream_status_code=302,
+    )
+    assert not _owner_forward_failure_allows_local_recovery(
+        _OwnerForwardRequestError(redirect, outcome=_OwnerForwardOutcome.RECEIVER_REJECTED)
+    )
+
+    normal_502 = proxy_module.ProxyResponseError(
+        502,
+        openai_error("stream_incomplete", "owner stream incomplete"),
+        failure_phase="owner_forward_status",
+        failure_detail="owner_forward_non_200",
+        upstream_status_code=502,
+    )
+    assert _owner_forward_failure_allows_local_recovery(
+        _OwnerForwardRequestError(normal_502, outcome=_OwnerForwardOutcome.RECEIVER_REJECTED)
+    )
+
 
 @pytest.mark.asyncio
 async def test_forwarded_receiver_cleanup_handoff_timeout_returns_503() -> None:

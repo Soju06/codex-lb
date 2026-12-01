@@ -191,6 +191,10 @@ class _OwnerForwardRequestError(ProxyResponseError):
 
 
 def _owner_forward_failure_allows_local_recovery(exc: ProxyResponseError) -> bool:
+    # A redirect is a rejection the origin can release from, but the owner's
+    # disposition is unknown, so it must not fall back to local recovery.
+    if exc.failure_detail == "owner_forward_redirect":
+        return False
     if not isinstance(exc, _OwnerForwardRequestError):
         return True
     return exc.outcome in {

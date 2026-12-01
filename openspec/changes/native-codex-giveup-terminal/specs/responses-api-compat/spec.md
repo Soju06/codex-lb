@@ -55,9 +55,9 @@ Unconfirmed transport failures and give-up on legacy owner relays MUST abort.
 #### Scenario: Retry directive before a forwarded terminal
 
 - **GIVEN** a tracked terminal has an SSE retry directive before its event line
-- **WHEN** a framed owner relay writes the complete frame
-- **THEN** owner delivery accounting recognizes the terminal using SSE's CR, LF,
-  and CRLF line boundaries only
+- **WHEN** a framed owner relay writes the complete outer frame
+- **THEN** owner delivery accounting recognizes the terminal only if the inner
+  event includes data and its terminating SSE blank line (CR, LF, or CRLF)
 - **AND** the origin receives the original retry directive and terminal
 
 #### Scenario: A negotiated owner relay frame cannot be decoded
@@ -71,8 +71,8 @@ Unconfirmed transport failures and give-up on legacy owner relays MUST abort.
 #### Scenario: An owner returns a redirect status
 
 - **WHEN** the owner returns an HTTP redirect
-- **THEN** the origin MUST NOT follow it or expose a redirect to the client
-- **AND** the origin MUST report a gateway error and retain the owner status for diagnostics
+- **THEN** the origin MUST NOT follow it, expose it to the client, or recover locally
+- **AND** the origin MUST return a terminal gateway error and retain the owner status for diagnostics
 
 #### Scenario: The stream wrapper handles an error
 

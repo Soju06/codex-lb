@@ -135,17 +135,24 @@ _RELAY_TERMINAL_TYPES = frozenset({"response.completed", "response.failed", "res
 
 
 def _relay_terminal_event_type(block: str) -> str | None:
-    """Extract a terminal event type from an inner relay block, tolerating
-    leading SSE directives (e.g. ``retry:``) before the ``event:`` line that
-    the canonical single-event shape does not allow."""
+    """Extract a terminal type only from an inner SSE event that can dispatch."""
     event_type = sse_event_type_from_block(block)
     if event_type is not None:
         return event_type if event_type in _RELAY_TERMINAL_TYPES else None
-    for line in split_sse_lines(block):
-        if line.startswith("event: "):
-            candidate = line[len("event: ") :]
-            if candidate in _RELAY_TERMINAL_TYPES:
-                return candidate
+    event_type = None
+    has_data = False
+    # The final split element is either an unfinished line or the empty
+    # remainder after a terminator. Neither is a terminated blank line.
+    for line in split_sse_lines(block)[:-1]:
+        if not line:
+            if has_data and event_type in _RELAY_TERMINAL_TYPES:
+                return event_type
+            event_type = None
+            has_data = False
+        elif line.startswith("event: "):
+            event_type = line[len("event: ") :]
+        elif line == "data" or line.startswith("data:"):
+            has_data = True
     return None
 
 

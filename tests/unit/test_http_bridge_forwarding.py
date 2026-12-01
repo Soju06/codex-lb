@@ -1234,6 +1234,10 @@ def test_owner_relay_terminal_accounting_uses_sse_lines(line_ending: str) -> Non
 
     assert split_sse_lines(block) == lines
     assert encode_owner_relay_frame(block).startswith("event: response.completed\n")
+    # With only one final line ending there is no blank line to dispatch the event.
+    incomplete = line_ending.join(lines[:-1])
+    assert encode_owner_relay_frame(incomplete).startswith("data: ")
+    assert _decode_owner_relay_frame(encode_owner_relay_frame(incomplete)) == incomplete
 
 
 @pytest.mark.asyncio

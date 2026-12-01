@@ -53078,7 +53078,9 @@ async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch, conf
             if confirmed:
                 pytest.fail("owner relay was read past the confirmed terminal")
             if trailer_failed:
-                raise proxy_service.ProxyResponseError(502, {}, failure_detail="relay_decode")
+                raise proxy_service.ProxyResponseError(
+                    502, openai_error("bridge_owner_unreachable", "Owner relay ended"), failure_detail="relay_decode"
+                )
         finally:
             client_closed()
 

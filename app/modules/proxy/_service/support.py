@@ -687,6 +687,23 @@ class _RetryableStreamError(Exception):
         self.error_type = error_type
         self.error_param = error_param
 
+    @classmethod
+    def retryable(
+        cls,
+        code: str,
+        error: UpstreamError,
+        raw_error_type: str | None,
+        raw_error_param: OpenAIErrorParam | JsonValue,
+    ) -> _RetryableStreamError:
+        has_model_rejection = code == "model_not_found"
+        return cls(
+            code,
+            error,
+            exclude_account=True,
+            error_type=raw_error_type if has_model_rejection else None,
+            error_param=raw_error_param if has_model_rejection else None,
+        )
+
 
 class _WebSocketConnectFailureEmitted(Exception):
     pass

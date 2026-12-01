@@ -526,7 +526,7 @@ class _StreamingRetryMixin:
         payload_replay_required_account_id: str | None = None
         file_preferred_account_id: str | None = rewritten_file_account_id
         require_preferred_account = False
-        last_retryable_stream_error: _RetryableStreamError | None = None
+        last_retryable_stream_error: _RetryableStreamError | ProxyResponseError | None = None
         # (account, error, code, http_status, retry_count, retry_after_seconds,
         #  burst_cooldown_recorded): a queued keyed health write. The burst
         # cooldown is replica-local runtime state with no reservation-ordering
@@ -558,19 +558,11 @@ class _StreamingRetryMixin:
                 pass
             await proxy._load_balancer.release_account_lease(lease)
 
-        def _render_dispatch_transport_error(exc: ProxyResponseError) -> str:
-            # Terminal render of the preserved sanitized transport failure:
-            # the client sees the original upstream-unavailable error instead
-            # of a misleading generated ``no_accounts`` response.
+        def _render_http_stream_error(exc: ProxyResponseError, *, pre_dispatch: bool = False) -> str:
             error = _parse_openai_error(exc.payload)
-            error_code = (
-                _normalize_error_code(
-                    error.code if error else None,
-                    error.type if error else None,
-                )
-                or "upstream_unavailable"
-            )
-            error_message = error.message if error and error.message else "Upstream transport failed"
+            error_code = _normalize_error_code(error.code if error else None, error.type if error else None)
+            default_message = "Upstream transport failed" if pre_dispatch else "Upstream error"
+            error_message = error.message if error and error.message else default_message
             event = response_failed_event(
                 error_code,
                 error_message,
@@ -1598,7 +1590,10 @@ class _StreamingRetryMixin:
                         )
                         and (
                             selection.error_code in _LOCAL_ACCOUNT_CAP_ERROR_CODES
-                            or (last_retryable_stream_error is None and last_security_work_retry_error is None)
+                            or (
+                                not isinstance(last_retryable_stream_error, _RetryableStreamError)
+                                and last_security_work_retry_error is None
+                            )
                         )
                     ):
                         recovery_sleep_seconds = _account_selection_recovery_sleep_seconds(selection)
@@ -1640,7 +1635,7 @@ class _StreamingRetryMixin:
                         await _drain_pending_post_refresh_penalty_on_terminal(settlement)
                         if propagate_http_errors:
                             raise last_pre_dispatch_transport_error
-                        yield _render_dispatch_transport_error(last_pre_dispatch_transport_error)
+                        yield _render_http_stream_error(last_pre_dispatch_transport_error, pre_dispatch=True)
                         return
                     if selection.error_code == USAGE_LIMIT_REACHED:
                         await _drain_pending_post_refresh_penalty_on_terminal(settlement)
@@ -1737,6 +1732,9 @@ class _StreamingRetryMixin:
                     await _drain_pending_post_refresh_penalty_on_terminal(settlement)
                     if propagate_http_errors and last_transient_exc is not None:
                         raise last_transient_exc
+                    if isinstance(last_retryable_stream_error, ProxyResponseError):
+                        yield _render_http_stream_error(last_retryable_stream_error)
+                        return
                     if last_retryable_stream_error is not None:
                         error_message = str(last_retryable_stream_error.error.get("message") or "Upstream error")
                         event = response_failed_event(
@@ -2816,8 +2814,13 @@ class _StreamingRetryMixin:
                                 http_status=(tex.status_code if isinstance(tex, ProxyResponseError) else None),
                                 transient_retry_count=transient_retries,
                             )
-                            # Preserve last ProxyResponseError for propagate_http_errors path.
+                            # Keep a later HTTP 500 ahead of a saved model frame in either mode.
                             if isinstance(tex, ProxyResponseError):
+                                if isinstance(last_retryable_stream_error, ProxyResponseError) or (
+                                    isinstance(last_retryable_stream_error, _RetryableStreamError)
+                                    and last_retryable_stream_error.code == "model_not_found"
+                                ):
+                                    last_retryable_stream_error = None if propagate_http_errors else tex
                                 last_transient_exc = tex
                             if isinstance(tex, _TransientStreamError) and (
                                 tex.preserve_on_selection_exhausted or error_code == "stream_incomplete"
@@ -2890,6 +2893,9 @@ class _StreamingRetryMixin:
                         last_security_work_retry_error = exc
                         continue
                     await _handle_or_defer_keyed_stream_health(account, exc.error, exc.code)
+                    if exc.code == "model_not_found":
+                        last_transient_exc = None
+                        last_pre_dispatch_transport_error = None
                     last_retryable_stream_error = exc
                     if exc.exclude_account:
                         await _release_tracked_stream_lease(current_account_lease)
@@ -3624,7 +3630,10 @@ class _StreamingRetryMixin:
                 # Attempt budget exhausted after confirmed pre-dispatch route
                 # failures: surface the original sanitized failure rather than
                 # a generated ``no_accounts`` response.
-                yield _render_dispatch_transport_error(last_pre_dispatch_transport_error)
+                yield _render_http_stream_error(last_pre_dispatch_transport_error, pre_dispatch=True)
+                return
+            if isinstance(last_retryable_stream_error, ProxyResponseError):
+                yield _render_http_stream_error(last_retryable_stream_error)
                 return
             if last_retryable_stream_error is not None:
                 retries_exhausted_msg = str(last_retryable_stream_error.error.get("message") or "Upstream error")

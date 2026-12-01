@@ -646,10 +646,6 @@ class _StreamingMixin(_StreamingRetryMixin):
             if malformed_error_rewrite is not None:
                 first, event, first_payload, event_type = malformed_error_rewrite
             terminal_event_seen, response_id, usage = _settle_bg_ack(settlement, payload, first_payload, response_id)
-            top_level_response_id = first_payload.get("response_id")
-            if isinstance(top_level_response_id, str) and top_level_response_id:
-                response_id = top_level_response_id
-                settlement.response_id = response_id
             if event_type not in {"response.completed", "response.failed", "response.incomplete", "error"}:
                 await _touch_api_key_reservation()
             event_service_tier = _facade()._service_tier_from_event_payload(first_payload)
@@ -729,13 +725,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                             upstream_error,
                         )
                     if allow_retry and _facade()._should_retry_stream_error(code, error_message, settlement):
-                        raise _RetryableStreamError(
-                            code,
-                            upstream_error,
-                            exclude_account=True,
-                            error_type=raw_error_type if code == "model_not_found" else None,
-                            error_param=raw_error_param if code == "model_not_found" else None,
-                        )
+                        raise _RetryableStreamError.retryable(code, upstream_error, raw_error_type, raw_error_param)
                 terminal_stream_error = _TerminalStreamError(
                     error_code or code,
                     upstream_error,

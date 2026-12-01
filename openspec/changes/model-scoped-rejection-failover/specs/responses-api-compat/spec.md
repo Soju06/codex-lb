@@ -100,6 +100,12 @@ An unanchored HTTP bridge request that receives exact `model_not_found` before a
 - **WHEN** the bridge exhausts bounded replay
 - **THEN** the client receives the original status, code, message, type, and parameter
 
+#### Scenario: Owner-bound bridge rejection is not generically replayed
+
+- **GIVEN** a bridge request is bound to its selected account
+- **WHEN** that account emits a pre-created `model_not_found` error
+- **THEN** the bridge surfaces the original error without generic replay
+
 ### Requirement: Movable streams retry pre-acceptance model frames
 
 A Responses stream MAY retry exact `model_not_found` only before `response.created` or visible output, and only for account-neutral dispatches. Any non-empty top-level `response_id`, nested `response.id`, or dispatch-owner binding MUST suppress cross-account retry, including generic retry. Suppressed retries MUST surface the selected account's original terminal error.
@@ -137,3 +143,26 @@ A Responses stream MAY retry exact `model_not_found` only before `response.creat
 - **AND** no replacement account is eligible
 - **WHEN** bounded retry selection is exhausted
 - **THEN** the terminal `response.failed` preserves the original error code, type, message, and parameter
+
+#### Scenario: Comment keepalive precedes a response
+
+- **GIVEN** the first upstream SSE block is a comment-only keepalive
+- **WHEN** subsequent response events arrive
+- **THEN** the stream continues without treating the keepalive as a JSON object
+
+#### Scenario: Later model rejection supersedes an earlier HTTP failure
+
+- **GIVEN** an account-neutral stream retries after an HTTP failure
+- **AND** the next account emits a pre-acceptance `model_not_found` frame
+- **WHEN** replacement selection is exhausted
+- **THEN** the terminal error preserves the later model rejection
+
+#### Scenario: Later HTTP failure supersedes an earlier model rejection
+
+- **GIVEN** an account-neutral stream receives a pre-acceptance
+  `model_not_found` frame from its first selected account
+- **AND** the replacement account later fails with HTTP 500
+- **WHEN** bounded replacement selection is exhausted
+- **THEN** the terminal `response.failed` surfaces the later HTTP 500 error
+- **AND** it does not surface `no_accounts` or the earlier model rejection
+

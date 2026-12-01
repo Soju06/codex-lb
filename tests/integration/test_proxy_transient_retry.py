@@ -1020,6 +1020,7 @@ async def test_compact_model_not_found_failover_requires_account_neutral_body(
         assert response.status_code == 404
         assert response.json()["error"]["code"] == "model_not_found"
 
+
 @pytest.mark.asyncio
 async def test_stream_connect_phase_429_usage_limit_transparent_failover(async_client, monkeypatch):
     """Connect-phase 429/usage_limit_reached on A should fail over to B before any downstream event."""
@@ -1494,6 +1495,107 @@ async def test_stream_model_not_found_keeps_account_health_and_valid_neighbour_w
 
 
 @pytest.mark.asyncio
+async def test_stream_comment_keepalive_before_completion(async_client, monkeypatch):
+    await _import_account(async_client, "acc_comment_first", "comment-first@example.com")
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        yield ": keepalive\n\n"
+        yield _success_sse_event()
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.5", "instructions": "hi", "input": [], "stream": True},
+    ) as response:
+        lines = [line async for line in response.aiter_lines() if line]
+    assert response.status_code == 200
+    assert any(event.get("type") == "response.completed" for event in _extract_events(lines))
+
+
+@pytest.mark.asyncio
+async def test_stream_later_model_frame_supersedes_http_failure(async_client, monkeypatch):
+    await _import_account(async_client, "acc_order_a", "order-a@example.com")
+    await _import_account(async_client, "acc_order_b", "order-b@example.com")
+    seen: list[str | None] = []
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen.append(account_id)
+        if account_id == "acc_order_a":
+            raise ProxyResponseError(500, openai_error("server_error", "Earlier failure"), failure_phase="status")
+        yield _sse_event(
+            {
+                "type": "error",
+                "error": {
+                    "code": "model_not_found",
+                    "type": "invalid_request_error",
+                    "message": "Later rejection",
+                    "param": "model",
+                },
+            }
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.5", "instructions": "hi", "input": [], "stream": True},
+    ) as response:
+        lines = [line async for line in response.aiter_lines() if line]
+    assert response.status_code == 200
+    assert set(seen) == {"acc_order_a", "acc_order_b"}
+    error = next(
+        event["response"]["error"] for event in _extract_events(lines) if event.get("type") == "response.failed"
+    )
+    assert error == {
+        "code": "model_not_found",
+        "type": "invalid_request_error",
+        "message": "Later rejection",
+        "param": "model",
+    }
+
+
+@pytest.mark.asyncio
+async def test_stream_later_http_500_supersedes_model_frame(async_client, app_instance, monkeypatch):
+    from app.dependencies import get_proxy_service_for_app
+
+    await _import_account(async_client, "acc_reverse_order_a", "reverse-order-a@example.com")
+    await _import_account(async_client, "acc_reverse_order_b", "reverse-order-b@example.com")
+    _record_burst_backoff_sleeps(monkeypatch)
+    seen: list[str | None] = []
+    message = "Later upstream failure"
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen.append(account_id)
+        if len(seen) == 1:
+            yield _sse_event(
+                {
+                    "type": "error",
+                    "error": {
+                        "code": "model_not_found",
+                        "type": "invalid_request_error",
+                        "message": "Earlier rejection",
+                        "param": "model",
+                    },
+                }
+            )
+            return
+        raise ProxyResponseError(500, openai_error("server_error", message), failure_phase="status")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    # The HTTP route opts into HTTP error propagation; exercise the public service's SSE default.
+    service = get_proxy_service_for_app(app_instance)
+    payload = proxy_module.ResponsesRequest.model_validate(
+        {"model": "gpt-5.5", "instructions": "hi", "input": [], "stream": True}
+    )
+    lines = [line async for block in service.stream_responses(payload, {}) for line in block.splitlines()]
+    assert set(seen) == {"acc_reverse_order_a", "acc_reverse_order_b"}
+    assert seen[0] not in seen[1:]
+    terminal = next(event for event in _extract_events(lines) if event.get("type") == "response.failed")
+    assert terminal["response"]["error"] == {"code": "server_error", "type": "server_error", "message": message}
+
+
+@pytest.mark.asyncio
 async def test_stream_model_not_found_sse_frame_fails_over_before_output(async_client, monkeypatch):
     await _import_account(async_client, "acc_model_not_found_sse_a", "model-not-found-sse-a@example.com")
     await _import_account(async_client, "acc_model_not_found_sse_b", "model-not-found-sse-b@example.com")
@@ -1529,9 +1631,7 @@ async def test_stream_model_not_found_sse_frame_fails_over_before_output(async_c
 
 @pytest.mark.parametrize("response_id_shape", ["top_level", "nested"], ids=["top-level", "nested"])
 @pytest.mark.asyncio
-async def test_stream_model_not_found_sse_response_id_blocks_replay(
-    async_client, monkeypatch, response_id_shape
-):
+async def test_stream_model_not_found_sse_response_id_blocks_replay(async_client, monkeypatch, response_id_shape):
     await _import_account(async_client, "acc_model_not_found_sse_id_a", "model-not-found-sse-id-a@example.com")
     await _import_account(async_client, "acc_model_not_found_sse_id_b", "model-not-found-sse-id-b@example.com")
     seen_account_ids: list[str | None] = []
@@ -1581,6 +1681,7 @@ async def test_stream_model_not_found_sse_response_id_blocks_replay(
         for event in events
     )
     assert not any(event.get("type") == "response.completed" for event in events)
+
 
 @pytest.mark.asyncio
 async def test_stream_model_not_found_sse_owner_bound_dispatch_preserves_rejection(async_client, monkeypatch):

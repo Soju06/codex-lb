@@ -50,3 +50,6 @@
 
 - [x] 3.9 Cover owner-bound SSE model rejection without account replay.
 - [x] 3.10 Preserve SSE error type and parameter when movable retry exhausts.
+- [x] 3.11 Cover comment-only first SSE blocks and owner-bound bridge model rejections.
+- [x] 3.12 Cover both directions of latest-attempt error ordering and assert
+  exhausted bridge replacement selection.

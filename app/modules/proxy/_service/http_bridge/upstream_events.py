@@ -3411,7 +3411,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         # the capacity terminal unchanged instead of staging a refused retry.
         wait_for_model_capacity_retry = bool(
             retry_error_code is not None
-            and retry_error_code != _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
+            and retry_error_code not in {_ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE, "model_not_found"}
             and not is_previous_response_not_found_event
             and status_request_state is not None
             and is_upstream_model_capacity_error(retry_error_message)
@@ -3664,7 +3664,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 _clear_websocket_precreated_replay_fallback(status_request_state)
         elif (
             retry_error_code is not None
-            and retry_error_code != _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
+            and retry_error_code not in {_ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE, "model_not_found"}
             and not is_previous_response_not_found_event
         ):
             await self._handle_or_defer_precreated_stream_health(

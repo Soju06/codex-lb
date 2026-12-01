@@ -1265,6 +1265,8 @@ def _websocket_owner_pinned_quota_error_code(
             "quota_exceeded",
         }:
             return error_code
+        if error_code == "model_not_found":
+            return None
         if _websocket_response_id(None, payload) is not None:
             return None
         return "server_is_overloaded"

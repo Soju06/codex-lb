@@ -508,16 +508,23 @@ def _settle_background_ack(
     response_id: str,
 ) -> tuple[bool, str, ResponseUsage | None]:
     """Treat a canonical background acknowledgement as the terminal event of a `stream: false` request."""
+    top_level_response_id = event_payload.get("response_id") if event_payload is not None else None
+    if not isinstance(top_level_response_id, str) or not top_level_response_id:
+        top_level_response_id = None
     canonical_ack = (
         _canonical_background_ack(event_payload, classify_event_type(event_payload))
         if payload.stream is False
         else None
     )
     if canonical_ack is None:
+        if top_level_response_id is not None:
+            response_id = top_level_response_id
+            settlement.response_id = response_id
         return False, response_id, None
     ack_response_id, ack_payload = canonical_ack
-    settlement.response_id = ack_response_id
-    return True, ack_response_id, ack_payload.usage
+    response_id = top_level_response_id or ack_response_id
+    settlement.response_id = response_id
+    return True, response_id, ack_payload.usage
 
 
 def _stream_iterator_after_capacity_admission(

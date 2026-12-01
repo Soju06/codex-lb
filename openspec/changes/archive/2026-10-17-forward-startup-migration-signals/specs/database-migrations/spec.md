@@ -2,7 +2,7 @@
 
 ### Requirement: Container startup migrations own termination signals
 
-While a shipped container entrypoint is running a startup migration, its supervisor MUST own SIGTERM and SIGINT, forward each received signal to the active migration child, and reap that child before the supervisor exits or hands off to the application. The first signal received by the supervisor MUST determine a normalized `128 + signal` exit status, and an interrupted startup MUST NOT launch the application even if the migration child later reports success.
+During a startup migration, a shipped entrypoint MUST handle SIGTERM and SIGINT, forward each handler-observed signal to the active migration child, and reap that child before exit or handoff. The first termination handler invocation determines the `128 + signal` exit status; pending signals can coalesce or be dispatched out of arrival order. Once a handler runs, startup MUST NOT launch the application even if the child succeeds.
 
 A migration that exits without parent interruption MUST preserve its status: a positive nonzero status MUST be returned unchanged, a signal termination MUST be normalized to `128 + signal`, and only status zero MAY continue to application startup.
 

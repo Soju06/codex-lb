@@ -30,7 +30,7 @@ This keeps signal behavior in one implementation and preserves the existing dist
 
 ### Install handlers before spawning and latch signals
 
-The supervisor will install SIGTERM and SIGINT handlers before creating the migration child. It will retain the first received signal for final exit status and queue signals received before the child reference is published. Once the child exists, pending and subsequent signals are forwarded with `os.kill(child.pid, signum)`; only `ProcessLookupError` is ignored because it represents the expected exit race.
+The supervisor installs SIGTERM and SIGINT handlers before spawning the child. The first handler invocation sets the exit status, and signals observed before the child reference is published are queued. Once published, the supervisor forwards queued and subsequent observed signals to that child. The distroless supervisor temporarily sets SIGCHLD to its default disposition so an inherited ignored disposition cannot auto-reap the child.
 
 The handler will not wait, poll, log, or raise. Child reaping remains in the main control flow.
 

@@ -15,7 +15,9 @@ import pytest
 
 pytestmark = [
     pytest.mark.integration,
-    pytest.mark.skipif(os.name != "posix", reason="requires POSIX process signals"),
+    pytest.mark.skipif(
+        os.name != "posix" or not hasattr(os, "waitid"), reason="requires POSIX process signals and waitid"
+    ),
 ]
 
 ROOT: Final = Path(__file__).parents[2]
@@ -53,6 +55,7 @@ class LaunchSettings:
     incoming_migration: str | None = None
     migration_exit_code: int = 23
     migration_start_delay_seconds: float = 0.0
+    ignore_sigchld: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +78,7 @@ def _start_launcher(
         ENTRYPOINT_PROBE_MIGRATION_MODE=settings.migration_mode,
         ENTRYPOINT_PROBE_MIGRATION_EXIT_CODE=str(settings.migration_exit_code),
         ENTRYPOINT_PROBE_MIGRATION_START_DELAY_SECONDS=str(settings.migration_start_delay_seconds),
+        ENTRYPOINT_PROBE_IGNORE_SIGCHLD="1" if settings.ignore_sigchld else "0",
     )
     if settings.incoming_migration is None:
         env.pop("CODEX_LB_DATABASE_MIGRATE_ON_STARTUP", None)
@@ -133,7 +137,7 @@ def _wait_for_signal_marker(running: RunningLauncher, migration_pid: int) -> Sig
         time.sleep(POLL_SECONDS)
     raise AssertionError(
         "migration child did not record the launcher signal; "
-        f"launcher_pid={running.process.pid}, launcher_returncode={running.process.poll()}, "
+        f"launcher_pid={running.process.pid}, launcher_returncode={running.process.returncode}, "
         f"migration_pid={migration_pid}"
     )
 
@@ -155,23 +159,29 @@ def _wait_for_pid_exit(pid: int) -> bool:
     return False
 
 
-def _signal_group(process_group_id: int, signum: signal.Signals) -> None:
-    try:
-        os.killpg(process_group_id, signum)
-    except ProcessLookupError:
-        return
-
-
 def _cleanup(running: RunningLauncher) -> None:
-    process_group_id = running.process.pid
-    _signal_group(process_group_id, signal.SIGTERM)
+    process = running.process
     try:
-        running.process.wait(timeout=1.0)
-    except subprocess.TimeoutExpired:
-        _signal_group(process_group_id, signal.SIGKILL)
-        running.process.wait(timeout=1.0)
-    _signal_group(process_group_id, signal.SIGKILL)
-    shutil.rmtree(running.markers.parent)
+        if process.returncode is None:
+            (running.markers / "release-migration").touch()
+            (running.markers / "release-app").touch()
+            try:
+                process.wait(timeout=WAIT_SECONDS)
+            except subprocess.TimeoutExpired:
+                # A timed-out wait has not reaped our session leader. Pin its ID
+                # through group signaling, and never signal after a successful wait.
+                try:
+                    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                except ChildProcessError:
+                    pass
+                else:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                process.wait(timeout=1.0)
+    finally:
+        shutil.rmtree(running.markers.parent)
 
 
 def _assert_app_handoff(running: RunningLauncher) -> None:
@@ -217,11 +227,12 @@ def test_shell_false_bypasses_migration_and_execs_app(tmp_path: Path) -> None:
         _cleanup(running)
 
 
-def test_distroless_false_still_migrates_before_app(tmp_path: Path) -> None:
+@pytest.mark.parametrize("ignore_sigchld", [False, True])
+def test_distroless_false_still_migrates_before_app(tmp_path: Path, ignore_sigchld: bool) -> None:
     running = _start_launcher(
         tmp_path,
         Launcher.DISTROLESS,
-        LaunchSettings(incoming_migration="false"),
+        LaunchSettings(incoming_migration="false", ignore_sigchld=ignore_sigchld),
     )
     try:
         migration = _read_process_marker(running.markers / "migration-started.json")
@@ -276,7 +287,9 @@ def test_launcher_forwards_signal_and_reaps_blocked_migration(
         os.kill(running.process.pid, signum)
         received = _wait_for_signal_marker(running, migration["pid"])
         assert received["signum"] == signum
-        assert running.process.poll() is None, "launcher exited before migration release"
+        assert os.waitid(os.P_PID, running.process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None, (
+            "launcher exited before migration release"
+        )
         assert not (running.markers / "app-started.json").exists()
         (running.markers / "release-migration").touch()
         assert running.process.wait(timeout=WAIT_SECONDS) == 128 + signum
@@ -292,22 +305,10 @@ def test_cleanup_before_started_marker_removes_spawned_migration(
 ) -> None:
     settings = LaunchSettings(migration_mode="block", migration_start_delay_seconds=3.0)
     running = _start_launcher(tmp_path, launcher, settings)
-    migration_pid: int | None = None
     try:
         spawned = _read_process_marker(running.markers / "migration-spawned.json")
-        migration_pid = spawned["pid"]
+        assert spawned["ppid"] == running.process.pid
         assert not (running.markers / "migration-started.json").exists()
-        _cleanup(running)
-        assert _wait_for_pid_exit(migration_pid), (
-            f"migration PID {migration_pid} survived cleanup before migration-started marker"
-        )
     finally:
-        if migration_pid is not None and _pid_exists(migration_pid):
-            os.kill(migration_pid, signal.SIGKILL)
-        if running.process.poll() is None:
-            running.process.kill()
-        running.process.wait(timeout=1.0)
-        if migration_pid is not None:
-            assert _wait_for_pid_exit(migration_pid), f"migration PID {migration_pid} survived outer cleanup"
-        if running.markers.parent.exists():
-            shutil.rmtree(running.markers.parent)
+        _cleanup(running)
+    assert _wait_for_pid_exit(spawned["pid"]), "migration survived cleanup before its started marker"

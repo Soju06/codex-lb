@@ -13,6 +13,11 @@ from typing import Final, Protocol, runtime_checkable
 
 import pytest
 
+if not hasattr(signal, "SIGCHLD") or not all(
+    hasattr(os, name) for name in ("waitid", "P_PID", "WEXITED", "WNOWAIT", "CLD_EXITED")
+):
+    pytest.skip("requires POSIX SIGCHLD and waitid", allow_module_level=True)
+
 pytestmark = pytest.mark.unit
 
 ENTRYPOINT: Final = Path(__file__).parents[2] / "scripts/distroless-entrypoint.py"

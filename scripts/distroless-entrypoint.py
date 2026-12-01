@@ -46,6 +46,8 @@ def run_migration() -> int:
 
     previous_sigterm = signal.signal(signal.SIGTERM, forward_signal)
     previous_sigint = signal.signal(signal.SIGINT, forward_signal)
+    # Inherited SIG_IGN auto-reaps children before waitid can observe them.
+    previous_sigchld = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     try:
         child = subprocess.Popen([sys.executable, "-m", "app.db.migrate", "upgrade"])
         state.child = child
@@ -56,6 +58,7 @@ def run_migration() -> int:
         state.child = None
         child_returncode = child.wait()
     finally:
+        signal.signal(signal.SIGCHLD, previous_sigchld)
         signal.signal(signal.SIGTERM, previous_sigterm)
         signal.signal(signal.SIGINT, previous_sigint)
     return _migration_status(state.first_signal, child_returncode)

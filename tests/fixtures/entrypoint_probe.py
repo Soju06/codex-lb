@@ -7,6 +7,7 @@ import os
 import runpy
 import signal
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from enum import StrEnum
@@ -80,10 +81,9 @@ def write_marker(
     name: str,
     marker: ProcessMarker | AppMarker | SignalMarker,
 ) -> None:
-    root.joinpath(name).write_text(
-        json.dumps(marker, sort_keys=True, separators=(",", ":")) + "\n",
-        encoding="utf-8",
-    )
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root, delete=False) as temporary:
+        temporary.write(json.dumps(marker, sort_keys=True, separators=(",", ":")) + "\n")
+    os.replace(temporary.name, root / name)
 
 
 def parse_nonnegative_seconds(name: str, raw_value: str) -> NonnegativeSeconds:
@@ -159,6 +159,8 @@ def run_app(runtime: ProbeRuntime, argv: list[str]) -> int:
 
 
 def run_supervisor(script_path: Path, probe_path: Path) -> int:
+    if os.environ.get("ENTRYPOINT_PROBE_IGNORE_SIGCHLD") == "1":
+        signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     sys.argv = [str(script_path)]
     sys.executable = str(probe_path)
     runpy.run_path(str(script_path), run_name="__main__")

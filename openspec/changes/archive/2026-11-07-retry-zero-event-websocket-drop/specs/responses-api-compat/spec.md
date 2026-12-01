@@ -18,6 +18,7 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 - **AND** the bridge MUST refuse locally ineligible requests before reading durable state, including requests that exhausted their replay budget, lack required continuity proof, require stripping a client-supplied anchor without an upstream rejection that permits it, or are detached or draining
 - **AND** before claiming or resending, the bridge MUST confirm under the pending lock that the checked request still owns the replay, no response progress or acknowledgement has arrived, and its consumer queue remains attached
 - **AND** reader progress, including buffered model output, MUST interrupt a pending speculative durable lookup without consuming an event; idle recovery MUST NOT replace a progressed reader and MUST continue draining its response
+- **AND** after the durable wait, idle recovery MUST recheck for a reader-owned replay before settling an idle timeout and allow that replay to finish within the original request deadline
 - **AND** if the request deadline or idle reader progress abandons a durable replay lookup, the bridge MUST track unfinished lookup cleanup without waiting for it before continuing the response or settling the timeout
 - **AND** before resending, the bridge MUST release any response-create lease for a different account and obtain admission for the selected account
 - **AND** continuity, cancellation, admission and request deadline guards MUST remain enforced
@@ -113,6 +114,8 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 
 Downstream-initiated recovery MUST cancel and await the old reader before closing its socket, then start exactly one replacement reader. A local replacement close MUST NOT count as an upstream clean-close failure, increment the retry circuit, or retire transferred work. The old reader's finalizer MUST keep the session live during replacement selection and connection so idle pruning cannot evict it.
 
+A silent pending request with a prior continuity anchor and neither a response identifier nor `response.created` latency MUST receive at most two retire thresholds of watchdog grace before being considered stale.
+
 #### Scenario: downstream idle recovery transfers reader ownership
 
 - **GIVEN** the upstream reader is blocked on the current bridge socket
@@ -140,7 +143,7 @@ Downstream-initiated recovery MUST cancel and await the old reader before closin
 - **WHEN** less than two retire thresholds have elapsed since the gate began waiting
 - **THEN** the watchdog does not classify the request as stale
 - **WHEN** two retire thresholds elapse without upstream activity
-- **THEN** the watchdog may classify the request as stale
+- **THEN** the watchdog classifies the request as stale
 
 #### Scenario: upstream activity resolves admission-flag ambiguity
 

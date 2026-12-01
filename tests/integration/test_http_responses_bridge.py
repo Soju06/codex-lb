@@ -19442,6 +19442,9 @@ async def test_http_bridge_shared_admission_refuses_acknowledged_operation(app_i
         reasoning_effort=None,
         api_key_reservation=None,
         started_at=time.monotonic(),
+        awaiting_response_created=True,
+        request_text=json.dumps({"type": "response.create", "model": "gpt-5.1", "input": []}),
+        response_create_sent_at=time.monotonic(),
         operation_id="acknowledged-op",
         event_queue=asyncio.Queue(),
     )
@@ -19449,6 +19452,7 @@ async def test_http_bridge_shared_admission_refuses_acknowledged_operation(app_i
         pending_lock=asyncio.Lock(),
         pending_requests=deque([request_state]),
         liveness_settlement_owner=None,
+        last_upstream_close_code=None,
         key=SimpleNamespace(affinity_kind="session_header", affinity_key="k", strength="soft"),
         account=SimpleNamespace(id="acct"),
         request_model="gpt-5.1",

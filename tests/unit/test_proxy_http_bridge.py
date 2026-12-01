@@ -9096,10 +9096,15 @@ async def test_http_bridge_account_capacity_wait_sends_keepalive_instead_of_idle
 
 
 @pytest.mark.asyncio
-async def test_http_bridge_idle_recovery_transport_failure_yields_terminal_event(
+@pytest.mark.parametrize("case", ["transport", "reader", "reader-after-cooldown", "reader-deadline"])
+async def test_http_bridge_idle_recovery_outcome(
     monkeypatch: pytest.MonkeyPatch,
+    case: str,
 ) -> None:
-    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = RealScheduler()
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock)
+    monkeypatch.setattr(service, "_scheduler", scheduler)
     service._durable_bridge = cast(
         Any,
         SimpleNamespace(
@@ -9121,6 +9126,7 @@ async def test_http_bridge_idle_recovery_transport_failure_yields_terminal_event
     )
     monkeypatch.setattr(proxy_service, "_HTTP_BRIDGE_STARTUP_KEEPALIVE_GRACE_SECONDS", 0.001)
     monkeypatch.setattr(http_bridge_streaming_module, "_stream_keepalive_max_count", lambda: 1)
+    monkeypatch.setattr(http_bridge_streaming_module, "_http_bridge_eventless_max_keepalive_count", lambda *a, **k: 1)
 
     session = _make_bridge_session(key_value="sid-idle-retry-transport")
     request_state = proxy_service._WebSocketRequestState(
@@ -9129,7 +9135,7 @@ async def test_http_bridge_idle_recovery_transport_failure_yields_terminal_event
         service_tier=None,
         reasoning_effort=None,
         api_key_reservation=None,
-        started_at=time.monotonic(),
+        started_at=clock.monotonic(),
         event_queue=asyncio.Queue(),
         request_text='{"type":"response.create","model":"gpt-5.1","input":"hello"}',
         transport="http",
@@ -9150,6 +9156,40 @@ async def test_http_bridge_idle_recovery_transport_failure_yields_terminal_event
         error_code="proxy_network_unavailable",
     )
     retry_precreated = AsyncMock(side_effect=retry_error)
+    if case != "transport":
+        queue = request_state.event_queue
+        assert queue is not None
+        request_state.fresh_upstream_request_is_retry_safe = True
+        request_state.fresh_upstream_request_text = request_state.request_text
+        cooldown = AsyncMock(side_effect=[0.0, 0.001, 0.0] if case == "reader-after-cooldown" else [0.0])
+        monkeypatch.setattr(service, "_http_bridge_precreated_retry_cooldown_seconds", cooldown)
+
+        wait_for_cooldown = case == "reader-after-cooldown"
+
+        async def idle_retry_declines(*args: object, **kwargs: object) -> bool:
+            nonlocal wait_for_cooldown
+            if wait_for_cooldown:
+                wait_for_cooldown = False
+                return False
+            # The durable wait returns after the reader has claimed the replay.
+            request_state.clean_close_retry_close_generation = 1
+            request_state.clean_close_retry_in_progress = True
+            return False
+
+        async def finish_reader_replay(seconds: float) -> None:
+            assert seconds == 0.01
+            assert request_state.event_queue is queue
+            detach.assert_not_awaited()
+            if case == "reader-deadline":
+                clock.advance(60.0)
+                return
+            request_state.clean_close_retry_in_progress = False
+            request_state.clean_close_retry_result = True
+            queue.put_nowait('data: {"type":"response.completed","response":{"id":"resp-reader"}}\n\n')
+            queue.put_nowait(None)
+
+        retry_precreated = AsyncMock(side_effect=idle_retry_declines)
+        monkeypatch.setattr(scheduler, "sleep", finish_reader_replay)
     monkeypatch.setattr(service, "_submit_http_bridge_request", fake_submit_http_bridge_request)
     monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", retry_precreated)
 
@@ -9165,18 +9205,30 @@ async def test_http_bridge_idle_recovery_transport_failure_yields_terminal_event
         )
     ]
 
-    assert len(chunks) == 1
-    payload = proxy_service.parse_sse_data_json(chunks[0])
+    if case == "reader-after-cooldown":
+        assert len(chunks) == 2
+        keepalive = proxy_service.parse_sse_data_json(chunks[0])
+        assert keepalive is not None and keepalive["type"] == "codex.keepalive"
+    else:
+        assert len(chunks) == 1
+    payload = proxy_service.parse_sse_data_json(chunks[-1])
     assert payload is not None
+    assert retry_precreated.await_count == (2 if case == "reader-after-cooldown" else 1)
+    retry_precreated.assert_awaited_with(session, restart_reader=True)
+    detach.assert_awaited_once_with(session, request_state=request_state)
+    if case in {"reader", "reader-after-cooldown"}:
+        assert payload["type"] == "response.completed"
+        return
     assert payload["type"] == "response.failed"
     response = payload["response"]
     assert isinstance(response, dict)
     error = response["error"]
     assert isinstance(error, dict)
     assert error["code"] == "bridge_eventless_timeout"
-    assert error["message"] == http_bridge_helpers_module._HTTP_BRIDGE_EVENTLESS_TIMEOUT_MESSAGE
-    retry_precreated.assert_awaited_once_with(session, restart_reader=True)
-    detach.assert_awaited_once_with(session, request_state=request_state)
+    if case == "reader-deadline":
+        assert error["message"] == "HTTP responses session bridge clean-close recovery exceeded the request budget"
+    else:
+        assert error["message"] == http_bridge_helpers_module._HTTP_BRIDGE_EVENTLESS_TIMEOUT_MESSAGE
 
 
 @pytest.mark.asyncio

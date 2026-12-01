@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -13,7 +14,10 @@ class _RecordingWriter:
         self.expected_batches = expected_batches
         self.batches: list[tuple[str, list[str]]] = []
         self.drained = asyncio.Event()
-        self.finalized: list[str] = []
+        self.finalized: list[tuple[str, str | None]] = []
+        self.finalized_event = asyncio.Event()
+        self.append_terminal_operation_event = AsyncMock(side_effect=AssertionError("unexpected terminal row write"))
+        self.append_terminal_operation_chunk = AsyncMock(side_effect=AssertionError("unexpected terminal chunk write"))
 
     async def append_operation_events(self, *, events: list[DurableBridgeOperationEventInput], max_bytes: int) -> bool:
         del max_bytes
@@ -28,10 +32,17 @@ class _RecordingWriter:
         return await self.append_operation_events(events=events, max_bytes=max_bytes)
 
     async def finalize_operation_event_spool(
-        self, *, operation_id: str, session_id: str, instance_id: str, owner_epoch: int
+        self,
+        *,
+        operation_id: str,
+        session_id: str,
+        instance_id: str,
+        owner_epoch: int,
+        expected_state: str | None = None,
     ) -> bool:
         del session_id, instance_id, owner_epoch
-        self.finalized.append(operation_id)
+        self.finalized.append((operation_id, expected_state))
+        self.finalized_event.set()
         return True
 
 
@@ -85,6 +96,9 @@ async def test_background_drains_quiet_backlog_in_ordered_bounded_fair_passes(sp
             ("a", ["five"]),
             ("b", ["five"]),
         ]
+        writer.append_terminal_operation_event.assert_not_called()
+        writer.append_terminal_operation_chunk.assert_not_called()
+        assert writer.finalized == []
     finally:
         await batcher.close()
 
@@ -106,6 +120,8 @@ async def test_close_cancels_writer_blocked_during_rearmed_pass(spool_format: st
         assert writer.exited.is_set()
         assert writer.batches == [("a", ["one", "two"])]
         assert writer.finalized == []
+        writer.append_terminal_operation_event.assert_not_called()
+        writer.append_terminal_operation_chunk.assert_not_called()
     finally:
         await batcher.close()
 
@@ -114,37 +130,70 @@ async def test_close_cancels_writer_blocked_during_rearmed_pass(spool_format: st
 @pytest.mark.parametrize("spool_format", ["rows_v1", "chunks_v2"])
 async def test_terminal_drain_finishes_in_order_after_blocked_background_write(spool_format: str) -> None:
     writer = _BlockedWriter(block_batch=2)
+    writes_at_terminal: list[tuple[str, list[str]]] = []
+
+    async def persist_terminal(**_kwargs: object) -> bool:
+        assert writer.finalized == []
+        writes_at_terminal.extend(writer.batches)
+        return True
+
+    row_writer = writer.append_terminal_operation_event
+    chunk_writer = writer.append_terminal_operation_chunk
+    terminal_writer, unused_writer = (
+        (chunk_writer, row_writer) if spool_format == "chunks_v2" else (row_writer, chunk_writer)
+    )
+    terminal_writer.side_effect = persist_terminal
     batcher = HttpBridgeOperationEventBatcher(
         writer, max_bytes=1024, batch_size=2, flush_interval_seconds=60, spool_format=spool_format
     )
-    terminal: asyncio.Task[None] | None = None
+    terminal = None
     try:
         for text in ("one", "two", "three", "four", "five"):
             await _enqueue(batcher, "a", text)
         await asyncio.wait_for(writer.entered.wait(), timeout=1)
         terminal = asyncio.create_task(
-            batcher.enqueue(
+            batcher.append_terminal_event(
                 operation_id="a",
                 session_id="session",
                 instance_id="instance",
                 owner_epoch=1,
                 event_text="terminal",
-                terminal=True,
+                max_bytes=1024,
+                state="completed",
             )
         )
         await asyncio.sleep(0)
         assert not terminal.done()
+        terminal_writer.assert_not_called()
+        unused_writer.assert_not_called()
         assert writer.finalized == []
 
         writer.release.set()
-        await asyncio.wait_for(terminal, timeout=1)
+        result = await asyncio.wait_for(terminal, timeout=1)
+        assert result.persisted
+        assert not result.settlement_required
+        await asyncio.wait_for(writer.finalized_event.wait(), timeout=1)
 
-        assert writer.batches == [
+        assert writes_at_terminal == [
             ("a", ["one", "two"]),
             ("a", ["three", "four"]),
-            ("a", ["five", "terminal"]),
+            ("a", ["five"]),
         ]
-        assert writer.finalized == ["a"]
+        assert writer.batches == writes_at_terminal
+        terminal_writer.assert_awaited_once_with(
+            operation_id="a",
+            session_id="session",
+            instance_id="instance",
+            owner_epoch=1,
+            event_text="terminal",
+            max_bytes=1024,
+            state="completed",
+            expected_recovery_dispatch_count=None,
+            response_id=None,
+            complete_spool=False,
+        )
+        unused_writer.assert_not_called()
+        assert writer.finalized == [("a", "completed")]
     finally:
         if terminal is not None:
             terminal.cancel()
@@ -201,6 +250,8 @@ async def test_failed_operation_does_not_stall_sibling_backlog_or_become_replaya
         ]
         assert not terminal.persisted
         assert terminal.settlement_required
+        writer.append_terminal_operation_event.assert_not_called()
+        writer.append_terminal_operation_chunk.assert_not_called()
         assert writer.finalized == []
     finally:
         await batcher.close()

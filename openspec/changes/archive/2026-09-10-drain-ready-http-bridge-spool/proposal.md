@@ -1,12 +1,12 @@
 ## Why
 
-The HTTP bridge event flusher sleeps for another interval after each batch even when queued events remain. At the default batch size and interval, 320 already queued events take about 920 ms to persist with a synthetic 1 ms writer, including nine unnecessary 100 ms waits.
+The HTTP bridge event flusher sleeps for another interval after each batch even when queued events remain. A queue that spans multiple batches therefore incurs an unnecessary wait between passes.
 
 ## What Changes
 
 - Continue bounded background flush passes while eligible events remain queued.
 - Preserve one batch per operation per pass, terminal ownership, failure handling and shutdown cancellation.
-- Add public-interface regression coverage and reproducible before/after measurements.
+- Add public-interface regression coverage for draining queued batches without another interval wait.
 
 ## Capabilities
 

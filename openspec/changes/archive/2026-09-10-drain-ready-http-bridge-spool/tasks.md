@@ -5,7 +5,7 @@
 
 ## 2. Verification and delivery
 
-- [x] 2.1 Repeat pinned-base and candidate measurements with identical synthetic workloads and report percentiles, throughput, write count and limitations.
+- [x] 2.1 Record the checked-in regression coverage for bounded passes without another interval wait.
 - [x] 2.2 Run affected tests, lint, type checks, architecture gates and strict OpenSpec validation; review exact base and candidate.
 - [x] 2.3 Sync and archive verified requirements, publish one issue-linked standalone PR and record hosted state plus monitoring ownership.
 

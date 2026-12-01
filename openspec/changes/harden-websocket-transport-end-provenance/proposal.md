@@ -16,8 +16,9 @@ in code.
 ## What Changes
 
 - Receive-side decode errors do not set `transport_ended`.
-- An aiohttp `ERROR` with no known transport cause requires an observably closed
-  socket; decode and WebSocket protocol errors are excluded even then.
+- An aiohttp `ERROR` returned by receive with no known transport cause requires
+  an observably closed socket; decode failures and the `WebSocketError` it
+  carries are excluded even then.
 - The helper WebSocket protocol is described as implemented in `context.md`.
 
 ## Impact

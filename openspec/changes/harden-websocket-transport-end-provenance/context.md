@@ -1,18 +1,23 @@
 ## Decision
 
 `transport_ended` records evidence that the upstream socket is gone. An aiohttp
-`ERROR` with no known transport cause needs independent evidence that the socket
-is closed; decode and WebSocket protocol errors are excluded even then.
+`ERROR` message returned by `receive()` with no known transport cause needs
+independent evidence that the socket is closed; decode and WebSocket protocol
+errors are excluded even then. The `aiohttp.WebSocketError` exclusion applies
+only to an exception carried by a returned `ERROR` message; an exception raised
+directly by `receive()` follows the raised-path row below. `UnicodeError` stays
+excluded on both paths.
 
 | Adapter outcome | `transport_ended` |
 | --- | --- |
 | Close-kind message (any adapter) | true |
 | `ConnectionClosed*` (websockets) | true |
-| aiohttp `ERROR` with `ConnectionError`, `ServerDisconnectedError`, a classified heartbeat timeout, or a classified process-network failure | true |
-| `UnicodeError` (decode failure) | false |
-| aiohttp `WebSocketError` | false |
-| aiohttp `ERROR`, missing or unrecognized exception, socket open | false |
-| aiohttp `ERROR`, missing or unrecognized exception, socket closed | true |
+| aiohttp returned `ERROR` with `ConnectionError`, `ServerDisconnectedError`, a classified heartbeat timeout, or a classified process-network failure | true |
+| `UnicodeError` (decode failure), returned or raised | false |
+| aiohttp returned `ERROR` carrying `aiohttp.WebSocketError` | false |
+| aiohttp returned `ERROR`, missing or unrecognized exception, socket open | false |
+| aiohttp returned `ERROR`, missing or unrecognized exception, socket closed | true |
+| Exception raised directly by aiohttp `receive()` | `ConnectionError`, `ServerDisconnectedError`, or closed socket → true; decode errors → false; other exceptions on an open socket → false |
 
 ## Native helper WebSocket protocol (as implemented)
 
@@ -22,6 +27,20 @@ Source: `crates/codex-lb-protocol/src/lib.rs`, `crates/codex-lb-egress/src/webso
 
 Helper events, one JSON object per line, each with `request_id`:
 
+- `websocket_open`: the required first event after a successful
+  `websocket_connect`. It carries the handshake `status` (integer HTTP status)
+  and `headers` — the actual handshake response headers on the wire as a JSON
+  array of two-string `[name, value]` pairs, one pair per header occurrence,
+  lowercase names, values decoded lossy UTF-8 from raw bytes. The Rust producer
+  emits it only after the tungstenite client handshake completes, which accepts
+  only `101 Switching Protocols`; a non-101 response or any other handshake
+  failure is delivered instead as an initial `websocket_error` with
+  `failure_phase` `connect` — an HTTP denial carries `status`, `headers`, and
+  base64 `body`, a connect timeout is retryable. The Python consumer requires
+  `websocket_open` first but checks only its shape (integer `status`, list of
+  pairs); the `101` guarantee is the producer's, not the consumer's. A first
+  event that is neither `websocket_error` nor `websocket_open`, or an open
+  event with a non-integer `status` or non-list `headers`, is a protocol error.
 - `websocket_text` / `websocket_responses_text`: text frame (the second adds
   interpreted `event_type`, `payload`, `payload_response_id`, `sequence_number`).
 - `websocket_binary`: `data` is standard base64; invalid base64 is a protocol error.
@@ -31,7 +50,9 @@ Helper events, one JSON object per line, each with `request_id`:
   It is `false` when the stream ended with no Close frame and when the helper sent
   the Close itself. A missing or non-boolean value is a protocol error.
 - `websocket_error`: `message`, `failure_phase`, `retryable_same_contract`,
-  `is_tls_verification_failure`, optional `status`, `headers`, `body`.
+  `is_tls_verification_failure`, optional `status`, `headers`, `body`. It may
+  arrive as the first event when the handshake fails (`failure_phase`
+  `connect`).
 - `cancelled`.
 
 `websocket_close` and `websocket_error` are terminal. Failure phase `transport`

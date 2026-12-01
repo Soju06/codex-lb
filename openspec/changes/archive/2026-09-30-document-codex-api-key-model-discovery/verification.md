@@ -1,31 +1,25 @@
 # Verification
 
-Verified with Codex 0.159.0.
+The original client investigation used Codex 0.159.0; it is not an
+installed-client result for the follow-up below.
 
-## Scoped checks
+## Focused Linux follow-up
 
-- Parsed the downloadable TOML and all five inline TOML blocks. Both provider
-  catalog URLs match their base URL plus `/models`; inline and downloadable
-  discovery settings agree.
-- Ran the existing config-consuming tests before the change: 5 passed.
-- Ran the updated tests with installed-Codex E2E enabled: 5 passed.
-  The local fixture observes authenticated catalog requests, authenticated
-  capability-routed WebSocket/HTTP inference attempts, and no requests when
-  the required API key is missing.
+Tested parent `6288e5b45e448015e4cdcff30a1a7cd002bca944` with the discovery-flag
+assertion from this change (test file Git blob
+`9c6c43802594a1eea627ee5c97fe8eefa76cf456`). Pytest selected six cases:
+**5 passed, 1 skipped**. The portable config fixture and four routing cases
+passed. Installed-Codex E2E skipped despite opt-in because the harness requires
+macOS `sandbox-exec`; this run did not verify installed-client behavior.
 
 ```bash
-CODEX_LB_RUN_CODEX_PROFILE_E2E=1 uv run --no-sync pytest -q \
+CODEX_LB_RUN_CODEX_PROFILE_E2E=1 .venv/bin/python -m pytest -q -rs \
   tests/e2e/test_codex_daybreak_profile.py \
   tests/integration/test_proxy_websocket_responses.py::test_codex_provider_profiles_route_before_first_account_attempt
-uv run --no-sync ruff check tests/e2e/test_codex_daybreak_profile.py
-uv run --no-sync ruff format --check tests/e2e/test_codex_daybreak_profile.py
-uv run --no-sync mkdocs build --strict
 ```
 
-Ruff and the strict documentation build passed. Python diagnostics reported
-no errors or warnings.
 
-## Real client boundary
+## Original client investigation
 
 Loaded the shipped example into an isolated app-server process, changing only
 the deployment origin and supplying the API-key environment setting. After
@@ -37,7 +31,7 @@ The negative controls from the investigation omitted Sol without discovery
 settings and with only the discovery feature enabled. Adding the explicit
 catalog URL made it visible through the same client binary and provider.
 
-## OpenSpec
+## Original OpenSpec validation
 
 The change delta passes strict validation and is synced to the main spec.
 Repository-wide `openspec validate --specs --strict` reports 50 passing and

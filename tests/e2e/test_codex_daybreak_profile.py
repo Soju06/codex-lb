@@ -67,7 +67,9 @@ class _Handler(BaseHTTPRequestHandler):
 
 def _write_config(codex_home: Path, port: int) -> None:
     config = _BASE_CONFIG.read_text(encoding="utf-8")
-    providers = tomllib.loads(config)["model_providers"]
+    shipped = tomllib.loads(config)
+    assert shipped.get("features", {}).get("api_key_model_discovery") is True
+    providers = shipped["model_providers"]
     for provider, path in (("codex-lb", "ordinary"), ("codex-lb-daybreak-blue", "daybreak")):
         original_base = providers[provider]["base_url"]
         assert providers[provider]["model_catalog_url"] == f"{original_base.rstrip('/')}/models", provider

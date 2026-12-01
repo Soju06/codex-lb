@@ -63,7 +63,7 @@ see [Getting started](https://soju06.github.io/codex-lb/getting-started/).
 Point any OpenAI-compatible client at codex-lb. For Codex CLI, `~/.codex/config.toml`:
 
 ```toml
-model = "gpt-6-astra"
+model = "gpt-6-astra"  # requires Codex CLI 0.153.0 or newer
 model_reasoning_effort = "xhigh"
 model_provider = "codex-lb"
 

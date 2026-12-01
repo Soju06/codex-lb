@@ -853,10 +853,10 @@ async def _create_profile_authorization(name: str) -> str:
 
 
 @pytest.mark.parametrize(
-    ("profile_name", "expected_provider_id", "expected_security_requirement"),
+    ("profile_name", "expected_provider_id", "expected_model", "expected_security_requirement"),
     [
-        (None, "codex-lb", False),
-        ("daybreak-blue", "codex-lb-daybreak-blue", True),
+        (None, "codex-lb", "gpt-6-astra", False),
+        ("daybreak-blue", "codex-lb-daybreak-blue", "gpt-5.6-sol", True),
     ],
     ids=["ordinary", "daybreak-blue"],
 )
@@ -874,6 +874,7 @@ def test_codex_provider_profiles_route_before_first_account_attempt(
     path,
     profile_name,
     expected_provider_id,
+    expected_model,
     expected_security_requirement,
 ):
     provider_id, model, provider = _codex_profile_provider(profile_name)
@@ -881,7 +882,7 @@ def test_codex_provider_profiles_route_before_first_account_attempt(
     normalized_provider_headers = {name.lower(): value for name, value in provider_headers.items()}
 
     assert provider_id == expected_provider_id
-    assert model == "gpt-6-astra"
+    assert model == expected_model
     assert provider["name"] == "openai"
     assert provider["base_url"].endswith("/backend-api/codex")
     assert provider["wire_api"] == "responses"

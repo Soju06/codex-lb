@@ -98,7 +98,7 @@ http_headers = { "X-Codex-LB-Required-Capability" = "trusted_cyber" }
 Then create `~/.codex/daybreak-blue.config.toml`:
 
 ```toml
-model = "gpt-6-astra"
+model = "gpt-5.6-sol"
 model_provider = "codex-lb-daybreak-blue"
 ```
 

@@ -48235,7 +48235,10 @@ async def test_idle_durable_replay_lookup_uses_remaining_request_budget(
 
 
 @pytest.mark.asyncio
-async def test_idle_durable_replay_deadline_leaves_lookup_cleanup_tracked(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("restart_reader", [True, False], ids=["idle", "terminal-close"])
+async def test_durable_replay_deadline_leaves_lookup_cleanup_tracked(
+    monkeypatch: pytest.MonkeyPatch, restart_reader: bool
+) -> None:
     clock = VirtualClock(monotonic_value=100.0)
     service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock)
     queue = http_bridge_helpers_module._HTTPBridgeEventQueue()
@@ -48273,7 +48276,11 @@ async def test_idle_durable_replay_deadline_leaves_lookup_cleanup_tracked(monkey
     monkeypatch.setattr(service._durable_bridge, "get_operation", lookup)
     admit = AsyncMock()
     monkeypatch.setattr(service, "_retry_http_bridge_precreated_request_admitted", admit)
-    retry = asyncio.create_task(service._retry_http_bridge_precreated_request(session, restart_reader=True))
+    retry = asyncio.create_task(
+        service._retry_http_bridge_precreated_request(
+            session, restart_reader=restart_reader, zero_event_replay=not restart_reader
+        )
+    )
     try:
         done, _ = await asyncio.wait({retry}, timeout=2.0)
         assert retry in done

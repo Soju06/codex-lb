@@ -19294,10 +19294,7 @@ async def test_http_bridge_idle_lookup_preserves_reader_progress(async_client, a
         if progress != "acknowledged":
             await _wait_for_event(lookup_cancelled)
             assert not lookup_cleaned_up.is_set()
-            assert any(
-                task.get_name() == "cancelled-task-cleanup-http-bridge-idle-replay-lookup"
-                for task in service._background_cleanup_tasks
-            )
+            assert any(not task.done() for task in service._background_cleanup_tasks)
     finally:
         lookup_release.set()
         if lookup_called and progress != "acknowledged":

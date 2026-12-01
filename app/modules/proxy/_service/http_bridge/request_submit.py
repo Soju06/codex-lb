@@ -3773,46 +3773,41 @@ class _HTTPBridgeRequestSubmitMixin:
                     try:
                         scheduler = scheduler_for(self)
                         queue = request_state.event_queue
-                        if restart_reader:
-                            wakeup = None
-                            if isinstance(queue, _HTTPBridgeEventQueue):
-                                if queue.idle_lookup_wakeup is not None:
-                                    return False
-                                wakeup = asyncio.get_running_loop().create_future()
-                                queue.idle_lookup_wakeup = wakeup
-                            try:
-                                lookup = scheduler.create_task(
-                                    self._durable_bridge.get_operation(operation_id=checked_operation_id)
-                                )
-                                try:
-                                    done, _ = await scheduler.wait(
-                                        (lookup,) if wakeup is None else (lookup, wakeup),
-                                        timeout=remaining,
-                                        return_when=asyncio.FIRST_COMPLETED,
-                                    )
-                                    if lookup not in done or (wakeup is not None and wakeup.done()):
-                                        return False
-                                    operation = lookup.result()
-                                finally:
-                                    if not lookup.done():
-                                        # The lookup may defer cancellation while closing its DB session.
-                                        _cancel_and_track_cancelled_task(
-                                            lookup,
-                                            label="http-bridge-idle-replay-lookup",
-                                            cleanup_tasks=self._background_cleanup_tasks,
-                                            scheduler=scheduler,
-                                        )
-                                    elif not lookup.cancelled():
-                                        # A reader wake can win even when the lookup failed in the same turn.
-                                        lookup.exception()
-                            finally:
-                                if isinstance(queue, _HTTPBridgeEventQueue) and wakeup is not None:
-                                    queue.idle_lookup_wakeup = None
-                                    wakeup.cancel()
-                        else:
-                            operation = await scheduler.wait_for(
-                                self._durable_bridge.get_operation(operation_id=checked_operation_id), timeout=remaining
+                        wakeup = None
+                        if restart_reader and isinstance(queue, _HTTPBridgeEventQueue):
+                            if queue.idle_lookup_wakeup is not None:
+                                return False
+                            wakeup = asyncio.get_running_loop().create_future()
+                            queue.idle_lookup_wakeup = wakeup
+                        try:
+                            lookup = scheduler.create_task(
+                                self._durable_bridge.get_operation(operation_id=checked_operation_id)
                             )
+                            try:
+                                done, _ = await scheduler.wait(
+                                    (lookup,) if wakeup is None else (lookup, wakeup),
+                                    timeout=remaining,
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                if lookup not in done or (wakeup is not None and wakeup.done()):
+                                    return False
+                                operation = lookup.result()
+                            finally:
+                                if not lookup.done():
+                                    # The lookup may defer cancellation while closing its DB session.
+                                    _cancel_and_track_cancelled_task(
+                                        lookup,
+                                        label="http-bridge-replay-lookup",
+                                        cleanup_tasks=self._background_cleanup_tasks,
+                                        scheduler=scheduler,
+                                    )
+                                elif not lookup.cancelled():
+                                    # A reader wake can win even when the lookup failed in the same turn.
+                                    lookup.exception()
+                        finally:
+                            if isinstance(queue, _HTTPBridgeEventQueue) and wakeup is not None:
+                                queue.idle_lookup_wakeup = None
+                                wakeup.cancel()
                     except TimeoutError:
                         return False
                     except Exception:

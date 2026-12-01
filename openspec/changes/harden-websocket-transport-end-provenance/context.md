@@ -1,5 +1,10 @@
 ## Decision
 
+This decision and the table below scope the changed evidence rule to the
+direct Python `websockets` receive path and the routed aiohttp `receive()`
+path. The native helper's classification, including backpressure, is
+unchanged.
+
 `transport_ended` records evidence that the upstream socket is gone. An aiohttp
 `ERROR` message returned by `receive()` with no known transport cause needs
 independent evidence that the socket is closed; decode and WebSocket protocol
@@ -18,6 +23,12 @@ excluded on both paths.
 | aiohttp returned `ERROR`, missing or unrecognized exception, socket open | false |
 | aiohttp returned `ERROR`, missing or unrecognized exception, socket closed | true |
 | Exception raised directly by aiohttp `receive()` | `ConnectionError`, `ServerDisconnectedError`, or closed socket → true; decode errors → false; other exceptions on an open socket → false |
+
+A `false` for a returned `ERROR` with a missing or unrecognized exception on
+an open socket does not change health or settlement policy; it only lets that
+message take the relay's existing non-transport drop treatment when that
+treatment's existing gates apply. There is no blanket health or neutral
+outcome.
 
 ## Native helper WebSocket protocol (as implemented)
 

@@ -25,5 +25,8 @@ in code.
 ## Impact
 
 Internal adapter classification only. No external API, setting, schema,
-migration, retry or routing change. Errors without transport-end evidence keep
-their existing account-health treatment instead of becoming neutral.
+migration, retry or routing change. No policy change to health or settlement
+and no blanket health or neutral outcome: a returned aiohttp `ERROR` with a
+missing or unrecognized exception on an open socket no longer marks
+`transport_ended`, so it can take the existing non-transport drop treatment
+when that treatment's existing gates apply.

@@ -1,7 +1,7 @@
 ## 1. Specification
 
-- [x] 1.1 Require positive transport-end evidence; exclude `UnicodeError` decode failures.
-- [x] 1.2 Document the native helper WebSocket protocol as implemented.
+- [x] 1.1 Scope positive transport-end evidence and `UnicodeError` exclusion to direct Python `websockets` and routed aiohttp receive paths.
+- [x] 1.2 Document the native helper WebSocket protocol as implemented, without imposing the receive-path rule on native helper/backpressure.
 
 ## 2. Implementation
 

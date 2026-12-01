@@ -2,12 +2,12 @@
 
 ### Requirement: Transport-end provenance requires positive evidence
 
-On error messages, upstream WebSocket adapters MUST set `transport_ended` only
-for known transport failures, close-handshake evidence, or an observably closed
-socket. Receive-side decode failures (`UnicodeError`) MUST NOT set it. A
-returned aiohttp `ERROR` MUST NOT set it if it carries `WebSocketError`, or if
-the socket is open and the exception is missing or unknown. Errors without
-transport-end evidence MUST retain their existing account-health treatment.
+For direct Python `websockets` and routed aiohttp receive errors, adapters
+MUST set `transport_ended` only for known transport failures, close-handshake
+evidence, or an observably closed socket. Receive-side decode failures
+(`UnicodeError`) MUST NOT set it. A returned aiohttp `ERROR` MUST NOT set it
+when it carries `WebSocketError`, or when the socket is open and the exception
+is missing or unknown.
 
 #### Scenario: Decode failure on a closed socket
 

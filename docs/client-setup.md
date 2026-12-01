@@ -6,7 +6,7 @@ Model availability is discovered from the upstream Codex model catalog and can v
 
 The examples use `gpt-6-astra` for complex reasoning and coding, following [OpenAI's model guidance](https://developers.openai.com/api/docs/guides/latest-model). `gpt-5.6-terra` and `gpt-5.6-luna` remain alternative examples. Confirm that your live model catalog includes each selected model before using these configs.
 
-The client budgets below are conservative example settings, not Astra's maximum context or output limits. Use your live catalog's limits when adjusting them. The [872k opt-in](#opting-into-the-872k-context-window) applies to any model whose catalog entry reports a `max_context_window` above its `context_window` — check `GET /backend-api/codex/models` for the model you select. Existing pinned model IDs remain valid only while your upstream account serves them; retired slugs such as `gpt-5.3-codex`, `gpt-5.3-codex-spark`, and `gpt-5.1-codex-mini` were dropped from the upstream bundled catalog and should no longer be used in new configs.
+The client budgets below are conservative example settings, not Astra's maximum context or output limits. The [872k opt-in](#opting-into-the-872k-context-window) is an example for models whose live Codex catalog entry reports an 872,000-token `max_context_window` above their default `context_window`. For other models, use their own advertised limits. Existing pinned model IDs remain valid only while your upstream account serves them; retired slugs such as `gpt-5.3-codex`, `gpt-5.3-codex-spark`, and `gpt-5.1-codex-mini` were dropped from the upstream bundled catalog and should no longer be used in new configs.
 
 | Client | Endpoint | Config |
 |--------|----------|--------|
@@ -17,6 +17,8 @@ The client budgets below are conservative example settings, not Astra's maximum 
 | [OpenAI Python SDK](#openai-python-sdk) | `http://127.0.0.1:2455/v1` | Code |
 
 ## Codex CLI / IDE Extension
+
+`gpt-6-astra` requires Codex CLI **0.153.0 or newer**. Check `codex --version` before using the example.
 
 `~/.codex/config.toml`:
 
@@ -49,11 +51,12 @@ and the [standalone search proxy specification](https://github.com/Soju06/codex-
 
 ### Opting into the 872k context window
 
-GPT-5.6 ships a 272,000-token default input budget with an 872,000-token
-maximum. codex-lb advertises both — `context_window` and `max_context_window`
-on `GET /backend-api/codex/models` — and the Codex CLI stays on the default
-until you raise it in `~/.codex/config.toml` (top level, before any
-`[section]` header):
+Check your selected model in `GET /backend-api/codex/models` before using
+this example. It assumes `context_window = 272000` and
+`max_context_window = 872000`. The Codex CLI uses the advertised default
+unless you raise it in `~/.codex/config.toml` (top level, before any
+`[section]` header). If your model advertises a different ceiling, use that
+model's limit instead:
 
 ```toml
 model_context_window = 872000

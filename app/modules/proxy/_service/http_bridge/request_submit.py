@@ -279,6 +279,60 @@ class _HTTPBridgeStaleGateSnapshot:
     retry_circuit_attempt_selection: _HTTPBridgeRetryCircuitAttemptSelection
 
 
+def _http_bridge_request_is_retryable(
+    request_state: _WebSocketRequestState,
+    *,
+    transport_replay: bool,
+    zero_event_replay: bool,
+    last_upstream_close_code: int | None,
+    clean_close_retry_max_count: int = 0,
+) -> bool:
+    # Reader and idle recovery share one replay; terminal recovery keeps its own gate.
+    if transport_replay and request_state.replay_count != 0:
+        return False
+    if zero_event_replay and (
+        request_state.response_event_count != 0
+        or request_state.upstream_model_output_seen
+        or request_state.deferred_reasoning_downstream_texts
+        or request_state.pending_function_call_ids
+        or request_state.pending_tool_call_types
+        or request_state.downstream_visible
+        or request_state.operation_persisted_response_id is not None
+        or request_state.previous_response_id is not None
+    ):
+        return False
+    transport_only_unanchored_replay = bool(
+        request_state.precreated_replay_reason is None
+        and (
+            request_state.verified_stale_anchor_replay
+            or (
+                request_state.previous_response_id is not None
+                and not request_state.proxy_injected_previous_response_id
+                and request_state.fresh_upstream_request_is_retry_safe
+                and request_state.fresh_upstream_request_text
+            )
+        )
+    )
+    if transport_only_unanchored_replay:
+        return False
+    if _websocket_request_can_replay_before_visible_output(request_state):
+        return True
+    if (
+        clean_close_retry_max_count <= 0
+        or request_state.verified_stale_anchor_replay
+        or request_state.replay_count != 1
+        or request_state.response_event_count != 0
+        or request_state.clean_close_replay_count >= clean_close_retry_max_count
+        or _classify_upstream_close(
+            last_upstream_close_code,
+            response_events_seen=request_state.response_event_count,
+        )
+        != "clean"
+    ):
+        return False
+    return _websocket_request_can_replay_before_visible_output(request_state, allow_clean_close_retry=True)
+
+
 def _http_bridge_anchor_lacks_safe_replay_body(request_state: _WebSocketRequestState) -> bool:
     """Anchored continuations replay only from a proof-gated unanchored body."""
     return request_state.previous_response_id is not None and not (
@@ -3748,16 +3802,16 @@ class _HTTPBridgeRequestSubmitMixin:
                     if request_state is not None and request_state is not candidate:
                         return False
                     request_state = candidate
-                    # Local refusals need no durable read: a consumed replay budget,
-                    # an anchored zero-event replay, an anchor with no safe replay
-                    # body, or a detached consumer that cleared the event queue or
-                    # marked the request draining is refused whatever the lookup
-                    # returns, and the stalled lookup must not eat the request budget.
+                    # Do not spend the request budget on durable reads for locally ineligible replays.
                     if (
-                        candidate.replay_count != 0
-                        or (restart_reader and _http_bridge_idle_replay_has_progress(candidate))
-                        or (zero_event_replay and candidate.previous_response_id is not None)
+                        (restart_reader and _http_bridge_idle_replay_has_progress(candidate))
                         or _http_bridge_anchor_lacks_safe_replay_body(candidate)
+                        or not _http_bridge_request_is_retryable(
+                            candidate,
+                            transport_replay=True,
+                            zero_event_replay=zero_event_replay,
+                            last_upstream_close_code=session.last_upstream_close_code,
+                        )
                         or candidate.event_queue is None
                         or candidate.draining_until_terminal
                     ):
@@ -3894,53 +3948,12 @@ class _HTTPBridgeRequestSubmitMixin:
             )
 
         def request_is_retryable(request_state: _WebSocketRequestState) -> bool:
-            # Reader recovery and downstream idle recovery share one replay.
-            # Leave independent terminal recovery on its existing gate.
-            if transport_replay and request_state.replay_count != 0:
-                return False
-            if zero_event_replay and (
-                request_state.response_event_count != 0
-                or request_state.upstream_model_output_seen
-                or request_state.deferred_reasoning_downstream_texts
-                or request_state.pending_function_call_ids
-                or request_state.pending_tool_call_types
-                or request_state.downstream_visible
-                or request_state.operation_persisted_response_id is not None
-                or request_state.previous_response_id is not None
-            ):
-                return False
-            transport_only_unanchored_replay = bool(
-                request_state.precreated_replay_reason is None
-                and (
-                    request_state.verified_stale_anchor_replay
-                    or (
-                        request_state.previous_response_id is not None
-                        and not request_state.proxy_injected_previous_response_id
-                        and request_state.fresh_upstream_request_is_retry_safe
-                        and request_state.fresh_upstream_request_text
-                    )
-                )
-            )
-            if transport_only_unanchored_replay:
-                return False
-            if _websocket_request_can_replay_before_visible_output(request_state):
-                return True
-            if (
-                clean_close_retry_max_count <= 0
-                or request_state.verified_stale_anchor_replay
-                or request_state.replay_count != 1
-                or request_state.response_event_count != 0
-                or request_state.clean_close_replay_count >= clean_close_retry_max_count
-                or _classify_upstream_close(
-                    session.last_upstream_close_code,
-                    response_events_seen=request_state.response_event_count,
-                )
-                != "clean"
-            ):
-                return False
-            return _websocket_request_can_replay_before_visible_output(
+            return _http_bridge_request_is_retryable(
                 request_state,
-                allow_clean_close_retry=True,
+                transport_replay=transport_replay,
+                zero_event_replay=zero_event_replay,
+                last_upstream_close_code=session.last_upstream_close_code,
+                clean_close_retry_max_count=clean_close_retry_max_count,
             )
 
         fresh_hard_request_account_switch_candidate = False

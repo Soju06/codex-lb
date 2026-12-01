@@ -20866,22 +20866,44 @@ async def test_stream_responses_post_yield_upstream_error_emits_terminal_failure
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", [False, True])
-@pytest.mark.parametrize("close_after_terminal", [False, True])
+@pytest.mark.parametrize(
+    ("native", "close_after_terminal", "commit_succeeds"),
+    [(False, False, True), (False, True, True), (True, False, True), (True, True, True), (True, False, False)],
+)
 async def test_stream_with_retry_finalizes_generated_terminal_failure_before_downstream_close(
-    monkeypatch, native, close_after_terminal
+    monkeypatch, native, close_after_terminal, commit_succeeds
 ):
     settings = _make_proxy_settings()
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     account = _make_account("acc_retry_generated_terminal_close")
     record_error = AsyncMock()
     record_success = AsyncMock()
-    settle_stream_usage = AsyncMock(return_value=True)
+    settle_committed = asyncio.Event()
+    settle_calls: list[dict[str, object]] = []
+
+    async def settle_stream_usage(_api_key, _reservation, current_settlement, _request_id, **kwargs):
+        wait_for_settlement = bool(kwargs.get("wait_for_settlement"))
+        current_settlement.usage_settlement_transferred = True
+        if wait_for_settlement:
+            await asyncio.sleep(0)
+        settle_calls.append(
+            {
+                "wait_for_settlement": wait_for_settlement,
+                "record_success": current_settlement.record_success,
+                "error_code": current_settlement.error_code,
+            }
+        )
+        if wait_for_settlement and commit_succeeds:
+            settle_committed.set()
+        return not wait_for_settlement or commit_succeeds
+
+    settle_stream_usage = AsyncMock(side_effect=settle_stream_usage)
 
     async def record_stream_error(*_args: object, **_kwargs: object) -> None:
         settle_stream_usage.assert_awaited_once()
 
     handle_stream_error = AsyncMock(side_effect=record_stream_error)
+    api_key = _make_api_key_data("key_retry_generated_terminal_close")
     reservation = ApiKeyUsageReservationData(
         reservation_id="resv_retry_generated_terminal_close",
         key_id="key_retry_generated_terminal_close",
@@ -20925,7 +20947,7 @@ async def test_stream_with_retry_finalizes_generated_terminal_failure_before_dow
         codex_session_affinity=False,
         propagate_http_errors=False,
         openai_cache_affinity=False,
-        api_key=None,
+        api_key=api_key,
         api_key_reservation=reservation,
         suppress_text_done_events=False,
         request_transport="http",
@@ -20934,6 +20956,13 @@ async def test_stream_with_retry_finalizes_generated_terminal_failure_before_dow
     )
 
     first_chunk = await anext(stream)
+    if not commit_succeeds:
+        assert [chunk async for chunk in stream] == []
+        assert not settle_committed.is_set()
+        settle_stream_usage.assert_awaited_once()
+        assert settle_calls[0]["wait_for_settlement"] is True
+        handle_stream_error.assert_not_awaited()
+        return
     terminal_chunk = await anext(stream)
     assert "response.created" in first_chunk
     assert "response.failed" in terminal_chunk
@@ -20942,9 +20971,15 @@ async def test_stream_with_retry_finalizes_generated_terminal_failure_before_dow
         assert isinstance(terminal_chunk, TransportRetryExhaustedSse)
         assert TRANSPORT_RETRY_EXHAUSTED_MARKER not in terminal
         assert terminal["response"]["error"]["code"] == "upstream_unavailable"
+        # The terminal must not be visible before the keyed usage commit.
+        assert settle_committed.is_set()
         settle_stream_usage.assert_awaited_once()
+        assert settle_calls == [
+            {"wait_for_settlement": True, "record_success": False, "error_code": "upstream_unavailable"}
+        ]
         handle_stream_error.assert_awaited_once()
     else:
+        assert not settle_committed.is_set()
         settle_stream_usage.assert_not_awaited()
         handle_stream_error.assert_not_awaited()
     if close_after_terminal:

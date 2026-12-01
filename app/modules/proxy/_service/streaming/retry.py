@@ -2446,7 +2446,10 @@ class _StreamingRetryMixin:
                                             upstream_http_status=transient_upstream_http_status,
                                         )
                                         raise
-                                settled = await _settle_stream_usage_before_pending_penalty(settlement)
+                                settled = await _settle_stream_usage_before_pending_penalty(
+                                    settlement,
+                                    settlement_order_required=confirmed_native_failure,
+                                )
                                 if settled and settlement.account_health_error:
                                     await proxy._handle_stream_error(
                                         account,
@@ -2458,7 +2461,7 @@ class _StreamingRetryMixin:
                                         # transients.
                                         upstream_http_status=transient_upstream_http_status,
                                     )
-                                if confirmed_native_failure:
+                                if confirmed_native_failure and settled:
                                     yield block
                                 return
                             if isinstance(tex, ProxyResponseError) and tex.status_code != 500:

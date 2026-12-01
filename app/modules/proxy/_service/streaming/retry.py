@@ -2429,21 +2429,23 @@ class _StreamingRetryMixin:
                                     tex.status_code if isinstance(tex, ProxyResponseError) else None
                                 )
                                 block = format_sse_event(event)
-                                if (
+                                confirmed_native_failure = (
                                     preserve_native_failure_lifecycle
                                     and error_code in SYNTHETIC_TRANSPORT_FAILURE_CODES
                                     and not (isinstance(tex, ProxyResponseError) and tex.local_pre_dispatch_refusal)
-                                ):
+                                )
+                                if confirmed_native_failure:
                                     block = TransportRetryExhaustedSse(block)
-                                try:
-                                    yield block
-                                except (asyncio.CancelledError, GeneratorExit):
-                                    await _finalize_terminal_settlement_after_downstream_close(
-                                        settlement,
-                                        account,
-                                        upstream_http_status=transient_upstream_http_status,
-                                    )
-                                    raise
+                                else:
+                                    try:
+                                        yield block
+                                    except (asyncio.CancelledError, GeneratorExit):
+                                        await _finalize_terminal_settlement_after_downstream_close(
+                                            settlement,
+                                            account,
+                                            upstream_http_status=transient_upstream_http_status,
+                                        )
+                                        raise
                                 settled = await _settle_stream_usage_before_pending_penalty(settlement)
                                 if settled and settlement.account_health_error:
                                     await proxy._handle_stream_error(
@@ -2456,6 +2458,8 @@ class _StreamingRetryMixin:
                                         # transients.
                                         upstream_http_status=transient_upstream_http_status,
                                     )
+                                if confirmed_native_failure:
+                                    yield block
                                 return
                             if isinstance(tex, ProxyResponseError) and tex.status_code != 500:
                                 error = _parse_openai_error(tex.payload)

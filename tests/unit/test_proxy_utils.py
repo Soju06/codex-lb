@@ -20867,13 +20867,21 @@ async def test_stream_responses_post_yield_upstream_error_emits_terminal_failure
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("native", [False, True])
-async def test_stream_with_retry_finalizes_generated_terminal_failure_before_downstream_close(monkeypatch, native):
+@pytest.mark.parametrize("close_after_terminal", [False, True])
+async def test_stream_with_retry_finalizes_generated_terminal_failure_before_downstream_close(
+    monkeypatch, native, close_after_terminal
+):
     settings = _make_proxy_settings()
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     account = _make_account("acc_retry_generated_terminal_close")
     record_error = AsyncMock()
     record_success = AsyncMock()
     settle_stream_usage = AsyncMock(return_value=True)
+
+    async def record_stream_error(*_args: object, **_kwargs: object) -> None:
+        settle_stream_usage.assert_awaited_once()
+
+    handle_stream_error = AsyncMock(side_effect=record_stream_error)
     reservation = ApiKeyUsageReservationData(
         reservation_id="resv_retry_generated_terminal_close",
         key_id="key_retry_generated_terminal_close",
@@ -20886,6 +20894,8 @@ async def test_stream_with_retry_finalizes_generated_terminal_failure_before_dow
     monkeypatch.setattr(service._load_balancer, "record_error", record_error)
     monkeypatch.setattr(service._load_balancer, "record_success", record_success)
     monkeypatch.setattr(service, "_settle_stream_api_key_usage", settle_stream_usage)
+    monkeypatch.setattr(service, "_handle_stream_error", handle_stream_error)
+    monkeypatch.setattr(proxy_service, "_should_penalize_stream_error", lambda *_args: True)
     monkeypatch.setattr(
         service,
         "_select_account_with_budget_compatible",
@@ -20932,10 +20942,19 @@ async def test_stream_with_retry_finalizes_generated_terminal_failure_before_dow
         assert isinstance(terminal_chunk, TransportRetryExhaustedSse)
         assert TRANSPORT_RETRY_EXHAUSTED_MARKER not in terminal
         assert terminal["response"]["error"]["code"] == "upstream_unavailable"
-    await cast(Any, stream).aclose()
+        settle_stream_usage.assert_awaited_once()
+        handle_stream_error.assert_awaited_once()
+    else:
+        settle_stream_usage.assert_not_awaited()
+        handle_stream_error.assert_not_awaited()
+    if close_after_terminal:
+        await cast(Any, stream).aclose()
+    else:
+        assert [chunk async for chunk in stream] == []
 
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     settle_stream_usage.assert_awaited_once()
+    handle_stream_error.assert_awaited_once()
     record_success.assert_not_awaited()
 
 

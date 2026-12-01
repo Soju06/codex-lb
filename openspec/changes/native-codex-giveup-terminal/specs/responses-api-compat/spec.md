@@ -19,7 +19,8 @@ Unconfirmed transport failures and give-up on legacy owner relays MUST abort.
 - **THEN** the client receives one `response.failed` with the original transport
   code and message and no synthetic delay
 - **AND** the terminal retains the sanitized error metadata from the retry layer
-- **AND** the same code remains the internal settlement/log code
+- **AND** the proxy MUST settle the failed attempt and complete any applicable
+  account-health update before emitting the terminal, preserving the original error code
 - **AND** no marker or trailing `[DONE]` reaches the client at the public edge
 - **AND** if the stream used plain HTTP fallback, closing the downstream stream
   MUST await retry iterator cleanup, including account lease release

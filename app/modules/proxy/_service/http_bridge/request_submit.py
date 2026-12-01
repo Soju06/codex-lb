@@ -11,8 +11,6 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal, Mapping, cast
 from uuid import uuid4
 
-import anyio
-
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
 from app.core.clients.files import finalize_file as core_finalize_file  # noqa: F401
 from app.core.clients.proxy import (  # noqa: F401
@@ -97,20 +95,24 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _await_task_deferring_cancellation,
     _bind_http_bridge_proxy_injected_anchor,
     _build_http_bridge_prewarm_text,
+    _cancel_and_track_cancelled_task,
     _http_bridge_abandonment_may_settle_circuit,
     _http_bridge_admission_timeout_seconds,
     _http_bridge_client_full_history_recovery_error,
     _http_bridge_denied_anchor_fence_advanced,
     _http_bridge_durable_lease_ttl_seconds,
+    _http_bridge_idle_replay_has_progress,
     _http_bridge_is_previous_response_owner_unavailable,
     _http_bridge_key_strength,
     _http_bridge_payload_looks_like_full_resend,
     _http_bridge_precreated_retry_failure_error,
     _http_bridge_prewarm_enabled,
+    _http_bridge_replay_progress,
     _http_bridge_request_budget_seconds,
     _http_bridge_request_counts_against_queue,
     _http_bridge_request_state_holds_safe_replay,
     _http_bridge_retry_circuit_attempt_selection_for_pending_requests,
+    _HTTPBridgeEventQueue,
     _log_http_bridge_event,
     _record_continuity_fail_closed,
     _record_http_bridge_prewarm_outcome,
@@ -688,36 +690,6 @@ def _http_bridge_session_unowned_locked(
         and session.admission_waiter_count == 0
         and (ignore_unanchored_reservation or session.unanchored_reservation_id is None)
         and not session.upstream_close_attempted
-    )
-
-
-class _HTTPBridgeEventQueue(asyncio.Queue[str | None]):
-    # Wake the speculative lookup without consuming a frame or the terminal sentinel.
-    idle_lookup_wakeup: asyncio.Future[None] | None = None
-
-    def put_nowait(self, item: str | None) -> None:
-        super().put_nowait(item)
-        if self.idle_lookup_wakeup is not None and not self.idle_lookup_wakeup.done():
-            self.idle_lookup_wakeup.set_result(None)
-
-
-def _http_bridge_replay_progress(state: _WebSocketRequestState) -> tuple[object, ...]:
-    """Acknowledgement/progress markers that must not move between lookup and resend."""
-    return (
-        state.operation_persisted_response_id,
-        state.response_id,
-        state.response_event_count,
-        state.upstream_model_output_seen,
-        state.downstream_visible,
-    )
-
-
-def _http_bridge_idle_replay_has_progress(state: _WebSocketRequestState) -> bool:
-    return (
-        any(_http_bridge_replay_progress(state))
-        or state.latency_response_created_ms is not None
-        or bool(state.replay_downstream_response_id or state.deferred_reasoning_downstream_texts)
-        or (state.event_queue is not None and not state.event_queue.empty())
     )
 
 
@@ -3801,25 +3773,42 @@ class _HTTPBridgeRequestSubmitMixin:
                     try:
                         scheduler = scheduler_for(self)
                         queue = request_state.event_queue
-                        if restart_reader and isinstance(queue, _HTTPBridgeEventQueue):
-                            wakeup = asyncio.get_running_loop().create_future()
-                            queue.idle_lookup_wakeup = wakeup
-                            lookup = scheduler.create_task(
-                                self._durable_bridge.get_operation(operation_id=checked_operation_id)
-                            )
-                            try:
-                                done, _ = await scheduler.wait(
-                                    (lookup, wakeup), timeout=remaining, return_when=asyncio.FIRST_COMPLETED
-                                )
-                                if wakeup in done or lookup not in done:
+                        if restart_reader:
+                            wakeup = None
+                            if isinstance(queue, _HTTPBridgeEventQueue):
+                                if queue.idle_lookup_wakeup is not None:
                                     return False
-                                operation = lookup.result()
+                                wakeup = asyncio.get_running_loop().create_future()
+                                queue.idle_lookup_wakeup = wakeup
+                            try:
+                                lookup = scheduler.create_task(
+                                    self._durable_bridge.get_operation(operation_id=checked_operation_id)
+                                )
+                                try:
+                                    done, _ = await scheduler.wait(
+                                        (lookup,) if wakeup is None else (lookup, wakeup),
+                                        timeout=remaining,
+                                        return_when=asyncio.FIRST_COMPLETED,
+                                    )
+                                    if lookup not in done or (wakeup is not None and wakeup.done()):
+                                        return False
+                                    operation = lookup.result()
+                                finally:
+                                    if not lookup.done():
+                                        # The lookup may defer cancellation while closing its DB session.
+                                        _cancel_and_track_cancelled_task(
+                                            lookup,
+                                            label="http-bridge-idle-replay-lookup",
+                                            cleanup_tasks=self._background_cleanup_tasks,
+                                            scheduler=scheduler,
+                                        )
+                                    elif not lookup.cancelled():
+                                        # A reader wake can win even when the lookup failed in the same turn.
+                                        lookup.exception()
                             finally:
-                                queue.idle_lookup_wakeup = None
-                                wakeup.cancel()
-                                lookup.cancel()
-                                with anyio.CancelScope(shield=True):
-                                    await asyncio.gather(lookup, return_exceptions=True)
+                                if isinstance(queue, _HTTPBridgeEventQueue) and wakeup is not None:
+                                    queue.idle_lookup_wakeup = None
+                                    wakeup.cancel()
                         else:
                             operation = await scheduler.wait_for(
                                 self._durable_bridge.get_operation(operation_id=checked_operation_id), timeout=remaining

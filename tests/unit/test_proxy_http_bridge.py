@@ -48202,7 +48202,7 @@ async def test_idle_durable_replay_lookup_uses_remaining_request_budget(
         awaiting_response_created=True,
         response_id=None,
         response_event_count=0,
-        event_queue=http_bridge_request_submit_module._HTTPBridgeEventQueue(),
+        event_queue=http_bridge_helpers_module._HTTPBridgeEventQueue(),
     )
     session = _make_bridge_session(pending_requests=deque([state]), queued_request_count=1)
     lookup = AsyncMock(side_effect=asyncio.CancelledError if outcome == "cancelled" else TimeoutError)
@@ -48232,6 +48232,60 @@ async def test_idle_durable_replay_lookup_uses_remaining_request_budget(
         timed_wait.assert_awaited_once()
         lookup.assert_awaited_once_with(operation_id="op-budget")
     admit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_idle_durable_replay_deadline_leaves_lookup_cleanup_tracked(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = VirtualClock(monotonic_value=100.0)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock)
+    queue = http_bridge_helpers_module._HTTPBridgeEventQueue()
+    state = _accepted_bridge_request_state(
+        started_at=99.0,
+        bridge_request_deadline=104.0,
+        operation_id="op-deadline",
+        awaiting_response_created=True,
+        response_id=None,
+        response_event_count=0,
+        event_queue=queue,
+    )
+    session = _make_bridge_session(pending_requests=deque([state]), queued_request_count=1)
+    lookup_started = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+
+    async def lookup(*, operation_id: str) -> object:
+        assert operation_id == "op-deadline"
+        lookup_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleanup_started.set()
+            await release_cleanup.wait()
+
+    async def wait(tasks, *, timeout: float, return_when: str):
+        assert timeout == 4.0
+        await lookup_started.wait()
+        return set(), set(tasks)
+
+    scheduler = RealScheduler()
+    monkeypatch.setattr(scheduler, "wait", wait)
+    monkeypatch.setattr(service, "_scheduler", scheduler)
+    monkeypatch.setattr(service._durable_bridge, "get_operation", lookup)
+    admit = AsyncMock()
+    monkeypatch.setattr(service, "_retry_http_bridge_precreated_request_admitted", admit)
+    retry = asyncio.create_task(service._retry_http_bridge_precreated_request(session, restart_reader=True))
+    try:
+        done, _ = await asyncio.wait({retry}, timeout=2.0)
+        assert retry in done
+        assert retry.result() is False
+        await asyncio.wait_for(cleanup_started.wait(), timeout=2.0)
+        assert queue.idle_lookup_wakeup is None
+        assert len(service._background_cleanup_tasks) == 1
+        admit.assert_not_awaited()
+    finally:
+        release_cleanup.set()
+        await asyncio.gather(retry, return_exceptions=True)
+        assert await service._drain_http_bridge_background_cleanup_tasks(reason="test")
 
 
 @pytest.mark.asyncio

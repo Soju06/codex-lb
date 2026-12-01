@@ -1260,6 +1260,50 @@ def _normalize_http_bridge_error_event(
     return normalized_event_block, normalized_payload, parsed_event, "response.failed"
 
 
+class _HTTPBridgeEventQueue(asyncio.Queue[str | None]):
+    # Wake the speculative lookup without consuming a frame or the terminal sentinel.
+    idle_lookup_wakeup: asyncio.Future[None] | None = None
+
+    def put_nowait(self, item: str | None) -> None:
+        super().put_nowait(item)
+        self.signal_idle_lookup_wakeup()
+
+    def signal_idle_lookup_wakeup(self) -> None:
+        if self.idle_lookup_wakeup is not None and not self.idle_lookup_wakeup.done():
+            self.idle_lookup_wakeup.set_result(None)
+
+
+def _http_bridge_replay_progress(state: _WebSocketRequestState) -> tuple[object, ...]:
+    """Acknowledgement/progress markers that must not move between lookup and resend."""
+    return (
+        state.operation_persisted_response_id,
+        state.response_id,
+        state.response_event_count,
+        state.upstream_model_output_seen,
+        state.downstream_visible,
+    )
+
+
+def _http_bridge_idle_replay_has_progress(state: _WebSocketRequestState) -> bool:
+    return (
+        any(_http_bridge_replay_progress(state))
+        or state.latency_response_created_ms is not None
+        or bool(state.replay_downstream_response_id or state.deferred_reasoning_downstream_texts)
+        or (state.event_queue is not None and not state.event_queue.empty())
+    )
+
+
+def _signal_http_bridge_idle_replay_progress(state: _WebSocketRequestState | None) -> None:
+    queue = state.event_queue if state is not None else None
+    if (
+        state is not None
+        and isinstance(queue, _HTTPBridgeEventQueue)
+        and queue.idle_lookup_wakeup is not None
+        and _http_bridge_idle_replay_has_progress(state)
+    ):
+        queue.signal_idle_lookup_wakeup()
+
+
 def _http_bridge_pending_state_is_stale(
     request_state: _WebSocketRequestState,
     *,

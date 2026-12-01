@@ -87,6 +87,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _record_http_bridge_stuck_retire,
     _record_http_bridge_unmatched_upstream_liveness,
     _schedule_http_bridge_background_cleanup,
+    _signal_http_bridge_idle_replay_progress,
 )
 from app.modules.proxy._service.http_bridge.quarantine import (
     _clear_http_bridge_quarantine,
@@ -345,6 +346,7 @@ async def _update_http_bridge_operation_state(
         )
         if marked and response_id is not None:
             request_state.operation_persisted_response_id = response_id
+            _signal_http_bridge_idle_replay_progress(request_state)
         if not marked:
             logger.info(
                 "HTTP bridge operation outcome owner fence rejected operation_id=%s state=%s",
@@ -3307,6 +3309,10 @@ class _HTTPBridgeUpstreamEventsMixin:
             else:
                 _record_response_event(matched_request_state, event_type, now=clock.monotonic())
                 _record_response_event(terminal_request_state, event_type, now=clock.monotonic())
+
+        _signal_http_bridge_idle_replay_progress(matched_request_state)
+        if terminal_request_state is not matched_request_state:
+            _signal_http_bridge_idle_replay_progress(terminal_request_state)
 
         status_request_state = terminal_request_state or matched_request_state
         if status_request_state is None and is_previous_response_not_found_event:

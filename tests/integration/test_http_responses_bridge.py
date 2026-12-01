@@ -19185,7 +19185,7 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("progress", [True, False])
+@pytest.mark.parametrize("progress", ["queued", "buffered", "acknowledged"])
 async def test_http_bridge_idle_lookup_preserves_reader_progress(async_client, app_instance, monkeypatch, progress):
     _install_bridge_settings_with_limits(monkeypatch, enabled=True, instance_id=socket.gethostname())
     account_id = await _import_account(async_client, "idle-progress", "idle-progress@example.com")
@@ -19205,55 +19205,73 @@ async def test_http_bridge_idle_lookup_preserves_reader_progress(async_client, a
     lookup_called = False
     lookup_release = asyncio.Event()
     lookup_cancelled = asyncio.Event()
+    lookup_cleaned_up = asyncio.Event()
+    buffered_resumed = False
+
+    async def emit(event):
+        await upstream._messages.put(_FakeUpstreamMessage("text", text=json.dumps(event)))
+
+    async def complete_response():
+        await emit(
+            {
+                "type": "response.created",
+                "response": {"id": "resp_idle_progress", "object": "response", "status": "in_progress"},
+            }
+        )
+        await emit(
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_idle_progress",
+                    "object": "response",
+                    "status": "completed",
+                    "output": [],
+                },
+            }
+        )
 
     async def lookup(*, operation_id):
         nonlocal lookup_called
         assert operation_id == "idle-progress-operation"
         lookup_called = True
-        if progress:
-            await upstream._messages.put(
-                _FakeUpstreamMessage(
-                    "text",
-                    text=json.dumps(
-                        {
-                            "type": "response.created",
-                            "response": {"id": "resp_idle_progress", "object": "response", "status": "in_progress"},
-                        }
-                    ),
-                )
+        if progress == "acknowledged":
+            return SimpleNamespace(state="acknowledged")
+        if progress == "queued":
+            await complete_response()
+        else:
+            await emit(
+                {
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": {"id": "rs_idle_progress", "type": "reasoning", "summary": []},
+                }
             )
-            await upstream._messages.put(
-                _FakeUpstreamMessage(
-                    "text",
-                    text=json.dumps(
-                        {
-                            "type": "response.completed",
-                            "response": {
-                                "id": "resp_idle_progress",
-                                "object": "response",
-                                "status": "completed",
-                                "output": [],
-                            },
-                        }
-                    ),
-                )
-            )
-            try:
-                await lookup_release.wait()
-            except asyncio.CancelledError:
-                lookup_cancelled.set()
-                raise
-        return SimpleNamespace(state="acknowledged")
+        try:
+            await lookup_release.wait()
+        finally:
+            lookup_cancelled.set()
+            await lookup_release.wait()
+            lookup_cleaned_up.set()
 
     scheduler = RealScheduler()
     forced_idle = False
 
     async def wait_for_idle(awaitable, timeout):
-        nonlocal forced_idle
-        if not forced_idle and getattr(awaitable, "cr_code", None) is asyncio.Queue.get.__code__:
-            forced_idle = True
-            awaitable.close()
-            raise TimeoutError
+        nonlocal forced_idle, buffered_resumed
+        if getattr(awaitable, "cr_code", None) is asyncio.Queue.get.__code__:
+            if not forced_idle:
+                forced_idle = True
+                awaitable.close()
+                raise TimeoutError
+            if progress == "buffered" and not buffered_resumed:
+                buffered_resumed = True
+                await _wait_for_event(lookup_cancelled)
+                session = next(iter(service._http_bridge_sessions.values()))
+                state = session.pending_requests[0]
+                assert state.response_event_count == 0
+                assert state.deferred_reasoning_downstream_texts
+                assert state.event_queue is not None and state.event_queue.empty()
+                await complete_response()
         return await asyncio.wait_for(awaitable, timeout)
 
     monkeypatch.setattr(scheduler, "wait_for", wait_for_idle)
@@ -19271,14 +19289,29 @@ async def test_http_bridge_idle_lookup_preserves_reader_progress(async_client, a
             ),
             timeout=_TEST_SYNC_TIMEOUT_SECONDS,
         )
+        if progress != "acknowledged":
+            await _wait_for_event(lookup_cancelled)
+            assert not lookup_cleaned_up.is_set()
+            assert any(
+                task.get_name() == "cancelled-task-cleanup-http-bridge-idle-replay-lookup"
+                for task in service._background_cleanup_tasks
+            )
     finally:
         lookup_release.set()
+        if lookup_called and progress != "acknowledged":
+            await _wait_for_event(lookup_cleaned_up)
     assert forced_idle and lookup_called
     assert len(connects) == len(upstream.sent_text) == 1
-    if progress:
-        assert lookup_cancelled.is_set()
+    if progress != "acknowledged":
         assert not upstream.closed
-        assert [event["type"] for event in events] == ["response.created", "response.completed"]
+        event_types = [event["type"] for event in events]
+        assert event_types.count("response.created") == event_types.count("response.completed") == 1
+        assert event_types[-1] == "response.completed"
+        if progress == "buffered":
+            assert buffered_resumed
+            assert event_types.count("response.output_item.added") == 1
+        else:
+            assert event_types == ["response.created", "response.completed"]
     else:
         assert events[-1]["type"] == "response.failed"
         assert events[-1]["response"]["error"]["code"] == "bridge_eventless_timeout"

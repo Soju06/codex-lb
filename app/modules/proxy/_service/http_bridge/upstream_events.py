@@ -1706,10 +1706,13 @@ class _HTTPBridgeUpstreamEventsMixin:
 
     async def _cancel_http_bridge_previous_reader(self: Any, old_reader: asyncio.Task[Any]) -> bool:
         """Cancel and drain a replaced upstream reader before a reconnect."""
+        # The caller has committed to handoff; do not let the old reader parse another frame.
+        old_reader.cancel()
 
         return await _await_cancelled_task(
             old_reader,
             label="http bridge upstream reader",
+            cancel=False,
             cleanup_tasks=self._background_cleanup_tasks,
             scheduler=scheduler_for(self),
         )

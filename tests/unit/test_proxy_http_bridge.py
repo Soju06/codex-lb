@@ -48084,7 +48084,9 @@ async def test_idle_replay_hands_only_the_checked_request_to_admission(
     monkeypatch: pytest.MonkeyPatch, pending_count: int
 ) -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
-    state = _accepted_bridge_request_state(operation_id="op-checked")
+    state = _accepted_bridge_request_state(
+        operation_id="op-checked", awaiting_response_created=True, response_id=None, response_event_count=0
+    )
     states = [state, _accepted_bridge_request_state(operation_id="op-other")][:pending_count]
     session = _make_bridge_session(pending_requests=deque(states), queued_request_count=pending_count)
     lookup = AsyncMock(return_value=SimpleNamespace(state="submitted"))
@@ -48106,6 +48108,25 @@ async def test_idle_replay_hands_only_the_checked_request_to_admission(
 
 
 @pytest.mark.asyncio
+async def test_idle_replay_preserves_a_progressed_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    state = _accepted_bridge_request_state(operation_id="op-progressed")
+    session = _make_bridge_session(pending_requests=deque([state]), queued_request_count=1)
+    lookup = AsyncMock(return_value=SimpleNamespace(state="submitted"))
+    reconnect = AsyncMock()
+    monkeypatch.setattr(service._durable_bridge, "get_operation", lookup)
+    monkeypatch.setattr(service, "_reconnect_http_bridge_session", reconnect)
+
+    assert await service._retry_http_bridge_precreated_request(session, restart_reader=True) is False
+
+    lookup.assert_not_awaited()
+    reconnect.assert_not_awaited()
+    assert state.response_id == "resp-accepted-visible"
+    assert state.response_event_count == 2
+    assert state.replay_count == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "kind", ["consumed", "anchored", "anchored_idle_no_safe_body", "detached_event_queue", "draining"]
 )
@@ -48114,6 +48135,9 @@ async def test_idle_or_zero_event_replay_local_refusal_skips_durable_lookup(
 ) -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     state = _accepted_bridge_request_state(operation_id="op-local-refusal")
+    state.response_id = None
+    state.response_event_count = 0
+    state.awaiting_response_created = True
     if kind == "consumed":
         state.replay_count = 1
     elif kind == "detached_event_queue":
@@ -48142,7 +48166,9 @@ async def test_idle_or_zero_event_replay_local_refusal_skips_durable_lookup(
 @pytest.mark.asyncio
 async def test_idle_replay_refused_when_acknowledged_during_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
-    state = _accepted_bridge_request_state(operation_id="op-acked-meanwhile")
+    state = _accepted_bridge_request_state(
+        operation_id="op-acked-meanwhile", awaiting_response_created=True, response_id=None, response_event_count=0
+    )
     session = _make_bridge_session(pending_requests=deque([state]), queued_request_count=1)
     send = AsyncMock()
     session.upstream = cast(UpstreamWebSocket, SimpleNamespace(send_text=send, close=AsyncMock()))
@@ -48173,17 +48199,23 @@ async def test_idle_durable_replay_lookup_uses_remaining_request_budget(
         started_at=99.0,
         bridge_request_deadline=100.0 if outcome == "expired" else 104.0,
         operation_id="op-budget",
+        awaiting_response_created=True,
+        response_id=None,
+        response_event_count=0,
+        event_queue=http_bridge_request_submit_module._HTTPBridgeEventQueue(),
     )
     session = _make_bridge_session(pending_requests=deque([state]), queued_request_count=1)
     lookup = AsyncMock(side_effect=asyncio.CancelledError if outcome == "cancelled" else TimeoutError)
     admit = AsyncMock()
 
-    async def wait_for(awaitable: Awaitable[object], *, timeout: float) -> object:
+    async def wait(tasks, *, timeout: float, return_when: str):
         assert timeout == 4.0
-        return await awaitable
+        return await asyncio.wait(tasks, return_when=return_when)
 
-    timed_wait = AsyncMock(side_effect=wait_for)
-    monkeypatch.setattr(service, "_scheduler", SimpleNamespace(wait_for=timed_wait))
+    timed_wait = AsyncMock(side_effect=wait)
+    scheduler = RealScheduler()
+    monkeypatch.setattr(scheduler, "wait", timed_wait)
+    monkeypatch.setattr(service, "_scheduler", scheduler)
     monkeypatch.setattr(service._durable_bridge, "get_operation", lookup)
     monkeypatch.setattr(service, "_retry_http_bridge_precreated_request_admitted", admit)
 

@@ -11,6 +11,8 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal, Mapping, cast
 from uuid import uuid4
 
+import anyio
+
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
 from app.core.clients.files import finalize_file as core_finalize_file  # noqa: F401
 from app.core.clients.proxy import (  # noqa: F401
@@ -689,6 +691,16 @@ def _http_bridge_session_unowned_locked(
     )
 
 
+class _HTTPBridgeEventQueue(asyncio.Queue[str | None]):
+    # Wake the speculative lookup without consuming a frame or the terminal sentinel.
+    idle_lookup_wakeup: asyncio.Future[None] | None = None
+
+    def put_nowait(self, item: str | None) -> None:
+        super().put_nowait(item)
+        if self.idle_lookup_wakeup is not None and not self.idle_lookup_wakeup.done():
+            self.idle_lookup_wakeup.set_result(None)
+
+
 def _http_bridge_replay_progress(state: _WebSocketRequestState) -> tuple[object, ...]:
     """Acknowledgement/progress markers that must not move between lookup and resend."""
     return (
@@ -697,6 +709,15 @@ def _http_bridge_replay_progress(state: _WebSocketRequestState) -> tuple[object,
         state.response_event_count,
         state.upstream_model_output_seen,
         state.downstream_visible,
+    )
+
+
+def _http_bridge_idle_replay_has_progress(state: _WebSocketRequestState) -> bool:
+    return (
+        any(_http_bridge_replay_progress(state))
+        or state.latency_response_created_ms is not None
+        or bool(state.replay_downstream_response_id or state.deferred_reasoning_downstream_texts)
+        or (state.event_queue is not None and not state.event_queue.empty())
     )
 
 
@@ -838,7 +859,7 @@ class _HTTPBridgeRequestSubmitMixin:
             api_key_reservation_last_touch_at=clock_for(self).monotonic(),
             requested_service_tier=forwarded_service_tier,
             awaiting_response_created=True,
-            event_queue=asyncio.Queue() if attach_event_queue else None,
+            event_queue=_HTTPBridgeEventQueue() if attach_event_queue else None,
             transport=transport,
             enforce_openai_sdk_contract=enforce_openai_sdk_contract,
             api_key=api_key,
@@ -2515,7 +2536,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 requested_service_tier=request_state.requested_service_tier,
                 actual_service_tier=request_state.actual_service_tier,
                 awaiting_response_created=True,
-                event_queue=asyncio.Queue(),
+                event_queue=_HTTPBridgeEventQueue(),
                 transport=_REQUEST_TRANSPORT_HTTP,
                 request_text=warmup_text,
                 skip_request_log=True,
@@ -3762,6 +3783,7 @@ class _HTTPBridgeRequestSubmitMixin:
                     # returns, and the stalled lookup must not eat the request budget.
                     if (
                         candidate.replay_count != 0
+                        or (restart_reader and _http_bridge_idle_replay_has_progress(candidate))
                         or (zero_event_replay and candidate.previous_response_id is not None)
                         or _http_bridge_anchor_lacks_safe_replay_body(candidate)
                         or candidate.event_queue is None
@@ -3777,9 +3799,31 @@ class _HTTPBridgeRequestSubmitMixin:
                     if remaining <= 0:
                         return False
                     try:
-                        operation = await scheduler_for(self).wait_for(
-                            self._durable_bridge.get_operation(operation_id=checked_operation_id), timeout=remaining
-                        )
+                        scheduler = scheduler_for(self)
+                        queue = request_state.event_queue
+                        if restart_reader and isinstance(queue, _HTTPBridgeEventQueue):
+                            wakeup = asyncio.get_running_loop().create_future()
+                            queue.idle_lookup_wakeup = wakeup
+                            lookup = scheduler.create_task(
+                                self._durable_bridge.get_operation(operation_id=checked_operation_id)
+                            )
+                            try:
+                                done, _ = await scheduler.wait(
+                                    (lookup, wakeup), timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                                )
+                                if wakeup in done or lookup not in done:
+                                    return False
+                                operation = lookup.result()
+                            finally:
+                                queue.idle_lookup_wakeup = None
+                                wakeup.cancel()
+                                lookup.cancel()
+                                with anyio.CancelScope(shield=True):
+                                    await asyncio.gather(lookup, return_exceptions=True)
+                        else:
+                            operation = await scheduler.wait_for(
+                                self._durable_bridge.get_operation(operation_id=checked_operation_id), timeout=remaining
+                            )
                     except TimeoutError:
                         return False
                     except Exception:
@@ -3859,6 +3903,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 and session.pending_requests[0] is state
                 and state.operation_id == checked_operation_id
                 and (checked_progress is None or _http_bridge_replay_progress(state) == checked_progress)
+                and (not restart_reader or not _http_bridge_idle_replay_has_progress(state))
                 and state.event_queue is not None
                 and not state.draining_until_terminal
                 and session.liveness_settlement_owner != "send"
@@ -4177,7 +4222,11 @@ class _HTTPBridgeRequestSubmitMixin:
             # account's lease before reconnecting; the post-reconnect path
             # below acquires a lease for the account actually selected.
             if fresh_hard_request_account_switch_allowed:
-                await self._release_request_state_account_response_create_lease(request_state)
+                if restart_reader:
+                    # Stop the old reader before the lease release can suspend.
+                    reconnect_reader_kwargs["release_account_response_create_lease"] = True
+                else:
+                    await self._release_request_state_account_response_create_lease(request_state)
             if hard_owner_bound and not model_fallback_replay and not fresh_hard_request_account_switch_allowed:
                 await self._reconnect_http_bridge_session(
                     session,

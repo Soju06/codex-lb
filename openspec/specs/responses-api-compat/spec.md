@@ -4323,21 +4323,18 @@ preserved rather than invented or discarded.
 
 ### Requirement: Safe HTTP bridge pre-created retries MUST avoid stalled owners
 
-When an unanchored HTTP bridge request is retried before visible output, the service MUST exclude the account that failed to create the response when the
-request has no account-scoped file requirement. A request with an account-
-scoped file requirement MUST remain bound to its file owner.
+For an unanchored HTTP bridge request safely retried after a stall before response creation, the service MUST exclude the stalled account unless the request requires its file owner. Terminal zero-event socket loss follows the zero-event replay requirement instead.
 
 #### Scenario: unanchored bridge request stalls before response creation
 
-- **WHEN** an unanchored HTTP bridge request is safely replayable before
-  `response.created`
+- **WHEN** an unanchored HTTP bridge request stalls and is safely replayable before `response.created`
 - **AND** it has no account-scoped file requirement
 - **THEN** the bridge excludes the stalled account before reconnecting
 
 #### Scenario: file-backed bridge request stalls before response creation
 
 - **WHEN** an unanchored HTTP bridge request requires its file-owner account
-- **AND** it is retried before `response.created`
+- **AND** it stalls and is retried before `response.created`
 - **THEN** the bridge does not exclude or clear the required file owner
 
 ### Requirement: Direct capacity-wait progress follows the downstream stream contract
@@ -10880,7 +10877,7 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 - **AND** the durable decision MUST apply only to the exact pending request and operation checked
 - **AND** the bridge MUST refuse locally ineligible requests before reading durable state, including requests that exhausted their replay budget, lack required continuity proof, or are detached or draining
 - **AND** before claiming or resending, the bridge MUST confirm under the pending lock that the checked request still owns the replay, no response progress or acknowledgement has arrived, and its consumer queue remains attached
-- **AND** if reader progress arrives during the durable check for idle recovery, the bridge MUST continue draining that response instead of emitting an eventless idle timeout
+- **AND** reader progress MUST interrupt a pending speculative durable lookup for idle recovery; idle recovery MUST NOT replace a reader after response progress and MUST continue draining that response
 - **AND** before resending, the bridge MUST release any response-create lease for a different account and obtain admission for the selected account
 - **AND** continuity, cancellation, admission and request deadline guards MUST remain enforced
 

@@ -19203,14 +19203,14 @@ async def test_http_bridge_idle_lookup_preserves_reader_progress(async_client, a
         monkeypatch, first_account=account, second_account=account, upstreams=[upstream]
     )
     lookup_called = False
+    lookup_release = asyncio.Event()
+    lookup_cancelled = asyncio.Event()
 
     async def lookup(*, operation_id):
         nonlocal lookup_called
         assert operation_id == "idle-progress-operation"
         lookup_called = True
         if progress:
-            session = next(iter(service._http_bridge_sessions.values()))
-            state = session.pending_requests[0]
             await upstream._messages.put(
                 _FakeUpstreamMessage(
                     "text",
@@ -19222,20 +19222,6 @@ async def test_http_bridge_idle_lookup_preserves_reader_progress(async_client, a
                     ),
                 )
             )
-
-            async def wait_for_reader():
-                while state.response_event_count == 0:
-                    await asyncio.sleep(0)
-
-            await asyncio.wait_for(wait_for_reader(), timeout=_TEST_SYNC_TIMEOUT_SECONDS)
-        return SimpleNamespace(state="submitted" if progress else "acknowledged")
-
-    retry = service._retry_http_bridge_precreated_request
-
-    async def retry_then_complete(session, **kwargs):
-        result = await retry(session, **kwargs)
-        if progress and kwargs.get("restart_reader"):
-            assert result is False
             await upstream._messages.put(
                 _FakeUpstreamMessage(
                     "text",
@@ -19252,7 +19238,12 @@ async def test_http_bridge_idle_lookup_preserves_reader_progress(async_client, a
                     ),
                 )
             )
-        return result
+            try:
+                await lookup_release.wait()
+            except asyncio.CancelledError:
+                lookup_cancelled.set()
+                raise
+        return SimpleNamespace(state="acknowledged")
 
     scheduler = RealScheduler()
     forced_idle = False
@@ -19269,17 +19260,24 @@ async def test_http_bridge_idle_lookup_preserves_reader_progress(async_client, a
     monkeypatch.setattr(http_bridge_streaming_module, "scheduler_for", lambda _: scheduler)
     monkeypatch.setattr(http_bridge_streaming_module, "_http_bridge_eventless_max_keepalive_count", lambda *a, **k: 1)
     monkeypatch.setattr(service._durable_bridge, "get_operation", lookup)
-    monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", retry_then_complete)
 
-    events = await _collect_sse_events(
-        async_client,
-        "/backend-api/codex/responses",
-        json_body={"model": "gpt-5.1", "instructions": "Return OK", "input": "hello", "stream": True},
-        headers={"x-codex-session-id": "idle-progress"},
-    )
+    try:
+        events = await asyncio.wait_for(
+            _collect_sse_events(
+                async_client,
+                "/backend-api/codex/responses",
+                json_body={"model": "gpt-5.1", "instructions": "Return OK", "input": "hello", "stream": True},
+                headers={"x-codex-session-id": "idle-progress"},
+            ),
+            timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+        )
+    finally:
+        lookup_release.set()
     assert forced_idle and lookup_called
     assert len(connects) == len(upstream.sent_text) == 1
     if progress:
+        assert lookup_cancelled.is_set()
+        assert not upstream.closed
         assert [event["type"] for event in events] == ["response.created", "response.completed"]
     else:
         assert events[-1]["type"] == "response.failed"

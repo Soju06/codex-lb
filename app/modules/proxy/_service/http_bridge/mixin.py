@@ -1976,6 +1976,7 @@ class _HTTPBridgeMixin(
         *,
         request_state: _WebSocketRequestState,
         restart_reader: bool = False,
+        release_account_response_create_lease: bool = False,
         require_security_work_authorized: bool = False,
         require_same_account: bool = False,
         prefer_same_account: bool = False,
@@ -2025,6 +2026,8 @@ class _HTTPBridgeMixin(
             now=clock_for(self).monotonic(),
         )
         try:
+            if release_account_response_create_lease:
+                await self._release_request_state_account_response_create_lease(request_state)
             # Callers that reconnect while holding a lock resolve this row
             # before taking it and pass it in. The prewarm timeout recovery is
             # one: it reconnects under ``prewarm_lock``, and a refresh behind

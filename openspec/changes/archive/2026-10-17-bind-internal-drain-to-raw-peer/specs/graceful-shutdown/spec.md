@@ -2,7 +2,7 @@
 
 ### Requirement: Internal drain control authorizes the raw socket peer
 
-The unauthenticated internal drain endpoints MUST require both a launcher-preserved loopback socket peer and a resolved loopback client. A forwarded-client projection MUST NOT substitute for the raw peer. Missing or non-loopback addresses MUST yield 403 without reading or changing drain state.
+The unauthenticated internal drain endpoints MUST require both a launcher-preserved loopback socket peer and a resolved loopback client. A forwarded-client projection MUST NOT substitute for the raw peer. Missing or non-loopback addresses MUST yield 403 without disclosing or mutating drain state.
 
 #### Scenario: Spoofed loopback from a remote peer is rejected
 
@@ -23,7 +23,7 @@ The unauthenticated internal drain endpoints MUST require both a launcher-preser
 #### Scenario: Drain access requires local peer and client
 
 - **WHEN** a loopback socket peer carries a resolved non-loopback client address
-- **THEN** the drain endpoints respond 403 without reading or changing drain state
+- **THEN** the drain endpoints respond 403 without disclosing or mutating drain state
 
 #### Scenario: Local client stays authorized
 

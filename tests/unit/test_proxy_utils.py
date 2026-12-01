@@ -87,6 +87,7 @@ from app.modules.proxy._service import observability as proxy_observability_modu
 from app.modules.proxy._service import support as proxy_support
 from app.modules.proxy._service import warmup as proxy_warmup_service
 from app.modules.proxy._service.http_bridge import helpers as http_bridge_helpers_module
+from app.modules.proxy._service.http_bridge import owner_forwarding as http_bridge_owner_forwarding
 from app.modules.proxy._service.http_bridge import request_submit as proxy_http_bridge_request_submit
 from app.modules.proxy._service.http_bridge import service_stubs as proxy_http_bridge_service_stubs
 from app.modules.proxy._service.http_bridge import streaming as http_bridge_streaming_module
@@ -52897,14 +52898,15 @@ async def test_submit_http_bridge_request_checks_queue_before_inlining(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch):
+@pytest.mark.parametrize("confirmed", [False, True], ids=["ordinary", "confirmed"])
+async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch, confirmed: bool):
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     original_url = "https://example.com/forwarded.png"
     payload = ResponsesRequest.model_validate(
         {
             "model": "gpt-5.5",
-            "instructions": "describe the image",
-            "input": [{"content": [{"type": "input_image", "image_url": original_url}]}],
+            "instructions": "say hello" if confirmed else "describe the image",
+            "input": "hello" if confirmed else [{"content": [{"type": "input_image", "image_url": original_url}]}],
             "stream": True,
         }
     )
@@ -52915,11 +52917,29 @@ async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch):
         key=owner_key,
     )
     forwarded_payloads: list[ResponsesRequest] = []
+    completed = 'data: {"type":"response.completed","response":{"id":"resp_forward","status":"completed"}}\n\n'
+    failed = TransportRetryExhaustedSse(
+        'data: {"type":"response.failed","response":{"id":"resp_forward",'
+        '"error":{"code":"stream_incomplete","message":"Retry budget exhausted"}}}\n\n'
+    )
+    client_closed = MagicMock()
+
+    async def relay_events() -> AsyncGenerator[str, None]:
+        try:
+            yield failed if confirmed else completed
+            if confirmed:
+                pytest.fail("owner relay was read past the confirmed terminal")
+        finally:
+            client_closed()
+
+    # Keep a reference so generator finalization cannot substitute for explicit close.
+    relay = relay_events()
 
     class OwnerClient:
-        async def stream_responses(self, **kwargs):
+        def stream_responses(self, **kwargs):
             forwarded_payloads.append(kwargs["payload"])
-            yield 'data: {"type":"response.completed","response":{"id":"resp_forward","status":"completed"}}\n\n'
+            kwargs["on_response_ready"]()
+            return relay
 
     inline = AsyncMock(side_effect=AssertionError("non-owner must not inline before forwarding"))
     monkeypatch.setattr(service, "_inline_http_bridge_image_urls", inline)
@@ -52927,8 +52947,17 @@ async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch):
     monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=None))
     monkeypatch.setattr(service, "_get_or_create_http_bridge_session", AsyncMock(return_value=owner_forward))
     monkeypatch.setattr(service, "_resolve_file_account_for_responses", AsyncMock(return_value=None))
+    outcomes = MagicMock()
+    latency = MagicMock()
+    bridge_log = MagicMock()
+    monkeypatch.setattr(http_bridge_owner_forwarding, "PROMETHEUS_AVAILABLE", True)
+    monkeypatch.setattr(http_bridge_owner_forwarding, "bridge_owner_forward_total", outcomes)
+    monkeypatch.setattr(http_bridge_owner_forwarding, "bridge_forward_latency_seconds", latency)
+    monkeypatch.setattr(http_bridge_owner_forwarding, "_log_http_bridge_event", bridge_log)
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(_make_proxy_settings()))
+    monkeypatch.setattr(http_bridge_streaming_module, "upstream_websocket_transport_recently_failed", lambda: False)
     monkeypatch.setattr(
-        proxy_service,
+        http_bridge_streaming_module,
         "_http_bridge_runtime_config",
         lambda _dashboard_settings, _app_settings: proxy_service._HTTPBridgeRuntimeConfig(
             enabled=True,
@@ -52941,11 +52970,30 @@ async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch):
         ),
     )
 
-    chunks = [
-        chunk
-        async for chunk in service._stream_via_http_bridge(
+    headers = {"x-codex-session-id": "sid-forward-inline"}
+    if confirmed:
+        stream = service.stream_http_responses(
+            payload, headers, codex_session_affinity=True, enforce_openai_sdk_contract=False
+        )
+        normalized = proxy_api._normalize_public_responses_stream(
+            stream,
+            enforce_openai_sdk_contract=False,
+            preserve_native_failure_lifecycle=True,
+        )
+        terminal = await anext(normalized)
+        assert isinstance(terminal, TransportRetryExhaustedSse)
+        terminal_payload = parse_sse_data_json(terminal)
+        assert terminal_payload is not None
+        assert terminal_payload["type"] == "response.failed"
+        client_closed.assert_called_once_with()
+        outcomes.labels.assert_called_once_with(outcome="success")
+        assert [call.args[0] for call in bridge_log.call_args_list] == ["owner_forward_start", "owner_forward_success"]
+        with pytest.raises(StopAsyncIteration):
+            await anext(normalized)
+    else:
+        stream = service._stream_via_http_bridge(
             payload,
-            {"x-codex-session-id": "sid-forward-inline"},
+            headers,
             codex_session_affinity=True,
             propagate_http_errors=False,
             openai_cache_affinity=False,
@@ -52957,13 +53005,17 @@ async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch):
             max_sessions=4,
             queue_limit=4,
         )
-    ]
+        assert [chunk async for chunk in stream] == [completed]
 
-    assert chunks == ['data: {"type":"response.completed","response":{"id":"resp_forward","status":"completed"}}\n\n']
+    client_closed.assert_called_once_with()
+    assert outcomes.mock_calls == [mock_call.labels(outcome="success"), mock_call.labels().inc()]
+    assert [call.args[0] for call in bridge_log.call_args_list] == ["owner_forward_start", "owner_forward_success"]
+    latency.observe.assert_called_once()
     inline.assert_not_awaited()
-    assert forwarded_payloads
-    forwarded = forwarded_payloads[0].model_dump(mode="json", exclude_none=True)
-    assert forwarded["input"][0]["content"][0]["image_url"] == original_url
+    assert len(forwarded_payloads) == 1
+    if not confirmed:
+        forwarded = forwarded_payloads[0].model_dump(mode="json", exclude_none=True)
+        assert forwarded["input"][0]["content"][0]["image_url"] == original_url
 
 
 def test_count_external_image_urls_handles_object_content() -> None:

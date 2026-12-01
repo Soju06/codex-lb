@@ -52,6 +52,13 @@ Unconfirmed transport failures and give-up on legacy owner relays MUST abort.
 - **WHEN** its transport retry policy gives up
 - **THEN** the owner aborts the stream without a synthetic give-up terminal or `[DONE]`
 
+#### Scenario: A confirmed owner terminal ends the native stream
+
+- **GIVEN** a negotiated owner relay forwards a confirmed retry-exhaustion terminal
+- **WHEN** the origin ends the native stream at that terminal
+- **THEN** the origin MUST close its owned relay iterators before the stream finishes
+- **AND** it MUST record the completed relay outcome exactly once without requiring another read
+
 #### Scenario: Retry directive before a forwarded terminal
 
 - **GIVEN** a tracked terminal has an SSE retry directive before its event line

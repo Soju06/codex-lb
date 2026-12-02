@@ -79,3 +79,11 @@ updates:
       - "docker"
     commit-message:
       prefix: "chore(docker)"
+    ignore:
+      # A Postgres major bump needs a coordinated data-directory upgrade:
+      # the entrypoint guard, the pgautoupgrade helper and the versioned
+      # PGDATA layout must all move together, so bump majors by hand.
+      - dependency-name: "postgres"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "pgautoupgrade/pgautoupgrade"
+        update-types: ["version-update:semver-major"]

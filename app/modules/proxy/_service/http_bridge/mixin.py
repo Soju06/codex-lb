@@ -2048,12 +2048,9 @@ class _HTTPBridgeMixin(
             now=clock_for(self).monotonic(),
         )
         try:
-            # Callers that reconnect while holding a lock resolve this row
-            # before taking it and pass it in. The prewarm timeout recovery is
-            # one: it reconnects under ``prewarm_lock``, and a refresh behind
-            # this read runs a DB query under a process-global lock, so
-            # awaiting it there would suspend the critical section (issues
-            # #1971/#1972).
+            # Reconnect callers holding prewarm_lock pass the settings row in
+            # to avoid a DB read under the process-global refresh lock
+            # while inside the critical section (#1971/#1972).
             settings = (
                 dashboard_settings if dashboard_settings is not None else await _service_get_settings_cache().get()
             )

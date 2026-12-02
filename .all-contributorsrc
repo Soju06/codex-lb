@@ -11,6 +11,15 @@
   "commitConvention": "angular",
   "contributors": [
     {
+      "login": "foojanbabaeeian",
+      "name": "Fozhan Babaeiyan",
+      "avatar_url": "https://avatars.githubusercontent.com/u/79134873?v=4",
+      "profile": "https://github.com/foojanbabaeeian",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
       "login": "ale-benassi",
       "name": "Alessandro Benassi",
       "avatar_url": "https://avatars.githubusercontent.com/u/18260178?v=4",

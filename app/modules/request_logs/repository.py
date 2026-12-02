@@ -1677,7 +1677,7 @@ class RequestLogsRepository:
             model_source_ids=[value for value in source_ids if value],
         )
 
-    def _subscription_pool_probe(self, conditions: list[ColumnElement[bool]]) -> Select[tuple[int]]:
+    def _subscription_pool_probe(self, conditions: list[ColumnElement[bool]]) -> Select[int]:
         """One visible row with no model source, or none.
 
         Once ANALYZE has run, SQLite can plan the combined predicate as a scan

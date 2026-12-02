@@ -2382,6 +2382,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 terminal_transport_loss = message.kind == "close" or (
                     message.kind == "error" and message.transport_ended
                 )
+                failure_code = message.error_code or "stream_incomplete"
                 # Socket loss permits one fresh connection only before any
                 # response event or buffered output. Continuity and durable
                 # acknowledgement guards remain owned by the retry path.
@@ -2393,6 +2394,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                     and not getattr(archive_request_state, "upstream_model_output_seen", False)
                     and session.liveness_settlement_owner != "send"
                 ):
+                    if archive_request_state.replay_count > 0 and failure_code == "upstream_unavailable":
+                        failure_code = "stream_incomplete"
                     retried = await self._retry_http_bridge_precreated_request(session, zero_event_replay=True)
                 elif not terminal_transport_loss and not account_neutral and not accepted_response_pending:
                     retried = await self._retry_http_bridge_precreated_request(session)
@@ -2432,7 +2435,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     await self._fail_http_bridge_reader_and_maybe_retire(
                         session,
                         failed_account=failed_socket_account,
-                        error_code=message.error_code or "stream_incomplete",
+                        error_code=failure_code,
                         error_message=(
                             receive_error_message
                             if receive_error_message is not None

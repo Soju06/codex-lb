@@ -19036,6 +19036,7 @@ async def test_smart_single_turn_stays_http_before_history_promotes(async_client
         "classified",
         "classified_exception",
         "second_classified_exception",
+        "second_transport_exception",
         "second",
         "events",
         "anchor",
@@ -19076,14 +19077,16 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
         else:
             first = TransportDrop()
     second = _PrecreatedCloseUpstreamWebSocket(close_code=1000) if case == "second" else _FakeBridgeUpstreamWebSocket()
-    if case == "second_classified_exception":
+    if case in {"second_classified_exception", "second_transport_exception"}:
 
         class ReplacementTransportError(_FakeBridgeUpstreamWebSocket):
             async def receive(self):
                 await super().receive()
-                raise UpstreamWebSocketTransportError(
-                    "replacement keepalive expired", error_code="upstream_keepalive_timeout"
-                )
+                if case == "second_classified_exception":
+                    raise UpstreamWebSocketTransportError(
+                        "replacement keepalive expired", error_code="upstream_keepalive_timeout"
+                    )
+                raise UpstreamWebSocketTransportError("replacement connection reset", error_code="upstream_unavailable")
 
         second = ReplacementTransportError()
     fallback_account_id = await _import_account(async_client, "zero-event-fallback", "zero-event-fallback@example.com")
@@ -19212,9 +19215,12 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
             assert response.status_code == 502
             error = response.json()["error"]
         assert error["code"] == "stream_incomplete"
-        assert len(connects) == (2 if case == "second" else 1)
+        replacement_sent = case in {"second", "second_transport_exception"}
+        assert len(connects) == (2 if replacement_sent else 1)
         assert len(first.sent_text) == (2 if case == "anchor" else 1)
-        assert len(second.sent_text) == (1 if case == "second" else 0)
+        assert len(second.sent_text) == (1 if replacement_sent else 0)
+        if case == "second_transport_exception":
+            assert error["message"] == "replacement connection reset"
     assert all(account_id not in excluded for excluded in exclusions)
 
 

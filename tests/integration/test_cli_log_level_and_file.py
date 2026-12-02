@@ -110,7 +110,7 @@ def test_debug_level_and_log_file_capture_app_and_access_logs(tmp_path: Path) ->
     # Library loggers stay at INFO; only codex-lb and uvicorn go to DEBUG. Match the
     # logger-name column, not any text: a shutdown traceback can name aiosqlite.py.
     assert not re.search(r"^\S+ DEBUG:\s+aiosqlite\b", file_text, re.MULTILINE)
-    assert "Application startup complete" in file_text
+    assert file_text.count("Application startup complete") == 1
     assert f"Logging configured level=debug file={log_file} rotation=50MiBx10" in file_text
     assert 'GET /health HTTP/1.1" 200' in file_text
     assert _SECRET not in file_text
@@ -156,8 +156,9 @@ def test_unwritable_log_file_fails_startup(tmp_path: Path) -> None:
         timeout=60,
     )
 
-    assert completed.returncode != 0
-    assert "not-a-directory" in completed.stderr
+    assert completed.returncode == 1
+    assert f"Unable to prepare log file {blocker / 'codex-lb.log'}" in completed.stderr
+    assert "Traceback" not in completed.stderr
 
 
 def test_metrics_server_does_not_silence_access_logs(tmp_path: Path) -> None:

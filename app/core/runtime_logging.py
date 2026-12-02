@@ -471,7 +471,11 @@ def uvicorn_log_level(level: str) -> str:
     is protocol-level tracing (WebSocket handshakes and frames), not codex-lb
     diagnostics, so it never goes below info.
     """
-    return level if logging.getLevelNamesMapping()[level.upper()] > logging.INFO else "info"
+    try:
+        numeric = logging.getLevelNamesMapping()[level.upper()]
+    except KeyError:
+        raise ValueError(f"Unknown log level: {level!r}") from None
+    return level if numeric > logging.INFO else "info"
 
 
 class FileLogFormatter(logging.Formatter):

@@ -177,6 +177,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     timeout_keep_alive = _parse_server_timeout_keep_alive(args.timeout_keep_alive)
     ws_max_size = _parse_server_ws_max_size(args.ws_max_size)
     os.environ["PORT"] = str(port)
+    try:
+        # Creates the --log-file parent directory; fail with a message, not a traceback.
+        log_config = _build_log_config(args.log_level, args.log_file)
+    except OSError as exc:
+        raise SystemExit(f"Unable to prepare log file {args.log_file}: {exc}") from None
 
     _run_server(
         "app.main:app",
@@ -188,7 +193,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         ws_max_size=ws_max_size,
         proxy_headers=False,
         log_level=_uvicorn_log_level(args.log_level),
-        log_config=_build_log_config(args.log_level, args.log_file),
+        log_config=log_config,
         log_file=args.log_file,
         app_log_level=args.log_level,
     )

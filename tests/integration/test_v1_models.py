@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from hashlib import sha256
 
 import pytest
 
@@ -12,6 +13,7 @@ from app.modules.proxy import api as proxy_api
 pytestmark = pytest.mark.integration
 
 BOOTSTRAP_MODEL_SLUGS = {
+    "gpt-6-astra",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
@@ -42,6 +44,7 @@ EXPECTED_CORE_MODEL_PLANS = {
 }
 
 EXPECTED_BOOTSTRAP_MINIMAL_CLIENT_VERSIONS = {
+    "gpt-6-astra": "0.153.0",
     "gpt-5.6-sol": "0.144.0",
     "gpt-5.6-terra": "0.144.0",
     "gpt-5.6-luna": "0.144.0",
@@ -265,6 +268,12 @@ async def test_v1_models_uses_bootstrap_models_when_registry_not_populated(async
     # stay on ``context_window`` so OpenAI-compatible clients keep packing to
     # the 272k default instead of the 872k ``max_context_window`` ceiling.
     entries = {item["id"]: item for item in payload["data"]}
+    astra = entries["gpt-6-astra"]
+    assert astra["metadata"]["context_window"] == 272_000
+    assert astra["metadata"]["input_context_window"] == 272_000
+    assert astra["capabilities"]["context_length"] == 272_000
+    assert astra["context_length"] == 272_000
+    assert astra["contextLength"] == 272_000
     for slug in ("gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"):
         entry = entries[slug]
         assert entry["metadata"]["context_window"] == 272_000
@@ -290,6 +299,33 @@ async def test_backend_codex_models_uses_bootstrap_upstream_metadata(async_clien
         assert isinstance(entries[slug]["experimental_supported_tools"], list)
         assert entries[slug]["truncation_policy"]["mode"] in {"bytes", "tokens"}
         assert isinstance(entries[slug]["truncation_policy"]["limit"], int)
+
+    astra = entries["gpt-6-astra"]
+    assert astra["display_name"] == "GPT-6-Astra"
+    assert sha256(astra["base_instructions"].encode()).hexdigest() == (
+        "35bd51b5f577cb7b24cd5f4629e49e37cb724ab57754ce6f8f202001635bab8a"
+    )
+    assert astra["context_window"] == 272_000
+    assert astra["max_context_window"] == 872_000
+    assert astra["default_reasoning_level"] == "low"
+    assert {level["effort"] for level in astra["supported_reasoning_levels"]} == {
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+    }
+    assert astra["prefer_websockets"] is True
+    assert astra["tool_mode"] == "code_mode_only"
+    assert astra["multi_agent_version"] == "v2"
+    assert astra["use_responses_lite"] is True
+    assert astra["supports_reasoning_effort_updates"] is True
+    assert astra["supports_experimental_context"] is False
+    assert {"promax", "ent26"} <= set(astra["available_in_plans"])
+    assert astra["default_service_tier"] is None
+    assert astra["service_tiers"] == [{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"}]
+    assert astra["additional_speed_tiers"] == ["fast"]
 
     sol = entries["gpt-5.6-sol"]
     assert sol["display_name"] == "GPT-5.6-Sol"
@@ -637,6 +673,59 @@ async def test_backend_codex_models_defaults_source_model_context_window(async_c
     assert source_entry["use_responses_lite"] is False
     assert source_entry["experimental_supported_tools"] == []
     assert source_entry["prefer_websockets"] is False
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/backend-api/codex/models",
+        "/v1/models?client_version=0.156.1",
+    ],
+)
+@pytest.mark.parametrize(
+    ("instructions_metadata", "expected"),
+    [
+        pytest.param(
+            {"base_instructions": "Follow the source coding policy.\n  Keep 日本語 comments.\n"},
+            "Follow the source coding policy.\n  Keep 日本語 comments.\n",
+            id="string",
+        ),
+        pytest.param({"base_instructions": ""}, "", id="empty"),
+        pytest.param({}, "", id="missing"),
+        pytest.param({"base_instructions": None}, "", id="null"),
+        pytest.param({"base_instructions": {"text": "instructions"}}, "", id="non-string"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_codex_catalog_preserves_source_base_instructions(
+    async_client,
+    path: str,
+    instructions_metadata: dict[str, JsonValue],
+    expected: str,
+):
+    model = "external-source-instructions"
+    metadata: dict[str, JsonValue] = {
+        "tool_mode": "code_mode_only",
+        "multi_agent_version": "v2",
+        "use_responses_lite": False,
+        "experimental_supported_tools": ["custom"],
+        **instructions_metadata,
+    }
+    await _create_model_source(
+        async_client,
+        name="codex-source-instructions",
+        model=model,
+        supports_responses=True,
+        raw_metadata_json=json.dumps(metadata),
+    )
+
+    response = await async_client.get(path)
+
+    assert response.status_code == 200
+    entry = next(item for item in response.json()["models"] if item["slug"] == model)
+    assert entry["base_instructions"] == expected
+    for key in ("tool_mode", "multi_agent_version", "use_responses_lite", "experimental_supported_tools"):
+        assert entry[key] == metadata[key]
 
 
 @pytest.mark.parametrize(
@@ -1569,6 +1658,9 @@ def _raw_with_max_context_window(max_context_window: int) -> dict[str, JsonValue
 async def test_v1_models_reports_backend_context_window(async_client):
     registry = get_model_registry()
     models = [
+        _make_upstream_model("gpt-6-astra", raw=_raw_with_max_context_window(872_000)),
+        _make_upstream_model("gpt-6-sol", raw=_raw_with_max_context_window(872_000)),
+        _make_upstream_model("gpt-6-luna", raw=_raw_with_max_context_window(872_000)),
         _make_upstream_model("gpt-5.4", raw=_raw_with_max_context_window(1_000_000)),
         _make_upstream_model("gpt-5.5", raw=_raw_with_max_context_window(272_000)),
         _make_upstream_model("gpt-5.4-mini", raw=_raw_with_max_context_window(272_000)),
@@ -1580,7 +1672,15 @@ async def test_v1_models_reports_backend_context_window(async_client):
     assert resp_v1.status_code == 200
     metadata_by_id = {item["id"]: item["metadata"] for item in resp_v1.json()["data"]}
 
-    for slug in ("gpt-5.4", "gpt-5.5", "gpt-5.4-mini", "gpt-5.3-codex"):
+    for slug in (
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-5.4",
+        "gpt-5.5",
+        "gpt-5.4-mini",
+        "gpt-5.3-codex",
+    ):
         metadata = metadata_by_id[slug]
         assert metadata["context_window"] == 272_000
         assert metadata["input_context_window"] == 272_000
@@ -1608,6 +1708,23 @@ async def test_v1_models_reports_backend_context_window(async_client):
     assert codex_by_slug["gpt-5.4"]["max_context_window"] == 1_000_000
     assert codex_by_slug["gpt-5.5"]["context_window"] == 272_000
     assert codex_by_slug["gpt-5.5"]["max_context_window"] == 272_000
+
+
+@pytest.mark.asyncio
+async def test_v1_models_prefers_raw_max_output_tokens_over_slug_fallback(async_client):
+    registry = get_model_registry()
+    raw = _raw_with_max_context_window(872_000)
+    raw["max_output_tokens"] = 96_000
+    models = [_make_upstream_model("gpt-6-sol", raw=raw)]
+    await registry.update({"pro": models})
+
+    resp = await async_client.get("/v1/models")
+    assert resp.status_code == 200
+    entry = next(item for item in resp.json()["data"] if item["id"] == "gpt-6-sol")
+    assert entry["metadata"]["max_output_tokens"] == 96_000
+    assert entry["capabilities"]["max_output_tokens"] == 96_000
+    assert entry["maxOutputTokens"] == 96_000
+    assert entry["max_output_tokens"] == 96_000
 
 
 @pytest.mark.asyncio

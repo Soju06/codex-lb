@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import sys
 from dataclasses import replace
 from typing import Any, AsyncGenerator, AsyncIterator, Mapping, cast
@@ -147,7 +148,11 @@ def _response_failed_event_from_upstream_error(
     """Build a terminal event without dropping the upstream reset timestamp."""
     message = str(error.get("message") or "Upstream error")
     resets_at = error.get("resets_at")
-    if isinstance(resets_at, bool) or not isinstance(resets_at, int | float):
+    if (
+        isinstance(resets_at, bool)
+        or not isinstance(resets_at, int | float)
+        or (isinstance(resets_at, float) and not math.isfinite(resets_at))
+    ):
         resets_at = None
     return response_failed_event(
         code,

@@ -15740,6 +15740,21 @@ def test_response_failed_event_from_upstream_error_preserves_reset_metadata():
     }
 
 
+@pytest.mark.parametrize("resets_at", [float("inf"), float("-inf"), float("nan")])
+def test_response_failed_event_from_upstream_error_omits_nonfinite_reset_metadata(resets_at):
+    event = streaming_retry_module._response_failed_event_from_upstream_error(
+        "rate_limit_exceeded",
+        {"message": "quota exhausted", "resets_at": resets_at},
+        response_id="resp-rate-limit",
+    )
+
+    assert event["response"]["error"] == {
+        "message": "quota exhausted",
+        "type": "server_error",
+        "code": "rate_limit_exceeded",
+    }
+
+
 @pytest.mark.asyncio
 async def test_stream_post_refresh_transient_terminal_preserves_reset_metadata(monkeypatch):
     """The post-refresh transient terminal must keep the upstream reset timestamp.

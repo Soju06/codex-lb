@@ -44,6 +44,7 @@ from app.core.clients.codex import CodexTransportError
 from app.core.clients.proxy import ProxyResponseError, is_confirmed_pre_dispatch_transport_error
 from app.core.clients.proxy_websocket import (
     UPSTREAM_WEBSOCKET_TRANSPORT_FAILURE_DETAIL,
+    UpstreamWebSocket,
     connect_responses_websocket,
 )
 from app.core.config.settings import Settings as AppSettings
@@ -52,7 +53,8 @@ from app.core.errors import openai_error
 from app.core.upstream_proxy import ResolvedProxyEndpoint, ResolvedUpstreamRoute
 from app.db.models import Account, HttpBridgeSessionState
 from app.modules.proxy import service as proxy_service
-from app.modules.proxy._service.websocket.mixin import _WebSocketMixin
+from app.modules.proxy._service.support import _WebSocketRequestState
+from app.modules.proxy._service.websocket.mixin import _WebSocketConnectProgress, _WebSocketMixin
 
 pytestmark = pytest.mark.unit
 
@@ -240,12 +242,19 @@ async def test_budget_exhaustion_during_websocket_open_arms_marker() -> None:
     # budgeted opener itself must arm the handshake-denial marker.
     class _StalledOpenHarness(ws_mixin._WebSocketMixin):
         async def _open_upstream_websocket(
-            self, account: Any, headers: Any, *, request_state: Any = None, connect_progress: Any = None
-        ) -> Any:
-            del account, headers, request_state
+            self,
+            account: Account,
+            headers: dict[str, str],
+            *,
+            request_state: _WebSocketRequestState | None = None,
+            connect_progress: _WebSocketConnectProgress | None = None,
+            max_message_bytes: int | None = None,
+        ) -> UpstreamWebSocket:
+            del account, headers, request_state, max_message_bytes
             if connect_progress is not None:
                 connect_progress.direct_upstream_connect_started = True
             await asyncio.sleep(5.0)
+            raise AssertionError("WebSocket open should time out")
 
     harness = _StalledOpenHarness()
 
@@ -268,9 +277,15 @@ async def test_process_network_recovery_exhaustion_during_open_arms_marker(
     # the marker like the stalled-open branch.
     class _ConnectFailingOpenHarness(ws_mixin._WebSocketMixin):
         async def _open_upstream_websocket(
-            self, account: Any, headers: Any, *, request_state: Any = None, connect_progress: Any = None
-        ) -> Any:
-            del account, headers, request_state
+            self,
+            account: Account,
+            headers: dict[str, str],
+            *,
+            request_state: _WebSocketRequestState | None = None,
+            connect_progress: _WebSocketConnectProgress | None = None,
+            max_message_bytes: int | None = None,
+        ) -> UpstreamWebSocket:
+            del account, headers, request_state, max_message_bytes
             raise _transport_error(502, "upstream_unavailable", "Request to upstream timed out")
 
     monkeypatch.setattr(ws_mixin, "_wait_for_process_network_recovery", AsyncMock(return_value="exhausted"))
@@ -295,9 +310,15 @@ async def test_exhausted_route_resolution_failure_does_not_arm_marker(
     # evidence without connect provenance and must not deny handshakes.
     class _RouteFailingOpenHarness(ws_mixin._WebSocketMixin):
         async def _open_upstream_websocket(
-            self, account: Any, headers: Any, *, request_state: Any = None, connect_progress: Any = None
-        ) -> Any:
-            del account, headers, request_state
+            self,
+            account: Account,
+            headers: dict[str, str],
+            *,
+            request_state: _WebSocketRequestState | None = None,
+            connect_progress: _WebSocketConnectProgress | None = None,
+            max_message_bytes: int | None = None,
+        ) -> UpstreamWebSocket:
+            del account, headers, request_state, max_message_bytes
             raise _proxy_error(
                 502,
                 "upstream_proxy_unavailable",

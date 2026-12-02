@@ -31,6 +31,7 @@ from app.core.clients.proxy_websocket import connect_responses_websocket
 from app.core.config.settings import Settings
 from app.core.openai.requests import ResponsesRequest
 from app.core.upstream_proxy.types import ResolvedProxyEndpoint, ResolvedUpstreamRoute
+from app.db.models import DashboardSettings
 from app.modules.proxy._service.http_bridge import helpers as http_bridge_helpers
 from tests.unit.test_proxy_utils import (  # noqa: F401
     _make_proxy_settings,
@@ -164,7 +165,7 @@ def test_request_admission_requires_images() -> None:
 
 
 def test_runtime_config_maps_the_flag_with_default_true() -> None:
-    dashboard_settings = SimpleNamespace(
+    dashboard_settings = DashboardSettings(
         http_responses_session_bridge_prompt_cache_idle_ttl_seconds=3600,
         http_responses_session_bridge_gateway_safe_mode=False,
     )

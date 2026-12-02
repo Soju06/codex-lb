@@ -12,8 +12,10 @@ def test_redacts_messages_and_preserves_numeric_cause():
 
 
 def test_bounds_unknown_types_and_cycles():
-    error = type("SECRET_CLASS", (Exception,), {})("SECRET")
-    error.errno = "SECRET_CODE"
+    class SecretError(Exception):
+        errno = "SECRET_CODE"
+
+    error: BaseException = SecretError("SECRET")
     error.__cause__ = error
     assert exception_metadata(error) == [ExceptionMetadata(type="Other")]
     for _ in range(9):

@@ -4422,7 +4422,7 @@ class _HTTPBridgeStreamingMixin:
         self: Any,
         *args: Any,
         **kwargs: Any,
-    ) -> AsyncIterator[str]:
+    ) -> AsyncGenerator[str]:
         """Run one bridge request and release its process-level anchor pins."""
         request_id = ensure_request_id()
         inner_stream = self._stream_via_http_bridge_impl(

@@ -16,7 +16,7 @@ from collections import deque
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from typing import Any, Awaitable, Callable, cast
+from typing import Awaitable, Callable, cast
 
 import anyio
 import pytest
@@ -24,9 +24,10 @@ from fastapi import WebSocket
 
 import app.modules.proxy._service.support as transport_health
 from app.core.clients.proxy import ProxyResponseError
-from app.core.clients.proxy_websocket import UpstreamWebSocket
+from app.core.clients.proxy_websocket import UpstreamWebSocket, UpstreamWebSocketMessage
 from app.db.models import Account
 from app.modules.proxy import service as proxy_service
+from app.modules.proxy._service.support import _WebSocketRequestState
 from app.modules.proxy._service.websocket import mixin as websocket_mixin
 from tests.simulation.virtual_time import VirtualClock, VirtualScheduler
 
@@ -64,7 +65,7 @@ class _OpenHarness(websocket_mixin._WebSocketMixin):
         self,
         clock: VirtualClock,
         scheduler: VirtualScheduler,
-        opener: Callable[[], Awaitable[Any]],
+        opener: Callable[[int | None], Awaitable[UpstreamWebSocket]],
     ) -> None:
         self._clock = clock
         self._scheduler = scheduler
@@ -72,28 +73,38 @@ class _OpenHarness(websocket_mixin._WebSocketMixin):
 
     async def _open_upstream_websocket(
         self,
-        account: Any,
-        headers: Any,
+        account: Account,
+        headers: dict[str, str],
         *,
-        request_state: Any = None,
-        connect_progress: Any = None,
-    ) -> Any:
+        request_state: _WebSocketRequestState | None = None,
+        connect_progress: websocket_mixin._WebSocketConnectProgress | None = None,
+        max_message_bytes: int | None = None,
+    ) -> UpstreamWebSocket:
         del account, headers, request_state
         if connect_progress is not None:
             connect_progress.direct_upstream_connect_started = True
-        return await self._opener()
+        return await self._opener(max_message_bytes)
 
 
 class _BlockingUpstream:
     def __init__(self) -> None:
         self.receive_calls = 0
 
-    async def receive(self) -> SimpleNamespace:
+    async def receive(self) -> UpstreamWebSocketMessage:
         self.receive_calls += 1
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
 
-    async def close(self) -> None:
+    async def send_text(self, text: str) -> None:
+        raise AssertionError("Unexpected upstream text send")
+
+    async def send_bytes(self, data: bytes) -> None:
+        raise AssertionError("Unexpected upstream bytes send")
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        return None
+
+    def response_header(self, name: str) -> str | None:
         return None
 
 
@@ -118,11 +129,13 @@ async def test_upstream_websocket_open_budget_expires_on_the_virtual_scheduler()
     clock = VirtualClock()
     scheduler = VirtualScheduler(clock)
 
-    async def stalled_open() -> Any:
+    async def stalled_open(max_message_bytes: int | None) -> UpstreamWebSocket:
+        assert max_message_bytes is None
         await asyncio.Event().wait()
+        raise AssertionError("WebSocket open should time out")
 
     harness = _OpenHarness(clock, scheduler, stalled_open)
-    account = cast(Account, SimpleNamespace(id="account-virtual-open"))
+    account = Account(id="account-virtual-open")
     opener = scheduler.create_task(harness._open_upstream_websocket_with_budget(account, {}, timeout_seconds=5.0))
     try:
         await scheduler.drain()
@@ -150,15 +163,19 @@ async def test_upstream_websocket_open_budget_expires_on_the_virtual_scheduler()
 async def test_upstream_websocket_open_within_budget_disarms_the_virtual_deadline() -> None:
     clock = VirtualClock()
     scheduler = VirtualScheduler(clock)
-    upstream = object()
+    upstream = _BlockingUpstream()
+    receive_limit = 64 * 1024 * 1024
 
-    async def slow_open() -> Any:
+    async def slow_open(max_message_bytes: int | None) -> UpstreamWebSocket:
+        assert max_message_bytes == receive_limit
         await scheduler.sleep(1.0)
         return upstream
 
     harness = _OpenHarness(clock, scheduler, slow_open)
-    account = cast(Account, SimpleNamespace(id="account-virtual-open-ok"))
-    opener = scheduler.create_task(harness._open_upstream_websocket_with_budget(account, {}, timeout_seconds=5.0))
+    account = Account(id="account-virtual-open-ok")
+    opener = scheduler.create_task(
+        harness._open_upstream_websocket_with_budget(account, {}, timeout_seconds=5.0, max_message_bytes=receive_limit)
+    )
     try:
         await scheduler.drain()
         assert not opener.done()
@@ -199,7 +216,7 @@ async def test_upstream_relay_receive_deadline_and_keepalive_follow_the_virtual_
     relay = scheduler.create_task(
         service._relay_upstream_websocket_messages(
             cast(WebSocket, downstream),
-            cast(UpstreamWebSocket, upstream),
+            upstream,
             account=cast(Account, SimpleNamespace(id="account_virtual_relay")),
             account_id_value="account_virtual_relay",
             pending_requests=pending_requests,

@@ -89,7 +89,7 @@ async def test_consent_api_get_preview_and_put_persists_without_restart(
     initial = response.json()
     assert initial["state"] == "undecided"
     assert initial["source"] == "default"
-    assert initial["active"] is True
+    assert initial["active"] is False
     assert set(initial["preview"]) == {"heartbeat", "day"}
     assert initial["preview"]["heartbeat"]["metrics"]["schema_version"] == 2
     assert initial["preview"]["heartbeat"]["metrics"]["consent"] == "undecided"
@@ -103,7 +103,7 @@ async def test_consent_api_get_preview_and_put_persists_without_restart(
     assert disabled["active"] is False
     assert disabled["preview"] is None
     await asyncio.sleep(0)
-    opt_out_sender.send_opt_out.assert_awaited_once()
+    opt_out_sender.send_opt_out.assert_not_awaited()
     await async_client.post("/api/settings/telemetry/notice-ack", json={"notice_version": TELEMETRY_NOTICE_VERSION})
 
     builder = Mock(side_effect=AssertionError("decided consent must not build a preview"))
@@ -165,22 +165,22 @@ async def test_dashboard_active_to_inactive_transitions_each_send_exactly_once(
     first = await async_client.put("/api/settings/telemetry", json={"enabled": False})
     assert first.status_code == 200
     await asyncio.sleep(0)
-    assert opt_out_sender.send_opt_out.await_count == 1
+    assert opt_out_sender.send_opt_out.await_count == 0
 
     repeated = await async_client.put("/api/settings/telemetry", json={"enabled": False})
     assert repeated.status_code == 200
     await asyncio.sleep(0)
-    assert opt_out_sender.send_opt_out.await_count == 1
+    assert opt_out_sender.send_opt_out.await_count == 0
 
     enabled = await async_client.put("/api/settings/telemetry", json={"enabled": True})
     assert enabled.status_code == 200
     await asyncio.sleep(0)
-    assert opt_out_sender.send_opt_out.await_count == 1
+    assert opt_out_sender.send_opt_out.await_count == 0
 
     second = await async_client.put("/api/settings/telemetry", json={"enabled": False})
     assert second.status_code == 200
     await asyncio.sleep(0)
-    assert opt_out_sender.send_opt_out.await_count == 2
+    assert opt_out_sender.send_opt_out.await_count == 1
 
     call = opt_out_sender.send_opt_out.await_args_list[-1]
     assert call.args[0].instance_id
@@ -247,6 +247,8 @@ async def test_opt_out_background_send_does_not_block_settings_response(
         await release.wait()
 
     opt_out_sender.send_opt_out.side_effect = blocked_send
+    enabled = await async_client.put("/api/settings/telemetry", json={"enabled": True})
+    assert enabled.status_code == 200
 
     response = await async_client.put("/api/settings/telemetry", json={"enabled": False})
 
@@ -270,6 +272,8 @@ async def test_opt_out_identity_failure_is_debug_only_and_preserves_disabled_sta
 ) -> None:
     monkeypatch.delenv("CODEX_LB_TELEMETRY_ENABLED", raising=False)
     get_settings.cache_clear()
+    enabled = await async_client.put("/api/settings/telemetry", json={"enabled": True})
+    assert enabled.status_code == 200
 
     async def fail_identity(_store) -> None:
         raise RuntimeError("identity decryption failed")
@@ -306,6 +310,8 @@ async def test_unexpected_opt_out_task_failure_is_debug_only_and_does_not_change
 ) -> None:
     monkeypatch.delenv("CODEX_LB_TELEMETRY_ENABLED", raising=False)
     get_settings.cache_clear()
+    enabled = await async_client.put("/api/settings/telemetry", json={"enabled": True})
+    assert enabled.status_code == 200
     opt_out_sender.send_opt_out.side_effect = RuntimeError("unexpected sender failure")
 
     with caplog.at_level(logging.DEBUG, logger="app.modules.telemetry.api"):

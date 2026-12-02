@@ -12,7 +12,7 @@ describe("telemetry consent flow integration", () => {
   it("shows the one-time consent dialog on dashboard entry and persists the decision", async () => {
     const user = userEvent.setup({ delay: null });
     let putBody: unknown = null;
-    let consent = createTelemetryConsent({ state: "undecided", source: "default", active: true });
+    let consent = createTelemetryConsent({ state: "undecided", source: "default", active: false });
     server.use(
       http.get("/api/settings/telemetry", () => HttpResponse.json(consent)),
       http.put("/api/settings/telemetry", async ({ request }) => {
@@ -67,7 +67,7 @@ describe("telemetry consent flow integration", () => {
     expect(dialog).toHaveTextContent('"schema_version": 2');
     expect(dialog).toHaveTextContent('"utc_date": "2026-08-05"');
     expect(screen.queryByRole("button", { name: "Disable telemetry" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Keep enabled" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Enable telemetry" })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Got it" }));
 

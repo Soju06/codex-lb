@@ -2,7 +2,7 @@
 
 ### Requirement: Transmission cadence and failure isolation
 
-The service SHALL transmit one heartbeat at startup and one per 24-hour interval thereafter.
+While explicitly enabled, the service SHALL transmit one heartbeat at startup and one per 24-hour interval thereafter. An undecided installation MUST NOT send telemetry.
 On each tick, after the heartbeat, the service SHALL transmit completed-UTC-day aggregate bodies
 that have not been acknowledged, newest first, at most seven bodies per tick. The service MUST
 capture one UTC date per tick and restrict day discovery in SQL to the seven completed calendar

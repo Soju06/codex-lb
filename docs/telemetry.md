@@ -47,9 +47,9 @@ free-text errors. Exact schemas and privacy constraints live in the
 
 ## Consent and disabling
 
-Telemetry uses informed opt-out consent. With no override or saved decision, it is active and
-the dashboard presents a one-time dialog with the current payload. Enabling or disabling saves
-the decision, and the Settings toggle can change it later.
+Telemetry requires an explicit choice. The dashboard previews the current payload before
+asking for consent. Enabling or disabling saves the decision, and the Settings toggle can
+change it later. Without an environment override or saved decision, telemetry sends nothing.
 
 For a headless opt-out before the first dashboard visit, set:
 

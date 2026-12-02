@@ -49,7 +49,6 @@ import {
   createQuotaPlannerWarmupActionResponse,
   createRequestLogFilterOptions,
   createTelemetryConsent,
-  createTelemetrySnapshotEnvelope,
   createModelContextWindowOverrides,
   createTelemetryPreview,
   createUpstreamProxyAdmin,

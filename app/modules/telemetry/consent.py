@@ -56,7 +56,7 @@ def resolve_consent(telemetry_enabled: bool | None, persisted_state: str) -> Res
     if telemetry_enabled is not None:
         env_state: ConsentState = "enabled" if telemetry_enabled else "disabled"
         return ResolvedConsent(state=env_state, source="env", active=telemetry_enabled)
-    return ResolvedConsent(state="undecided", source="default", active=True)
+    return ResolvedConsent(state="undecided", source="default", active=False)
 
 
 class TelemetryConsentStore:

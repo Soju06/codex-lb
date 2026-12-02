@@ -541,25 +541,33 @@ def test_compaction_rejects_source_path_replacement_before_install(tmp_path: Pat
     assert not Path(f"{source}.compact.lock").exists()
 
 
-def test_recovery_replace_respects_active_compaction_lock(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("marker", "expected_pid"),
+    [("pid=12345\n", "recorded PID 12345"), ("held", "recorded PID unavailable")],
+)
+def test_recovery_replace_respects_compaction_lock(tmp_path: Path, monkeypatch, marker: str, expected_pid: str) -> None:
     source = tmp_path / "store.db"
     output = tmp_path / "recovered.db"
     _create_fragmented_database(source)
     lock_path = Path(f"{source}.compact.lock")
-    lock_path.write_text("held", encoding="utf-8")
+    lock_path.write_text(marker, encoding="utf-8")
 
     def reject_source_read(_source: Path):
         pytest.fail("recovery inspected source before acquiring maintenance lock")
 
     monkeypatch.setattr(recover, "check_sqlite_integrity", reject_source_read)
 
-    with pytest.raises(RuntimeError, match="compaction lock already exists"):
-        recover.recover_sqlite_db(recover.RecoveryOptions(source=source, output=output, replace=True))
+    with pytest.raises(RuntimeError, match="compaction lock already exists") as error:
+        recover.main(["--db", str(source), "--output", str(output), "--replace"])
 
+    message = str(error.value)
+    assert str(lock_path) in message
+    assert expected_pid in message
+    assert "after confirming all replicas are stopped and no SQLite maintenance is active" in message
     assert source.exists()
     assert _remaining_rows(source) == 100
     assert not output.exists()
-    assert lock_path.read_text(encoding="utf-8") == "held"
+    assert lock_path.read_text(encoding="utf-8") == marker
 
 
 def test_compaction_cleanup_failure_releases_installed_database(tmp_path: Path, monkeypatch) -> None:

@@ -52,8 +52,14 @@ If installation or its durability
 checks fail, or is interrupted, restore the original. Preserve any
 stopped-instance sidecar files under backup names rather than deleting them;
 choose the backup name only when its base and sidecar paths are all unused.
-Record the source inode before compaction and reject a path replacement before
-installing the output. Before installation, acquire the replacement inode's
+The operator must hold exclusive control of the database directory from start
+to finish. The pre-install source inode check provides best-effort detection
+of an accidental swap. With ordinary `rename(2)`, identity-preserving
+installation is not achievable because the rename cannot be conditioned on the
+expected target inode. Where available, the Linux exchange can check the
+displaced entry and restore it on a mismatch. Protection from a concurrent
+third party renaming or replacing the source entry is outside the contract.
+Before installation, acquire the replacement inode's
 exclusive SQLite lock and retain it through file and directory durability so a
 writer cannot enter between rename and success or rollback. Reject execution
 on platforms where directory-entry durability cannot be enforced.

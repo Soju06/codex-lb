@@ -96,7 +96,7 @@ class SqliteRunStateRecord:
 def sqlite_connection(path: str | Path, *, require_existing: bool = False) -> Generator[sqlite3.Connection]:
     if require_existing:
         encoded_path = urllib.parse.quote(str(path), safe="/:")
-        connection = sqlite3.connect(f"file:{encoded_path}?mode=rw&nofollow=1", uri=True)
+        connection = sqlite3.connect(f"file:{encoded_path}?mode=rw", uri=True)
     else:
         connection = sqlite3.connect(str(path))
     try:

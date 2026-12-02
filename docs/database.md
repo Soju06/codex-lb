@@ -22,7 +22,10 @@ the potential saving:
 codex-lb-db compact --dry-run
 ```
 
-To compact, stop every codex-lb replica that uses the database, then run:
+To compact, stop every codex-lb replica that uses the database and maintain
+exclusive control of the database directory until compaction finishes. Prevent
+other processes from renaming or replacing the database entry during that
+time. Then run:
 
 ```bash
 codex-lb-db compact --execute --confirm-stopped
@@ -41,19 +44,26 @@ database aside, then restore the reported backup and any preserved sidecars:
 db=/var/lib/codex-lb/store.db
 backup=/var/lib/codex-lb/store.pre-compact-YYYYMMDDTHHMMSSZ.db
 failed="${db}.failed-$(date -u +%Y%m%dT%H%M%SZ)"
+
 mv "$db" "$failed"
 for suffix in -wal -shm -journal; do
-  { [ -e "${db}${suffix}" ] || [ -L "${db}${suffix}" ]; } && mv "${db}${suffix}" "${failed}${suffix}"
+  if [ -e "${db}${suffix}" ] || [ -L "${db}${suffix}" ]; then
+    mv "${db}${suffix}" "${failed}${suffix}"
+  fi
 done
+
 mv "$backup" "$db"
 for suffix in -wal -shm -journal; do
-  { [ -e "${backup}${suffix}" ] || [ -L "${backup}${suffix}" ]; } && mv "${backup}${suffix}" "${db}${suffix}"
+  if [ -e "${backup}${suffix}" ] || [ -L "${backup}${suffix}" ]; then
+    mv "${backup}${suffix}" "${db}${suffix}"
+  fi
 done
 ```
 
-An interrupted process can leave `store.db.compact.lock`. Remove that file only
-after verifying that no compaction process is active and all application
-replicas remain stopped.
+Compaction and `python -m app.db.recover --replace` share the
+`store.db.compact.lock` marker. An interrupted operation can leave it behind.
+Use the recorded PID as a clue and verify that all replicas are stopped and no
+SQLite maintenance is active. Only then remove the marker manually and retry.
 
 Safe compaction execution is currently unavailable on Windows because the tool
 cannot provide the required directory-entry durability guarantee there.

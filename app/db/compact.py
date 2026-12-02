@@ -230,7 +230,7 @@ def _checkpoint_wal(connection: sqlite3.Connection) -> None:
 @contextmanager
 def _existing_sqlite_connection(path: Path) -> Iterator[sqlite3.Connection]:
     encoded_path = urllib.parse.quote(str(path), safe="/:")
-    connection = sqlite3.connect(f"file:{encoded_path}?mode=rw&nofollow=1", uri=True)
+    connection = sqlite3.connect(f"file:{encoded_path}?mode=rw", uri=True)
     try:
         with connection:
             yield connection
@@ -317,16 +317,12 @@ def _exchange_paths(first: Path, second: Path) -> None:
 
 
 def _install_replacement_preserving_identity(temporary: Path, source: Path, expected_identity: tuple[int, int]) -> None:
-    """Install temporary at source only if source still has expected_identity.
+    """Install the replacement while the operator controls the directory.
 
-    Validation and replacement happen as one atomic exchange on Linux: the
-    entries are swapped with RENAME_EXCHANGE, then the displaced entry (now at
-    temporary) is verified against the expected identity. On mismatch the
-    entries are swapped back so the current target is preserved, and
-    installation aborts. The caller must hold another link to the expected
-    inode (the pre-compact backup); the displaced link at temporary is
-    removed. Platforms without renameat2 keep a final verified
-    check-then-replace.
+    Where supported on Linux, exchange the entries atomically, then verify
+    the displaced entry and exchange back on a mismatch. The caller must
+    already hold a backup link to the expected inode. Elsewhere, use a
+    best-effort identity check followed by an ordinary rename.
     """
     if sys.platform == "linux":
         try:
@@ -437,12 +433,33 @@ def sqlite_maintenance_lock_path(source: Path) -> Path:
     return source.with_name(f"{source.name}.compact.lock")
 
 
+def _recorded_maintenance_pid(lock_path: Path) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(lock_path, flags)
+        try:
+            if stat.S_ISREG(os.fstat(descriptor).st_mode):
+                marker = os.read(descriptor, 32)
+                prefix, _, pid = marker.removesuffix(b"\n").partition(b"=")
+                if marker.endswith(b"\n") and prefix == b"pid" and pid.isdigit() and int(pid) > 0:
+                    return pid.decode("ascii")
+        finally:
+            os.close(descriptor)
+    except OSError:
+        pass
+    return "unavailable"
+
+
 def acquire_sqlite_maintenance_lock(source: Path) -> tuple[Path, int]:
     lock_path = sqlite_maintenance_lock_path(source)
     try:
         lock_descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError as exc:
-        raise RuntimeError(f"compaction lock already exists: {lock_path}") from exc
+        recorded_pid = _recorded_maintenance_pid(lock_path)
+        raise RuntimeError(
+            f"compaction lock already exists: {lock_path} (recorded PID {recorded_pid}). "
+            "Remove it manually only after confirming all replicas are stopped and no SQLite maintenance is active."
+        ) from exc
     try:
         os.write(lock_descriptor, f"pid={os.getpid()}\n".encode())
         os.fsync(lock_descriptor)

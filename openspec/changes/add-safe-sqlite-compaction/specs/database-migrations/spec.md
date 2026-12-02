@@ -5,75 +5,94 @@
 The owned database CLI MUST provide a dry-run compaction mode for file-backed
 SQLite that reports the source path and size, page size/count, freelist pages
 and reclaimable bytes, autovacuum mode, and conservative free-space
-requirement. Dry-run MUST NOT run `VACUUM`, create a backup or temporary
-database, checkpoint WAL, or modify the source. It MUST use an immutable
-read-only connection, reject a non-empty WAL or rollback journal with a
-non-zero hot-journal header whose committed state cannot be included without
-recovery or sidecar mutation, report the source size from the verified
-snapshot, and fail if the database or those sidecars change during inspection.
+requirement. Dry-run MUST use an immutable read-only connection and MUST NOT
+run `VACUUM`, create a backup or temporary database, checkpoint WAL, or modify
+the source.
 
 #### Scenario: Dry-run reports reclaimable storage
 
 - **GIVEN** a file-backed SQLite database with freelist pages
 - **WHEN** the operator runs compaction dry-run
-- **THEN** the CLI reports page and byte estimates
+- **THEN** the CLI reports page and byte estimates, including the source size
+  from the verified snapshot
 - **AND** the source and its sidecars remain unchanged
+
+#### Scenario: Dry-run cannot include pending sidecar state
+
+- **WHEN** inspection finds a non-empty WAL, or a rollback journal with a
+  non-zero hot-journal header whose committed state requires recovery or
+  sidecar mutation
+- **THEN** dry-run fails before reporting a plan
+
+#### Scenario: Dry-run snapshot changes
+
+- **WHEN** the database or either sidecar changes during inspection
+- **THEN** dry-run fails before reporting a plan
+
+### Requirement: SQLite compaction assumes exclusive directory control
+
+Executing compaction MUST require explicit acknowledgement that all application
+replicas are stopped. The operator MUST hold exclusive control of the database
+directory for the whole operation. Defending against concurrent third-party
+renames or replacements of the source directory entry is out of scope.
+
+#### Scenario: Operator has not confirmed the stopped service
+
+- **WHEN** the operator requests compaction execution without confirming the
+  stopped service
+- **THEN** execution is rejected
 
 ### Requirement: SQLite compaction verifies before replacement
 
-Executing compaction MUST require explicit acknowledgement that all application
-replicas are stopped. The tool MUST reject concurrent compaction, a busy WAL
-checkpoint, free disk below two checkpointed logical source-file sizes plus its fixed reserve,
-failed source or output integrity, schema identity mismatch, or an observed
+Compaction MUST reject another compaction, a busy WAL checkpoint, free disk
+below two checkpointed logical source-file sizes plus the fixed reserve,
+failed source or output integrity, a schema identity mismatch, or an observed
 external write before replacing the source.
-It MUST create and verify the compacted database in the source directory,
-enable incremental autovacuum on the output, close every non-lock-owning
-connection before replacement, preserve the original as a unique timestamped
-backup, and fsync the replacement and directory. The complete `VACUUM INTO`
+
+#### Scenario: Unsafe precondition leaves source untouched
+
+- **WHEN** a verification prerequisite fails
+- **THEN** compaction fails before source replacement
+- **AND** the source path still identifies the original database
+
+### Requirement: Compaction builds a private verified output
+
+Compaction MUST create and verify its output inside an atomically allocated
+owner-only directory in the source directory. The entire `VACUUM INTO`
 creation window MUST run under a restrictive `077` umask. The temporary copy
-MUST retain owner-write permission through all output mutations, then receive
-the source mode, uid, and gid before integrity verification and installation.
-Before the final source validation, it MUST acquire an exclusive SQLite write
-lock and hold it through sidecar handling and replacement, so a concurrent
-writer cannot commit into the validation-and-replacement window. The source
-and replacement lock-owning connections, together with lock-safe fsync
-descriptors opened before their respective locks, MAY remain open through
-their corresponding durability checks.
-When enabling incremental autovacuum, it MUST recheck free space for the
-pointer-map-expanded output before the output-only `VACUUM`, and it MUST hold
-an exclusive lock on the replacement inode through its file and directory
-durability checks.
-That auto-vacuum check MUST also validate the writable filesystem SQLite will
-use for its temporary files and combine simultaneous output and temporary-file
-allocations when they share one filesystem.
-It MUST reject replacement of the source path with a different inode while
-compaction is running, reserve a backup name only when its main and sidecar
-paths are unused, and restore the original database and sidecars if
-installation is interrupted.
-The original MUST be durably linked at the backup path before the verified
-temporary database atomically replaces the live source path, so the live path
-is never absent between two rename operations. The temporary database MUST be
-created inside an atomically allocated, owner-only directory under the source
-directory. Execution MUST reject platforms where directory-entry durability
-cannot be enforced.
+MUST remain owner-writable through all output mutations and receive the source
+mode, uid, and gid before integrity verification and installation.
 
-All maintenance locks and open descriptors MUST be released even if temporary
-cleanup or rollback raises. Replacement recovery MUST acquire the shared
-maintenance lock before integrity checking or export and hold it through
-replacement; contention MUST NOT create recovery output.
+#### Scenario: Compaction prepares the output
 
-#### Scenario: Cleanup failure releases installed database
+- **WHEN** compaction builds the output
+- **THEN** the temporary copy uses incremental autovacuum
+- **AND** before the output-only `VACUUM`, compaction rechecks free space for
+  pointer-map expansion and validates the writable filesystem SQLite uses for
+  temporary files
+- **AND** when output and temporary files share a filesystem, the check
+  combines their simultaneous allocations
 
-- **WHEN** temporary cleanup raises after a successful installation
-- **THEN** the error propagates and all maintenance handles are released
-- **AND** the installed database remains readable and writable
+### Requirement: Compaction locks both databases during installation
 
-#### Scenario: Replacement recovery fails before accessing a locked source
+Compaction MUST acquire an exclusive SQLite write lock before final source
+validation and hold it through sidecar handling and replacement. It MUST hold an
+exclusive replacement-inode lock through file and directory durability checks
+and close all other SQLite connections before replacement.
 
-- **GIVEN** compaction holds the source maintenance lock
-- **WHEN** replacement recovery starts
-- **THEN** recovery rejects the request before integrity checking or export
-- **AND** no recovery output is created
+#### Scenario: Durability checks run with the corresponding lock held
+
+- **WHEN** compaction checks source or replacement durability
+- **THEN** the lock-owning connections and lock-safe fsync descriptors opened
+  before their respective locks MAY remain open through those checks
+
+### Requirement: Compaction installs with a durable rollback backup
+
+Compaction MUST abort installation when it detects an unexpected source identity.
+It MUST reserve a unique timestamped backup only when the main and sidecar
+paths are unused. It MUST durably link the original before atomically
+replacing the live path without an absence window, fsync the replacement and
+directory, and reject platforms that cannot enforce directory-entry durability.
 
 #### Scenario: Verified compaction preserves data and rollback source
 
@@ -84,12 +103,17 @@ replacement; contention MUST NOT create recovery output.
 - **AND** the replacement uses incremental autovacuum
 - **AND** the original database remains at the reported backup path
 
-#### Scenario: Unsafe precondition leaves source untouched
+### Requirement: Compaction releases maintenance handles on failure
 
-- **WHEN** free space is insufficient, WAL checkpoint is busy, source
-  integrity fails, or another compaction holds the lock
-- **THEN** compaction fails before source replacement
-- **AND** the source path still identifies the original database
+Compaction MUST release all maintenance locks and descriptors even if temporary
+cleanup or rollback raises. It MUST restore the original database and sidecars
+if installation is interrupted.
+
+#### Scenario: Cleanup failure releases installed database
+
+- **WHEN** temporary cleanup raises after a successful installation
+- **THEN** the error propagates and all maintenance handles are released
+- **AND** the installed database remains readable and writable
 
 #### Scenario: Replacement failure restores the original
 
@@ -102,6 +126,21 @@ replacement; contention MUST NOT create recovery output.
 - **GIVEN** one or more stopped-instance sidecars were moved beside the backup
 - **WHEN** replacement is interrupted
 - **THEN** the original source and sidecars are restored before the interruption propagates
+
+### Requirement: Replacement recovery shares the maintenance lock
+
+Replacement recovery MUST acquire the shared maintenance lock before
+integrity checking or export and hold it through replacement. Contention MUST
+NOT create recovery output. A lock error MUST report the marker path and any
+recorded PID and give instructions for manual removal after confirming all
+replicas are stopped and no SQLite maintenance is active.
+
+#### Scenario: Replacement recovery fails before accessing a locked source
+
+- **GIVEN** compaction holds the source maintenance lock
+- **WHEN** replacement recovery starts
+- **THEN** recovery rejects the request before integrity checking or export
+- **AND** no recovery output is created
 
 ### Requirement: Compaction preserves stopped-instance sidecars
 

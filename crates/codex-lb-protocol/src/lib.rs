@@ -19,6 +19,7 @@ pub const CAPABILITIES: &[&str] = &[
     "websocket_responses_events_v1",
     "websocket_responses_routing_v1",
     "websocket_close_frame_provenance_v1",
+    "websocket_ipc_fragments_v1",
     "websocket_send_ack",
 ];
 
@@ -148,6 +149,7 @@ pub enum NativeEvent {
     WebsocketText {
         request_id: String,
         text: String,
+        more: bool,
     },
     WebsocketResponsesText {
         request_id: String,
@@ -160,6 +162,7 @@ pub enum NativeEvent {
     WebsocketBinary {
         request_id: String,
         data: String,
+        more: bool,
     },
     WebsocketSent {
         request_id: String,

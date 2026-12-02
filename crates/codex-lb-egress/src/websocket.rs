@@ -220,24 +220,30 @@ pub(crate) async fn execute_websocket(
                             )
                             .await?;
                         } else {
-                            emit(
-                                output,
-                                &NativeEvent::WebsocketText {
-                                    request_id: request_id.clone(),
-                                    text,
-                                },
-                            )
-                            .await?;
+                            for (chunk, more) in websocket_text_chunks(&text, IPC_TEXT_CHUNK_BYTES) {
+                                emit(
+                                    output,
+                                    &NativeEvent::WebsocketText {
+                                        request_id: request_id.clone(),
+                                        text: chunk.to_owned(),
+                                        more,
+                                    },
+                                )
+                                .await?;
+                            }
                         }
                     }
                     Some(Ok(Message::Binary(data))) => {
-                        emit(
-                            output,
-                            &NativeEvent::WebsocketBinary {
-                                request_id: request_id.clone(),
-                                data: base64::engine::general_purpose::STANDARD.encode(data),
-                            },
-                        ).await?;
+                        for (chunk, more) in websocket_binary_chunks(&data, IPC_BINARY_CHUNK_BYTES) {
+                            emit(
+                                output,
+                                &NativeEvent::WebsocketBinary {
+                                    request_id: request_id.clone(),
+                                    data: base64::engine::general_purpose::STANDARD.encode(chunk),
+                                    more,
+                                },
+                            ).await?;
+                        }
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         if let Err(error) = websocket.send(Message::Pong(payload)).await {
@@ -346,6 +352,40 @@ pub(crate) async fn connect_native_websocket(
         Some(Connector::Rustls(tls_config)),
     )
     .await
+}
+
+// Keep each line below the parent's 24 MiB reader bound, including the
+// envelope. JSON escaping can expand text sixfold; base64 expands by 4/3.
+const IPC_TEXT_CHUNK_BYTES: usize = 3 * 1024 * 1024;
+const IPC_BINARY_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+
+fn websocket_text_chunks(mut rest: &str, chunk_bytes: usize) -> impl Iterator<Item = (&str, bool)> {
+    assert!(chunk_bytes >= 4);
+    let mut finished = false;
+    std::iter::from_fn(move || {
+        if finished {
+            return None;
+        }
+        let mut cut = rest.len().min(chunk_bytes);
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let (chunk, tail) = rest.split_at(cut);
+        rest = tail;
+        finished = rest.is_empty();
+        Some((chunk, !finished))
+    })
+}
+
+fn websocket_binary_chunks(data: &[u8], chunk_bytes: usize) -> impl Iterator<Item = (&[u8], bool)> {
+    let mut chunks = data.chunks(chunk_bytes).peekable();
+    let mut empty = data.is_empty();
+    std::iter::from_fn(move || {
+        if std::mem::take(&mut empty) {
+            return Some((&[][..], false));
+        }
+        chunks.next().map(|chunk| (chunk, chunks.peek().is_some()))
+    })
 }
 
 pub(crate) fn native_websocket_config(max_message_bytes: usize) -> WebSocketConfig {
@@ -568,5 +608,30 @@ fn websocket_tls_verification_failure(failure: &NativeWebSocketFailure) -> bool 
             error_chain_has_invalid_certificate(error)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opaque_ipc_chunks_preserve_utf8_and_binary_message_boundaries() {
+        assert_eq!(
+            websocket_text_chunks("abc🙂z", 4).collect::<Vec<_>>(),
+            vec![("abc", true), ("🙂", true), ("z", false)]
+        );
+        assert_eq!(
+            websocket_text_chunks("", 4).collect::<Vec<_>>(),
+            vec![("", false)]
+        );
+        assert_eq!(
+            websocket_binary_chunks(b"abcde", 2).collect::<Vec<_>>(),
+            vec![(&b"ab"[..], true), (&b"cd"[..], true), (&b"e"[..], false)]
+        );
+        assert_eq!(
+            websocket_binary_chunks(b"", 2).collect::<Vec<_>>(),
+            vec![(&b""[..], false)]
+        );
     }
 }

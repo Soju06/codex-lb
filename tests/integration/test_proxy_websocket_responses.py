@@ -9205,6 +9205,7 @@ def test_backend_responses_websocket_native_burst_reaches_completion(app_instanc
             status=101,
             headers=(),
             events=events,
+            max_message_bytes=1024 * 1024,
         )
         sockets.append(native)
         return SimpleNamespace(id="acct_ws_proxy"), NativeUpstreamWebSocket(native)

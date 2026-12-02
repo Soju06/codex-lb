@@ -270,6 +270,8 @@ class TestClassifyUpstreamFailure:
             ("upstream_error", "Usage limit reached.", "rate_limit"),
             ("upstream_error", "The usage limit has been reached", "rate_limit"),
             ("upstream_error", "You have exceeded your usage limit.", "rate_limit"),
+            ("upstream_error", "The request failed before the usage limit has been reached.", "retryable_transient"),
+            ("upstream_error", "You have not hit your usage limit.", "retryable_transient"),
             # The envelope upstream rejects a request with, and a rejection
             # frequently quotes the request back: a phrase the client supplied
             # must not bench the account serving it. The classification stays

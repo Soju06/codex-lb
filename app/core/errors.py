@@ -128,12 +128,20 @@ SYNTHETIC_TRANSPORT_FAILURE_CODES = frozenset(
 # from the native client rendering and from the promo text appended to a
 # decline. A table built from one voice is a table that never fires.
 _USAGE_LIMIT_MESSAGE_MARKERS = (
+    "the usage limit has been reached",
     "usage limit has been reached",
     "usage limit reached",
-    "hit your usage limit",
-    "reached your usage limit",
-    "exceeded your usage limit",
+    "you ve hit your usage limit",
+    "you have hit your usage limit",
+    "you hit your usage limit",
+    "you ve reached your usage limit",
+    "you have reached your usage limit",
+    "you reached your usage limit",
+    "you ve exceeded your usage limit",
+    "you have exceeded your usage limit",
+    "you exceeded your usage limit",
 )
+_MESSAGE_SENTENCE_SEPARATOR_RE = re.compile(r"[.!?](?:\s+|$)")
 _MESSAGE_WORD_SEPARATOR_RE = re.compile(r"[^a-z0-9]+")
 
 
@@ -213,8 +221,11 @@ def is_upstream_usage_limit_message(message: str | None) -> bool:
     """
     if message is None:
         return False
-    normalized = _MESSAGE_WORD_SEPARATOR_RE.sub(" ", message.lower()).strip()
-    return any(marker in normalized for marker in _USAGE_LIMIT_MESSAGE_MARKERS)
+    for sentence in _MESSAGE_SENTENCE_SEPARATOR_RE.split(message.lower()):
+        normalized = _MESSAGE_WORD_SEPARATOR_RE.sub(" ", sentence).strip()
+        if any(normalized == marker or normalized.startswith(marker + " ") for marker in _USAGE_LIMIT_MESSAGE_MARKERS):
+            return True
+    return False
 
 
 def is_previous_response_not_found_message(message: str | None) -> bool:

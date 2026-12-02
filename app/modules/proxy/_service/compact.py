@@ -2120,12 +2120,12 @@ class _CompactMixin:
                             keep_account_in_walk = keeps_account_in_the_walk(classified)
                             if not keep_account_in_walk:
                                 excluded_account_ids.add(account.id)
-                                await record_or_defer_stream_health(
-                                    account,
-                                    _upstream_error_from_openai(error),
-                                    code,
-                                    exc.status_code,
-                                )
+                            await record_or_defer_stream_health(
+                                account,
+                                _upstream_error_from_openai(error),
+                                code,
+                                exc.status_code,
+                            )
                             transient_exhausted = True
                             break
                         await settle_compact_usage(

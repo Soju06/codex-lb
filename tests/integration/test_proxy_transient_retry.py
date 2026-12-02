@@ -1920,12 +1920,21 @@ async def test_compact_capacity_429_keeps_the_only_account_in_the_walk(async_cli
     only by rejections the 500 branch never sees, so the carve-out has to be made a second time
     here -- and without it the single candidate is spent and the compact fails outright.
     """
+    health_calls: list[str] = []
+    record_health = proxy_module.ProxyService._handle_stream_error
+
+    async def capture_health(self, account, error, code, **kwargs):
+        health_calls.append(account.chatgpt_account_id)
+        return await record_health(self, account, error, code, **kwargs)
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_stream_error", capture_health)
     status_code, seen_account_ids = await _run_compact_429_pool_walk(
         async_client, monkeypatch, "compactcap429walk", _CAPACITY_429_BODY
     )
 
     assert status_code == 200
     assert len(seen_account_ids) == 2
+    assert health_calls == [seen_account_ids[0]]
 
 
 @pytest.mark.asyncio

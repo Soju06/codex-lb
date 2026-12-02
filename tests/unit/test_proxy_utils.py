@@ -20008,7 +20008,7 @@ async def test_stream_with_retry_post_refresh_capacity_exhaustion_preserves_orig
     release_account_lease = AsyncMock()
     select_account = AsyncMock(return_value=AccountSelection(account=account, error_message=None, lease=stream_lease))
     budget_exhausted = False
-    stream_once_calls = 0
+    streamed_account_ids: list[str] = []
 
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
@@ -20033,12 +20033,11 @@ async def test_stream_with_retry_post_refresh_capacity_exhaustion_preserves_orig
         if kwargs["emit_keepalives"]:
             yield 'data: {"type":"codex.keepalive","status":"waiting_for_account_capacity"}\n\n'
 
-    async def fake_stream_once(*_args: object, **kwargs: object):
-        nonlocal stream_once_calls
-        stream_once_calls += 1
+    async def fake_stream_once(streamed_account: Account, *_args: object, **kwargs: object):
+        streamed_account_ids.append(streamed_account.id)
         settlement = cast(proxy_service._StreamSettlement, kwargs["settlement"])
         assert release_account_lease.await_count == 0
-        if stream_once_calls == 1:
+        if len(streamed_account_ids) == 1:
             raise proxy_module.ProxyResponseError(
                 401,
                 proxy_module.openai_error("invalid_api_key", "expired", error_type="invalid_request_error"),
@@ -20106,7 +20105,8 @@ async def test_stream_with_retry_post_refresh_capacity_exhaustion_preserves_orig
         assert failed["response"]["error"]["code"] == "account_response_create_cap"
 
     assert select_account.await_count == 1
-    assert stream_once_calls == 2
+    assert select_account.await_args.kwargs["preferred_account_id"] == account.id
+    assert streamed_account_ids == [account.id, account.id]
     release_account_lease.assert_awaited_once_with(stream_lease)
 
 

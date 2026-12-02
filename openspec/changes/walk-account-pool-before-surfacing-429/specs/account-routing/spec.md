@@ -4,17 +4,7 @@
 
 ### Requirement: A single account's rejection is not the pool's rejection
 
-When a pre-visible upstream failure classified `rate_limit`, `quota`, or `retryable_transient` occurs on a request that is not owner-bound, the proxy MUST exclude the rejecting account for the remainder of that request and reselect from the accounts that remain, and MUST repeat this until either a selected account serves the request or no non-excluded candidate remains. The proxy MUST NOT bound this walk by a fixed attempt count unrelated to the size of the usable pool.
-
-The walk MUST terminate. Termination MUST be guaranteed by three independent bounds: the request budget deadline that already clamps every attempt; a runaway ceiling on the number of account attempts in one request, which MUST exceed the largest pool the deployment supports so that it can never become the ordinary bound; and a monotone-progress invariant requiring every `failover_next` outcome to grow the request-scoped excluded-account set. When a `failover_next` outcome does not grow that set, the proxy MUST log a warning naming the request and MUST terminate the walk rather than reselect.
-
-The monotone-progress invariant governs failover outcomes only. An account-capacity recovery that deliberately re-admits a previously excluded account — waiting for a local cap to clear rather than rejecting the account — MUST be allowed to remove its own exclusion, MUST NOT be reported as a progress failure, and MUST remain bounded by the request budget. A walk that could re-admit an account on failover evidence would not terminate; a walk that could not re-admit on capacity evidence would lose a recovery path that exists today.
-
-The proxy MUST record account health exactly once per attempted account per request. A walk across N accounts MUST produce N health writes, not N writes per attempt.
-
-Owner-bound requests are outside this requirement: a request that cannot move to another account MUST continue to take the bounded same-account path and surface its original rejection unchanged.
-
-When a walk ends without a served response, the proxy MUST record which bound ended it — a non-retryable failure, an exhausted pool, the request deadline, the runaway ceiling, or a progress failure. Those outcomes are operationally different and MUST be distinguishable after the fact; collapsing them into one undifferentiated "surface" leaves an operator unable to tell a bad request from an exhausted fleet.
+For an unbound request, the proxy MUST walk the remaining accounts after a pre-visible rate-limit, quota, or transient failure that excludes its account. The walk MUST stop on success or when no candidate remains. Its bounds MUST be the request deadline, a runaway ceiling above the largest supported pool, and progress of the request-scoped exclusion set.
 
 #### Scenario: A usable sibling serves what one account rejected
 
@@ -43,6 +33,18 @@ When a walk ends without a served response, the proxy MUST record which bound en
 - **THEN** a warning is logged for the request
 - **AND** the walk terminates through the pool-terminal path instead of reselecting
 
+#### Scenario: Local capacity becomes available
+
+- **GIVEN** a bounded wait for a local account cap
+- **WHEN** capacity recovery removes the exclusion it created
+- **THEN** that account may be selected again within the request budget
+- **AND** the proxy does not report an exclusion-progress failure
+
+#### Scenario: Walk termination is observable
+
+- **WHEN** the walk ends without serving a response
+- **THEN** the proxy records which of non-retryable failure, pool exhaustion, request deadline, runaway ceiling, or exclusion-progress failure ended the walk
+
 #### Scenario: Owner-bound requests keep today's behaviour
 
 - **GIVEN** a request bound to account A by a required previous-response owner, a file pin, turn-state ownership, or the `single_account` routing strategy
@@ -52,11 +54,7 @@ When a walk ends without a served response, the proxy MUST record which bound en
 
 ### Requirement: A walk proves exhaustion from its own attempts
 
-When a walk has attempted every candidate the selector offered and excluded each of them on exhaustion evidence, the proxy MUST treat the pool as exhausted, whether or not the persisted-state exhaustion predicate can see it yet.
-
-The proxy MUST NOT make this conclusion depend on a background or debounced usage refresh, which cannot land before the terminal decision of the request that provoked it. It MUST NOT depend on writing a usage sample onto the transient account state either: the runtime state the health write persists carries the account's status but not that sample, so a sample written during the attempt does not survive to be read back.
-
-The walk therefore MUST carry its own per-account evidence to the terminal decision, and the terminal decision MUST accept it. The persisted-state probe remains authoritative for the case the walk cannot speak to — a request that never attempted the whole pool, because selection refused it earlier.
+When a walk attempts every candidate offered and excludes each on usage-limit or quota evidence, the proxy MUST carry and accept that evidence at termination. The decision MUST NOT depend on a later usage refresh or on transient usage samples. If the walk cannot prove exhaustion, the persisted-state probe MUST decide.
 
 #### Scenario: Every attempted account was exhausted
 
@@ -81,15 +79,7 @@ The walk therefore MUST carry its own per-account evidence to the terminal decis
 
 ### Requirement: Pool-walk termination consults the exhaustion probe
 
-When an account walk ends without a served response, the client-visible failure MUST be decided from the bound that ended the walk, and MUST NOT be the first, the last, or an arbitrary per-account rejection chosen without that decision.
-
-Two bounds answer without consulting the probe, because the pool's state is not what ended the walk: a `non_retryable` failure surfaces as itself, and an exhausted request budget yields `upstream_request_timeout` as "Streaming Responses requests use a bounded retry budget" requires. For every other bound the proxy MUST consult the pool-exhaustion probe at most once per request, using the same eligibility filtering ordinary selection applies, and MUST combine that answer with the walk's own evidence as required by "A walk proves exhaustion from its own attempts".
-
-When the probe reports pool-wide usage exhaustion, the proxy MUST render the canonical usage-limit rejection defined by "Pool usage exhaustion is reported as a usage-limit error", including `error.resets_at` when an authoritative reset timestamp is available.
-
-When neither the probe nor the walk's own evidence proves exhaustion — including the decline the probe returns for drain routing strategies — the proxy MUST return the preserved failure of the last attempted account, with its upstream status, error code, error body and retry hints unchanged.
-
-A client that receives the canonical pool rejection MUST NOT be left without retry guidance: when no authoritative reset timestamp is available for `error.resets_at`, the response MUST carry a retry hint instead.
+A non-retryable failure MUST surface unchanged. Budget exhaustion MUST yield `upstream_request_timeout`. Otherwise the proxy MUST consult the exhaustion probe at most once, with ordinary selection eligibility, and combine its result with the walk's evidence. Verified exhaustion MUST yield the canonical usage-limit response with retry guidance. Otherwise the last attempted account's failure MUST surface unchanged.
 
 #### Scenario: Every account exhausted yields the canonical pool rejection
 
@@ -97,13 +87,14 @@ A client that receives the canonical pool rejection MUST NOT be left without ret
 - **WHEN** the walk ends
 - **THEN** the probe is consulted exactly once
 - **AND** the client receives HTTP `429` with `error.code = "usage_limit_reached"` and `error.resets_at` when a reset timestamp is known
+- **AND** when no authoritative reset timestamp is known, the response carries a retry hint
 - **AND** the client does not receive the first rejecting account's verbatim upstream body
 
 #### Scenario: A transient walk-out preserves the last account failure
 
 - **GIVEN** the accounts attempted during the walk failed with `retryable_transient` failures and the probe does not report usage exhaustion
 - **WHEN** the walk ends
-- **THEN** the client receives the last attempted account's failure with its status, code and body unchanged
+- **THEN** the client receives the last attempted account's failure with its upstream status, error code, error body, and retry hints unchanged
 
 #### Scenario: Drain strategies keep today's response
 

@@ -67,4 +67,8 @@ backup inode. Failure reports retained backups without promising automatic
 rollback across files and databases. Targeted repair remains a separate command
 proposal in PR #2323.
 
-If a progress reader exits early, retag disables progress output and finishes the confirmed operation. For example, a supervisor can stop reading stderr without interrupting file writes. The CLI keeps the standard streams and reports any later failure on stdout. A successful run still prints its verified summary.
+A supervisor must keep draining the stderr progress pipe or close the read end.
+An open pipe with no reader draining it can block when its buffer fills.
+If a progress write fails, retag disables subsequent progress and finishes the
+confirmed operation. The CLI keeps the standard streams and reports any later
+failure on stdout. A successful run still prints its verified summary.

@@ -295,7 +295,7 @@ def _run_codex_sessions_retag(args: argparse.Namespace) -> None:
                 os.write(sys.stderr.fileno(), (line + "\n").encode("ascii"))
             else:
                 print(line, file=sys.stderr, flush=True)
-        except BrokenPipeError:
+        except (OSError, ValueError):
             progress_closed = True
 
     try:

@@ -172,6 +172,8 @@ def retag_codex_sessions(
             message = f"{exc}. Backup retained at {backup_path}; changes may be partial."
             if isinstance(exc, sqlite3.OperationalError):
                 raise sqlite3.OperationalError(message) from exc
+            if isinstance(exc, OSError):
+                raise OSError(message) from exc
             raise ValueError(message) from exc
         raise
     provider_counts_after = _sum_counts(counts_by_path.values())

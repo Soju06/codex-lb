@@ -242,10 +242,13 @@ def test_cli_verifies_only_planned_files_and_databases(tmp_path, monkeypatch):
     assert sum("state_6.sqlite" in query for query in grouped_queries) == 1
 
 
-def test_cli_legacy_metadata_with_large_transcript_tail(tmp_path):
+@pytest.mark.parametrize(
+    "envelope", [{}, {"timestamp": "2026-05-06T00:00:00Z"}, {"timestamp": "2026-05-06T00:00:00Z", "ordinal": 5}]
+)
+def test_cli_legacy_metadata_with_large_transcript_tail(tmp_path, envelope):
     path = tmp_path / "sessions" / "legacy.jsonl"
     path.parent.mkdir()
-    transcript = json.dumps({"type": "turn_context", "text": "x" * 100_000}).encode() + b"\n"
+    transcript = json.dumps({**envelope, "type": "turn_context", "payload": {"text": "x" * 100_000}}).encode() + b"\n"
     path.write_bytes(b'{"model_provider":"openai","id":"legacy"}\n' + transcript)
     _run(tmp_path, "--dry-run")
     _run(tmp_path, "--yes")
@@ -255,7 +258,8 @@ def test_cli_legacy_metadata_with_large_transcript_tail(tmp_path):
 
 
 @pytest.mark.parametrize("phase", ["discovery", "backup", "rewrite", "verification"])
-def test_cli_closed_progress_pipe_does_not_interrupt_retag(tmp_path, monkeypatch, capsys, phase):
+@pytest.mark.parametrize("write_error", [BrokenPipeError, OSError, ValueError])
+def test_cli_closed_progress_pipe_does_not_interrupt_retag(tmp_path, monkeypatch, capsys, phase, write_error):
     path = _session(tmp_path, "selected")
     original = path.read_bytes()
 
@@ -267,7 +271,7 @@ def test_cli_closed_progress_pipe_does_not_interrupt_retag(tmp_path, monkeypatch
                 pytest.fail("Progress was written after the reader closed")
             if text.startswith("{") and json.loads(text)["phase"] == phase:
                 self.failed = True
-                raise BrokenPipeError("progress reader closed")
+                raise write_error("progress reader closed")
             return len(text)
 
         def flush(self):
@@ -382,6 +386,22 @@ def test_closed_progress_keeps_locked_database_failure_and_backup_visible(tmp_pa
     assert "Backup retained at" in output
     assert next((tmp_path / "backups" / "provider-retag").glob("*/state_5.sqlite")).exists()
     assert "Codex session retag summary" not in output
+
+
+def test_cli_preserves_file_error_and_backup_after_failed_rewrite(tmp_path, monkeypatch):
+    from app import codex_sessions_retag
+
+    path = _session(tmp_path, "selected")
+    original = path.read_bytes()
+
+    def fail_write(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(codex_sessions_retag, "_retag_jsonl_file", fail_write)
+    with pytest.raises(SystemExit, match="Unable to read or write Codex session files: disk full.*Backup retained"):
+        _run(tmp_path, "--yes")
+    backup = next((tmp_path / "backups" / "provider-retag").glob("*/sessions/selected.jsonl"))
+    assert backup.read_bytes() == original
 
 
 def test_complete_progress_counts_only_planned_targets(tmp_path, capsys):

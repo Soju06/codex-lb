@@ -43,15 +43,23 @@ def _is_opaque_tail_prefix(raw: bytes) -> bool:
     # without loading its body or mistaking an unfinished header for a tail.
     decoder = json.JSONDecoder()
     try:
-        first_fields = prefix[1:128].decode("utf-8", errors="replace").lstrip()
-        key, end = decoder.raw_decode(first_fields)
-        rest = first_fields[end:].lstrip()
-        if key != "type" or not rest.startswith(":"):
-            return False
-        encoded_type = rest[1:].lstrip()
-        value, end = decoder.raw_decode(encoded_type)
-        suffix = encoded_type[end:].lstrip()
-        return isinstance(value, str) and value in _TRANSCRIPT_TYPES and suffix.startswith((",", "}"))
+        fields = prefix[1:128].decode("utf-8", errors="replace").lstrip()
+        envelope_keys = {"timestamp", "ordinal"}
+        while fields:
+            key, end = decoder.raw_decode(fields)
+            rest = fields[end:].lstrip()
+            if not rest.startswith(":"):
+                return False
+            value_text = rest[1:].lstrip()
+            value, end = decoder.raw_decode(value_text)
+            suffix = value_text[end:].lstrip()
+            if key == "type":
+                return isinstance(value, str) and value in _TRANSCRIPT_TYPES and suffix.startswith((",", "}"))
+            if not isinstance(key, str) or key not in envelope_keys or not suffix.startswith(","):
+                return False
+            envelope_keys.remove(key)
+            fields = suffix[1:].lstrip()
+        return False
     except ValueError:
         return False
 

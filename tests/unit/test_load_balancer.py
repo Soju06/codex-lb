@@ -2913,15 +2913,21 @@ def test_state_from_account_keeps_observed_monthly_exhaustion_without_monthly_ca
     assert state.secondary_reset_at == monthly_reset
 
 
-def test_state_from_account_ignores_legacy_primary_once_replaced_by_observed_monthly():
+@pytest.mark.parametrize(
+    ("primary_minutes", "primary_age", "expected_primary_used"),
+    [(43800, 120, None), (300, 120, None), (300, 12, 100.0)],
+)
+def test_state_from_account_uses_only_current_primary_with_observed_monthly(
+    primary_minutes, primary_age, expected_primary_used
+):
     now = 1_700_000_000.0
     account = _make_test_account(status=AccountStatus.ACTIVE, plan_type="team")
-    legacy_primary = _make_test_usage(
+    primary = _make_test_usage(
         window="primary",
         used_percent=100.0,
         reset_at=int(now + 24 * 3600),
-        recorded_at=_epoch_to_naive_utc(now - 120),
-        window_minutes=43800,
+        recorded_at=_epoch_to_naive_utc(now - primary_age),
+        window_minutes=primary_minutes,
     )
     monthly = _make_test_usage(
         window="monthly",
@@ -2932,14 +2938,13 @@ def test_state_from_account_ignores_legacy_primary_once_replaced_by_observed_mon
     )
     state = _state_from_account(
         account=account,
-        primary_entry=legacy_primary,
+        primary_entry=primary,
         secondary_entry=monthly,
         runtime=RuntimeState(),
         now=now,
     )
 
-    assert state.status == AccountStatus.ACTIVE
-    assert state.used_percent is None
+    assert state.used_percent == expected_primary_used
     assert state.secondary_used_percent == 5.0
 
 

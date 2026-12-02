@@ -230,13 +230,12 @@ def select_long_window_entry[Secondary: UsageHistory | AdditionalUsageHistory](
 def current_primary_usage[Primary: UsageHistory | AdditionalUsageHistory](
     primary: Primary | None, long_window: UsageHistory | AdditionalUsageHistory | None
 ) -> Primary | None:
-    """Ignore a legacy monthly sample after the monthly slot replaces it."""
+    """Ignore older primary usage after a monthly-only snapshot replaces it."""
     if (
         primary is not None
         and long_window is not None
         and long_window.window == "monthly"
         and long_window.used_percent is not None
-        and is_monthly_window_minutes(primary.window_minutes)
         and (long_window.recorded_at - primary.recorded_at).total_seconds() > SIBLING_FETCH_MARGIN_SECONDS
     ):
         return None

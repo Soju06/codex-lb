@@ -94,8 +94,8 @@ Poll and live ingestion MUST classify a lone 40320–46080 minute primary quota 
 - **WHEN** a paid account's current monthly observation remains exhausted
 - **THEN** background recovery does not mark the account active based only on a primary sample
 
-#### Scenario: Legacy primary slot replaced by monthly
-- **WHEN** a monthly observation supersedes an older monthly-band primary row
+#### Scenario: Older primary slot replaced by monthly
+- **WHEN** a monthly-only observation supersedes a primary row outside the same-fetch margin
 - **THEN** the older primary row no longer contributes to routing pressure
 
 #### Scenario: Ordinary and out-of-band windows

@@ -10,7 +10,7 @@ Partial text, reasoning, and tool-call chunks are not by themselves a tool-execu
 - Allow exactly one host retry only for CLB's trusted `websocket_connection_limit_reached` terminal; do not match message substrings or generic HTTP 502.
 - Require a trusted host observation proving no complete tool call was delivered or handed off for execution. Partial chunks alone do not block retry.
 - Keep CLB responsible for retiring the expired socket and opening a fresh WebSocket on the replacement request; do not restart inside an already-output ordinary Chat SSE stream.
-- Keep the existing standalone zero-event retry budget and semantics unchanged. On the single connection-limit host retry, disable any new zero-event allowance so one DSH step has at most the first HTTP request's N=1 plus one replacement HTTP physical send.
+- Keep the existing standalone zero-event retry budget and semantics unchanged. On the single connection-limit host retry, disable any new zero-event allowance. For the failure sequence without additional quota rejection or account switching, the original send plus the two recovery mechanisms adds at most two sends (three total); existing quota paths remain outside this count.
 - Add stock isolated-host tests for partial text/reasoning/tool-call recovery, complete-tool delivery races, cancellation, duplicate terminals, request isolation, and other-provider isolation.
 - After acceptance, default the DSH permit to one retry; 0 disables it. CLB behavior without the DSH permit remains unchanged.
 

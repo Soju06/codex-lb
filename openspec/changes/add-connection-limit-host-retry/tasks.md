@@ -18,7 +18,7 @@
 - [ ] 3.3 Cancellation and second same-code terminal do not dispatch again.
 - [ ] 3.4 Another request in the same session and other providers remain unaffected.
 - [ ] 3.5 CLB retires the expired socket and the replacement opens a fresh connection.
-- [ ] 3.6 Cross-test the combined path: first HTTP uses its zero-event retry, then connection-limit host retry opens one replacement HTTP with zero-event disabled; assert at most three physical sends and no fourth.
+- [ ] 3.6 Cross-test the combined path without quota rejection or account switching: first HTTP uses its zero-event retry, then connection-limit host retry opens one replacement HTTP with zero-event disabled; assert the original send plus at most two recovery sends and no fourth from these mechanisms.
 
 ## 4. Configuration and documentation
 

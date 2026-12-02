@@ -2,7 +2,7 @@
 
 ### Requirement: Streaming Chat may retry an exact connection-limit terminal once at the host attempt boundary
 
-For streaming subscription Chat on the local HTTP bridge, the DSH client MAY retry exactly once when CLB surfaces the trusted terminal code `websocket_connection_limit_reached`. The retry MUST use the host's real attempt boundary and MUST NOT concatenate a replacement upstream response into an already-output ordinary Chat SSE stream. The retry MUST be keyed to the same agent, turn, step, and signal, and MUST be independent of the standalone zero-event retry contract. The replacement HTTP request MUST disable any new zero-event allowance, bounding one DSH step to the first HTTP request's N=1 plus one replacement physical send.
+For streaming subscription Chat on the local HTTP bridge, the DSH client MAY retry exactly once when CLB surfaces the trusted terminal code `websocket_connection_limit_reached`. The retry MUST use the host's real attempt boundary and MUST NOT concatenate a replacement upstream response into an already-output ordinary Chat SSE stream. The retry MUST be keyed to the same agent, turn, step, and signal, and MUST be independent of the standalone zero-event retry contract. The replacement HTTP request MUST disable any new zero-event allowance. For the failure sequence without additional quota rejection or account switching, the original send plus the two recovery mechanisms adds at most two sends (three total); existing quota-rejection and account-switching paths remain outside this count and MUST NOT be disabled.
 
 The client MUST arm the retry only from the exact typed code. Message substrings, generic HTTP 502, local watchdog closes, no-close-frame failures, and zero-event transport failures MUST NOT qualify. Partial text, reasoning, and tool-call chunks MUST NOT by themselves block retry. A complete tool call delivered or handed off for execution MUST block retry. The complete-tool witness MUST come from a trusted host event that is proven active from the start of the attempt. A confirmed absence of that witness is eligible; an unavailable, late-attached, or missed observer is unknown and MUST fail closed. Absence of a journal entry, parseable JSON, or chunk-end alone is insufficient.
 
@@ -37,7 +37,8 @@ CLB MUST retire the expired socket and allow the replacement request to open a f
 - **GIVEN** the first HTTP request used its standalone zero-event retry
 - **WHEN** the connection-limit host retry dispatches the replacement HTTP request
 - **THEN** the replacement request has zero-event allowance 0
-- **AND** the DSH step dispatches at most three physical sends in total
+- **AND** this failure sequence dispatches the original send plus at most two recovery sends
+- **AND** existing quota-rejection and account-switching paths remain unchanged
 
 #### Scenario: One-shot permit isolation
 

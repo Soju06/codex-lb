@@ -3307,7 +3307,13 @@ async def test_v1_responses_forwards_hard_continuation_with_canonical_prompt_cac
         assert response.json()["error"]["code"] == "bridge_previous_response_not_found"
     else:
         assert response.status_code == 200, response.text
-        assert "response.completed" in response.text
+        assert any(
+            event.get("type") == "response.completed"
+            and isinstance(completed_response := event.get("response"), dict)
+            and completed_response.get("id") == "resp_forwarded_complete"
+            for block in response.text.split("\n\n")
+            if (event := proxy_module.parse_sse_data_json(block)) is not None
+        ), response.text
     assert local_rebinds == int(peer_outcome == "unreachable")
     assert len(forwarded) == 1
     assert forwarded[0].owner_instance == "instance-a"
@@ -8912,9 +8918,16 @@ async def test_v1_responses_http_bridge_reports_a_client_anchor_on_a_dead_owner_
     )
     owner_account = await _get_account(owner_account_id)
     healthy_account = await _get_account(healthy_account_id)
-    served: list[str] = []
+    selected_seed = False
+    upstreams: list[tuple[str | None, _ClosingBridgeUpstreamWebSocket]] = []
+
+    def sent_frames() -> list[tuple[str | None, dict[str, Any]]]:
+        return [
+            (account_header, json.loads(frame)) for account_header, socket in upstreams for frame in socket.sent_text
+        ]
 
     async def fake_select_account_with_budget(self, deadline, **kwargs):
+        nonlocal selected_seed
         del self, deadline
         preferred_account_id = cast(str | None, kwargs.get("preferred_account_id"))
         if preferred_account_id == owner_account.id:
@@ -8923,8 +8936,8 @@ async def test_v1_responses_http_bridge_reports_a_client_anchor_on_a_dead_owner_
                 error_message="No available accounts",
                 error_code=CONTINUITY_OWNER_UNAVAILABLE,
             )
-        account = owner_account if not served else healthy_account
-        served.append(account.id)
+        account = healthy_account if selected_seed else owner_account
+        selected_seed = True
         return AccountSelection(account=account, error_message=None, error_code=None)
 
     async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
@@ -8934,11 +8947,13 @@ async def test_v1_responses_http_bridge_reports_a_client_anchor_on_a_dead_owner_
     async def fake_connect_responses_websocket(
         headers, access_token, account_id_header, *, base_url=None, session=None
     ):
-        del headers, access_token, account_id_header, base_url, session
+        del headers, access_token, base_url, session
         # A fresh socket per connect: a shared one is already closed by the
         # time a later turn connects, and its reader failure would mask the
         # error this test is about.
-        return _ClosingBridgeUpstreamWebSocket()
+        upstream = _ClosingBridgeUpstreamWebSocket()
+        upstreams.append((account_id_header, upstream))
+        return upstream
 
     monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
     monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
@@ -8961,6 +8976,10 @@ async def test_v1_responses_http_bridge_reports_a_client_anchor_on_a_dead_owner_
         timeout=_TEST_SYNC_TIMEOUT_SECONDS,
     )
     first_anchor = next(event["response"]["id"] for event in first_events if event.get("type") == "response.created")
+    seed_frames = sent_frames()
+    ((seed_account, seed_frame),) = seed_frames
+    assert seed_account == owner_account.chatgpt_account_id
+    assert seed_frame["type"] == "response.create"
 
     deadline = time.monotonic() + _TEST_SYNC_TIMEOUT_SECONDS
     owned: list[HttpBridgeSessionRecord] = []
@@ -9016,6 +9035,7 @@ async def test_v1_responses_http_bridge_reports_a_client_anchor_on_a_dead_owner_
             )
         assert transition_response.status_code == 404, transition_response.text
         assert transition_response.json()["error"]["code"] == "bridge_previous_response_not_found"
+        assert sent_frames() == seed_frames
         return
 
     caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
@@ -9044,6 +9064,7 @@ async def test_v1_responses_http_bridge_reports_a_client_anchor_on_a_dead_owner_
     assert error["code"] == "bridge_previous_response_not_found"
     assert "no longer available" in error["message"]
     assert "resend the full conversation history" in error["message"]
+    assert sent_frames() == seed_frames
 
     assert await service.drain_persistence_tasks(timeout_seconds=10)
     async with SessionLocal() as session:
@@ -9077,6 +9098,7 @@ async def test_v1_responses_http_bridge_reports_a_client_anchor_on_a_dead_owner_
     assert after_retirement.status_code == 404, after_retirement.text
     assert after_retirement.json()["error"]["code"] == "bridge_previous_response_not_found"
     assert any("dead_anchor_owner_already_retired" in record.getMessage() for record in caplog.records)
+    assert sent_frames() == seed_frames
 
     # The owner is retired, so the client's anchor-free retry binds elsewhere.
     third = await asyncio.wait_for(
@@ -9092,8 +9114,13 @@ async def test_v1_responses_http_bridge_reports_a_client_anchor_on_a_dead_owner_
         ),
         timeout=_TEST_SYNC_TIMEOUT_SECONDS,
     )
-    assert third.status_code == 200
-    assert served[-1] == healthy_account.id
+    assert third.status_code == 200, third.text
+    frames = sent_frames()
+    assert frames[:1] == seed_frames
+    ((replacement_account, replacement_frame),) = frames[1:]
+    assert replacement_account == healthy_account.chatgpt_account_id
+    assert replacement_frame["type"] == "response.create"
+    assert "previous_response_id" not in replacement_frame
 
 
 @pytest.mark.asyncio

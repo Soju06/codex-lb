@@ -9096,7 +9096,7 @@ async def test_http_bridge_account_capacity_wait_sends_keepalive_instead_of_idle
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["transport", "reader", "reader-after-cooldown", "reader-deadline"])
+@pytest.mark.parametrize("case", ["transport", "reader", "reader-after-cooldown", "reader-deadline", "reader-1011"])
 async def test_http_bridge_idle_recovery_outcome(
     monkeypatch: pytest.MonkeyPatch,
     case: str,
@@ -9156,7 +9156,7 @@ async def test_http_bridge_idle_recovery_outcome(
         error_code="proxy_network_unavailable",
     )
     retry_precreated = AsyncMock(side_effect=retry_error)
-    if case != "transport":
+    if case not in {"transport", "reader-1011"}:
         queue = request_state.event_queue
         assert queue is not None
         request_state.fresh_upstream_request_is_retry_safe = True
@@ -9172,8 +9172,8 @@ async def test_http_bridge_idle_recovery_outcome(
                 wait_for_cooldown = False
                 return False
             # The durable wait returns after the reader has claimed the replay.
-            request_state.clean_close_retry_close_generation = 1
-            request_state.clean_close_retry_in_progress = True
+            request_state.close_replay_generation = 1
+            request_state.pending_close_replay = "clean"
             return False
 
         async def finish_reader_replay(seconds: float) -> None:
@@ -9183,27 +9183,80 @@ async def test_http_bridge_idle_recovery_outcome(
             if case == "reader-deadline":
                 clock.advance(60.0)
                 return
-            request_state.clean_close_retry_in_progress = False
-            request_state.clean_close_retry_result = True
+            request_state.pending_close_replay = None
+            request_state.close_replay_result = True
             queue.put_nowait('data: {"type":"response.completed","response":{"id":"resp-reader"}}\n\n')
             queue.put_nowait(None)
 
         retry_precreated = AsyncMock(side_effect=idle_retry_declines)
         monkeypatch.setattr(scheduler, "sleep", finish_reader_replay)
+    reader_task: asyncio.Task[bool] | None = None
+    allow_reconnect = asyncio.Event()
+    if case == "reader-1011":
+        reconnect_started = asyncio.Event()
+        real_retry = service._retry_http_bridge_precreated_request
+        request_state.operation_id = "op-idle-1011"
+        request_state.awaiting_response_created = True
+        request_state.account_response_create_lease = proxy_service.AccountLease(
+            "lease-idle-1011", session.account.id, "response_create", clock.monotonic()
+        )
+        replay_queue = request_state.event_queue
+        assert replay_queue is not None
+
+        async def lookup_operation(*, operation_id: str) -> SimpleNamespace:
+            nonlocal reader_task
+            assert operation_id == request_state.operation_id
+            if reader_task is None:
+                session.last_upstream_close_code = 1011
+                session.last_upstream_close_generation += 1
+                reader_task = asyncio.create_task(real_retry(session, zero_event_replay=True))
+                await asyncio.wait_for(reconnect_started.wait(), timeout=2)
+            return SimpleNamespace(state="submitted")
+
+        async def reconnect_reader(*args, **kwargs) -> None:
+            reconnect_started.set()
+            await allow_reconnect.wait()
+
+        async def send_replay(*args, **kwargs) -> None:
+            replay_queue.put_nowait('data: {"type":"response.completed","response":{"id":"resp-reader"}}\n\n')
+            replay_queue.put_nowait(None)
+
+        async def finish_reconnect(seconds: float) -> None:
+            assert seconds == 0.01
+            detach.assert_not_awaited()
+            assert reader_task is not None
+            allow_reconnect.set()
+            assert await reader_task
+
+        monkeypatch.setattr(service._durable_bridge, "get_operation", lookup_operation, raising=False)
+        monkeypatch.setattr(service, "_http_bridge_precreated_retry_allowed", AsyncMock(return_value=True))
+        monkeypatch.setattr(service, "_http_bridge_precreated_retry_cooldown_seconds", AsyncMock(return_value=0.0))
+        monkeypatch.setattr(service, "_reconnect_http_bridge_session", reconnect_reader)
+        monkeypatch.setattr(
+            http_bridge_request_submit_module, "_send_http_bridge_request_text_with_archive_id", send_replay
+        )
+        monkeypatch.setattr(scheduler, "sleep", finish_reconnect)
+        retry_precreated = AsyncMock(wraps=real_retry)
+
     monkeypatch.setattr(service, "_submit_http_bridge_request", fake_submit_http_bridge_request)
     monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", retry_precreated)
 
-    chunks = [
-        chunk
-        async for chunk in service._stream_http_bridge_session_events(
-            session,
-            request_state=request_state,
-            text_data="{}",
-            queue_limit=8,
-            propagate_http_errors=True,
-            downstream_turn_state=None,
-        )
-    ]
+    try:
+        chunks = [
+            chunk
+            async for chunk in service._stream_http_bridge_session_events(
+                session,
+                request_state=request_state,
+                text_data="{}",
+                queue_limit=8,
+                propagate_http_errors=True,
+                downstream_turn_state=None,
+            )
+        ]
+    finally:
+        if reader_task is not None:
+            allow_reconnect.set()
+            await reader_task
 
     if case == "reader-after-cooldown":
         assert len(chunks) == 2
@@ -9216,7 +9269,7 @@ async def test_http_bridge_idle_recovery_outcome(
     assert retry_precreated.await_count == (2 if case == "reader-after-cooldown" else 1)
     retry_precreated.assert_awaited_with(session, restart_reader=True)
     detach.assert_awaited_once_with(session, request_state=request_state)
-    if case in {"reader", "reader-after-cooldown"}:
+    if case in {"reader", "reader-after-cooldown", "reader-1011"}:
         assert payload["type"] == "response.completed"
         return
     assert payload["type"] == "response.failed"
@@ -30482,7 +30535,7 @@ async def test_retry_http_bridge_precreated_request_consumes_each_clean_close_on
     assert await service._retry_http_bridge_precreated_request(session) is True
     assert await service._retry_http_bridge_precreated_request(session) is False
     assert request_state.clean_close_replay_count == 1
-    assert request_state.clean_close_retry_close_generation == 7
+    assert request_state.close_replay_generation == 7
     assert send_text.await_count == 1
 
 
@@ -48121,8 +48174,8 @@ async def test_zero_event_replay_preserves_safety_guards(monkeypatch, blocked):
         reconnect.assert_awaited_once()
         assert session.pending_requests[0] is state
         assert not state.draining_until_terminal
-        assert state.clean_close_retry_result is False
-        assert not state.clean_close_retry_in_progress
+        assert state.close_replay_result is False
+        assert not state.pending_close_replay
     if blocked is None:
         assert state.preferred_account_id == session.account.id
         assert session.account.id not in state.excluded_account_ids

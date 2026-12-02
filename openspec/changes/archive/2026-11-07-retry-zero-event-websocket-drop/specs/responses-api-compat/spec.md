@@ -2,7 +2,7 @@
 
 ### Requirement: Terminal zero-event bridge socket loss is replayed once
 
-A pooled HTTP Responses upstream WebSocket that ends before any response event or output MUST be retired. The bridge MUST replay an eligible zero-event failure at most once on a fresh connection, preferring the original account when it is selectable and passes ordinary retry-circuit admission; a replacement failure MUST NOT authorize a third send. Classified account-neutral transport errors and closes after `response.created` MUST NOT be replayed. Active cooldown forbids resend to the failed account.
+A pooled HTTP Responses upstream WebSocket that ends before any response event or output MUST be retired. The bridge MUST replay an eligible zero-event failure at most once on a fresh connection, preferring the original account when it is selectable and passes ordinary retry-circuit admission; replacement failure MUST NOT allow a third send. Classified account-neutral transport errors and closes after `response.created` MUST NOT be replayed. Active cooldown forbids resend to the failed account.
 
 #### Scenario: Original account preferred unless unselectable
 - **GIVEN** an eligible zero-event replay whose original account is selectable and passes ordinary retry-circuit admission
@@ -18,7 +18,7 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 - **AND** the bridge MUST refuse locally ineligible requests before reading durable state, including requests that exhausted their replay budget, lack required continuity proof, require stripping a client-supplied anchor without an upstream rejection that permits it, or are detached or draining
 - **AND** before claiming or resending, the bridge MUST confirm under the pending lock that the checked request still owns the replay, no response progress or acknowledgement has arrived, and its consumer queue remains attached
 - **AND** reader progress, including buffered model output, MUST interrupt a pending speculative durable lookup without consuming an event; idle recovery MUST NOT replace a progressed reader and MUST continue draining its response
-- **AND** after the durable wait, idle recovery MUST recheck for a reader-owned replay before settling an idle timeout and allow that replay to finish within the original request deadline
+- **AND** after the durable wait, idle recovery MUST recheck for a reader-owned replay after any terminal socket loss before settling an idle timeout and allow that replay to finish within the original request deadline
 - **AND** if the request deadline or idle reader progress abandons a durable replay lookup, the bridge MUST track unfinished lookup cleanup without waiting for it before continuing the response or settling the timeout
 - **AND** before resending, the bridge MUST release any response-create lease for a different account and obtain admission for the selected account
 - **AND** continuity, cancellation, admission and request deadline guards MUST remain enforced
@@ -69,7 +69,7 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 #### Scenario: Replacement also closes
 - **WHEN** the replacement closes before any response event
 - **THEN** no third send occurs
-- **AND** a classified terminal error reaches the client unchanged
+- **AND** the original code and message of a classified terminal error reach the client unchanged, including when the adapter raises the error
 - **AND** an unclassified replacement close fails the request with `stream_incomplete`
 
 #### Scenario: Response progress blocks transport replay
@@ -112,9 +112,9 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 
 ### Requirement: HTTP bridge pre-response idle recovery preserves reader ownership
 
-Downstream-initiated recovery MUST cancel and await the old reader before closing its socket, then start exactly one replacement reader. A local replacement close MUST NOT count as an upstream clean-close failure, increment the retry circuit, or retire transferred work. The old reader's finalizer MUST keep the session live during replacement selection and connection so idle pruning cannot evict it.
+Downstream recovery MUST cancel and await the old reader before closing its socket, then start exactly one replacement reader. The local close MUST NOT count as an upstream clean-close failure, increment the retry circuit, or retire transferred work. The old reader's finalizer MUST keep the session live through replacement selection and connection.
 
-A silent pending request with a prior continuity anchor and neither a response identifier nor `response.created` latency MUST receive at most two retire thresholds of watchdog grace before being considered stale.
+A silent anchored request without a response ID or `response.created` latency MUST become stale within two retire thresholds.
 
 #### Scenario: downstream idle recovery transfers reader ownership
 

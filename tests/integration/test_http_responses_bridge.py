@@ -19035,6 +19035,7 @@ async def test_smart_single_turn_stays_http_before_history_promotes(async_client
         "transport_exception",
         "classified",
         "classified_exception",
+        "second_classified_exception",
         "second",
         "events",
         "anchor",
@@ -19075,6 +19076,16 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
         else:
             first = TransportDrop()
     second = _PrecreatedCloseUpstreamWebSocket(close_code=1000) if case == "second" else _FakeBridgeUpstreamWebSocket()
+    if case == "second_classified_exception":
+
+        class ReplacementTransportError(_FakeBridgeUpstreamWebSocket):
+            async def receive(self):
+                await super().receive()
+                raise UpstreamWebSocketTransportError(
+                    "replacement keepalive expired", error_code="upstream_keepalive_timeout"
+                )
+
+        second = ReplacementTransportError()
     fallback_account_id = await _import_account(async_client, "zero-event-fallback", "zero-event-fallback@example.com")
     fallback_account = await _get_account(fallback_account_id)
     selection_preferences: list[str | None] = []
@@ -19157,6 +19168,17 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
         else:
             assert events[-1]["type"] == "response.failed"
             assert events[-1]["response"]["error"]["code"] == "upstream_keepalive_timeout"
+    elif case == "second_classified_exception":
+        assert len(connects) == 2
+        assert len(first.sent_text) == len(second.sent_text) == 1
+        if path == "/v1/responses":
+            assert response.status_code == 502
+            error = response.json()["error"]
+        else:
+            assert events[-1]["type"] == "response.failed"
+            error = events[-1]["response"]["error"]
+        assert error["code"] == "upstream_keepalive_timeout"
+        assert error["message"] == "replacement keepalive expired"
     elif case in {"reconnect", "admission"}:
         assert len(connects) == 2
         assert len(first.sent_text) == 1

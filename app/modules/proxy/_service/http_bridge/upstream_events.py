@@ -2074,16 +2074,20 @@ class _HTTPBridgeUpstreamEventsMixin:
         clock = clock_for(self)
         runtime_settings = _service_get_settings()
         relay_upstream = session.upstream
-        receive_task: asyncio.Task[UpstreamWebSocketMessage] | None = None
+        receive_task: asyncio.Task[tuple[UpstreamWebSocketMessage, str | None]] | None = None
         wakeup_task: asyncio.Task[bool] | None = None
         reader_failure_retry_circuit_attempt_selection: _HTTPBridgeRetryCircuitAttemptSelection | None = None
 
-        async def receive_terminal_message() -> UpstreamWebSocketMessage:
+        async def receive_terminal_message() -> tuple[UpstreamWebSocketMessage, str | None]:
             try:
-                return await session.upstream.receive()
+                return await session.upstream.receive(), None
             except UpstreamWebSocketTransportError as exc:
-                return UpstreamWebSocketMessage(
-                    kind="error", error=str(exc), error_code=exc.error_code, transport_ended=True
+                error_message = str(exc)
+                return (
+                    UpstreamWebSocketMessage(
+                        kind="error", error=error_message, error_code=exc.error_code, transport_ended=True
+                    ),
+                    error_message,
                 )
 
         try:
@@ -2121,9 +2125,10 @@ class _HTTPBridgeUpstreamEventsMixin:
                     receive_task = scheduler.create_task(receive_terminal_message())
 
                 message: UpstreamWebSocketMessage | None = None
+                receive_error_message: str | None = None
                 timed_out = False
                 if receive_task.done():
-                    message = receive_task.result()
+                    message, receive_error_message = receive_task.result()
                     receive_task = None
                 elif receive_timeout is not None and receive_timeout.timeout_seconds <= 0:
                     timed_out = True
@@ -2143,7 +2148,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     if receive_task in done:
-                        message = receive_task.result()
+                        message, receive_error_message = receive_task.result()
                         receive_task = None
                     elif wakeup_task in done:
                         wakeup_task.result()
@@ -2428,7 +2433,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                         session,
                         failed_account=failed_socket_account,
                         error_code=message.error_code or "stream_incomplete",
-                        error_message=_upstream_websocket_disconnect_message(message),
+                        error_message=(
+                            receive_error_message
+                            if receive_error_message is not None
+                            else _upstream_websocket_disconnect_message(message)
+                        ),
                         upstream_close_code=message.close_code,
                         response_events_seen=response_events_seen,
                         transport_classification=(

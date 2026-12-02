@@ -4075,8 +4075,8 @@ class _HTTPBridgeRequestSubmitMixin:
             )
             clean_close_retry_for_current_close = (
                 close_classification == "clean"
-                and request_state.clean_close_retry_close_generation != close_generation
-                and not request_state.clean_close_retry_in_progress
+                and request_state.close_replay_generation != close_generation
+                and not request_state.pending_close_replay
             )
             additional_clean_close_retry = (
                 clean_close_retry_for_current_close
@@ -4161,12 +4161,13 @@ class _HTTPBridgeRequestSubmitMixin:
                 session.headers = {
                     key: value for key, value in session.headers.items() if key.lower() != "x-codex-turn-state"
                 }
-            if close_classification == "clean":
-                if not clean_close_retry_for_current_close:
-                    return False
-                request_state.clean_close_retry_in_progress = True
-                request_state.clean_close_retry_result = None
-                request_state.clean_close_retry_close_generation = close_generation
+            if close_classification == "clean" and not clean_close_retry_for_current_close:
+                return False
+            owns_close_replay = zero_event_replay or close_classification == "clean"
+            if owns_close_replay:
+                request_state.pending_close_replay = "clean" if close_classification == "clean" else "transport"
+                request_state.close_replay_result = None
+                request_state.close_replay_generation = close_generation
             if additional_clean_close_retry:
                 request_state.clean_close_replay_count += 1
         retry_jitter_seconds = (
@@ -4183,6 +4184,7 @@ class _HTTPBridgeRequestSubmitMixin:
             cache_key_family=session.key.affinity_kind,
             model_class=_extract_model_class(session.request_model) if session.request_model else None,
         )
+        replay_succeeded = False
         reconnect_reader_kwargs = {"restart_reader": True} if restart_reader else {}
         if zero_event_replay:
             reconnect_reader_kwargs["prefer_same_account"] = True
@@ -4212,7 +4214,6 @@ class _HTTPBridgeRequestSubmitMixin:
                         request_still_owned,
                         now_monotonic >= request_deadline,
                     )
-                    request_state.clean_close_retry_result = False
                     return False
             # A fresh hard-session replay may select a replacement account.
             # The admission lease is account-scoped, so release the old
@@ -4267,7 +4268,6 @@ class _HTTPBridgeRequestSubmitMixin:
                         _service_get_settings()
                     )
                 if clock.monotonic() >= stale_deadline:
-                    request_state.clean_close_retry_result = False
                     return False
             if request_state.account_response_create_lease is None:
                 current_settings = await _service_get_settings_cache().get()
@@ -4323,7 +4323,6 @@ class _HTTPBridgeRequestSubmitMixin:
                             and not request_state.draining_until_terminal
                         )
                 if not can_send:
-                    request_state.clean_close_retry_result = False
                     if enforce_capacity_retry_deadline and request_state.response_create_admission is not None:
                         request_state.response_create_admission.release()
                         request_state.response_create_admission = None
@@ -4333,16 +4332,11 @@ class _HTTPBridgeRequestSubmitMixin:
             request_text = self._http_bridge_text_with_account_installation_id(session, request_state, request_text)
             await _send_http_bridge_request_text_with_archive_id(session, request_state, request_text, clock=clock)
             session.last_used_at = clock.monotonic()
-            request_state.clean_close_retry_result = True
+            replay_succeeded = True
             return True
-        except asyncio.CancelledError:
-            request_state.clean_close_retry_result = False
-            raise
-        except UpstreamWebSocketTransportError:
-            request_state.clean_close_retry_result = False
+        except (asyncio.CancelledError, UpstreamWebSocketTransportError):
             raise
         except Exception as exc:
-            request_state.clean_close_retry_result = False
             if admitted_failures is not None:
                 admitted_failures.append(exc)
             (
@@ -4362,7 +4356,9 @@ class _HTTPBridgeRequestSubmitMixin:
                 logger.warning("HTTP bridge pre-created retry failed", exc_info=True)
             return False
         finally:
-            request_state.clean_close_retry_in_progress = False
+            if owns_close_replay:
+                request_state.close_replay_result = replay_succeeded
+                request_state.pending_close_replay = None
 
     async def _retry_http_bridge_precreated_auth_request(
         self: Any,

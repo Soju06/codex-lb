@@ -1,17 +1,12 @@
 ## MODIFIED Requirements
 
 ### Requirement: Bounded report caching
-Reports, options and diagnostic responses SHALL use shared, durable background
-snapshots keyed by normalized dates, timezone and filters. The 7/30/90-day
-presets SHALL be proactively refreshed about every five minutes for canonical
-and known viewer timezones, independently of active browser requests. Expiry or
-refresh failure SHALL retain the last good payload with freshness metadata.
-HTTP reads SHALL NOT execute historical report aggregation or median SQL.
-Custom variants MAY register bounded background interest without computing on
-the request. Browser refresh SHALL retrieve prepared data rather than rebuild it.
-Visible browser queries SHALL poll prepared results at most once a minute, or
-every two seconds while cold preparation is pending, without retrying heavy
-computation. Background tabs SHALL NOT run these polling timers.
+Reports, options and diagnostics SHALL read shared, durable snapshots keyed by
+normalized dates, timezone and filters. HTTP reads SHALL NOT run historical
+aggregation or median SQL. Custom reads MAY register bounded background
+interest. Background workers SHALL refresh the 7/30/90-day presets about every
+five minutes for canonical and known viewer timezones and retain the last
+good payload with freshness metadata after expiry or failure.
 
 #### Scenario: The operator opens each standard preset
 - **GIVEN** completed background warmup for the viewer timezone
@@ -46,6 +41,18 @@ computation. Background tabs SHALL NOT run these polling timers.
 - **AND** HTTP reads SHALL return the prior complete same-key result with failure metadata, or an explicit unavailable state when no completed result exists
 
 ## ADDED Requirements
+
+### Requirement: Browser refresh reads prepared reports
+Visible browser queries SHALL poll prepared reports at most once a minute, or
+every two seconds during cold preparation. A browser refresh SHALL retrieve
+prepared data without retrying heavy computation. Background tabs SHALL NOT
+poll report snapshots.
+
+#### Scenario: A report tab waits for a prepared snapshot
+- **WHEN** a visible report query has no prepared result
+- **THEN** it polls every two seconds while preparation is pending
+- **AND** the request does not run the report computation
+- **AND** polling stops when the tab is hidden
 
 ### Requirement: Retained observation history is disclosed
 Report snapshots SHALL expose the earliest retained request activity matching

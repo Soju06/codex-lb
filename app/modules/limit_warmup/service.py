@@ -41,7 +41,7 @@ _STAGGER_SLOT_GRACE_SECONDS = 60
 _IDLE_PRIMARY_WINDOW = "primary_idle"
 # Minimum reset_at forward jump (in seconds) to confirm a real quota window reset.
 # Upstream timestamp jitter of ~1 second must not trigger a warm-up.
-_RESET_CONFIRMED_MIN_JUMP_SECONDS = 60
+RESET_CONFIRMED_MIN_JUMP_SECONDS = 60
 # Persist the upstream value, but treat nearby values as the same reset. This
 # avoids duplicate attempts when reset_at jitters between refresh cycles.
 RESET_AT_JITTER_TOLERANCE_SECONDS = 5
@@ -779,7 +779,7 @@ def usage_reset_confirmed(*, before: UsageHistory | None, after: UsageHistory | 
     if after.used_percent >= 100.0:
         return False
     reset_at_jump = after.reset_at - before.reset_at
-    if reset_at_jump < _RESET_CONFIRMED_MIN_JUMP_SECONDS:
+    if reset_at_jump < RESET_CONFIRMED_MIN_JUMP_SECONDS:
         return False
     before_observed_at = naive_utc_to_epoch(before.recorded_at)
     observed_at = naive_utc_to_epoch(after.recorded_at)

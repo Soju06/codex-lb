@@ -1445,8 +1445,11 @@ async def test_refresh_once_cancellation_closes_read_session(monkeypatch: pytest
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("warmup_enabled,stagger_enabled", [(False, False), (True, False), (True, True)])
 async def test_refresh_slices_scope_queries_and_followups_to_selected_account(
     monkeypatch: pytest.MonkeyPatch,
+    warmup_enabled: bool,
+    stagger_enabled: bool,
 ) -> None:
     accounts = [
         _make_account("acc_a", status=AccountStatus.ACTIVE),
@@ -1466,6 +1469,7 @@ async def test_refresh_slices_scope_queries_and_followups_to_selected_account(
     }
     open_sessions = 0
     query_scopes: list[tuple[str | None, tuple[str, ...]]] = []
+    roster_reads: list[tuple[str, ...]] = []
     updater_calls: list[str] = []
     warmup_calls: list[dict[str, object]] = []
     invalidations = 0
@@ -1498,14 +1502,24 @@ async def test_refresh_slices_scope_queries_and_followups_to_selected_account(
             pass
 
         async def list_accounts(self, *, refresh_existing: bool = False) -> list[Account]:
+            roster_reads.append(tuple(account.id for account in accounts))
             return accounts
+
+        async def list_accounts_by_ids(
+            self, account_ids: list[str], *, refresh_existing: bool = False
+        ) -> list[Account]:
+            assert refresh_existing
+            roster_reads.append(tuple(account_ids))
+            return [account for account in accounts if account.id in account_ids]
 
     class _SettingsRepo:
         def __init__(self, _session: object) -> None:
             pass
 
         async def get_or_create(self) -> DashboardSettings:
-            return DashboardSettings(limit_warmup_enabled=False)
+            return DashboardSettings(
+                limit_warmup_enabled=warmup_enabled, limit_warmup_staggered_idle_enabled=stagger_enabled
+            )
 
     class _Updater:
         async def refresh_accounts(
@@ -1558,12 +1572,12 @@ async def test_refresh_slices_scope_queries_and_followups_to_selected_account(
 
     assert await scheduler._refresh_once() == 30.0
     assert updater_calls == ["acc_a"]
-    assert query_scopes == [
-        ("primary", ("acc_a",)),
-        ("secondary", ("acc_a",)),
-        ("monthly", ("acc_a",)),
-    ]
-    assert warmup_calls == []
+    selected_a_queries = [("primary", ("acc_a",)), ("secondary", ("acc_a",)), ("monthly", ("acc_a",))]
+    assert query_scopes == selected_a_queries * (2 if warmup_enabled else 1)
+    assert roster_reads == ([("acc_a", "acc_b"), ("acc_a",)] if warmup_enabled else [("acc_a", "acc_b")])
+    assert len(warmup_calls) == int(warmup_enabled)
+    if warmup_enabled:
+        assert warmup_calls[0]["stagger_accounts"] is None
     assert invalidations == 0
 
     assert await scheduler._refresh_once() == 30.0
@@ -1576,14 +1590,13 @@ async def test_refresh_slices_scope_queries_and_followups_to_selected_account(
         ("secondary", ("acc_b",)),
         ("monthly", ("acc_b",)),
     ]
-    assert len(warmup_calls) == 1
-    assert [account.id for account in cast("list[Account]", warmup_calls[0]["accounts"])] == ["acc_b"]
-    assert [account.id for account in cast("list[Account]", warmup_calls[0]["stagger_accounts"])] == [
-        "acc_a",
-        "acc_b",
-    ]
-    assert set(cast("dict[str, UsageHistory]", warmup_calls[0]["before_primary"])) == {"acc_b"}
-    assert set(cast("dict[str, UsageHistory]", warmup_calls[0]["after_primary"])) == {"acc_b"}
+    assert roster_reads[-2:] == [("acc_a", "acc_b"), ("acc_a", "acc_b") if stagger_enabled else ("acc_b",)]
+    assert len(warmup_calls) == 1 + int(warmup_enabled)
+    warmup_call = warmup_calls[-1]
+    assert [account.id for account in cast("list[Account]", warmup_call["accounts"])] == ["acc_b"]
+    assert warmup_call["stagger_accounts"] == (accounts if stagger_enabled else None)
+    assert set(cast("dict[str, UsageHistory]", warmup_call["before_primary"])) == {"acc_b"}
+    assert set(cast("dict[str, UsageHistory]", warmup_call["after_primary"])) == {"acc_b"}
     assert invalidations == 1
     assert open_sessions == 0
 

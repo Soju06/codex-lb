@@ -6,6 +6,7 @@ from app.db.models import Account, DashboardSettings, UsageHistory
 from app.modules.limit_warmup.repository import LimitWarmupRepository
 from app.modules.limit_warmup.service import (
     RESET_AT_JITTER_TOLERANCE_SECONDS,
+    RESET_CONFIRMED_MIN_JUMP_SECONDS,
     UsageResetEvidence,
     effective_warmup_usage_entry,
     selected_warmup_windows,
@@ -44,19 +45,16 @@ async def recover_current_reset_evidence(
                 account.id, claim_window, latest.reset_at, tolerance_seconds=RESET_AT_JITTER_TOLERANCE_SECONDS
             ):
                 continue
-            since = await usage_repo.first_reset_observed_at(
-                account.id, window, latest.reset_at, tolerance_seconds=RESET_AT_JITTER_TOLERANCE_SECONDS
+            candidates = await usage_repo.reset_transition_candidates(
+                latest,
+                tolerance_seconds=RESET_AT_JITTER_TOLERANCE_SECONDS,
+                minimum_reset_jump_seconds=RESET_CONFIRMED_MIN_JUMP_SECONDS,
             )
-            if since is None:
-                continue
-            history = await usage_repo.history_since(account.id, window, since, include_predecessor=True)
-            for before, after in zip(history, history[1:]):
+            for before, after in candidates:
+                # SQLite timestamps may be stored without fractional seconds.
                 if (after.recorded_at, after.id) > (latest.recorded_at, latest.id):
-                    break
-                if (
-                    after.reset_at is not None
-                    and abs(after.reset_at - latest.reset_at) <= RESET_AT_JITTER_TOLERANCE_SECONDS
-                    and usage_reset_confirmed(before=before, after=after)
-                ):
+                    continue
+                if usage_reset_confirmed(before=before, after=after):
                     evidence[account.id, window] = UsageResetEvidence(before=before, after=after)
+                    break
     return evidence

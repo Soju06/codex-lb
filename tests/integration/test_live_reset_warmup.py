@@ -17,11 +17,12 @@ from app.db.session import SessionLocal
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.limit_warmup import service as limit_warmup_service
 from app.modules.limit_warmup.repository import LimitWarmupRepository
+from app.modules.limit_warmup.reset_evidence import recover_current_reset_evidence
 from app.modules.settings.repository import SettingsRepository
 from app.modules.usage import repository as usage_repository
 from app.modules.usage import updater
 from app.modules.usage.live_ingest import LiveUsageIngestor
-from app.modules.usage.repository import AdditionalUsageRepository
+from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
 from tests.integration.live_reset_helpers import (
     prepare_live_reset,
     publish_and_wait,
@@ -94,6 +95,53 @@ async def test_live_reset_survives_freshness_skip_and_scheduler_restart(
         assert (attempt.window, attempt.reset_at, attempt.status) == (window, reset_at, prior_status or "succeeded")
     finally:
         await ingestor.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_predecessor_reset", [False, True])
+async def test_live_reset_uses_consecutive_rows_through_snapshot(
+    db_setup: bool, missing_predecessor_reset: bool
+) -> None:
+    account, _, _ = await prepare_live_reset("primary", baseline="missing")
+    now = utcnow().replace(microsecond=0)
+    prior_reset_at = int(naive_utc_to_epoch(now))
+    reset_at = prior_reset_at + 300 * 60
+
+    def sample(recorded_at: datetime, reset: int | None, used_percent: float, window: str | None) -> UsageHistory:
+        return UsageHistory(
+            account_id=account.id, recorded_at=recorded_at, window=window, used_percent=used_percent, reset_at=reset
+        )
+
+    async with SessionLocal() as session:
+        earlier = now - timedelta(seconds=1)
+        predecessor = sample(earlier, None if missing_predecessor_reset else prior_reset_at, 90, None)
+        latest = sample(now, reset_at, 10, "primary")
+        session.add_all(
+            [
+                sample(earlier, prior_reset_at, 100, "primary"),
+                predecessor,
+                latest,
+                # These rows tie on time but came in after the scheduler snapshot.
+                sample(now, prior_reset_at, 100, "primary"),
+                sample(now, reset_at, 1, "primary"),
+            ]
+        )
+        await session.flush()
+        settings = await SettingsRepository(session).get_or_create()
+        evidence = await recover_current_reset_evidence(
+            accounts=[account],
+            settings=settings,
+            primary={account.id: latest},
+            secondary={},
+            usage_repo=UsageRepository(session),
+            warmup_repo=LimitWarmupRepository(session),
+            now=now,
+        )
+        if missing_predecessor_reset:
+            assert not evidence
+        else:
+            pair = evidence[account.id, "primary"]
+            assert (pair.before.id, pair.after.id) == (predecessor.id, latest.id)
 
 
 @pytest.mark.asyncio

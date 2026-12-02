@@ -272,10 +272,20 @@ class UsageRefreshScheduler:
                         window="monthly",
                         account_ids=selected_account_ids,
                     )
-                    refreshed_accounts = await accounts_repo.list_accounts(refresh_existing=True)
-                    refreshed_selected_accounts = [
-                        account for account in refreshed_accounts if account.id == selected_account.id
-                    ]
+                    stagger_accounts = None
+                    if (
+                        usage_written
+                        and dashboard_settings.limit_warmup_enabled
+                        and dashboard_settings.limit_warmup_staggered_idle_enabled
+                    ):
+                        stagger_accounts = await accounts_repo.list_accounts(refresh_existing=True)
+                        refreshed_selected_accounts = [
+                            account for account in stagger_accounts if account.id == selected_account.id
+                        ]
+                    else:
+                        refreshed_selected_accounts = await accounts_repo.list_accounts_by_ids(
+                            selected_account_ids, refresh_existing=True
+                        )
                     resolved = await _resolve_reset_evidence(
                         accounts=refreshed_selected_accounts,
                         usage_repo=usage_repo,
@@ -322,7 +332,7 @@ class UsageRefreshScheduler:
                 )
                 await warmup_service.run_after_usage_refresh(
                     accounts=refreshed_selected_accounts,
-                    stagger_accounts=refreshed_accounts,
+                    stagger_accounts=stagger_accounts,
                     settings=dashboard_settings,
                     before_primary=before_primary,
                     before_secondary=_select_long_window_entries(

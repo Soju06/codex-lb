@@ -16,7 +16,17 @@ The proxy SHALL accept POST under `/backend-api/codex/alpha/history/v2/` for `li
 - **AND** it returns native tool results inside an authenticated context container, except the native `thread_hint` response which remains unchanged
 
 ### Requirement: Durable pool context scope
-Context endpoints MUST authenticate a valid proxy API key. Global API-key authentication MUST be enabled so Responses and context calls have the same authenticated identity. Unscoped, single-account and multi-account keys SHALL be supported. Each canonical root session UUID MUST bind to exactly one API key and one notes owner. That binding MUST persist before the first context write or observed inference dispatch and MUST NOT change after rotation, restart or concurrent requests. A different key using a bound session in a context-marked Responses request, a cache-recognized Responses request or an explicit context operation MUST receive HTTP 403 without upstream dispatch or account-health penalties. Removing access to a required account MUST fail closed.
+Context endpoints MUST authenticate a valid proxy API key. Global API-key authentication MUST be enabled so Responses and context calls have the same authenticated identity. Unscoped, single-account and multi-account keys SHALL be supported.
+
+#### Scenario: Binding a root session
+- **WHEN** the proxy first binds a canonical root session
+- **THEN** Each canonical root session UUID MUST bind to exactly one API key and one notes owner.
+- **AND** That binding MUST persist before the first context write or observed inference dispatch and MUST NOT change after rotation, restart or concurrent requests.
+
+#### Scenario: Using a different key or changing account access
+- **WHEN** authorization changes for an existing binding
+- **THEN** A different key using a bound session in a context-marked Responses request, a cache-recognized Responses request or an explicit context operation MUST receive HTTP 403 without upstream dispatch or account-health penalties.
+- **AND** Removing access to a required account MUST fail closed.
 
 #### Scenario: A pool key rotates inference
 - **GIVEN** a key with access to accounts A and B and a session whose notes owner is A
@@ -35,7 +45,14 @@ Context endpoints MUST authenticate a valid proxy API key. Global API-key authen
 - **THEN** the operation fails without replacing A or writing notes to B
 
 ### Requirement: Private context transport
-The proxy MUST NOT include context contents, private upstream error text, or credential-bearing header values in control-request diagnostics or upstream payload tracing. Native tool arguments and encrypted outputs MUST remain opaque. Context request logs SHALL contain generic operation status without payload content. Context endpoint failures SHALL use the generic OpenAI error code `context_backend_unavailable`, preserving a direct upstream HTTP failure status. Typed upstream and validation failures SHALL retain their HTTP status for both single-account and multi-account history. Unexpected transport failures SHALL return a generic HTTP 503 response. Failed history operations MUST NOT return partial results.
+The proxy MUST NOT include context contents, private upstream error text, or credential-bearing header values in control-request diagnostics or upstream payload tracing. Native tool arguments and encrypted outputs MUST remain opaque. Context request logs SHALL contain generic operation status without payload content.
+
+#### Scenario: Reporting a context backend failure
+- **WHEN** a context operation fails
+- **THEN** Context endpoint failures SHALL use the generic OpenAI error code `context_backend_unavailable`, preserving a direct upstream HTTP failure status.
+- **AND** Typed upstream and validation failures SHALL retain their HTTP status for both single-account and multi-account history.
+- **AND** Unexpected transport failures SHALL return a generic HTTP 503 response.
+- **AND** Failed history operations MUST NOT return partial results.
 
 #### Scenario: Upstream echoes sensitive content in an error
 - **WHEN** an upstream failure contains private note text
@@ -46,7 +63,24 @@ The proxy MUST NOT include context contents, private upstream error text, or cre
 - **THEN** the proxy forwards both headers without decoding or reserializing the request body
 
 ### Requirement: Durable history participation
-Authenticated Responses with `reasoning.context=all_turns` and a canonical `client_metadata.session_id` SHALL bind session/API-key ownership before HTTP, HTTP-bridge or native WebSocket dispatch. HTTP streaming SHALL record participation only after parsing an upstream event with a classified event type; startup failures, empty streams, SSE comments and unclassified frames before that event MUST NOT add a participant. Leading non-event frames MUST NOT prevent recording a later parsed event. HTTP-bridge and native WebSocket participation SHALL persist before send. A rejected attempt after these observation boundaries MAY leave an empty history participant. Native WebSocket requests MUST set their sent timestamp immediately before send, without an intervening await. Context calls MUST validate the root session UUID and current agent path and preserve child-agent query fields. History queries SHALL contact every recorded participant, or the notes owner when none exists, within the current key scope. Ownership and participant records MUST survive process restart and account/key deletion without retaining credentials or note bodies.
+Authenticated Responses with `reasoning.context=all_turns` and a canonical `client_metadata.session_id` SHALL bind session/API-key ownership before HTTP, HTTP-bridge or native WebSocket dispatch.
+
+#### Scenario: Observing an HTTP response stream
+- **WHEN** the proxy starts consuming upstream HTTP stream frames
+- **THEN** HTTP streaming SHALL record participation only after parsing an upstream event with a classified event type; startup failures, empty streams, SSE comments and unclassified frames before that event MUST NOT add a participant.
+- **AND** Leading non-event frames MUST NOT prevent recording a later parsed event.
+
+#### Scenario: Tracking dispatch over a socket
+- **WHEN** the proxy dispatches an HTTP-bridge or native WebSocket request
+- **THEN** HTTP-bridge and native WebSocket participation SHALL persist before send.
+- **AND** A rejected attempt after these observation boundaries MAY leave an empty history participant.
+- **AND** Native WebSocket requests MUST set their sent timestamp immediately before send, without an intervening await.
+
+#### Scenario: Loading session participants
+- **WHEN** the proxy resolves participants for a context operation
+- **THEN** Context calls MUST validate the root session UUID and current agent path and preserve child-agent query fields.
+- **AND** History queries SHALL contact every recorded participant, or the notes owner when none exists, within the current key scope.
+- **AND** Ownership and participant records MUST survive process restart and account/key deletion without retaining credentials or note bodies.
 
 #### Scenario: Child recovers history after rotation
 - **GIVEN** accounts A and B have participated in the same root session
@@ -63,9 +97,29 @@ Authenticated Responses with `reasoning.context=all_turns` and a canonical `clie
 - **THEN** the selected account is recorded before that event reaches the client
 
 ### Requirement: Bounded history containers
-The proxy SHALL encrypt and authenticate each context result container using its persistent encryption key and include its API-key ID, session UUID and source account IDs. It SHALL validate integrity, canonical source and target session UUIDs, the issuing API key and current account scope before unfolding native encrypted content and images into a Responses tool output. A result issued to the same key MAY be replayed in another canonical session only when the request retains `reasoning.context=all_turns`, which MUST enforce the target session ownership before dispatch. Such replay grants no authority to read or write the source session, does not copy its notes or participant bindings, and leaves subsequent context operations scoped to their explicit target session. Multi-account history SHALL include all successful partitions and model instructions to combine, deduplicate and apply the requested global order and limit. The proxy MUST NOT claim deterministic global sorting or pagination of opaque history results.
+The proxy SHALL encrypt and authenticate each context result container using its persistent encryption key and include its API-key ID, session UUID and source account IDs. It SHALL validate integrity, canonical source and target session UUIDs, the issuing API key and current account scope before unfolding native encrypted content and images into a Responses tool output.
 
-Each operation SHALL admit at most 32 history accounts and at most four concurrent upstream history calls. Context request, upstream response and decoded aggregate result sizes SHALL be limited to 2,000,000 bytes, including native `thread_hint` responses. Malformed JSON or text encoding in an upstream result that requires container wrapping SHALL return a private HTTP 502 error. Upstream operations SHALL use a 30-second deadline. Fan-out tasks MUST own separate database sessions and MUST cancel and await siblings on failure. No partial history result SHALL be returned.
+#### Scenario: Reusing a result in another canonical session
+- **WHEN** a request uses a result issued to the same API key in another session
+- **THEN** A result issued to the same key MAY be replayed in another canonical session only when the request retains `reasoning.context=all_turns`, which MUST enforce the target session ownership before dispatch.
+- **AND** Such replay grants no authority to read or write the source session, does not copy its notes or participant bindings, and leaves subsequent context operations scoped to their explicit target session.
+
+#### Scenario: Combining history partitions
+- **WHEN** the result includes history from several accounts
+- **THEN** Multi-account history SHALL include all successful partitions and model instructions to combine, deduplicate and apply the requested global order and limit.
+- **AND** The proxy MUST NOT claim deterministic global sorting or pagination of opaque history results.
+
+#### Scenario: Checking history operation limits
+- **WHEN** the proxy admits a history operation and processes its upstream results
+- **THEN** Each operation SHALL admit at most 32 history accounts and at most four concurrent upstream history calls.
+- **AND** Context request, upstream response and decoded aggregate result sizes SHALL be limited to 2,000,000 bytes, including native `thread_hint` responses.
+- **AND** Malformed JSON or text encoding in an upstream result that requires container wrapping SHALL return a private HTTP 502 error.
+
+#### Scenario: Enforcing the history deadline
+- **WHEN** the proxy runs upstream operations for the request
+- **THEN** Upstream operations SHALL use a 30-second deadline.
+- **AND** Fan-out tasks MUST own separate database sessions and MUST cancel and await siblings on failure.
+- **AND** No partial history result SHALL be returned.
 
 #### Scenario: Native thread hint exceeds the result limit
 - **WHEN** an upstream `thread_hint` response exceeds 2,000,000 bytes
@@ -108,9 +162,18 @@ The context ownership migration MUST reject unexpected pre-existing context tabl
 - **AND** it does not claim the revision
 
 ### Requirement: Context dispatch avoids work for ordinary requests
-Dispatch bookkeeping MUST consume already-parsed identity fields rather than decode the full request frame or serialize the Responses body again. A bounded process-local cache of at most 4096 sessions SHALL store only committed ownership and participation. A request without `reasoning.context=all_turns` whose session is absent from that cache MUST NOT perform context database work. Marked requests on cache misses and explicit context operations MUST verify the durable API-key binding. Cache entries MUST NOT authorize context reads or override current account scope.
+Dispatch bookkeeping MUST consume already-parsed identity fields rather than decode the full request frame or serialize the Responses body again. A bounded process-local cache of at most 4096 sessions SHALL store only committed ownership and participation. A request without `reasoning.context=all_turns` whose session is absent from that cache MUST NOT perform context database work.
 
-Repeated dispatches to a cached participant SHALL perform no context database work. Adding an HTTP participant to a cached binding SHALL perform only the participant insertion after the first classified event. The first HTTP dispatch for a previously unseen marked session SHALL retain a durable pre-dispatch ownership commit and a separate post-event participation commit, without holding a database transaction across upstream I/O.
+#### Scenario: Checking a durable binding
+- **WHEN** the proxy handles a marked request on a cache miss or an explicit context operation
+- **THEN** Marked requests on cache misses and explicit context operations MUST verify the durable API-key binding.
+- **AND** Cache entries MUST NOT authorize context reads or override current account scope.
+
+#### Scenario: Recording a participant alongside a cached or new binding
+- **WHEN** the proxy records a dispatch for a marked session
+- **THEN** Repeated dispatches to a cached participant SHALL perform no context database work.
+- **AND** Adding an HTTP participant to a cached binding SHALL perform only the participant insertion after the first classified event.
+- **AND** The first HTTP dispatch for a previously unseen marked session SHALL retain a durable pre-dispatch ownership commit and a separate post-event participation commit, without holding a database transaction across upstream I/O.
 
 #### Scenario: Ordinary and repeated requests
 - **WHEN** an unmarked uncached request or a repeated request to a cached participant is dispatched

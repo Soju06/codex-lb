@@ -292,27 +292,28 @@ class UsageRefreshScheduler:
                         before_monthly=before_monthly,
                         after_monthly=after_monthly,
                     )
-                    persisted_reset_evidence: dict[tuple[str, str], UsageResetEvidence] = {}
+                    current_secondary = _select_long_window_entries(
+                        accounts=refreshed_selected_accounts,
+                        monthly_entries=after_monthly,
+                        secondary_entries=after_secondary,
+                    )
+                    warmup_reset_evidence = {
+                        (account_id, evidence.window): UsageResetEvidence(before=evidence.before, after=evidence.after)
+                        for account_id, evidence in resolved.warmup.items()
+                    }
                     if fetch_succeeded:
-                        persisted_reset_evidence = await recover_current_reset_evidence(
-                            accounts=refreshed_selected_accounts,
-                            settings=dashboard_settings,
-                            primary=after_primary,
-                            secondary=_select_long_window_entries(
+                        warmup_reset_evidence.update(
+                            await recover_current_reset_evidence(
                                 accounts=refreshed_selected_accounts,
-                                monthly_entries=after_monthly,
-                                secondary_entries=after_secondary,
-                            ),
-                            usage_repo=usage_repo,
-                            warmup_repo=LimitWarmupRepository(session),
-                            now=usage_updater_module.utcnow(),
+                                settings=dashboard_settings,
+                                primary=after_primary,
+                                secondary=current_secondary,
+                                usage_repo=usage_repo,
+                                warmup_repo=LimitWarmupRepository(session),
+                                now=usage_updater_module.utcnow(),
+                            )
                         )
                     detach_session_objects(session)
-                warmup_before_monthly = dict(before_monthly)
-                warmup_after_monthly = dict(after_monthly)
-                for account_id, account_evidence in resolved.warmup.items():
-                    warmup_before_monthly[account_id] = account_evidence.before
-                    warmup_after_monthly[account_id] = account_evidence.after
                 if usage_written:
                     async with get_background_session() as session:
                         await reconcile_recoverable_account_statuses(
@@ -337,19 +338,15 @@ class UsageRefreshScheduler:
                     before_primary=before_primary,
                     before_secondary=_select_long_window_entries(
                         accounts=refreshed_selected_accounts,
-                        monthly_entries=warmup_before_monthly,
+                        monthly_entries=before_monthly,
                         secondary_entries=before_secondary,
                     ),
                     after_primary=after_primary,
-                    after_secondary=_select_long_window_entries(
-                        accounts=refreshed_selected_accounts,
-                        monthly_entries=warmup_after_monthly,
-                        secondary_entries=after_secondary,
-                    ),
+                    after_secondary=current_secondary,
                     previous_plan_types=previous_plan_types,
                     refresh_started_at=refresh_started_at,
                     usage_refresh_interval_seconds=self.interval_seconds,
-                    reset_evidence=persisted_reset_evidence,
+                    reset_evidence=warmup_reset_evidence,
                     usage_written=usage_written,
                 )
                 if cycle_complete:
@@ -614,8 +611,8 @@ async def _resolve_reset_evidence(
 ) -> _ResolvedResetEvidence:
     """Resolve reset transitions for warm-up and, separately, for recovery.
 
-    The in-cycle monthly pair feeds reset-confirmed warm-up for every account
-    and is unchanged. For a blocked account the persisted lookup additionally
+    The in-cycle monthly pair feeds reset-confirmed warm-up for every account.
+    For a blocked account the persisted lookup additionally
     searches each quota-window slot for a post-block transition anchored to the
     account's own ``reset_at``, so recovery works after a restart and for
     whichever window upstream actually blocked -- the paid 5h/7d primary and

@@ -724,6 +724,13 @@ def _in_cooldown(attempt: AccountLimitWarmup | None, *, cooldown_seconds: int) -
     return utcnow() - attempt.attempted_at < timedelta(seconds=cooldown_seconds)
 
 
+def has_reset_warmup_availability(entry: UsageHistory, min_available_percent: float) -> bool:
+    # The default 100 disables the optional availability floor.
+    return entry.used_percent < 100.0 and (
+        min_available_percent >= 100.0 or 100.0 - entry.used_percent >= min_available_percent
+    )
+
+
 def _build_candidate(
     *,
     account: Account,
@@ -747,15 +754,11 @@ def _build_candidate(
         primary=after_primary,
         secondary=after_secondary,
     )
-    if after is None:
-        return None
-    available_percent = 100.0 - after.used_percent
-    if min_available_percent < 100.0 and available_percent < min_available_percent:
+    if after is None or not has_reset_warmup_availability(after, min_available_percent):
         return None
     evidence = (reset_evidence or {}).get((account.id, after.window or "primary"))
     if (
         evidence is not None
-        and after.used_percent < 100.0
         and after.reset_at is not None
         and evidence.after.reset_at is not None
         and abs(after.reset_at - evidence.after.reset_at) <= RESET_AT_JITTER_TOLERANCE_SECONDS

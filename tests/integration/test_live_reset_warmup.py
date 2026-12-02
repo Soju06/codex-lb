@@ -12,7 +12,7 @@ from app.core.usage import refresh_scheduler
 from app.core.usage.live_snapshots import LiveUsageWindow
 from app.core.usage.models import UsagePayload
 from app.core.utils.time import naive_utc_to_epoch, utcnow
-from app.db.models import Account, UsageHistory
+from app.db.models import Account, AccountStatus, UsageHistory
 from app.db.session import SessionLocal
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.limit_warmup import service as limit_warmup_service
@@ -230,6 +230,118 @@ async def test_live_reset_recovery_respects_current_eligibility(
         assert "Usage refresh loop failed" not in caplog.text
     finally:
         await ingestor.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("used_percent,min_available_percent", [(100.0, 100.0), (21.0, 80.0)])
+async def test_ineligible_primary_skips_history_until_current_quota_qualifies(
+    db_setup: bool, monkeypatch: pytest.MonkeyPatch, used_percent: float, min_available_percent: float
+) -> None:
+    account, snapshot, reset_at = await prepare_live_reset("primary")
+    assert snapshot.primary is not None
+    primary = snapshot.primary
+    sends = record_warmup_sends(monkeypatch)
+    looked_up: list[int] = []
+    original_lookup = UsageRepository.reset_transition_candidates
+
+    async def capture_lookup(
+        self: UsageRepository, latest: UsageHistory, *, tolerance_seconds: int, minimum_reset_jump_seconds: int
+    ) -> list[tuple[UsageHistory, UsageHistory]]:
+        looked_up.append(latest.id)
+        return await original_lookup(
+            self, latest, tolerance_seconds=tolerance_seconds, minimum_reset_jump_seconds=minimum_reset_jump_seconds
+        )
+
+    async def fetch_usage(**kwargs: object) -> UsagePayload:
+        pytest.fail("Fresh live quota must skip polling")
+
+    monkeypatch.setattr(UsageRepository, "reset_transition_candidates", capture_lookup)
+    monkeypatch.setattr(updater, "fetch_usage", fetch_usage)
+    async with SessionLocal() as session:
+        await SettingsRepository(session).update(limit_warmup_min_available_percent=min_available_percent)
+
+    ingestor = LiveUsageIngestor(queue_size=8, write_min_interval_seconds=0)
+    ingestor.start()
+    try:
+        await publish_and_wait(ingestor, snapshot, account.id, "primary")
+        ineligible = replace(snapshot, primary=replace(primary, used_percent=used_percent))
+        await publish_and_wait(ingestor, ineligible, account.id, "primary")
+        await run_scheduler_ticks(monkeypatch)
+        assert sends == []
+        assert looked_up == []
+        async with SessionLocal() as session:
+            assert await LimitWarmupRepository(session).latest_by_account([account.id]) == {}
+
+        eligible = replace(snapshot, primary=replace(primary, used_percent=20.0))
+        await publish_and_wait(ingestor, eligible, account.id, "primary")
+        await run_scheduler_ticks(monkeypatch)
+        assert sends == [account.id]
+        assert len(looked_up) == 1
+        async with SessionLocal() as session:
+            attempt = (await LimitWarmupRepository(session).latest_by_account([account.id]))[account.id]
+            assert (attempt.window, attempt.reset_at) == ("primary", reset_at)
+    finally:
+        await ingestor.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("historical_used,current_used,send", [(21.0, 20.0, True), (0.0, 21.0, False)])
+async def test_anchored_monthly_reset_uses_current_availability(
+    db_setup: bool, monkeypatch: pytest.MonkeyPatch, historical_used: float, current_used: float, send: bool
+) -> None:
+    account, _, _ = await prepare_live_reset("monthly", baseline="missing")
+    now = utcnow().replace(microsecond=0)
+    now_epoch = int(naive_utc_to_epoch(now))
+    block_reset_at = now_epoch + 3_600
+    reset_at = now_epoch - 50 + 43_200 * 60
+    _advance_reset_clocks(monkeypatch, now)
+    sends = record_warmup_sends(monkeypatch)
+
+    class WrittenRefresh:
+        async def refresh_accounts(
+            self, accounts: list[Account], latest_usage: dict[str, UsageHistory]
+        ) -> updater.AccountRefreshResult:
+            async with SessionLocal() as session:
+                await UsageRepository(session).add_entry(
+                    account.id,
+                    current_used,
+                    window="monthly",
+                    recorded_at=now - timedelta(seconds=10),
+                    reset_at=reset_at,
+                    window_minutes=43_200,
+                )
+            return updater.AccountRefreshResult(usage_written=True)
+
+    async def no_persisted_evidence(**kwargs: object) -> dict[tuple[str, str], limit_warmup_service.UsageResetEvidence]:
+        return {}
+
+    monkeypatch.setattr(refresh_scheduler, "build_background_usage_updater", WrittenRefresh)
+    monkeypatch.setattr(refresh_scheduler, "recover_current_reset_evidence", no_persisted_evidence)
+    async with SessionLocal() as session:
+        assert await AccountsRepository(session).update_status(
+            account.id, AccountStatus.RATE_LIMITED, reset_at=block_reset_at, blocked_at=now_epoch - 120
+        )
+        await SettingsRepository(session).update(limit_warmup_min_available_percent=80.0)
+        usage_repo = UsageRepository(session)
+        for seconds_ago, deadline, used in ((90, block_reset_at, 100.0), (50, reset_at, historical_used)):
+            await usage_repo.add_entry(
+                account.id,
+                used,
+                window="monthly",
+                recorded_at=now - timedelta(seconds=seconds_ago),
+                reset_at=deadline,
+                window_minutes=43_200,
+            )
+    await run_scheduler_ticks(monkeypatch)
+    assert sends == ([account.id] if send else [])
+    async with SessionLocal() as session:
+        stored_account = await session.get(Account, account.id)
+        assert stored_account is not None and stored_account.status == AccountStatus.ACTIVE
+        attempts = await LimitWarmupRepository(session).latest_by_account([account.id])
+        if send:
+            assert (attempts[account.id].window, attempts[account.id].reset_at) == ("monthly", reset_at)
+        else:
+            assert attempts == {}
 
 
 @pytest.mark.asyncio

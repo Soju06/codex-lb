@@ -9,6 +9,7 @@ from app.modules.limit_warmup.service import (
     RESET_CONFIRMED_MIN_JUMP_SECONDS,
     UsageResetEvidence,
     effective_warmup_usage_entry,
+    has_reset_warmup_availability,
     selected_warmup_windows,
     usage_reset_confirmed,
 )
@@ -38,6 +39,8 @@ async def recover_current_reset_evidence(
                 account.id, window=selected_window, primary=primary, secondary=secondary
             )
             if latest is None or latest.reset_at is None or latest.reset_at <= now_epoch:
+                continue
+            if not has_reset_warmup_availability(latest, settings.limit_warmup_min_available_percent):
                 continue
             window = latest.window or "primary"
             claim_window = "monthly" if window == "monthly" else selected_window

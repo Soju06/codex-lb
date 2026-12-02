@@ -2,15 +2,11 @@
 
 ### Requirement: Required-owner WebSocket connection failures preserve the upstream error
 
-When a direct Responses WebSocket connection has a hard required account and
-its classified upstream failure reaches the shared deterministic failover
-decision, the proxy MUST surface the original upstream status and error payload
-without excluding that required account and reselecting it. The decision MUST
-retain the existing account classification and stream-lease cleanup behavior.
-
-A movable request MUST retain its existing pre-visible failover eligibility.
-This requirement MUST NOT change the dedicated authentication-refresh or
-confirmed pre-dispatch transport branches.
+On classified direct Responses WebSocket connection failures, the shared failover decision
+MUST preserve the original upstream status and error when the request has a required owner,
+without excluding or reselecting that owner. Account classification and stream-lease cleanup
+MUST be preserved. Movable requests remain eligible for pre-visible failover. Dedicated
+authentication refresh and confirmed pre-dispatch transport branches MUST stay unchanged.
 
 #### Scenario: Retryable 403 with a required replay owner
 

@@ -1580,6 +1580,16 @@
       "contributions": [
         "code"
       ]
+    },
+    {
+      "login": "luisleo526",
+      "name": "Hao-Liang Wen",
+      "avatar_url": "https://avatars.githubusercontent.com/u/20812494?v=4",
+      "profile": "https://github.com/luisleo526",
+      "contributions": [
+        "code",
+        "test"
+      ]
     }
   ],
   "contributorsPerLine": 7,

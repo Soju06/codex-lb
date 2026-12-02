@@ -47,11 +47,12 @@ Helper events, one JSON object per line, each with `request_id`:
   only `101 Switching Protocols`; a non-101 response or any other handshake
   failure is delivered instead as an initial `websocket_error` with
   `failure_phase` `connect` — an HTTP denial carries `status`, `headers`, and
-  base64 `body`, a connect timeout is retryable. The Python consumer requires
-  `websocket_open` first and checks the shape of `status` and `headers`. Its
-  Python `int` check also permits decoded JSON booleans. The producer owns the
-  `101` guarantee. The consumer reports a protocol error for any other first
-  event or an open event with a status or headers of the wrong shape.
+  base64 `body`, a connect timeout is retryable. The Python consumer handles an initial
+  `websocket_error` before checking for `websocket_open`. A connect failure
+  raises `NativeEgressTransportError`. On success, the consumer checks the
+  shape of the open event's `status` and `headers`. Its Python `int` check
+  permits decoded JSON booleans. The producer guarantees status 101.
+  An unexpected first event or malformed open event raises a protocol error.
 - `websocket_text` / `websocket_responses_text`: text frame (the second adds
   interpreted `event_type`, `payload`, `payload_response_id`, `sequence_number`).
 - `websocket_binary`: `data` is standard base64; invalid base64 is a protocol error.

@@ -34,7 +34,7 @@ def _wait_for_ok(url: str, proc: subprocess.Popen[bytes], output_path: Path, dea
     while True:
         assert proc.poll() is None, f"server exited early: {output_path.read_text()}"
         try:
-            if httpx.get(url, timeout=1).status_code == 200:
+            if httpx.get(url, timeout=1, trust_env=False).status_code == 200:
                 return
         except httpx.HTTPError:
             pass
@@ -52,6 +52,7 @@ def test_metrics_server_keeps_access_logs_and_redaction(tmp_path: Path) -> None:
         "CODEX_LB_DATABASE_URL": f"sqlite+aiosqlite:///{tmp_path / 'codex-lb.db'}",
         "CODEX_LB_METRICS_ENABLED": "true",
         "CODEX_LB_METRICS_PORT": str(metrics_port),
+        "CODEX_LB_TELEMETRY_ENABLED": "false",
     }
     # A file, not a pipe: nobody drains a pipe while the server runs.
     output_path = tmp_path / "server-output.txt"
@@ -68,10 +69,16 @@ def test_metrics_server_keeps_access_logs_and_redaction(tmp_path: Path) -> None:
         # The metrics server starts during lifespan; once it answers, any logging
         # reconfiguration it would do has already happened.
         _wait_for_ok(f"http://127.0.0.1:{metrics_port}/metrics", proc, output_path, deadline)
-        httpx.get(f"http://127.0.0.1:{port}/health?next={_SECRET_URL}", timeout=5)
+        response = httpx.get(f"http://127.0.0.1:{port}/health?next={_SECRET_URL}", timeout=5, trust_env=False)
+        assert response.status_code == 200
     finally:
         proc.terminate()
-        proc.wait(timeout=60)
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
 
     output = output_path.read_text()
     assert "GET /health?next=" in output

@@ -1292,6 +1292,11 @@ async def _process_upstream_websocket_transport_end(
     payload_too_large_close = is_upstream_message_too_big_close_code(message.close_code)
     if payload_too_large_close:
         message_error_code = "payload_too_large"
+        for state in reader_owned:
+            if state.error_code_override == _facade()._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE:
+                # This fallback describes the previous attempt, before the
+                # replacement socket explicitly rejected the message size.
+                _clear_websocket_request_error_overrides(state)
     # A classified local transport failure says nothing about whether an
     # already-sent response.create was accepted. Keep it account-neutral and
     # terminal: replay here could duplicate work, billing, or tool side effects.

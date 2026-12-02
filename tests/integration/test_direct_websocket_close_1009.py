@@ -22,8 +22,9 @@ pytestmark = pytest.mark.integration
 
 @pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
 @pytest.mark.parametrize("after_output", [False, True])
+@pytest.mark.parametrize("retry_override", [False, True])
 def test_direct_close_1009_is_terminal_without_replay_or_account_penalty(
-    app_instance, monkeypatch, path: str, after_output: bool
+    app_instance, monkeypatch, path: str, after_output: bool, retry_override: bool
 ) -> None:
     events = []
     if after_output:
@@ -54,7 +55,17 @@ def test_direct_close_1009_is_terminal_without_replay_or_account_penalty(
         )
     events.append(_FakeUpstreamMessage("close", close_code=1009))
     upstream = _SequencedUpstreamWebSocket([], deferred_message_batches=[events])
-    connect = AsyncMock(return_value=(SimpleNamespace(id="only-account"), upstream))
+    async def connect_upstream(*_args, request_state, **_kwargs):
+        # The existing security-work retry carries these fallback fields onto
+        # the replacement socket. Simulate that state at the adapter boundary.
+        if retry_override:
+            request_state.error_code_override = proxy_service._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE
+            request_state.error_message_override = "earlier authorization error"
+            request_state.error_type_override = "authorization_error"
+            request_state.error_param_override = "account"
+        return SimpleNamespace(id="only-account"), upstream
+
+    connect = AsyncMock(side_effect=connect_upstream)
     health = AsyncMock()
     logs = AsyncMock()
     monkeypatch.setattr(proxy_api, "_websocket_firewall_denial_response", AsyncMock(return_value=None))
@@ -83,6 +94,7 @@ def test_direct_close_1009_is_terminal_without_replay_or_account_penalty(
     terminal = received[-1]
     error = terminal["response"]["error"] if terminal["type"] == "response.failed" else terminal["error"]
     assert error["code"] == "payload_too_large"
+    assert error["message"] != "earlier authorization error"
     assert error["type"] == "invalid_request_error"
     assert error["param"] == "input"
     if after_output:

@@ -27,6 +27,11 @@ request-state overrides.
 - **THEN** exactly one terminal size error is delivered without replaying the turn
 - **AND** already-delivered output is not duplicated
 
+#### Scenario: A replacement socket reports close 1009
+
+- **WHEN** the direct relay's security-work retry receives close 1009 on the replacement socket
+- **THEN** it MUST report the replacement socket's size rejection instead of the previous attempt's authorization error
+
 #### Scenario: Other disconnects are unchanged
 
 - **WHEN** the adapter exposes 1000, 1006, another close code, or no close code

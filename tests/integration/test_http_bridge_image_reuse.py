@@ -268,19 +268,24 @@ async def test_inline_image_history_reuses_physical_upstream_session(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("terminal", ["error", "response.failed"])
+@pytest.mark.parametrize(
+    ("path", "stream"),
+    [("/v1/responses", False), ("/v1/responses", True), ("/backend-api/codex/responses", True)],
+)
 async def test_inline_image_error_before_created_releases_slot_and_reservation(
-    async_client, app_instance, promotion_transport, loopback_upstream, terminal
+    async_client, app_instance, promotion_transport, loopback_upstream, terminal, path, stream
 ):
     _, raw_calls, _ = promotion_transport
     key = await _key(async_client, "image-error")
     headers = {**_HEADERS, "Authorization": f"Bearer {key['key']}"}
     history = _promotion_history()
-    warmup = await _post(async_client, history, headers=headers)
+    warmup = await _post(async_client, history, headers=headers, path=path, stream=stream)
     assert warmup.status_code == 200, warmup.text
     service = get_proxy_service_for_app(app_instance)
     session = next(iter(service._http_bridge_sessions.values()))
     loopback_upstream.image_behavior = terminal
-    failed = await _post(async_client, [*history, *_image_turn(malformed=True)], headers=headers)
+    image_turn = _image_turn(malformed=True)
+    failed = await _post(async_client, [*history, *image_turn], headers=headers, path=path, stream=stream)
     assert failed.status_code == 400, failed.text
     assert failed.json()["error"] == {
         "code": "invalid_value",
@@ -289,14 +294,22 @@ async def test_inline_image_error_before_created_releases_slot_and_reservation(
         "param": "input",
     }
     assert loopback_upstream.image_received.is_set()
+    assert [connection for connection, _ in loopback_upstream.frames] == [0, 0]
+    assert _images(loopback_upstream.frames[1][1]["input"]) == _images(image_turn)
     assert not raw_calls
     _assert_slot_released(session)
     await _assert_settled(app_instance, key["id"], count=2, released=1)
 
     loopback_upstream.image_behavior = "complete"
-    followup = await _post(async_client, _promotion_history("a clean next turn"), headers=headers)
+    followup = await _post(
+        async_client, _promotion_history("a clean next turn"), headers=headers, path=path, stream=stream
+    )
     assert followup.status_code == 200, followup.text
-    assert followup.json()["status"] == "completed"
+    if stream:
+        events = [json.loads(line[6:]) for line in followup.text.splitlines() if line.startswith("data: {")]
+        assert events[-1]["type"] == "response.completed"
+    else:
+        assert followup.json()["status"] == "completed"
     assert len(loopback_upstream.frames) == 3
     for current in service._http_bridge_sessions.values():
         _assert_slot_released(current)

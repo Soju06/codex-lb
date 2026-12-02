@@ -10,6 +10,35 @@ The check MUST use the exact value before wire normalization. A disallowed effor
 return HTTP 403, type `permission_error`, code `reasoning_effort_not_allowed`, and parameter
 `reasoning.effort` before quota reservation, account or source selection, or dispatch.
 
+#### Scenario: Exact policy values survive wire normalization
+
+- **WHEN** a Responses, compact Responses, or WebSocket Responses request selects an effort
+- **THEN** policy MUST distinguish `xhigh` from `high` and `ultra` from `max` before wire normalization
+- **AND** a WebSocket rejection MUST preserve the same code and parameter
+- **AND** reapplying policy, including over a signed internal bridge hop, MUST be idempotent and MUST NOT re-authorize the normalized wire value
+
+#### Scenario: Every explicit update is authorized
+
+- **WHEN** the input contains an object of type `configuration_update` with a non-blank string `reasoning.effort`
+- **THEN** the proxy MUST trim and case-normalize its effort before authorizing it
+- **AND** the proxy MUST authorize every explicit update, even when a later one chooses another effort
+- **AND** the last explicit update drives logging and accounting
+- **AND** the proxy MUST forward these items verbatim when it authorizes the request
+- **AND** an enforced key effort MUST reject any conflicting update with HTTP 403, code `reasoning_effort_not_allowed`, and parameter `reasoning.effort`
+
+#### Scenario: Source-routed aliases follow the active effort policy
+
+- **WHEN** a source-routed Responses request has an active reasoning policy
+- **THEN** accepted reasoning aliases MUST align with the authorized canonical effort or be removed
+- **AND** blank and disabled aliases MUST NOT mask a later enabled effort
+- **AND** provider metadata MUST merge with enabled controls before effort authorization
+- **AND** allowed effort-less source controls MUST retain their unrelated fields
+
+#### Scenario: No active reasoning policy
+
+- **WHEN** a source-routed Responses request has no active reasoning policy
+- **THEN** source egress MUST retain its provider-shaped reasoning controls and source-specific fields
+
 #### Scenario: Reject max before upstream dispatch
 
 - **GIVEN** an API key with

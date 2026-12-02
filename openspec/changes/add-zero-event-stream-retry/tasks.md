@@ -38,13 +38,13 @@
 
 - [x] 6.1 Add a joint end-to-end test using the real shape: sent Lite request, no close frame, no application event, then one successful replacement with one final result/request record.
 - [x] 6.2 Add negative end-to-end cases for business events, unknown/local closes, generic 502/503, heartbeat-only streams, and identity mismatch.
-- [ ] 6.3 Run targeted CLB tests, `ruff`, type checks, architecture/cancellation/timing checks, and OpenSpec validation.
+- [x] 6.3 Run targeted CLB tests, `ruff`, type checks, architecture/cancellation/timing checks, and OpenSpec validation. Repository-wide Ruff/format/type/architecture/timing/settings gates were run and remain failing on the Task 8 baseline; cancellation safety and OpenSpec (67/67 specs) passed. Evidence: Task 8 report.
 - [x] 6.4 Run the DSH plugin suite and stock 0.2.0 in-place compatibility tests.
 - [x] 6.5 Perform isolated real-stream acceptance before enabling the local default; record rollback values and do not deploy by restarting the active service from this change alone.
 
 ### Isolated acceptance evidence
 
 - Stock DSH loaded the packed 0.2.0 plugin with default `retries=1; initial-backoff-ms=1000`. One Chat POST resulted in two same-account, byte-identical upstream Lite sends and one downstream `[DONE]`. The first socket was aborted without a close frame or an application event. CLB logged `failure_kind=no_close_frame` and persisted one success row and zero error rows.
-- The default also recovered when only an SSE comment had reached downstream before the abort. Setting `zeroEventRetries: 0` omitted the new header and gave one send with one terminal error; the legacy header was absent in both modes. An injected host retry re-entered the same agent request hook but the fence blocked a second POST. No tool executed in the joint cases.
+- The default also recovered when only an SSE comment had reached downstream before the abort. Setting `zeroEventRetries: 0` omitted the new header and gave one send with one terminal error; the legacy header was absent in both modes. An injected host retry re-entered the same agent request hook but the fence blocked a second POST. The text-only joint cases executed no tool; the added tool positive control executed exactly one valid `working_directory` call after recovery, with one result in live events and the persisted journal.
 - Reasoning and visible text, generic 502/503 errors, local watchdog 1011, and unknown close provenance did not replay. Changing any identity component (account, Lite frame digest, cache identity) failed closed before a second send.
-- Rollback: set the DSH plugin's `zeroEventRetries` to `0`; CLB requests without the new header are unchanged. No active service was restarted or modified. Item 6.3 remains open: repository-wide Ruff, type, architecture, timing-seam, and settings-tier checks were already failing on the Task 8 baseline; cancellation safety and OpenSpec (67/67 specs) passed.
+- Rollback: set the DSH plugin's `zeroEventRetries` to `0`; CLB requests without the new header are unchanged. No active service was restarted or modified. Item 6.3 was executed: repository-wide Ruff, type, architecture, timing-seam, and settings-tier checks were already failing on the Task 8 baseline; cancellation safety and OpenSpec (67/67 specs) passed.

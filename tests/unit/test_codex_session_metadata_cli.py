@@ -322,7 +322,9 @@ def test_noop_repair_verifies_without_backup(tmp_path: Path, capsys: pytest.Capt
     assert snapshot(tmp_path) == before
 
 
-def test_directory_traversal_error_fails_closed_before_mutation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_directory_traversal_error_fails_closed_before_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import os
 
     make_home(tmp_path)
@@ -330,7 +332,7 @@ def test_directory_traversal_error_fails_closed_before_mutation(tmp_path: Path, 
     before = snapshot(tmp_path)
     real_scandir = os.scandir
 
-    def unreadable(path: object = ".") -> object:
+    def unreadable(path: str | os.PathLike[str] = ".") -> object:
         if os.fsdecode(path).endswith("archived_sessions"):
             raise PermissionError("Permission denied")
         return real_scandir(path)
@@ -357,9 +359,13 @@ def test_sqlite_direct_write_rejection_refuses_copy_fallback(
 
     monkeypatch.setattr(repair, "_connect_sqlite", reject_direct_write)
     with sqlite3.connect(state_path) as conn:
+        conn.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'split'")
         before_rows = dict(conn.execute("SELECT id, model_provider FROM threads"))
+    jsonl_path = tmp_path / "sessions/split.jsonl"
+    before_jsonl = jsonl_path.read_bytes()
     with pytest.raises(SystemExit, match="refusing copy fallback"):
-        cli.main(repair_args(tmp_path, "--provider", "openai", "--session-id", "split", "--yes"))
+        cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
+    assert jsonl_path.read_bytes() == before_jsonl
     capsys.readouterr()
     with sqlite3.connect(state_path) as conn:
         assert dict(conn.execute("SELECT id, model_provider FROM threads")) == before_rows
@@ -391,6 +397,9 @@ def test_owner_preservation_failure_rejects_replacement_before_live_write(
     import os
 
     make_home(tmp_path)
+    state_path = tmp_path / "state_5.sqlite"
+    with sqlite3.connect(state_path) as conn:
+        conn.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'split'")
     before = (tmp_path / "sessions/split.jsonl").read_bytes()
 
     def refuse_chown(path: object, uid: int, gid: int, **kwargs: object) -> None:
@@ -400,3 +409,5 @@ def test_owner_preservation_failure_rejects_replacement_before_live_write(
     with pytest.raises(SystemExit, match="owner"):
         cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
     assert (tmp_path / "sessions/split.jsonl").read_bytes() == before
+    with sqlite3.connect(state_path) as conn:
+        assert conn.execute("SELECT model_provider FROM threads WHERE id='split'").fetchone() == ("openai",)

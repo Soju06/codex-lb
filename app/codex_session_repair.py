@@ -8,7 +8,7 @@ import shutil
 import sqlite3
 import sys
 from collections.abc import Sequence
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from tempfile import NamedTemporaryFile, mkdtemp
 
@@ -56,15 +56,17 @@ def repair_metadata(home: Path, provider: str, session_ids: Sequence[str], progr
     try:
         _backup(changed, home, backup, progress)
         _check_plan(plan)
-        progress("rewrite", 0)
-        for item in changed.jsonl:
-            _rewrite(item, provider, progress)
-        progress("sqlite", 0)
-        for path in sorted({item.path for item in changed.rows}):
-            rows = [item for item in changed.rows if item.path == path]
-            if path.is_symlink() or any(file_identity(path)[:2] != item.identity for item in rows):
-                raise ValueError(f"State database changed before update: {path}")
-            _update_state_rows(path, rows, provider, progress)
+        with ExitStack() as transactions:
+            progress("sqlite", 0)
+            for path in sorted({item.path for item in changed.rows}):
+                rows = [item for item in changed.rows if item.path == path]
+                if path.is_symlink() or any(file_identity(path)[:2] != item.identity for item in rows):
+                    raise ValueError(f"State database changed before update: {path}")
+                _stage_state_updates(transactions, path, rows, provider, progress)
+            # Keep the SQL updates uncommitted until all JSONL rewrites succeed.
+            progress("rewrite", 0)
+            for item in changed.jsonl:
+                _rewrite(item, provider, progress)
         _verify(plan, provider, progress)
     except BaseException as exc:
         if not isinstance(exc, Exception):
@@ -74,10 +76,13 @@ def repair_metadata(home: Path, provider: str, session_ids: Sequence[str], progr
     return backup
 
 
-def _update_state_rows(path: Path, rows: Sequence[StateMetadata], provider: str, progress: Progress) -> None:
+def _stage_state_updates(
+    transactions: ExitStack, path: Path, rows: Sequence[StateMetadata], provider: str, progress: Progress
+) -> None:
     try:
-        with closing(_connect_sqlite(path)) as conn, conn:
-            _execute_state_updates(conn, rows, provider, progress)
+        conn = transactions.enter_context(closing(_connect_sqlite(path)))
+        transactions.enter_context(conn)
+        _execute_state_updates(conn, rows, provider, progress)
     except sqlite3.OperationalError as exc:
         if "unable to open database file" not in str(exc).casefold():
             raise
@@ -85,7 +90,9 @@ def _update_state_rows(path: Path, rows: Sequence[StateMetadata], provider: str,
         raise ValueError(f"State database rejected direct write; refusing copy fallback: {path}") from exc
 
 
-def _execute_state_updates(conn: sqlite3.Connection, rows: Sequence[StateMetadata], provider: str, progress: Progress) -> None:
+def _execute_state_updates(
+    conn: sqlite3.Connection, rows: Sequence[StateMetadata], provider: str, progress: Progress
+) -> None:
     for item in rows:
         cursor = conn.execute(
             "UPDATE threads SET model_provider = ? WHERE id = ? AND model_provider = ?",

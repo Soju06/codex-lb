@@ -17,7 +17,12 @@ from typing import IO, Any
 import zstandard
 
 from app.core.config.settings import get_settings
-from app.core.conversation_archive import archive_append_read_lock, gzip_is_published, zstd_stream_is_prefix_of_gzip
+from app.core.conversation_archive import (
+    archive_append_read_lock,
+    gzip_is_published,
+    is_hourly_archive_stem,
+    zstd_stream_is_prefix_of_gzip,
+)
 
 _JSONL_SUFFIX = ".jsonl"
 _GZIP_JSONL_SUFFIX = ".jsonl.gz"
@@ -123,8 +128,12 @@ def _resolve_archive_file(filename: str) -> Path:
     try:
         regular = stat.S_ISREG(path.stat().st_mode)
     except FileNotFoundError:
-        # A missing gzip can still resolve to its sealed sibling at open time.
-        regular = filename.endswith(_GZIP_JSONL_SUFFIX)
+        # A missing hourly gzip can still resolve to its sealed sibling at open time.
+        regular = filename.endswith(_GZIP_JSONL_SUFFIX) and is_hourly_archive_stem(
+            filename.removesuffix(_GZIP_JSONL_SUFFIX)
+        )
+    except ValueError:
+        regular = False
     if not regular:
         raise ConversationArchiveNotFoundError("Conversation archive file not found")
     return path
@@ -144,21 +153,12 @@ def _iter_lookup_records(paths: list[Path], *, explicit: bool = False) -> Iterat
         gz = candidates[0].with_name(stem + _GZIP_JSONL_SUFFIX)
         zs = candidates[0].with_name(stem + _ZSTD_JSONL_SUFFIX)
         with ExitStack() as stack:
-            if explicit:
+            explicit_hour = explicit and candidates[0] == gz and is_hourly_archive_stem(stem)
+            if explicit and not explicit_hour:
                 path = candidates[0]
                 try:
                     fh = stack.enter_context(_open_text(path))
-                except FileNotFoundError as exc:
-                    if path != gz:
-                        raise ConversationArchiveNotFoundError("Conversation archive file not found") from exc
-                    if not zs.is_file():
-                        raise ConversationArchiveNotFoundError("Conversation archive file not found") from exc
-                    try:
-                        fh = stack.enter_context(_open_text(zs))
-                        path = zs
-                    except (FileNotFoundError, IsADirectoryError) as exc:
-                        raise ConversationArchiveNotFoundError("Conversation archive file not found") from exc
-                except IsADirectoryError as exc:
+                except (FileNotFoundError, IsADirectoryError) as exc:
                     raise ConversationArchiveNotFoundError("Conversation archive file not found") from exc
                 for record in _iter_records(fh):
                     yield path, record
@@ -173,6 +173,8 @@ def _iter_lookup_records(paths: list[Path], *, explicit: bool = False) -> Iterat
             if gz not in candidates and zs not in candidates:
                 continue
             opened, published = _open_compressed_snapshot(stack, zs, gz)
+            if explicit_hour and not opened:
+                raise ConversationArchiveNotFoundError("Conversation archive file not found")
             if published:
                 del opened[gz]
             elif gz in opened and zs in opened:
@@ -198,11 +200,11 @@ def _open_compressed_snapshot(stack: ExitStack, zs: Path, gz: Path) -> tuple[dic
                 opened: dict[Path, IO[bytes]] = {}
                 versions: dict[Path, os.stat_result] = {}
                 for path in (zs, gz):
-                    try:
-                        raw = attempt.enter_context(path.open("rb", buffering=0))
-                    except (FileNotFoundError, IsADirectoryError):
+                    sample = _open_regular_archive(attempt, path)
+                    if sample is None:
                         continue
-                    version = versions[path] = os.fstat(raw.fileno())
+                    raw, version = sample
+                    versions[path] = version
                     opened[path] = attempt.enter_context(_GzipSnapshot(raw, version.st_size)) if path == gz else raw
                 published = gz in opened and zs in opened and gzip_is_published(gz, zs)
 
@@ -216,6 +218,23 @@ def _open_compressed_snapshot(stack: ExitStack, zs: Path, gz: Path) -> tuple[dic
             stack.enter_context(attempt.pop_all())
             return opened, published
     raise OSError("Conversation archive changed while opening its compressed files")
+
+
+def _open_archive_fd(path: str, flags: int) -> int:
+    # A sibling can be replaced by a FIFO between discovery and open.
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+
+
+def _open_regular_archive(stack: ExitStack, path: Path) -> tuple[io.FileIO, os.stat_result] | None:
+    try:
+        raw = stack.enter_context(io.FileIO(path, "rb", opener=_open_archive_fd))
+    except (FileNotFoundError, IsADirectoryError):
+        return None
+    version = os.fstat(raw.fileno())
+    if not stat.S_ISREG(version.st_mode):
+        raw.close()
+        return None
+    return raw, version
 
 
 def _matches_open_version(path: Path, version: os.stat_result | None) -> bool:

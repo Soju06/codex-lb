@@ -17,7 +17,7 @@ The archive writer MUST re-encode closed hourly `.jsonl.gz` files as `.jsonl.zst
 - **GIVEN** writers sharing the archive directory have not all been upgraded and `.enable-zstd-sealing` is absent
 - **WHEN** a writer starts appending to a later hour
 - **THEN** no background seal replaces or unlinks the old gzip file
-- **AND** archive recording continues in gzip
+- **AND** archive recording continues in gzip without requiring filesystem locks
 
 #### Scenario: quiet-period file is retried
 
@@ -74,6 +74,12 @@ The final switch MUST exclude appends and MUST retain gzip if it changed during 
 - **GIVEN** the writer checked an earlier gzip file at that path before it was sealed
 - **WHEN** an append encounters a recreated gzip file at that path
 - **THEN** the writer checks that file version for corruption before appending
+
+#### Scenario: a legacy peer appends during a rolling upgrade
+
+- **GIVEN** a writer appends while sealing is disabled and a legacy peer starts a gzip member before the upgraded writer checks the resulting file size
+- **WHEN** all writers finish upgrading and the operator enables sealing
+- **THEN** suffix validation starts at a verified gzip member boundary
 
 #### Scenario: a peer extends a checked gzip
 
@@ -134,7 +140,7 @@ Reconciliation MUST use the gzip and zstd file versions opened for the lookup. A
 
 ### Requirement: Archived records remain accessible across sealing and mounts
 
-The dashboard MUST resolve a previously returned hourly gzip filename to its zstd replacement if the gzip no longer exists. Reading mixed-format archives MUST NOT require write access to the archive directory.
+The dashboard MUST resolve a previously returned hourly gzip filename to its zstd replacement if the gzip no longer exists. Reading mixed-format archives MUST NOT require write access to the archive directory. Opening a compressed archive MUST ignore siblings that are not regular files. An hourly gzip filename MUST use the same logical-hour record ordering before and after sealing, including when late gzip records coexist with an existing zstd file.
 
 #### Scenario: pagination continues after sealing
 

@@ -215,7 +215,7 @@ async def test_review_records_resolves_gzip_filename_after_sealing(async_client,
     source.write_bytes(gzip.compress(b'{"request_id":"late"}\n'))
     explicit = await async_client.get(url, params={"file": source.name})
     assert explicit.status_code == 200
-    assert [record["requestId"] for record in explicit.json()["records"]] == ["late"]
+    assert [record["requestId"] for record in explicit.json()["records"]] == ["first", "second", "late"]
 
     missing = await async_client.get(url, params={"file": "2026-04-29T09.jsonl.gz"})
     assert missing.status_code == 404
@@ -267,21 +267,66 @@ async def test_review_records_reopens_snapshot_when_first_writer_publishes(async
     source.write_bytes(gzip.compress(b'{"request_id":"mixed","extra":{"marker":"late"}}\n'))
     lock = tmp_path / ".archive-write.lock"
     lock.unlink()
-    open_path = Path.open
+    open_archive = conversation_archive_service._open_regular_archive
     published = False
 
-    def open_after_publication(path, *args, **kwargs):
+    def open_after_publication(stack, path):
         nonlocal published
         if path == source and not published:
             published = True
             assert not lock.exists()
             assert conversation_archive.seal_gzip_archive(source)
-        return open_path(path, *args, **kwargs)
+        return open_archive(stack, path)
 
-    monkeypatch.setattr(Path, "open", open_after_publication)
+    monkeypatch.setattr(conversation_archive_service, "_open_regular_archive", open_after_publication)
     monkeypatch.setattr(conversation_archive_service, "get_settings", lambda: _ArchiveEnvironment(tmp_path))
     response = await async_client.get("/api/conversation-archive/records", params={"requestId": "mixed"})
 
     assert published
     assert response.status_code == 200
     assert [record["extra"]["marker"] for record in response.json()["records"]] == ["original", "late"]
+
+
+@pytest.mark.asyncio
+async def test_review_records_late_gzip_pagination_keeps_offsets(async_client, monkeypatch, tmp_path):
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    source.write_bytes(gzip.compress(b'{"request_id":"first"}\n{"request_id":"second"}\n'))
+    assert conversation_archive.seal_gzip_archive(source)
+    source.write_bytes(gzip.compress(b'{"request_id":"late-one"}\n{"request_id":"late-two"}\n'))
+    monkeypatch.setattr(conversation_archive_service, "get_settings", lambda: _ArchiveEnvironment(tmp_path))
+    url = "/api/conversation-archive/records"
+
+    before = await async_client.get(url, params={"file": source.name, "limit": 1, "offset": 2})
+    assert before.status_code == 200
+    assert [record["requestId"] for record in before.json()["records"]] == ["late-one"]
+    assert conversation_archive.seal_gzip_archive(source)
+    after = await async_client.get(url, params={"file": source.name, "limit": 1, "offset": 3})
+    assert after.status_code == 200
+    assert [record["requestId"] for record in after.json()["records"]] == ["late-two"]
+
+
+@pytest.mark.asyncio
+async def test_review_records_embedded_nul_returns_not_found(async_client, monkeypatch, tmp_path):
+    monkeypatch.setattr(conversation_archive_service, "get_settings", lambda: _ArchiveEnvironment(tmp_path))
+    response = await async_client.get("/api/conversation-archive/records", params={"file": "nul\0.jsonl.gz"})
+    assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="Requires a FIFO")
+async def test_review_records_skips_nonregular_compressed_sibling(async_client, monkeypatch, tmp_path):
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    source.write_bytes(gzip.compress(b'{"request_id":"original"}\n'))
+    assert conversation_archive.seal_gzip_archive(source)
+    os.mkfifo(source)
+    open_path = Path.open
+
+    def refuse_blocking_fifo_open(path, *args, **kwargs):
+        assert path != source, "a normal open would block on the inactive FIFO"
+        return open_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", refuse_blocking_fifo_open)
+    monkeypatch.setattr(conversation_archive_service, "get_settings", lambda: _ArchiveEnvironment(tmp_path))
+    response = await async_client.get("/api/conversation-archive/records", params={"requestId": "original"})
+    assert response.status_code == 200
+    assert [record["requestId"] for record in response.json()["records"]] == ["original"]

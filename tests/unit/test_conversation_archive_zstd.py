@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import gzip
 import json
 import os
@@ -367,6 +368,7 @@ def _wait_child(child: subprocess.Popen[bytes], timeout: float = 15) -> int:
 
 @pytest.mark.parametrize("action", ["seal", "append"])
 def test_archive_switch_excludes_other_processes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str) -> None:
+    (tmp_path / ".enable-zstd-sealing").touch()
     source = tmp_path / "2026-04-29T10.jsonl.gz"
     content = _write_gzip_members(source, ["req_1"])
     other = tmp_path / "2026-04-29T09.jsonl.gz" if action == "seal" else source
@@ -552,8 +554,9 @@ def test_append_recovers_recreated_corrupt_gzip_and_caches_own_writes(
     assert list(tmp_path.glob("*.corrupt-*"))
 
 
+@pytest.mark.parametrize("partial_read", [False, True])
 def test_append_during_seal_arms_scheduler_retry_without_rollover(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial_read: bool
 ) -> None:
     monkeypatch.setattr(conversation_archive, "archive_enabled", lambda: True)
     source = tmp_path / "2026-04-29T10.jsonl.gz"
@@ -564,6 +567,16 @@ def test_append_during_seal_arms_scheduler_retry_without_rollover(
     retries: list[tuple[float, Callable[[], None]]] = []
     digest = conversation_archive._zstd_content_digest
     late: list[bytes] = []
+    late_record = b'{"request_id":"late"}\n'
+    late_member = gzip.compress(late_record)
+    open_gzip = conversation_archive.gzip.open
+
+    def open_with_partial_append(path, *args, **kwargs):
+        if path == source:
+            with source.open("ab") as peer:
+                peer.write(late_member[:10])
+            monkeypatch.setattr(conversation_archive.gzip, "open", open_gzip)
+        return open_gzip(path, *args, **kwargs)
 
     def append_during_encoding(path: Path) -> str:
         late.append(_write_gzip_members(source, ["late"]))
@@ -591,11 +604,18 @@ def test_append_during_seal_arms_scheduler_retry_without_rollover(
     monkeypatch.setattr(conversation_archive, "_SEALED_UP_TO", {})
     monkeypatch.setattr(conversation_archive, "_PENDING_SEAL_RETRIES", set())
     monkeypatch.setattr(conversation_archive, "_SEAL_QUIET_SECONDS", 300.0)
-    monkeypatch.setattr(conversation_archive, "_zstd_content_digest", append_during_encoding)
+    if partial_read:
+        monkeypatch.setattr(conversation_archive.gzip, "open", open_with_partial_append)
+    else:
+        monkeypatch.setattr(conversation_archive, "_zstd_content_digest", append_during_encoding)
 
     conversation_archive._schedule_seal_of_closed_hours(active)
     assert len(retries) == 1 and retries[0][0] > 0
     assert source.exists()
+    if partial_read:
+        with source.open("ab") as peer:
+            peer.write(late_member[10:])
+        late.append(late_record)
     _age(source, 3600)
     retries[0][1]()
     assert not source.exists()
@@ -684,3 +704,52 @@ def test_review_seals_after_conflicting_zstd_is_repaired(tmp_path: Path) -> None
     target.write_bytes(zstandard.ZstdCompressor().compress(original))
     assert conversation_archive.seal_closed_archive_hours(tmp_path, active_stem="2026-04-29T11") == 1
     assert _zstd_bytes(target) == original + late
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Requires flock")
+def test_gzip_recording_without_opt_in_does_not_require_flock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+
+    def unsupported_flock(*_args: object) -> None:
+        raise OSError(errno.EOPNOTSUPP, "flock unavailable")
+
+    monkeypatch.setattr(conversation_archive.fcntl, "flock", unsupported_flock)
+    conversation_archive._append_record(source, {"request_id": "unlocked"})
+    assert gzip.decompress(source.read_bytes()) == b'{"request_id":"unlocked"}\n'
+    monkeypatch.setattr(
+        conversation_archive_service, "get_settings", lambda: SimpleNamespace(conversation_archive_dir=tmp_path)
+    )
+    page = conversation_archive_service.read_archive_records(filename=source.name, limit=10, offset=0)
+    assert [record["request_id"] for record in page.records] == ["unlocked"]
+
+    (tmp_path / ".enable-zstd-sealing").touch()
+    conversation_archive._append_record(source, {"request_id": "lock-required"})
+    assert gzip.decompress(source.read_bytes()) == b'{"request_id":"unlocked"}\n'
+
+
+def test_legacy_append_between_write_and_stat_keeps_validated_gzip_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    original = _write_gzip_members(source, ["original"])
+    legacy = b'{"request_id":"legacy"}\n'
+    member = gzip.compress(legacy)
+    write = conversation_archive._write_gzip_jsonl_record
+
+    def write_with_legacy_peer(path, record):
+        write(path, record)
+        with path.open("ab") as peer:
+            peer.write(member[:10])
+
+    monkeypatch.setattr(conversation_archive, "_write_gzip_jsonl_record", write_with_legacy_peer)
+    conversation_archive._append_record(source, {"request_id": "upgrade"})
+    with source.open("ab") as peer:
+        peer.write(member[10:])
+
+    monkeypatch.setattr(conversation_archive, "_write_gzip_jsonl_record", write)
+    (tmp_path / ".enable-zstd-sealing").touch()
+    conversation_archive._append_record(source, {"request_id": "opted-in"})
+    assert not list(tmp_path.glob("*.corrupt-*"))
+    assert gzip.decompress(source.read_bytes()) == (
+        original + b'{"request_id":"upgrade"}\n' + legacy + b'{"request_id":"opted-in"}\n'
+    )

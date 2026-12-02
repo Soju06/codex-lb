@@ -384,8 +384,7 @@ def _append_records(items: Sequence[tuple[Path, Mapping[str, Any], int]]) -> Non
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.parent.chmod(_ARCHIVE_DIR_MODE)
-                with archive_append_lock(path.parent):
-                    sealing_enabled = _automatic_sealing_enabled(path.parent)
+                with _archive_append_guard(path.parent) as sealing_enabled:
                     if sealing_enabled:
                         _recover_published_gzip(path, _zstd_path(path), require_opt_in=True)
                     validated = _recover_corrupt_gzip_archive(path, validate_growth=sealing_enabled)
@@ -394,7 +393,13 @@ def _append_records(items: Sequence[tuple[Path, Mapping[str, Any], int]]) -> Non
                     else:
                         _write_gzip_jsonl_records(path, records)
                     if validated:
-                        _RECOVERY_CHECKED_PATHS[path.resolve()] = _file_signature(path)
+                        resolved_path = path.resolve()
+                        if sealing_enabled:
+                            _RECOVERY_CHECKED_PATHS[resolved_path] = _file_signature(path)
+                        elif resolved_path not in _RECOVERY_CHECKED_PATHS:
+                            # With legacy writers active, only the empty boundary is safe on a new file.
+                            dev, inode, _, modified = _file_signature(path)
+                            _RECOVERY_CHECKED_PATHS[resolved_path] = (dev, inode, 0, modified)
             except Exception as exc:
                 _RECOVERY_CHECKED_PATHS.pop(path.resolve(), None)
                 if _is_disk_pressure_error(exc):
@@ -406,8 +411,18 @@ def _append_records(items: Sequence[tuple[Path, Mapping[str, Any], int]]) -> Non
         _schedule_seal_of_closed_hours(path)
 
 
-def archive_append_lock(directory: Path) -> contextlib.AbstractContextManager[None]:
-    return _archive_file_lock(directory / _APPEND_LOCK_NAME)
+@contextlib.contextmanager
+def _archive_append_guard(directory: Path) -> Generator[bool]:
+    # Lock upgraded writers before reading the marker so enabling sealing cannot race their appends.
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(_archive_file_lock(directory / _APPEND_LOCK_NAME))
+        except OSError:
+            if _automatic_sealing_enabled(directory):
+                raise
+            yield False
+        else:
+            yield _automatic_sealing_enabled(directory)
 
 
 @contextlib.contextmanager
@@ -422,8 +437,14 @@ def archive_append_read_lock(directory: Path) -> Generator[bool]:
         yield False
         return
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH)
-        yield True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        except OSError as exc:
+            if exc.errno not in {errno.ENOSYS, errno.EOPNOTSUPP}:
+                raise
+            yield False
+        else:
+            yield True
     finally:
         os.close(fd)
 
@@ -603,7 +624,11 @@ def _recover_corrupt_gzip_archive(path: Path, *, validate_growth: bool) -> bool:
     _RECOVERY_CHECKED_PATHS.pop(resolved_path, None)
     if signature[2] == 0:
         return True
-    if _gzip_archive_is_readable(path, offset=offset):
+    readable = _gzip_archive_is_readable(path, offset=offset)
+    if not validate_growth and _file_signature(path) != signature:
+        # The read may have completed a member that was still partial when we took its signature.
+        return False
+    if readable:
         _RECOVERY_CHECKED_PATHS[resolved_path] = signature
         return True
 
@@ -733,6 +758,14 @@ def seal_closed_archive_hours(directory: Path, *, active_stem: str, quiet_second
     return sealed
 
 
+def is_hourly_archive_stem(stem: str) -> bool:
+    try:
+        hour = datetime.strptime(stem, _HOUR_STEM_FORMAT)
+    except ValueError:
+        return False
+    return hour.strftime(_HOUR_STEM_FORMAT) == stem
+
+
 def _seal_pass(
     directory: Path, *, active_stem: str, quiet_seconds: float, require_opt_in: bool = False
 ) -> tuple[int, float | None]:
@@ -744,11 +777,7 @@ def _seal_pass(
     now = time.time()
     for path in sorted(directory.glob(f"*{_GZIP_SUFFIX}")):
         stem = path.name.removesuffix(_GZIP_SUFFIX)
-        try:
-            hour = datetime.strptime(stem, _HOUR_STEM_FORMAT)
-        except ValueError:
-            continue
-        if hour.strftime(_HOUR_STEM_FORMAT) != stem or stem >= active_stem:
+        if not is_hourly_archive_stem(stem) or stem >= active_stem:
             continue
         try:
             signature = _file_signature(path)
@@ -888,6 +917,10 @@ def _seal_gzip_archive_locked(
         return False, None
 
 
+def _quiet_time_remaining(signature: tuple[int, int, int, int], quiet_seconds: float) -> float:
+    return max(0.0, quiet_seconds - (time.time() - signature[3] / 1_000_000_000))
+
+
 def _seal_gzip_archive(path: Path, *, quiet_seconds: float, require_opt_in: bool = False) -> tuple[bool, float | None]:
     target = _zstd_path(path)
     staging_prefix = f".{target.name}.seal-"
@@ -899,7 +932,7 @@ def _seal_gzip_archive(path: Path, *, quiet_seconds: float, require_opt_in: bool
             if require_opt_in and not _runtime_sealing_enabled(path.parent):
                 return False, None
             source_signature = _file_signature(path)
-            remaining = quiet_seconds - (time.time() - source_signature[3] / 1_000_000_000)
+            remaining = _quiet_time_remaining(source_signature, quiet_seconds)
             if remaining > 0:
                 return False, remaining
             if require_opt_in and not _runtime_sealing_enabled(path.parent):
@@ -914,7 +947,7 @@ def _seal_gzip_archive(path: Path, *, quiet_seconds: float, require_opt_in: bool
         if target.exists():
             try:
                 keep_target_content = not zstd_is_prefix_of_gzip(path, target)
-            except (EOFError, gzip.BadGzipFile, zlib.error, zstandard.ZstdError):
+            except zstandard.ZstdError:
                 logger.warning(
                     "Cannot reconcile conversation archive gzip with existing zstd; keeping both",
                     extra={"archive_file": str(path)},
@@ -960,7 +993,7 @@ def _seal_gzip_archive(path: Path, *, quiet_seconds: float, require_opt_in: bool
                     "Conversation archive changed while sealing; keeping gzip file", extra={"archive_file": str(path)}
                 )
                 if current_signature != source_signature:
-                    return False, max(0.0, quiet_seconds - (time.time() - current_signature[3] / 1_000_000_000))
+                    return False, _quiet_time_remaining(current_signature, quiet_seconds)
                 return False, None
             if require_opt_in and not _runtime_sealing_enabled(path.parent):
                 return False, None
@@ -974,9 +1007,16 @@ def _seal_gzip_archive(path: Path, *, quiet_seconds: float, require_opt_in: bool
             if keep_target_content:
                 _publish_marker(path).unlink()
         return True, None
-    except (EOFError, gzip.BadGzipFile, zlib.error, zstandard.ZstdError):
-        if source_signature is not None:
-            _UNSEALABLE[path] = source_signature
+    except (EOFError, gzip.BadGzipFile, zlib.error):
+        # Encoding can observe a peer's unfinished member before the final signature check.
+        with _archive_file_lock(write_lock):
+            try:
+                current_signature = _file_signature(path)
+            except FileNotFoundError:
+                return False, None
+            if current_signature != source_signature:
+                return False, _quiet_time_remaining(current_signature, quiet_seconds)
+            _UNSEALABLE[path] = current_signature
         logger.warning("Cannot seal unreadable conversation archive file", extra={"archive_file": str(path)})
     except FileNotFoundError:
         pass

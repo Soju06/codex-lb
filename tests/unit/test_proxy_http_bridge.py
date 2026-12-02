@@ -42039,6 +42039,8 @@ async def test_canonicalized_continuity_loads_the_canonical_circuit_before_injec
     # the poisoned durable anchor it exists to suppress.
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     session = _make_bridge_session(key_value="sid-canonical")
+    now = time.monotonic()
+    monkeypatch.setattr(service, "_clock", SimpleNamespace(monotonic=lambda: now, time=time.time))
     if capacity != "free":
         quarantine = http_bridge_quarantine_module
         monkeypatch.setattr(quarantine, "_HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES", 1)
@@ -42164,9 +42166,7 @@ async def test_canonicalized_continuity_loads_the_canonical_circuit_before_injec
     if capacity == "exhausted":
         quarantine = http_bridge_quarantine_module
         assert quarantine._http_bridge_session_key_has_unretained_poison(service, canonical_key)
-        older = _make_bridge_session(key_value="existing-evidence-0")
-        older_fence = quarantine._http_bridge_quarantine_clear_fence(service, older.key)
-        quarantine._clear_http_bridge_quarantine(service, older, key_generation=older_fence)
+        now += quarantine._HTTP_BRIDGE_QUARANTINE_TTL_SECONDS
 
         # The same durable snapshot must still install a fence once a slot
         # opens, even though planning already knows the key's anchor is dead.

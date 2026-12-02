@@ -17,6 +17,7 @@ from app.core.clients.files import finalize_file as core_finalize_file  # noqa: 
 from app.core.clients.proxy import (  # noqa: F401
     CODEX_INSTALLATION_ID_HEADER,
     CODEX_TURN_METADATA_HEADER,
+    MAX_SSE_EVENT_BYTES,
     ImageFetchSession,
     ProxyResponseError,
     UpstreamProxyRouteTrace,
@@ -256,9 +257,9 @@ logger = logging.getLogger("app.modules.proxy.service")
 
 _HTTP_BRIDGE_CLEAN_CLOSE_RETRY_MAX_COUNT = 1
 _HTTP_BRIDGE_CLEAN_CLOSE_RETRY_JITTER_MAX_SECONDS = 2.0
-# Live capacity stays at two events; terminal event/EOS use a separate ordered
-# slot and do not need space in this deque.
-_HTTP_BRIDGE_LIVE_EVENT_QUEUE_MAX_SIZE = 2
+# Allow two maximum-size upstream messages per live request before revoking
+# delivery. The process-wide ceiling still bounds all live queues together.
+_HTTP_BRIDGE_LIVE_EVENT_QUEUE_REQUEST_BYTES = 2 * MAX_SSE_EVENT_BYTES
 # Keep queued SSE payloads bounded across all bridge sessions.  This is an
 # implementation safety envelope, not an operator tuning knob: a process with
 # many sessions must fail closed before queue retention turns into an OOM.
@@ -331,12 +332,14 @@ class _HTTPBridgeLiveEventQueue(asyncio.Queue[str | None]):
         maxsize: int,
         revoked: asyncio.Event,
         byte_budget: _HTTPBridgeLiveEventQueueByteBudget | None = None,
+        max_bytes: int | None = None,
         scheduler: Scheduler = REAL_SCHEDULER,
     ) -> None:
         super().__init__(maxsize=maxsize)
         self._revoked = revoked
         self._byte_budget = byte_budget or _HTTP_BRIDGE_LIVE_EVENT_QUEUE_BYTE_BUDGET
         self._queued_bytes = 0
+        self._max_bytes = max_bytes
         self._budget_exceeded = asyncio.Event()
         self._terminal_pending = False
         self._terminal_items: deque[str | None] = deque()
@@ -468,6 +471,8 @@ class _HTTPBridgeLiveEventQueue(asyncio.Queue[str | None]):
 
     def _put(self, item: str | None) -> None:
         item_bytes = _http_bridge_live_event_queue_item_bytes(item)
+        if self._max_bytes is not None and self._queued_bytes + item_bytes > self._max_bytes:
+            raise asyncio.QueueFull
         if self._revoked.is_set() and item is not None:
             raise _HTTPBridgeLiveEventQueueByteBudgetExceeded
         if not self._byte_budget.reserve(item_bytes):
@@ -1232,7 +1237,8 @@ class _HTTPBridgeRequestSubmitMixin:
             awaiting_response_created=True,
             event_queue=(
                 _HTTPBridgeLiveEventQueue(
-                    maxsize=_HTTP_BRIDGE_LIVE_EVENT_QUEUE_MAX_SIZE,
+                    maxsize=0,
+                    max_bytes=_HTTP_BRIDGE_LIVE_EVENT_QUEUE_REQUEST_BYTES,
                     revoked=event_queue_revoked,
                     scheduler=scheduler_for(self),
                 )
@@ -2938,7 +2944,8 @@ class _HTTPBridgeRequestSubmitMixin:
                 actual_service_tier=request_state.actual_service_tier,
                 awaiting_response_created=True,
                 event_queue=_HTTPBridgeLiveEventQueue(
-                    maxsize=_HTTP_BRIDGE_LIVE_EVENT_QUEUE_MAX_SIZE,
+                    maxsize=0,
+                    max_bytes=_HTTP_BRIDGE_LIVE_EVENT_QUEUE_REQUEST_BYTES,
                     revoked=event_queue_revoked,
                     scheduler=scheduler_for(self),
                 ),

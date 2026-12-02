@@ -23,7 +23,7 @@ pytestmark = pytest.mark.unit
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("virtual", [False, True])
-async def test_paused_enqueue_deadline_allows_shared_reader_to_settle_expired_sibling(
+async def test_full_live_queue_does_not_block_healthy_sibling(
     monkeypatch: pytest.MonkeyPatch,
     virtual: bool,
 ) -> None:
@@ -32,7 +32,7 @@ async def test_paused_enqueue_deadline_allows_shared_reader_to_settle_expired_si
     service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock, scheduler=scheduler)
     settings = Settings(
         http_responses_session_bridge_enabled=True,
-        http_responses_session_bridge_request_budget_seconds=1.0,
+        http_responses_session_bridge_request_budget_seconds=60.0,
         stream_idle_timeout_seconds=60.0,
     )
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
@@ -44,7 +44,9 @@ async def test_paused_enqueue_deadline_allows_shared_reader_to_settle_expired_si
 
     frames: asyncio.Queue[UpstreamWebSocketMessage] = asyncio.Queue()
     upstream = SimpleNamespace(receive=frames.get, close=AsyncMock())
-    paused_queue = _HTTPBridgeLiveEventQueue(maxsize=2, revoked=asyncio.Event(), scheduler=scheduler)
+    paused_queue = _HTTPBridgeLiveEventQueue(
+        maxsize=0, max_bytes=len("buffered-onebuffered-two"), revoked=asyncio.Event(), scheduler=scheduler
+    )
     paused_queue.put_nowait("buffered-one")
     paused_queue.put_nowait("buffered-two")
     sibling_queue: asyncio.Queue[str | None] = asyncio.Queue()
@@ -61,7 +63,7 @@ async def test_paused_enqueue_deadline_allows_shared_reader_to_settle_expired_si
         event_queue=paused_queue,
         event_queue_revoked=paused_queue.revoked,
         event_queue_consumer_started=True,
-        bridge_request_deadline=now + 0.05,
+        bridge_request_deadline=now + 60.0,
         skip_request_log=True,
     )
     sibling = proxy_service._WebSocketRequestState(
@@ -98,41 +100,28 @@ async def test_paused_enqueue_deadline_allows_shared_reader_to_settle_expired_si
             text=json.dumps({"type": "response.output_text.delta", "response_id": "resp-paused", "delta": "x"}),
         )
     )
-    process_text = service._process_http_bridge_upstream_text
-
-    async def process_with_expiring_sibling(session: Any, text: str, **kwargs: Any) -> None:
-        paused.bridge_request_deadline = kwargs["clock"].monotonic() + 0.05
-        sibling.started_at = kwargs["clock"].monotonic() - 2.0
-        await process_text(session, text, **kwargs)
-
-    monkeypatch.setattr(service, "_process_http_bridge_upstream_text", process_with_expiring_sibling)
-
-    # No downstream read is allowed to release the full queue. The real reader
-    # must leave dispatch at the paused request's deadline and discover that
-    # its sibling's budget expired while dispatch was blocked.
+    frames.put_nowait(
+        UpstreamWebSocketMessage(
+            kind="text",
+            text=json.dumps({"type": "response.completed", "response": {"id": "resp-sibling", "status": "completed"}}),
+        )
+    )
     reader = scheduler.create_task(service._relay_http_bridge_upstream_messages(session))
     try:
         if isinstance(scheduler, VirtualScheduler):
-            await scheduler.advance(0.049)
-            assert not reader.done()
-            assert not paused_queue.revoked.is_set()
-            assert sibling_queue.empty()
-            await scheduler.advance(0.001)
-            assert reader.done()
-        await asyncio.wait_for(reader, timeout=1.0)
-        terminal = await asyncio.wait_for(sibling_queue.get(), timeout=0.1)
+            await scheduler.advance(0)
+        terminal = await asyncio.wait_for(sibling_queue.get(), timeout=0.2)
         assert terminal is not None
-        assert "response.failed" in terminal
-        assert "request_timeout" in terminal
+        assert "response.completed" in terminal
         assert await asyncio.wait_for(sibling_queue.get(), timeout=0.1) is None
         assert paused_queue.revoked.is_set()
         assert paused_queue.get_nowait() == "buffered-one"
         assert paused_queue.get_nowait() == "buffered-two"
-        assert not session.pending_requests
-        assert session.queued_request_count == 0
-        if isinstance(scheduler, VirtualScheduler):
-            assert scheduler.pending_timers == 0
-            assert all(task.done() for task in scheduler.owned_tasks)
+        failure = paused_queue.get_nowait()
+        assert failure is not None and "upstream_unavailable" in failure
+        assert paused_queue.get_nowait() is None
+        assert paused_queue.queued_bytes == 0
+        assert not session.closed
     finally:
         reader.cancel()
         await asyncio.gather(reader, return_exceptions=True)

@@ -74,20 +74,16 @@ async def test_expired_payload_latches_failure_after_terminal_is_consumed(full: 
 
 
 @pytest.mark.asyncio
-async def test_eos_only_deadline_keeps_accepted_completion() -> None:
+async def test_full_live_queue_keeps_accepted_completion_and_eos() -> None:
     clock = VirtualClock(monotonic_value=100.0)
     scheduler = VirtualScheduler(clock)
     queue = _HTTPBridgeLiveEventQueue(maxsize=1, revoked=asyncio.Event(), scheduler=scheduler)
     state = _state(queue, 101.0)
+    prefix = 'data: {"type":"response.output_text.delta"}\n\n'
+    queue.put_nowait(prefix)
     completed = 'data: {"type":"response.completed"}\n\n'
-    producer = scheduler.create_task(
-        _enqueue_http_bridge_event(state, queue, completed, terminal=True, scheduler=scheduler, clock=clock)
-    )
-    await scheduler.advance(0.9)
-    assert queue.full()
-    assert not producer.done()
-    await scheduler.advance(0.1)
-    assert await producer is False
+    assert await _enqueue_http_bridge_event(state, queue, completed, terminal=True, scheduler=scheduler, clock=clock)
+    assert await queue.get() == prefix
     assert await queue.get() == completed
     assert await queue.get() is None
     queue.discard()

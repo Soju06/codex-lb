@@ -131,11 +131,10 @@ The later September 10 disposition accepts live-only budget scope and the
 delivery-stall failure/cleanup outcome. Numeric stall duration, native, and
 performance acceptance remain open. See section 14.
 
-## 14. Accepted delivery-stall contract
+## 14. Nonblocking shared-reader delivery
 
-- [x] 14.1 Reconcile live-only budget scope and accepted retained-prefix/failure/EOS, reservation release, and sibling-progress requirements with the September 10 maintainer disposition
-- [x] 14.2 Prepare duration-independent regression design and identify limits of existing deadline proofs in `accepted-stall-contract.md`
-- [ ] 14.3 Obtain the maintainer's numeric maximum continuous delivery stall
-- [ ] 14.4 Prove the public/shared-reader regression fails for the missing stall bound with request deadlines still in the future, then implement the accepted bound
-- [ ] 14.5 Prove retained-prefix/failure/EOS, blocked and retained byte accounting, real reservation settlement, same-session sibling success, and cancellation/timer cleanup
-- [ ] 14.6 Complete required checks, independent candidate review, and hosted verification before claiming the stall path delivered
+- [x] 14.1 Enforce a per-request live-byte cap under the process-wide budget.
+- [x] 14.2 Prove same-session sibling success with the first request's deadline still in the future.
+- [x] 14.3 Preserve retained prefix, explicit failure and EOS on overflow.
+- [x] 14.4 Restore normal native WebSocket transport selection.
+- [ ] 14.5 Verify the published candidate on hosted CI and review.

@@ -26646,7 +26646,7 @@ async def test_prewarm_uses_finite_revocable_queue_and_revokes_on_timeout(
 
     warmup_state = captured["warmup"]
     assert isinstance(warmup_state.event_queue, http_bridge_request_submit_module._HTTPBridgeLiveEventQueue)
-    assert warmup_state.event_queue.maxsize == http_bridge_request_submit_module._HTTP_BRIDGE_LIVE_EVENT_QUEUE_MAX_SIZE
+    assert warmup_state.event_queue.maxsize == 0
     assert warmup_state.event_queue_revoked.is_set()
     await warmup_state.event_queue.put("after-timeout")
     assert warmup_state.event_queue.empty()

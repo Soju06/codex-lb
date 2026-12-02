@@ -650,43 +650,6 @@ async def test_connect_responses_websocket_prefers_native_direct_transport(monke
 
 
 @pytest.mark.asyncio
-async def test_connect_responses_websocket_can_bypass_native_direct_transport(monkeypatch) -> None:
-    native_client = SimpleNamespace(
-        websocket=AsyncMock(side_effect=AssertionError("native transport must be bypassed"))
-    )
-    python_connection = _FakeConnection()
-    python_connect = AsyncMock(return_value=python_connection)
-    monkeypatch.setattr(proxy_websocket_module, "discover_native_egress_client", lambda: native_client)
-    monkeypatch.setattr(proxy_websocket_module, "websocket_connect", python_connect)
-    monkeypatch.setattr(
-        proxy_websocket_module,
-        "get_settings",
-        lambda: SimpleNamespace(
-            upstream_base_url="https://chatgpt.com/backend-api",
-            upstream_connect_timeout_seconds=7.0,
-            proxy_downstream_websocket_idle_timeout_seconds=120.0,
-            max_sse_event_bytes=4321,
-            upstream_websocket_trust_env=False,
-        ),
-    )
-
-    websocket = await connect_responses_websocket(
-        {},
-        "access-token",
-        "account-123",
-        allow_direct_egress=True,
-        use_native_egress=False,
-    )
-    await websocket.send_text("python-fallback")
-
-    native_client.websocket.assert_not_awaited()
-    python_connect.assert_awaited_once()
-    assert python_connection.sent == ["python-fallback"]
-    await websocket.close()
-    assert python_connection.closed is True
-
-
-@pytest.mark.asyncio
 async def test_connect_live_websocket_native_direct_preserves_subprotocol_offer(monkeypatch) -> None:
     native_websocket = _FakeNativeWebSocket(subprotocol="live.v1")
     native_client = SimpleNamespace(websocket=AsyncMock(return_value=native_websocket))

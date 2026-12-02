@@ -467,40 +467,30 @@ async def _enqueue_http_bridge_event(
             return False
         return True
 
-    async def put_with_request_deadline(item: str | None) -> bool:
-        deadline = getattr(request_state, "bridge_request_deadline", None)
-        has_deadline = deadline is not None
-        remaining_seconds = deadline - clock.monotonic() if has_deadline else 0.0
-        if has_deadline and remaining_seconds <= 0:
-            _expire_http_bridge_event_delivery(request_state, event_queue, item)
-            return False
-
-        try:
-            event_queue.put_nowait(item)
-        except asyncio.QueueFull:
-            if not has_deadline:
-                await event_queue.put(item)
-            else:
-                try:
-                    await scheduler.wait_for(event_queue.put(item), timeout=remaining_seconds)
-                except asyncio.TimeoutError:
-                    # The shared upstream reader must not remain parked behind
-                    # one paused downstream queue after this request's own
-                    # budget expires. Revocation stops this producer and lets
-                    # the reader settle sibling requests normally.
-                    _expire_http_bridge_event_delivery(request_state, event_queue, item)
-                    return False
-        return event_queue_revoked is None or not event_queue_revoked.is_set()
-
-    if not await put_with_request_deadline(event_block):
+    deadline = getattr(request_state, "bridge_request_deadline", None)
+    if deadline is not None and deadline <= clock.monotonic():
+        _expire_http_bridge_event_delivery(request_state, event_queue, event_block)
         return False
-    if terminal and not await put_with_request_deadline(None):
-        # If the terminal payload itself was accepted but its EOS marker could
-        # not fit before the deadline, preserve ordering with the queue's
-        # out-of-band abort marker where available.
-        _enqueue_http_bridge_abort_eos(request_state, event_queue)
+    if terminal:
+        return _enqueue_http_bridge_terminal_event(request_state, event_queue, event_block)
+
+    try:
+        event_queue.put_nowait(event_block)
+    except asyncio.QueueFull:
+        fail_delivery = getattr(event_queue, "fail_delivery_deadline", None)
+        if callable(fail_delivery):
+            fail_delivery(
+                format_sse_event(
+                    response_failed_event(
+                        "upstream_unavailable",
+                        "HTTP bridge request live event buffer is full",
+                        response_id=_websocket_downstream_response_id(request_state),
+                    )
+                )
+            )
+        _revoke_http_bridge_event_queue(request_state)
         return False
-    return True
+    return event_queue_revoked is None or not event_queue_revoked.is_set()
 
 
 async def _enqueue_http_bridge_deferred_event(

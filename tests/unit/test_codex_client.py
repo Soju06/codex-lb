@@ -902,24 +902,6 @@ async def test_websocket_success_returns_caller_owned_entered_context(
 
 
 @pytest.mark.asyncio
-async def test_routed_websocket_can_bypass_native_egress(route: ResolvedUpstreamRoute) -> None:
-    session = _Session()
-    native = _NativeClient()
-    client = CodexClient(session, native_egress_client=cast(Any, native))
-
-    result = await client.open_ws_with_route_metadata(
-        "wss://upstream.test",
-        route=route,
-        use_native_egress=False,
-    )
-
-    assert result.native is False
-    assert native.websocket_calls == []
-    assert len(session.calls) == 1
-    assert result.context is None
-
-
-@pytest.mark.asyncio
 async def test_websocket_connector_error_preserves_pre_dispatch_retry_provenance(
     route: ResolvedUpstreamRoute,
 ) -> None:

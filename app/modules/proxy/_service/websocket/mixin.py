@@ -4690,7 +4690,6 @@ class _WebSocketMixin:
         *,
         timeout_seconds: float,
         request_state: "_WebSocketRequestState | None" = None,
-        use_native_egress: bool = True,
     ) -> UpstreamWebSocket:
         proxy = cast(_WebSocketServiceProtocol, self)
         clock = clock_for(proxy)
@@ -4712,7 +4711,6 @@ class _WebSocketMixin:
                         account,
                         headers,
                         request_state=request_state,
-                        use_native_egress=use_native_egress,
                         connect_progress=connect_progress,
                     )
                 recovery.log_recovered()
@@ -4767,7 +4765,6 @@ class _WebSocketMixin:
         headers: dict[str, str],
         *,
         request_state: "_WebSocketRequestState | None" = None,
-        use_native_egress: bool = True,
         connect_progress: _WebSocketConnectProgress | None = None,
     ) -> UpstreamWebSocket:
         proxy = cast(_WebSocketServiceProtocol, self)
@@ -4812,7 +4809,6 @@ class _WebSocketMixin:
                         if request_state is not None and request_state.model is not None
                         else None
                     ),
-                    "use_native_egress": use_native_egress,
                 },
             )
             if request_state is not None:

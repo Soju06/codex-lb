@@ -1787,7 +1787,7 @@ class _HTTPBridgeMixin(
                     self._open_upstream_websocket_with_budget,
                     account,
                     connect_headers,
-                    optional_kwargs={"request_state": request_state, "use_native_egress": False},
+                    optional_kwargs={"request_state": request_state},
                     timeout_seconds=self._remaining_budget_seconds(deadline),
                 )
                 _record_same_account_takeover(
@@ -1824,7 +1824,7 @@ class _HTTPBridgeMixin(
                         account,
                         connect_headers,
                         timeout_seconds=self._remaining_budget_seconds(deadline),
-                        **{"request_state": request_state, "use_native_egress": False},
+                        request_state=request_state,
                     )
                     _record_same_account_takeover(
                         preferred_account_id=preferred_account_id,
@@ -2119,7 +2119,7 @@ class _HTTPBridgeMixin(
                     selected_account,
                     selected_headers,
                     timeout_seconds=self._remaining_budget_seconds(deadline),
-                    **{"request_state": request_state, "use_native_egress": False},
+                    request_state=request_state,
                 )
             except Exception:
                 session.closed = True

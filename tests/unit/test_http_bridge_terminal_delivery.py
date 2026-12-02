@@ -60,7 +60,7 @@ def _live_queue(*, maxsize: int) -> request_submit_module._HTTPBridgeLiveEventQu
 
 
 @pytest.mark.asyncio
-async def test_terminal_delivery_waits_for_attached_consumer_and_settles(
+async def test_terminal_delivery_settles_before_consumer_drains_full_queue(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     queue = _live_queue(maxsize=2)
@@ -93,16 +93,13 @@ async def test_terminal_delivery_waits_for_attached_consumer_and_settles(
         )
     )
 
-    await asyncio.sleep(0.05)
-    assert persist_task.done() is False
-    assert request_state.event_queue_revoked.is_set() is False
-    assert await queue.get() == "buffered-1"
-    assert await queue.get() == "buffered-2"
-    assert await queue.get() == terminal_event
-    assert await queue.get() is None
-
     assert await asyncio.wait_for(persist_task, timeout=0.2) is True
     settle_terminal_event.assert_awaited_once()
+    assert request_state.event_queue_revoked.is_set()
+    assert queue.get_nowait() == "buffered-1"
+    assert queue.get_nowait() == "buffered-2"
+    assert queue.get_nowait() == terminal_event
+    assert queue.get_nowait() is None
     assert not [
         task
         for task in asyncio.all_tasks()
@@ -228,13 +225,13 @@ async def test_terminal_delivery_preserves_cancellation_after_revoked_cleanup(
     await asyncio.wait_for(append_started.wait(), timeout=1.0)
     persist_task.cancel()
     release_append.set()
-    await asyncio.sleep(0.05)
-    assert persist_task.done() is False
-    queue.revoke()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(persist_task, timeout=1.0)
     settle_terminal_event.assert_awaited_once()
     assert request_state.event_queue_revoked.is_set()
+    assert queue.get_nowait() == "buffered"
+    assert queue.get_nowait() == 'data: {"type":"response.failed"}\n\n'
+    assert queue.get_nowait() is None
     queue.discard()
     assert live_event_budget.used_bytes == baseline_budget_bytes
 

@@ -6079,27 +6079,17 @@ client-disconnect and drain behavior MUST remain unchanged.
 
 ### Requirement: Live queue writes do not spawn per-event tasks
 
-HTTP-bridge live event writes MUST wait for finite queue capacity in the
-producer task without creating child enqueue, revocation, or cleanup tasks.
-A blocked payload MUST retain one process-wide byte reservation owned by that
-producer until the payload is enqueued or the wait ends. Cancellation or
-revocation before enqueue MUST release that reservation before returning,
-without an asynchronous cleanup wait. A producer cancelled after a capacity
-wakeup MUST NOT insert its payload or strand another waiting producer.
+The shared HTTP bridge reader MUST publish live events synchronously without
+waiting for downstream capacity or creating per-event tasks. An accepted
+payload reservation MUST be owned by its queue until consumption or discard.
+A rejected payload MUST NOT retain any byte reservation.
 
-#### Scenario: Blocked producer resumes without child tasks
+#### Scenario: Shared reader publishes without blocking
 
-- **GIVEN** a live queue is full and a producer waits with a reserved payload
-- **WHEN** its consumer drains a slot
-- **THEN** the producer enqueues that payload without spawning a child task
-- **AND** dequeue releases its byte reservation exactly once
-
-#### Scenario: Cancellation races a capacity wakeup
-
-- **GIVEN** multiple producers are waiting on a full live queue
-- **WHEN** a slot is drained and one awakened producer is cancelled before enqueue
-- **THEN** its payload reservation is released without inserting the payload
-- **AND** another waiting producer can use the available slot
+- **GIVEN** a live event fits the request and process budgets
+- **WHEN** the upstream reader publishes the event
+- **THEN** the event becomes available without spawning a task
+- **AND** dequeue releases its payload reservation exactly once
 
 ### Requirement: Live queue reads do not spawn per-event tasks
 
@@ -6118,14 +6108,12 @@ that event before reporting the timeout.
 
 ### Requirement: HTTP bridge live event delivery is bounded and deadline-aware
 
-For a streamed HTTP bridge Responses request, the proxy MUST retain live
-downstream events in a finite per-request queue and MUST apply backpressure to
-the shared upstream reader when that queue is full. The queue MUST use the
-existing process-wide retained-byte budget without adding an operator setting.
-When a full-queue enqueue reaches the request's existing bridge deadline, the
-proxy MUST revoke only that request's queue, return control to the shared
-reader without raising the enqueue timeout through the reader failure handler,
-and allow sibling request lifecycle and deadline settlement to continue.
+The shared upstream reader MUST publish live HTTP bridge Responses events
+without waiting for consumer capacity. The live queue MUST enforce a
+per-request byte cap under the existing process-wide budget. If a payload
+would exceed the cap, only its request MUST be revoked. The downstream
+consumer MUST receive its retained prefix, one `upstream_unavailable`
+failure, and EOS. A healthy same-session sibling MUST continue processing.
 
 If the request's enqueue deadline expires before an event payload is accepted,
 the live queue MUST retain that delivery failure independently of producer
@@ -6142,10 +6130,6 @@ generator is still attaching or consuming, the proxy MUST retain that queue
 until the selected terminal failure and end-of-stream marker are delivered.
 Only explicit downstream detachment or another proven absence of a downstream
 owner MAY discard the queue and release unread-byte reservations.
-HTTP-bridge upstream WebSockets MUST bypass native egress until native
-per-stream flow control and cancellation can be proven; this constraint MUST
-NOT disable native egress for unrelated WebSocket transports.
-
 #### Scenario: Owner recovery closes an attached child stream
 
 - **GIVEN** owner-forward recovery is yielding an attached local child stream while completion owns its queue
@@ -6153,24 +6137,22 @@ NOT disable native egress for unrelated WebSocket transports.
 - **THEN** the wrapper MUST await the child stream's closure before its outer detachment
 - **AND** child cleanup MUST revoke downstream delivery without relying on asynchronous-generator garbage collection
 
-#### Scenario: Terminal flush loses deferred output at the enqueue deadline
+#### Scenario: Terminal flush rejects deferred output at the live byte cap
 
 - **GIVEN** an attached consumer is paused and a terminal frame flushes more deferred reasoning events than its finite queue can retain
-- **WHEN** a deferred payload enqueue reaches the request deadline before the consumer resumes
+- **WHEN** a deferred payload exceeds the request byte cap
 - **THEN** the producer and its owned tasks finish without another downstream read
-- **AND** the consumer receives the retained prefix followed by a timeout failure and EOS, not successful completion
+- **AND** the consumer receives the retained prefix followed by a delivery failure and EOS, not successful completion
 - **AND** terminal persistence, settlement, and queue byte release still complete
 
-#### Scenario: Paused queue reaches its request deadline
+#### Scenario: Full live queue does not block a healthy same-session sibling
 
-- **GIVEN** an HTTP bridge request has a full live event queue and a paused
-  downstream consumer
-- **WHEN** the next upstream event cannot enqueue before that request's bridge
-  deadline
-- **THEN** the proxy revokes that request's queue and returns from the enqueue
-  without raising through the shared reader
-- **AND** a sibling pending request can settle its lifecycle or deadline while
-  the paused request remains bounded
+- **GIVEN** requests A and B share an upstream session with future deadlines
+- **WHEN** A's next live event exceeds its retained-byte cap
+- **THEN** the reader continues processing B without waiting for A to read
+- **AND** B completes successfully
+- **AND** A receives its preserved prefix, explicit failure, and EOS
+- **AND** consuming or discarding A's queue releases all of its reservations
 
 #### Scenario: Delayed generator receives a liveness terminal
 
@@ -7207,7 +7189,7 @@ Before an HTTP/SSE Responses request enters the upstream WebSocket session bridg
 
 ### Requirement: Responses WebSocket preserves bidirectional transport semantics
 
-The Responses WebSocket relay MUST preserve ordered text and binary messages, selected subprotocol response metadata, close codes, and terminal error delivery across its downstream and upstream boundaries. Except for HTTP-bridge upstream WebSockets, which MUST use the bounded-delivery compatibility fallback until native per-stream flow control and cancellation are proven, direct and account-routed upstream connections MUST use native Codex-family WebSocket egress when the fixed helper is available before dispatch, while Python MUST retain route-aware endpoint selection, fallback safety, metadata, and cleanup. Ping and pong control frames MUST remain transport-owned and MUST NOT surface as application events. A frame whose native send acknowledgement is ambiguous or failed MUST NOT be replayed.
+The Responses WebSocket relay MUST preserve ordered text and binary messages, selected subprotocol response metadata, close codes, and terminal error delivery across its downstream and upstream boundaries. Direct and account-routed upstream connections MUST use native Codex-family WebSocket egress when the fixed helper is available before dispatch, while Python MUST retain route-aware endpoint selection, fallback safety, metadata, and cleanup. Ping and pong control frames MUST remain transport-owned and MUST NOT surface as application events. A frame whose native send acknowledgement is ambiguous or failed MUST NOT be replayed.
 
 #### Scenario: Native direct relay preserves frames
 

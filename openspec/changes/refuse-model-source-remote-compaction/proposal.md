@@ -52,3 +52,11 @@ model that never touches a ChatGPT account, and kept retrying.
 Affected code: the Codex Responses route handler, the shared compact route
 handler, and the model-source denial helpers in `app/modules/proxy/api.py`.
 No dependency, database, configuration, or deployment changes.
+
+## Error status
+
+The 400 status is deliberate: Codex classifies `InvalidRequest` as terminal in
+`CodexErr::retry_delay`, so a client error of type `invalid_request_error` is
+the intended signal to stop remote compact retries. A 429 or 5xx invites
+retries against a path that can never succeed. See
+https://github.com/openai/codex/blob/440312f11396a58b312dd31798ec3393810d8ff8/codex-rs/protocol/src/error.rs#L406-L421.

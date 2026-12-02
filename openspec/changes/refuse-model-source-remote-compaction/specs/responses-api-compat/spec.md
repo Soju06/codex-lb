@@ -4,18 +4,12 @@
 
 ### Requirement: OpenAI-compatible sources route only compatible public routes
 
-OpenAI-compatible model sources SHALL be eligible for public OpenAI-compatible
-routes only when the source declares support for the route shape. Chat
-Completions-compatible sources MAY serve `/v1/chat/completions`.
-Responses-compatible sources MAY serve `/v1/responses` and
-`/backend-api/codex/responses`. Audio-transcriptions-compatible sources MAY
-serve `/v1/audio/transcriptions`. Codex-native compaction, file upload,
-control-plane, and websocket bridge paths MUST remain subscription-backed unless
-a later requirement explicitly defines OpenAI-compatible source behavior for
-those paths. A Codex-native compaction request for a model an enabled
-Responses-compatible source serves MUST be refused as defined by the
-"Model-source models refuse remote compaction" requirement rather than
-forwarded to the source or to a subscription account.
+OpenAI-compatible sources SHALL serve only supported route shapes:
+`/v1/chat/completions`, `/v1/responses`, `/backend-api/codex/responses`,
+or `/v1/audio/transcriptions`. Native compaction, file upload, control-plane
+and WebSocket bridge routes MUST remain subscription-backed unless an explicit
+requirement defines source behavior. For compaction, apply the refusal rule
+below.
 
 #### Scenario: Chat completions routes to OpenAI-compatible source
 
@@ -88,36 +82,11 @@ forwarded to the source or to a subscription account.
 
 ### Requirement: Model-source models refuse remote compaction
 
-The proxy MUST refuse Codex remote compaction for a model that an enabled
-Responses-capable model source serves. Such a source cannot emit a `compaction`
-output item, and handing the request to a subscription account instead spends
-account selection, admission, and a usage reservation on a model that never
-touches that account. When a `POST /backend-api/codex/responses` request
-carries a terminal `compaction_trigger`, or a
-`POST /backend-api/codex/responses/compact` or `POST /v1/responses/compact`
-request is received, and the requested model is served by an enabled
-Responses-capable model source, the proxy MUST answer HTTP 400 with error type
-`invalid_request_error` and code `compaction_unsupported` before any
-subscription account selection, admission gate, or usage reservation. The
-refusal MUST NOT create a request log entry for a dispatch that never happened.
-
-Source ownership SHALL be decided by the ordinary Responses source-selection
-rules: the raw client alias then the normalized model, the API key model
-allowlist, the source assignment scope, and subscription-registry precedence.
-A subscription-registry model that an unscoped API key never source-routes
-MUST keep reaching the subscription compact flow even when a source lists the
-same slug. A terminal-trigger request whose `previous_response_id` has a
-recorded subscription owner MUST also keep the subscription compact flow,
-even when the API key's source scope lists the same model. A model served only by a disabled source or a disabled source model
-MUST be refused at the same boundary with the existing HTTP 503
-`model_source_disabled` response, so a compaction request never hands a
-source-owned slug to a subscription account.
-
-The 400 status is deliberate: Codex classifies `InvalidRequest` as terminal in
-`CodexErr::retry_delay`, so a client error of type `invalid_request_error` is
-the intended signal to stop remote compact retries. A 429 or 5xx invites
-retries against a path that can never succeed. See
-https://github.com/openai/codex/blob/440312f11396a58b312dd31798ec3393810d8ff8/codex-rs/protocol/src/error.rs#L406-L421.
+The proxy MUST return HTTP 400 `invalid_request_error` /
+`compaction_unsupported` for an enabled Responses source model on a standalone
+compact POST or a native Responses POST with a terminal `compaction_trigger`.
+The refusal MUST occur before subscription selection, admission or usage
+reservation, with no dispatch log entry.
 
 #### Scenario: Standalone compact request for a source model is refused
 
@@ -135,6 +104,13 @@ https://github.com/openai/codex/blob/440312f11396a58b312dd31798ec3393810d8ff8/co
 - **WHEN** a client calls `POST /backend-api/codex/responses` for that model
   without a `compaction_trigger` item
 - **THEN** the proxy forwards the request to that source's Responses endpoint
+
+### Requirement: Compaction refusal uses ordinary source selection
+
+The proxy MUST try the raw alias before the normalized model and honor the API
+key model allowlist, source assignment scope and subscription-registry precedence.
+For a model served only by a disabled source or source model, the proxy MUST
+return the existing HTTP 503 `model_source_disabled` at the same boundary.
 
 #### Scenario: Compaction for a disabled-source model is refused as disabled
 
@@ -154,6 +130,12 @@ https://github.com/openai/codex/blob/440312f11396a58b312dd31798ec3393810d8ff8/co
   model with a terminal `compaction_trigger` item
 - **THEN** the request reaches subscription account selection for the compact flow
 - **AND** it is not refused with `compaction_unsupported`
+
+### Requirement: Subscription owner takes precedence over compaction refusal
+
+A terminal-trigger request whose `previous_response_id` has a recorded
+subscription owner MUST keep the subscription compact flow, including when the
+API key's source scope lists the same model.
 
 #### Scenario: Subscription continuity takes precedence over compaction refusal
 

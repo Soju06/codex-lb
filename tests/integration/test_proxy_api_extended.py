@@ -3903,9 +3903,12 @@ async def test_codex_route_stream_responses_keeps_client_alive_while_bridge_cool
 async def test_proxy_stream_retries_rate_limit_then_success(async_client, monkeypatch):
     expected_account_id_1 = await _import_account(async_client, "acc_1", "one@example.com")
     expected_account_id_2 = await _import_account(async_client, "acc_2", "two@example.com")
+    stored_ids = {"acc_1": expected_account_id_1, "acc_2": expected_account_id_2}
+    attempted_accounts: list[str] = []
 
     async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
-        if account_id == "acc_1":
+        attempted_accounts.append(account_id)
+        if len(attempted_accounts) == 1:
             event = {
                 "type": "response.failed",
                 "response": {"error": {"code": "rate_limit_exceeded", "message": "slow down"}},
@@ -3931,24 +3934,28 @@ async def test_proxy_stream_retries_rate_limit_then_success(async_client, monkey
 
     event = _extract_first_event(lines)
     assert event["type"] == "response.completed"
+    assert event["response"]["id"] == "resp_2"
+    assert len(attempted_accounts) == 2
+    assert set(attempted_accounts) == set(stored_ids)
+    limited_account_id, successful_account_id = (stored_ids[account_id] for account_id in attempted_accounts)
 
     async with SessionLocal() as session:
         result = await session.execute(select(RequestLog).order_by(RequestLog.requested_at.desc()))
         logs = list(result.scalars().all())
         assert len(logs) == 2
         by_account = {log.account_id: log for log in logs}
-        assert by_account[expected_account_id_1].status == "error"
-        assert by_account[expected_account_id_1].error_code == "rate_limit_exceeded"
-        assert by_account[expected_account_id_1].error_message == "slow down"
-        assert by_account[expected_account_id_2].status == "success"
+        assert by_account[limited_account_id].status == "error"
+        assert by_account[limited_account_id].error_code == "rate_limit_exceeded"
+        assert by_account[limited_account_id].error_message == "slow down"
+        assert by_account[successful_account_id].status == "success"
 
     async with SessionLocal() as session:
-        acc1 = await session.get(Account, expected_account_id_1)
-        acc2 = await session.get(Account, expected_account_id_2)
-        assert acc1 is not None
-        assert acc2 is not None
-        assert acc1.status == AccountStatus.RATE_LIMITED
-        assert acc2.status == AccountStatus.ACTIVE
+        limited_account = await session.get(Account, limited_account_id)
+        successful_account = await session.get(Account, successful_account_id)
+        assert limited_account is not None
+        assert successful_account is not None
+        assert limited_account.status == AccountStatus.RATE_LIMITED
+        assert successful_account.status == AccountStatus.ACTIVE
 
 
 @pytest.mark.asyncio

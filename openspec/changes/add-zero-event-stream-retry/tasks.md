@@ -9,7 +9,7 @@
 - [x] 2.1 Extend `_ChatBridgeRecovery` with a separate N=1 budget, backoff state, and attempt counter.
 - [x] 2.2 Add typed physical-attempt evidence for `peer_1011` and `no_close_frame`, including `close_origin`, `close_code`, `sent_unconfirmed`, monotonic `application_event_seen`, and downstream business-yield state.
 - [x] 2.3 Add a pure eligibility helper; generic 502/503, local watchdog, unknown provenance, any application event, or any business yield is ineligible.
-- [x] 2.4 Add unit tests for every eligibility branch, SSE keepalive comments, buffered reasoning, event/yield races, and cancellation.
+- [x] 2.4 Cover every eligibility branch, keepalive comments, and cancellation in unit tests; cover buffered reasoning, event-before-retry, and downstream-yield-before-retry on the real Chat integration path; retain the finalizer's post-cleanup live-witness recheck. A concurrent cleanup-window parser-event race is unreachable: the same upstream reader parses events and finalizes the failed attempt, and every matched application event marks `application_event_seen` before Chat downstream consumption.
 
 ## 3. Finalizer and bridge lifecycle integration
 

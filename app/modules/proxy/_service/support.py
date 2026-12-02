@@ -1330,9 +1330,9 @@ class _WebSocketRequestState:
     capacity_startup_ready_event: asyncio.Event | None = None
 
 
-def _websocket_unacknowledged_dispatch(request_state: _WebSocketRequestState) -> bool:
+def _websocket_unacknowledged_dispatch(request_state: _WebSocketRequestState, *, send_attempted: bool = False) -> bool:
     return (
-        request_state.response_create_sent_at is not None
+        (send_attempted or request_state.response_create_sent_at is not None)
         and request_state.response_id is None
         and request_state.replay_downstream_response_id is None
         and request_state.latency_response_created_ms is None
@@ -1431,13 +1431,9 @@ class _HTTPBridgeSession:
     # through this task so invalidation and shutdown can distinguish a rejected
     # session from one whose socket and leases actually have a close owner.
     resource_close_task: asyncio.Task[None] | None = None
-    # ``closed`` rejects new admissions but is written by many unrelated
-    # retirement paths; it never proves that a sender owns pending settlement.
-    # Only the submitter may claim this, while holding ``lifecycle_lock``, when
-    # its own send reports a liveness timeout. The reader remains the default
-    # settlement owner for every other close, including an already-closed
-    # session whose still-running transport later loses heartbeat liveness.
-    liveness_settlement_owner: Literal["send"] | None = None
+    # Set beside a terminal send failure under lifecycle_lock. The reader
+    # must leave the pending deque to the sender after it publishes this claim.
+    send_settlement_claimed: bool = False
     # Set when the session proved silent/wedged (reattached stream with
     # response events but no ``response.created``, or repeated eventless
     # timeouts). A quarantined session must never be selected for reuse or
@@ -1474,17 +1470,6 @@ class _HTTPBridgeSession:
         self.headers = headers
         self.upstream = upstream
         self.access_token_expires_at = access_token_expires_at
-
-    def claim_liveness_settlement(self) -> bool:
-        """Claim whole-deque settlement for a liveness-failed submitter.
-
-        The caller must hold ``lifecycle_lock`` across the failing send and
-        this synchronous claim so the reader cannot settle the same deque.
-        """
-
-        if self.liveness_settlement_owner is None:
-            self.liveness_settlement_owner = "send"
-        return self.liveness_settlement_owner == "send"
 
 
 def _complete_http_bridge_handoff(

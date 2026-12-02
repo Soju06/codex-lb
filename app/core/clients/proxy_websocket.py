@@ -245,9 +245,10 @@ def normalize_native_websocket_failure_phase(phase: object) -> str | None:
 class UpstreamWebSocketTransportError(RuntimeError):
     """Credential-safe post-connect transport failure with stable classification."""
 
-    def __init__(self, message: str, *, error_code: str) -> None:
+    def __init__(self, message: str, *, error_code: str, close_code: int | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.close_code = close_code
 
 
 def _websocket_transport_error_code(exc: BaseException, *, uses_proxy: bool) -> str:
@@ -262,11 +263,8 @@ def _websocket_transport_error_code(exc: BaseException, *, uses_proxy: bool) -> 
 
 # RFC 6455 close code 1009: a websocket message exceeded a message-size
 # limit. Adapters expose this code only for a received peer rejection.
-# Bridge/relay owners classify it as the terminal, non-retryable client
-# error ``payload_too_large`` instead of ``stream_incomplete``, so the
-# account is neither penalized nor rotated. The classification is
-# close-code-exact: 1006/None (generic disconnect) and 1000 (clean) keep
-# their existing semantics.
+# It stops replay without affecting account health. Bridge/relay owners can
+# attribute a client payload error only when they have request-level evidence.
 UPSTREAM_WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE: Final[int] = 1009
 
 
@@ -361,9 +359,15 @@ async def _raise_websocket_send_error(
             raise UpstreamWebSocketTransportError(
                 _UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_MESSAGE, error_code=UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
             ) from None
-        if exc.rcvd is not None and is_upstream_message_too_big_close_code(exc.rcvd.code):
+        if (
+            exc.rcvd is not None
+            and exc.rcvd_then_sent is not False
+            and is_upstream_message_too_big_close_code(exc.rcvd.code)
+        ):
             raise UpstreamWebSocketTransportError(
-                upstream_websocket_payload_too_large_message(), error_code="payload_too_large"
+                "Upstream websocket closed before response.completed",
+                error_code="stream_incomplete",
+                close_code=exc.rcvd.code,
             ) from None
     error_code = _websocket_transport_error_code(exc, uses_proxy=uses_proxy)
     await _rotate_after_websocket_network_failure(error_code)

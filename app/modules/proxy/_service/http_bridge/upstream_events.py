@@ -2348,6 +2348,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                     if retried:
                         continue
                     async with session.lifecycle_lock:
+                        if session.send_settlement_claimed:
+                            break
                         await self._fail_http_bridge_reader_and_maybe_retire(
                             session,
                             error_code=receive_timeout.error_code,
@@ -2442,10 +2444,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     )
                 )
                 async with session.lifecycle_lock:
-                    if (
-                        session.liveness_settlement_owner == "send"
-                        and message.error_code == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
-                    ):
+                    if session.send_settlement_claimed:
                         # A submitter publishes this dedicated claim beside the
                         # failing send while holding lifecycle_lock. ``closed``
                         # alone is only an admission/retirement state and must
@@ -2509,10 +2508,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             error_code = exc.error_code if isinstance(exc, UpstreamWebSocketTransportError) else "stream_incomplete"
             account_neutral = is_account_neutral_websocket_error_code(error_code)
             async with session.lifecycle_lock:
-                if not (
-                    session.liveness_settlement_owner == "send"
-                    and error_code == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
-                ):
+                if not session.send_settlement_claimed:
                     # Match the message path above when receive() raises while
                     # a concurrent send failure already owns settlement.
                     await self._fail_http_bridge_reader_and_maybe_retire(

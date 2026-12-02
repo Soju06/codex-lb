@@ -1,7 +1,7 @@
 """Offline route and adapter regressions for received peer 1009 during send."""
 
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -11,6 +11,7 @@ from websockets.frames import Close
 
 from app.core.clients import proxy_websocket
 from app.core.clients.proxy_websocket import (
+    UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
     UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE,
     UpstreamWebSocketTransportError,
     WebsocketsUpstreamWebSocket,
@@ -93,7 +94,7 @@ async def test_send_close_1009_is_terminal_and_next_image_succeeds(
     monkeypatch.setattr(proxy_websocket, "_rotate_after_websocket_network_failure", rotate)
     close = Close(1009, "message too big")
     exc = ConnectionClosedError(close if peer_rejection else None, close, True if peer_rejection else None)
-    adapter = WebsocketsUpstreamWebSocket(SimpleNamespace(send=AsyncMock(side_effect=exc)))
+    adapter = WebsocketsUpstreamWebSocket(cast(Any, SimpleNamespace(send=AsyncMock(side_effect=exc))))
 
     class Rejected(_PromotionUpstreamWebSocket):
         async def send_text(self, text):
@@ -150,16 +151,29 @@ async def test_send_close_1009_is_terminal_and_next_image_succeeds(
 async def test_send_classification_requires_received_peer_1009(method, payload, peer):
     exc = ConnectionClosedError(Close(peer, "") if peer else None, Close(1009, ""), True if peer else None)
     connection = SimpleNamespace(send=AsyncMock(side_effect=exc))
-    adapter = WebsocketsUpstreamWebSocket(connection)
+    adapter = WebsocketsUpstreamWebSocket(cast(Any, connection))
     with pytest.raises(UpstreamWebSocketTransportError) as error:
         await getattr(adapter, method)(payload)
     assert (
         error.value.error_code
         == {
-            1009: "payload_too_large",
+            1009: "stream_incomplete",
             1000: "upstream_unavailable",
             1006: "upstream_unavailable",
             None: UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE,
         }[peer]
     )
+    assert error.value.close_code == (1009 if peer == 1009 else None)
     connection.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_send_1009_reply_to_local_heartbeat_close_keeps_liveness_provenance():
+    close = ConnectionClosedError(Close(1009, ""), Close(1011, "keepalive ping timeout"), False)
+    adapter = WebsocketsUpstreamWebSocket(cast(Any, SimpleNamespace(send=AsyncMock(side_effect=close))))
+
+    with pytest.raises(UpstreamWebSocketTransportError) as error:
+        await adapter.send_text("{}")
+
+    assert error.value.error_code == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
+    assert error.value.close_code is None

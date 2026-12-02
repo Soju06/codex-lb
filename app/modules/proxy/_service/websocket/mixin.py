@@ -2852,6 +2852,19 @@ class _WebSocketMixin:
                     if not await quiesce_current_upstream_reader_after_send_failure():
                         break
                     reader_replay = take_reader_replay_request_state()
+                    peer_size_close = is_upstream_message_too_big_close_code(exc.close_code)
+                    error_code = exc.error_code
+                    error_message = str(exc)
+                    if peer_size_close and reader_replay is None and request_state is not None:
+                        async with pending_lock:
+                            if (
+                                len(pending_requests) == 1
+                                and pending_requests[0] is request_state
+                                and _websocket_unacknowledged_dispatch(request_state)
+                            ):
+                                error_code = "payload_too_large"
+                                error_message = _upstream_websocket_payload_too_large_message()
+                    account_neutral = peer_size_close or is_account_neutral_websocket_error_code(exc.error_code)
                     if reader_replay is not None:
                         # Publish ownership outside upstream_control before the
                         # first finalization await. Scope cancellation can then
@@ -2864,14 +2877,14 @@ class _WebSocketMixin:
                                 account_id_value=account.id if account else None,
                                 pending_requests=deque([owned_request_state]),
                                 pending_lock=anyio.Lock(),
-                                error_code=exc.error_code,
-                                error_message=str(exc),
+                                error_code=error_code,
+                                error_message=error_message,
                                 api_key=api_key,
                                 websocket=websocket,
                                 client_send_lock=client_send_lock,
                                 response_create_gate=response_create_gate,
                                 downstream_activity=downstream_activity,
-                                penalize_account=not is_account_neutral_websocket_error_code(exc.error_code),
+                                penalize_account=not account_neutral,
                             ),
                             name="proxy-websocket-finalization-transport-send-failure",
                         )
@@ -2888,14 +2901,14 @@ class _WebSocketMixin:
                         account_id_value=account.id if account else None,
                         pending_requests=pending_requests,
                         pending_lock=pending_lock,
-                        error_code=exc.error_code,
-                        error_message=str(exc),
+                        error_code=error_code,
+                        error_message=error_message,
                         api_key=api_key,
                         websocket=websocket,
                         client_send_lock=client_send_lock,
                         response_create_gate=response_create_gate,
                         downstream_activity=downstream_activity,
-                        penalize_account=not is_account_neutral_websocket_error_code(exc.error_code),
+                        penalize_account=not account_neutral,
                         suppress_sequenced_downstream_errors=sequenced_downstream_replay_refused,
                     )
                     if sequenced_downstream_replay_refused:

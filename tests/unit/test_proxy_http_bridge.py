@@ -30683,11 +30683,15 @@ async def test_http_bridge_liveness_timeout_is_neutral_not_replayed_and_forces_r
     [False, True],
     ids=["normal", "cancelled-after-claim"],
 )
-async def test_http_bridge_liveness_send_receive_race_settles_request_once(
+@pytest.mark.parametrize("peer_rejection", [False, True])
+async def test_http_bridge_send_receive_race_settles_pending_requests_once(
     monkeypatch: pytest.MonkeyPatch,
     cancel_submitter: bool,
+    peer_rejection: bool,
 ) -> None:
-    class RacingLivenessUpstream:
+    failure_code = "stream_incomplete" if peer_rejection else UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
+
+    class RacingUpstream:
         def __init__(self) -> None:
             self.send_started = asyncio.Event()
             self.receive_returned = asyncio.Event()
@@ -30699,6 +30703,12 @@ async def test_http_bridge_liveness_send_receive_race_settles_request_once(
             # Let the reader queue on lifecycle_lock before the submitter
             # publishes its send-side failure ownership and releases the lock.
             await asyncio.sleep(0)
+            if peer_rejection:
+                close = Close(1009, "message too big")
+                adapter = WebsocketsUpstreamWebSocket(
+                    cast(Any, SimpleNamespace(send=AsyncMock(side_effect=ConnectionClosedError(close, close, True))))
+                )
+                await adapter.send_text(_text)
             raise UpstreamWebSocketTransportError(
                 "Codex upstream websocket send failed: heartbeat expired",
                 error_code=UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
@@ -30707,6 +30717,8 @@ async def test_http_bridge_liveness_send_receive_race_settles_request_once(
         async def receive(self) -> UpstreamWebSocketMessage:
             await self.send_started.wait()
             self.receive_returned.set()
+            if peer_rejection:
+                return UpstreamWebSocketMessage(kind="close", close_code=1009, close_frame_received=True)
             return UpstreamWebSocketMessage(
                 kind="error",
                 error="Codex upstream websocket receive failed: heartbeat expired",
@@ -30742,7 +30754,7 @@ async def test_http_bridge_liveness_send_receive_race_settles_request_once(
         transport="http",
         skip_request_log=True,
     )
-    upstream = RacingLivenessUpstream()
+    upstream = RacingUpstream()
     session = _make_bridge_session(
         key_value="bridge-liveness-race",
         pending_requests=deque([sibling_state]),
@@ -30750,6 +30762,25 @@ async def test_http_bridge_liveness_send_receive_race_settles_request_once(
     )
     session.upstream = cast(UpstreamWebSocket, upstream)
     service._http_bridge_sessions[session.key] = session
+    mark_rejected = AsyncMock(return_value=True)
+    update_operation = AsyncMock(return_value=True)
+    if peer_rejection:
+        session.durable_session_id = "send-race-session"
+        session.durable_owner_epoch = 7
+        sibling_state.operation_id = "send-race-sibling"
+        sibling_state.operation_dispatched = True
+        sibling_state.response_event_count = 1
+        request_state.operation_id = "send-race-current"
+        request_state.operation_registered = True
+        request_state.response_create_max_bytes_override = 1_000_000
+        service._durable_bridge = cast(
+            Any,
+            SimpleNamespace(
+                lookup_retry_circuit=AsyncMock(return_value=None),
+                mark_operation_rejected=mark_rejected,
+                update_operation=update_operation,
+            ),
+        )
     fail_pending = AsyncMock(wraps=service._fail_pending_websocket_requests)
     retire = AsyncMock()
     retry_precreated = AsyncMock(return_value=True)
@@ -30784,7 +30815,7 @@ async def test_http_bridge_liveness_send_receive_race_settles_request_once(
     try:
         if cancel_submitter:
             await asyncio.wait_for(settlement_started.wait(), timeout=1.0)
-            assert session.liveness_settlement_owner == "send"
+            assert session.send_settlement_claimed
             submit_task.cancel()
             await asyncio.sleep(0)
             assert submit_task.done() is False
@@ -30794,7 +30825,10 @@ async def test_http_bridge_liveness_send_receive_race_settles_request_once(
         else:
             with pytest.raises(ProxyResponseError) as exc_info:
                 await submit_task
-            assert exc_info.value.payload["error"]["code"] == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
+            assert exc_info.value.status_code == 502
+            assert exc_info.value.payload["error"]["code"] == failure_code
+            if peer_rejection:
+                assert "may still be executing" in exc_info.value.payload["error"]["message"]
         await asyncio.wait_for(reader_task, timeout=1.0)
     finally:
         allow_settlement.set()
@@ -30812,26 +30846,37 @@ async def test_http_bridge_liveness_send_receive_race_settles_request_once(
     for event_queue in (sibling_queue, request_queue):
         terminal_event = await asyncio.wait_for(event_queue.get(), timeout=0.1)
         assert terminal_event is not None
-        assert UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE in terminal_event
+        assert failure_code in terminal_event
+        if peer_rejection and event_queue is request_queue:
+            assert "may still be executing" in terminal_event
         assert await asyncio.wait_for(event_queue.get(), timeout=0.1) is None
     assert request_state.replay_count == 0
     assert session.pending_requests == deque()
     assert session.queued_request_count == 0
     assert session.closed is True
-    assert session.liveness_settlement_owner == "send"
+    assert session.send_settlement_claimed
     retire.assert_awaited_once()
     retire_call = retire.await_args
     assert retire_call is not None
     assert retire_call.args == (session,)
-    assert retire_call.kwargs["detail"] == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
-    assert retire_call.kwargs["response_events_seen"] == 0
+    assert retire_call.kwargs["detail"] == ("payload_too_large" if peer_rejection else failure_code)
+    assert retire_call.kwargs["response_events_seen"] == int(peer_rejection)
     assert retire_call.kwargs["retired_request_count"] == 2
     assert request_state.response_create_attempt is not None
     retry_circuit_attempt_selection = retire_call.kwargs["retry_circuit_attempt_selection"]
     assert retry_circuit_attempt_selection.attempt is request_state.response_create_attempt
     assert request_state.response_create_attempt.disarmed is True
-    assert "http-bridge-liveness-send-settlement" in scheduler.task_names
-    assert "_settle_claimed_http_bridge_liveness_failure" in scheduler.task_coroutines
+    assert "http-bridge-send-settlement" in scheduler.task_names
+    assert "_settle_claimed_http_bridge_send_failure" in scheduler.task_coroutines
+    if peer_rejection:
+        mark_rejected.assert_not_awaited()
+        assert [
+            (call.kwargs["operation_id"], call.kwargs["state"], call.kwargs["session_id"], call.kwargs["owner_epoch"])
+            for call in update_operation.await_args_list
+        ] == [
+            ("send-race-sibling", "acknowledged", "send-race-session", 7),
+            ("send-race-current", "unknown", "send-race-session", 7),
+        ]
 
 
 @pytest.mark.asyncio
@@ -30925,7 +30970,7 @@ async def test_http_bridge_closed_without_liveness_claim_still_settles_pending_s
         assert exc_info.value.payload["error"]["code"] == "bridge_continuity_persistence_failed"
         record_recovery_attempt.assert_awaited_once()
         assert session.closed is True
-        assert session.liveness_settlement_owner is None
+        assert not session.send_settlement_claimed
         assert session.pending_requests == deque(siblings)
 
         upstream.release_liveness.set()
@@ -34241,12 +34286,16 @@ async def test_http_bridge_reader_fences_eventless_peer_rejection(
     assert [call[0] for call in writes.mock_calls] == (
         ["mark_operation_rejected"] if rejected else ["mark_operation_rejected", "update_operation"]
     )
-    rejected_kwargs = writes.mark_operation_rejected.await_args.kwargs
+    rejected_call = writes.mark_operation_rejected.await_args
+    assert rejected_call is not None
+    rejected_kwargs = rejected_call.kwargs
     assert rejected_kwargs["operation_id"] == "operation-peer-rejection"
     assert rejected_kwargs["session_id"] == "session-peer-rejection"
     assert rejected_kwargs["owner_epoch"] == 7
     if not rejected:
-        assert writes.update_operation.await_args.kwargs["state"] == "unknown"
+        updated_call = writes.update_operation.await_args
+        assert updated_call is not None
+        assert updated_call.kwargs["state"] == "unknown"
 
 
 def test_model_replacement_evidence_only_exempts_the_rejected_image_attempt() -> None:
@@ -34312,6 +34361,8 @@ async def test_http_bridge_reader_failure_classifies_each_operation_from_its_own
         pending_requests=deque([eventless, streamed, buffered_output]),
         queued_request_count=3,
     )
+    session.durable_session_id = "session-per-operation-close-classification"
+    session.durable_owner_epoch = 7
     event_order: list[str] = []
     update_operation = AsyncMock()
 
@@ -34337,9 +34388,13 @@ async def test_http_bridge_reader_failure_classifies_each_operation_from_its_own
     )
 
     mark_rejected.assert_not_awaited()
-    assert fail_pending.await_args.kwargs["error_code"] == "stream_incomplete"
-    assert fail_pending.await_args.kwargs["penalize_account"] is not peer_rejection
-    assert retire.await_args.kwargs["detail"] == ("payload_too_large" if peer_rejection else "stream_incomplete")
+    failure_call = fail_pending.await_args
+    retire_call = retire.await_args
+    assert failure_call is not None
+    assert retire_call is not None
+    assert failure_call.kwargs["error_code"] == "stream_incomplete"
+    assert failure_call.kwargs["penalize_account"] is not peer_rejection
+    assert retire_call.kwargs["detail"] == ("payload_too_large" if peer_rejection else "stream_incomplete")
     assert [call.kwargs["state"] for call in update_operation.await_args_list] == [
         "unknown",
         "acknowledged",

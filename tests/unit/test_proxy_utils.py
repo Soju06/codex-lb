@@ -52681,8 +52681,9 @@ async def test_submit_http_bridge_peer_1009_stays_terminal_400_when_operation_ma
         operation_registered=True,
     )
     send_error = UpstreamWebSocketTransportError(
-        "upstream websocket closed with 1009 message too big",
-        error_code="payload_too_large",
+        "Upstream websocket closed before response.completed",
+        error_code="stream_incomplete",
+        close_code=1009,
     )
     upstream_close = AsyncMock()
     session = proxy_service._HTTPBridgeSession(

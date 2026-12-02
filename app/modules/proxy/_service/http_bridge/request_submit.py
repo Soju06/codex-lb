@@ -44,6 +44,8 @@ from app.core.clients.proxy_websocket import (
     UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
     UpstreamWebSocketTransportError,
     is_account_neutral_websocket_error_code,
+    is_upstream_message_too_big_close_code,
+    upstream_websocket_payload_too_large_message,
 )
 from app.core.clients.thread_cache_identity import (
     THREAD_CACHE_IDENTITY_MODE_SHARED,
@@ -186,6 +188,7 @@ from app.modules.proxy._service.support import (
     _HTTPBridgeSession,
     _request_log_client_fields,
     _websocket_request_can_replay_before_visible_output,
+    _websocket_unacknowledged_dispatch,
     _WebSocketRequestState,
 )
 from app.modules.proxy._service.support import (
@@ -456,23 +459,24 @@ async def _send_http_bridge_request_text_with_archive_id(
         reset_request_id(token)
 
 
-async def _settle_claimed_http_bridge_liveness_failure(
+async def _settle_claimed_http_bridge_send_failure(
     service: Any,
     session: "_HTTPBridgeSession",
     *,
+    error_code: str,
     error_message: str,
+    upstream_close_code: int | None,
 ) -> None:
     """Finish the pending-deque settlement claimed beside a failed send."""
 
-    if session.liveness_settlement_owner != "send":
-        raise RuntimeError("HTTP bridge liveness settlement started without the send claim")
     async with session.lifecycle_lock:
         await service._fail_http_bridge_reader_and_maybe_retire(
             session,
-            error_code=UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
+            error_code=error_code,
             error_message=error_message,
             penalize_account=False,
             force_retire=True,
+            upstream_close_code=upstream_close_code,
         )
 
 
@@ -1729,6 +1733,8 @@ class _HTTPBridgeRequestSubmitMixin:
         text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
         request_state.session_previous_gap_ms = int(max(0.0, request_state.started_at - session.last_used_at) * 1000)
         gate_acquired = False
+        peer_close_code: int | None = None
+        attributed_peer_rejection = False
         request_enqueued = False
         admission_waiter_registered = False
         try:
@@ -2231,15 +2237,22 @@ class _HTTPBridgeRequestSubmitMixin:
                         session.closed = True
                         session.upstream_control.reconnect_requested = True
                         session.upstream_control.retire_after_drain = True
-                        if (
-                            isinstance(exc, UpstreamWebSocketTransportError)
-                            and exc.error_code == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
-                        ):
-                            # Only this narrow claim, not ``closed``, tells the
-                            # reader that the submitter will settle siblings.
-                            # Keep it inside lifecycle_lock with the failing
-                            # send so the reader cannot observe an ownership gap.
-                            session.claim_liveness_settlement()
+                        if isinstance(exc, UpstreamWebSocketTransportError):
+                            if is_upstream_message_too_big_close_code(exc.close_code):
+                                peer_close_code = exc.close_code
+                                async with session.pending_lock:
+                                    attributed_peer_rejection = (
+                                        len(session.pending_requests) == 1
+                                        and session.pending_requests[0] is request_state
+                                        and _websocket_unacknowledged_dispatch(
+                                            request_state, send_attempted=upstream_send_started
+                                        )
+                                    )
+                            if (
+                                peer_close_code is not None
+                                or exc.error_code == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
+                            ):
+                                session.send_settlement_claimed = True
                         raise
                     request_state.recovery_attempt_dispatched = True
                     request_state.operation_dispatched = request_state.operation_id is not None
@@ -2322,6 +2335,9 @@ class _HTTPBridgeRequestSubmitMixin:
             # only failures proven to precede dispatch may be replayed.
             error_code = exc.error_code if isinstance(exc, UpstreamWebSocketTransportError) else "stream_incomplete"
             failure_error_message = str(exc) or "Upstream websocket closed before response.completed"
+            if attributed_peer_rejection:
+                error_code = "payload_too_large"
+                failure_error_message = upstream_websocket_payload_too_large_message()
             # An image-bearing send that may already be executing upstream
             # must never be auto-retried; the caller needs the duplicate risk
             # stated in the error it receives.
@@ -2333,8 +2349,10 @@ class _HTTPBridgeRequestSubmitMixin:
             # Liveness expiry and local network loss are transport failures,
             # not evidence against the selected account. Keep this in sync
             # with the reader path's shared provenance classification.
-            account_neutral = error_code == "payload_too_large" or is_account_neutral_websocket_error_code(error_code)
-            if error_code == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE:
+            account_neutral = peer_close_code is not None or is_account_neutral_websocket_error_code(error_code)
+            if error_code == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE or (
+                peer_close_code is not None and not attributed_peer_rejection
+            ):
                 # The sender claimed ownership beside the failing send while
                 # holding lifecycle_lock. It therefore owns the entire session
                 # deque, including older in-flight requests; settling only this
@@ -2343,116 +2361,129 @@ class _HTTPBridgeRequestSubmitMixin:
                 # claim. Shielding it makes cancellation wait for settlement,
                 # so the claim can never outlive its exactly-once owner.
                 settlement_task = scheduler_for(self).create_task(
-                    _settle_claimed_http_bridge_liveness_failure(
+                    _settle_claimed_http_bridge_send_failure(
                         self,
                         session,
-                        error_message=str(exc) or "Upstream websocket liveness failed",
+                        error_code=error_code,
+                        error_message=str(exc) or "Upstream websocket closed before response.completed",
+                        upstream_close_code=peer_close_code,
                     ),
-                    name="http-bridge-liveness-send-settlement",
+                    name="http-bridge-send-settlement",
                 )
                 _, settlement_cancellation = await _await_task_deferring_cancellation(settlement_task)
                 if settlement_cancellation is not None:
                     raise settlement_cancellation
             else:
-                # Once the operation-tagged frame has been handed to the
-                # socket, the transport exception is ambiguous: upstream may
-                # have accepted it even though this worker saw no
-                # acknowledgement. Persist UNKNOWN under the owner fence
-                # before cleanup can retire the closed session and release
-                # that fence.
-                #
-                # A deterministic peer rejection (close 1009 before the frame
-                # was parsed) is excluded: nothing was accepted, so there is
-                # no ambiguity to reconcile and the terminal 400 must not be
-                # rewritten into a retryable 502. The row still needs its
-                # explicit-failure terminal, otherwise it would linger as
-                # submitted and fence the next identical attempt behind a
-                # 503 upstream_operation_status_unknown; ``record_operation``
-                # rebinds a later attempt off a failed row.
-                if (
-                    request_state.operation_dispatched
-                    and request_state.operation_registered
-                    and request_state.operation_id is not None
-                    and session.durable_session_id is not None
-                    and session.durable_owner_epoch is not None
-                ):
-                    if error_code == "payload_too_large":
-                        mark_operation_rejected = getattr(self._durable_bridge, "mark_operation_rejected", None)
-                        if callable(mark_operation_rejected):
-                            try:
-                                await mark_operation_rejected(
-                                    operation_id=request_state.operation_id,
-                                    session_id=session.durable_session_id,
-                                    instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
-                                    owner_epoch=session.durable_owner_epoch,
+
+                async def settle_current_request() -> None:
+                    nonlocal error_code, failure_error_message
+                    # Once the operation-tagged frame has been handed to the
+                    # socket, the transport exception is ambiguous: upstream may
+                    # have accepted it even though this worker saw no
+                    # acknowledgement. Persist UNKNOWN under the owner fence
+                    # before cleanup can retire the closed session and release
+                    # that fence.
+                    #
+                    # A deterministic peer rejection (close 1009 before the frame
+                    # was parsed) is excluded: nothing was accepted, so there is
+                    # no ambiguity to reconcile and the terminal 400 must not be
+                    # rewritten into a retryable 502. The row still needs its
+                    # explicit-failure terminal, otherwise it would linger as
+                    # submitted and fence the next identical attempt behind a
+                    # 503 upstream_operation_status_unknown; ``record_operation``
+                    # rebinds a later attempt off a failed row.
+                    if (
+                        request_state.operation_dispatched
+                        and request_state.operation_registered
+                        and request_state.operation_id is not None
+                        and session.durable_session_id is not None
+                        and session.durable_owner_epoch is not None
+                    ):
+                        if error_code == "payload_too_large":
+                            mark_operation_rejected = getattr(self._durable_bridge, "mark_operation_rejected", None)
+                            if callable(mark_operation_rejected):
+                                try:
+                                    await mark_operation_rejected(
+                                        operation_id=request_state.operation_id,
+                                        session_id=session.durable_session_id,
+                                        instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                                        owner_epoch=session.durable_owner_epoch,
+                                    )
+                                except Exception:
+                                    logger.warning(
+                                        "Failed to mark rejected HTTP bridge operation operation_id=%s",
+                                        request_state.operation_id,
+                                        exc_info=True,
+                                    )
+                        else:
+                            mark_operation_unknown = getattr(self._durable_bridge, "mark_operation_unknown", None)
+                            marked_unknown = False
+                            if callable(mark_operation_unknown):
+                                try:
+                                    marked_unknown = await mark_operation_unknown(
+                                        operation_id=request_state.operation_id,
+                                        session_id=session.durable_session_id,
+                                        instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                                        owner_epoch=session.durable_owner_epoch,
+                                    )
+                                except Exception:
+                                    logger.warning(
+                                        "Failed to mark ambiguous HTTP bridge operation UNKNOWN operation_id=%s",
+                                        request_state.operation_id,
+                                        exc_info=True,
+                                    )
+                            if not marked_unknown:
+                                request_state.operation_registered = False
+                                error_code = "bridge_continuity_persistence_failed"
+                                failure_error_message = (
+                                    "Ambiguous response operation could not be persisted; retry the request."
                                 )
-                            except Exception:
-                                logger.warning(
-                                    "Failed to mark rejected HTTP bridge operation operation_id=%s",
-                                    request_state.operation_id,
-                                    exc_info=True,
+                                if ambiguous_image_send:
+                                    # A persistence failure must not silently drop the
+                                    # duplicate-execution warning: the caller still
+                                    # cannot safely auto-retry this request.
+                                    failure_error_message = _http_bridge_ambiguous_image_warning(failure_error_message)
+                                _record_continuity_fail_closed(
+                                    surface="http_bridge",
+                                    reason="ambiguous_operation_unknown_persistence_failed",
+                                    previous_response_id=request_state.previous_response_id,
+                                    session_id=request_state.session_id,
+                                    upstream_error_code=error_code,
                                 )
-                    else:
-                        mark_operation_unknown = getattr(self._durable_bridge, "mark_operation_unknown", None)
-                        marked_unknown = False
-                        if callable(mark_operation_unknown):
-                            try:
-                                marked_unknown = await mark_operation_unknown(
-                                    operation_id=request_state.operation_id,
-                                    session_id=session.durable_session_id,
-                                    instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
-                                    owner_epoch=session.durable_owner_epoch,
-                                )
-                            except Exception:
-                                logger.warning(
-                                    "Failed to mark ambiguous HTTP bridge operation UNKNOWN operation_id=%s",
-                                    request_state.operation_id,
-                                    exc_info=True,
-                                )
-                        if not marked_unknown:
-                            request_state.operation_registered = False
-                            error_code = "bridge_continuity_persistence_failed"
-                            failure_error_message = (
-                                "Ambiguous response operation could not be persisted; retry the request."
-                            )
-                            if ambiguous_image_send:
-                                # A persistence failure must not silently drop the
-                                # duplicate-execution warning: the caller still
-                                # cannot safely auto-retry this request.
-                                failure_error_message = _http_bridge_ambiguous_image_warning(
-                                    failure_error_message
-                                )
-                            _record_continuity_fail_closed(
-                                surface="http_bridge",
-                                reason="ambiguous_operation_unknown_persistence_failed",
-                                previous_response_id=request_state.previous_response_id,
-                                session_id=request_state.session_id,
-                                upstream_error_code=error_code,
-                            )
-                await self._cleanup_http_bridge_submit_interruption(
-                    session,
-                    request_state=request_state,
-                    gate_acquired=gate_acquired,
-                    request_enqueued=request_enqueued,
-                    counted_in_queue=True,
-                    admission_waiter_registered=admission_waiter_registered,
-                )
-                await self._fail_pending_websocket_requests(
-                    account=session.account,
-                    account_id_value=session.account.id,
-                    pending_requests=deque([request_state]),
-                    pending_lock=fast_lock(),
-                    error_code=error_code,
-                    error_message=failure_error_message,
-                    api_key=None,
-                    response_create_gate=session.response_create_gate,
-                    penalize_account=not account_neutral,
-                )
-                session.closed = True
-                try:
-                    await session.upstream.close()
-                except Exception:
-                    logger.debug("Failed to close HTTP bridge upstream websocket after send failure", exc_info=True)
+                    await self._cleanup_http_bridge_submit_interruption(
+                        session,
+                        request_state=request_state,
+                        gate_acquired=gate_acquired,
+                        request_enqueued=request_enqueued,
+                        counted_in_queue=True,
+                        admission_waiter_registered=admission_waiter_registered,
+                    )
+                    await self._fail_pending_websocket_requests(
+                        account=session.account,
+                        account_id_value=session.account.id,
+                        pending_requests=deque([request_state]),
+                        pending_lock=fast_lock(),
+                        error_code=error_code,
+                        error_message=failure_error_message,
+                        api_key=None,
+                        response_create_gate=session.response_create_gate,
+                        penalize_account=not account_neutral,
+                    )
+                    session.closed = True
+                    try:
+                        await session.upstream.close()
+                    except Exception:
+                        logger.debug("Failed to close HTTP bridge upstream websocket after send failure", exc_info=True)
+
+                if attributed_peer_rejection:
+                    settlement_task = scheduler_for(self).create_task(
+                        settle_current_request(), name="http-bridge-rejected-send-settlement"
+                    )
+                    _, settlement_cancellation = await _await_task_deferring_cancellation(settlement_task)
+                    if settlement_cancellation is not None:
+                        raise settlement_cancellation
+                else:
+                    await settle_current_request()
             if error_code == "payload_too_large":
                 # Deterministic peer rejection (websocket close 1009). This is
                 # a client payload error, so the envelope carries param the way

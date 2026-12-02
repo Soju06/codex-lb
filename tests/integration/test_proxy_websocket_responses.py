@@ -23,6 +23,8 @@ from sqlalchemy import select
 from starlette.testclient import WebSocketDenialResponse
 from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import connect as websocket_connect
+from websockets.exceptions import ConnectionClosedError
+from websockets.frames import Close
 
 import app.modules.proxy.api as proxy_api_module
 import app.modules.proxy.service as proxy_module
@@ -14376,10 +14378,29 @@ def test_backend_responses_websocket_sequenced_accepted_abrupt_close_fails_close
     assert failover.request_logs[0]["error_code"] == "stream_incomplete"
 
 
-def test_backend_responses_websocket_peer_1009_identifies_lone_unacknowledged_dispatch(app_instance, monkeypatch):
-    upstream = _SequencedUpstreamWebSocket(
-        [], deferred_message_batches=[[_FakeUpstreamMessage("close", close_code=1009)]]
-    )
+class _Peer1009Upstream(_SequencedUpstreamWebSocket):
+    def __init__(self, previous_batches, *, closes_on_send):
+        close = _FakeUpstreamMessage("close", close_code=1009)
+        super().__init__([], deferred_message_batches=[*previous_batches, [] if closes_on_send else [close]])
+        self._send_ending_at = len(previous_batches) + 1 if closes_on_send else None
+
+    async def send_text(self, text: str) -> None:
+        await super().send_text(text)
+        if len(self.sent_text) == self._send_ending_at:
+            close = Close(1009, "message too big")
+            adapter = WebsocketsUpstreamWebSocket(
+                cast(Any, SimpleNamespace(send=AsyncMock(side_effect=ConnectionClosedError(close, close, True))))
+            )
+            await adapter.send_text(text)
+
+
+@pytest.mark.parametrize("closes_on_send", [False, True], ids=["read", "send"])
+def test_backend_responses_websocket_peer_1009_identifies_lone_unacknowledged_dispatch(
+    app_instance,
+    monkeypatch,
+    closes_on_send,
+):
+    upstream = _Peer1009Upstream([], closes_on_send=closes_on_send)
     recovered_upstream = _recovered_upstream("resp_unused_lone_1009")
     failover = _TwoAccountWebSocketFailover(upstream, recovered_upstream)
     failover.install(monkeypatch)
@@ -14399,19 +14420,23 @@ def test_backend_responses_websocket_peer_1009_identifies_lone_unacknowledged_di
     assert failover.stream_errors == []
 
 
-def test_backend_responses_websocket_peer_1009_preserves_sequence_with_two_pending_requests(app_instance, monkeypatch):
+@pytest.mark.parametrize("closes_on_send", [False, True], ids=["read", "send"])
+def test_backend_responses_websocket_peer_1009_preserves_sequence_with_two_pending_requests(
+    app_instance,
+    monkeypatch,
+    closes_on_send,
+):
     first_response_id = "resp_seq_before_two_pending_1009"
-    upstream = _SequencedUpstreamWebSocket(
-        [],
-        deferred_message_batches=[
+    upstream = _Peer1009Upstream(
+        [
             [
                 _sequenced_ws_event(
                     {"type": "response.created", "response": {"id": first_response_id, "status": "in_progress"}},
                     0,
                 ),
             ],
-            [_FakeUpstreamMessage("close", close_code=1009)],
         ],
+        closes_on_send=closes_on_send,
     )
     recovered_upstream = _recovered_upstream("resp_unused_two_pending_1009")
     failover = _TwoAccountWebSocketFailover(upstream, recovered_upstream)

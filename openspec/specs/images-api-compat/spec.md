@@ -274,16 +274,16 @@ The Codex-base and `/v1` image generation and edit routes MUST require a valid p
 - **THEN** the route retains its existing authentication, validation, account-routing, observability, and response behavior
 
 ### Requirement: Internal host selection
-Images generation and edit routes MUST select the first candidate with nonempty registry plan visibility and no suppression, ordered as `gpt-5.6-luna`, `gpt-5.5`. If none qualifies, they MUST use `gpt-5.6-luna`. Public image model IDs MUST remain unchanged.
+Images generation and edit routes MUST select the first visible, unsuppressed host in this order: `gpt-5.6-sol`, `gpt-6-astra`, `gpt-5.5`. If none qualifies, they MUST use `gpt-5.6-sol`. The public image model and default account-probe host order MUST remain unchanged.
 
 #### Scenario: Cold registry prefers the current host
 - **WHEN** the registry uses the bootstrap catalog
-- **THEN** the internal model is `gpt-5.6-luna`
+- **THEN** the resolver applies the same Images candidate order and fallback as for a populated registry
 
 #### Scenario: Preferred model unavailable in registry
 - **WHEN** only `gpt-5.5` has registry plan visibility without suppression
 - **THEN** the internal model is `gpt-5.5`
 
 #### Scenario: No candidate qualifies
-- **WHEN** neither candidate has plan visibility without suppression
-- **THEN** the selected host is `gpt-5.6-luna` and existing downstream error handling applies
+- **WHEN** no Images candidate has plan visibility without suppression
+- **THEN** the selected host is `gpt-5.6-sol` and existing downstream error handling applies

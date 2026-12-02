@@ -130,10 +130,21 @@ async def test_compact_preserves_source_history_and_public_output_contract(async
     received = []
     history = [
         {"type": "compaction", "id": "cmp_prior", "encrypted_content": "prior-source-state"},
+        {
+            "type": "reasoning",
+            "id": "rs_prior",
+            "summary": [{"type": "summary_text", "text": "Prior reasoning summary"}],
+            "encrypted_content": "prior-reasoning-state",
+        },
+        {"type": "web_search_call", "id": "ws_prior", "status": "completed"},
         {"type": "function_call", "call_id": "call_1", "name": "lookup", "namespace": "tools", "arguments": "{}"},
         {"type": "function_call_output", "call_id": "call_1", "output": "42"},
     ]
-    definitions = [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}]
+    definitions = [
+        {"type": "function", "name": "lookup", "parameters": {"type": "object"}},
+        {"type": "web_search"},
+    ]
+    tool_choice = {"type": "web_search"}
     source_output = [
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Retained input"}]},
         {"type": "compaction", "id": "cmp_next", "encrypted_content": "next-source-state"},
@@ -160,6 +171,8 @@ async def test_compact_preserves_source_history_and_public_output_contract(async
                 "instructions": "Compact",
                 "input": history,
                 "tools": definitions,
+                "tool_choice": tool_choice,
+                "reasoning": {"effort": "ultra", "summary": "auto"},
                 "client_metadata": {"private": "client-telemetry"},
             },
         )
@@ -167,6 +180,8 @@ async def test_compact_preserves_source_history_and_public_output_contract(async
     assert response.status_code == 200, response.text
     assert received[0]["input"] == history
     assert received[0]["tools"] == definitions
+    assert received[0]["tool_choice"] == tool_choice
+    assert received[0]["reasoning"] == {"effort": "max", "summary": "auto"}
     assert "client_metadata" not in received[0]
     assert "store" not in received[0]
     assert "stream" not in received[0]
@@ -312,7 +327,8 @@ async def test_compact_retains_enforced_tier_in_source_request_log(async_client,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/v1/responses/compact", "/backend-api/codex/responses/compact"])
-async def test_compact_normalizes_reasoning_alias_under_allowlist(async_client, route):
+@pytest.mark.parametrize(("effort", "wire_effort"), [("low", "low"), ("ultra", "max")])
+async def test_compact_normalizes_reasoning_alias_under_allowlist(async_client, route, effort, wire_effort):
     received = []
 
     async def compact(request):
@@ -337,7 +353,7 @@ async def test_compact_normalizes_reasoning_alias_under_allowlist(async_client, 
             json={
                 "name": "alias-allowlist",
                 "assignedSourceIds": [source_id],
-                "allowedReasoningEfforts": ["low"],
+                "allowedReasoningEfforts": [effort],
             },
         )
         assert created.status_code == 200, created.text
@@ -348,14 +364,14 @@ async def test_compact_normalizes_reasoning_alias_under_allowlist(async_client, 
                 "model": "external-alias-model",
                 "instructions": "Compact",
                 "input": [],
-                "reasoningEffort": "low",
+                "reasoningEffort": effort,
             },
         )
 
     assert response.status_code == 200, response.text
     assert "reasoningEffort" not in received[0]
     assert "reasoning_effort" not in received[0]
-    assert received[0]["reasoning"] == {"effort": "low"}
+    assert received[0]["reasoning"] == {"effort": wire_effort}
 
 
 @pytest.mark.asyncio

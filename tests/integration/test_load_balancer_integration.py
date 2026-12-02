@@ -817,9 +817,22 @@ async def test_weekly_first_subscription_pool(db_setup, used_a, used_b, balance_
 @pytest.mark.asyncio
 @pytest.mark.usage_refresh_request_path
 @pytest.mark.parametrize(
-    "outcome", ["available", "exhausted", "missing", "error", "timeout", "stale", "expired", "scoped", "bounded"]
+    "outcome",
+    [
+        "available",
+        "exhausted",
+        "missing",
+        "unusable",
+        "error",
+        "timeout",
+        "stale",
+        "expired",
+        "scoped",
+        "bounded",
+        "debounce",
+    ],
 )
-async def test_weekly_first_refreshes_missing_evidence_without_paid_spillover(db_setup, monkeypatch, outcome):
+async def test_weekly_first_refreshes_missing_evidence_and_reselects(db_setup, monkeypatch, outcome):
     now = utcnow()
     expires = int(now.replace(tzinfo=timezone.utc).timestamp()) + 3600
     fetches: list[str] = []
@@ -832,7 +845,7 @@ async def test_weekly_first_refreshes_missing_evidence_without_paid_spillover(db
 
     async with _repo_factory() as repos:
         account_ids = ["funded", "unknown"]
-        if outcome == "bounded":
+        if outcome in {"bounded", "debounce"}:
             account_ids.extend(["unknown-b", "unknown-c", "unknown-d"])
         for account_id in account_ids:
             await repos.accounts.upsert(
@@ -861,14 +874,25 @@ async def test_weekly_first_refreshes_missing_evidence_without_paid_spillover(db
                 reset_at=expires if outcome == "stale" else expires - 3700,
             )
 
+        if outcome in {"bounded", "debounce"}:
+            for account_id, minutes_ago in [("unknown-b", 30), ("unknown-d", 90)]:
+                await repos.usage.add_entry(
+                    account_id,
+                    100,
+                    window="primary",
+                    window_minutes=10080,
+                    recorded_at=now - timedelta(minutes=minutes_ago),
+                    reset_at=expires,
+                )
+
     async def fetch_usage(*, account_id, **kwargs):
         fetches.append(account_id)
         started.set()
         if outcome in {"available", "timeout"}:
             await release.wait()
-        if outcome == "error":
+        if outcome == "error" or (outcome == "debounce" and account_id != "unknown-b"):
             raise UsageFetchError(503, "usage unavailable")
-        if outcome in {"missing", "bounded"}:
+        if outcome == "missing":
             return UsagePayload.model_validate(
                 {"rate_limit": {"primary_window": {"used_percent": 10, "limit_window_seconds": 18000}}}
             )
@@ -877,12 +901,17 @@ async def test_weekly_first_refreshes_missing_evidence_without_paid_spillover(db
             {
                 "rate_limit": {
                     "primary_window": {
-                        "used_percent": 100 if outcome == "exhausted" else 25,
+                        "used_percent": {
+                            "exhausted": 100,
+                            "bounded": 100,
+                            "debounce": 100,
+                            "unusable": None,
+                        }.get(outcome, 25),
                         "limit_window_seconds": 604800,
                         "reset_at": expires,
                     }
                 },
-                "credits": {"has_credits": True, "balance": "500"},
+                "credits": {"has_credits": False, "balance": "0"},
             }
         )
 
@@ -922,16 +951,23 @@ async def test_weekly_first_refreshes_missing_evidence_without_paid_spillover(db
                 await active
         result = await balancer.select_account(routing_strategy="weekly_first")
         assert result.account is not None and result.account.id == "unknown"
+    elif outcome in {"bounded", "debounce"}:
+        result = await balancer.select_account(routing_strategy="weekly_first")
+        assert result.account is None
+        assert sorted(fetches) == ["unknown", "unknown-c", "unknown-d"]
+        result = await balancer.select_account(routing_strategy="weekly_first")
+        assert fetches[-1:] == ["unknown-b"] and len(fetches) == 4
+        assert (result.account.id if result.account else None) == ("funded" if outcome == "bounded" else None)
     else:
         result = await balancer.select_account(
             routing_strategy="weekly_first", exclude_account_ids={"unknown"} if outcome == "scoped" else None
         )
         if outcome in {"stale", "expired"}:
             assert result.account is not None and result.account.id == "unknown"
+        elif outcome == "exhausted":
+            assert result.account is not None and result.account.id == "funded"
         else:
             assert result.account is None
 
-    if outcome == "bounded":
-        assert sorted(fetches) == ["unknown", "unknown-b", "unknown-c"]
-    else:
+    if outcome not in {"bounded", "debounce"}:
         assert fetches == ([] if outcome == "scoped" else ["unknown"])

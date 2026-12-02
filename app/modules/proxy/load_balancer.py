@@ -7,6 +7,7 @@ import logging
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from math import isfinite
 from typing import TYPE_CHECKING, Iterable
 from uuid import uuid4
 
@@ -245,6 +246,7 @@ class _WeeklyQuota:
     used: float | None
     short_window_full: bool
     purchased_available: bool
+    latest_usage_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -645,9 +647,10 @@ class LoadBalancer:
         resilience = resolve_resilience_toggles(dashboard_settings)
 
         weekly_refresh_attempted = False
+        weekly_refresh_timed_out = False
 
         async def load_unresolved_selection_inputs() -> _SelectionInputs:
-            nonlocal weekly_refresh_attempted
+            nonlocal weekly_refresh_attempted, weekly_refresh_timed_out
             selection_inputs = await self._load_selection_inputs(
                 model=model,
                 service_tier=service_tier,
@@ -718,17 +721,20 @@ class LoadBalancer:
                 }
                 if not weekly_refresh_attempted and not any(account.id in selection_scope for account in candidates):
                     unknown_ids = sorted(
-                        account.id
-                        for account in selection_inputs.accounts
-                        if account.id in selection_scope
-                        and account.status != AccountStatus.REAUTH_REQUIRED
-                        and weekly_quota[account.id].used is None
+                        (
+                            account.id
+                            for account in selection_inputs.accounts
+                            if account.id in selection_scope
+                            and account.status != AccountStatus.REAUTH_REQUIRED
+                            and weekly_quota[account.id].used is None
+                        ),
+                        key=lambda account_id: (weekly_quota[account_id].latest_usage_at, account_id),
                     )
                     if unknown_ids:
                         weekly_refresh_attempted = True
-                        await _refresh_missing_weekly_usage(unknown_ids[:_WEEKLY_REFRESH_MAX_ACCOUNTS])
+                        weekly_refresh_timed_out = not await _refresh_missing_weekly_usage(unknown_ids)
                         return await load_unresolved_selection_inputs()
-                if weekly_refresh_attempted:
+                if weekly_refresh_timed_out:
                     candidates = [
                         account
                         for account in candidates
@@ -2637,19 +2643,23 @@ def _state_from_account(
     )
 
 
-async def _refresh_missing_weekly_usage(account_ids: list[str]) -> None:
-    async def refresh(account_id: str) -> None:
+async def _refresh_missing_weekly_usage(account_ids: list[str]) -> bool:
+    requests = []
+    for account_id in account_ids:
         request = UsageUpdater.request_refresh(account_id, join_inflight=True)
-        if request is not None:
-            await request
+        if request is None:
+            continue
+        requests.append(request)
+        if len(requests) == _WEEKLY_REFRESH_MAX_ACCOUNTS:
+            break
 
     try:
         async with asyncio.timeout(_WEEKLY_REFRESH_WAIT_SECONDS):
-            await asyncio.gather(*(refresh(account_id) for account_id in account_ids))
+            await asyncio.gather(*requests)
     except TimeoutError:
-        # The usage updater owns shared fetches. A timed-out selection may
-        # continue without their evidence while other waiters can still join.
-        pass
+        # Shared refreshes can finish after this selection has stopped waiting.
+        return False
+    return True
 
 
 def _weekly_quota(
@@ -2659,9 +2669,13 @@ def _weekly_quota(
         account=account, primary_entry=primary, secondary_entry=secondary, now_epoch=now_epoch
     )
     entry = usage.effective_secondary_entry
+    used = usage.secondary_used
     weekly_used = (
-        usage.secondary_used
+        used
         if entry is not None
+        and used is not None
+        and isfinite(used)
+        and used >= 0
         and usage_core.is_weekly_window_minutes(entry.window_minutes)
         and (entry.reset_at is None or entry.reset_at > now_epoch)
         and _usage_entry_is_recent_enough(entry.recorded_at, now=now_epoch)
@@ -2673,6 +2687,14 @@ def _weekly_quota(
         weekly_used,
         (primary_used or 0) >= 100,
         unlimited is True or (has is not False and (balance or 0) > 0),
+        max(
+            (
+                to_utc_naive(entry.recorded_at)
+                for entry in (primary, secondary)
+                if entry and entry.recorded_at is not None
+            ),
+            default=datetime.min,
+        ),
     )
 
 

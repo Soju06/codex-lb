@@ -26,13 +26,12 @@ thread never returned to the bridge for the rest of its life (9+ hours). Issue
 image-bearing requests failed 35.3% of the time against 4.3% for bridged
 requests.
 
-The bypass was added for one hazard (#903): an invalid *new* inline image held a
-bridge pending slot until local timeout instead of failing fast. Upstream has
-already accepted a historical inline image in an earlier turn, so replaying it
-does not create that hazard. The bridge and upstream WebSocket carry inline
-`data:` images unchanged (#2386). Two image hazards are real and stay: an
-external image URL, which the upstream WebSocket does not accept, and the
-`image_generation` tool.
+The bypass was added after an invalid *new* inline image held a bridge pending
+slot until local timeout (#903). This change keeps the bypass for new images.
+The input's turn boundary identifies replayed history. It cannot verify that
+the upstream accepted the image on an earlier turn. Below the size budget, the
+bridge forwards replayed inline `data:` images unchanged. Surviving external
+image URLs and requests for the `image_generation` tool still bypass the bridge.
 
 ## What Changes
 

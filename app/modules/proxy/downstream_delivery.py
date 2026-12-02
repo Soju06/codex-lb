@@ -54,6 +54,7 @@ import asyncio
 import logging
 import re
 from collections.abc import AsyncIterator, Mapping
+from contextlib import AbstractAsyncContextManager, nullcontext
 
 from fastapi.responses import StreamingResponse
 from starlette.types import Message, Receive, Scope, Send
@@ -148,8 +149,10 @@ class DeliveryTracedStreamingResponse(StreamingResponse):
         surface: str,
         media_type: str = "text/event-stream",
         headers: Mapping[str, str] | None = None,
+        body_context: AbstractAsyncContextManager[None] | None = None,
     ) -> None:
         super().__init__(content, media_type=media_type, headers=headers)
+        self._body_context = body_context
         self.surface = surface
         self.outcome: str | None = None
         self._chunks = 0
@@ -212,7 +215,8 @@ class DeliveryTracedStreamingResponse(StreamingResponse):
         exc_name: str | None = None
         cancelled = False
         try:
-            await super().__call__(scope, receive, traced_send)
+            async with self._body_context if self._body_context is not None else nullcontext():
+                await super().__call__(scope, receive, traced_send)
         except asyncio.CancelledError:
             cancelled = True
             raise

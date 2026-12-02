@@ -54,7 +54,7 @@ class LaunchSettings:
     migration_mode: str = "success"
     incoming_migration: str | None = None
     migration_exit_code: int = 23
-    migration_start_delay_seconds: float = 0.0
+    probe_timeout_seconds: float = WAIT_SECONDS
     ignore_sigchld: bool = False
 
 
@@ -74,10 +74,9 @@ def _start_launcher(
     env = os.environ.copy()
     env.update(
         ENTRYPOINT_PROBE_DIR=str(markers),
-        ENTRYPOINT_PROBE_TIMEOUT_SECONDS=str(WAIT_SECONDS),
+        ENTRYPOINT_PROBE_TIMEOUT_SECONDS=str(settings.probe_timeout_seconds),
         ENTRYPOINT_PROBE_MIGRATION_MODE=settings.migration_mode,
         ENTRYPOINT_PROBE_MIGRATION_EXIT_CODE=str(settings.migration_exit_code),
-        ENTRYPOINT_PROBE_MIGRATION_START_DELAY_SECONDS=str(settings.migration_start_delay_seconds),
         ENTRYPOINT_PROBE_IGNORE_SIGCHLD="1" if settings.ignore_sigchld else "0",
     )
     if settings.incoming_migration is None:
@@ -303,7 +302,7 @@ def test_cleanup_before_started_marker_removes_spawned_migration(
     tmp_path: Path,
     launcher: Launcher,
 ) -> None:
-    settings = LaunchSettings(migration_mode="block", migration_start_delay_seconds=3.0)
+    settings = LaunchSettings(migration_mode="block-before-start", probe_timeout_seconds=3 * WAIT_SECONDS)
     running = _start_launcher(tmp_path, launcher, settings)
     try:
         spawned = _read_process_marker(running.markers / "migration-spawned.json")
@@ -311,4 +310,5 @@ def test_cleanup_before_started_marker_removes_spawned_migration(
         assert not (running.markers / "migration-started.json").exists()
     finally:
         _cleanup(running)
+    assert running.process.returncode == -signal.SIGKILL
     assert _wait_for_pid_exit(spawned["pid"]), "migration survived cleanup before its started marker"

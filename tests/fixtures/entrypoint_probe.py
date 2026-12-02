@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import runpy
 import signal
@@ -13,7 +12,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from types import FrameType
-from typing import Final, NewType, TypedDict, assert_never
+from typing import Final, TypedDict, assert_never
 
 MIGRATION_ARGS: Final = ("-m", "app.db.migrate", "upgrade")
 APP_ARGS: Final = (
@@ -28,12 +27,10 @@ DEFAULT_TIMEOUT_SECONDS: Final = 10.0
 POLL_INTERVAL_SECONDS: Final = 0.01
 TIMEOUT_EXIT_CODE: Final = 124
 
-NonnegativeSeconds = NewType("NonnegativeSeconds", float)
-
-
 class MigrationMode(StrEnum):
     SUCCESS = "success"
     BLOCK = "block"
+    BLOCK_BEFORE_START = "block-before-start"
     FAIL = "fail"
     SIGNAL = "signal"
 
@@ -56,7 +53,6 @@ class SignalMarker(TypedDict):
 class ProbeRuntime:
     root: Path
     timeout_seconds: float
-    migration_start_delay_seconds: NonnegativeSeconds
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,13 +82,6 @@ def write_marker(
     os.replace(temporary.name, root / name)
 
 
-def parse_nonnegative_seconds(name: str, raw_value: str) -> NonnegativeSeconds:
-    value = float(raw_value)
-    if not math.isfinite(value) or value < 0:
-        raise ProbeConfigurationError(name=name, value=raw_value)
-    return NonnegativeSeconds(value)
-
-
 def wait_for_release(runtime: ProbeRuntime, marker_name: str) -> int:
     deadline = time.monotonic() + runtime.timeout_seconds
     release_marker = runtime.root / marker_name
@@ -119,13 +108,14 @@ def run_migration(
     signal.signal(signal.SIGINT, record_signal)
     process_marker = ProcessMarker(pid=os.getpid(), ppid=os.getppid(), argv=argv)
     write_marker(runtime.root, "migration-spawned.json", process_marker)
-    time.sleep(runtime.migration_start_delay_seconds)
+    if mode is MigrationMode.BLOCK_BEFORE_START:
+        return wait_for_release(runtime, "release-migration-start")
     write_marker(runtime.root, "migration-started.json", process_marker)
 
     match mode:
         case MigrationMode.SUCCESS:
             return 0
-        case MigrationMode.BLOCK:
+        case MigrationMode.BLOCK | MigrationMode.BLOCK_BEFORE_START:
             return wait_for_release(runtime, "release-migration")
         case MigrationMode.FAIL:
             raw_exit_code = os.environ.get("ENTRYPOINT_PROBE_MIGRATION_EXIT_CODE", "1")
@@ -179,15 +169,9 @@ def main() -> int:
             name="ENTRYPOINT_PROBE_TIMEOUT_SECONDS",
             value=timeout_raw,
         )
-    start_delay_raw = os.environ.get("ENTRYPOINT_PROBE_MIGRATION_START_DELAY_SECONDS", "0")
-    start_delay_seconds = parse_nonnegative_seconds(
-        "ENTRYPOINT_PROBE_MIGRATION_START_DELAY_SECONDS",
-        start_delay_raw,
-    )
     runtime = ProbeRuntime(
         root=root,
         timeout_seconds=timeout_seconds,
-        migration_start_delay_seconds=start_delay_seconds,
     )
 
     argv = sys.argv[1:]

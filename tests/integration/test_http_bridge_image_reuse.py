@@ -26,12 +26,15 @@ from tests.integration.test_http_responses_bridge import (
 
 pytestmark = pytest.mark.integration
 
-# A real 1x1 PNG; the protocol simulator does not decode or validate image bytes.
+# Same valid 64×64 red PNG as the retained-history routing comparison in #2503.
+# The loopback upstream does not decode image bytes.
 _INLINE_IMAGE = {
     "type": "input_image",
     "image_url": (
         "data:image/png;base64,"
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
+        "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I"
+        "8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc"
+        "8OLDQitxAAAAAElFTkSuQmCC"
     ),
     "detail": "high",
 }
@@ -216,9 +219,11 @@ def _assert_slot_released(session):
     [
         ("/v1/responses", False, "message"),
         ("/v1/responses", True, "top_level"),
+        ("/v1/responses", True, "message"),
         ("/v1/responses/", False, "tool_output"),
         ("/v1/responses/", True, "message"),
         ("/backend-api/codex/responses", True, "tool_output"),
+        ("/backend-api/codex/responses", True, "message"),
         ("/backend-api/codex/responses", False, "message"),
     ],
 )

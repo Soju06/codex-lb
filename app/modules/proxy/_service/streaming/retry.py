@@ -957,10 +957,11 @@ class _StreamingRetryMixin:
         def _move_verified_stateless_quota_replay(account: Account, code: str | None) -> bool:
             nonlocal affinity, payload, payload_replay_required_account_id, max_attempts
             if (
-                code not in {"usage_limit_reached", "quota_exceeded", "insufficient_quota", "rate_limit_exceeded"}
+                code not in {"usage_limit_reached", "quota_exceeded", "insufficient_quota"}
                 or not resilience.deterministic_failover_enabled
                 or settlement.downstream_visible
                 or require_preferred_account
+                or affinity.require_unambiguous_account
                 or file_preferred_account_id is not None
                 or turn_state is not None
                 or turn_state_owner_account_id is not None
@@ -1540,7 +1541,10 @@ class _StreamingRetryMixin:
                         continue
                     if (
                         not account
-                        and selection.error_code == "hard_affinity_saturated"
+                        and attempt == 0
+                        and selection.unavailable_legacy_owner_in_scope
+                        and not affinity.abandon_unavailable_legacy_owner
+                        and not affinity.require_unambiguous_account
                         and not stateless_selection_fallback_attempted
                         and resilience.deterministic_failover_enabled
                         and not settlement.downstream_visible

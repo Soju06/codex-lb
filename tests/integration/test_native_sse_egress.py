@@ -22,7 +22,6 @@ from app.core.clients.proxy import ProxyResponseError, compact_responses, overri
 from app.core.openai.models import CompactResponsePayload
 from app.core.openai.requests import ResponsesCompactRequest, ResponsesRequest
 from app.core.upstream_proxy import ResolvedProxyEndpoint, ResolvedUpstreamRoute
-from tests.integration.model_source_helpers import _free_port
 
 pytestmark = pytest.mark.integration
 
@@ -118,6 +117,34 @@ async def _serve_http(handler: _HttpHandler) -> AsyncIterator[str]:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@asynccontextmanager
+async def _rejecting_socks_proxy() -> AsyncGenerator[int]:
+    # Keep the port occupied for the entire test. Refusing the SOCKS greeting
+    # fails the native connector before it can submit an upstream request.
+    rejected = False
+
+    async def reject(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal rejected
+        try:
+            version, methods = await reader.readexactly(2)
+            if version != 5:
+                return
+            await reader.readexactly(methods)
+            rejected = True
+            writer.write(b"\x05\xff")  # SOCKS5: no acceptable authentication methods
+            await writer.drain()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+            with contextlib.suppress(ConnectionError):
+                await writer.wait_closed()
+
+    async with await asyncio.start_server(reject, "127.0.0.1", 0) as server:
+        yield server.sockets[0].getsockname()[1]
+        assert rejected, "native connector did not attempt the refused route"
 
 
 @pytest.fixture
@@ -639,18 +666,19 @@ async def test_routed_native_selection_stops_after_response_head(
         await _write_chunk(writer, completed)
         await _finish_chunks(writer)
 
-    async with _serve_http(selected_handler) as selected_url, _serve_http(replay_handler) as replay_url:
-        # A closed loopback port gives a deterministic refused connection that
-        # proves pre-dispatch fallback without relying on external hosts.
-        dead_port = _free_port()
+    async with (
+        _serve_http(selected_handler) as selected_url,
+        _serve_http(replay_handler) as replay_url,
+        _rejecting_socks_proxy() as refused_port,
+    ):
         for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-            monkeypatch.setenv(name, f"http://127.0.0.1:{dead_port}")
+            monkeypatch.setenv(name, f"socks5h://127.0.0.1:{refused_port}")
         monkeypatch.setenv("NO_PROXY", "*")
         monkeypatch.setenv("no_proxy", "*")
         route = ResolvedUpstreamRoute(
             mode="account_bound",
             pool_id="fallback-pool",
-            endpoint=ResolvedProxyEndpoint("refused", "http", "127.0.0.1", dead_port),
+            endpoint=ResolvedProxyEndpoint("refused", "socks5h", "127.0.0.1", refused_port),
             fallbacks=(
                 ResolvedProxyEndpoint("selected", "http", "127.0.0.1", urlsplit(selected_url).port or 80),
                 ResolvedProxyEndpoint("no-replay", "http", "127.0.0.1", urlsplit(replay_url).port or 80),
@@ -1311,12 +1339,15 @@ async def test_native_compact_routed_fallback_keeps_metadata_and_never_replays_a
         await _write_chunk(writer, _COMPACT_EVENTS)
         await _finish_chunks(writer)
 
-    async with _serve_http(selected) as selected_url, _serve_http(replay) as replay_url:
-        refused_port = _free_port()
+    async with (
+        _serve_http(selected) as selected_url,
+        _serve_http(replay) as replay_url,
+        _rejecting_socks_proxy() as refused_port,
+    ):
         route = ResolvedUpstreamRoute(
             mode="account_bound",
             pool_id="compact-fallback",
-            endpoint=ResolvedProxyEndpoint("refused", "http", "127.0.0.1", refused_port),
+            endpoint=ResolvedProxyEndpoint("refused", "socks5h", "127.0.0.1", refused_port),
             fallbacks=(
                 ResolvedProxyEndpoint("selected", "http", "127.0.0.1", urlsplit(selected_url).port or 80),
                 ResolvedProxyEndpoint("replay", "http", "127.0.0.1", urlsplit(replay_url).port or 80),

@@ -22,6 +22,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from starlette.staticfiles import StaticFiles
 
+from app.core import shutdown as shutdown_state
 from app.core.audit.service import drain_audit_log_tasks
 from app.core.auth.dashboard_users_cache import get_dashboard_users_cache
 from app.core.auth.guardian import build_auth_guardian_scheduler
@@ -518,7 +519,6 @@ async def lifespan(app: FastAPI):
     import app.core.startup as startup_module
 
     app.state.reports_caches = ReportsCaches()
-    shutdown_state = import_module("app.core.shutdown")
     # First app code on uvicorn's loop: mask credential-bearing object reprs
     # (aiohttp ConnectionKey proxy URLs, BasicAuth) before the default handler
     # renders them into the 'asyncio' logger.

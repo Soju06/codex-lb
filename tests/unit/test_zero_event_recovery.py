@@ -1,3 +1,4 @@
+from app.modules.proxy._service.http_bridge.upstream_events import _is_sse_comment_or_blank
 from app.modules.proxy._service.http_bridge.zero_event_recovery import (
     ZeroEventAttemptEvidence,
     ZeroEventFailureKind,
@@ -151,3 +152,9 @@ def test_request_local_evidence_can_be_recorded_and_taken():
     record_zero_event_evidence(evidence)
     assert take_zero_event_evidence() is evidence
     assert take_zero_event_evidence() is evidence
+
+
+def test_comment_only_and_blank_sse_frames_are_not_application_events():
+    assert _is_sse_comment_or_blank(": keepalive\n\n")
+    assert _is_sse_comment_or_blank("\n  \n")
+    assert not _is_sse_comment_or_blank("data: {\"type\":\"response.created\"}\n\n")

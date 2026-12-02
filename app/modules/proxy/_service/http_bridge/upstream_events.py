@@ -248,6 +248,11 @@ from app.modules.proxy.tool_call_dedupe import (
 
 logger = logging.getLogger("app.modules.proxy.service")
 
+
+def _is_sse_comment_or_blank(text: str) -> bool:
+    return all(not line.strip() or line.startswith(":") for line in text.splitlines())
+
+
 _HTTP_BRIDGE_RECOVERY_SETTLEMENT_RETRY_DELAYS = (
     0.25,
     0.5,
@@ -2625,7 +2630,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             clock = clock_for(self)
         # SSE comments and blank frames carry no application event. Drop them
         # before anonymous matching so they cannot mark a pending request.
-        if all(not line.strip() or line.startswith(":") for line in text.splitlines()):
+        if _is_sse_comment_or_blank(text):
             return
         # One JSON document per websocket text frame: parse it directly instead
         # of framing it as SSE and running the line parser over it. The

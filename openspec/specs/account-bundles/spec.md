@@ -8,7 +8,24 @@ Portable, passphrase-encrypted multi-account backup and restore between codex-lb
 
 ### Requirement: Portable account bundles are encrypted, bounded, and complete
 
-The system MUST export zero, one, all, or an explicit subset of accounts in a documented v1 envelope encrypted using scrypt and AES-256-GCM with fresh salt and nonce and authenticated envelope metadata. It MUST include only usable credentials, stable identity/workspace claims, alias, plan type, routing policy, limit-warmup enabled, and security-work authorization. It MUST exclude installation encryption material and destination-local or transient account state. Missing or incomplete selected credentials MUST fail safely per account and MUST NOT be silently omitted. Export MUST authenticate and require write access before reading or parsing its request body. The configured account-bundle byte limit MUST be enforced against declared, streamed, encrypted, and decrypted sizes; a streamed request chunk that would make the accumulated body exceed the limit MUST be rejected before that chunk is appended to or retained by the body buffer.
+The system MUST export zero, one, all, or an explicit subset of accounts in a documented v1 envelope encrypted using scrypt and AES-256-GCM with fresh salt and nonce and authenticated envelope metadata.
+
+#### Scenario: Portable export fields
+
+- **WHEN** the system collects the selected account records
+- **THEN** It MUST include only usable credentials, stable identity/workspace claims, alias, plan type, routing policy, limit-warmup enabled, and security-work authorization.
+- **AND** It MUST exclude installation encryption material and destination-local or transient account state.
+- **AND** Missing or incomplete selected credentials MUST fail safely per account and MUST NOT be silently omitted.
+
+#### Scenario: Authorize export before body processing
+
+- **WHEN** the export endpoint receives a request
+- **THEN** Export MUST authenticate and require write access before reading or parsing its request body.
+
+#### Scenario: Enforce bundle size limits
+
+- **WHEN** the service processes a bundle request or its payload
+- **THEN** The configured account-bundle byte limit MUST be enforced against declared, streamed, encrypted, and decrypted sizes; a streamed request chunk that would make the accumulated body exceed the limit MUST be rejected before that chunk is appended to or retained by the body buffer.
 
 #### Scenario: Bundle moves between different installation keys
 
@@ -18,9 +35,38 @@ The system MUST export zero, one, all, or an explicit subset of accounts in a do
 
 ### Requirement: Bundle import validates before writing and uses existing identity semantics
 
-Import preflight and commit MUST authenticate and require write access before body processing. Each operation MUST independently decrypt and validate the complete upload, account count, required identities, credentials, metadata, and size before the first write. Preflight MUST return only masked identities, portable metadata, new/matching state, and an integrity token for the exact opaque upload. Commit MUST require that upload and token, support idempotent `skip` and explicit-confirmation `replace`, ignore source row ids as destination authority, and match accounts with the existing account-slot semantics.
+Import preflight and commit MUST authenticate and require write access before body processing. Each operation MUST independently decrypt and validate the complete upload, account count, required identities, credentials, metadata, and size before the first write.
 
-Bundle duplicate detection MUST lowercase email without changing any other characters and MUST define the workspace-slot key as `workspace_id` when non-null, otherwise `workspace_label` when non-null, otherwise no workspace key; equal non-null bundle keys from either field are equivalent across destination columns, and multiple equivalent destination candidates MUST fail as an identity conflict. When a canonical source record has both fields, its `workspace_label` MUST additionally act as an alias only when compared with a legacy label-only record; two source records with distinct non-null `workspace_id` values MUST remain distinct even when their human-readable labels are equal. This portable cross-column equivalence MUST apply only to bundle matching; ordinary single-account `auth.json` import MUST retain its legacy exact-column workspace matching. Each duplicate-detection pass MUST run in O(N) time over no more than N = 10,000 source records. A payload exceeding that bound MUST fail as `invalid_account_bundle` before any write, and a duplicate or two records targeting the same destination MUST also fail without writing. Destination email fallback MUST use the predicate `lower(accounts.email) = lowercased_source_email`, backed by the `idx_accounts_email_lower` expression index on `accounts (lower(email))`. PostgreSQL commit MUST serialize with ordinary imports using the configured merge-email behavior and identity membership locks, recheck no more than N candidate memberships per lock attempt, retry the whole lock acquisition at most once if membership changed, and fail without writing if membership is unstable after the second attempt. The bundle batch MUST commit atomically. Replace MUST update only credentials, portable metadata, and stable identity fields while preserving destination-local lifecycle and transient routing state.
+#### Scenario: Preflight and commit use the same upload
+
+- **WHEN** an operator previews an upload and then commits it
+- **THEN** Preflight MUST return only masked identities, portable metadata, new/matching state, and an integrity token for the exact opaque upload.
+- **AND** Commit MUST require that upload and token, support idempotent `skip` and explicit-confirmation `replace`, ignore source row ids as destination authority, and match accounts with the existing account-slot semantics.
+
+#### Scenario: Workspace identity and legacy labels
+
+- **WHEN** the importer compares source and destination account identities
+- **THEN** Bundle duplicate detection MUST lowercase email without changing any other characters and MUST define the workspace-slot key as `workspace_id` when non-null, otherwise `workspace_label` when non-null, otherwise no workspace key; equal non-null bundle keys from either field are equivalent across destination columns, and multiple equivalent destination candidates MUST fail as an identity conflict.
+- **AND** When a canonical source record has both fields, its `workspace_label` MUST additionally act as an alias only when compared with a legacy label-only record; two source records with distinct non-null `workspace_id` values MUST remain distinct even when their human-readable labels are equal.
+- **AND** This portable cross-column equivalence MUST apply only to bundle matching; ordinary single-account `auth.json` import MUST retain its legacy exact-column workspace matching.
+
+#### Scenario: Duplicate and oversized batches
+
+- **WHEN** the importer checks source records for duplicates
+- **THEN** Each duplicate-detection pass MUST run in O(N) time over no more than N = 10,000 source records.
+- **AND** A payload exceeding that bound MUST fail as `invalid_account_bundle` before any write, and a duplicate or two records targeting the same destination MUST also fail without writing.
+
+#### Scenario: Destination matching and concurrent imports
+
+- **WHEN** the importer resolves destination accounts and acquires membership locks
+- **THEN** Destination email fallback MUST use the predicate `lower(accounts.email) = lowercased_source_email`, backed by the `idx_accounts_email_lower` expression index on `accounts (lower(email))`.
+- **AND** PostgreSQL commit MUST serialize with ordinary imports using the configured merge-email behavior and identity membership locks, recheck no more than N candidate memberships per lock attempt, retry the whole lock acquisition at most once if membership changed, and fail without writing if membership is unstable after the second attempt.
+
+#### Scenario: Atomic account replacement
+
+- **WHEN** the importer commits the validated batch
+- **THEN** The bundle batch MUST commit atomically.
+- **AND** Replace MUST update only credentials, portable metadata, and stable identity fields while preserving destination-local lifecycle and transient routing state.
 
 #### Scenario: Complete validation precedes persistence
 
@@ -32,7 +78,38 @@ Bundle duplicate detection MUST lowercase email without changing any other chara
 
 Bundle operations and failures MUST be audited with only counts, mode, safe outcomes, and established destination ids. Responses, logs, audit details, and UI MUST NOT expose passphrases, decrypted payloads, tokens, or raw identities. Existing single-account `auth.json` import and selected-account export APIs and UI MUST remain distinct and unchanged.
 
-Every bundle route response, including framework-generated parsing, validation, encoding, and size failures, MUST carry a `Cache-Control` header containing the `no-store` directive. The atomic credential commit MUST quarantine every new slot and every replacement whose prior status was `ACTIVE`, `RATE_LIMITED`, or `QUOTA_EXCEEDED` as durably routing-unavailable and MUST publish routing/selection invalidation in the same transaction. A replacement already `PAUSED`, `REAUTH_REQUIRED`, or `DEACTIVATED` MUST preserve its lifecycle. After commit, for `N > 0` non-skipped accounts, the system MUST assign each account a separate deadline of `45 / N` seconds from one 45-second batch budget for waiting for or running one proxy-aware validation/usage refresh using only independently owned database sessions and secret-redacted logging. Timed-out singleflight work MUST retain the commit's sequential validation slot until it finishes; a record whose slot-wait deadline expires MUST remain quarantined, and one commit MUST NOT accumulate more than one waiter-detached validation. During the validation refresh, bundle mode MUST suppress usage-derived metadata and usage-refresh lifecycle-status or routing mutations while preserving guarded credential rotation. This suppression MUST NOT apply to mandatory post-validation activation, restoration, or routing/selection invalidation for a successfully validated committed credential version. After successful validation of the exact committed credential version, a newly imported slot MUST be activated and an eligible quarantined replacement MUST be restored to its exact prior status, deactivation reason, reset time, and blocked time. Activation or restoration MUST compare against the credential version actually used by successful validation, including a guarded rotation used for a successful retry, and MUST publish routing/selection invalidation atomically. A concurrent unrelated credential replacement that validation did not use MUST cause that compare-and-set to miss and MUST NOT be activated by the validation. Bundle validation MUST NOT activate a replacement whose prior status was `PAUSED`, `REAUTH_REQUIRED`, or `DEACTIVATED`. A refresh failure, deadline expiry, cancellation, or lost compare-and-set MUST NOT roll back a committed row, MUST leave any slot quarantined by commit durably paused and unroutable, and MUST preserve an already unavailable replacement's lifecycle. When the request remains connected, each affected result MUST use the exact warning `Account validation could not be completed.` and the response MUST contain the single aggregate warning `Some imported accounts could not be validated.`
+#### Scenario: Bundle response handling
+
+- **WHEN** the service responds to a bundle request
+- **THEN** Every bundle route response, including framework-generated parsing, validation, encoding, and size failures, MUST carry a `Cache-Control` header containing the `no-store` directive.
+
+#### Scenario: Quarantine during credential commit
+
+- **WHEN** a bundle commit creates or replaces credentials
+- **THEN** The atomic credential commit MUST quarantine every new slot and every replacement whose prior status was `ACTIVE`, `RATE_LIMITED`, or `QUOTA_EXCEEDED` as durably routing-unavailable and MUST publish routing/selection invalidation in the same transaction.
+- **AND** A replacement already `PAUSED`, `REAUTH_REQUIRED`, or `DEACTIVATED` MUST preserve its lifecycle.
+
+#### Scenario: Bounded post-commit validation
+
+- **WHEN** the service validates committed accounts
+- **THEN** After commit, for `N > 0` non-skipped accounts, the system MUST assign each account a separate deadline of `45 / N` seconds from one 45-second batch budget for waiting for or running one proxy-aware validation/usage refresh using only independently owned database sessions and secret-redacted logging.
+- **AND** Timed-out singleflight work MUST retain the commit's sequential validation slot until it finishes; a record whose slot-wait deadline expires MUST remain quarantined, and one commit MUST NOT accumulate more than one waiter-detached validation.
+- **AND** During the validation refresh, bundle mode MUST suppress usage-derived metadata and usage-refresh lifecycle-status or routing mutations while preserving guarded credential rotation.
+- **AND** This suppression MUST NOT apply to mandatory post-validation activation, restoration, or routing/selection invalidation for a successfully validated committed credential version.
+
+#### Scenario: Restore validated credentials
+
+- **WHEN** the service completes validation and checks which credential version is current
+- **THEN** After successful validation of the exact committed credential version, a newly imported slot MUST be activated and an eligible quarantined replacement MUST be restored to its exact prior status, deactivation reason, reset time, and blocked time.
+- **AND** Activation or restoration MUST compare against the credential version actually used by successful validation, including a guarded rotation used for a successful retry, and MUST publish routing/selection invalidation atomically.
+- **AND** A concurrent unrelated credential replacement that validation did not use MUST cause that compare-and-set to miss and MUST NOT be activated by the validation.
+- **AND** Bundle validation MUST NOT activate a replacement whose prior status was `PAUSED`, `REAUTH_REQUIRED`, or `DEACTIVATED`.
+
+#### Scenario: Incomplete validation
+
+- **WHEN** the service cannot finish validation or restore the validated version
+- **THEN** A refresh failure, deadline expiry, cancellation, or lost compare-and-set MUST NOT roll back a committed row, MUST leave any slot quarantined by commit durably paused and unroutable, and MUST preserve an already unavailable replacement's lifecycle.
+- **AND** When the request remains connected, each affected result MUST use the exact warning `Account validation could not be completed.` and the response MUST contain the single aggregate warning `Some imported accounts could not be validated.`
 
 #### Scenario: Concurrent unvalidated replacement loses restoration
 

@@ -475,11 +475,12 @@ def test_chat_response_format_json_object_maps_to_text_format():
     assert text.get("format") == {"type": "json_object"}
 
 
-def test_chat_response_format_json_object_keeps_json_instruction_in_input():
+@pytest.mark.parametrize("content", ["Return JSON.", "Use jSoNl."])
+def test_chat_response_format_json_object_keeps_json_instruction_in_input(content: str):
     payload = {
         "model": "gpt-5.2",
         "messages": [
-            {"role": "system", "content": "Return JSON."},
+            {"role": "system", "content": content},
             {"role": "developer", "content": "Keep it short."},
             {"role": "user", "content": "Say hello."},
         ],
@@ -491,7 +492,7 @@ def test_chat_response_format_json_object_keeps_json_instruction_in_input():
 
     assert dumped["instructions"] == "Keep it short."
     assert dumped["input"] == [
-        {"role": "developer", "content": [{"type": "input_text", "text": "Return JSON."}]},
+        {"role": "developer", "content": [{"type": "input_text", "text": content}]},
         {"role": "user", "content": [{"type": "input_text", "text": "Say hello."}]},
     ]
     assert dumped["text"] == {"format": {"type": "json_object"}}

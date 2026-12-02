@@ -2,7 +2,7 @@
 
 ### Requirement: Map chat requests to Responses wire format
 
-The service MUST map system and developer messages to `instructions` and other messages to Responses `input`. In `json_object` mode, instruction messages mentioning JSON MUST instead stay in `input` in order as `developer` messages. The service MUST normalize tool definitions, map `tool_choice`, `reasoning_effort`, and `response_format` consistently, and MUST NOT silently ignore unsupported fields that change behavior.
+The service MUST map system and developer messages to `instructions` and other messages to Responses `input`. In `json_object` mode, instruction messages whose text contains the case-insensitive substring `json` MUST instead stay in `input` in order as `developer` messages. The service MUST normalize tool definitions, map `tool_choice`, `reasoning_effort`, and `response_format` consistently, and MUST NOT silently ignore unsupported fields that change behavior.
 
 #### Scenario: System message normalization
 - **WHEN** the client sends a `system` message followed by a `user` message

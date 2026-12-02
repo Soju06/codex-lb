@@ -2,13 +2,10 @@
 
 ### Requirement: Pro Max accounts use Pro-equivalent capacity and model eligibility
 
-The system MUST recognize the upstream account plan type `promax` as a
-supported account plan. Until measured Pro Max capacity values exist, `promax`
-MUST use the Pro capacity values (`1500.0` primary and `50400.0` secondary)
-when calculating absolute usage capacity and capacity-aware routing weights,
-instead of the unknown-plan fallback. The system MUST treat `promax` as
-Pro-equivalent when evaluating model registry plan eligibility, and MUST
-preserve the stored `promax` value for display and request-log context.
+The system MUST recognize `promax` and preserve that plan for display and
+request logs. Until Pro Max capacity is measured, absolute usage and
+capacity-aware routing MUST use the Pro capacities (1500.0 primary and 50400.0
+secondary). Model registry eligibility MUST treat `promax` as equivalent to `pro`.
 
 #### Scenario: Pro Max account contributes Pro capacity
 

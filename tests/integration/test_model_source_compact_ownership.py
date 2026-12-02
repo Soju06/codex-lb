@@ -47,7 +47,12 @@ async def test_compact_native_model_keeps_registry_precedence(async_client, monk
     async with stub_source_upstreams() as start:
         base = await start(source)
         await _create_model_source(
-            async_client, name="native-collision", model="gpt-5.6-sol", base_url=base, supports_responses=True
+            async_client,
+            name="native-collision",
+            model="gpt-5.6-sol",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
         )
         response = await async_client.post(route, json={"model": "gpt-5.6-sol", "instructions": "Compact", "input": []})
 
@@ -122,7 +127,12 @@ async def test_compact_native_file_and_durable_turn_owners_precede_source(async_
     async with stub_source_upstreams() as start:
         base = await start(source)
         source_id = await _create_model_source(
-            async_client, name="pinned-collision", model="gpt-5.6-sol", base_url=base, supports_responses=True
+            async_client,
+            name="pinned-collision",
+            model="gpt-5.6-sol",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json='{"supports_compaction": false}',
         )
         assigned = await async_client.patch(f"/api/api-keys/{key_id}", json={"assignedSourceIds": [source_id]})
         assert assigned.status_code == 200
@@ -178,7 +188,12 @@ async def test_compact_previous_response_owner_precedes_assigned_source(async_cl
     async with stub_source_upstreams() as start:
         base = await start(source)
         source_id = await _create_model_source(
-            async_client, name="later-source", model="gpt-5.6-sol", base_url=base, supports_responses=True
+            async_client,
+            name="later-source",
+            model="gpt-5.6-sol",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
         )
         assigned = await async_client.patch(f"/api/api-keys/{key_id}", json={"assignedSourceIds": [source_id]})
         assert assigned.status_code == 200, assigned.text

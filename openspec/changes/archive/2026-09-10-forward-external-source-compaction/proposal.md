@@ -4,9 +4,9 @@ Explicit compact requests for a registered external Responses model enter subscr
 
 ## What Changes
 
-- Route explicit compact requests to their configured Responses source when no subscription continuity or uploaded-file owner requires native routing.
+- Route explicit compact requests to the selected Responses source model when it declares `supports_compaction: true` in its metadata and no subscription continuity or uploaded-file owner requires native routing.
 - Preserve source authentication, payload history, admission, usage settlement, cancellation and error reporting.
-- Keep native compact ownership and serialization unchanged. Unsupported source compaction returns the source's error without native fallback.
+- Keep native compact ownership and serialization unchanged. Refuse a selected source model without declared compact support before admission. A capable source's errors return without native fallback.
 
 ## Capabilities
 

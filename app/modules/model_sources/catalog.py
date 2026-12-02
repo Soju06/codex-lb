@@ -39,6 +39,7 @@ def _to_upstream_model(source: ModelSource, source_model: ModelSourceModel) -> U
     # time (see source_model_request_overrides); it must never reach the
     # client-visible catalog payloads built from UpstreamModel.raw.
     raw.pop("source_request_overrides", None)
+    raw.pop("supports_compaction", None)
     context_window = source_model.context_window or DEFAULT_SOURCE_CONTEXT_WINDOW
     raw.setdefault("visibility", "list")
     raw.setdefault("shell_type", "shell_command")
@@ -194,6 +195,12 @@ def source_model_supports_reasoning(source: ModelSource, model: str) -> bool:
     if entry is None:
         return False
     return _raw_metadata(entry).get("supports_reasoning") is True
+
+
+def source_model_supports_compaction(source: ModelSource, model: str) -> bool:
+    """Read the operator's explicit compact capability for the selected model."""
+    entry = _enabled_source_model(source, model)
+    return source.supports_responses and entry is not None and _raw_metadata(entry).get("supports_compaction") is True
 
 
 def source_model_request_overrides(source: ModelSource, model: str) -> dict[str, JsonValue]:

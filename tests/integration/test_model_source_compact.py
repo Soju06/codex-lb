@@ -8,9 +8,50 @@ import pytest
 from aiohttp import web
 
 from app.core.openai.model_registry import get_model_registry
+from app.modules.proxy import api as proxy_api
 from tests.integration.model_source_helpers import _create_model_source, _enable_api_key_auth, stub_source_upstreams
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/responses/compact", "/backend-api/codex/responses/compact"])
+@pytest.mark.parametrize("metadata", [None, '{"supports_compaction": false}', '{"supports_compaction": "true"}'])
+async def test_compact_refuses_source_without_declared_model_support(async_client, monkeypatch, route, metadata):
+    async def unexpected_subscription_admission(*args, **kwargs):
+        pytest.fail("unsupported compact reached subscription admission")
+
+    def unexpected_source_admission(*args, **kwargs):
+        pytest.fail("unsupported compact reached source admission")
+
+    async def unexpected_api_key_reservation(*args, **kwargs):
+        pytest.fail("unsupported compact reserved API-key usage")
+
+    monkeypatch.setattr(proxy_api, "_opportunistic_admission_denial", unexpected_subscription_admission)
+    monkeypatch.setattr(proxy_api, "try_claim_source_admission", unexpected_source_admission)
+    monkeypatch.setattr(proxy_api, "_enforce_request_limits", unexpected_api_key_reservation)
+
+    async def unexpected_upstream(_request):
+        pytest.fail("unsupported compact reached the upstream")
+
+    async with stub_source_upstreams() as start:
+        base = await start(unexpected_upstream)
+        await _create_model_source(
+            async_client,
+            name="no-compact",
+            model="external-compact-model",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json=metadata,
+        )
+        response = await async_client.post(
+            route,
+            json={"model": "external-compact-model", "instructions": "Compact", "input": []},
+        )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert response.json()["error"]["code"] == "compaction_unsupported"
 
 
 @pytest.mark.asyncio
@@ -37,6 +78,7 @@ async def test_compact_routes_to_registered_source_without_subscription_accounts
             model="external-compact-model",
             base_url=base,
             supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
             supports_streaming=False,
         )
         response = await async_client.post(
@@ -71,6 +113,7 @@ async def test_compact_rejects_non_compact_source_response(async_client, route):
             model="external-compact-model",
             base_url=base,
             supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
         )
         response = await async_client.post(
             route,
@@ -103,7 +146,12 @@ async def test_compact_preserves_source_history_and_public_output_contract(async
     async with stub_source_upstreams() as start:
         base = await start(compact)
         await _create_model_source(
-            async_client, name="history", model="external-compact-model", base_url=base, supports_responses=True
+            async_client,
+            name="history",
+            model="external-compact-model",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
         )
         response = await async_client.post(
             route,
@@ -139,7 +187,12 @@ async def test_compact_refuses_disabled_source_ownership(async_client, route, di
     async with stub_source_upstreams() as start:
         base = await start(unexpected_source)
         source_id = await _create_model_source(
-            async_client, name="disabled", model="external-compact-model", base_url=base, supports_responses=True
+            async_client,
+            name="disabled",
+            model="external-compact-model",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
         )
         change = (
             {"isEnabled": False}
@@ -171,10 +224,20 @@ async def test_compact_uses_enforced_model_and_assigned_source(async_client, rou
     async with stub_source_upstreams() as start:
         base = await start(compact)
         await _create_model_source(
-            async_client, name="unassigned", model="external-compact-model", base_url=base, supports_responses=True
+            async_client,
+            name="unassigned",
+            model="external-compact-model",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
         )
         assigned_id = await _create_model_source(
-            async_client, name="assigned", model="external-compact-model", base_url=base, supports_responses=True
+            async_client,
+            name="assigned",
+            model="external-compact-model",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
         )
         await _enable_api_key_auth(async_client)
         created = await async_client.post(
@@ -219,7 +282,12 @@ async def test_compact_retains_enforced_tier_in_source_request_log(async_client,
     async with stub_source_upstreams() as start:
         base = await start(compact)
         source_id = await _create_model_source(
-            async_client, name="tier", model="gpt-5.6-sol", base_url=base, supports_responses=True
+            async_client,
+            name="tier",
+            model="gpt-5.6-sol",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
         )
         await _enable_api_key_auth(async_client)
         created = await async_client.post(
@@ -256,7 +324,12 @@ async def test_compact_normalizes_reasoning_alias_under_allowlist(async_client, 
     async with stub_source_upstreams() as start:
         base = await start(compact)
         source_id = await _create_model_source(
-            async_client, name="alias", model="external-alias-model", base_url=base, supports_responses=True
+            async_client,
+            name="alias",
+            model="external-alias-model",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
         )
         await _enable_api_key_auth(async_client)
         created = await async_client.post(
@@ -304,7 +377,7 @@ async def test_compact_applies_source_request_overrides(async_client, route):
             model="external-override-model",
             base_url=base,
             supports_responses=True,
-            raw_metadata_json='{"source_request_overrides":{"options":{"num_ctx":32768}}}',
+            raw_metadata_json='{"supports_compaction":true,"source_request_overrides":{"options":{"num_ctx":32768}}}',
         )
         await _enable_api_key_auth(async_client)
         created = await async_client.post(

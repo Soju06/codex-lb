@@ -68,13 +68,19 @@ Limit warm-up sends **one small real request** (using the configured warm-up mod
 
 ## Direct model-source compaction
 
-For an external model served by a Responses-compatible source, explicit requests to
-`/v1/responses/compact` and `/backend-api/codex/responses/compact` forward to that
-source's `/responses/compact` endpoint. No subscription account is required. Native
-continuation and uploaded-file ownership still take precedence. The source must
-support compaction; its errors are returned without switching models or falling
-back to subscription accounts. This does not enable terminal `compaction_trigger`
-requests. Owning spec:
+For an external model served by an enabled Responses source, set the model's
+`rawMetadataJson` in the model-source management API to include
+`{"supports_compaction": true}` after confirming the provider implements
+`/responses/compact` for that model. Existing metadata keys can stay in the
+same JSON object.
+
+Explicit requests to `/v1/responses/compact` and
+`/backend-api/codex/responses/compact` forward to that source's compact
+endpoint using its configured credential. Native continuation and uploaded-file
+ownership still take precedence. A selected Responses source without the
+capability returns HTTP 400 `compaction_unsupported` before admission. Provider
+errors return directly without switching models or falling back to subscription
+accounts. Terminal `compaction_trigger` behavior is unchanged. Owning spec:
 [responses-api-compat](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/responses-api-compat).
 ---
 

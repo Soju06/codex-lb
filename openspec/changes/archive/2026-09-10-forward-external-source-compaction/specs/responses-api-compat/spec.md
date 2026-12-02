@@ -2,10 +2,10 @@
 
 ### Requirement: Explicit compact requests route to Responses model sources
 
-The system MUST route explicit compact requests on `/v1/responses/compact` and `/backend-api/codex/responses/compact` to the selected Responses model source's `/responses/compact` endpoint when subscription continuity or uploaded-file ownership does not require native routing. Source selection MUST preserve API-key source scope, model enforcement and native registry precedence. Disabled source ownership MUST produce the existing disabled-source error rather than subscription fallback.
+The system MUST route explicit compact requests on `/v1/responses/compact` and `/backend-api/codex/responses/compact` to the selected Responses model source's `/responses/compact` endpoint when the matched model declares the boolean `supports_compaction: true` in its source metadata and subscription continuity or uploaded-file ownership does not require native routing. Source selection MUST preserve API-key source scope, model enforcement and native registry precedence. Disabled source ownership MUST produce the existing disabled-source error rather than subscription fallback.
 
 #### Scenario: External compact works without subscription accounts
-- **GIVEN** an enabled Responses source serves an external model and no subscription accounts exist
+- **GIVEN** an enabled Responses source serves an external model that declares compact support and no subscription accounts exist
 - **WHEN** the client posts a compact request for that model on either explicit compact route
 - **THEN** the source receives the compact request authenticated with its configured source credential
 - **AND** the client receives its compact result without a subscription account lookup failure
@@ -15,6 +15,11 @@ The system MUST route explicit compact requests on `/v1/responses/compact` and `
 - **WHEN** a Responses source also claims the requested model
 - **THEN** the source receives no request
 - **AND** the existing subscription compact reconciliation determines the result
+
+#### Scenario: A selected source lacks declared compact support
+- **WHEN** either explicit compact route selects a Responses source model without a boolean `supports_compaction: true` declaration
+- **THEN** the client receives HTTP 400 `invalid_request_error` with code `compaction_unsupported`
+- **AND** the proxy performs neither source nor subscription admission and makes no upstream request
 
 #### Scenario: A disabled source does not fall through
 - **WHEN** a compact request selects an external source or source model that is disabled

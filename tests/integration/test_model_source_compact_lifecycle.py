@@ -56,7 +56,12 @@ async def test_compact_settles_reported_usage_and_releases_source_capacity(async
     async with stub_source_upstreams() as start:
         base = await start(compact)
         source_id = await _create_model_source(
-            async_client, name="usage", model="source-compact", base_url=base, supports_responses=True
+            async_client,
+            name="usage",
+            model="source-compact",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
         )
         updated = await async_client.patch(f"/api/model-sources/{source_id}", json={"maxConcurrency": 1})
         assert updated.status_code == 200
@@ -84,7 +89,12 @@ async def test_compact_admission_counts_preserved_source_tool_definitions(async_
     async with stub_source_upstreams() as start:
         base = await start(compact)
         source_id = await _create_model_source(
-            async_client, name="budget", model="source-compact", base_url=base, supports_responses=True
+            async_client,
+            name="budget",
+            model="source-compact",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
         )
         key_id, headers = await _limited_key(async_client, source_id, max_value=3_000)
         first = asyncio.create_task(
@@ -129,7 +139,12 @@ async def test_compact_source_error_is_explicit_redacted_and_releases_usage(asyn
     async with stub_source_upstreams() as start:
         base = await start(compact)
         source_id = await _create_model_source(
-            async_client, name="errors", model="source-compact", base_url=base, supports_responses=True
+            async_client,
+            name="errors",
+            model="source-compact",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
         )
         updated = await async_client.patch(f"/api/model-sources/{source_id}", json={"maxConcurrency": 1})
         assert updated.status_code == 200
@@ -164,7 +179,12 @@ async def test_compact_departure_releases_limited_key_and_source_capacity(async_
     async with stub_source_upstreams() as start:
         base = await start(compact, handler_cancellation=True, shutdown_timeout=0.1)
         source_id = await _create_model_source(
-            async_client, name="departure", model="source-compact", base_url=base, supports_responses=True
+            async_client,
+            name="departure",
+            model="source-compact",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
         )
         updated = await async_client.patch(f"/api/model-sources/{source_id}", json={"maxConcurrency": 1})
         assert updated.status_code == 200

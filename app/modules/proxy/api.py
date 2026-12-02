@@ -217,6 +217,7 @@ from app.modules.model_sources.catalog import (
     source_model_cost_usd,
     source_model_request_overrides,
     source_model_supported_tool_types,
+    source_model_supports_compaction,
     source_model_supports_reasoning,
     source_models_to_upstream_models,
 )
@@ -7126,6 +7127,16 @@ async def _compact_responses(
         return _logged_error_json_response(request, exc.status_code, exc.payload)
     if source_selection is not None:
         source, payload.model = source_selection
+        if not source_model_supports_compaction(source, payload.model):
+            return _logged_error_json_response(
+                request,
+                400,
+                openai_error(
+                    "compaction_unsupported",
+                    f"The '{payload.model}' model source does not support remote compaction.",
+                    error_type="invalid_request_error",
+                ),
+            )
         return await _source_responses_response(
             request,
             payload,

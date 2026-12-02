@@ -2790,6 +2790,7 @@ class _WebSocketMixin:
                                     openai_error(
                                         "previous_response_owner_unavailable"
                                         if request_state.previous_response_id is not None
+                                        and not request_state.proxy_injected_previous_response_id
                                         else "preferred_account_unavailable",
                                         "The socket account is unavailable; retry after it is reactivated.",
                                         error_type="server_error",
@@ -2828,8 +2829,10 @@ class _WebSocketMixin:
                                 scheduler=scheduler_for(proxy),
                             )
                         if unavailable_account_rejection:
+                            # No account accepted this frame. The socket's old
+                            # account may have been deleted before the log write.
                             await proxy._write_websocket_connect_failure(
-                                account_id=account.id if account is not None else None,
+                                account_id=None,
                                 api_key=request_state.api_key or api_key,
                                 request_state=request_state,
                                 error_code=error_code,

@@ -199,7 +199,8 @@ def test_open_socket_blocks_paused_account_and_resumes_same_context(
                     client.portal.call(_set_paused, fixture, True)
                 # The socket intentionally retains an older ACTIVE ORM snapshot.
                 assert fixture.account.status == AccountStatus.ACTIVE
-                websocket.send_json(_create([_DELTA], parent=parent))
+                rejected_input = [_DELTA] if parent else [_FIRST, _DELTA]
+                websocket.send_json(_create(rejected_input, parent=parent))
                 events, disconnect = _receive_until_terminal(websocket)
                 assert disconnect is None
                 assert len(events) == 1
@@ -210,7 +211,9 @@ def test_open_socket_blocks_paused_account_and_resumes_same_context(
                 assert not upstream.closed
                 assert len(fixture.connects) == 1
                 client.portal.call(_assert_no_reserved_usage)
-                assert [log["error_code"] for log in logs if log["status"] == "error"] == [expected]
+                rejected_logs = [log for log in logs if log["status"] == "error"]
+                assert [log["error_code"] for log in rejected_logs] == [expected]
+                assert rejected_logs[0]["account_id"] is None
 
                 client.portal.call(_set_paused, fixture, False)
                 _complete(websocket, _create([_DELTA], parent=_PARENT), "resp_after_reactivation")

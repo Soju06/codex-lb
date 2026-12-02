@@ -87,6 +87,8 @@ class HttpBridgeOperationEventBatcher:
     ) -> None:
         if spool_format not in {HTTP_BRIDGE_SPOOL_FORMAT_ROWS_V1, HTTP_BRIDGE_SPOOL_FORMAT_CHUNKS_V2}:
             raise ValueError("unsupported durable bridge operation spool format")
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
         self._durable_bridge = durable_bridge
         self._max_bytes = max_bytes
         self._batch_size = batch_size
@@ -175,6 +177,8 @@ class HttpBridgeOperationEventBatcher:
             operation_ids = await self._operation_ids_to_flush()
             for operation_id in operation_ids:
                 await self._flush_one(operation_id)
+            if await self._operation_ids_to_flush():
+                self._wake.set()
 
     async def _operation_ids_to_flush(self) -> list[str]:
         async with self._lock:

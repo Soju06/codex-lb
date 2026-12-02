@@ -12,13 +12,13 @@ from app.core.clients.usage import UsageFetchError
 from app.core.crypto import TokenEncryptor
 from app.core.usage.models import UsagePayload
 from app.core.utils.time import utcnow
-from app.db.models import Account, AccountStatus
+from app.db.models import Account, AccountStatus, StickySessionKind
 from app.db.session import SessionLocal
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.proxy import load_balancer as load_balancer_module
-from app.modules.proxy.account_cache import get_account_selection_cache
-from app.modules.proxy.load_balancer import LoadBalancer
+from app.modules.proxy.account_cache import AccountSelectionCache, get_account_selection_cache
+from app.modules.proxy.load_balancer import AccountConcurrencyCaps, LoadBalancer
 from app.modules.proxy.repo_bundle import ProxyRepositories
 from app.modules.proxy.sticky_repository import StickySessionsRepository
 from app.modules.request_logs.repository import RequestLogsRepository
@@ -771,8 +771,6 @@ async def test_load_balancer_fill_first_cycles_through_accounts(db_setup):
     ],
 )
 async def test_weekly_first_subscription_pool(db_setup, used_a, used_b, balance_a, balance_b, expected):
-    from app.db.models import StickySessionKind
-
     now = utcnow()
     encryptor = TokenEncryptor()
     async with _repo_factory() as repos:
@@ -830,12 +828,25 @@ async def test_weekly_first_subscription_pool(db_setup, used_a, used_b, balance_
         "scoped",
         "bounded",
         "debounce",
+        "after_debounce",
+        "recovery_error",
+        "stream_cap",
+        "stream_cap_exhausted",
+        "stream_cap_required",
+        "stream_cap_sticky",
+        "stream_cap_hard_affinity",
     ],
 )
 async def test_weekly_first_refreshes_missing_evidence_and_reselects(db_setup, monkeypatch, outcome):
     now = utcnow()
     expires = int(now.replace(tzinfo=timezone.utc).timestamp()) + 3600
     fetches: list[str] = []
+    cap_outcome = outcome.startswith("stream_cap")
+    multi_account_outcome = outcome in {"bounded", "debounce", "after_debounce"}
+    sticky_kind = {
+        "stream_cap_sticky": StickySessionKind.PROMPT_CACHE,
+        "stream_cap_hard_affinity": StickySessionKind.CODEX_SESSION,
+    }.get(outcome)
     started = asyncio.Event()
     release = asyncio.Event()
     joined = asyncio.Event()
@@ -845,7 +856,7 @@ async def test_weekly_first_refreshes_missing_evidence_and_reselects(db_setup, m
 
     async with _repo_factory() as repos:
         account_ids = ["funded", "unknown"]
-        if outcome in {"bounded", "debounce"}:
+        if multi_account_outcome:
             account_ids.extend(["unknown-b", "unknown-c", "unknown-d"])
         for account_id in account_ids:
             await repos.accounts.upsert(
@@ -862,8 +873,15 @@ async def test_weekly_first_refreshes_missing_evidence_and_reselects(db_setup, m
                 )
             )
         await repos.usage.add_entry(
-            "funded", 100, window="primary", window_minutes=10080, credits_has=True, credits_balance=500
+            "funded",
+            35 if cap_outcome else 100,
+            window="primary",
+            window_minutes=10080,
+            credits_has=True,
+            credits_balance=500,
         )
+        if sticky_kind is not None:
+            await repos.sticky_sessions.upsert("cap-affinity", "funded", kind=sticky_kind)
         if outcome in {"stale", "expired"}:
             await repos.usage.add_entry(
                 "unknown",
@@ -874,7 +892,7 @@ async def test_weekly_first_refreshes_missing_evidence_and_reselects(db_setup, m
                 reset_at=expires if outcome == "stale" else expires - 3700,
             )
 
-        if outcome in {"bounded", "debounce"}:
+        if multi_account_outcome:
             for account_id, minutes_ago in [("unknown-b", 30), ("unknown-d", 90)]:
                 await repos.usage.add_entry(
                     account_id,
@@ -890,7 +908,7 @@ async def test_weekly_first_refreshes_missing_evidence_and_reselects(db_setup, m
         started.set()
         if outcome in {"available", "timeout"}:
             await release.wait()
-        if outcome == "error" or (outcome == "debounce" and account_id != "unknown-b"):
+        if outcome == "error" or (outcome in {"debounce", "after_debounce"} and account_id != "unknown-b"):
             raise UsageFetchError(503, "usage unavailable")
         if outcome == "missing":
             return UsagePayload.model_validate(
@@ -905,17 +923,34 @@ async def test_weekly_first_refreshes_missing_evidence_and_reselects(db_setup, m
                             "exhausted": 100,
                             "bounded": 100,
                             "debounce": 100,
+                            "stream_cap_exhausted": 100,
                             "unusable": None,
                         }.get(outcome, 25),
                         "limit_window_seconds": 604800,
                         "reset_at": expires,
                     }
                 },
-                "credits": {"has_credits": False, "balance": "0"},
+                "credits": {
+                    "has_credits": outcome == "stream_cap_exhausted",
+                    "balance": "500" if outcome == "stream_cap_exhausted" else "0",
+                },
             }
         )
 
     monkeypatch.setattr(usage_updater_module, "fetch_usage", fetch_usage)
+    if outcome == "after_debounce":
+        # The first three requests are immediately eligible again, modelling traffic spaced past the debounce.
+        monkeypatch.setattr(usage_updater_module, "_REQUEST_REFRESH_DEBOUNCE_SECONDS", 0.0)
+    if outcome == "recovery_error":
+        cache = AccountSelectionCache(ttl_seconds=30)
+        monkeypatch.setattr(load_balancer_module, "get_account_selection_cache", lambda: cache)
+        monkeypatch.setattr(usage_updater_module, "get_account_selection_cache", lambda: cache)
+
+        async def recover_quota_status(*args, **kwargs):
+            raise RuntimeError("status recovery failed after committing usage")
+
+        monkeypatch.setattr(usage_updater_module.UsageUpdater, "_recover_quota_status_from_usage", recover_quota_status)
+
     balancer = LoadBalancer(_repo_factory)
     if outcome == "available":
         original_request = usage_updater_module.UsageUpdater.request_refresh
@@ -927,16 +962,24 @@ async def test_weekly_first_refreshes_missing_evidence_and_reselects(db_setup, m
             return request
 
         monkeypatch.setattr(usage_updater_module.UsageUpdater, "request_refresh", staticmethod(request_refresh))
-        first = asyncio.create_task(balancer.select_account(routing_strategy="weekly_first"))
+        tasks = [asyncio.create_task(balancer.select_account(routing_strategy="weekly_first"))]
         try:
             await asyncio.wait_for(started.wait(), timeout=2)
-            second = asyncio.create_task(LoadBalancer(_repo_factory).select_account(routing_strategy="weekly_first"))
+            tasks.append(
+                asyncio.create_task(LoadBalancer(_repo_factory).select_account(routing_strategy="weekly_first"))
+            )
             await asyncio.wait_for(joined.wait(), timeout=2)
             release.set()
-            selections = await asyncio.gather(first, second)
+            selections = await asyncio.gather(*tasks)
         finally:
             release.set()
-            await asyncio.gather(first, return_exceptions=True)
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            active = usage_updater_module._requested_refresh_inflight("unknown")
+            if active is not None:
+                await asyncio.gather(active, return_exceptions=True)
         assert [result.account.id if result.account else None for result in selections] == ["unknown", "unknown"]
     elif outcome == "timeout":
         monkeypatch.setattr(load_balancer_module, "_WEEKLY_REFRESH_WAIT_SECONDS", 0.05)
@@ -951,23 +994,57 @@ async def test_weekly_first_refreshes_missing_evidence_and_reselects(db_setup, m
                 await active
         result = await balancer.select_account(routing_strategy="weekly_first")
         assert result.account is not None and result.account.id == "unknown"
-    elif outcome in {"bounded", "debounce"}:
+    elif cap_outcome:
+        caps = AccountConcurrencyCaps(response_create_limit=0, stream_limit=1)
+        lease = await balancer.acquire_account_lease("funded", kind="stream", concurrency_caps=caps)
+        assert lease is not None
+        try:
+            result = await balancer.select_account(
+                routing_strategy="weekly_first",
+                sticky_key="cap-affinity" if sticky_kind is not None else None,
+                sticky_kind=sticky_kind,
+                lease_kind="stream",
+                concurrency_caps=caps,
+                required_account_id="funded" if outcome == "stream_cap_required" else None,
+            )
+            try:
+                if outcome in {"stream_cap", "stream_cap_sticky"}:
+                    assert result.account is not None and result.account.id == "unknown"
+                else:
+                    assert result.account is None and result.error_code == "account_stream_cap"
+            finally:
+                await balancer.release_account_lease(result.lease)
+        finally:
+            await balancer.release_account_lease(lease)
+        if outcome == "stream_cap_hard_affinity":
+            async with _repo_factory() as repos:
+                assert (
+                    await repos.sticky_sessions.get_account_id("cap-affinity", kind=StickySessionKind.CODEX_SESSION)
+                    == "funded"
+                )
+    elif multi_account_outcome:
         result = await balancer.select_account(routing_strategy="weekly_first")
         assert result.account is None
         assert sorted(fetches) == ["unknown", "unknown-c", "unknown-d"]
         result = await balancer.select_account(routing_strategy="weekly_first")
-        assert fetches[-1:] == ["unknown-b"] and len(fetches) == 4
-        assert (result.account.id if result.account else None) == ("funded" if outcome == "bounded" else None)
+        if outcome == "after_debounce":
+            assert "unknown-b" in fetches[3:] and len(fetches[3:]) <= 3
+            assert result.account is not None and result.account.id == "unknown-b"
+        else:
+            assert fetches[-1:] == ["unknown-b"] and len(fetches) == 4
+            assert (result.account.id if result.account else None) == ("funded" if outcome == "bounded" else None)
     else:
         result = await balancer.select_account(
             routing_strategy="weekly_first", exclude_account_ids={"unknown"} if outcome == "scoped" else None
         )
-        if outcome in {"stale", "expired"}:
+        if outcome in {"stale", "expired", "recovery_error"}:
             assert result.account is not None and result.account.id == "unknown"
         elif outcome == "exhausted":
             assert result.account is not None and result.account.id == "funded"
         else:
             assert result.account is None
 
-    if outcome not in {"bounded", "debounce"}:
-        assert fetches == ([] if outcome == "scoped" else ["unknown"])
+    if not multi_account_outcome:
+        assert fetches == (
+            [] if outcome in {"scoped", "stream_cap_required", "stream_cap_hard_affinity"} else ["unknown"]
+        )

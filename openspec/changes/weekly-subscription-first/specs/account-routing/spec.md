@@ -21,7 +21,7 @@ Weekly-first routing SHALL prioritize eligible accounts with the highest reporte
 
 #### Scenario: Refresh missing weekly evidence before declining
 
-- **WHEN** weekly-first selection finds no usable confirmed subscription and an otherwise scoped routing candidate has missing, expired, or stale weekly evidence
+- **WHEN** weekly-first selection finds no usable confirmed subscription, including when confirmed candidates are at their stream cap, and an otherwise scoped routing candidate has missing, expired, or stale weekly evidence
 - **THEN** the selector SHALL make one bounded round of coalesced account usage refreshes and rerun the weekly-first decision with committed quota evidence
 - **AND** missing or unusable weekly evidence SHALL continue to prevent purchased fallback, including for accounts outside the refresh bound
 - **AND** a timed-out refresh round SHALL prevent purchased fallback for the selection

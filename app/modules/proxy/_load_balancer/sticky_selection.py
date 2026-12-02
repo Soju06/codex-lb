@@ -401,6 +401,7 @@ class StickySelectionOutcome(Generic[SelectionInputsT]):
     error_code: str | None
     resets_at: int | None = None
     disposition: StickySelectionDisposition = "shared_result"
+    hard_affinity_bound: bool = False
     # Set only alongside ``hard_affinity_saturated`` when the resolved hard
     # owner is one of the caller's own ``exclude_account_ids``
     # (``_hard_affinity_owner_excluded_by_caller``).
@@ -1417,6 +1418,7 @@ async def run_sticky_selection_path(
         error_message=error_message,
         error_code=selection_error_code,
         resets_at=selection_resets_at,
+        hard_affinity_bound=hard_sticky,
         hard_affinity_owner_excluded=_hard_affinity_owner_excluded_by_caller(
             error_code=selection_error_code,
             owner_account_id=sticky_existing_account_id,

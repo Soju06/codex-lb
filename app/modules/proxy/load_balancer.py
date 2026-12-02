@@ -648,9 +648,19 @@ class LoadBalancer:
 
         weekly_refresh_attempted = False
         weekly_refresh_timed_out = False
+        weekly_unknown_ids: list[str] = []
+
+        async def refresh_unknown_weekly_quota() -> bool:
+            nonlocal weekly_refresh_attempted, weekly_refresh_timed_out
+            if weekly_refresh_attempted or not weekly_unknown_ids:
+                return False
+            weekly_refresh_attempted = True
+            weekly_refresh_timed_out = not await _refresh_missing_weekly_usage(weekly_unknown_ids)
+            return True
 
         async def load_unresolved_selection_inputs() -> _SelectionInputs:
-            nonlocal weekly_refresh_attempted, weekly_refresh_timed_out
+            nonlocal weekly_unknown_ids
+            weekly_unknown_ids = []
             selection_inputs = await self._load_selection_inputs(
                 model=model,
                 service_tier=service_tier,
@@ -719,8 +729,8 @@ class LoadBalancer:
                     if account.id not in excluded_ids
                     and (required_account_id is None or account.id == required_account_id)
                 }
-                if not weekly_refresh_attempted and not any(account.id in selection_scope for account in candidates):
-                    unknown_ids = sorted(
+                if not weekly_refresh_attempted:
+                    weekly_unknown_ids = sorted(
                         (
                             account.id
                             for account in selection_inputs.accounts
@@ -728,12 +738,15 @@ class LoadBalancer:
                             and account.status != AccountStatus.REAUTH_REQUIRED
                             and weekly_quota[account.id].used is None
                         ),
-                        key=lambda account_id: (weekly_quota[account_id].latest_usage_at, account_id),
+                        key=lambda account_id: (
+                            UsageUpdater.last_requested_refresh_at(account_id),
+                            weekly_quota[account_id].latest_usage_at,
+                            account_id,
+                        ),
                     )
-                    if unknown_ids:
-                        weekly_refresh_attempted = True
-                        weekly_refresh_timed_out = not await _refresh_missing_weekly_usage(unknown_ids)
-                        return await load_unresolved_selection_inputs()
+                    if not any(account.id in selection_scope for account in candidates):
+                        if await refresh_unknown_weekly_quota():
+                            return await load_unresolved_selection_inputs()
                 if weekly_refresh_timed_out:
                     candidates = [
                         account
@@ -911,34 +924,41 @@ class LoadBalancer:
                 error_code=selection_inputs.error_code,
             )
         if sticky_key is None:
-            unbound_outcome = await run_unbound_selection_path(
-                self,
-                request=UnboundSelectionRequest(
-                    prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
-                    prefer_earlier_reset_window=prefer_earlier_reset_window,
-                    routing_strategy=routing_strategy,
-                    relative_availability_power=relative_availability_power,
-                    relative_availability_top_k=relative_availability_top_k,
-                    required_account_id=required_account_id,
-                    budget_threshold_pct=budget_threshold_pct,
-                    secondary_budget_threshold_pct=secondary_budget_threshold_pct,
-                    routing_costs_by_account_id=routing_costs_by_account_id,
-                    lease_kind=lease_kind,
-                    estimated_lease_tokens=estimated_lease_tokens,
-                    stream_reserve_slots=stream_reserve_slots,
-                    traffic_class=traffic_class,
-                    concurrency_caps=caps,
-                    redact_sensitive_details=redact_sensitive_details,
-                    routing_tunables=tunables,
-                    api_key_id=api_key_id,
-                    api_key_stream_fair_share_threshold_pct=api_key_stream_fair_share_threshold_pct,
-                    model=model,
-                    selection_inputs=selection_inputs,
-                    reload_inputs=load_selection_inputs,
-                    record_account_cap_rejection=_record_account_cap_rejection,
-                    allow_usage_exhaustion_error=allow_usage_exhaustion_error,
-                ),
+            unbound_request = UnboundSelectionRequest(
+                prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
+                prefer_earlier_reset_window=prefer_earlier_reset_window,
+                routing_strategy=routing_strategy,
+                relative_availability_power=relative_availability_power,
+                relative_availability_top_k=relative_availability_top_k,
+                required_account_id=required_account_id,
+                budget_threshold_pct=budget_threshold_pct,
+                secondary_budget_threshold_pct=secondary_budget_threshold_pct,
+                routing_costs_by_account_id=routing_costs_by_account_id,
+                lease_kind=lease_kind,
+                estimated_lease_tokens=estimated_lease_tokens,
+                stream_reserve_slots=stream_reserve_slots,
+                traffic_class=traffic_class,
+                concurrency_caps=caps,
+                redact_sensitive_details=redact_sensitive_details,
+                routing_tunables=tunables,
+                api_key_id=api_key_id,
+                api_key_stream_fair_share_threshold_pct=api_key_stream_fair_share_threshold_pct,
+                model=model,
+                selection_inputs=selection_inputs,
+                reload_inputs=load_selection_inputs,
+                record_account_cap_rejection=_record_account_cap_rejection,
+                allow_usage_exhaustion_error=allow_usage_exhaustion_error,
             )
+            unbound_outcome = await run_unbound_selection_path(self, request=unbound_request)
+            if (
+                unbound_outcome.error_code == "account_stream_cap"
+                and legacy_existing_account_id is None
+                and await refresh_unknown_weekly_quota()
+            ):
+                unbound_outcome = await run_unbound_selection_path(
+                    self,
+                    request=replace(unbound_request, selection_inputs=await load_selection_inputs()),
+                )
             selection_inputs = unbound_outcome.selection_inputs
             selected_snapshot = unbound_outcome.selected_snapshot
             selected_lease = unbound_outcome.selected_lease
@@ -973,50 +993,59 @@ class LoadBalancer:
                     selected_lease = None
                     raise
         else:
-            sticky_outcome = await run_sticky_selection_path(
-                self,
-                request=StickySelectionRequest(
-                    routing_tunables=tunables,
-                    sticky_key=sticky_key,
-                    sticky_kind=sticky_kind,
-                    reallocate_sticky=reallocate_sticky,
-                    sticky_source=sticky_source,
-                    legacy_sticky_key=legacy_sticky_key,
-                    legacy_existing_account_id=legacy_existing_account_id,
-                    legacy_abandoned_account_id=legacy_abandoned_account_id,
-                    sticky_seed_key=sticky_seed_key,
-                    sticky_seed_kind=sticky_seed_kind,
-                    sticky_seed_account_id=sticky_seed_account_id,
-                    spill_bare_session_on_account_cap=spill_bare_session_on_account_cap,
-                    abandon_unavailable_legacy_owner=abandon_unavailable_legacy_owner,
-                    require_unambiguous_account=require_unambiguous_account,
-                    sticky_max_age_seconds=sticky_max_age_seconds,
-                    prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
-                    prefer_earlier_reset_window=prefer_earlier_reset_window,
-                    routing_strategy=routing_strategy,
-                    relative_availability_power=relative_availability_power,
-                    relative_availability_top_k=relative_availability_top_k,
-                    required_account_id=required_account_id,
-                    budget_threshold_pct=budget_threshold_pct,
-                    secondary_budget_threshold_pct=secondary_budget_threshold_pct,
-                    routing_costs_by_account_id=routing_costs_by_account_id,
-                    lease_kind=lease_kind,
-                    estimated_lease_tokens=estimated_lease_tokens,
-                    stream_reserve_slots=stream_reserve_slots,
-                    traffic_class=traffic_class,
-                    concurrency_caps=caps,
-                    redact_sensitive_details=redact_sensitive_details,
-                    api_key_id=api_key_id,
-                    api_key_stream_fair_share_threshold_pct=api_key_stream_fair_share_threshold_pct,
-                    exclude_account_ids=frozenset(excluded_ids),
-                    model=model,
-                    selection_inputs=selection_inputs,
-                    reload_inputs=load_selection_inputs,
-                    record_account_cap_rejection=_record_account_cap_rejection,
-                    allow_usage_exhaustion_error=allow_usage_exhaustion_error,
-                    initial_sticky_owner_lookup=initial_sticky_owner_lookup,
-                ),
+            sticky_request = StickySelectionRequest(
+                routing_tunables=tunables,
+                sticky_key=sticky_key,
+                sticky_kind=sticky_kind,
+                reallocate_sticky=reallocate_sticky,
+                sticky_source=sticky_source,
+                legacy_sticky_key=legacy_sticky_key,
+                legacy_existing_account_id=legacy_existing_account_id,
+                legacy_abandoned_account_id=legacy_abandoned_account_id,
+                sticky_seed_key=sticky_seed_key,
+                sticky_seed_kind=sticky_seed_kind,
+                sticky_seed_account_id=sticky_seed_account_id,
+                spill_bare_session_on_account_cap=spill_bare_session_on_account_cap,
+                abandon_unavailable_legacy_owner=abandon_unavailable_legacy_owner,
+                require_unambiguous_account=require_unambiguous_account,
+                sticky_max_age_seconds=sticky_max_age_seconds,
+                prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
+                prefer_earlier_reset_window=prefer_earlier_reset_window,
+                routing_strategy=routing_strategy,
+                relative_availability_power=relative_availability_power,
+                relative_availability_top_k=relative_availability_top_k,
+                required_account_id=required_account_id,
+                budget_threshold_pct=budget_threshold_pct,
+                secondary_budget_threshold_pct=secondary_budget_threshold_pct,
+                routing_costs_by_account_id=routing_costs_by_account_id,
+                lease_kind=lease_kind,
+                estimated_lease_tokens=estimated_lease_tokens,
+                stream_reserve_slots=stream_reserve_slots,
+                traffic_class=traffic_class,
+                concurrency_caps=caps,
+                redact_sensitive_details=redact_sensitive_details,
+                api_key_id=api_key_id,
+                api_key_stream_fair_share_threshold_pct=api_key_stream_fair_share_threshold_pct,
+                exclude_account_ids=frozenset(excluded_ids),
+                model=model,
+                selection_inputs=selection_inputs,
+                reload_inputs=load_selection_inputs,
+                record_account_cap_rejection=_record_account_cap_rejection,
+                allow_usage_exhaustion_error=allow_usage_exhaustion_error,
+                initial_sticky_owner_lookup=initial_sticky_owner_lookup,
             )
+            sticky_outcome = await run_sticky_selection_path(self, request=sticky_request)
+            if (
+                sticky_outcome.error_code == "account_stream_cap"
+                and not sticky_outcome.hard_affinity_bound
+                and await refresh_unknown_weekly_quota()
+            ):
+                sticky_outcome = await run_sticky_selection_path(
+                    self,
+                    request=replace(
+                        sticky_request, selection_inputs=await load_selection_inputs(), initial_sticky_owner_lookup=None
+                    ),
+                )
             selection_inputs = sticky_outcome.selection_inputs
             selected_snapshot = sticky_outcome.selected_snapshot
             selected_lease = sticky_outcome.selected_lease

@@ -442,6 +442,11 @@ class UsageUpdater:
             return AccountRefreshResult(usage_written=False, fetch_succeeded=False)
 
     @staticmethod
+    def last_requested_refresh_at(account_id: str) -> float:
+        """Return the last on-demand refresh start on the monotonic time scale."""
+        return _usage_request_refresh_deadlines.get(account_id, float("-inf")) - _REQUEST_REFRESH_DEBOUNCE_SECONDS
+
+    @staticmethod
     def request_refresh(account_id: str, *, join_inflight: bool = False) -> Coroutine[Any, Any, None] | None:
         """Return an immediate background refresh for ``account_id``, or ``None`` when suppressed.
 
@@ -795,6 +800,10 @@ class UsageUpdater:
             snapshot_windows,
         )
         usage_written = any(_usage_entry_written(entry) for entry in entries)
+        if usage_written:
+            # The committed snapshot must be visible even if status recovery fails.
+            # The refresh caller still owns cross-replica invalidation.
+            get_account_selection_cache().invalidate(propagate=False)
         await self._recover_quota_status_from_usage(account, primary=primary, secondary=secondary, monthly=monthly)
         return AccountRefreshResult(usage_written=usage_written)
 

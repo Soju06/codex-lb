@@ -28,4 +28,3 @@ that opaque compaction checkpoints can move between accounts.
 
 One replay-proof helper and focused helper/HTTP-bridge regression tests. No new
 settings, schema, migrations, or dashboard changes. No production deployment.
-

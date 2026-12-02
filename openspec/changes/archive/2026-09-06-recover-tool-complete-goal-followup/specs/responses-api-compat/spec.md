@@ -38,4 +38,3 @@ references, or an unverified input prefix.
 - **GIVEN** a suffix uses the existing three-item custom-call/developer/output exception
 - **WHEN** additional user input follows that suffix
 - **THEN** this exception remains ineligible for exact-manifest proof
-

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 from collections import deque
+from typing import cast
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.modules.proxy.api as proxy_api_module
 import app.modules.proxy.service as proxy_module
@@ -310,7 +312,7 @@ def test_first_send_reconciles_a_missing_routing_snapshot(app_instance, monkeypa
         def __getattr__(self, name):
             return getattr(self.session, name)
 
-    replica = RoutingAvailabilityCache(StatusSession)
+    replica = RoutingAvailabilityCache(lambda: cast(AsyncSession, StatusSession()))
     original_acquire = proxy_module.ProxyService._acquire_account_response_create_lease_or_overload
 
     async def acquire(service, **kwargs):

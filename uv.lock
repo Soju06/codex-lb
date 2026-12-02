@@ -756,7 +756,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.12.0" },
     { name = "pygments", specifier = ">=2.20.0" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.13.0" },
-    { name = "pyotp", specifier = ">=2.9.0" },
+    { name = "pyotp", specifier = ">=2.9.0,<2.12" },
     { name = "python-dotenv", specifier = ">=1.2.2" },
     { name = "python-multipart", specifier = ">=0.0.27" },
     { name = "python-socks", extras = ["asyncio"], specifier = ">=3.2.1" },
@@ -2748,11 +2748,11 @@ wheels = [
 
 [[package]]
 name = "pyotp"
-version = "2.12.2"
+version = "2.11.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/22/d2/654ba3cfcae2adc662d6e8c0f584d072b0bd0d5b7feb4f2f78ada3350c69/pyotp-2.12.2.tar.gz", hash = "sha256:6d581512da252dfda3e9099b8d870469f181e736c2f6320d5253eb00d334dc09", size = 28008, upload-time = "2026-11-27T01:47:27.529Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5d/01/beed98d5c77fdb2b44dfa82f8ee9dadb120ce7466c0d131ce8a3eafdf62e/pyotp-2.11.2.tar.gz", hash = "sha256:651926820da4adccbe9801c77bdc14558552485b1a957d3e1e842d587597cbb0", size = 25534, upload-time = "2026-11-15T01:24:27.588Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/55/c0/20d57269e321ef88dea8e2013eecd16d4b626c4243ee348af68f1be68a0a/pyotp-2.12.2-py3-none-any.whl", hash = "sha256:1ab818c7b7c2d736af87e617fde7b83851b8e895d242c869db80ee96e98d5b81", size = 17186, upload-time = "2026-11-27T01:47:26.446Z" },
+    { url = "https://files.pythonhosted.org/packages/22/1b/ec5b1ac0c4aea3702a20e9c7ee1e21926735cc87159e252616e31e0a87dc/pyotp-2.11.2-py3-none-any.whl", hash = "sha256:d693ddda5c2fd2c368a034ec1ad2fbbe0d3f59d9a662ab00f41ae839a0d00474", size = 16075, upload-time = "2026-11-15T01:24:25.584Z" },
 ]
 
 [[package]]

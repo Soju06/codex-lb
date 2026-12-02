@@ -4106,7 +4106,7 @@ class _HTTPBridgeRequestSubmitMixin:
                     await self._release_request_state_account_response_create_lease(request_state)
                     return False
                 try:
-                    request_state.response_create_admission = await scheduler_for(self).wait_for(
+                    retry_admission = await scheduler_for(self).wait_for(
                         self._get_work_admission().acquire_response_create(),
                         timeout=remaining_retry_budget_seconds,
                     )
@@ -4114,9 +4114,10 @@ class _HTTPBridgeRequestSubmitMixin:
                     request_state.response_create_admission_reacquire_required = False
                     await self._release_request_state_account_response_create_lease(request_state)
                     return False
+                request_state.response_create_admission = retry_admission
                 request_state.response_create_admission_reacquire_required = False
                 if clock.monotonic() >= retry_deadline:
-                    request_state.response_create_admission.release()
+                    retry_admission.release()
                     request_state.response_create_admission = None
                     await self._release_request_state_account_response_create_lease(request_state)
                     return False
@@ -4127,7 +4128,7 @@ class _HTTPBridgeRequestSubmitMixin:
                         and not request_state.draining_until_terminal
                     )
                 if not retry_consumer_attached:
-                    request_state.response_create_admission.release()
+                    retry_admission.release()
                     request_state.response_create_admission = None
                     await self._release_request_state_account_response_create_lease(request_state)
                     return False

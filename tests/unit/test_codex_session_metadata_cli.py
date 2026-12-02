@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -391,11 +392,10 @@ def test_interrupt_reports_retained_backup_before_propagating(
     assert f"retained backup at {backups[0]}" in capsys.readouterr().err
 
 
+@pytest.mark.skipif(not hasattr(os, "chown"), reason="POSIX ownership API required")
 def test_owner_preservation_failure_rejects_replacement_before_live_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import os
-
     make_home(tmp_path)
     state_path = tmp_path / "state_5.sqlite"
     with sqlite3.connect(state_path) as conn:
@@ -411,3 +411,93 @@ def test_owner_preservation_failure_rejects_replacement_before_live_write(
     assert (tmp_path / "sessions/split.jsonl").read_bytes() == before
     with sqlite3.connect(state_path) as conn:
         assert conn.execute("SELECT model_provider FROM threads WHERE id='split'").fetchone() == ("openai",)
+
+
+@pytest.mark.parametrize("command", ["metadata-mismatches", "repair-metadata"])
+@pytest.mark.parametrize("id_field", ["", '"id": "", ', '"id": 42, '])
+def test_invalid_jsonl_session_id_fails_without_changes(tmp_path: Path, command: str, id_field: str) -> None:
+    make_home(tmp_path)
+    (tmp_path / "sessions/split.jsonl").write_text(
+        '{"type":"session_meta","payload":{' + id_field + '"model_provider":"openai"}}\n'
+    )
+    before = snapshot(tmp_path)
+    args = ["codex-sessions", command, "--provider", "codex-lb", "--codex-home", str(tmp_path), "--session-id", "split"]
+    if command == "repair-metadata":
+        args.append("--yes")
+    with pytest.raises(SystemExit, match="Missing or invalid session ID"):
+        cli.main(args)
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_repair_replaces_only_the_provider_value(tmp_path: Path, wrapped: bool) -> None:
+    make_home(tmp_path)
+    target = tmp_path / "sessions/split.jsonl"
+    prefix = b'\xef\xbb\xbf { "type" : "session_meta", "model_provider":"openai", "payload" : ' if wrapped else b""
+    suffix = b" }" if wrapped else b""
+    fields = (
+        rb'{ "id" : "split", "exact": 1.234567890123456789, "exponent": -0.00e-9999, '
+        rb'"nested": {"model_provider":"openai", "items":[{"value":"openai"}]}, "model_\u0070rovider" : '
+    )
+    original_header = prefix + fields + rb'"ope\u006eai" }' + suffix + b" \r\n"
+    body = b"openai\r\nopaque transcript\n"
+    target.write_bytes(original_header + body)
+    cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
+    assert target.read_bytes() == prefix + fields + b'"codex-lb" }' + suffix + b" \r\n" + body
+
+
+def test_repair_when_posix_chown_is_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    make_home(tmp_path)
+    monkeypatch.delattr(os, "chown", raising=False)
+    cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
+    assert b'"codex-lb"' in (tmp_path / "sessions/split.jsonl").read_bytes()
+
+
+@pytest.mark.parametrize("command", ["metadata-mismatches", "repair-metadata"])
+def test_unreadable_state_database_fails_without_partial_result(
+    tmp_path: Path, command: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from app import codex_session_metadata, codex_sessions_retag
+
+    make_home(tmp_path)
+    before = snapshot(tmp_path)
+
+    def refuse_read(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
+        assert read_only and path == tmp_path / "state_5.sqlite"
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(codex_session_metadata, "_connect_sqlite", refuse_read)
+    monkeypatch.setattr(codex_sessions_retag, "_connect_sqlite", refuse_read)
+    args = ["codex-sessions", command, "--provider", "codex-lb", "--codex-home", str(tmp_path), "--session-id", "split"]
+    if command == "repair-metadata":
+        args.append("--yes")
+    with pytest.raises(SystemExit, match=r"Cannot read state database .*state_5[.]sqlite"):
+        cli.main(args)
+    assert capsys.readouterr().out == ""
+    assert snapshot(tmp_path) == before
+
+
+def test_failed_sqlite_snapshot_retains_backup_without_touching_originals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import codex_sessions_retag
+
+    make_home(tmp_path)
+    db_path = tmp_path / "state_5.sqlite"
+    with sqlite3.connect(db_path) as connection:
+        connection.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'split'")
+    before = snapshot(tmp_path)
+
+    def refuse_snapshot(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
+        assert path == db_path and read_only
+        raise sqlite3.OperationalError("unable to open database file")
+
+    # Discovery and preflight are readable, but the retag snapshot helper
+    # still needs a working connection to the original database.
+    monkeypatch.setattr(codex_sessions_retag, "_connect_sqlite", refuse_snapshot)
+    with pytest.raises(SystemExit, match=r"retained backup at .*Cannot snapshot state database .*state_5[.]sqlite"):
+        cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
+
+    assert {path: (tmp_path / path).read_bytes() for path in before} == before
+    backups = list((tmp_path / "backups/session-metadata-repair").glob("repair-*/sessions/split.jsonl"))
+    assert len(backups) == 1 and backups[0].read_bytes() == before["sessions/split.jsonl"]

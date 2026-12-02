@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import sqlite3
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, closing
 from pathlib import Path
 from tempfile import NamedTemporaryFile, mkdtemp
@@ -20,8 +19,9 @@ from app.codex_session_metadata import (
     StateMetadata,
     discover_metadata,
     file_identity,
-    metadata_payload,
     read_metadata,
+    read_state_database,
+    rewritten_metadata_header,
     validate_provider,
 )
 from app.codex_sessions_retag import (
@@ -41,11 +41,11 @@ def repair_metadata(home: Path, provider: str, session_ids: Sequence[str], progr
         tuple(item for item in plan.jsonl if item.provider != provider),
         tuple(item for item in plan.rows if item.provider != provider),
     )
-    if not changed.jsonl and not changed.rows:
-        _check_plan(plan)
-        _verify(plan, provider, progress)
-        return None
+    headers = {item.path: rewritten_metadata_header(item, provider) for item in changed.jsonl}
     _check_plan(plan)
+    if not changed.jsonl and not changed.rows:
+        _verify(plan, provider, headers, progress)
+        return None
     backup_root = home / "backups" / "session-metadata-repair"
     if not backup_root.resolve().is_relative_to(home) or any(
         path.is_symlink() for path in (home / "backups", backup_root)
@@ -66,8 +66,8 @@ def repair_metadata(home: Path, provider: str, session_ids: Sequence[str], progr
             # Keep the SQL updates uncommitted until all JSONL rewrites succeed.
             progress("rewrite", 0)
             for item in changed.jsonl:
-                _rewrite(item, provider, progress)
-        _verify(plan, provider, progress)
+                _rewrite(item, headers[item.path], progress)
+        _verify(plan, provider, headers, progress)
     except BaseException as exc:
         if not isinstance(exc, Exception):
             print(f"Repair interrupted; retained backup at {backup}", file=sys.stderr, flush=True)
@@ -104,9 +104,12 @@ def _execute_state_updates(
 
 
 def _preserve_owner(temp: Path, target: Path) -> None:
+    chown = getattr(os, "chown", None)
+    if chown is None:
+        return
     original = target.stat()
     try:
-        os.chown(temp, original.st_uid, original.st_gid)
+        chown(temp, original.st_uid, original.st_gid)
     except OSError as exc:
         raise ValueError(f"Cannot preserve session file owner; refusing cross-owner replacement: {target}") from exc
 
@@ -118,7 +121,7 @@ def _check_plan(plan: MetadataPlan) -> None:
     for path in sorted({item.path for item in plan.rows}):
         if path.is_symlink():
             raise ValueError(f"State database changed since discovery: {path}")
-        with closing(_connect_sqlite(path, read_only=True)) as conn:
+        with read_state_database(path) as conn:
             for item in plan.rows:
                 if item.path == path:
                     if file_identity(path)[:2] != item.identity:
@@ -141,21 +144,21 @@ def _backup(plan: MetadataPlan, home: Path, backup: Path, progress: Progress) ->
             shutil.copy2(item.path, destination)
         progress("backup", 1)
     for path in sorted({item.path for item in plan.rows}):
-        _backup_sqlite_db(path, backup / path.name)
+        try:
+            _backup_sqlite_db(path, backup / path.name)
+        except sqlite3.Error as exc:
+            raise ValueError(f"Cannot snapshot state database {path}: {exc}") from exc
         progress("backup", 1)
 
 
-def _rewrite(item: JsonlMetadata, provider: str, progress: Progress) -> None:
-    record, payload = metadata_payload(item.header)
-    payload["model_provider"] = provider
-    newline = b"\r\n" if item.header.endswith(b"\r\n") else b"\n" if item.header.endswith(b"\n") else b""
+def _rewrite(item: JsonlMetadata, header: bytes, progress: Progress) -> None:
     temp: Path | None = None
     try:
         with item.path.open("rb") as source, NamedTemporaryFile("wb", dir=item.path.parent, delete=False) as target:
             temp = Path(target.name)
             if source.read(len(item.header)) != item.header:
                 raise ValueError(f"Session metadata changed: {item.path}")
-            target.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode() + newline)
+            target.write(header)
             copied = 0
             while chunk := source.read(1024 * 1024):
                 target.write(chunk)
@@ -173,15 +176,19 @@ def _rewrite(item: JsonlMetadata, provider: str, progress: Progress) -> None:
             temp.unlink(missing_ok=True)
 
 
-def _verify(plan: MetadataPlan, provider: str, progress: Progress) -> None:
+def _verify(plan: MetadataPlan, provider: str, headers: Mapping[Path, bytes], progress: Progress) -> None:
     progress("verification", 0)
     for item in plan.jsonl:
         current = read_metadata(item.path)
-        if current is None or current.session_id != item.session_id or current.provider != provider:
+        if (
+            current.session_id != item.session_id
+            or current.provider != provider
+            or current.header != headers.get(item.path, item.header)
+        ):
             raise ValueError(f"Session verification failed: {item.path}")
         progress("verification", 1)
     for path in sorted({item.path for item in plan.rows}):
-        with closing(_connect_sqlite(path, read_only=True)) as conn:
+        with read_state_database(path) as conn:
             for item in plan.rows:
                 if item.path == path:
                     rows = conn.execute(

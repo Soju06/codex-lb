@@ -16,9 +16,11 @@ Repair only the selected session:
 codex-lb codex-sessions repair-metadata --provider codex-lb --session-id SESSION_ID --codex-home /path/to/codex-home --yes --json
 ```
 
-Repeat `--session-id` to select more sessions. Both commands accept `openai` or `codex-lb` as the target. A repair creates a fresh plan, so a previous preview does not authorize stale writes. Unknown IDs, unsupported tags, ambiguous JSON and oversized headers cause an error. The command preserves unrelated sessions, transcript bytes and `config.toml`; it does not select a provider for Codex.
+Repeat `--session-id` to select more sessions. Both commands accept `openai` or `codex-lb` as the target. A repair creates a fresh plan, so a previous preview does not authorize stale writes. Unknown IDs, missing or invalid JSONL IDs, unsupported tags, ambiguous JSON and oversized headers cause an error. Repair changes only the selected provider value in each JSONL header. It preserves other header bytes, transcript bytes, unrelated sessions and `config.toml`.
 
 With `--json`, stdout contains one result. Stderr contains newline-delimited progress records with `phase` and `completed`. Discovery reports items scanned; rewrite reports transcript bytes copied per file. Backup, SQLite and verification records report each completed item. Without `--json`, progress is plain text and the result is indented JSON.
+
+If SQLite cannot read a state database, both commands report its path and stop. Run them from an environment where SQLite can open the home, including any required journal sidecars. If a database rejects the staged write, repair stops before rewriting JSONL and reports its retained backup. Run the repair against the original home from an environment that supports in-place SQLite writes.
 
 ## Recover after a failed repair
 

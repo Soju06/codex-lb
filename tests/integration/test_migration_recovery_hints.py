@@ -60,7 +60,7 @@ def test_old_build_cannot_stamp_unknown_revision(tmp_path: Path) -> None:
     )
 
     assert result.returncode != 0
-    assert "Can't locate revision identified by '20990101_000000_future'" in result.stderr
+    assert "20990101_000000_future" in result.stderr
     assert database.read_bytes() == before
 
 

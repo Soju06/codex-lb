@@ -913,7 +913,9 @@ def _reconcile_retired_credential_ledger(config: Config) -> str | None:
     return CREDENTIAL_DROP_REVISION
 
 
-DATABASE_RECOVERY_DOCS_URL = "https://soju06.github.io/codex-lb/database/#recovering-an-image-rollback-with-an-unknown-revision"
+DATABASE_RECOVERY_DOCS_URL = (
+    "https://soju06.github.io/codex-lb/database/#recovering-an-image-rollback-with-an-unknown-revision"
+)
 
 
 def schema_ahead_recovery_hint() -> str:

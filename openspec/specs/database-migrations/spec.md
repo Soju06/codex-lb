@@ -44,6 +44,31 @@ After startup migrations report success, the system SHALL verify that the live d
 - **THEN** the system logs the drift details as an error
 - **AND** it does not silently suppress the drift context
 
+### Requirement: Guarded recovery guidance for unknown revisions
+
+Upgrade and migration-disabled startup MUST explain metadata-only stamping when they reject an unknown revision. The diagnostic MUST offer a matching or newer image, require verified compatibility, ended migration transactions, a recoverable database backup and encryption key, and explain the need for a build containing both revisions. Failed upgrade MUST leave migration metadata and application data untouched. Guidance MUST be available from published documentation.
+
+#### Scenario: Upgrade against a newer revision
+
+- **GIVEN** a database records a revision unknown to the running build
+- **WHEN** the operator runs the migration upgrade CLI
+- **THEN** the command fails with the unknown-revision diagnostic and guarded stamp guidance
+- **AND** the recorded revision, schema and application data remain unchanged
+
+#### Scenario: Unknown revision cannot be stamped by the old build
+
+- **GIVEN** the current revision is absent from the running build
+- **WHEN** the operator runs the existing stamp CLI to a locally known revision
+- **THEN** the command fails without changing the revision
+- **AND** documentation directs the operator to a build containing both revisions instead of deleting or purging migration metadata
+
+#### Scenario: Rollback image reports expected schema drift
+
+- **GIVEN** a disposable copy proved read and write compatibility with the rollback image
+- **WHEN** checks after stamping report exactly the schema drift seen in rehearsal
+- **THEN** the runbook explains the temporary override allowed by the Startup schema drift guard, including the effect on migration failures
+- **AND** it requires startup and read/write verification before traffic resumes and restores fail-fast after a matching image is redeployed and schema alignment is verified
+
 ### Requirement: Request-log account deletion preserves historical rows
 
 The database schema SHALL preserve historical `request_logs` rows when their parent account is deleted. The schema MUST support a nullable request-log soft-delete marker and MUST NOT use a cascading account foreign key that deletes request-log history.
@@ -512,21 +537,3 @@ remain for operator recovery.
 - **WHEN** recovery is invoked in either replace or non-replace mode
 - **THEN** recovery MUST fail before deleting sidecars, writing output, or
   moving the source
-
-### Requirement: Guarded recovery guidance for unknown revisions
-
-When an upgrade rejects revisions unknown to the running build, its diagnostic SHALL retain the matching-or-newer-image option and describe `python -m app.db.migrate stamp <revision>` as a conditional metadata-only operation. It MUST state that stamping does not roll back schema or data, requires verified schema and data compatibility with the rollback image, and must run from a build containing both the recorded and target revisions after migration transactions have ended and a recoverable database backup and encryption key have been preserved. The failed upgrade MUST NOT automatically stamp or alter application data. Operator documentation SHALL explain selecting an explicit target revision, preserving the database target and encryption key, verifying compatibility on a disposable copy, and checking the rollback image before resuming traffic.
-
-#### Scenario: Upgrade against a newer revision
-
-- **GIVEN** a database records a revision unknown to the running build
-- **WHEN** the operator runs the migration upgrade CLI
-- **THEN** the command fails with the unknown-revision diagnostic and guarded stamp guidance
-- **AND** the recorded revision, schema and application data remain unchanged
-
-#### Scenario: Unknown revision cannot be stamped by the old build
-
-- **GIVEN** the current revision is absent from the running build
-- **WHEN** the operator runs the existing stamp CLI to a locally known revision
-- **THEN** the command fails without changing the revision
-- **AND** documentation directs the operator to a build containing both revisions instead of deleting or purging migration metadata

@@ -34,7 +34,7 @@ The permit is armed only for a trusted CLB terminal with code `websocket_connect
 
 ### 3. Trusted complete-tool delivery witness
 
-Partial chunks are not a blocking witness. The plugin must consume a host-level complete tool-call delivery or scheduling-handoff event that proves the tool became executable. A missing `tool/call` journal entry, parseable JSON, or chunk-end alone is insufficient. If the stock host exposes no trustworthy witness, the feature remains fail-closed.
+Partial chunks are not a blocking witness. The plugin must consume a host-level complete tool-call delivery or scheduling-handoff event that proves the tool became executable. The observer must be proven active from the start of the attempt; only a confirmed absence of a complete-tool witness is eligible. An unavailable, late-attached, or missed observer is unknown and MUST fail closed. A missing `tool/call` journal entry, parseable JSON, or chunk-end alone is insufficient. If the stock host exposes no trustworthy always-active witness, the feature remains fail-closed.
 
 ### 4. Stock isolation proof before enablement
 
@@ -48,7 +48,7 @@ Before default-on, isolated stock-host tests must prove:
 
 ### 5. Independent budget and default
 
-The connection-limit permit is one-shot and independent of the zero-event N=1 budget. After acceptance the DSH default is 1; 0 disables the permit. CLB without the permit keeps existing behavior.
+The connection-limit permit is one-shot and independent of the standalone zero-event N=1 contract. To bound the combined path, the replacement HTTP request MUST set the zero-event allowance to 0. Therefore one DSH step has at most the first HTTP request's two physical sends plus one replacement HTTP physical send (three total), without changing zero-event behavior for ordinary requests. After acceptance the DSH default is 1; 0 disables the permit. CLB without the permit keeps existing behavior.
 
 ## Risks / Trade-offs
 
@@ -63,4 +63,5 @@ The connection-limit permit is one-shot and independent of the zero-event N=1 bu
 - Complete tool delivery or execution-handoff race does not retry.
 - Cancellation, second terminal, other request, and other provider do not dispatch extra calls.
 - CLB opens a fresh socket and does not concatenate upstream responses in SSE.
-- Zero-event Task 7/8 and its budget remain unchanged.
+- Zero-event Task 7/8 and its standalone budget remain unchanged.
+- A combined first-HTTP zero-event retry followed by a connection-limit host retry dispatches at most three physical sends and never a fourth.

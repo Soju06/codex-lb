@@ -2,9 +2,9 @@
 
 ### Requirement: Streaming Chat may retry an exact connection-limit terminal once at the host attempt boundary
 
-For streaming subscription Chat on the local HTTP bridge, the DSH client MAY retry exactly once when CLB surfaces the trusted terminal code `websocket_connection_limit_reached`. The retry MUST use the host's real attempt boundary and MUST NOT concatenate a replacement upstream response into an already-output ordinary Chat SSE stream. The retry MUST be keyed to the same agent, turn, step, and signal, and MUST be independent of the zero-event retry budget.
+For streaming subscription Chat on the local HTTP bridge, the DSH client MAY retry exactly once when CLB surfaces the trusted terminal code `websocket_connection_limit_reached`. The retry MUST use the host's real attempt boundary and MUST NOT concatenate a replacement upstream response into an already-output ordinary Chat SSE stream. The retry MUST be keyed to the same agent, turn, step, and signal, and MUST be independent of the standalone zero-event retry contract. The replacement HTTP request MUST disable any new zero-event allowance, bounding one DSH step to the first HTTP request's N=1 plus one replacement physical send.
 
-The client MUST arm the retry only from the exact typed code. Message substrings, generic HTTP 502, local watchdog closes, no-close-frame failures, and zero-event transport failures MUST NOT qualify. Partial text, reasoning, and tool-call chunks MUST NOT by themselves block retry. A complete tool call delivered or handed off for execution MUST block retry. The complete-tool witness MUST come from a trusted host event; absence of a journal entry, parseable JSON, or chunk-end alone is insufficient.
+The client MUST arm the retry only from the exact typed code. Message substrings, generic HTTP 502, local watchdog closes, no-close-frame failures, and zero-event transport failures MUST NOT qualify. Partial text, reasoning, and tool-call chunks MUST NOT by themselves block retry. A complete tool call delivered or handed off for execution MUST block retry. The complete-tool witness MUST come from a trusted host event that is proven active from the start of the attempt. A confirmed absence of that witness is eligible; an unavailable, late-attached, or missed observer is unknown and MUST fail closed. Absence of a journal entry, parseable JSON, or chunk-end alone is insufficient.
 
 CLB MUST retire the expired socket and allow the replacement request to open a fresh WebSocket. Cancellation, a second same-code terminal, another request, or another provider MUST NOT consume an additional retry.
 
@@ -25,6 +25,19 @@ CLB MUST retire the expired socket and allow the replacement request to open a f
 
 - **WHEN** an error merely contains the connection-limit message text, or is a generic 502, local watchdog close, no-close-frame failure, or zero-event transport error
 - **THEN** the connection-limit retry permit is not armed
+
+#### Scenario: Unavailable tool-delivery observation fails closed
+
+- **GIVEN** the host cannot prove that complete-tool delivery observation was active from the start of the attempt
+- **WHEN** the connection-limit terminal arrives
+- **THEN** the DSH client does not retry
+
+#### Scenario: Combined retry budget is bounded
+
+- **GIVEN** the first HTTP request used its standalone zero-event retry
+- **WHEN** the connection-limit host retry dispatches the replacement HTTP request
+- **THEN** the replacement request has zero-event allowance 0
+- **AND** the DSH step dispatches at most three physical sends in total
 
 #### Scenario: One-shot permit isolation
 

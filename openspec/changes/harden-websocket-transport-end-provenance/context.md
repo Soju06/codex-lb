@@ -10,8 +10,8 @@ unchanged.
 independent evidence that the socket is closed; decode and WebSocket protocol
 errors are excluded even then. The `aiohttp.WebSocketError` exclusion applies
 only to an exception carried by a returned `ERROR` message; an exception raised
-directly by `receive()` follows the raised-path row below. `UnicodeError` stays
-excluded on both paths.
+directly by `receive()` follows the raised-path row below. `UnicodeError` is excluded on both paths when it is the classified exception.
+On the raised aiohttp path a stored heartbeat timeout takes precedence.
 
 | Adapter outcome | `transport_ended` |
 | --- | --- |
@@ -48,10 +48,10 @@ Helper events, one JSON object per line, each with `request_id`:
   failure is delivered instead as an initial `websocket_error` with
   `failure_phase` `connect` — an HTTP denial carries `status`, `headers`, and
   base64 `body`, a connect timeout is retryable. The Python consumer requires
-  `websocket_open` first but checks only its shape (integer `status`, list of
-  pairs); the `101` guarantee is the producer's, not the consumer's. A first
-  event that is neither `websocket_error` nor `websocket_open`, or an open
-  event with a non-integer `status` or non-list `headers`, is a protocol error.
+  `websocket_open` first and checks the shape of `status` and `headers`. Its
+  Python `int` check also permits decoded JSON booleans. The producer owns the
+  `101` guarantee. The consumer reports a protocol error for any other first
+  event or an open event with a status or headers of the wrong shape.
 - `websocket_text` / `websocket_responses_text`: text frame (the second adds
   interpreted `event_type`, `payload`, `payload_response_id`, `sequence_number`).
 - `websocket_binary`: `data` is standard base64; invalid base64 is a protocol error.
@@ -71,8 +71,8 @@ Helper events, one JSON object per line, each with `request_id`:
 when a send or close command fails) is not proof that the upstream socket
 closed. Failure phase `transport`
 is a peer reset without a close handshake (tungstenite
-`ResetWithoutClosingHandshake`) or an I/O error; `protocol` is any other frame
-violation, including invalid UTF-8. Python maps `protocol` to
+`ResetWithoutClosingHandshake`) or an I/O error. The `protocol` phase also
+covers local message-size limits as well as frame and UTF-8 errors. Python maps `protocol` to
 `NativeEgressProtocolError` (not a transport end) and other phases to
 `NativeEgressTransportError`. Only phases in the relay allowlist reach request
 logs; unknown phases are dropped.

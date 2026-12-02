@@ -2,18 +2,24 @@
 
 ### Requirement: Transport-end provenance requires positive evidence
 
-For direct Python `websockets` and routed aiohttp receive errors, adapters
-MUST set `transport_ended` only for known transport failures, close-handshake
-evidence, or an observably closed socket. Receive-side decode failures
-(`UnicodeError`) MUST NOT set it. A returned aiohttp `ERROR` MUST NOT set it
-when it carries `WebSocketError`, or when the socket is open and the exception
-is missing or unknown.
+Direct Python `websockets` and routed aiohttp receive errors MUST set
+`transport_ended` only with transport failure, close-handshake, or closed-socket
+evidence. Classified `UnicodeError` MUST NOT set it. When aiohttp `receive()`
+raises, a stored heartbeat timeout MUST take precedence. A returned aiohttp
+`ERROR` MUST NOT set it for `WebSocketError`, or for a missing or unknown
+exception on an open socket.
 
 #### Scenario: Decode failure on a closed socket
 
 - **GIVEN** an upstream adapter whose receive raises a `UnicodeError`
-- **WHEN** the underlying socket is already closed
+- **WHEN** the underlying socket is closed and no stored aiohttp heartbeat timeout takes precedence
 - **THEN** the adapter reports an error with `transport_ended` false
+
+#### Scenario: Stored heartbeat timeout takes precedence
+
+- **GIVEN** a closed aiohttp socket with a stored heartbeat timeout
+- **WHEN** `receive()` raises a `UnicodeError`
+- **THEN** the adapter reports the heartbeat timeout with `transport_ended` true
 
 #### Scenario: Error without a known transport cause
 

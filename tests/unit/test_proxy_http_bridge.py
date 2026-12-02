@@ -5,6 +5,7 @@ import copy
 import inspect
 import json
 import logging
+import math
 import pickle
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any, Mapping, cast
+from typing import Any, Literal, Mapping, cast
 from unittest.mock import ANY, AsyncMock, Mock
 
 import aiohttp
@@ -29,6 +30,9 @@ from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
 
 from app.core.auth.refresh import RefreshError
+from app.core.balancer import logic as balancer_logic
+from app.core.balancer.logic import AccountState, _extract_reset_at, handle_rate_limit
+from app.core.balancer.types import UpstreamError
 from app.core.clients.proxy import (
     CODEX_RESPONSES_LITE_WEBSOCKET_METADATA_KEY,
     ProxyResponseError,
@@ -42,14 +46,14 @@ from app.core.clients.proxy_websocket import (
     UpstreamWebSocketTransportError,
     WebsocketsUpstreamWebSocket,
 )
-from app.core.clock import REAL_SCHEDULER, RealScheduler
+from app.core.clock import REAL_SCHEDULER, RealClock, RealScheduler
 from app.core.config.dashboard_overrides import dashboard_overrides_bound, with_dashboard_overrides
 from app.core.config.settings import Settings
 from app.core.errors import HTTP_BRIDGE_EVENTLESS_TIMEOUT_CODE, openai_error
 from app.core.openai.models import OpenAIError, OpenAIResponsePayload
 from app.core.openai.requests import ResponsesRequest
 from app.core.utils.request_id import get_request_id, reset_request_scope_id, set_request_scope_id
-from app.db.models import AccountStatus, Base, DashboardSettings, HttpBridgeSessionState
+from app.db.models import Account, AccountStatus, Base, DashboardSettings, HttpBridgeSessionState
 from app.modules.proxy import affinity as proxy_affinity
 from app.modules.proxy import api as proxy_api
 from app.modules.proxy import http_bridge_forwarding as http_bridge_forwarding_module
@@ -46044,7 +46048,9 @@ async def test_http_bridge_precreated_usage_limit_defers_keyed_health_until_sett
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Keyed pre-created retry must queue the health write, not apply it while
-    the API-key reservation is still unsettled (settlement-ordering invariant)."""
+    the API-key reservation is still unsettled (settlement-ordering invariant).
+    The queued penalty must keep the upstream reset deadline so the deferred
+    write persists the real hold instead of the 30-second fallback."""
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     request_state = proxy_service._WebSocketRequestState(
         request_id="req-keyed-precreated-limit",
@@ -46059,6 +46065,7 @@ async def test_http_bridge_precreated_usage_limit_defers_keyed_health_until_sett
         transport="http",
         skip_request_log=True,
     )
+    resets_at = int(time.time()) + 14_555
     session = _make_bridge_session(
         key_value="bridge-keyed-precreated-limit",
         pending_requests=deque([request_state]),
@@ -46080,7 +46087,7 @@ async def test_http_bridge_precreated_usage_limit_defers_keyed_health_until_sett
                     "type": "usage_limit_reached",
                     "message": "The usage limit has been reached",
                     "plan_type": "team",
-                    "resets_at": 1_778_790_595,
+                    "resets_at": resets_at,
                     "resets_in_seconds": 14_555,
                 },
             },
@@ -46095,6 +46102,216 @@ async def test_http_bridge_precreated_usage_limit_defers_keyed_health_until_sett
     assert penalty.account is session.account
     assert penalty.code == "usage_limit_reached"
     assert getattr(request_state, "account_health_error_handled", False) is True
+    assert penalty.error.get("resets_at") == resets_at
+    assert "resets_in_seconds" not in penalty.error
+
+
+def test_websocket_event_health_error_freezes_relative_reset_deadline() -> None:
+    """A relative-only upstream hint is frozen to the absolute deadline
+    observed at rejection time; a valid absolute deadline wins, and the
+    relative hint is dropped so settlement delay can neither extend the hold
+    nor resurrect it after the observed deadline elapsed.
+    """
+    now = 1_778_000_000.0
+    health_error = http_bridge_upstream_events_module._websocket_event_health_error
+
+    relative_only = health_error(
+        "error",
+        {"error": {"message": "The usage limit has been reached", "resets_in_seconds": 3600}},
+        "The usage limit has been reached",
+        now=now,
+    )
+    assert relative_only == {
+        "message": "The usage limit has been reached",
+        "resets_at": now + 3600,
+    }
+
+    both = health_error(
+        "error",
+        {"error": {"message": "m", "resets_at": now + 900, "resets_in_seconds": 3600}},
+        "m",
+        now=now,
+    )
+    assert both == {"message": "m", "resets_at": now + 900}
+
+    expired_absolute = health_error(
+        "error",
+        {"error": {"message": "m", "resets_at": now - 5, "resets_in_seconds": 60}},
+        "m",
+        now=now,
+    )
+    assert expired_absolute == {"message": "m", "resets_at": now + 60}
+
+    for invalid in (True, "3600", 0, -1, 366 * 86_400 + 1, float("nan"), float("inf")):
+        rejected = health_error(
+            "error",
+            {"error": {"message": "m", "resets_in_seconds": invalid}},
+            "m",
+            now=now,
+        )
+        assert rejected == {"message": "m"}
+
+    failed_frame = health_error(
+        "response.failed",
+        {"response": {"error": {"message": "m", "resets_in_seconds": 120}}},
+        "m",
+        now=now,
+    )
+    assert failed_frame == {"message": "m", "resets_at": now + 120}
+
+    # A relative hint at the horizon observed at a fractional instant must
+    # freeze inside the strict horizon the consumer re-checks without rounding
+    # slack: ceil can land fractionally past it, so the frozen deadline is
+    # clamped and stays a valid 366-day hold even when consumed 10ms later.
+    horizon = 366 * 86_400
+    fractional = 2_000_000_000.25
+    clamped_ceiling = int(math.floor(fractional + horizon))
+    at_horizon = health_error(
+        "error",
+        {"error": {"message": "m", "resets_in_seconds": horizon}},
+        "m",
+        now=fractional,
+    )
+    assert at_horizon == {"message": "m", "resets_at": clamped_ceiling}
+    assert _extract_reset_at(at_horizon, now=fractional + 0.01) == clamped_ceiling
+
+    near_horizon = health_error(
+        "error",
+        {"error": {"message": "m", "resets_in_seconds": horizon - 0.5}},
+        "m",
+        now=fractional,
+    )
+    assert near_horizon == {"message": "m", "resets_at": clamped_ceiling}
+
+    # A raw absolute just past the horizon is invalid metadata and must not
+    # preempt a valid relative hint: the frozen deadline is the relative one,
+    # and the consumer keeps accepting it after the settlement delay.
+    preempted = health_error(
+        "error",
+        {
+            "error": {
+                "message": "m",
+                "resets_at": fractional + horizon + 0.5,
+                "resets_in_seconds": 60,
+            }
+        },
+        "m",
+        now=fractional,
+    )
+    assert preempted == {"message": "m", "resets_at": int(math.ceil(fractional + 60))}
+    assert _extract_reset_at(preempted, now=fractional + 30) == int(math.ceil(fractional + 60))
+    # Past the observed deadline the hold is gone: an elapsed frozen deadline
+    # falls back to the no-metadata cooldown instead of resurrecting a window.
+    assert _extract_reset_at(preempted, now=fractional + 120) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settlement_delay", [600, 4000])
+@pytest.mark.parametrize("prior_errors", [0, 15])
+@pytest.mark.parametrize("has_reset_metadata", [True, False], ids=["metadata", "message-only"])
+async def test_http_bridge_precreated_usage_limit_freezes_relative_reset_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    settlement_delay: int,
+    prior_errors: int,
+    has_reset_metadata: bool,
+) -> None:
+    """A relative upstream hint reaches the deferred penalty as the
+    absolute deadline observed at rejection time, so the settlement delay
+    cannot push the persisted deadline past the original observation.
+    """
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-keyed-precreated-relative",
+        model="gpt-5.5",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=cast(Any, object()),
+        started_at=1.0,
+        awaiting_response_created=True,
+        event_queue=asyncio.Queue(),
+        request_text='{"type":"response.create","model":"gpt-5.5","input":"hello"}',
+        transport="http",
+        skip_request_log=True,
+    )
+    session = _make_bridge_session(
+        key_value="bridge-keyed-precreated-relative",
+        pending_requests=deque([request_state]),
+        queued_request_count=1,
+    )
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+    monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", AsyncMock(return_value=True))
+    monkeypatch.setattr(service, "_finalize_websocket_request_state", AsyncMock())
+
+    observed_at = 1_778_790_000.25
+    now = observed_at
+
+    class DelayedPendingLock(asyncio.Lock):
+        async def acquire(self) -> Literal[True]:
+            nonlocal now
+            acquired = await super().acquire()
+            now = observed_at + 600
+            return acquired
+
+    class ReceiptClock(RealClock):
+        def time(self) -> float:
+            return now
+
+        def now(self) -> datetime:
+            return datetime.fromtimestamp(now, tz=timezone.utc)
+
+    monkeypatch.setattr(session, "pending_lock", DelayedPendingLock())
+    clock = ReceiptClock()
+
+    upstream_error: dict[str, str | int] = {
+        "type": "usage_limit_reached",
+        "message": "The usage limit has been reached. Try again in 3600s",
+        "plan_type": "team",
+    }
+    if has_reset_metadata:
+        upstream_error["message"] = "The usage limit has been reached. Try again in 7200s"
+        upstream_error["resets_in_seconds"] = 3600
+
+    await service._process_http_bridge_upstream_text(
+        session,
+        json.dumps({"type": "error", "status": 429, "error": upstream_error}, separators=(",", ":")),
+        clock=clock,
+    )
+
+    assert now == observed_at + 600
+    assert len(request_state.deferred_keyed_stream_health) == 1
+    penalty = request_state.deferred_keyed_stream_health[0]
+    frozen_deadline = penalty.error.get("resets_at")
+    assert frozen_deadline == int(math.ceil(observed_at + 3600))
+    assert isinstance(frozen_deadline, (int, float))
+    assert "resets_in_seconds" not in penalty.error
+    assert penalty.error.get("ignore_message_retry_after") is True
+    assert _extract_reset_at(penalty.error, now=observed_at + 120) == frozen_deadline
+
+    settled_at = observed_at + settlement_delay
+    monkeypatch.setattr(balancer_logic, "time", SimpleNamespace(time=lambda: settled_at))
+    state = AccountState(account_id=session.account.id, status=AccountStatus.ACTIVE, error_count=prior_errors)
+
+    async def apply_penalty(_account: Account, error: UpstreamError, _code: str) -> None:
+        handle_rate_limit(state, error)
+
+    monkeypatch.setattr(service, "_handle_stream_error", apply_penalty)
+    await service._drain_deferred_keyed_stream_health(request_state)
+
+    assert state.status == AccountStatus.RATE_LIMITED
+    assert state.cooldown_until is not None
+    if settled_at < frozen_deadline:
+        assert state.reset_at == frozen_deadline
+        if prior_errors:
+            assert state.cooldown_until == frozen_deadline
+        else:
+            assert settled_at <= state.cooldown_until < settled_at + 1
+        assert balancer_logic.select_account([state], now=frozen_deadline).account is state
+    elif prior_errors:
+        assert state.cooldown_until > settled_at + 3600
+        assert state.reset_at == math.ceil(state.cooldown_until)
+    else:
+        assert settled_at <= state.cooldown_until < settled_at + 1
+        assert state.reset_at == math.ceil(settled_at + balancer_logic.RATE_LIMITED_MIN_COOLDOWN_SECONDS)
 
 
 @pytest.mark.asyncio

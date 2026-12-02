@@ -33833,6 +33833,7 @@ async def test_http_bridge_retry_circuit_stream_incomplete_remains_genuine_failu
     assert state.consecutive_failures == 2
     persist_retry_circuit.assert_awaited_once()
 
+
 @pytest.mark.asyncio
 async def test_http_bridge_retry_circuit_claimless_strike_preserves_live_sibling_lease() -> None:
     """A claimless failure strike must not clear another request's live lease."""

@@ -682,7 +682,9 @@ async def test_routed_native_selection_stops_after_response_head(
     assert len(accepted_heads) == 1
     assert accepted_heads[0].startswith(b"POST http://upstream.invalid/codex/responses ")
     assert not unexpected_replays
-    assert trace == proxy_module.UpstreamProxyRouteTrace("account_bound", "fallback-pool", "selected", True)
+    assert trace == proxy_module.UpstreamProxyRouteTrace(
+        "account_bound", "fallback-pool", "selected", True, http_status=200
+    )
     assert session.closed
     assert not native_worker._streams
     if outcome == "completed":
@@ -748,7 +750,9 @@ async def test_routed_missing_helper_uses_python_parser_on_resolved_proxy(
     assert scan_count > 0
     assert len(hits) == 1
     assert hits[0].startswith(b"POST http://upstream.invalid/codex/responses ")
-    assert trace == proxy_module.UpstreamProxyRouteTrace("account_bound", "python-fallback", "python-proxy", False)
+    assert trace == proxy_module.UpstreamProxyRouteTrace(
+        "account_bound", "python-fallback", "python-proxy", False, http_status=200
+    )
     assert missing._process is None
 
 

@@ -3664,7 +3664,7 @@ async def stream_responses(
     native_egress_client: NativeEgressClient | None = None,
     synthesize_routing_hint: bool = False,
     thread_cache_identity: ThreadCacheIdentity | None = None,
-    max_sse_event_bytes: int = MAX_SSE_EVENT_BYTES,
+    max_sse_event_bytes: int | None = None,
     error_body_max_bytes: int | None = None,
 ) -> AsyncIterator[str]:
     effective_allow_direct_egress = allow_direct_egress or (route is None and session is not None)
@@ -3693,7 +3693,7 @@ async def stream_responses(
                 native_egress_client=native_egress_client,
                 synthesize_routing_hint=synthesize_routing_hint,
                 thread_cache_identity=thread_cache_identity,
-                max_sse_event_bytes=max_sse_event_bytes,
+                max_sse_event_bytes=MAX_SSE_EVENT_BYTES if max_sse_event_bytes is None else max_sse_event_bytes,
                 error_body_max_bytes=error_body_max_bytes,
             )
         ) as upstream_events,
@@ -3728,7 +3728,8 @@ async def _stream_responses_with_session(
     native_egress_client: NativeEgressClient | None = None,
     synthesize_routing_hint: bool = False,
     thread_cache_identity: ThreadCacheIdentity | None = None,
-    max_sse_event_bytes: int = MAX_SSE_EVENT_BYTES,
+    *,
+    max_sse_event_bytes: int,
     error_body_max_bytes: int | None = None,
 ) -> AsyncGenerator[str, None]:
     settings = with_dashboard_overrides(get_settings())

@@ -38,8 +38,13 @@ RUN python -m venv --without-pip /opt/venv
 ENV PATH="/opt/venv/bin:/usr/local/bin:$PATH"
 
 COPY pyproject.toml uv.lock ./
+# zstandard must build from source until it publishes CPython 3.15 wheels.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-install-project --extra metrics --extra tracing
+    apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev \
+    && uv sync --frozen --no-dev --no-install-project --extra metrics --extra tracing \
+    && apt-get purge -y --auto-remove gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
 
 FROM python:3.15-slim-trixie AS runtime
 

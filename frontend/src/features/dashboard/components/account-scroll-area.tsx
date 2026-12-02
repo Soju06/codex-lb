@@ -1,5 +1,5 @@
 import { ScrollArea } from "radix-ui";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "@/lib/utils";
 
@@ -10,7 +10,6 @@ type AccountScrollAreaProps = {
 };
 
 export function AccountScrollArea({ fullscreen, bordered = false, children }: AccountScrollAreaProps) {
-  const scrollAreaRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const [viewportHeight, setViewportHeight] = useState(0);
 
@@ -27,42 +26,12 @@ export function AccountScrollArea({ fullscreen, bordered = false, children }: Ac
     return () => observer.disconnect();
   }, [fullscreen]);
 
-  useEffect(() => {
-    const viewport = viewportRef.current;
-    const shell = viewport?.closest<HTMLElement>("[data-dashboard-shell]");
-    if (!fullscreen || !viewport || !shell) {
-      return;
-    }
-
-    const forwardWheel = (event: WheelEvent) => {
-      if (
-        event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey ||
-        !(event.target instanceof Node) || scrollAreaRef.current?.contains(event.target)
-      ) {
-        return;
-      }
-
-      const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE
-        ? Number.parseFloat(getComputedStyle(viewport).lineHeight) || 16
-        : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? viewport.clientHeight : 1;
-      const previousTop = viewport.scrollTop;
-      viewport.scrollTop += event.deltaY * unit;
-      if (viewport.scrollTop !== previousTop) {
-        event.preventDefault();
-      }
-    };
-
-    // Listen on the DOM shell: portaled menus/dialogs keep their own scrolling.
-    shell.addEventListener("wheel", forwardWheel, { passive: false });
-    return () => shell.removeEventListener("wheel", forwardWheel);
-  }, [fullscreen]);
-
   if (!fullscreen) {
     return children;
   }
 
   return (
-    <ScrollArea.Root ref={scrollAreaRef} type="auto" className={cn("min-h-0 flex-1", bordered && "rounded-lg border bg-card")}>
+    <ScrollArea.Root type="auto" className={cn("min-h-0 flex-1", bordered && "rounded-lg border bg-card")}>
       <ScrollArea.Viewport ref={viewportRef} className="h-full w-full rounded-[inherit]" tabIndex={0}>
         {children}
       </ScrollArea.Viewport>

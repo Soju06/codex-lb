@@ -332,7 +332,7 @@ export function AccountList({
 
   const handleSort = (key: AccountListSortKey) => {
     const nextSort: AccountListSort = sort?.key === key
-      ? sort.direction === "asc" ? { key, direction: "desc" } : null
+      ? { key, direction: sort.direction === "asc" ? "desc" : "asc" }
       : { key, direction: "asc" };
     if (controlledSort === undefined) {
       setUncontrolledSort(nextSort);
@@ -356,13 +356,9 @@ export function AccountList({
   }
 
   if (compact) {
-    // Keep column membership independent of sort so quota rows stay mounted.
-    const midpoint = Math.ceil(accounts.length / 2);
-    const firstColumnIds = new Set(accounts.slice(0, midpoint).map((account) => account.accountId));
-    const columns = [
-      sortedAccounts.filter((account) => firstColumnIds.has(account.accountId)),
-      sortedAccounts.filter((account) => !firstColumnIds.has(account.accountId)),
-    ].filter((column) => column.length > 0);
+    const midpoint = Math.ceil(sortedAccounts.length / 2);
+    const columns = [sortedAccounts.slice(0, midpoint), sortedAccounts.slice(midpoint)]
+      .filter((column) => column.length > 0);
 
     return (
       <div

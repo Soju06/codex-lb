@@ -17150,7 +17150,7 @@ async def test_http_bridge_preconsumer_keeps_terminal_and_eos_after_terminal_abo
             session,
             json.dumps(event, separators=(",", ":")),
         )
-    assert event_queue.full()
+    assert event_queue.qsize() == 2
 
     request_state.operation_id = "op_slow_terminal"
     session.durable_session_id = "durable_slow_terminal"

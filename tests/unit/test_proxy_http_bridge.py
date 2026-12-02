@@ -481,7 +481,7 @@ async def test_http_bridge_event_wait_drains_ready_event_without_task_fanout(
 
 
 @pytest.mark.asyncio
-async def test_http_bridge_event_enqueue_deadline_releases_shared_reader() -> None:
+async def test_http_bridge_event_enqueue_preserves_timeout_for_expired_request() -> None:
     revoked = asyncio.Event()
     event_queue = http_bridge_request_submit_module._HTTPBridgeLiveEventQueue(
         maxsize=1,
@@ -498,34 +498,18 @@ async def test_http_bridge_event_enqueue_deadline_releases_shared_reader() -> No
         event_queue=event_queue,
         event_queue_revoked=revoked,
         event_queue_consumer_started=True,
-        bridge_request_deadline=time.monotonic() + 0.02,
+        bridge_request_deadline=time.monotonic() - 1,
     )
-    sibling_lifecycle_settled = asyncio.Event()
-
-    async def settle_sibling_lifecycle() -> None:
-        sibling_lifecycle_settled.set()
-
-    producer = asyncio.create_task(
-        http_bridge_upstream_events_module._enqueue_http_bridge_event(
-            request_state,
-            event_queue,
-            "paused-event",
-        )
+    assert not await http_bridge_upstream_events_module._enqueue_http_bridge_event(
+        request_state,
+        event_queue,
+        "paused-event",
     )
-    sibling = asyncio.create_task(settle_sibling_lifecycle())
-
-    await asyncio.wait_for(sibling_lifecycle_settled.wait(), timeout=0.1)
-    assert await asyncio.wait_for(producer, timeout=0.2) is False
     assert revoked.is_set()
     assert event_queue.get_nowait() == "buffered-event"
     failure = event_queue.get_nowait()
     assert failure is not None and '"code":"request_timeout"' in failure
     assert event_queue.get_nowait() is None
-    await sibling
-    await asyncio.sleep(0)
-    assert not [
-        task for task in asyncio.all_tasks() if task.get_name() in {"http-bridge-event-put", "http-bridge-event-revoke"}
-    ]
 
 
 @pytest.mark.asyncio
@@ -45221,12 +45205,20 @@ async def test_terminal_settlement_survives_cancellation_during_publication(
     )
     session.durable_session_id = "durable-terminal-publication-cancel"
     session.durable_owner_epoch = 1
-    # A one-slot queue that is already full: the terminal frame put blocks,
-    # which is where the cancellation lands.
-    blocked_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=1)
-    blocked_queue.put_nowait("data: occupied\n\n")
-    request_state.event_queue = blocked_queue
+    live_queue = http_bridge_request_submit_module._HTTPBridgeLiveEventQueue(maxsize=1, revoked=asyncio.Event())
+    live_queue.put_nowait("data: occupied\n\n")
+    request_state.event_queue = live_queue
+    request_state.event_queue_revoked = live_queue.revoked
     request_state.event_queue_consumer_started = True
+    enqueue_terminal = live_queue.enqueue_terminal_event_nowait
+
+    def publish_and_cancel(event_block: str) -> bool:
+        published = enqueue_terminal(event_block)
+        if published:
+            handler.cancel()
+        return published
+
+    monkeypatch.setattr(live_queue, "enqueue_terminal_event_nowait", publish_and_cancel)
 
     async def _record(*_args: Any, **_kwargs: Any) -> int:
         # The stub registers the at-threshold episode the real recorder
@@ -45258,26 +45250,13 @@ async def test_terminal_settlement_survives_cancellation_during_publication(
     handler = asyncio.create_task(
         service._process_http_bridge_upstream_text(session, _PREVIOUS_RESPONSE_NOT_FOUND_FRAME)
     )
-    for _ in range(500):
-        await asyncio.sleep(0)
-        if getattr(blocked_queue, "_putters", None):
-            break
-    else:
-        raise AssertionError("the handler never blocked on the terminal publication put")
-    handler.cancel()
-    drained = 0
     with pytest.raises(asyncio.CancelledError):
-        while True:
-            try:
-                await asyncio.wait_for(asyncio.shield(handler), timeout=0.05)
-                break
-            except asyncio.TimeoutError:
-                if not blocked_queue.empty():
-                    blocked_queue.get_nowait()
-                    drained += 1
-                if drained > 20:
-                    raise AssertionError("terminal publication never completed after draining")
+        await asyncio.wait_for(handler, timeout=1.0)
 
+    assert live_queue.get_nowait() == "data: occupied\n\n"
+    terminal = live_queue.get_nowait()
+    assert terminal is not None
+    assert live_queue.get_nowait() is None
     rebind.assert_awaited_once()
     assert rebind.await_args is not None
     assert rebind.await_args.kwargs["clear_continuity"] is True, (

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
@@ -37,6 +38,19 @@ class ZeroEventAttemptEvidence:
 
 
 @dataclass(frozen=True, slots=True)
+class ZeroEventPendingSettlement:
+    """Evidence and the idempotent fallback for a denied replacement.
+
+    The coordinator clears the pending flag before calling settle_failure.
+    It must do so on cancellation or timeout after handoff as well as denial.
+    Before handoff it can instead cancel the Future to leave cleanup with the reader.
+    """
+
+    evidence: ZeroEventAttemptEvidence
+    settle_failure: Callable[[], Awaitable[bool]]
+
+
+@dataclass(frozen=True, slots=True)
 class ZeroEventRetryIdentity:
     account_id: str
     lite_frame_digest: str | None
@@ -67,9 +81,7 @@ def is_zero_event_retry_eligible(
     return False
 
 
-_current_evidence: ContextVar[ZeroEventAttemptEvidence | None] = ContextVar(
-    "zero_event_attempt_evidence", default=None
-)
+_current_evidence: ContextVar[ZeroEventAttemptEvidence | None] = ContextVar("zero_event_attempt_evidence", default=None)
 
 
 def record_zero_event_evidence(evidence: ZeroEventAttemptEvidence | None) -> None:

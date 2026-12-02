@@ -5,6 +5,7 @@ import json
 import logging
 import sys
 from collections import deque
+from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -293,6 +294,14 @@ from app.modules.proxy._service.http_bridge.helpers import (
 )
 from app.modules.proxy._service.http_bridge.request_submit import (
     _text_with_account_installation_id as _text_with_account_installation_id,
+)
+from app.modules.proxy._service.http_bridge.zero_event_recovery import (
+    ZeroEventAttemptEvidence,
+    ZeroEventFailureKind,
+    ZeroEventPendingSettlement,
+    classify_zero_event_failure,
+    is_zero_event_retry_eligible,
+    record_zero_event_evidence,
 )
 from app.modules.proxy._service.observability import (
     _hash_identifier as _hash_identifier,
@@ -6984,9 +6993,108 @@ class _WebSocketMixin:
         proxy = cast(_WebSocketServiceProtocol, self)
         _ = proxy
 
+        def make_failure_settler(request_state: _WebSocketRequestState) -> Callable[[], Awaitable[bool]]:
+            task: asyncio.Task[bool] | None = None
+
+            async def settle_failure() -> bool:
+                nonlocal task
+                if request_state.zero_event_pending_settlement:
+                    raise RuntimeError("zero-event settlement requires a coordinator decision")
+                if task is None:
+                    task = scheduler_for(proxy).create_task(
+                        self._finalize_claimed_websocket_requests(
+                            account=account,
+                            account_id_value=account_id_value,
+                            remaining=[request_state],
+                            error_code=error_code,
+                            error_message=error_message,
+                            api_key=api_key,
+                            websocket=websocket,
+                            client_send_lock=client_send_lock,
+                            response_create_gate=response_create_gate,
+                            downstream_activity=downstream_activity,
+                            status=status,
+                            penalize_account=penalize_account,
+                            suppress_sequenced_downstream_errors=suppress_sequenced_downstream_errors,
+                            local_bridge_transport_failure=local_bridge_transport_failure,
+                        ),
+                        name="proxy-websocket-finalization-zero-event-denied",
+                    )
+                    _track_websocket_owned_task(proxy, task)
+                return await asyncio.shield(task)
+
+            return settle_failure
+
+        settle_now: list[_WebSocketRequestState] = []
+        for request_state in remaining:
+            if request_state.zero_event_pending_settlement:
+                continue
+            handoff = request_state.zero_event_settlement
+            deadline = request_state.bridge_request_deadline
+            effective_code = request_state.error_code_override or error_code
+            evidence = None
+            if (
+                handoff is not None
+                and not handoff.done()
+                and request_state.transport == _REQUEST_TRANSPORT_HTTP
+                and request_state.event_queue is not None
+                and status == "error"
+                and effective_code in {"stream_incomplete", "upstream_keepalive_timeout"}
+            ):
+                failure_kind = classify_zero_event_failure(
+                    close_origin=request_state.zero_event_close_origin,
+                    close_code=request_state.zero_event_close_code,
+                    error_message=request_state.error_message_override or error_message,
+                )
+                if failure_kind is not None:
+                    evidence = ZeroEventAttemptEvidence(
+                        failure_kind=failure_kind,
+                        close_origin="peer" if failure_kind is ZeroEventFailureKind.PEER_1011 else "none",
+                        close_code=request_state.zero_event_close_code,
+                        sent_unconfirmed=(
+                            request_state.response_create_attempt_count > 0
+                            and request_state.response_id is None
+                            and request_state.awaiting_response_created
+                        ),
+                        application_event_seen=request_state.application_event_seen,
+                        downstream_business_yielded=request_state.disconnect_output_yielded,
+                    )
+            if (
+                evidence is not None
+                and handoff is not None
+                and is_zero_event_retry_eligible(
+                    evidence,
+                    budget_remaining=request_state.zero_event_retry_allowed,
+                    deadline_live=deadline is not None and deadline > clock_for(proxy).monotonic(),
+                    cancelled=request_state.draining_until_terminal,
+                )
+            ):
+                await self._release_failed_websocket_attempt_ownership(request_state, response_create_gate)
+                # Cleanup may suspend. A cancelled waiter or expired deadline
+                # leaves logical settlement with this finalizer.
+                if (
+                    not handoff.done()
+                    and request_state.event_queue is not None
+                    and not request_state.draining_until_terminal
+                    and not request_state.application_event_seen
+                    and not request_state.disconnect_output_yielded
+                    and request_state.zero_event_retry_allowed
+                    and deadline is not None
+                    and deadline > clock_for(proxy).monotonic()
+                ):
+                    record_zero_event_evidence(evidence)
+                    request_state.zero_event_pending_settlement = True
+                    handoff.set_result(ZeroEventPendingSettlement(evidence, make_failure_settler(request_state)))
+                    continue
+            if handoff is not None and not handoff.done():
+                handoff.cancel()
+            settle_now.append(request_state)
+
+        deferred_settlement = len(settle_now) != len(remaining)
+        remaining = settle_now
         penalty_code: str | None = None
         penalty_message: str | None = None
-        if penalize_account:
+        if penalize_account and not deferred_settlement:
             for request_state in remaining:
                 request_error_code = request_state.error_code_override or error_code
                 request_error_message = request_state.error_message_override or error_message
@@ -7071,22 +7179,7 @@ class _WebSocketMixin:
                         exc_info=True,
                     )
 
-            if response_create_gate is not None:
-                await _release_websocket_response_create_ownership_for_cleanup(
-                    request_state,
-                    response_create_gate,
-                )
-            if request_state.websocket_stream_lease is not None:
-                websocket_stream_lease = request_state.websocket_stream_lease
-                request_state.websocket_stream_lease = None
-                try:
-                    await proxy._load_balancer.release_account_lease(websocket_stream_lease)
-                except Exception:
-                    _facade().logger.warning(
-                        "Failed to release websocket stream lease during terminal cleanup request_id=%s",
-                        request_state.request_log_id or request_state.request_id,
-                        exc_info=True,
-                    )
+            await self._release_failed_websocket_attempt_ownership(request_state, response_create_gate)
             if request_state.event_queue is not None:
                 try:
                     terminal = response_failed_event(
@@ -7242,7 +7335,31 @@ class _WebSocketMixin:
                         exc_info=True,
                     )
 
-        return reservation_release_succeeded
+        # The reader must not emit timeout/account-health signals as if a
+        # deferred logical reservation had already settled.
+        return reservation_release_succeeded and not deferred_settlement
+
+    async def _release_failed_websocket_attempt_ownership(
+        self,
+        request_state: _WebSocketRequestState,
+        response_create_gate: asyncio.Semaphore | None,
+    ) -> None:
+        if response_create_gate is not None:
+            await _release_websocket_response_create_ownership_for_cleanup(
+                request_state,
+                response_create_gate,
+            )
+        if request_state.websocket_stream_lease is not None:
+            websocket_stream_lease = request_state.websocket_stream_lease
+            request_state.websocket_stream_lease = None
+            try:
+                await cast(_WebSocketServiceProtocol, self)._load_balancer.release_account_lease(websocket_stream_lease)
+            except Exception:
+                _facade().logger.warning(
+                    "Failed to release websocket stream lease during terminal cleanup request_id=%s",
+                    request_state.request_log_id or request_state.request_id,
+                    exc_info=True,
+                )
 
     async def _emit_websocket_terminal_error(
         self,

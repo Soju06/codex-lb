@@ -56,7 +56,10 @@ from app.modules.proxy.work_admission import AdmissionLease
 
 if TYPE_CHECKING:
     from app.modules.proxy._service.http_bridge.chat_recovery import _ChatBridgeQuotaRejected
-    from app.modules.proxy._service.http_bridge.zero_event_recovery import ZeroEventRetryIdentity
+    from app.modules.proxy._service.http_bridge.zero_event_recovery import (
+        ZeroEventPendingSettlement,
+        ZeroEventRetryIdentity,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -1050,6 +1053,8 @@ class _WebSocketRequestState:
     application_event_seen: bool = False
     zero_event_identity: ZeroEventRetryIdentity | None = None
     zero_event_pending_settlement: bool = False
+    # Created by the request task, shared with the bridge reader/finalizer.
+    zero_event_settlement: asyncio.Future[ZeroEventPendingSettlement] | None = None
     zero_event_close_origin: str = "unknown"
     zero_event_close_code: int | None = None
     zero_event_retry_allowed: bool = False

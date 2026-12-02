@@ -2,7 +2,7 @@
 
 ### Requirement: Online migration revision progress
 
-Online upgrades SHALL log each revision identifier and direction before execution and SHALL log elapsed seconds when execution completes or fails. Progress SHALL NOT include SQL, parameters, database URLs, revision descriptions, or exception messages. CLI upgrade MUST render progress using the configured text or JSON logging format. Execution completion SHALL NOT claim transaction commit. Failures SHALL propagate without executing later revisions. An upgrade with no pending revisions SHALL NOT emit revision execution events.
+Online upgrades MUST log each revision and direction before execution and its elapsed seconds on completion or failure. Progress MUST omit SQL, parameters, DSNs, revision descriptions and exception text. CLI upgrades MUST use configured text or JSON output. Completion MUST NOT claim transaction commit. Failures MUST propagate and prevent later revisions. No-op upgrades MUST omit execution events.
 
 #### Scenario: Pending revisions execute
 

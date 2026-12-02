@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
+from app.core.usage import refresh_scheduler
 from app.core.usage.live_snapshots import LiveUsageWindow
 from app.core.usage.models import UsagePayload
 from app.core.utils.time import naive_utc_to_epoch, utcnow
 from app.db.models import Account, UsageHistory
 from app.db.session import SessionLocal
 from app.modules.accounts.repository import AccountsRepository
+from app.modules.limit_warmup import service as limit_warmup_service
 from app.modules.limit_warmup.repository import LimitWarmupRepository
 from app.modules.settings.repository import SettingsRepository
 from app.modules.usage import repository as usage_repository
@@ -27,6 +31,16 @@ from tests.integration.live_reset_helpers import (
 )
 
 pytestmark = [pytest.mark.integration, pytest.mark.usage_refresh_request_path]
+
+
+def _advance_reset_clocks(monkeypatch: pytest.MonkeyPatch, now: datetime) -> None:
+    monkeypatch.setattr(updater, "utcnow", lambda: now)
+    monkeypatch.setattr(
+        refresh_scheduler,
+        "time",
+        SimpleNamespace(time=lambda: naive_utc_to_epoch(now), monotonic=time.monotonic),
+    )
+    monkeypatch.setattr(limit_warmup_service, "utcnow", lambda: now)
 
 
 @pytest.mark.asyncio
@@ -83,6 +97,37 @@ async def test_live_reset_survives_freshness_skip_and_scheduler_restart(
 
 
 @pytest.mark.asyncio
+async def test_auth_cooldown_does_not_consume_live_reset_warmup(
+    db_setup: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account, snapshot, reset_at = await prepare_live_reset("secondary")
+    sends = record_warmup_sends(monkeypatch)
+
+    async def fetch_usage(**kwargs: object) -> UsagePayload:
+        pytest.fail("Both the auth cooldown and the subsequent fresh usage must skip the poll")
+
+    monkeypatch.setattr(updater, "fetch_usage", fetch_usage)
+    ingestor = LiveUsageIngestor(queue_size=8, write_min_interval_seconds=0)
+    ingestor.start()
+    try:
+        await publish_and_wait(ingestor, snapshot, account.id, "secondary")
+        with monkeypatch.context() as cooldown:
+            cooldown.setitem(updater._usage_refresh_auth_cooldowns, account.id, float("inf"))
+            await run_scheduler_ticks(monkeypatch)
+        assert sends == []
+        async with SessionLocal() as session:
+            assert await LimitWarmupRepository(session).latest_by_account([account.id]) == {}
+
+        await run_scheduler_ticks(monkeypatch)
+        assert sends == [account.id]
+        async with SessionLocal() as session:
+            attempt = (await LimitWarmupRepository(session).latest_by_account([account.id]))[account.id]
+        assert attempt.reset_at == reset_at
+    finally:
+        await ingestor.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "condition",
     [
@@ -129,7 +174,7 @@ async def test_live_reset_recovery_respects_current_eligibility(
                 await AccountsRepository(session).update_limit_warmup_enabled(account.id, False)
         if condition == "expired":
             expired_now = utcnow() + timedelta(days=8)
-            monkeypatch.setattr(updater, "utcnow", lambda: expired_now)
+            _advance_reset_clocks(monkeypatch, expired_now)
         await run_scheduler_ticks(monkeypatch)
         assert sends == []
         async with SessionLocal() as session:
@@ -188,7 +233,7 @@ async def test_live_reset_survives_a_late_restart_before_its_delayed_deadline(
     try:
         await publish_and_wait(ingestor, snapshot, account.id, "secondary")
         late_now = utcnow() + timedelta(seconds=604_810)
-        monkeypatch.setattr(updater, "utcnow", lambda: late_now)
+        _advance_reset_clocks(monkeypatch, late_now)
         # Advance the persistence clock as well, so this is an actual fresh live write.
         monkeypatch.setattr(usage_repository, "utcnow", lambda: late_now)
         snapshot = replace(snapshot, primary=LiveUsageWindow(0.0, 300, int(naive_utc_to_epoch(late_now)) + 18_000))

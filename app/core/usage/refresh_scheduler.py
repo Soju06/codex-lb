@@ -253,7 +253,7 @@ class UsageRefreshScheduler:
                 async with get_background_session() as session:
                     dashboard_settings = await SettingsRepository(session).get_or_create()
                     detach_session_objects(session)
-                if not usage_written and not dashboard_settings.limit_warmup_enabled:
+                if not usage_written and (not fetch_succeeded or not dashboard_settings.limit_warmup_enabled):
                     if cycle_complete:
                         await _invalidate_usage_refresh_caches()
                     return _usage_refresh_slice_seconds(self.interval_seconds, account_count)

@@ -2585,6 +2585,5 @@ async def test_refresh_once_skips_reset_recovery_after_failed_fetch(
     scheduler = refresh_scheduler_module.UsageRefreshScheduler(interval_seconds=60, enabled=True)
     assert await scheduler._refresh_once() == 60.0
     assert recover_calls == []
-    assert len(warmup_calls) == 1
-    assert warmup_calls[0]["reset_evidence"] == {}
+    assert warmup_calls == []
     assert open_sessions == 0

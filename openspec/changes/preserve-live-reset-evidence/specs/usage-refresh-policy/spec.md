@@ -2,15 +2,20 @@
 
 ### Requirement: Persisted current reset evidence survives a skipped poll
 
-For the account selected by a background refresh slice, reset-confirmed warm-up SHALL evaluate retained authoritative usage evidence even when the poll writes no new usage. A confirmed reset pair belonging to the latest quota window SHALL remain eligible after additional same-window snapshots or scheduler restart. Recovery MUST require an unexpired reset deadline matching the latest snapshot within the existing five-second deduplication tolerance, and MUST apply current usage availability, current account state, global opt-in, per-account opt-in and plan-applicable window selection. Missing evidence MUST NOT be replaced with an inferred reset.
-
-The durable account/window/reset attempt claim SHALL consume recovered evidence across workers and restarts. Pending, succeeded, failed and skipped attempts MUST all prevent another attempt for the same reset identity. A skipped poll MUST NOT admit initial-Free, paid-to-Free or staggered-idle warm-up, including when a concurrent live snapshot arrives after refresh starts.
+A refresh slice MUST recover only a confirmed retained reset after a freshness skip or successful poll. Restart and same-window snapshots MUST preserve it. The reset MUST be unexpired, match the latest snapshot within five seconds, and meet current plan, availability, state and opt-ins. Failed polls and auth cooldown MUST leave the claim open. All claim statuses MUST prevent repeats across workers and restarts. Skips MUST NOT trigger initial-Free, paid-to-Free or staggered-idle warm-ups.
 
 #### Scenario: Live ingestion wins the write race
 
 - **GIVEN** an eligible account has a retained confirmed reset pair written through live usage ingestion
 - **WHEN** the next scheduled poll skips the fresh account
 - **THEN** the scheduler attempts one reset-confirmed warm-up for that current window
+
+#### Scenario: Auth cooldown or failed poll leaves the reset unclaimed
+
+- **GIVEN** an eligible account has a retained current reset pair
+- **WHEN** its usage poll fails or the account is skipped during auth cooldown
+- **THEN** the slice does not create a reset warm-up claim
+- **AND** a later freshness skip can still use the pair
 
 #### Scenario: Duplicate observations and restart preserve consumption
 

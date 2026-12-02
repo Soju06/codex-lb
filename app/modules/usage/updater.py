@@ -298,8 +298,8 @@ class UsageUpdater:
 
         Returns an aggregate :class:`AccountRefreshResult`: ``usage_written``
         is True when any account wrote usage rows; ``fetch_succeeded`` is
-        False when any attempted upstream fetch failed. Freshness skips and
-        REAUTH/DEACTIVATED/cooldown skips leave ``fetch_succeeded`` True.
+        False when an upstream fetch failed or auth cooldown prevented it.
+        Freshness and REAUTH/DEACTIVATED skips leave it True.
 
         ``own_singleflight_sessions`` makes each detached singleflight refresh
         acquire and release its own DB session instead of using this updater's
@@ -321,6 +321,7 @@ class UsageUpdater:
             if account.status in (AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED):
                 continue
             if _is_usage_refresh_in_cooldown(account.id):
+                fetch_succeeded = False
                 continue
             latest = await self._freshness_usage_entry(account, latest_usage.get(account.id))
             bypass_freshness = _quota_recovery_should_bypass_freshness(account, latest=latest)

@@ -102,18 +102,7 @@ previous-response or conversation anchor, no turn-state or input-file owner, and
 single-account routing after the selected account rejects the request for quota or rate
 limits before any downstream event only when it can construct an account-neutral full resend.
 
-The replay input MUST be produced by the shared response-owned-bookkeeping projection. The
-projected request MUST pass the shared account-neutral fresh-replay validation and MUST retain
-completed assistant output followed by fresh user input or an exact Codex host-generated
-scheduled-task heartbeat. The proxy MUST preserve the requested
-model, reasoning configuration, instructions, tools, and other account-neutral controls. It
-MUST clear the failed attempt's soft payload-owner marker, exclude the rejected account, and
-reallocate advisory prompt-cache affinity before reselection.
-
-The proxy MUST NOT cross accounts for a request carrying a nonblank previous-response or
-conversation anchor, a turn-state owner, an input-file owner, single-account routing, an
-incomplete or non-neutral transcript, or any downstream-visible output. A non-quota failure
-MUST retain its existing retry and ownership behavior.
+A non-quota failure MUST retain its existing retry and ownership behavior.
 
 #### Scenario: Full local transcript survives an exhausted sticky account
 
@@ -122,7 +111,13 @@ MUST retain its existing retry and ownership behavior.
   retained assistant output, and fresh user input or a canonical scheduled-task heartbeat
 - **AND** account B is eligible
 - **WHEN** account A returns a quota rejection before any downstream event
-- **THEN** the proxy removes response-owned reasoning state and item ids from the replay
+- **THEN** the shared response-owned-bookkeeping projection removes response-owned reasoning
+  state and item ids and retains completed assistant output followed by fresh user input or
+  an exact Codex host-generated scheduled-task heartbeat
+- **AND** the replay passes shared account-neutral fresh-replay validation and preserves the
+  requested model, reasoning configuration, instructions, tools, and other account-neutral controls
+- **AND** before reselection the proxy clears the failed attempt's soft payload-owner marker,
+  excludes the rejected account, and reallocates advisory prompt-cache affinity
 - **AND** the proxy sends the account-neutral full resend on account B
 - **AND** the response from account B is returned successfully
 
@@ -156,3 +151,9 @@ MUST retain its existing retry and ownership behavior.
 - **WHEN** the owner returns a pre-visible quota rejection
 - **THEN** the existing owner-bound behavior remains in force
 - **AND** the proxy does not use this recovery to cross accounts
+
+#### Scenario: Non-neutral input or visible output prevents cross-account recovery
+
+- **GIVEN** the transcript is incomplete or non-neutral, or downstream output is already visible
+- **WHEN** the selected account reports a quota rejection
+- **THEN** the proxy does not dispatch a replay to another account

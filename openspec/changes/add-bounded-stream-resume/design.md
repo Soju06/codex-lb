@@ -32,6 +32,8 @@ CLB SHALL emit one of these exact public error codes:
 
 The plugin SHALL NOT infer eligibility from message text. Generic `stream_incomplete`, 502/503, local watchdog, and unknown provenance remain ineligible.
 
+Because the stock Chat adapter erases the exact wire code, the plugin SHALL own a single-route trusted `clb` adapter that consumes only structured top-level SSE error codes from the configured trusted endpoint, preserves the existing Chat stream semantics, header waterfall, attribution, cancellation, and host fence, and rejects duplicate route ownership. Global fetch patching, message classification, and cross-request side channels are forbidden.
+
 ### 2. Host retry at a real attempt boundary
 
 The plugin's `agent/request-error` hook may return `{kind:'retry'}` only when a one-shot permit matches the same `agent`, `turn`, `step`, and `signal`. The existing `agent/request` fence recognizes that permit and allows exactly one controlled re-entry. All other second entries remain blocked.

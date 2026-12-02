@@ -14,6 +14,7 @@
 
 - Exact typed terminals only: `websocket_connection_limit_reached`, `websocket_service_restart`, `websocket_no_close_frame`.
 - One DSH host retry keyed by the same `agent`, `turn`, `step`, and `signal`.
+- One plugin-owned trusted `clb` adapter; no global fetch patch, no message-text classification, no cross-request side channel.
 - Partial text/reasoning/tool-call chunks are eligible only after stock proof that the new attempt discards them.
 - Complete tool-call delivery or scheduling handoff blocks retry.
 - Observer unavailable, late-attached, or missed means unknown and fails closed.
@@ -186,6 +187,57 @@ git add src/index.mjs tests/plugin.test.mjs
 git commit -m "feat: add one-shot stream-resume permit"
 ```
 
+### Task 3A: Trusted `clb` adapter
+
+**Files:**
+- Create: `src/clb-adapter.mjs`
+- Modify: `src/index.mjs`
+- Test: `tests/plugin.test.mjs`
+- Test: `tests/stock-in-place.test.mjs`
+
+**Interfaces:**
+- Produces: `createTrustedClbAdapter(ctx, config)` implementing the stock adapter contract for provider `clb`.
+- Consumes: existing `llm-pi-ai/request-headers` waterfall and stock attribution helpers.
+- Produces: per-response finish failure with the exact allowlisted top-level SSE `error.code`.
+
+- [ ] **Step 1: Write failing adapter tests**
+
+```js
+test("trusted clb adapter preserves exact structured terminal code", async () => {
+  const finish = await runAdapterWithSse({ code: "websocket_no_close_frame", message: "neutral" })
+  assert.equal(finish.reason.failure.code, "websocket_no_close_frame")
+})
+```
+
+- [ ] **Step 2: Run tests and verify RED**
+
+Run: `npm test -- --test-name-pattern="trusted clb adapter"`
+Expected: FAIL because no trusted adapter exists.
+
+- [ ] **Step 3: Implement the single-route adapter**
+
+Register only provider `clb`; reject duplicate ownership. Consume the actual response SSE, accept only exact case-sensitive allowlisted top-level `error.code` values, and preserve normal Chat text/reasoning/tool chunks. Do not patch global fetch or infer codes from message text.
+
+- [ ] **Step 4: Preserve header and attribution behavior**
+
+Invoke the existing `llm-pi-ai/request-headers` waterfall in the stock request shape, then apply stock attribution. Keep pre-dispatch and zero-event headers unchanged and retain the host fence.
+
+- [ ] **Step 5: Prove lifecycle and negatives**
+
+Test cancellation, reader cleanup, timeout/size bounds, redirect refusal, unknown/missing/near-match codes, message-only codes, assistant content lookalikes, other providers, and duplicate adapter ownership.
+
+- [ ] **Step 6: Run stock compatibility tests**
+
+Run: `npm test && node --test tests/stock-in-place.test.mjs`
+Expected: PASS.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add src/clb-adapter.mjs src/index.mjs tests/plugin.test.mjs tests/stock-in-place.test.mjs
+git commit -m "feat: preserve typed clb terminal codes"
+```
+
 ### Task 4: Replacement request disables zero-event allowance
 
 **Files:**
@@ -194,7 +246,7 @@ git commit -m "feat: add one-shot stream-resume permit"
 - Test: `tests/stock-in-place.test.mjs`
 
 **Interfaces:**
-- Consumes: `StreamResumePermit.consumed`.
+- Consumes: `StreamResumePermit.consumed` and the trusted adapter from Task 3A.
 - Produces: replacement request header `X-Codex-LB-Zero-Event-Retry: v=1; retries=0; initial-backoff-ms=<configured>`.
 
 - [ ] **Step 1: Write failing header test**
@@ -392,7 +444,7 @@ git commit -m "feat: configure bounded stream resume"
 
 - [ ] **Step 1: Run plugin tests**
 
-Run: `npm test && node --test tests/stock-in-place.test.mjs tests/stock-stream-resume.test.mjs`
+Run: `npm test && node --test tests/stock-in-place.test.mjs tests/stock-stream-resume.test.mjs tests/stock-trusted-adapter.test.mjs`
 Expected: PASS.
 
 - [ ] **Step 2: Run CLB regression suites**

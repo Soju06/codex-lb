@@ -8,6 +8,7 @@ The current `account_quota_continuity_blocked` behavior is too broad for the agr
 
 ## What Changes
 
+- Add a plugin-owned, single-owner trusted `clb` adapter that preserves exact structured terminal codes while retaining the existing header waterfall, attribution, Chat semantics, and host fence.
 - Add a DSH-plugin one-shot stream-resume permit keyed by the same `agent`, `turn`, `step`, and `signal`.
 - Arm the permit only for trusted CLB typed terminals: `websocket_connection_limit_reached`, `websocket_service_restart`, and `websocket_no_close_frame`.
 - Allow partial text, reasoning, and tool-call chunks only after stock rc.3 proof that the replacement attempt discards them.

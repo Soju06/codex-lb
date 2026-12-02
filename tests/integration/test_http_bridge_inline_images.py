@@ -717,6 +717,7 @@ async def test_client_cancellation_while_image_pending_settles(app_instance, asy
     dashboard.http_downstream_transport_policy = "smart"
     app_settings = _make_app_settings(enabled=True)
     # Emit pre-created keepalives quickly so the test can cancel mid-wait.
+    default_keepalive_interval = app_settings.sse_keepalive_interval_seconds
     app_settings.sse_keepalive_interval_seconds = 0.05
     _install_proxy_settings(monkeypatch, app_settings=app_settings, dashboard_settings=dashboard)
     account_id = await _import_account(async_client, "acc_inline_cancel", "inline-cancel@example.com")
@@ -797,6 +798,7 @@ async def test_client_cancellation_while_image_pending_settles(app_instance, asy
     assert silent.closed is True
 
     # The subsequent good request proceeds on a fresh upstream.
+    app_settings.sse_keepalive_interval_seconds = default_keepalive_interval
     follow_up = await _collect_sse_events(async_client, "/v1/responses", json_body=_body(_text_turn("after cancel")))
     _assert_created_text_delta_completed(follow_up)
     assert connects == 2

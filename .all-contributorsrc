@@ -20,15 +20,6 @@
       ]
     },
     {
-      "login": "SantaDiegoKairos",
-      "name": "SantaDiegoKairos",
-      "avatar_url": "https://avatars.githubusercontent.com/u/200135200?v=4",
-      "profile": "https://github.com/SantaDiegoKairos",
-      "contributions": [
-        "code"
-      ]
-    },
-    {
       "login": "shuhulx",
       "name": "Shuhul",
       "avatar_url": "https://avatars.githubusercontent.com/u/106345809?v=4",
@@ -1570,6 +1561,15 @@
         "code",
         "test",
         "doc"
+      ]
+    },
+    {
+      "login": "SantaDiegoKairos",
+      "name": "SantaDiegoKairos",
+      "avatar_url": "https://avatars.githubusercontent.com/u/200135200?v=4",
+      "profile": "https://github.com/SantaDiegoKairos",
+      "contributions": [
+        "code"
       ]
     },
     {

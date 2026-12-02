@@ -38,12 +38,14 @@ requires_openai_auth = true # required for codex app
 
 ### Model discovery in the Codex app
 
-Verified with Codex 0.159.0: a provider configured with `env_key` uses API-key
-model discovery even when `requires_openai_auth = true`. For a custom
-`base_url`, discovery needs both `features.api_key_model_discovery = true`
-and an explicit `model_catalog_url`. Without both, Codex uses its bundled
-model list and can omit models that codex-lb already advertises. Selecting
-a model with `model = "..."` does not itself refresh the picker.
+For a custom provider using API-key authentication through `env_key`, set an
+explicit `model_catalog_url` in that provider's table. Keep
+`features.api_key_model_discovery` enabled. Codex 0.166.0 enables it by default,
+and the example also sets it explicitly for clients such as 0.159.0.
+An API key alone leaves discovery on the bundled catalog, which can omit models
+codex-lb already advertises. Selecting a model with `model = "..."` does not
+refresh the picker. See the
+[Codex gateway documentation](https://learn.chatgpt.com/docs/enterprise/roll-out-a-gateway#implement-the-catalog-endpoint).
 
 The examples use loopback HTTP. For a remote installation, use HTTPS for
 both URLs and keep them on the same origin (scheme, host, and port). Merge

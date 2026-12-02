@@ -21,8 +21,10 @@ CODEX_LB_RUN_CODEX_PROFILE_E2E=1 .venv/bin/python -m pytest -q -rs \
 
 ## Original client investigation
 
-Loaded the shipped example into an isolated app-server process, changing only
-the deployment origin and supplying the API-key environment setting. After
+The original investigation adapted the shipped example in an isolated
+app-server with an API-key environment setting and a different origin. The
+record does not identify the selected provider or preserve its exact TOML, so
+it does not verify the shipped provider tables unchanged. After
 `initialize` and in-memory authentication, `model/list` returned
 `gpt-6.1-sol` with `hidden: false`. No inference request was submitted.
 The temporary process exited successfully and its home was removed.

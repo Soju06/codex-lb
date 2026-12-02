@@ -2012,6 +2012,7 @@ def _bundle_workspace_slot_database_predicate(workspace_key: str) -> Any:
 def _normalized_email(email: str) -> str:
     return email.lower()
 
+
 def _workspace_slot_key(account: Account) -> str | None:
     if account.workspace_id:
         return account.workspace_id

@@ -115,7 +115,6 @@ async def test_backpressure_bundle_rejection_is_not_cacheable_and_is_audited(
         await release.wait()
         return {"ok": True}
 
-
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         first_request = asyncio.create_task(client.get("/work"))

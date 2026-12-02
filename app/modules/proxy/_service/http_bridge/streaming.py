@@ -4993,6 +4993,7 @@ class _HTTPBridgeStreamingMixin:
         except (asyncio.CancelledError, GeneratorExit):
             if replacement_outcome != "succeeded":
                 replacement_outcome = "cancelled"
+                replacement_stop_reason = "cancelled"
             if chat_recovery is not None:
                 logger.info("chat_bridge_recovery_stop request_id=%s reason=cancelled", request_id)
             raise

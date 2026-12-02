@@ -618,6 +618,55 @@ async def test_zero_event_cleans_up_when_replacement_stops(
         ]
 
 
+async def test_cancelled_zero_event_replacement_logs_cancelled_stop_reason(
+    async_client, app_instance, monkeypatch, committed_chat_stream, caplog
+):
+    await _install_bridge(async_client, monkeypatch, [])
+    key_id, key_headers = await _chat_key(async_client)
+    caplog.set_level("INFO", logger="app.modules.proxy.service")
+    replacement_dispatched = asyncio.Event()
+    handshakes = []
+
+    async def record_handshake(ws, request):
+        assert "x-codex-lb-zero-event-retry" not in request.headers
+        handshakes.append(ws)
+
+    async def respond(ws):
+        await ws.recv()
+        if len(handshakes) == 1:
+            await asyncio.sleep(committed_chat_stream)
+            ws.transport.abort()
+            return
+        replacement_dispatched.set()
+        await ws.wait_closed()
+
+    service = get_proxy_service_for_app(app_instance)
+    async with serve(respond, "127.0.0.1", 0, process_request=record_handshake) as server:
+        _loopback_transport(monkeypatch, server.sockets[0].getsockname()[1])
+        request = asyncio.create_task(
+            _post_chat(async_client, "preserve-serial", stream=True, headers={**key_headers, **_ZERO_EVENT_HEADER})
+        )
+        try:
+            await asyncio.wait_for(replacement_dispatched.wait(), timeout=10)
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        finally:
+            if not request.done():
+                request.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+    assert len(handshakes) == 2
+    assert await service.drain_persistence_tasks(5)
+    decision_rows = [record.message for record in caplog.records if "chat_bridge_zero_event_retry" in record.message]
+    assert len(decision_rows) == 2, decision_rows
+    retry_row, final_row = decision_rows
+    assert "outcome=retried" in retry_row
+    assert "attempt=2" in final_row
+    assert "outcome=cancelled" in final_row
+    assert "stop_reason=cancelled" in final_row
+
+
 @pytest.mark.parametrize("case", ["unmatched-output", "replacement-auth"])
 async def test_zero_event_does_not_stack_replay(async_client, app_instance, monkeypatch, committed_chat_stream, case):
     class EarlyEventConnection(_NoCloseAfterSendConnection):

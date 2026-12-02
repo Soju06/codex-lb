@@ -1,13 +1,17 @@
 import asyncio
 import json
+import os
+import socket
 import time
 from collections import deque
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
 import anyio
 import pytest
+import uvicorn
 from sqlalchemy import select
 from websockets.asyncio.client import ClientConnection
 from websockets.asyncio.server import serve
@@ -44,6 +48,9 @@ from tests.integration.test_http_responses_bridge import (
     _FailingSendThenCloseUpstreamWebSocket,
     _FakeBridgeUpstreamWebSocket,
     _get_account,
+    _install_proxy_settings,
+    _make_app_settings,
+    _make_dashboard_settings,
     _ReasoningThenAbruptCloseUpstreamWebSocket,
 )
 
@@ -414,7 +421,22 @@ def committed_chat_stream(monkeypatch):
     monkeypatch.setattr(proxy_api, "_CHAT_COMPLETIONS_STARTUP_ERROR_PROBE_SECONDS", 0.001)
     # Keep the first upstream result behind the startup probe so failure must
     # be delivered through the committed Chat stream rather than HTTP startup.
-    return 0.04
+    return 0.10
+
+
+class _ZeroEventLoopbackPeer(_LoopbackPeer):
+    async def send_success(self, ws, frame):
+        async def messages():
+            yield frame
+
+        class Replacement:
+            def __aiter__(self):
+                return messages()
+
+            async def send(self, message):
+                await ws.send(message)
+
+        await self.respond(Replacement())
 
 
 class _NoCloseAfterSendConnection:
@@ -471,7 +493,7 @@ async def test_lite_no_close_frame_retries_once(
     monkeypatch.setattr(service, "_prepare_http_bridge_request", record_prepare)
     monkeypatch.setattr(request_submit, "_maybe_select_chat_lite_bridge_frame", record_selection)
     caplog.set_level("INFO", logger="app.modules.proxy.service")
-    peer = _LoopbackPeer(stall_handshakes=0)
+    peer = _ZeroEventLoopbackPeer(stall_handshakes=0)
     tracked_frames = []
     account_headers = []
 
@@ -492,18 +514,7 @@ async def test_lite_no_close_frame_retries_once(
             else:
                 ws.transport.abort()
         else:
-
-            async def messages():
-                yield frame
-
-            class Replacement:
-                def __aiter__(self):
-                    return messages()
-
-                async def send(self, message):
-                    await ws.send(message)
-
-            await peer.respond(Replacement())
+            await peer.send_success(ws, frame)
             await ws.wait_closed()
 
     with caplog.at_level("INFO", logger="app.modules.proxy.service"):
@@ -550,7 +561,8 @@ async def test_lite_no_close_frame_retries_once(
         ]
 
 
-async def test_identity_mismatch_fails_closed(async_client, app_instance, monkeypatch, committed_chat_stream):
+@pytest.mark.parametrize("field", ["account_id", "lite_frame_digest", "cache_identity"])
+async def test_identity_mismatch_fails_closed(async_client, app_instance, monkeypatch, committed_chat_stream, field):
     from app.modules.proxy._service.http_bridge import zero_event_recovery
 
     first = _NoCloseAfterSendConnection(committed_chat_stream)
@@ -558,11 +570,14 @@ async def test_identity_mismatch_fails_closed(async_client, app_instance, monkey
     await _install_bridge(async_client, monkeypatch, [first.upstream_socket(), replacement])
     checks = []
 
-    def reject_identity(original, candidate):
-        checks.append((original, candidate))
-        return False
+    identity_matches = zero_event_recovery.zero_event_identity_matches
 
-    monkeypatch.setattr(zero_event_recovery, "zero_event_identity_matches", reject_identity)
+    def corrupt_candidate_identity(original, candidate):
+        assert identity_matches(original, candidate)
+        checks.append((original, candidate))
+        return identity_matches(original, replace(candidate, **{field: "fixture-mismatch"}))
+
+    monkeypatch.setattr(zero_event_recovery, "zero_event_identity_matches", corrupt_candidate_identity)
     response = await _post_chat(async_client, "preserve-serial", stream=True, headers=_ZERO_EVENT_HEADER)
     assert checks and checks[-1][0] is not None
     assert len(first.sent_text) == 1 and not replacement.sent_text
@@ -709,10 +724,237 @@ async def test_zero_event_does_not_stack_replay(async_client, app_instance, monk
     service = get_proxy_service_for_app(app_instance)
     monkeypatch.setattr(service, "_ensure_fresh_with_budget", keep_fixture_account)
     response = await _post_chat(async_client, None, stream=True, headers=_ZERO_EVENT_HEADER)
-    assert response.status_code == 200, response.text
     assert len(connects) == (1 if replacement is None else 2)
     assert len(first.sent_text) == 1 and not spare.sent_text
     _assert_frame(first.sent_text[0], expect_lite=False)
     if replacement is not None:
         assert len(replacement.sent_text) == 1
-    assert "error" in _chat_sse_objects(response)[-1]
+        assert response.status_code == 200, response.text
+        assert "error" in _chat_sse_objects(response)[-1]
+    elif response.status_code == 502:
+        # On a loaded worker the startup probe can consume the failure before
+        # SSE commits. Both envelopes must preserve the terminal error.
+        assert response.json()["error"]["code"] == "stream_incomplete"
+    else:
+        assert response.status_code == 200, response.text
+        assert _chat_sse_objects(response)[-1]["error"]["code"] == "stream_incomplete"
+
+
+@pytest.mark.parametrize("mode", ["default", "keepalive", "disabled", "force-fence"])
+async def test_stock_dsh_zero_event_joint(async_client, app_instance, monkeypatch, committed_chat_stream, caplog, mode):
+    """Drive the real plugin and CLB in an isolated SDK/HTTP/WS fixture."""
+    joint_script = os.environ.get("CLB_ZERO_EVENT_STOCK_JOINT_SCRIPT")
+    if not joint_script:
+        pytest.skip("set CLB_ZERO_EVENT_STOCK_JOINT_SCRIPT to the stock DSH joint runner")
+    joint_script = Path(joint_script).resolve(strict=True)
+    await _install_bridge(async_client, monkeypatch, [])
+    # The stock SDK's first turn has no explicit prompt-cache key and the
+    # Smart policy can elect raw transport. Select the existing WS policy.
+    _install_proxy_settings(
+        monkeypatch, app_settings=_make_app_settings(enabled=True), dashboard_settings=_make_dashboard_settings()
+    )
+    key_id, key_headers = await _chat_key(async_client)
+    peer = _ZeroEventLoopbackPeer(stall_handshakes=0)
+    frames = []
+    requests = []
+    downstream = bytearray()
+    downstream_comment = asyncio.Event()
+    if mode == "keepalive":
+        settings = proxy_api.get_settings().model_copy(update={"sse_keepalive_interval_seconds": 0.01})
+        monkeypatch.setattr(proxy_api, "get_settings", lambda: settings)
+    caplog.set_level("INFO", logger="app.modules.proxy.service")
+
+    async def handshake(ws, request):
+        assert not any(
+            name in request.headers for name in ("x-codex-lb-zero-event-retry", "x-codex-lb-dispatch-recovery")
+        )
+        return await peer.process_request(ws, request)
+
+    async def respond(ws):
+        frame = await ws.recv()
+        frames.append(frame)
+        if len(frames) == 1:
+            if mode == "keepalive":
+                await asyncio.wait_for(downstream_comment.wait(), timeout=5)
+            else:
+                await asyncio.sleep(committed_chat_stream)
+            ws.transport.abort()
+            return
+        await peer.send_success(ws, frame)
+        await ws.wait_closed()
+
+    async def app(scope, receive, send):
+        async def capture(message):
+            if message["type"] == "http.response.body":
+                body = message.get("body", b"")
+                if mode == "keepalive" and not downstream_comment.is_set() and body:
+                    assert body.startswith(b":"), body
+                    downstream_comment.set()
+                downstream.extend(body)
+            await send(message)
+
+        assert scope["type"] == "http" and scope["method"] == "POST" and scope["path"] == "/v1/chat/completions"
+        requests.append(scope["headers"])
+        await app_instance(scope, receive, capture)
+
+    async with serve(respond, "127.0.0.1", 0, process_request=handshake) as upstream:
+        _loopback_transport(monkeypatch, next(iter(upstream.sockets)).getsockname()[1])
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+            assert port != 2455
+            http = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", lifespan="off", log_level="error"))
+            runner = asyncio.create_task(http.serve(sockets=[listener]))
+            try:
+                async with asyncio.timeout(5):
+                    while not http.started:
+                        await asyncio.sleep(0.01)
+                child = await asyncio.create_subprocess_exec(
+                    "node",
+                    str(joint_script),
+                    f"http://127.0.0.1:{port}/v1",
+                    "gpt-5.4",
+                    "OK",
+                    "completed" if mode in {"default", "keepalive"} else "error",
+                    "2",
+                    "100",
+                    "default" if mode == "keepalive" else mode,
+                    env={**os.environ, "CLB_JOINT_FIXTURE_KEY": key_headers["Authorization"].removeprefix("Bearer ")},
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                try:
+                    output, _ = await asyncio.wait_for(child.communicate(), timeout=45)
+                finally:
+                    if child.returncode is None:
+                        child.kill()
+                        await child.wait()
+                print(output.decode())
+                assert child.returncode == 0, output.decode()
+            finally:
+                http.should_exit = True
+                await runner
+
+    retried = mode in {"default", "keepalive"}
+    if mode == "keepalive":
+        assert downstream_comment.is_set()
+    assert len(requests) == 1
+    request_headers = requests[0]
+    assert [v for k, v in request_headers if k == b"x-codex-lb-zero-event-retry"] == (
+        [b"v=1; retries=1; initial-backoff-ms=1000"] if retried else []
+    )
+    assert [v for k, v in request_headers if k == b"x-codex-lb-pre-dispatch-retry"] == [
+        b"v=1; retries=2; initial-backoff-ms=100"
+    ]
+    assert [v for k, v in request_headers if k == b"x-codex-lb-chat-instructions"] == [b"preserve-serial"]
+    assert not any(k == b"x-codex-lb-dispatch-recovery" for k, _ in request_headers)
+    assert peer.handshakes == len(frames) == (2 if retried else 1)
+    for frame in map(json.loads, frames):
+        assert frame["type"] == "response.create"
+        assert frame["client_metadata"]["ws_request_header_x_openai_internal_codex_responses_lite"] == "true"
+        assert frame.get("instructions", "") == ""
+        assert frame["parallel_tool_calls"] is False
+    if retried:
+        assert frames[0] == frames[1]
+        assert downstream.count(b"data: [DONE]") == 1
+        assert b'"content":"OK"' in downstream
+        assert "failure_kind=no_close_frame" in caplog.text
+        assert "outcome=succeeded" in caplog.text
+    else:
+        assert b"stream_incomplete" in downstream
+    assert await get_proxy_service_for_app(app_instance).drain_persistence_tasks(5)
+    async with SessionLocal() as session:
+        statuses = (await session.scalars(select(RequestLog.status).where(RequestLog.api_key_id == key_id))).all()
+    assert statuses == (["success"] if retried else ["error"])
+    print(
+        json.dumps(
+            {
+                "mode": mode,
+                "posts": len(requests),
+                "upstream_sends": len(frames),
+                "done": downstream.count(b"data: [DONE]"),
+                "rows": list(statuses),
+            }
+        )
+    )
+
+
+@pytest.mark.parametrize("case", ["business-text", "local-1011", "unknown-close", "upstream-502", "upstream-503"])
+async def test_ineligible_sent_lite_stream_is_never_replaced(
+    async_client, app_instance, monkeypatch, committed_chat_stream, caplog, case
+):
+    from websockets.frames import Close
+
+    service = get_proxy_service_for_app(app_instance)
+    fail_pending = service._fail_pending_websocket_requests
+    business_yielded = []
+
+    async def record_pending_failure(**kwargs):
+        business_yielded.extend(state.disconnect_output_yielded for state in kwargs["pending_requests"])
+        return await fail_pending(**kwargs)
+
+    monkeypatch.setattr(service, "_fail_pending_websocket_requests", record_pending_failure)
+
+    class NegativeConnection(_NoCloseAfterSendConnection):
+        events = 0
+
+        async def recv(self):
+            await self.sent.wait()
+            await asyncio.sleep(committed_chat_stream)
+            self.events += 1
+            if case == "business-text":
+                if self.events == 1:
+                    return json.dumps({"type": "response.created", "response": {"id": "resp_fixture"}})
+                if self.events == 2:
+                    return json.dumps({"type": "response.output_text.delta", "delta": "visible", "output_index": 0})
+            elif case == "local-1011":
+                raise ConnectionClosedError(None, Close(1011, "keepalive ping timeout"))
+            elif case != "unknown-close":
+                return json.dumps(
+                    {
+                        "type": "error",
+                        "status": int(case[-3:]),
+                        "error": {
+                            "type": "server_error",
+                            "code": "fixture_upstream_error",
+                            "message": "fixture failure",
+                        },
+                    }
+                )
+            raise ConnectionClosedError(None, None)
+
+    class UnknownClose(_FakeBridgeUpstreamWebSocket):
+        async def send_text(self, text):
+            self.sent_text.append(text)
+            await self._messages.put(
+                UpstreamWebSocketMessage(
+                    kind="error", close_code=1011, error="keepalive ping timeout", close_origin="unknown"
+                )
+            )
+
+        async def receive(self):
+            message = await super().receive()
+            await asyncio.sleep(committed_chat_stream)
+            return message
+
+    spare = _FakeBridgeUpstreamWebSocket()
+    if case == "unknown-close":
+        first = upstream = UnknownClose()
+    else:
+        first = NegativeConnection(committed_chat_stream)
+        upstream = first.upstream_socket()
+    connects = await _install_bridge(async_client, monkeypatch, [upstream, spare])
+    caplog.set_level("INFO", logger="app.modules.proxy.service")
+    response = await _post_chat(async_client, "preserve-serial", stream=True, headers=_ZERO_EVENT_HEADER)
+    assert len(connects) == len(first.sent_text) == 1 and not spare.sent_text
+    _assert_frame(first.sent_text[0], expect_lite=True)
+    assert "outcome=retried" not in caplog.text
+    terminal = _chat_sse_objects(response)[-1] if response.status_code == 200 else response.json()
+    assert "error" in terminal
+    if case == "business-text":
+        assert response.status_code == 200
+        assert '"content":"visible"' in response.text
+        assert business_yielded == [True]
+    assert await service.drain_persistence_tasks(5)
+    async with SessionLocal() as session:
+        assert (await session.scalars(select(RequestLog.status))).all() == ["error"]

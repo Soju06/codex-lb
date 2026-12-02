@@ -4,7 +4,7 @@ from collections.abc import Collection
 from typing import Any
 
 from app.core.balancer import PERMANENT_FAILURE_CODES
-from app.db.models import Account
+from app.db.models import Account, AccountStatus
 from app.modules.proxy.account_cache import (
     is_account_locally_routing_unavailable,
     mark_account_routing_unavailable_pending_persist,
@@ -20,7 +20,7 @@ def apply_local_routing_quarantine(excluded_ids: set[str], accounts: Collection[
 async def quarantine_permanent_failure(load_balancer: Any, account: Account, error_code: str) -> bool:
     """Publish a guarded routing quarantine before keyed-stream settlement."""
     reason = PERMANENT_FAILURE_CODES.get(error_code)
-    if reason is None:
+    if reason is None or account.status not in (AccountStatus.ACTIVE, AccountStatus.REAUTH_REQUIRED):
         return False
     lock = await load_balancer._get_account_lock(account.id)
     async with lock:

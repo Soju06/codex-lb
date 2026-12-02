@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncGenerator, Collection
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -33,6 +33,7 @@ from app.db.models import (
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import ApiKeyData
+from app.modules.proxy._load_balancer.quarantine import quarantine_permanent_failure
 from app.modules.proxy._service.support import _http_bridge_session_supports_service_tier
 from app.modules.proxy.account_cache import (
     clear_account_routing_unavailable,
@@ -342,7 +343,7 @@ async def _repo_factory(
     usage_repo: StubUsageRepository,
     sticky_repo: StubStickySessionsRepository,
     additional_usage_repo: StubAdditionalUsageRepository | None = None,
-) -> AsyncIterator[ProxyRepositories]:
+) -> AsyncGenerator[ProxyRepositories]:
     yield ProxyRepositories(
         accounts=accounts_repo,
         usage=usage_repo,
@@ -351,6 +352,39 @@ async def _repo_factory(
         api_keys=StubApiKeysRepository(),
         additional_usage=additional_usage_repo or StubAdditionalUsageRepository(),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "should_quarantine"),
+    [
+        (AccountStatus.ACTIVE, True),
+        (AccountStatus.REAUTH_REQUIRED, True),
+        (AccountStatus.PAUSED, False),
+        (AccountStatus.RATE_LIMITED, False),
+    ],
+)
+async def test_permanent_routing_quarantine_preserves_non_routable_lifecycle(status, should_quarantine) -> None:
+    account = _make_account("acc-quarantine")
+    account.status = status
+    account.deactivation_reason = "Existing reason"
+    accounts = StubAccountsRepository([account])
+    balancer = LoadBalancer(
+        lambda: _repo_factory(accounts, StubUsageRepository({}, {}), StubStickySessionsRepository())
+    )
+
+    try:
+        assert await quarantine_permanent_failure(balancer, account, "token_revoked") is should_quarantine
+        assert account.status is status
+        assert is_account_routing_unavailable(account.id) is should_quarantine
+        if should_quarantine:
+            assert len(accounts.status_updates) == 1
+            assert account.deactivation_reason == "Authentication token revoked - re-login required"
+        else:
+            assert not accounts.status_updates
+            assert account.deactivation_reason == "Existing reason"
+    finally:
+        clear_account_routing_unavailable(account.id)
 
 
 @pytest.mark.asyncio
@@ -1797,7 +1831,7 @@ async def test_select_account_does_not_hold_runtime_lock_during_input_loading(mo
     monkeypatch.setattr(accounts_repo, "list_accounts", blocking_list_accounts)
 
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[ProxyRepositories]:
+    async def repo_factory() -> AsyncGenerator[ProxyRepositories]:
         yield ProxyRepositories(
             accounts=accounts_repo,
             usage=usage_repo,
@@ -1855,7 +1889,7 @@ async def test_select_account_does_not_open_repo_before_runtime_lock(monkeypatch
     release_repo = asyncio.Event()
 
     @asynccontextmanager
-    async def blocking_repo_factory() -> AsyncIterator[ProxyRepositories]:
+    async def blocking_repo_factory() -> AsyncGenerator[ProxyRepositories]:
         repo_entered.set()
         await release_repo.wait()
         yield ProxyRepositories(

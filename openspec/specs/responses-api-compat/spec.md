@@ -3,7 +3,9 @@
 ## Purpose
 
 Define Responses API compatibility contracts so Codex, OpenCode, and OpenAI-style clients preserve expected behavior.
+
 ## Requirements
+
 ### Requirement: Use prompt_cache_key as OpenAI cache affinity
 For OpenAI-style `/v1/responses`, `/v1/responses/compact`, and chat-completions requests mapped onto Responses, the service MUST treat a non-empty `prompt_cache_key` as the bounded upstream account affinity key for prompt-cache correctness even when a `session_id` header is present. OpenAI-style route wiring MUST NOT upgrade those requests to durable `CODEX_SESSION` affinity by default. This affinity MUST apply even when dashboard `sticky_threads_enabled` is disabled, the service MUST continue forwarding the same `prompt_cache_key` upstream unchanged, and the stored affinity MUST expire after the configured freshness window so older keys can rebalance. The freshness window MUST come from dashboard settings so operators can adjust it without restart.
 
@@ -1130,27 +1132,56 @@ are pending and have not reached a terminal event, the proxy MUST record a
 transient upstream error for the account before signaling failure for those
 pending requests, except when the close carries a classified process-wide
 network failure or upstream WebSocket liveness timeout, is a clean close
-(`close_code = 1000`) before any `response.*` event, or carries the classified
-per-socket `upstream_keepalive_timeout` transport error. Clean pre-response
-closes, keepalive timeouts, process-wide network failures, and liveness
-timeouts MUST remain account-neutral and use their classified error and bounded
-retry or retry-circuit handling. For other closes, the proxy MUST surface
-`stream_incomplete` to affected pending requests except when a direct Responses
-WebSocket request has already successfully emitted a finite integer
-`sequence_number`. For that sequenced direct-WebSocket case, the proxy MUST
-record the request outcome as `stream_incomplete` without emitting a synthetic
-terminal frame under the active response id, then MUST close the downstream
-WebSocket with code 1011, unless the request satisfies the verified
-no-generation prewarm recovery contract defined in "Direct WebSocket replay
-never mixes numeric response sequences" and its one-shot replay succeeds.
+(`close_code = 1000`) before any `response.*` event, carries the classified
+per-socket `upstream_keepalive_timeout` transport error, or is a terminal HTTP
+bridge close/error for which the adapter positively reports that no
+upstream-authored close frame was observed (`close_code` is absent, the
+adapter-synthesized RFC 6455 code `1006`, or an adapter-synthesized normal
+closure code on EOF). Clean pre-response closes,
+keepalive timeouts, process-wide network failures, and liveness timeouts MUST
+remain account-neutral and use their classified error and bounded retry or
+retry-circuit handling. A frame-less terminal HTTP bridge ending MUST remain
+account-neutral regardless of response-event count or buffered model-output
+progress. Unless an existing bounded recovery before model or tool output succeeds, it MUST
+still fail the interrupted request as `stream_incomplete`. For an error-kind
+message, the proxy MUST require positive adapter provenance that the transport
+ended; for close-kind messages with an absent close code, it MUST require
+positive adapter provenance that no close frame was received. Protocol errors
+or upstream-authored empty close frames without that provenance MUST retain
+their existing account-health treatment. It MUST NOT make a post-output request
+eligible for transparent redispatch, and an operation with response events or
+buffered model output MUST remain acknowledged in the durable ledger. A bounded
+in-flight retry is still allowed for lifecycle-only progress under its existing rules. Only a
+frame-less drop with zero response events and no buffered model output MAY
+contribute to the existing windowed eventless account drain signal; a
+post-output drop MUST NOT contribute to that signal.
+
+For other closes, the proxy MUST surface `stream_incomplete` to affected pending
+requests except when a direct Responses WebSocket request has already
+successfully emitted a finite integer `sequence_number`. For that sequenced
+direct-WebSocket case, the proxy MUST record the request outcome as
+`stream_incomplete` without emitting a synthetic terminal frame under the active
+response id, then MUST close the downstream WebSocket with code 1011, unless the
+request satisfies the verified no-generation prewarm recovery contract defined in
+"Direct WebSocket replay never mixes numeric response sequences" and its one-shot
+replay succeeds.
 
 #### Scenario: websocket closes before pending responses complete
 - **GIVEN** a streamed response request is pending on an upstream websocket
 - **AND** the direct downstream response has not emitted a numeric sequence, or the request uses another transport
 - **WHEN** the websocket closes before a terminal response event is observed
-- **AND** the close does not carry a classified process-wide network failure or upstream WebSocket liveness timeout
+- **AND** the close is neither a classified account-neutral failure nor a frame-less terminal HTTP bridge ending
 - **THEN** the pending request fails with `stream_incomplete`
 - **AND** the account receives a transient upstream failure signal for routing
+
+#### Scenario: frame-less HTTP bridge drop after output remains account-neutral
+
+- **GIVEN** an HTTP bridge request has emitted model or tool output or buffered a reasoning prelude
+- **WHEN** its adapter reports a close-kind ending with no received close frame or an error-kind transport ending
+- **AND** no upstream-authored close frame was received
+- **THEN** the request fails once with `stream_incomplete`
+- **AND** the upstream request is not transparently redispatched
+- **AND** the account receives no error-health write or eventless account signal
 
 #### Scenario: sequenced direct websocket closes before completion
 - **GIVEN** a direct Responses WebSocket request has successfully emitted a finite integer `sequence_number`
@@ -3049,6 +3080,8 @@ the failed account, exclude it from the current request, and retry the unary
 operation on the fallback account. The proxy MUST NOT fail over strict
 account-owner requests whose upstream resource is bound to the selected account.
 
+For account-routed file operations, the client and service MUST preserve typed transport phase and replay eligibility. Confirmed pre-dispatch connection failures MUST use the existing account failover policy even when the credential-safe message contains no transient-error phrase. Typed transport errors MUST NOT gain replay eligibility from message text. TLS verification failures, ambiguous request failures, response-body failures, and process-wide network failures MUST NOT cause cross-account file retries. A file-finalize operation MUST NOT fail over to another account after any of its polls has returned an upstream response, even if a later poll fails before dispatch.
+
 #### Scenario: Unary refresh transport failure uses another account
 
 - **GIVEN** at least two accounts are eligible for a Codex thread-goal, Codex
@@ -3070,6 +3103,37 @@ account-owner requests whose upstream resource is bound to the selected account.
 - **THEN** the proxy fails the request with an upstream-unavailable error
 - **AND** the proxy does not send the file-finalize operation through another
   account
+
+#### Scenario: Routed file connection refusal uses another account
+
+- **GIVEN** an unpinned file-create request with another eligible account
+- **WHEN** the routed transport proves that the selected account's proxy connection failed before dispatch
+- **THEN** the proxy excludes that account and completes the file-create request through the eligible fallback within the existing budget
+
+#### Scenario: Routed file replay is denied without safe provenance
+
+- **GIVEN** a routed file request with another eligible account
+- **WHEN** the transport reports a TLS verification failure, ambiguous request failure, response-body failure, or process-wide network failure
+- **THEN** the proxy returns the transport error without invoking the file operation through another account
+- **AND** transient-looking text in the sanitized message does not permit replay
+
+#### Scenario: First file-finalize poll fails before dispatch
+
+- **GIVEN** an unpinned file-finalize operation with another eligible account and no completed upstream poll
+- **WHEN** its first routed poll fails with a confirmed pre-dispatch connection refusal
+- **THEN** the proxy MAY complete the operation on the eligible fallback account within the existing budget
+
+#### Scenario: Later file-finalize poll fails before dispatch
+
+- **GIVEN** an unpinned file-finalize operation whose first upstream poll returned `status: retry`
+- **WHEN** a later routed poll fails with a confirmed pre-dispatch connection refusal
+- **THEN** the proxy MUST return an upstream-unavailable error without invoking any poll through another account
+
+#### Scenario: Pinned file-finalize poll fails
+
+- **GIVEN** a file-finalize operation pinned to its owner account
+- **WHEN** its first or a later poll fails before dispatch
+- **THEN** the proxy MUST fail closed without invoking a poll through another account
 
 ### Requirement: Responses input images bypass the HTTP bridge
 
@@ -8320,7 +8384,7 @@ the remaining eligible accounts with fallback enabled.
 
 ### Requirement: Abrupt eventless upstream websocket drops remain account-neutral
 
-When an HTTP bridge upstream websocket ends with a terminal transport message (a close or receive error) that carries no upstream-authored close frame, no established account-neutral transport classification (process-network, liveness-timeout, keepalive-timeout), and no application-layer output was observed for the pending requests (zero response events and no buffered reasoning prelude), the proxy MUST NOT write per-drop account error-health (`record_error`) for that unclassified `stream_incomplete` drop. The synthetic abnormal-closure code 1006, which RFC 6455 reserves and which adapters synthesize locally when the socket dies without a close frame, MUST be treated as frame-less. When such a drop settles its pending requests as failures, the proxy MUST record it into the windowed eventless account failure signal so that repeated eventless drops on the same account within the window still apply the drain penalty; drops recovered by the bounded pre-created replay keep their existing behavior, and drops already covered by an established account-neutral transport classification keep their existing contract and are not added to the signal. A failure that carries an upstream-authored close frame (including non-clean codes), occurs after application-layer output was observed, or arrives as a non-terminal protocol-invalid frame (for example a binary message) MUST keep the existing account penalty semantics. The per-bridge retry circuit MUST still record the failure at bridge scope.
+A terminal HTTP bridge drop with proven frame-less transport provenance MUST NOT write per-drop account error-health (`record_error`), even after model output. A locally synthesized 1006 is frame-less. The proxy MUST record a settled drop in the existing windowed account-drain signal only if it observed zero response events and no buffered model output, and no established account-neutral transport classification already applies. Drops recovered by bounded replay and classified neutral failures retain their existing handling. The per-bridge retry circuit MUST still record the settled failure at bridge scope.
 
 #### Scenario: Sporadic frame-less drops do not strand a continuity-bound conversation
 
@@ -8336,9 +8400,9 @@ When an HTTP bridge upstream websocket ends with a terminal transport message (a
 - **WHEN** the third drop is recorded
 - **THEN** the windowed eventless failure signal applies the minimum drain penalty so new turns avoid the account until its health probe succeeds
 
-#### Scenario: Close frames and observed-output drops keep the account penalty
+#### Scenario: Attributable close frames and protocol errors keep the account penalty
 
-- **GIVEN** an upstream websocket ending that carries an upstream-authored close frame (for example 1008 or 1011) before any response event, or a frame-less drop after application-layer output was observed (streamed response events or a buffered reasoning prelude), or a non-terminal protocol-invalid binary frame
+- **GIVEN** an upstream-authored close frame that is not covered by an account-neutral exception, or a non-terminal protocol-invalid frame
 - **WHEN** the reader failure path settles the pending requests
 - **THEN** the account penalty semantics are unchanged from before this change
 
@@ -10863,6 +10927,34 @@ SDK parser failure.
 - **WHEN** the bridge settles the turn
 - **THEN** it emits one terminal `response.failed` event
 - **AND** that terminal event includes a stable `response.id`
+
+### Requirement: Continue eligible transcript backlog persistence
+
+Background HTTP bridge transcript persistence MUST continue processing eligible queued events after a bounded pass without waiting for new events or another flush interval. Each pass MUST give every eligible operation a bounded batch opportunity before revisiting an operation. Terminal persistence, owner fencing, queue limits, failure settlement and shutdown cancellation guarantees MUST remain unchanged.
+
+#### Scenario: Nonpositive batch size
+
+- **WHEN** an HTTP bridge transcript batcher is constructed with a batch size below one
+- **THEN** construction rejects the invalid batch size
+
+#### Scenario: Burst exceeds one batch
+
+- **GIVEN** one operation has several batches of nonterminal events queued
+- **WHEN** the background writer successfully persists the first batch and no new events arrive
+- **THEN** it continues persisting the remaining eligible batches without interval waits
+- **AND** it preserves event order and the configured maximum batch size
+
+#### Scenario: Multiple operations have backlog
+
+- **GIVEN** two operations have eligible queued events
+- **WHEN** background persistence drains their backlog
+- **THEN** each pass offers a bounded batch to both operations before revisiting either operation
+
+#### Scenario: Backlog drain is cancelled
+
+- **GIVEN** background persistence is waiting for a writer with more events queued
+- **WHEN** the batcher closes
+- **THEN** it cancels and awaits the flusher without starting another batch
 
 ### Requirement: Pre-visible HTTP authentication rejection permits verified replay
 

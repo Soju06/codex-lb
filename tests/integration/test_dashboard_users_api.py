@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -74,7 +74,7 @@ async def _create(client: AsyncClient, username: str, *, role_id: str = VIEWER_R
 
 
 @asynccontextmanager
-async def _client(app) -> AsyncIterator[AsyncClient]:
+async def _client(app) -> AsyncGenerator[AsyncClient]:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
         yield client
 
@@ -1056,6 +1056,61 @@ async def test_key_reactivation_never_leaves_active_keys_on_a_disabled_owner(
             assert row is not None
             row.deactivated_reason = "owner_disabled"
             await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_key_patch_that_also_renames_orders_the_owner_before_the_key(
+    async_client: AsyncClient, app_instance
+) -> None:
+    """The same race when the key PATCH carries a second field, which the key
+    edit form always does. The rename makes the key row dirty, so the owner's
+    status has to be read before the first field is assigned: flushing the
+    rename first would take the key row ahead of the owner row — the opposite
+    order from the owner-driven cascade, which takes the owner row first — and
+    the two would deadlock instead of one of them refusing."""
+
+    await _setup_admin(async_client)
+    for round_number in range(3):
+        created = await _create(async_client, f"dana{round_number}", role_id=OPERATOR_ROLE)
+        user_id = created["user"]["id"]
+        async with _client(app_instance) as dana:
+            await _accept(dana, created["invite"]["token"])
+        key = await _owned_key(async_client, user_id, active=False, reason="owner_disabled")
+        disable, patched = await asyncio.gather(
+            async_client.patch(f"{USERS}/{user_id}", json={"status": "disabled"}),
+            async_client.patch(f"/api/api-keys/{key.id}", json={"isActive": True, "name": f"renamed-{round_number}"}),
+        )
+        assert disable.status_code == 200, disable.text
+        assert patched.status_code in (200, 409), patched.text
+        if patched.status_code == 409:
+            assert _error(patched) == "owner_disabled"
+        await _owner_and_keys_consistent(user_id, [key.id])
+        # The delete path clears ``owner_user_id`` on every owned key, active or
+        # not, so it is the one that would meet the racing rename head-on.
+        second = await _create(async_client, f"erin{round_number}", role_id=OPERATOR_ROLE)
+        async with _client(app_instance) as erin:
+            await _accept(erin, second["invite"]["token"])
+        doomed = await _owned_key(async_client, second["user"]["id"], active=False, reason="owner_disabled")
+        deleted, patched = await asyncio.gather(
+            async_client.delete(f"{USERS}/{second['user']['id']}"),
+            async_client.patch(f"/api/api-keys/{doomed.id}", json={"isActive": True, "name": f"doomed-{round_number}"}),
+        )
+        assert deleted.status_code == 204, deleted.text
+        assert patched.status_code in (200, 409), patched.text
+        # End state, not only status codes: the owner row is gone and the key
+        # has been released from it. A 409 means the reactivation read the
+        # owner row first and the key stays parked. A 200 is one of two serial
+        # orders: the DELETE committed first and the reactivation then found
+        # an ownerless key (active), or the reactivation committed first and
+        # the delete cascade parked the key again (inactive, owner reason).
+        assert await _user(second["user"]["id"]) is None
+        row = await _key(doomed.id)
+        assert row.owner_user_id is None
+        if patched.status_code == 409:
+            assert _error(patched) == "owner_disabled"
+            assert not row.is_active and row.deactivated_reason == "owner_disabled"
+        else:
+            assert row.is_active or row.deactivated_reason == "owner_disabled"
 
 
 @pytest.mark.asyncio

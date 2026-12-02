@@ -760,6 +760,42 @@ async def test_proxy_responses_revoked_token_event_retires_account_and_fails_ove
 
 
 @pytest.mark.asyncio
+async def test_proxy_responses_visible_token_revocation_does_not_replay(async_client, monkeypatch):
+    for account_id in ("acc_revoked_visible_a", "acc_revoked_visible_b"):
+        auth = _make_auth_json(account_id, f"{account_id}@example.com")
+        result = await async_client.post(
+            "/api/accounts/import",
+            files={"auth_json": ("auth.json", json.dumps(auth), "application/json")},
+        )
+        assert result.status_code == 200
+
+    dispatches: list[str | None] = []
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        dispatches.append(account_id)
+        yield 'data: {"type":"response.output_text.delta","delta":"visible"}\n\n'
+        raise proxy_module.ProxyResponseError(
+            401,
+            {"error": {"code": "token_revoked", "type": "authentication_error", "message": "token revoked"}},
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.6-sol", "instructions": "hi", "input": [], "stream": True},
+    ) as response:
+        assert response.status_code == 200
+        events = list(_iter_sse_events([line async for line in response.aiter_lines() if line]))
+
+    assert any(event.get("type") == "response.output_text.delta" and event["delta"] == "visible" for event in events)
+    assert events[-1]["type"] == "response.failed"
+    assert events[-1]["response"]["error"]["code"] == "token_revoked"
+    assert len(dispatches) == 1
+
+
+@pytest.mark.asyncio
 async def test_proxy_responses_hard_owner_token_revoked_preserves_auth_error(async_client, monkeypatch):
     raw_account_id = "acc_stream_token_revoked_owner"
     email = "stream-token-revoked-owner@example.com"

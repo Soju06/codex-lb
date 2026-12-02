@@ -693,7 +693,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                 status = "error"
                 if not (preserve_raw_sse_line and error is None):
                     settlement.error = _upstream_error_from_openai(error)
-                upstream_error: UpstreamError = settlement.error or cast(UpstreamError, {"message": "Upstream error"})
+                upstream_error: UpstreamError = settlement.error or {"message": "Upstream error"}
                 settlement.record_success = False
                 if rewritten_error is not None:
                     rewritten_code, rewritten_message, upstream_error_code = rewritten_error
@@ -724,7 +724,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                             _facade()._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE,
                             upstream_error,
                         )
-                    if allow_retry and _facade()._should_retry_stream_error(code):
+                    if allow_retry and _facade()._should_retry_stream_error(code, error_message):
                         raise _RetryableStreamError(code, upstream_error, exclude_account=True)
                 terminal_stream_error = _TerminalStreamError(
                     error_code or code,
@@ -836,7 +836,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                                 event_type,
                                 event_payload,
                             )
-                            upstream_error = cast(UpstreamError, {"message": raw_error_message or "Upstream error"})
+                            upstream_error = {"message": raw_error_message or "Upstream error"}
                         else:
                             raw_error_code = _normalize_error_code(error.code if error else None, raw_error_type)
                             upstream_error = _upstream_error_from_openai(error)
@@ -985,7 +985,7 @@ class _StreamingMixin(_StreamingRetryMixin):
             )
             error_message = error.message if error else None
             settlement.record_success = False
-            settlement.account_health_error = _facade()._should_penalize_stream_error(error_code)
+            settlement.account_health_error = _facade()._should_penalize_stream_error(error_code, error_message)
             raise
         except UpstreamProxyRouteError as exc:
             route_fail_closed_reason = exc.reason

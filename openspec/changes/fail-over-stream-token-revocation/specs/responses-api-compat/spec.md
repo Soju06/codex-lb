@@ -7,21 +7,37 @@ The proxy MUST treat a first-event HTTP Responses `response.failed` carrying
 MUST mark the selected account `reauth_required`, exclude it from the current
 request, and prevent its revoked access token from receiving new routes.
 
-Before downstream-visible output, an otherwise unanchored first-turn request
-MAY move to another eligible account after a revoked-token rejection. If its
-dispatched body contains known response-owned bookkeeping, the proxy MUST
-remove only bookkeeping supported by the shared replay projection and MUST
-require the resulting wire body to pass the account-neutral replay gate before
-moving it. A previous-response owner, input-file owner, hard turn-state owner,
-or single-account route MUST NOT move across accounts. When replay cannot be
-proven safe or no replacement is available, the proxy MUST preserve the
-terminal authentication error rather than replace it with a preferred-account
-selection error.
+#### Scenario: Revoked access token stays out of new routing
+
+- **GIVEN** an account is `reauth_required` because its access token was
+  explicitly revoked or invalidated
+- **WHEN** the proxy selects an account for a later request
+- **THEN** that account is not eligible even when the stored token has no
+  parseable expiration
+
+### Requirement: Refresh-token warnings preserve usable access
 
 An account that requires reauthentication only because its refresh token is
 invalid MAY remain routable while its stored access token is still usable. An
 account whose access token was explicitly invalidated or revoked MUST remain
 excluded until reauthentication restores it.
+
+#### Scenario: Refresh-token-only warning preserves a usable session
+
+- **GIVEN** an account is `reauth_required` only because its refresh token was
+  revoked
+- **AND** its stored access token is not known to be expired
+- **WHEN** the proxy selects an account
+- **THEN** the account remains eligible under the existing warning-state rules
+
+### Requirement: Revoked-token replay preserves stream visibility and ownership
+
+An unanchored first turn MAY change accounts after a pre-visible rejection
+only if the shared projection removes only known response-owned bookkeeping
+and the full wire body passes the account-neutral replay gate. The proxy MUST
+preserve hard ownership and MUST surface the original authentication error
+when replay is unsafe, no replacement is available, or output is already
+visible.
 
 #### Scenario: Sticky revoked-token stream uses another account
 
@@ -37,22 +53,6 @@ excluded until reauthentication restores it.
 - **AND** the downstream stream completes without surfacing
   `preferred_account_unavailable`
 
-#### Scenario: Revoked access token stays out of new routing
-
-- **GIVEN** an account is `reauth_required` because its access token was
-  explicitly revoked or invalidated
-- **WHEN** the proxy selects an account for a later request
-- **THEN** that account is not eligible even when the stored token has no
-  parseable expiration
-
-#### Scenario: Refresh-token-only warning preserves a usable session
-
-- **GIVEN** an account is `reauth_required` only because its refresh token was
-  revoked
-- **AND** its stored access token is not known to be expired
-- **WHEN** the proxy selects an account
-- **THEN** the account remains eligible under the existing warning-state rules
-
 #### Scenario: Hard owner does not move after token revocation
 
 - **GIVEN** a streaming request is pinned by previous-response, file,
@@ -61,3 +61,11 @@ excluded until reauthentication restores it.
 - **THEN** the owner is marked `reauth_required`
 - **AND** the request is not sent to another account
 - **AND** the terminal authentication error is preserved
+
+#### Scenario: Visible response does not move after token revocation
+
+- **GIVEN** an HTTP Responses stream already emitted visible output
+- **AND** a replacement account is available
+- **WHEN** its upstream returns `token_revoked`
+- **THEN** the request is not sent to another account
+- **AND** the stream terminates with the authentication error

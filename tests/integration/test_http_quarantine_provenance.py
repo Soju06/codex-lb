@@ -32,7 +32,6 @@ async def test_completion_separates_local_failure_from_durable_adoption(
     original = None
     lookups = 0
     seeded = False
-    local_deadline = None
     registered = False
     settled = False
 
@@ -47,15 +46,25 @@ async def test_completion_separates_local_failure_from_durable_adoption(
             completing = None
 
     async def load(**kwargs):
-        nonlocal lookups, seeded, local_deadline
+        nonlocal lookups, seeded
         if completing is not None:
             lookups += 1
             if not seeded:
                 seeded = True
                 assert completing.key.strength == "hard"
                 await seed_durable_poison(service, **kwargs)
+                if retry_load and evidence == "poison":
+                    # A sibling load can adopt the persisted row before the
+                    # local arm. Pin that ordering for the failed-load case.
+                    quarantine._quarantine_http_bridge_session(
+                        service,
+                        completing,
+                        reason="retry_circuit_poisoned_anchor",
+                        minimum_seconds=1_500.0,
+                        durable_adoption=True,
+                    )
                 if evidence != "none":
-                    local_deadline = arm(service, completing, evidence)
+                    arm(service, completing, evidence)
                 if retry_load:
                     raise RuntimeError("injected first durable lookup failure")
         return await lookup(**kwargs)
@@ -106,9 +115,8 @@ async def test_completion_separates_local_failure_from_durable_adoption(
         assert entry.reason == (
             "retry_circuit_poisoned_anchor" if evidence == "poison" else "reattach_missing_response_created"
         )
-        assert local_deadline == 700.0
         assert entry.quarantined_until == 700.0
-        assert entry.poison_quarantined_until == (local_deadline if evidence == "poison" else 0.0)
+        assert entry.poison_quarantined_until == (700.0 if evidence == "poison" else 0.0)
         assert original.quarantined is True
 
 

@@ -15,6 +15,7 @@ from app.core.cache.invalidation import (
     NAMESPACE_ACCOUNT_SELECTION,
     get_cache_invalidation_poller,
 )
+from app.core.clock import scheduler_for
 from app.db.models import Account, AccountStatus
 from app.db.session import SessionLocal, close_session
 
@@ -150,7 +151,7 @@ class RoutingAvailabilityCache:
         if snapshot is None or account_id in snapshot or account_id in self._local_marks:
             return
         try:
-            with anyio.fail_after(1.0):
+            with scheduler_for(self).fail_after(1.0):
                 async with self._refresh_lock:
                     snapshot = self._snapshot
                     if snapshot is None or account_id in snapshot or account_id in self._local_marks:

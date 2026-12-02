@@ -1,29 +1,13 @@
 ## ADDED Requirements
 
-### Requirement: Usage refresh canonicalizes known upstream plan aliases
+### Requirement: Usage refresh recognizes Business Pro Lite as a paid plan
 
-Codex-lb MUST canonicalize the upstream account plan identifier
-`self_serve_business_prolite` to its existing `prolite` plan before evaluating
-workspace-less plan transitions, persisting account metadata, resolving usage
-capacity, parsing rate-limit plan metadata, or checking model-plan eligibility.
-The raw upstream alias MUST NOT be stored as a separate local account tier.
-Plan identifiers without a known canonical alias MUST retain the existing
-unknown-plan behavior.
+The system MUST recognize and store `self_serve_business_prolite` as its own
+paid plan. This plan MUST have no implicit model entitlement via personal
+`prolite` or `pro`, and recognition MUST assign no quota capacity.
 
-#### Scenario: Business Premium alias refresh is accepted
+#### Scenario: A workspace-less Business Pro Lite refresh succeeds
 
-- **GIVEN** an active workspace-less account with stored `plan_type` `team`
-- **WHEN** usage refresh returns `plan_type` `self_serve_business_prolite`
-- **THEN** the usage sample is written and the stored `plan_type` becomes `prolite`
-
-#### Scenario: Business Premium alias uses Prolite entitlements
-
-- **GIVEN** an upstream plan identifier `self_serve_business_prolite`
-- **WHEN** codex-lb resolves capacity and model-plan eligibility
-- **THEN** it uses the same capacity and Pro-equivalent eligibility as `prolite`
-
-#### Scenario: Unknown future plan remains unknown
-
-- **GIVEN** a plan identifier with no recognized plan or alias
-- **WHEN** codex-lb canonicalizes the identifier
-- **THEN** it preserves the cleaned identifier without assigning a known tier
+- **GIVEN** a workspace-less account was stored with plan `team`
+- **WHEN** its own usage payload reports `self_serve_business_prolite`
+- **THEN** the system records the usage and stores `self_serve_business_prolite`

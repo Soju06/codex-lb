@@ -18,14 +18,16 @@ def test_prolite_matches_pro_model_plan_entitlement():
     assert account_plan_matches_allowed("prolite", frozenset({"plus"})) is False
 
 
-def test_self_serve_business_prolite_alias_canonicalizes_to_prolite():
+def test_self_serve_business_prolite_is_a_distinct_paid_plan():
     upstream_plan = " SELF_SERVE_BUSINESS_PROLITE "
+    slug = "self_serve_business_prolite"
 
-    assert normalize_account_plan_type(upstream_plan) == "prolite"
-    assert canonicalize_account_plan_type(upstream_plan) == "prolite"
-    assert coerce_account_plan_type(upstream_plan, "free") == "prolite"
-    assert normalize_rate_limit_plan_type(upstream_plan) == "prolite"
-    assert account_plan_matches_allowed(upstream_plan, frozenset({"pro"})) is True
+    assert normalize_account_plan_type(upstream_plan) == slug
+    assert canonicalize_account_plan_type(upstream_plan) == slug
+    assert coerce_account_plan_type(upstream_plan, "free") == slug
+    assert normalize_rate_limit_plan_type(upstream_plan) == slug
+    assert account_plan_matches_allowed(upstream_plan, frozenset({slug}))
+    assert not account_plan_matches_allowed(upstream_plan, frozenset({"pro", "prolite"}))
 
 
 def test_unknown_plan_passes_when_explicitly_allowed():

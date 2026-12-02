@@ -2140,8 +2140,8 @@ async def test_usage_refresh_applies_paid_plan_upgrade_without_workspace(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_usage_refresh_canonicalizes_business_prolite_alias_without_workspace(monkeypatch) -> None:
-    """The upstream Business Premium identifier is the existing Prolite tier."""
+async def test_usage_refresh_recognizes_business_prolite_without_workspace(monkeypatch) -> None:
+    """The Business Pro Lite slug survives a workspace-less paid-plan update."""
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -2152,7 +2152,7 @@ async def test_usage_refresh_canonicalizes_business_prolite_alias_without_worksp
                     "primary_window": {
                         "used_percent": 10.0,
                         "reset_at": 1736208000,
-                        "limit_window_seconds": 5 * 60 * 60,
+                        "limit_window_seconds": 7 * 24 * 60 * 60,
                     },
                 },
             }
@@ -2171,8 +2171,8 @@ async def test_usage_refresh_canonicalizes_business_prolite_alias_without_worksp
     await updater.refresh_accounts([account], latest_usage={})
 
     assert usage_repo.entries != []
-    assert account.plan_type == "prolite"
-    assert accounts_repo.metadata_updates[0]["plan_type"] == "prolite"
+    assert account.plan_type == "self_serve_business_prolite"
+    assert accounts_repo.metadata_updates[0]["plan_type"] == "self_serve_business_prolite"
     assert account.workspace_id is None
 
 

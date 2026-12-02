@@ -1215,7 +1215,7 @@ async def _handle_stream_error(
         )
         return classified
     if keeps_account_in_the_walk(classified):
-        await proxy._load_balancer.record_model_capacity_error(account)
+        await proxy._load_balancer.record_model_capacity_errors(account)
         return classified
     if classified["failure_class"] == "rate_limit":
         await proxy._load_balancer.mark_rate_limit(account, error)

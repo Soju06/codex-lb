@@ -1776,12 +1776,14 @@ class LoadBalancer:
     async def record_error(self, account: Account) -> None:
         await self.record_errors(account, 1)
 
-    async def record_model_capacity_error(self, account: Account) -> None:
-        """Record a failed outcome without arming account-wide transient backoff."""
+    async def record_model_capacity_errors(self, account: Account, count: int = 1) -> None:
+        """Record failed outcomes without arming account-wide transient backoff."""
+        if count < 1:
+            return
         lock = await self._get_account_lock(account.id)
         async with lock:
             runtime = self._runtime.setdefault(account.id, RuntimeState())
-            record_outcome_locked(runtime, self._clock.time(), success=False)
+            record_outcome_locked(runtime, self._clock.time(), success=False, count=count)
 
     async def record_error_backoff(self, account: Account) -> None:
         """Record one error and immediately enter the bounded transient backoff."""

@@ -957,10 +957,19 @@ class _CompactMixin:
             ("input file", rewritten_file_account_id),
         )
         deferred_stream_health: list[tuple[Account, Any, str, int | None]] = []
-        deferred_http_500_health: list[tuple[Account, ProxyResponseError, int]] = []
+        deferred_http_500_health: list[tuple[Account, ProxyResponseError, int, bool]] = []
         deferred_proxy_health: list[tuple[Account, ProxyResponseError]] = []
         deferred_permanent_health: list[tuple[Account, str]] = []
         settlement_attempted = False
+
+        async def record_http_500_health(
+            account: Account, exc: ProxyResponseError, extra_errors: int, model_capacity: bool
+        ) -> None:
+            await proxy._handle_proxy_error(account, exc)
+            if model_capacity:
+                await proxy._load_balancer.record_model_capacity_errors(account, extra_errors)
+            else:
+                await proxy._load_balancer.record_errors(account, extra_errors)
 
         async def flush_deferred_health() -> None:
             stream_pending = list(deferred_stream_health)
@@ -986,10 +995,9 @@ class _CompactMixin:
                         request_id,
                         exc_info=True,
                     )
-            for failed_account, failed_exc, extra_error_count in http_500_pending:
+            for failed_account, failed_exc, extra_error_count, model_capacity in http_500_pending:
                 try:
-                    await proxy._handle_proxy_error(failed_account, failed_exc)
-                    await proxy._load_balancer.record_errors(failed_account, extra_error_count)
+                    await record_http_500_health(failed_account, failed_exc, extra_error_count, model_capacity)
                 except Exception:
                     logger.warning(
                         "Failed to flush deferred compact HTTP 500 health account_id=%s request_id=%s",
@@ -1964,12 +1972,11 @@ class _CompactMixin:
                                 phase="first_event",
                             )
                             keep_account_in_walk = keeps_account_in_the_walk(classified)
-                            extra_errors = 0 if keep_account_in_walk else transient_retries - 1
+                            health = (account, exc, transient_retries - 1, keep_account_in_walk)
                             if api_key is not None and api_key_reservation is not None:
-                                deferred_http_500_health.append((account, exc, extra_errors))
+                                deferred_http_500_health.append(health)
                             else:
-                                await proxy._handle_proxy_error(account, exc)
-                                await proxy._load_balancer.record_errors(account, extra_errors)
+                                await record_http_500_health(*health)
                             if not keep_account_in_walk:
                                 excluded_account_ids.add(account.id)
                             last_exc = exc

@@ -34,9 +34,9 @@ class ClassifiedFailure(TypedDict):
     # is the authority on the account's fate and this field agrees with it: it
     # stays true there even under a capacity message, because answering "keep
     # using this account" would hand selection an account health just took away.
-    # It is only on ``retryable_transient`` -- the class whose write is a
-    # recoverable error penalty -- that a capacity message suppresses exclusion,
-    # and an account-scoped usage-limit message outranks the capacity match even
-    # there. ``failure_class`` keeps answering the separate question of how the
-    # account's health is recorded, and account health must keep reading it.
+    # Only retryable transients can take the capacity carve-out. A capacity-only
+    # transient records failed outcomes without adding to the account-wide error
+    # streak or engaging burst or overload backoff. Ordinary transients keep
+    # their account health handling. An account usage-limit assertion takes
+    # precedence over the capacity match.
     excludes_account: bool

@@ -233,10 +233,9 @@ def keeps_account_in_the_walk(classified: ClassifiedFailure) -> bool:
     """True when a transport that has finished with this attempt must still leave the account selectable.
 
     The model-capacity carve-out, read off the classification instead of
-    re-matched from the message: on ``retryable_transient`` -- the one class
-    whose health write leaves the account usable -- a false exclusion answer can
-    only be the capacity one, so this needs no second opinion about what the
-    message said and cannot drift from it.
+    re-matched from the message: on ``retryable_transient``, a false exclusion
+    answer identifies the capacity-only case. Its outcome still contributes to
+    health telemetry without triggering account-wide backoff.
 
     Naming the class is what keeps the carve-out honest. Exclusion is also false
     for ``non_retryable``, where it means "the walk ends here" rather than "keep

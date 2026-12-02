@@ -620,8 +620,7 @@ class _StreamingRetryMixin:
                             **_retry_after_kwargs(retry_after_seconds),
                             **({"burst_cooldown_recorded": True} if burst_cooldown_recorded else {}),
                         )
-                        if retry_count > 1 and not keeps_account_in_the_walk(classified):
-                            await proxy._load_balancer.record_errors(account, retry_count - 1)
+                        await _record_remaining_transient_errors(account, classified, retry_count)
                     except Exception:
                         logger.warning(
                             "Failed to flush deferred keyed stream health account_id=%s request_id=%s",
@@ -652,6 +651,16 @@ class _StreamingRetryMixin:
                 )
                 return
             await flush_coro
+
+        async def _record_remaining_transient_errors(
+            account: Account, classified: ClassifiedFailure, retry_count: int
+        ) -> None:
+            if retry_count <= 1:
+                return
+            if keeps_account_in_the_walk(classified):
+                await proxy._load_balancer.record_model_capacity_errors(account, retry_count - 1)
+            else:
+                await proxy._load_balancer.record_errors(account, retry_count - 1)
 
         async def _settle_stream_usage_before_pending_penalty(
             current_settlement: _StreamSettlement,
@@ -757,8 +766,7 @@ class _StreamingRetryMixin:
                 http_status=http_status,
                 **_retry_after_kwargs(retry_after_seconds),
             )
-            if transient_retry_count > 1 and not keeps_account_in_the_walk(classified):
-                await proxy._load_balancer.record_errors(failed_account, transient_retry_count - 1)
+            await _record_remaining_transient_errors(failed_account, classified, transient_retry_count)
             return classified
 
         def _stream_owner_bound_to(account: Account) -> bool:

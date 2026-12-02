@@ -32,13 +32,14 @@ The proxy MUST classify a direct usage-limit assertion as `rate_limit` when the 
 
 ### Requirement: Model-capacity rejections do not exclude the account from the pool walk
 
-The proxy MUST exclude accounts on pre-visible quota and rate-limit failures. It MUST also exclude on retryable transient failures unless the message only describes requested-model capacity. An account usage-limit assertion MUST take precedence over a capacity message. Health writes and capacity replay waits MUST still apply when the account remains selectable.
+The proxy MUST exclude accounts on pre-visible quota and rate-limit failures. It MUST also exclude on retryable transient failures unless the message only describes requested-model capacity. An account usage-limit assertion MUST take precedence over a capacity message. Capacity replay waits MUST still apply when the account remains selectable.
 
 #### Scenario: Capacity on a walkable class does not rotate the pool
 
 - **GIVEN** a pool of several selectable accounts and a request that is not owner-bound
 - **WHEN** the selected account returns a `retryable_transient` rejection whose message says the selected model is at capacity
-- **THEN** the account is not excluded, and the pool is not walked for a condition no account can serve
+- **THEN** the account remains eligible for reselection
+- **AND** the health write counts the failed attempts, including batched retries, without changing the account-wide transient error streak or burst and overload cooldowns
 
 #### Scenario: A benching code excludes even under a capacity message
 

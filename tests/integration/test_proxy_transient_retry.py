@@ -1027,6 +1027,16 @@ async def test_stream_capacity_500_lets_the_walk_come_back_to_an_account(async_c
     assert [event for event in events if event.get("type") == "response.failed"] == []
     assert len([event for event in events if event.get("type") == "response.completed"]) == 1
 
+    from app.dependencies import get_proxy_service_for_app
+
+    balancer = get_proxy_service_for_app(async_client._transport.app)._load_balancer
+    recorded_failures = 0
+    for slug, email in zip(_STREAM_CAPACITY_500_ACCOUNTS, ("streamcapwalka", "streamcapwalkb"), strict=True):
+        runtime = balancer._runtime[generate_unique_account_id(slug, f"{email}@example.com")]
+        assert runtime.error_count == 0
+        recorded_failures += sum(failures for _, failures in (runtime.outcome_buckets or {}).values())
+    assert recorded_failures == 6
+
 
 @pytest.mark.asyncio
 async def test_stream_capacity_429_lets_the_walk_come_back_to_an_account(async_client, monkeypatch):
@@ -1868,6 +1878,14 @@ async def test_compact_capacity_500_keeps_the_only_account_in_the_walk(async_cli
     assert status_code == 200
     assert len(seen_account_ids) == 4
 
+    from app.dependencies import get_proxy_service_for_app
+
+    account_id = generate_unique_account_id("acc_compactcapwalk", "compactcapwalk@example.com")
+    balancer = get_proxy_service_for_app(async_client._transport.app)._load_balancer
+    runtime = balancer._runtime[account_id]
+    assert runtime.error_count == 0
+    assert sum(failures for _, failures in (runtime.outcome_buckets or {}).values()) == 3
+
 
 @pytest.mark.asyncio
 async def test_compact_ordinary_500_spends_the_account_it_walks(async_client, monkeypatch):
@@ -1913,7 +1931,7 @@ async def _run_compact_429_pool_walk(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [500, 503])
+@pytest.mark.parametrize("status", [429, 500, 503])
 @pytest.mark.parametrize("capacity", [False, True])
 async def test_compact_capacity_does_not_back_off_the_first_account(async_client, monkeypatch, status, capacity):
     from app.core.balancer import ERROR_BACKOFF_THRESHOLD
@@ -1926,6 +1944,7 @@ async def test_compact_capacity_does_not_back_off_the_first_account(async_client
     assert (await async_client.put("/api/settings", json={"routingStrategy": "sequential_drain"})).status_code == 200
     balancer = get_proxy_service_for_app(async_client._transport.app)._load_balancer
     seen: list[str | None] = []
+    health_before_success: list[tuple[int, float | None]] = []
     failed_attempts = 3 if status == 500 else 1
 
     async def fake_compact(payload, headers, access_token, account_id):
@@ -1937,6 +1956,10 @@ async def test_compact_capacity_does_not_back_off_the_first_account(async_client
         if len(seen) <= failed_attempts:
             body = _CAPACITY_500_BODY if capacity else _ORDINARY_500_BODY
             raise ProxyResponseError(status, body, failure_phase="status")
+        first_account = seen[0]
+        assert first_account is not None
+        runtime = balancer._runtime[account_ids[first_account]]
+        health_before_success.append((runtime.error_count, runtime.burst_backoff_until))
         return CompactResponsePayload.model_validate({"object": "response.compaction", "output": []})
 
     monkeypatch.setattr(proxy_module, "core_compact_responses", fake_compact)
@@ -1950,7 +1973,14 @@ async def test_compact_capacity_does_not_back_off_the_first_account(async_client
     assert first is not None and seen[:-1] == [first] * failed_attempts
     assert (final == first) is capacity
     outcomes = balancer._runtime[account_ids[first]].outcome_buckets
-    assert outcomes is not None and sum(failures for _, failures in outcomes.values()) > 0
+    assert outcomes is not None and sum(failures for _, failures in outcomes.values()) == failed_attempts
+    [(error_count, burst_backoff_until)] = health_before_success
+    if capacity:
+        assert error_count == ERROR_BACKOFF_THRESHOLD - 1
+        assert burst_backoff_until is None
+    else:
+        assert error_count == ERROR_BACKOFF_THRESHOLD - 1 + failed_attempts
+        assert (burst_backoff_until is not None) is (status == 429)
 
 
 @pytest.mark.asyncio

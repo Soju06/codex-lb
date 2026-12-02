@@ -13,6 +13,10 @@ CHAT_RETRY_HEADER = "x-codex-lb-pre-dispatch-retry"
 _CHAT_RETRY_VALUE = re.compile(
     r"[ \t]*v=1[ \t]*;[ \t]*retries=([0-5])[ \t]*;[ \t]*initial-backoff-ms=([0-9]{1,5})[ \t]*"
 )
+ZERO_EVENT_RETRY_HEADER = "x-codex-lb-zero-event-retry"
+_ZERO_EVENT_RETRY_VALUE = re.compile(
+    r"[ \t]*v=1[ \t]*;[ \t]*retries=([0-1])[ \t]*;[ \t]*initial-backoff-ms=([0-9]{1,5})[ \t]*"
+)
 
 type ChatDispatchState = Literal["not_dispatched", "unconfirmed", "accepted"]
 
@@ -52,6 +56,22 @@ def parse_chat_retry(values: Sequence[str]) -> ChatPreDispatchRetry:
     if match is None or int(match[2]) > 10_000:
         raise ValueError("Expected v=1; retries=0..5; initial-backoff-ms=0..10000")
     return ChatPreDispatchRetry(int(match[1]), int(match[2]))
+
+
+@dataclass(slots=True)
+class ChatZeroEventRetry:
+    max_retries: int
+    initial_backoff_ms: int
+
+    def delay(self, index: int) -> float:
+        return min(10_000, self.initial_backoff_ms * 2**index) / 1000
+
+
+def parse_chat_zero_event_retry(values: Sequence[str]) -> ChatZeroEventRetry | None:
+    match = _ZERO_EVENT_RETRY_VALUE.fullmatch(values[0]) if len(values) == 1 else None
+    if match is None or int(match[2]) > 10_000:
+        return None
+    return ChatZeroEventRetry(int(match[1]), int(match[2]))
 
 
 @dataclass(slots=True)

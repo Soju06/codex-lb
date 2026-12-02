@@ -72,6 +72,11 @@ services:
       - sh
       - -ceu
       - |
+        if [ -f /var/lib/postgresql/19/docker/PG_VERSION ]; then
+          echo >&2 "Detected a PostgreSQL 19 cluster at /var/lib/postgresql/19/docker."
+          echo >&2 "Refusing to start PostgreSQL 18. See docs/database.md#postgresql-19-compose-volume-recovery."
+          exit 1
+        fi
         if [ -f /var/lib/postgresql/PG_VERSION ]; then
           echo >&2 "Detected a pre-Postgres-18 data directory at /var/lib/postgresql."
           echo >&2 "Run: docker compose --profile postgres-upgrade run --rm postgres-upgrade"

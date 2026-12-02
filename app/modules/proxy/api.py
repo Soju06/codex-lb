@@ -1955,6 +1955,7 @@ async def v1_redeem_reset_credit(
     request: Request,
     payload: V1ResetCreditRedeemRequest,
     api_key: ApiKeyData = Security(validate_usage_api_key),
+    context: ProxyContext = Depends(get_proxy_context),
 ) -> V1ResetCreditRedeemResponse | JSONResponse:
     capability_transport_denial = await _required_capability_http_transport_denial(request, api_key)
     if capability_transport_denial is not None:
@@ -1997,7 +1998,7 @@ async def v1_redeem_reset_credit(
             )
             if credit is None:
                 raise HTTPException(status_code=409, detail="Requested reset credit is unavailable")
-            redeem_started_at = time.time()
+            redeem_started_at = clock_for(context.service).time()
             baseline = await capture_reset_credit_baseline(BackgroundUsageRepository(), account_id)
             try:
                 result = await consume_reset_credit(

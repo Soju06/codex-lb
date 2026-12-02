@@ -901,6 +901,7 @@ class UsageRepository:
                 # An older poll can still be in flight; preserve the newer exhaustion in history.
                 newer_exhaustion = (
                     previous_at is not None
+                    and recorded_at is not None
                     and recorded_at > previous_at
                     and any(window.used_percent >= 100 for window in windows)
                 )

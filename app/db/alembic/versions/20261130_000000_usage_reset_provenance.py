@@ -10,6 +10,9 @@ depends_on = None
 
 
 def upgrade() -> None:
+    inspector = sa.inspect(op.get_bind())
+    if any(column["name"] == "reset_at_is_absolute" for column in inspector.get_columns("usage_history")):
+        return
     op.add_column("usage_history", sa.Column("reset_at_is_absolute", sa.Boolean(), nullable=True))
 
 

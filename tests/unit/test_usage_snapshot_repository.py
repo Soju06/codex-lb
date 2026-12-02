@@ -79,6 +79,30 @@ def _account(account_id: str) -> Account:
 
 
 @pytest.mark.asyncio
+async def test_live_snapshot_without_observation_time_cannot_bypass_coalescing(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    account_id = "acc_snapshot"
+    previous_at = datetime(2026, 7, 22)
+    windows = [UsageWindowWrite(window="primary", used_percent=100.0)]
+    async with session_factory() as session:
+        session.add(_account(account_id))
+        await session.commit()
+
+        repo = UsageRepository(session)
+        await repo.add_account_snapshot(account_id, windows, recorded_at=previous_at)
+        resolved = await repo.settle_live_account_snapshot(
+            account_id=account_id,
+            chatgpt_account_id=None,
+            windows=windows,
+            coalesce_since=lambda _: previous_at,
+        )
+
+        assert resolved is None
+        assert await session.scalar(select(func.count()).select_from(UsageHistory)) == 1
+
+
+@pytest.mark.asyncio
 async def test_add_account_snapshot_commits_all_windows_once_with_one_timestamp(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

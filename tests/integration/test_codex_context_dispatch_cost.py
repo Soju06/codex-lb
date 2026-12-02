@@ -75,7 +75,9 @@ async def test_rotated_participant_uses_one_insert_without_rebinding(async_clien
 
 
 async def test_http_bridge_prewarm_carries_context_identity_before_send(async_client, monkeypatch):
-    from app.db.models import CodexContextSession
+    from sqlalchemy import select
+
+    from app.db.models import CodexContextParticipant, CodexContextSession
     from app.db.session import SessionLocal
     from app.modules.proxy.load_balancer import AccountSelection
     from tests.integration.test_http_responses_bridge import (
@@ -94,6 +96,7 @@ async def test_http_bridge_prewarm_carries_context_identity_before_send(async_cl
         async with SessionLocal() as session:
             binding = await session.get(CodexContextSession, SID)
             assert binding is not None and binding.api_key_id == key.id
+            assert await session.get(CodexContextParticipant, (SID, owner)) is None
         await original_send(text)
 
     async def refresh(_self, account, **_kwargs):
@@ -115,6 +118,8 @@ async def test_http_bridge_prewarm_carries_context_identity_before_send(async_cl
     assert response.status_code == 200 and "response.completed" in response.text
     assert len(upstream.sent_text) == 2
     assert json.loads(upstream.sent_text[0])["generate"] is False
+    async with SessionLocal() as session:
+        assert (await session.scalars(select(CodexContextParticipant.account_id))).all() == [owner]
 
 
 @pytest.mark.parametrize("cache_miss", ["restart", "eviction"])

@@ -149,6 +149,7 @@ from app.modules.api_keys.service import (
 from app.modules.api_keys.service import (
     ApiKeysService as ApiKeysService,
 )
+from app.modules.proxy._load_balancer.tunables import routing_strategy as _routing_strategy
 from app.modules.proxy._service.api_key_usage import (
     _API_KEY_RESERVATION_HEARTBEAT_SECONDS as _API_KEY_RESERVATION_HEARTBEAT_SECONDS,
 )
@@ -943,7 +944,7 @@ class ProxyService(
         self._repo_factory = repo_factory
         self._clock, self._scheduler = clock, scheduler
         self._encryptor = TokenEncryptor()
-        self._load_balancer = LoadBalancer(repo_factory, encryptor=self._encryptor, clock=clock)
+        self._load_balancer = LoadBalancer(repo_factory, encryptor=self._encryptor, clock=clock, scheduler=scheduler)
         self._capability_router = CapabilityRouter(repo_factory)
         self._live_websocket_connector = live_websocket_connector
         self._ring_membership = RingMembershipService(SessionLocal)
@@ -2327,27 +2328,6 @@ def _partial_output_proxy_error_event_block(
     )
     _apply_error_metadata(event["response"]["error"], error)
     return format_sse_event(event)
-
-
-def _routing_strategy(settings: DashboardSettings) -> RoutingStrategy:
-    value = getattr(settings, "routing_strategy", None) or "capacity_weighted"
-    if value == "weekly_first":
-        return "weekly_first"
-    if value == "single_account":
-        return "single_account"
-    if value == "sequential_drain":
-        return "sequential_drain"
-    if value == "reset_drain":
-        return "reset_drain"
-    if value == "round_robin":
-        return "round_robin"
-    if value == "usage_weighted":
-        return "usage_weighted"
-    if value == "relative_availability":
-        return "relative_availability"
-    if value == "fill_first":
-        return "fill_first"
-    return "capacity_weighted"
 
 
 def _relative_availability_power(settings: DashboardSettings) -> float:

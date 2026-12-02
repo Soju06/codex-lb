@@ -17,6 +17,7 @@ from app.db.session import SessionLocal
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.proxy import load_balancer as load_balancer_module
+from app.modules.proxy._load_balancer import quota_selection
 from app.modules.proxy.account_cache import AccountSelectionCache, get_account_selection_cache
 from app.modules.proxy.load_balancer import AccountConcurrencyCaps, LoadBalancer
 from app.modules.proxy.repo_bundle import ProxyRepositories
@@ -982,7 +983,7 @@ async def test_weekly_first_refreshes_missing_evidence_and_reselects(db_setup, m
                 await asyncio.gather(active, return_exceptions=True)
         assert [result.account.id if result.account else None for result in selections] == ["unknown", "unknown"]
     elif outcome == "timeout":
-        monkeypatch.setattr(load_balancer_module, "_WEEKLY_REFRESH_WAIT_SECONDS", 0.05)
+        monkeypatch.setattr(quota_selection, "_WEEKLY_REFRESH_WAIT_SECONDS", 0.05)
         try:
             result = await asyncio.wait_for(balancer.select_account(routing_strategy="weekly_first"), timeout=1)
             assert started.is_set()

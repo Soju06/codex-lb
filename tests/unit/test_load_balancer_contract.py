@@ -14,6 +14,7 @@ import app.modules.proxy.load_balancer as load_balancer_module
 from app.db.models import Account, AccountStatus, StickySession, StickySessionKind, UsageHistory
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
+from app.modules.proxy._load_balancer.quota_selection import weekly_quota
 from app.modules.proxy.account_cache import AccountSelectionCache
 from app.modules.proxy.load_balancer import AccountConcurrencyCaps, AccountSelection, LoadBalancer
 from app.modules.proxy.repo_bundle import ProxyRepositories
@@ -994,7 +995,7 @@ def test_weekly_quota_respects_short_window_capacity(plan: str, full: bool) -> N
         recorded_at=recorded_at, account_id="acct", window="secondary", window_minutes=10080, used_percent=20
     )
 
-    quota = load_balancer_module._weekly_quota(account, primary, weekly, now_epoch=1_000)
+    quota = weekly_quota(account, primary, weekly, now_epoch=1_000)
 
     assert quota.used == 20
     assert quota.short_window_full is full

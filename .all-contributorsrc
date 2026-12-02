@@ -1580,6 +1580,17 @@
       "contributions": [
         "code"
       ]
+    },
+    {
+      "login": "mikomiel",
+      "name": "Mikołaj Mielczarek",
+      "avatar_url": "https://avatars.githubusercontent.com/u/86711023?v=4",
+      "profile": "https://mikomiel.pl/",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
     }
   ],
   "contributorsPerLine": 7,

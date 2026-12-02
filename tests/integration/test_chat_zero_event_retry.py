@@ -506,11 +506,12 @@ async def test_lite_no_close_frame_retries_once(
             await peer.respond(Replacement())
             await ws.wait_closed()
 
-    async with serve(respond, "127.0.0.1", 0, process_request=record_handshake) as server:
-        _loopback_transport(monkeypatch, server.sockets[0].getsockname()[1])
-        response = await _post_chat(
-            async_client, "preserve-serial", stream=True, headers={**key_headers, **_ZERO_EVENT_HEADER}
-        )
+    with caplog.at_level("INFO", logger="app.modules.proxy.service"):
+        async with serve(respond, "127.0.0.1", 0, process_request=record_handshake) as server:
+            _loopback_transport(monkeypatch, server.sockets[0].getsockname()[1])
+            response = await _post_chat(
+                async_client, "preserve-serial", stream=True, headers={**key_headers, **_ZERO_EVENT_HEADER}
+            )
     assert len(account_headers) == 2 and account_headers[0] == account_headers[1]
     original_frame, replacement_frame = tracked_frames
     _assert_frame(original_frame, expect_lite=True)
@@ -519,6 +520,18 @@ async def test_lite_no_close_frame_retries_once(
     assert installation_stamps and not any(installation_stamps), installation_stamps
     failure_kind = "peer_1011" if peer_1011 else "no_close_frame"
     assert f"failure_kind={failure_kind}" in caplog.text
+    decision_rows = [record.message for record in caplog.records if "chat_bridge_zero_event_retry" in record.message]
+    assert len(decision_rows) == 2, decision_rows
+    retry_row, final_row = decision_rows
+    assert "request_id=" in retry_row and "attempt=1" in retry_row
+    assert f"failure_kind={failure_kind}" in retry_row
+    assert "close_origin=" in retry_row and "close_code=" in retry_row
+    assert "application_event_seen=False" in retry_row and "downstream_business_yielded=False" in retry_row
+    assert "outcome=retried" in retry_row
+    assert ("outcome=succeeded" in final_row) is replacement_succeeds
+    assert ("outcome=exhausted" in final_row) is not replacement_succeeds
+    assert ("stop_reason=None" in final_row) is replacement_succeeds
+    assert ("stop_reason=replacement_failed" in final_row) is not replacement_succeeds
     assert response.status_code == 200, response.text
     events = _chat_sse_objects(response)
     if replacement_succeeds:

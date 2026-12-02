@@ -4845,6 +4845,7 @@ class _HTTPBridgeStreamingMixin:
         clock = clock_for(self)
 
         replacement_outcome = "exhausted"
+        replacement_stop_reason = "replacement_failed"
         replacement_evidence = None
 
         async def deny_zero_event(reason: str) -> str:
@@ -4886,6 +4887,7 @@ class _HTTPBridgeStreamingMixin:
                                 event_type = _event_type_from_payload(None, parse_sse_data_json(event_block))
                                 if event_type == "response.completed":
                                     replacement_outcome = "succeeded"
+                                    replacement_stop_reason = None
                             yield event_block
                     if chat_recovery is not None and chat_recovery.zero_event_pending is not None:
                         yield await deny_zero_event("replacement_not_dispatched")
@@ -5011,6 +5013,7 @@ class _HTTPBridgeStreamingMixin:
                         attempt=2,
                         evidence=replacement_evidence,
                         outcome=replacement_outcome,
+                        stop_reason=replacement_stop_reason,
                     )
 
     async def _reset_http_bridge_session_after_local_terminal_error(

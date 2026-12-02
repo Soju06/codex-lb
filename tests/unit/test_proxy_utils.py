@@ -17678,14 +17678,8 @@ async def test_stream_with_retry_post_refresh_transient_exhaustion_fails_over(
             account_id == account_a.id for account_id in stream_account_ids[1:]
         ):
             raise proxy_service._TransientStreamError(
-                "invalid_request_error",
-                cast(
-                    UpstreamError,
-                    {
-                        "message": "Selected model is at capacity. Please try a different model.",
-                        "code": "invalid_request_error",
-                    },
-                ),
+                "server_error",
+                {"message": "Upstream temporarily unavailable"},
             )
         if (
             account.id == account_b.id
@@ -17698,14 +17692,8 @@ async def test_stream_with_retry_post_refresh_transient_exhaustion_fails_over(
             )
         if account.id == account_b.id and replacement_outcome == "second_transient_exhaustion":
             raise proxy_service._TransientStreamError(
-                "invalid_request_error",
-                cast(
-                    UpstreamError,
-                    {
-                        "message": "Selected model is at capacity. Please try a different model.",
-                        "code": "invalid_request_error",
-                    },
-                ),
+                "server_error",
+                {"message": "Upstream temporarily unavailable"},
             )
         if account.id == account_b.id and replacement_outcome == "visible_surface":
             yield 'data: {"type":"response.created","response":{"id":"resp_replacement_visible"}}\n\n'
@@ -17777,14 +17765,12 @@ async def test_stream_with_retry_post_refresh_transient_exhaustion_fails_over(
     if replacement_outcome == "second_transient_exhaustion":
         expected_exclusions.append({account_a.id, account_b.id})
     assert excluded_snapshots == expected_exclusions
-    transient_penalties = [
-        call for call in handle_stream_error.await_args_list if call.args[2] == "invalid_request_error"
-    ]
+    transient_penalties = [call for call in handle_stream_error.await_args_list if call.args[2] == "server_error"]
     expected_penalty_accounts = [account_a] if settlement_confirmed else []
     if settlement_confirmed and replacement_outcome == "second_transient_exhaustion":
         expected_penalty_accounts.append(account_b)
     assert [call.args[0] for call in transient_penalties] == expected_penalty_accounts
-    expected_health_codes = ["invalid_request_error"] * len(expected_penalty_accounts)
+    expected_health_codes = ["server_error"] * len(expected_penalty_accounts)
     if settlement_confirmed and replacement_outcome in ("surface", "visible_surface"):
         expected_health_codes.append("replacement_failed")
     ordered_terminal_effects = [entry for entry in settlement_order if entry != "health:invalid_api_key"]

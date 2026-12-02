@@ -22,6 +22,7 @@ from app.core.usage.models import RateLimitPayload, UsagePayload, UsageWindow
 from app.core.utils.time import utcnow
 from app.db.models import Account, AccountStatus, UsageHistory
 from app.db.session import SessionLocal
+from app.modules.proxy import api as proxy_api
 from app.modules.rate_limit_reset_credits import api as reset_credits_api
 from app.modules.rate_limit_reset_credits.store import get_rate_limit_reset_credits_store
 from app.modules.usage.background_repository import BackgroundUsageRepository
@@ -159,7 +160,9 @@ async def _patch_usage_fetch(
     monkeypatch.setattr("app.modules.usage.updater.fetch_usage", _fetch_usage)
 
 
-async def _patch_dashboard_redeem(monkeypatch: pytest.MonkeyPatch, *, code: str, windows_reset: int) -> None:
+async def _patch_dashboard_redeem(
+    monkeypatch: pytest.MonkeyPatch, *, code: str, windows_reset: int, api=reset_credits_api
+) -> None:
     async def _fetch_credits(*_args, **_kwargs):
         return ResetCreditsResponse(
             credits=[ResetCreditItem(id="credit-weekly", status="available", expires_at="2030-01-01T00:00:00Z")],
@@ -171,8 +174,8 @@ async def _patch_dashboard_redeem(monkeypatch: pytest.MonkeyPatch, *, code: str,
             {"code": code, "windows_reset": windows_reset, "credit": {"id": "credit-weekly", "status": "redeemed"}}
         )
 
-    monkeypatch.setattr(reset_credits_api, "fetch_reset_credits", _fetch_credits)
-    monkeypatch.setattr(reset_credits_api, "consume_reset_credit", _consume)
+    monkeypatch.setattr(api, "fetch_reset_credits", _fetch_credits)
+    monkeypatch.setattr(api, "consume_reset_credit", _consume)
 
 
 async def _prime_dashboard_credit(account_id: str) -> None:
@@ -205,6 +208,33 @@ async def test_confirmed_reset_credit_releases_weekly_primary_account(async_clie
         response = await async_client.post(f"/api/accounts/{account_id}/rate-limit-reset-credits/consume")
     assert response.status_code == 200, response.text
     await _assert_active(account_id)
+
+
+@pytest.mark.parametrize("windows_reset", [0, 1])
+@pytest.mark.asyncio
+async def test_v1_reset_credit_releases_only_confirmed_weekly_reset(async_client, monkeypatch, windows_reset) -> None:
+    account_id = await _blocked_account(async_client, f"release-v1-{windows_reset}")
+    await _patch_usage_fetch(monkeypatch)
+    await _patch_dashboard_redeem(monkeypatch, code="reset", windows_reset=windows_reset, api=proxy_api)
+    settings = await async_client.put(
+        "/api/settings",
+        json={"stickyThreadsEnabled": False, "preferEarlierResetAccounts": False, "apiKeyAuthEnabled": True},
+    )
+    assert settings.status_code == 200, settings.text
+    key = await async_client.post("/api/api-keys/", json={"name": "reset-credit-release"})
+    assert key.status_code == 200, key.text
+
+    response = await async_client.post(
+        "/v1/reset-credit",
+        headers={"Authorization": f"Bearer {key.json()['key']}"},
+        json={"account_id": account_id, "redeem_id": "credit-weekly"},
+    )
+
+    assert response.status_code == 200, response.text
+    if windows_reset:
+        await _assert_active(account_id)
+    else:
+        await _assert_rate_limited(account_id)
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,13 @@
 
 Only `code="reset"` with `windows_reset > 0` permits bypassing a `RATE_LIMITED` cooldown. `blocked_at`'s whole second MUST precede consume start. The newest committed pre-consume snapshot MUST bind `reset_at` within 5 s to one upstream absolute deadline. The same unambiguous duration MUST have a fresh absolute deadline changed by more than 5 s. The recovery snapshot MUST still be newest at release. Ordinary refresh, quota checks, and `QUOTA_EXCEEDED` recovery MUST stay unchanged.
 
+#### Scenario: API-key redemption releases only the confirmed block
+
+- **GIVEN** an eligible API-key account with a future weekly quota block and matching absolute baseline
+- **WHEN** `POST /v1/reset-credit` confirms a reset and the subsequent refresh proves the blocked window moved
+- **THEN** the account status becomes active and its persisted block markers are cleared
+- **AND** a response with zero reset windows leaves the block in place
+
 #### Scenario: Confirmed reset credit releases a rate-limited account with available weekly quota
 
 - **GIVEN** a `RATE_LIMITED` account whose persisted `reset_at` equals its weekly window's reset deadline, with a `blocked_at` marker

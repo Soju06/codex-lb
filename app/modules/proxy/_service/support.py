@@ -1052,6 +1052,8 @@ class _WebSocketRequestState:
     response_create_attempt_count: int = 0
     application_event_seen: bool = False
     zero_event_identity: ZeroEventRetryIdentity | None = None
+    zero_event_wire_text: str | None = None
+    is_zero_event_replacement: bool = False
     zero_event_pending_settlement: bool = False
     # Created by the request task, shared with the bridge reader/finalizer.
     zero_event_settlement: asyncio.Future[ZeroEventPendingSettlement] | None = None
@@ -1782,6 +1784,8 @@ def _websocket_request_replay_blocker(
     *,
     allow_clean_close_retry: bool = False,
 ) -> str | None:
+    if request_state.is_zero_event_replacement:
+        return "zero_event_replacement"
     if not request_state.request_text:
         return "missing_request_frame"
     if request_state.chat_lite_bridge_selected:

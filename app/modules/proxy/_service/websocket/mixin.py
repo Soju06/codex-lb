@@ -7040,7 +7040,7 @@ class _WebSocketMixin:
                 and request_state.transport == _REQUEST_TRANSPORT_HTTP
                 and request_state.event_queue is not None
                 and status == "error"
-                and effective_code in {"stream_incomplete", "upstream_keepalive_timeout"}
+                and effective_code == "stream_incomplete"
             ):
                 failure_kind = classify_zero_event_failure(
                     close_origin=request_state.zero_event_close_origin,

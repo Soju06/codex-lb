@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 from collections import deque
 from dataclasses import replace
@@ -122,6 +123,7 @@ async def test_buffered_reasoning_blocks_zero_event_retry(async_client, monkeypa
         "allow-with-sibling",
         "deny",
         "peer-1011",
+        "peer-1011-wrong-code",
         "cancelled",
         "cancelled-after-handoff",
         "expired",
@@ -228,10 +230,11 @@ async def test_zero_event_handoff_precedes_logical_settlement(async_client, app_
     first.zero_event_settlement = future
     error_code = "stream_incomplete"
     error_message = "Upstream websocket closed before response.completed: no close frame received or sent"
-    if decision == "peer-1011":
+    if decision in {"peer-1011", "peer-1011-wrong-code"}:
         first.zero_event_close_origin = "peer"
         first.zero_event_close_code = 1011
-        error_code = "upstream_keepalive_timeout"
+        if decision == "peer-1011-wrong-code":
+            error_code = "upstream_keepalive_timeout"
         error_message = "received 1011 (internal error) keepalive ping timeout"
     elif decision == "cancelled":
         future.cancel()
@@ -437,12 +440,30 @@ class _NoCloseAfterSendConnection:
         return WebsocketsUpstreamWebSocket(cast(ClientConnection, self))
 
 
-@pytest.mark.parametrize("replacement_succeeds", [True, False])
+@pytest.mark.parametrize(("replacement_succeeds", "peer_1011"), [(True, False), (False, False), (True, True)])
 async def test_lite_no_close_frame_retries_once(
-    async_client, app_instance, monkeypatch, replacement_succeeds, committed_chat_stream
+    async_client, app_instance, monkeypatch, replacement_succeeds, committed_chat_stream, peer_1011, caplog
 ):
     await _install_bridge(async_client, monkeypatch, [])
     key_id, key_headers = await _chat_key(async_client)
+    from app.modules.proxy._service.http_bridge import request_submit
+
+    service = get_proxy_service_for_app(app_instance)
+    prepare = service._prepare_http_bridge_request
+    select_frame = request_submit._maybe_select_chat_lite_bridge_frame
+    calls = []
+
+    def record_prepare(*args, **kwargs):
+        calls.append("prepare")
+        return prepare(*args, **kwargs)
+
+    def record_selection(*args, **kwargs):
+        calls.append("select")
+        return select_frame(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_prepare_http_bridge_request", record_prepare)
+    monkeypatch.setattr(request_submit, "_maybe_select_chat_lite_bridge_frame", record_selection)
+    caplog.set_level("INFO", logger="app.modules.proxy.service")
     peer = _LoopbackPeer(stall_handshakes=0)
     tracked_frames = []
     account_headers = []
@@ -459,7 +480,10 @@ async def test_lite_no_close_frame_retries_once(
             await asyncio.sleep(committed_chat_stream)
             # Abruptly end the real TCP connection without a close frame or
             # any application event. The production connector decodes it.
-            ws.transport.abort()
+            if peer_1011:
+                await ws.close(code=1011, reason="keepalive ping timeout")
+            else:
+                ws.transport.abort()
         else:
 
             async def messages():
@@ -484,6 +508,9 @@ async def test_lite_no_close_frame_retries_once(
     original_frame, replacement_frame = tracked_frames
     _assert_frame(original_frame, expect_lite=True)
     assert replacement_frame == original_frame
+    assert calls == ["prepare", "select"]
+    failure_kind = "peer_1011" if peer_1011 else "no_close_frame"
+    assert f"failure_kind={failure_kind}" in caplog.text
     assert response.status_code == 200, response.text
     events = _chat_sse_objects(response)
     if replacement_succeeds:
@@ -568,3 +595,54 @@ async def test_zero_event_cleans_up_when_replacement_stops(
         assert (await session.scalars(select(RequestLog.status).where(RequestLog.api_key_id == key_id))).all() == [
             "error"
         ]
+
+
+@pytest.mark.parametrize("case", ["unmatched-output", "replacement-auth"])
+async def test_zero_event_does_not_stack_replay(async_client, app_instance, monkeypatch, committed_chat_stream, case):
+    class EarlyEventConnection(_NoCloseAfterSendConnection):
+        delivered = False
+
+        async def recv(self) -> str:
+            await self.sent.wait()
+            if not self.delivered:
+                self.delivered = True
+                return json.dumps(
+                    {"type": "response.output_text.delta", "response_id": "resp_unmatched", "delta": "early"}
+                )
+            return await super().recv()
+
+    class AuthRejectedConnection(_NoCloseAfterSendConnection):
+        async def recv(self) -> str:
+            await self.sent.wait()
+            return json.dumps(
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "authentication_error",
+                        "code": "invalid_api_key",
+                        "message": "fixture auth rejected",
+                    },
+                }
+            )
+
+    first = (EarlyEventConnection if case == "unmatched-output" else _NoCloseAfterSendConnection)(committed_chat_stream)
+    replacement = AuthRejectedConnection(committed_chat_stream) if case == "replacement-auth" else None
+    spare = _FakeBridgeUpstreamWebSocket()
+    sockets = [first.upstream_socket()]
+    if replacement is not None:
+        sockets.append(replacement.upstream_socket())
+    connects = await _install_bridge(async_client, monkeypatch, [*sockets, spare])
+
+    async def keep_fixture_account(account, **kwargs):
+        return account
+
+    service = get_proxy_service_for_app(app_instance)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", keep_fixture_account)
+    response = await _post_chat(async_client, None, stream=True, headers=_ZERO_EVENT_HEADER)
+    assert response.status_code == 200, response.text
+    assert len(connects) == (1 if replacement is None else 2)
+    assert len(first.sent_text) == 1 and not spare.sent_text
+    _assert_frame(first.sent_text[0], expect_lite=False)
+    if replacement is not None:
+        assert len(replacement.sent_text) == 1
+    assert "error" in _chat_sse_objects(response)[-1]

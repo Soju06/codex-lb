@@ -509,9 +509,19 @@ async def _send_http_bridge_request_text_with_archive_id(
     zero_event_replacement: _ChatZeroEventReplacement | None = None,
     on_zero_event_dispatch: Callable[[], None] | None = None,
 ) -> None:
-    text_data = _text_with_operation_id(text_data, request_state.operation_id)
+    if request_state.is_zero_event_replacement and zero_event_replacement is None:
+        raise _ChatZeroEventIdentityMismatch()
     cache_identity = _bridge_thread_cache_identity(session)
-    text_data = _text_with_thread_cache_identity(text_data, cache_identity)
+    if zero_event_replacement is not None:
+        wire_text = zero_event_replacement.original.zero_event_wire_text
+        if wire_text is None:
+            raise _ChatZeroEventIdentityMismatch()
+        # The original owns the final bytes. A candidate contributes its
+        # current cache mode and account, never a second serialized frame.
+        text_data = wire_text
+    else:
+        text_data = _text_with_operation_id(text_data, request_state.operation_id)
+        text_data = _text_with_thread_cache_identity(text_data, cache_identity)
     # Operation metadata is added after the initial payload sizing pass. Check
     # the exact frame that will cross the websocket so the metadata cannot
     # push an otherwise-valid response.create over the upstream limit.
@@ -544,6 +554,8 @@ async def _send_http_bridge_request_text_with_archive_id(
                 separators=(",", ":"),
             ),
         )
+    if request_state.zero_event_retry_allowed:
+        request_state.zero_event_wire_text = text_data
     if zero_event_replacement is not None:
         if (
             request_state.operation_id is not None
@@ -2393,7 +2405,8 @@ class _HTTPBridgeRequestSubmitMixin:
                                 retry_after_seconds=suppressed_retry_after_seconds,
                             )
                     async with session.pending_lock:
-                        text_data = _maybe_select_chat_lite_bridge_frame(session, request_state, text_data)
+                        if zero_event_replacement is None:
+                            text_data = _maybe_select_chat_lite_bridge_frame(session, request_state, text_data)
                         session.pending_requests.append(request_state)
                         session.admission_waiter_count = max(0, session.admission_waiter_count - 1)
                         admission_waiter_registered = False
@@ -3947,9 +3960,13 @@ class _HTTPBridgeRequestSubmitMixin:
             key=session.key.affinity_key,
         )
         if send_request and (
-            request_state.chat_lite_bridge_selected
-            or (request_state.chat_recovery_enabled and request_state.response_create_attempt_count > 0
-                and request_state.precreated_replay_reason is None)
+            request_state.is_zero_event_replacement
+            or request_state.chat_lite_bridge_selected
+            or (
+                request_state.chat_recovery_enabled
+                and request_state.response_create_attempt_count > 0
+                and request_state.precreated_replay_reason is None
+            )
         ):
             return False
         retry_text_data = text_data
@@ -4511,7 +4528,7 @@ class _HTTPBridgeRequestSubmitMixin:
         error_message: str | None,
     ) -> Literal["not_replayable", "retried", "failed"]:
         clock = clock_for(self)
-        if request_state.chat_lite_bridge_selected:
+        if request_state.is_zero_event_replacement or request_state.chat_lite_bridge_selected:
             return "not_replayable"
         permanent_failure_code = _websocket_auth_failure_permanent_code(error_message)
         bound_to_current_account = request_state.replay_required_account_id == session.account.id

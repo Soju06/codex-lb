@@ -2876,6 +2876,14 @@ class _HTTPBridgeUpstreamEventsMixin:
             else:
                 release_create_gate = False
 
+            if matched_request_state is None and payload is not None:
+                # A decoded but unroutable event (e.g. output with an ID before
+                # response.created) may belong to an unconfirmed send. Do not
+                # deliver it speculatively, but veto zero-event replay.
+                for pending in session.pending_requests:
+                    if pending.zero_event_retry_allowed and pending.response_create_sent_at is not None:
+                        pending.application_event_seen = True
+
             _archive_http_bridge_upstream_text(session, original_text, matched_request_state)
             pending_request_count = len(session.pending_requests)
 
@@ -3698,6 +3706,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             auth_error_code is not None
             and not is_previous_response_not_found_event
             and status_request_state is not None
+            and not status_request_state.is_zero_event_replacement
         ):
             auth_retry_result = await self._retry_http_bridge_precreated_auth_request(
                 session,
@@ -4511,6 +4520,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                         kind=session.key.affinity_kind,
                         key=session.key.affinity_key,
                     )
+                    and not terminal_request_state.is_zero_event_replacement
                     and not session.account.security_work_authorized
                     and not has_other_pending_requests
                     and terminal_request_state.response_id is None

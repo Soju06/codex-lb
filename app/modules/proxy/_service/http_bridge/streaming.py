@@ -1702,7 +1702,43 @@ class _HTTPBridgeStreamingMixin:
                 if bridge_response_create_max_bytes is None
                 else {"response_create_max_bytes": bridge_response_create_max_bytes}
             )
-            if bridge_uses_responses_lite:
+            if zero_event_replacement is not None:
+                original = zero_event_replacement.original
+                text_data = original.request_text or ""
+                if not text_data or request_payload.previous_response_id or request_payload.conversation:
+                    raise _ChatZeroEventIdentityMismatch()
+                # Retain logical request metadata without copying any transport,
+                # queue, attempt, gate, heartbeat, or settlement ownership.
+                request_state = _WebSocketRequestState(
+                    request_id=original.request_id,
+                    model=original.model,
+                    service_tier=original.service_tier,
+                    reasoning_effort=original.reasoning_effort,
+                    api_key_reservation=None,
+                    started_at=original.started_at,
+                    request_log_id=original.request_log_id,
+                    archive_request_id=original.archive_request_id,
+                    requested_service_tier=original.requested_service_tier,
+                    awaiting_response_created=True,
+                    event_queue=asyncio.Queue(),
+                    transport=original.transport,
+                    enforce_openai_sdk_contract=original.enforce_openai_sdk_contract,
+                    api_key=original.api_key,
+                    request_usage_budget=original.request_usage_budget,
+                    session_id=original.session_id,
+                    input_item_count=original.input_item_count,
+                    input_full_fingerprint=original.input_full_fingerprint,
+                    request_kind=original.request_kind,
+                    request_text=text_data,
+                    useragent=original.useragent,
+                    useragent_group=original.useragent_group,
+                    conversation_id=original.conversation_id,
+                    client_ip=original.client_ip,
+                    disconnect_request_scope_id=original.disconnect_request_scope_id,
+                    chat_lite_bridge_selected=original.chat_lite_bridge_selected,
+                    is_zero_event_replacement=True,
+                )
+            elif bridge_uses_responses_lite:
                 request_state, text_data = self._prepare_http_bridge_request(
                     request_payload,
                     headers,
@@ -3787,7 +3823,8 @@ class _HTTPBridgeStreamingMixin:
         lite_variant = payload._codex_lb_chat_lite_variant
         request_state.chat_quota_tool_replay_fresh_bridge = fresh_tool_replay
         if (
-            lite_variant is not None
+            zero_event_replacement is None
+            and lite_variant is not None
             and not forwarded_request
             and not _http_bridge_requires_cluster_registration(settings)
             and (bridge_session_key.affinity_kind == "prompt_cache" or fresh_tool_replay)
@@ -4860,6 +4897,7 @@ class _HTTPBridgeStreamingMixin:
                     pending = chat_recovery.zero_event_pending
                     if (
                         pending.identity is None
+                        or pending.original.operation_id is not None
                         or pending.original.replay_count > 0
                         or pending.original.response_create_attempt_count != 1
                         or pending.original.application_event_seen

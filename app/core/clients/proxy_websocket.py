@@ -207,6 +207,7 @@ class UpstreamWebSocketMessage:
     event_type: str | None = None
     payload: dict[str, JsonValue] | None = None
     routing: NativeWebSocketRoutingMetadata | None = None
+    close_origin: str = "unknown"
 
 
 class UpstreamWebSocketTransportError(RuntimeError):
@@ -389,6 +390,7 @@ class WebsocketsUpstreamWebSocket:
         except ConnectionClosedOK as exc:
             return UpstreamWebSocketMessage(
                 kind="close",
+                close_origin=_close_origin_from_exception(exc),
                 close_code=_close_code_from_exception(exc),
                 close_reason=_close_reason_from_exception(exc),
             )
@@ -396,6 +398,7 @@ class WebsocketsUpstreamWebSocket:
             if self._preserve_close_semantics and exc.rcvd is not None:
                 return UpstreamWebSocketMessage(
                     kind="close",
+                    close_origin=_close_origin_from_exception(exc),
                     close_code=_close_code_from_exception(exc),
                     close_reason=_close_reason_from_exception(exc),
                 )
@@ -412,6 +415,7 @@ class WebsocketsUpstreamWebSocket:
             # it to stream_incomplete while live relays preserve received closes.
             return UpstreamWebSocketMessage(
                 kind="error",
+                close_origin=_close_origin_from_exception(exc),
                 close_code=_close_code_from_exception(exc),
                 error=(
                     "Upstream websocket closed without a complete handshake"
@@ -1362,6 +1366,20 @@ async def connect_live_websocket(
         policy=_LIVE_SIDEBAND_WEBSOCKET_POLICY,
         subprotocols=subprotocols,
     )
+
+
+def _close_origin_from_exception(exc: ConnectionClosedOK | ConnectionClosedError) -> str:
+    if exc.rcvd is None and exc.sent is None:
+        return "none"
+    if exc.rcvd is None:
+        return "local"
+    if exc.sent is None:
+        return "peer"
+    if exc.rcvd_then_sent is True:
+        return "peer"
+    if exc.rcvd_then_sent is False:
+        return "local"
+    return "unknown"
 
 
 def _close_code_from_exception(exc: ConnectionClosedOK | ConnectionClosedError) -> int | None:

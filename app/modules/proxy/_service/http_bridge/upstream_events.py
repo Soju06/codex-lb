@@ -2413,6 +2413,10 @@ class _HTTPBridgeUpstreamEventsMixin:
                             tuple(session.pending_requests)
                         )
                     )
+                async with session.pending_lock:
+                    for request_state in session.pending_requests:
+                        request_state.zero_event_close_origin = getattr(message, "close_origin", "unknown")
+                        request_state.zero_event_close_code = message.close_code
                 _archive_http_bridge_upstream_message(session, message, archive_request_state)
                 session.last_upstream_close_generation += 1
                 close_generation = session.last_upstream_close_generation
@@ -2872,6 +2876,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             pending_request_count = len(session.pending_requests)
 
             if matched_request_state is not None:
+                matched_request_state.application_event_seen = True
                 # The deferred reasoning prelude intentionally skips ordinary
                 # response-event accounting below, but it still proves that the
                 # physical response.create received an upstream response. Publish

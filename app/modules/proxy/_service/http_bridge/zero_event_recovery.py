@@ -16,6 +16,16 @@ class ZeroEventFailureKind(StrEnum):
     NO_CLOSE_FRAME = "no_close_frame"
 
 
+def classify_zero_event_failure(
+    *, close_origin: str, close_code: int | None, error_message: str
+) -> ZeroEventFailureKind | None:
+    if close_origin == "peer" and close_code == 1011 and "keepalive ping timeout" in error_message.lower():
+        return ZeroEventFailureKind.PEER_1011
+    if close_origin == "none" and close_code is None and "no close frame received or sent" in error_message.lower():
+        return ZeroEventFailureKind.NO_CLOSE_FRAME
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class ZeroEventAttemptEvidence:
     failure_kind: ZeroEventFailureKind

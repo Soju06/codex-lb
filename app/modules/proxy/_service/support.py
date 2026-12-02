@@ -56,6 +56,7 @@ from app.modules.proxy.work_admission import AdmissionLease
 
 if TYPE_CHECKING:
     from app.modules.proxy._service.http_bridge.chat_recovery import _ChatBridgeQuotaRejected
+    from app.modules.proxy._service.http_bridge.zero_event_recovery import ZeroEventRetryIdentity
 
 logger = logging.getLogger(__name__)
 
@@ -1046,6 +1047,12 @@ class _WebSocketRequestState:
     # not age a fresh send into the eventless owner deadline.
     response_create_sent_at: float | None = None
     response_create_attempt_count: int = 0
+    application_event_seen: bool = False
+    zero_event_identity: ZeroEventRetryIdentity | None = None
+    zero_event_pending_settlement: bool = False
+    zero_event_close_origin: str = "unknown"
+    zero_event_close_code: int | None = None
+    zero_event_retry_allowed: bool = False
     chat_dispatch: LocalChatDispatchEvidence | None = None
     chat_recovery_enabled: bool = False
     chat_quota_switch_allowed: bool = False

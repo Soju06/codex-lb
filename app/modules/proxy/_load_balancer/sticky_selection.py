@@ -331,6 +331,7 @@ class StickySelectionRequest(Generic[SelectionInputsT]):
     relative_availability_power: float
     relative_availability_top_k: int
     required_account_id: str | None
+    owner_restricted_selection: bool
     budget_threshold_pct: float
     secondary_budget_threshold_pct: float
     routing_costs_by_account_id: RoutingCostsByAccount | None
@@ -944,11 +945,7 @@ async def run_sticky_selection_path(
                         allow_usage_exhaustion_error=allow_usage_exhaustion_error,
                         usage_exhaustion_states=states,
                         sticky_refresh_skip_deadline=sticky_refresh_skip_deadline,
-                        # ``required_account_id`` narrowed ``states`` to the
-                        # resolved owner in ``_prepare_sticky_selection_states``
-                        # before this path ran, so the pool is one account by
-                        # construction exactly as in the ``hard_sticky`` branch.
-                        hard_owner_pool=required_account_id is not None,
+                        hard_owner_pool=request.owner_restricted_selection,
                         redact_sensitive_details=redact_sensitive_details,
                     )
                     result = sticky_outcome.selection

@@ -351,8 +351,12 @@ async def test_required_continuity_owner_miss_does_not_mark_healthy_pool_degrade
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("required_continuity_owner", [False, True], ids=["ownership-constraint", "continuity-owner"])
+@pytest.mark.parametrize("sticky", [False, True], ids=["unbound", "sticky"])
 async def test_required_continuity_owner_in_transient_backoff_is_still_admitted(
     selection_cache: AccountSelectionCache,
+    required_continuity_owner: bool,
+    sticky: bool,
 ) -> None:
     """The unbound path narrows to the owner, so its backoff must not kill the turn.
 
@@ -371,14 +375,81 @@ async def test_required_continuity_owner_in_transient_backoff_is_still_admitted(
     )
 
     selection = await balancer.select_account(
+        "contract-owner-with-soft-key" if sticky else None,
+        sticky_kind=StickySessionKind.PROMPT_CACHE if sticky else None,
         required_account_id=owner.id,
-        required_continuity_owner=True,
+        required_account_is_ownership_constraint=not required_continuity_owner,
+        required_continuity_owner=required_continuity_owner,
         lease_kind="stream",
     )
 
     assert selection.account is not None
     assert selection.account.id == owner.id
     assert selection.error_code is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sticky", [False, True], ids=["unbound", "soft-sticky"])
+@pytest.mark.parametrize("routing_strategy", ["usage_weighted", "single_account"])
+async def test_non_owner_account_restrictions_respect_transient_backoff(
+    selection_cache: AccountSelectionCache,
+    sticky: bool,
+    routing_strategy: load_balancer_module.RoutingStrategy,
+) -> None:
+    preferred = _account("contract-backed-off-preference")
+    alternate = _account("contract-healthy-alternate")
+    balancer, _, _, sticky_repo = _balancer([preferred, alternate], selection_cache)
+    if sticky:
+        sticky_repo.account_id = preferred.id
+    balancer._runtime[preferred.id] = load_balancer_module.RuntimeState(
+        error_count=5,
+        last_error_at=time.time() - 1.0,
+    )
+    sticky_key = "contract-soft-preference" if sticky else None
+    sticky_kind = StickySessionKind.PROMPT_CACHE if sticky else None
+
+    selected = await balancer.select_account(
+        sticky_key,
+        sticky_kind=sticky_kind,
+        required_account_id=preferred.id,
+        routing_strategy=routing_strategy,
+    )
+    assert selected.account is None
+
+    if routing_strategy == "usage_weighted":
+        fallback = await balancer.select_account(sticky_key, sticky_kind=sticky_kind, routing_strategy=routing_strategy)
+        assert fallback.account is not None and fallback.account.id == alternate.id
+
+
+@pytest.mark.asyncio
+async def test_unbound_sole_account_respects_transient_backoff(selection_cache: AccountSelectionCache) -> None:
+    account = _account("contract-only-backed-off-account")
+    balancer, _, _, _ = _balancer([account], selection_cache)
+    balancer._runtime[account.id] = load_balancer_module.RuntimeState(
+        error_count=5,
+        last_error_at=time.time() - 1.0,
+    )
+
+    selected = await balancer.select_account()
+    assert selected.account is None
+
+
+@pytest.mark.asyncio
+async def test_proven_sticky_owner_in_transient_backoff_is_still_admitted(
+    selection_cache: AccountSelectionCache,
+) -> None:
+    owner = _account("contract-backoff-sticky-owner")
+    alternate = _account("contract-backoff-sticky-alternate")
+    balancer, _, _, sticky_repo = _balancer([owner, alternate], selection_cache)
+    sticky_repo.account_id = owner.id
+    balancer._runtime[owner.id] = load_balancer_module.RuntimeState(
+        error_count=5,
+        last_error_at=time.time() - 1.0,
+    )
+
+    selected = await balancer.select_account("contract-hard-owner", sticky_kind=StickySessionKind.CODEX_SESSION)
+    assert selected.account is not None and selected.account.id == owner.id
+    assert sticky_repo.account_id == owner.id
 
 
 @pytest.mark.asyncio

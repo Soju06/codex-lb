@@ -1146,6 +1146,7 @@ async def test_accounts_list_missing_primary_row_is_not_optimistic(async_client,
 
 @pytest.mark.asyncio
 async def test_accounts_list_ignores_stale_monthly_quota_after_upgrade(async_client, db_setup):
+    now = utcnow()
     async with SessionLocal() as session:
         accounts_repo = AccountsRepository(session)
         usage_repo = UsageRepository(session)
@@ -1158,18 +1159,21 @@ async def test_accounts_list_ignores_stale_monthly_quota_after_upgrade(async_cli
             100.0,
             window="monthly",
             window_minutes=43200,
+            recorded_at=now - timedelta(minutes=2),
         )
         await usage_repo.add_entry(
             "acc_upgraded_monthly",
             10.0,
             window="primary",
             window_minutes=300,
+            recorded_at=now,
         )
         await usage_repo.add_entry(
             "acc_upgraded_monthly",
             20.0,
             window="secondary",
             window_minutes=10080,
+            recorded_at=now,
         )
 
     response = await async_client.get("/api/accounts")

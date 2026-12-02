@@ -59,6 +59,7 @@ from app.core.resilience.circuit_breaker import are_all_account_circuit_breakers
 from app.core.resilience.degradation import get_status as get_degradation_status
 from app.core.resilience.degradation import set_degraded, set_normal
 from app.core.resilience.toggles import resolve_resilience_toggles
+from app.core.usage import select_long_window_entry as _select_long_window_entry
 from app.core.usage.quota import apply_usage_quota
 from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
 from app.core.utils.time import to_utc_naive, utcnow
@@ -167,7 +168,6 @@ from app.modules.proxy.fair_share import (
     effective_stream_pool_capacity,
     evaluate_stream_fair_share,
 )
-from app.modules.proxy.helpers import select_long_window_entry as _select_long_window_entry
 from app.modules.proxy.repo_bundle import ProxyRepoFactory, ProxyRepositories
 from app.modules.quota_planner.logic import PlannerSettings
 from app.modules.usage.additional_quota_keys import (
@@ -1858,7 +1858,9 @@ class LoadBalancer:
                 account=account,
                 monthly_entry=monthly_entry,
                 secondary_entry=secondary_entry,
+                primary_entry=primary_entry,
             )
+            primary_entry = usage_core.current_primary_usage(primary_entry, effective_secondary_entry)
             # Repository teardown rolls back reads and expires ORM rows. Keep
             # loaded snapshots for normalization after the session has closed.
             account = _clone_account(account)
@@ -2129,6 +2131,7 @@ def _build_states(
                 account=account,
                 monthly_entry=latest_monthly.get(account.id),
                 secondary_entry=secondary_entry,
+                primary_entry=latest_primary.get(account.id),
             )
         state = _state_from_account(
             account=account,
@@ -2278,6 +2281,7 @@ def _state_from_account(
     now = REAL_CLOCK.time() if now is None else now
     tunables = routing_tunables or effective_routing_tunables()
     routing_policy = _normalize_account_routing_policy(getattr(account, "routing_policy", None))
+    primary_entry = usage_core.current_primary_usage(primary_entry, secondary_entry)
     normalized_usage = _normalize_usage_inputs(
         account=account,
         primary_entry=primary_entry,
@@ -2744,6 +2748,7 @@ def background_recovery_state_from_account(
     ``soft_drain_enabled`` are the caller's dashboard-snapshot values (health tier follows the dashboard).
     """
 
+    primary_entry = usage_core.current_primary_usage(primary_entry, secondary_entry)
     runtime = RuntimeState()
     blocked_at = float(account.blocked_at) if account.blocked_at is not None else None
     now = REAL_CLOCK.time()

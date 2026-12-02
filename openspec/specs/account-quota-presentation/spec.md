@@ -74,7 +74,8 @@ unchanged.
 - **THEN** the quota surface displays the fresh percentage without animation
 
 ### Requirement: Observed monthly quota is independent of plan capacity
-The system SHALL normalize a lone primary quota of 40320 through 46080 minutes inclusive as monthly, whether its secondary window is absent or a zero-duration placeholder. Poll and live ingestion SHALL apply the same classification. Account summaries SHALL retain observed monthly duration and remaining percentage regardless of plan credit capacity, and SHALL leave unknown credit estimates null. A newer valid short or weekly quota sample SHALL supersede an older monthly sample for a plan without monthly credit capacity.
+
+Poll and live ingestion MUST classify a lone 40320–46080 minute primary quota as monthly. Account summaries MUST show the observed duration and remaining percentage and leave unknown capacity null. Routing, recovery and presentation MUST use current observed monthly evidence independent of credit capacity.
 
 #### Scenario: Team monthly observation
 - **WHEN** a Team account reports a lone primary quota of 43200 or 43800 minutes with 96 percent used
@@ -86,8 +87,16 @@ The system SHALL normalize a lone primary quota of 40320 through 46080 minutes i
 - **THEN** it is normalized to monthly only
 
 #### Scenario: Paid plan upgrade
-- **WHEN** a plan without monthly credit capacity has short or weekly quota observed after its monthly quota
-- **THEN** the summary uses the newer short or weekly quota and omits the stale monthly quota
+- **WHEN** a paid account has a valid non-monthly sample more than the same-fetch margin after its monthly sample
+- **THEN** account presentation, routing and recovery use the newer quota and omit the stale monthly quota
+
+#### Scenario: Exhausted current monthly observation
+- **WHEN** a paid account's current monthly observation remains exhausted
+- **THEN** background recovery does not mark the account active based only on a primary sample
+
+#### Scenario: Legacy primary slot replaced by monthly
+- **WHEN** a monthly observation supersedes an older monthly-band primary row
+- **THEN** the older primary row no longer contributes to routing pressure
 
 #### Scenario: Ordinary and out-of-band windows
 - **WHEN** primary duration is 300, 10080, 40319 or 46081 minutes, or a positive-duration secondary exists

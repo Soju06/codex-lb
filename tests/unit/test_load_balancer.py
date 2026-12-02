@@ -2840,6 +2840,38 @@ def test_state_from_account_ignores_stale_monthly_usage_after_upgrade(monkeypatc
     assert state.capacity_credits == usage_core.capacity_for_plan("plus", "secondary")
 
 
+def test_state_from_account_ignores_stale_monthly_after_newer_primary_only(monkeypatch):
+    now = 1_700_000_000.0
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+    account = _make_test_account(status=AccountStatus.ACTIVE, plan_type="plus")
+    primary = _make_test_usage(
+        window="primary",
+        used_percent=5.0,
+        reset_at=int(now + 3600),
+        recorded_at=_epoch_to_naive_utc(now - 10),
+        window_minutes=300,
+    )
+    monthly = _make_test_usage(
+        window="monthly",
+        used_percent=100.0,
+        reset_at=int(now + 24 * 3600),
+        recorded_at=_epoch_to_naive_utc(now - 120),
+        window_minutes=43800,
+    )
+    states, _ = _build_states(
+        accounts=[account],
+        latest_primary={account.id: primary},
+        latest_secondary={},
+        latest_monthly={account.id: monthly},
+        runtime={},
+        now=now,
+    )
+
+    assert states[0].status == AccountStatus.ACTIVE
+    assert states[0].secondary_used_percent is None
+
+
 def test_state_from_account_keeps_observed_monthly_exhaustion_without_monthly_capacity(monkeypatch):
     now = 1_700_000_000.0
     monthly_reset = int(now + 30 * 24 * 3600)
@@ -2879,6 +2911,36 @@ def test_state_from_account_keeps_observed_monthly_exhaustion_without_monthly_ca
     # losing it and remaining selectable.
     assert state.secondary_used_percent == 100.0
     assert state.secondary_reset_at == monthly_reset
+
+
+def test_state_from_account_ignores_legacy_primary_once_replaced_by_observed_monthly():
+    now = 1_700_000_000.0
+    account = _make_test_account(status=AccountStatus.ACTIVE, plan_type="team")
+    legacy_primary = _make_test_usage(
+        window="primary",
+        used_percent=100.0,
+        reset_at=int(now + 24 * 3600),
+        recorded_at=_epoch_to_naive_utc(now - 120),
+        window_minutes=43800,
+    )
+    monthly = _make_test_usage(
+        window="monthly",
+        used_percent=5.0,
+        reset_at=int(now + 30 * 24 * 3600),
+        recorded_at=_epoch_to_naive_utc(now - 10),
+        window_minutes=43800,
+    )
+    state = _state_from_account(
+        account=account,
+        primary_entry=legacy_primary,
+        secondary_entry=monthly,
+        runtime=RuntimeState(),
+        now=now,
+    )
+
+    assert state.status == AccountStatus.ACTIVE
+    assert state.used_percent is None
+    assert state.secondary_used_percent == 5.0
 
 
 def test_state_from_account_ignores_zero_capacity_monthly_primary_window(monkeypatch):

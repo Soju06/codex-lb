@@ -125,11 +125,13 @@ def _account_to_summary(
 
     if (
         monthly_usage is not None
-        and usage_core.capacity_for_plan(plan_type, "monthly") is None
-        and any(
-            row is not None and row.window_minutes and row.recorded_at > monthly_usage.recorded_at
-            for row in (primary_usage, secondary_usage)
+        and usage_core.select_long_window_entry(
+            account=account,
+            monthly_entry=monthly_usage,
+            secondary_entry=secondary_usage,
+            primary_entry=primary_usage,
         )
+        is not monthly_usage
     ):
         monthly_usage = None
     usage_refreshed_at = _latest_usage_recorded_at(primary_usage, secondary_usage, monthly_usage)

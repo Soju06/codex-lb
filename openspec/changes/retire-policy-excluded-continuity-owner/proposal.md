@@ -18,7 +18,8 @@ which is exactly the case the request-path retirement exists for.
 ## What Changes
 
 - **Widen the entry gate, not the decision.** `retire_unavailable_continuity_owner` also accepts
-  a `continuity_owner_policy_conflict` failure. Everything after the gate is unchanged: one
+  a `continuity_owner_policy_conflict` failure. Retirement requires a verified, account-neutral full resend carrying prior context. A delta
+  retains its original error and owner binding. The remaining conditions are one
   attempt per request, a proxy-injected anchor only, no file pin, and a durable lookup naming the
   account being retired.
 - **The repository still decides.** `retire_continuity_owner_if_unavailable` writes only when the

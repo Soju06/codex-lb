@@ -8830,18 +8830,13 @@ async def test_v1_responses_http_bridge_resumes_a_thread_whose_owner_was_retired
 
 
 @pytest.mark.asyncio
-async def test_v1_responses_http_bridge_rebinds_immediately_when_the_owner_cannot_return(
+async def test_v1_responses_http_bridge_preserves_context_when_the_owner_cannot_return(
     async_client,
     app_instance,
     monkeypatch,
     caplog,
 ):
-    """#1707 without the wait: the first resume after the owner dies must serve.
-
-    The scheduled sweep frees a dormant thread six hours after its last turn.
-    That is too late for the turn a user is actually waiting on, so the connect
-    failure retires the owner in place and rebinds within the same request.
-    """
+    """A delta needs its owner; a full resend can run on its replacement."""
     _install_bridge_settings(monkeypatch, enabled=True)
     owner_account_id = await _import_account(
         async_client,
@@ -8898,7 +8893,7 @@ async def test_v1_responses_http_bridge_rebinds_immediately_when_the_owner_canno
             json={
                 "model": "gpt-5.1",
                 "instructions": "Return exactly OK.",
-                "input": "hello",
+                "input": [{"role": "user", "content": "hello"}],
                 "prompt_cache_key": "http-bridge-instant-retire",
             },
         ),
@@ -8947,20 +8942,34 @@ async def test_v1_responses_http_bridge_rebinds_immediately_when_the_owner_canno
         timeout=_TEST_SYNC_TIMEOUT_SECONDS,
     )
 
-    assert second.status_code == 200
-    assert served_account_ids[-1] == healthy_account.id
-    retired = [record.getMessage() for record in caplog.records if "owner_retired_on_request" in record.getMessage()]
-    assert len(retired) == 1
-    assert "outcome=rebind_without_anchor" in retired[0]
+    assert second.status_code == 502
+    assert second.json()["error"]["code"] == "previous_response_owner_unavailable"
+    assert served_account_ids == [owner_account.id]
+    assert len(upstream.sent_text) == 1
+    assert not any("owner_retired_on_request" in record.getMessage() for record in caplog.records)
 
-    async with SessionLocal() as session:
-        rows = list((await session.execute(select(HttpBridgeSessionRecord))).scalars().all())
-    # The rebind claimed the row for the replacement, and that claim clears the
-    # marker the retirement wrote — retirement is a step, not a resting state.
-    assert [row.account_id for row in rows if row.account_id == owner_account.id] == []
-    assert any(row.account_id == healthy_account.id for row in rows)
-    assert all(row.continuity_abandoned_at is None for row in rows)
-    assert all(row.continuity_abandonment_scope is None for row in rows)
+    # Retrying with the conversation included lets the replacement continue.
+    history = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "OK"}]},
+        {"role": "user", "content": "continue"},
+    ]
+    retry = await async_client.post(
+        "/backend-api/codex/responses",
+        headers=thread_headers,
+        json={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": history,
+            "prompt_cache_key": "http-bridge-instant-retire",
+        },
+    )
+    assert retry.status_code == 200
+    replay = json.loads(upstream.sent_text[-1])
+    assert "previous_response_id" not in replay
+    assert replay["input"] == history
+    assert served_account_ids[-1] == healthy_account.id
+    assert any("owner_unavailable_fresh_resend" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -9033,7 +9042,7 @@ async def test_v1_responses_http_bridge_rebinds_when_a_policy_excluded_owner_can
             json={
                 "model": "gpt-5.1",
                 "instructions": "Return exactly OK.",
-                "input": "hello",
+                "input": [{"role": "user", "content": "hello"}],
                 "prompt_cache_key": "http-bridge-policy-return",
             },
         ),
@@ -9086,7 +9095,32 @@ async def test_v1_responses_http_bridge_rebinds_when_a_policy_excluded_owner_can
         timeout=_TEST_SYNC_TIMEOUT_SECONDS,
     )
 
-    assert second.status_code == 200
+    assert second.status_code == 503
+    assert second.json()["error"]["code"] == "continuity_owner_policy_conflict"
+    assert served_account_ids == [owner_account.id]
+    assert len(upstream.sent_text) == 1
+    assert not any("owner_retired_on_request" in record.getMessage() for record in caplog.records)
+
+    # Retrying with the conversation included lets the replacement continue.
+    history = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "OK"}]},
+        {"role": "user", "content": "continue"},
+    ]
+    retry = await async_client.post(
+        "/backend-api/codex/responses",
+        headers=thread_headers,
+        json={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": history,
+            "prompt_cache_key": "http-bridge-policy-return",
+        },
+    )
+    assert retry.status_code == 200
+    replay = json.loads(upstream.sent_text[-1])
+    assert "previous_response_id" not in replay
+    assert replay["input"] == history
     assert served_account_ids[-1] == healthy_account.id
     retired = [record.getMessage() for record in caplog.records if "owner_retired_on_request" in record.getMessage()]
     assert len(retired) == 1

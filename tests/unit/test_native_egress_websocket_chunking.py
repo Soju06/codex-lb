@@ -100,7 +100,7 @@ async def test_small_message_keeps_the_single_event_shape() -> None:
 @pytest.mark.asyncio
 async def test_invalid_more_flag_is_a_protocol_error() -> None:
     websocket = _make_websocket([{"type": "websocket_text", "request_id": "r", "text": "x", "more": "yes"}])
-    with pytest.raises(NativeEgressProtocolError, match="text event is invalid"):
+    with pytest.raises(NativeEgressProtocolError, match="data event is invalid"):
         await websocket.receive()
 
 
@@ -129,8 +129,7 @@ async def test_invalid_more_flag_is_a_protocol_error() -> None:
     ],
 )
 async def test_interrupted_chunk_sequence_fails_closed(interrupting: dict[str, object]) -> None:
-    # One message's chunks arrive back to back; any other event with
-    # fragments pending is a protocol violation and must fail the stream
+    # A non-acknowledgment event with fragments pending is a protocol violation and must fail the stream
     # instead of silently truncating the message.
     events: list[dict[str, object] | BaseException] = [_chunk("part-", True), interrupting]
     websocket = _make_websocket(events)

@@ -3,7 +3,8 @@
 ### Requirement: The dashboard supports expanded and compact account views
 
 The Accounts section SHALL offer a compact view and a full-screen view.
-The compact list SHALL sort the entire list before arranging it into columns.
+When a compact column is selected for sorting, the compact list SHALL sort all
+accounts before arranging them into columns.
 Existing list headers SHALL continue to alternate between ascending and
 descending order.
 
@@ -12,6 +13,13 @@ descending order.
 - **GIVEN** an Accounts dashboard listing accounts in two compact columns
 - **WHEN** the operator sorts by account name
 - **THEN** the ordered accounts are partitioned into columns after sorting
+
+#### Scenario: List-only sort is inactive in Compact
+
+- **GIVEN** the standard list is sorted by a column unavailable in Compact
+- **WHEN** the operator switches to Compact
+- **THEN** Compact shows the source order without an active sort indicator
+- **AND** returning to the standard list without choosing a Compact sort restores the previous list sort
 
 #### Scenario: Full-screen scrolling stays within Accounts
 

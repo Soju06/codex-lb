@@ -8,4 +8,6 @@ more space to read the routing and usage columns.
 ## What changes
 
 The dashboard adds a compact view and an optional full-screen Accounts view.
-Existing account actions and sort behavior remain available.
+The standard list keeps its account actions and ascending/descending sorting.
+Compact sorts by its own columns and leaves a selected list-only sort inactive
+until the operator returns to the standard list.

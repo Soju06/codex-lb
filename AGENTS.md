@@ -18,7 +18,7 @@ When a step fails, compare the candidate, failure and operating conditions befor
 
 The contributor may be using CodexLB to run this agent. Use isolated test state and retain ownership of the processes you start. Identify exact process or container IDs before stopping anything. Do not restart, redeploy or mutate a running instance you did not start.
 
-For tests, set `CODEX_LB_TEST_DATABASE_URL`; `tests/conftest.py` derives `CODEX_LB_DATABASE_URL` from it. Point it only at a throwaway database: the PostgreSQL integration suites `DROP SCHEMA public CASCADE` and recreate it in setup and teardown. Set `CODEX_LB_DATABASE_URL` explicitly for ad-hoc scripts that import `app.db.session` outside pytest, which otherwise bind the operator's real store. Verify foreground, background and fixture engines before any reset. Rehearse migrations against a consistent snapshot or restored backup, preserving the original data and keys. Keep secrets and request contents out of logs and published evidence.
+For tests, set `CODEX_LB_TEST_DATABASE_URL`; `tests/conftest.py` derives `CODEX_LB_DATABASE_URL` from it. Point it only at a throwaway database: PostgreSQL migration tests run `DROP SCHEMA public CASCADE` and recreate the schema. The affinity identity migration fixture does this in both setup and teardown. Set `CODEX_LB_DATABASE_URL` explicitly for ad-hoc scripts that import `app.db.session` outside pytest, which otherwise bind the operator's real store. Verify foreground, background and fixture engines before any reset. Rehearse migrations against a consistent snapshot or restored backup, preserving the original data and keys. Keep secrets and request contents out of logs and published evidence.
 
 ## Code Conventions
 
@@ -41,7 +41,7 @@ Code/tests alone are not enough when OpenSpec is required.
 4. Sync stable requirements and context to the capability. Run strict change and canonical-spec validation before readiness.
 5. Verify the completed change before archiving it under `openspec/changes/archive/`.
 
-Use the installed `openspec-*` skills for the corresponding workflow step. The `/opsx:new`, `/opsx:continue`, `/opsx:ff`, `/opsx:apply`, `/opsx:verify`, `/opsx:sync` and `/opsx:archive` commands expose those steps.
+For the required OpenSpec workflow, use the checked-in command definitions under `.agents/commands/opsx/`. The `/opsx:new`, `/opsx:continue`, `/opsx:ff`, `/opsx:apply`, `/opsx:verify`, `/opsx:sync` and `/opsx:archive` commands expose those steps.
 
 User-facing feature documentation belongs in `docs/` and links to its owning OpenSpec capability. Keep one durable explanation per decision; update or remove stale guidance when the decision changes. Add feature docs through OpenSpec and `docs/`, never a new README feature section. Leave `CHANGELOG.md` to the release process.
 

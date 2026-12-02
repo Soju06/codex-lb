@@ -981,9 +981,11 @@ async def test_concurrent_first_native_history_calls_dispatch_only_to_claimed_ow
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("older_replica_tombstone", [False, True])
 async def test_native_history_notes_seed_from_process_session_owner_and_fail_closed_when_it_is_unavailable(
     async_client,
     monkeypatch,
+    older_replica_tombstone: bool,
 ) -> None:
     from datetime import datetime, timedelta, timezone
 
@@ -1103,6 +1105,19 @@ async def test_native_history_notes_seed_from_process_session_owner_and_fail_clo
         control = await repo.get_entry("retirable-history-test-control", kind=StickySessionKind.CODEX_SESSION)
         assert control is not None and control.continuity_abandoned_at is not None
 
+        if older_replica_tombstone:
+            from sqlalchemy import update
+
+            await session.execute(
+                update(StickySession)
+                .where(
+                    StickySession.key == _history_session_selection_key(session_id),
+                    StickySession.kind == StickySessionKind.CODEX_SESSION,
+                )
+                .values(continuity_abandoned_at=control.continuity_abandoned_at)
+            )
+            await session.commit()
+
     # Native notes are account-local: a paused hard owner is refused without
     # changing the owner or selecting another account. Keep the normal request
     # budget so an artificial deadline cannot mask the selector's refusal.
@@ -1114,7 +1129,15 @@ async def test_native_history_notes_seed_from_process_session_owner_and_fail_clo
     assert paused_notes.status_code == 503, paused_notes.text
     assert paused_notes.json()["error"]["code"] == "hard_affinity_saturated"
     assert notes_accounts == [owner_upstream_id]
-    assert await history_owner() == owner_id
+    if older_replica_tombstone:
+        async with SessionLocal() as session:
+            tombstone = await StickySessionsRepository(session).get_entry(
+                _history_session_selection_key(session_id), kind=StickySessionKind.CODEX_SESSION
+            )
+        assert tombstone is not None and tombstone.continuity_abandoned_at is not None
+        assert tombstone.account_id == owner_id
+    else:
+        assert await history_owner() == owner_id
 
 
 @pytest.mark.asyncio

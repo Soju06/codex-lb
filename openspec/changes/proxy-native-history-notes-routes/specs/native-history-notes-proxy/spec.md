@@ -55,6 +55,7 @@ Responses for the same ID and persist a separate `history_session` row.
 - **WHEN** one call claims the history owner before dispatch
 - **THEN** the other call MUST NOT overwrite the claim or dispatch to a different account
 - **AND** the other call may dispatch only if selection admits the winning account within its scope
+- **AND** a losing candidate MUST release any provisional recovery probe without consuming its quiet interval
 - **AND** no call retries upstream on another account
 
 #### Scenario: History owner is unavailable

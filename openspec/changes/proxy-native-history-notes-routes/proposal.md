@@ -66,3 +66,12 @@ session must keep reaching that account and must not be retried elsewhere.
   ownership soft is deliberate: it preserves quota rotation and overload
   rebinding for every session, and only the account-local history/notes calls
   fail loudly when their owner is unavailable.
+
+## Mixed-version rollout
+
+Upgrade every replica that runs stale-session cleanup before enabling these
+routes for clients. A replica without the history-key exclusion can first
+tombstone an owner and later remove that tombstone. While the tombstone
+exists, an updated replica rejects the call and preserves the stored owner.
+After deletion, the existing schema cannot distinguish a retired owner from
+a session with no prior native history requests.

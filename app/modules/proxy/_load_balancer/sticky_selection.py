@@ -1215,6 +1215,29 @@ async def run_sticky_selection_path(
             and not sticky_continuity_abandoned
             and selected_snapshot is not None
         )
+        if claim_history_owner:
+            assert selected_snapshot is not None and sticky_key is not None and sticky_kind is not None
+            try:
+                async with owner._repo_factory() as repos:
+                    claimed_owner = await repos.sticky_sessions.insert_if_absent(
+                        sticky_key, selected_snapshot.id, sticky_kind
+                    )
+            except BaseException:
+                await owner.release_account_lease(selected_lease)
+                async with owner._runtime_lock:
+                    owner._release_due_probe_reservation_locked(probe_reservation)
+                raise
+            if claimed_owner != selected_snapshot.id:
+                # Losing the durable claim cancels the provisional probe.
+                # Selection must admit the durable owner before sending.
+                await owner.release_account_lease(selected_lease)
+                async with owner._runtime_lock:
+                    owner._release_due_probe_reservation_locked(probe_reservation)
+                return _direct_error(
+                    account=None,
+                    error_message="Hard affinity owner account is unavailable",
+                    error_code="hard_affinity_saturated",
+                )
         should_persist_sticky_mutation = (
             not claim_history_owner
             and sticky_outcome.mutation is not None
@@ -1404,25 +1427,6 @@ async def run_sticky_selection_path(
                     await owner.release_account_lease(selected_lease)
                     selected_lease = None
                     raise
-        if claim_history_owner:
-            assert selected_snapshot is not None and sticky_key is not None and sticky_kind is not None
-            try:
-                async with owner._repo_factory() as repos:
-                    claimed_owner = await repos.sticky_sessions.insert_if_absent(
-                        sticky_key, selected_snapshot.id, sticky_kind
-                    )
-            except BaseException:
-                await owner.release_account_lease(selected_lease)
-                raise
-            if claimed_owner != selected_snapshot.id:
-                # The winner may not be eligible in this request's scope. Do not
-                # send to it without admission or send to the losing account.
-                await owner.release_account_lease(selected_lease)
-                return _direct_error(
-                    account=None,
-                    error_message="Hard affinity owner account is unavailable",
-                    error_code="hard_affinity_saturated",
-                )
         if sticky_outcome.isolation_release is not None:
             # Here, not at selection: the candidate can still be lost to a
             # concurrent lease or the attempt retried on stale state, and this

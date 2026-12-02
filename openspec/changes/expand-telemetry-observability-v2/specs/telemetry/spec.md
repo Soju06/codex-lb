@@ -124,7 +124,7 @@ field and set it to `null` when the preview was not requested and is not dialog-
 
 API key count, database size, and cost aggregates MUST be transmitted as documented buckets, never as exact values.
 
-Account pool size, per-plan account counts, and per-status account counts MUST be transmitted as exact integers counting locally configured account rows. These counts MUST NOT be presented, on any collector or public surface, as unique upstream accounts or as unique users, because the same upstream account configured in two installations is counted twice.
+Account pool size, per-plan account counts, and per-status account counts MUST be transmitted as exact integers counting locally configured account rows. Collector and public surfaces MUST NOT label them as unique upstream accounts or users.
 
 An unmeasurable database size MUST be reported as `unknown`, not as a plausible size bucket.
 
@@ -137,6 +137,7 @@ An unmeasurable database size MUST be reported as `unknown`, not as a plausible 
 
 - **WHEN** an instance has accounts across several plans and several account statuses
 - **THEN** the payload reports an exact integer count per plan and per status, and their sums each equal the exact account total
+- **AND** reports treat the same upstream account configured on two installations as two configured rows
 
 #### Scenario: Spend-correlated aggregates stay bucketed
 
@@ -186,10 +187,30 @@ as instance-computed percentiles alone. Bucket edges MUST NOT be configurable pe
 Each histogram MUST carry a `sample_count` equal to the sum of its bucket counts. Buckets with
 a zero count MAY be omitted.
 
+#### Scenario: Sample count matches the buckets
+
+- **WHEN** a histogram is serialized
+- **THEN** its `sample_count` equals the sum of its bucket counts
+
+#### Scenario: Bucket edges are identical across installations
+
+- **WHEN** two installations of different versions report the same metric
+- **THEN** their histograms use the same bucket edges and are summable without rescaling
+
+### Requirement: Throughput samples use measured timing
+
 TPS samples MUST require both measured latency and measured time-to-first-token, using the
 reports definition `(output_tokens - coalesce(reasoning_tokens, 0)) * 1000 /
 (latency_ms - latency_first_token_ms)` with positive numerator and denominator. A measured
 time-to-first-token of zero MUST remain eligible; a NULL measurement MUST NOT produce a sample.
+
+#### Scenario: Missing measurements cannot fabricate throughput
+
+- **WHEN** latency or TTFT is NULL, or latency does not exceed TTFT
+- **THEN** the row contributes no TPS sample
+- **AND** a measured TTFT of zero with positive latency and net output tokens contributes a sample
+
+### Requirement: Fleet percentiles use merged histograms
 
 Percentiles reported by any collector or public surface MUST be computed by summing bucket counts
 across contributing instances. A percentile MUST NOT be derived by averaging or taking a
@@ -200,22 +221,6 @@ percentile of per-instance percentiles.
 - **WHEN** several instances report histograms for the same completed day
 - **THEN** the fleet percentile for that day is computed from the summed bucket counts
 
-#### Scenario: Sample count matches the buckets
-
-- **WHEN** a histogram is serialized
-- **THEN** its `sample_count` equals the sum of its bucket counts
-
-#### Scenario: Missing measurements cannot fabricate throughput
-
-- **WHEN** latency or TTFT is NULL, or latency does not exceed TTFT
-- **THEN** the row contributes no TPS sample
-- **AND** a measured TTFT of zero with positive latency and net output tokens contributes a sample
-
-#### Scenario: Bucket edges are identical across installations
-
-- **WHEN** two installations of different versions report the same metric
-- **THEN** their histograms use the same bucket edges and are summable without rescaling
-
 ### Requirement: Exact per-dimension counts without cross-dimension cells
 
 Traffic statistics MUST report exact request counts per allowlisted dimension value for model,
@@ -224,18 +229,6 @@ be reported as an independent marginal of the same day.
 
 The payload MUST NOT contain any statistic keyed by two or more dimensions simultaneously, and
 the outbound wire-schema test MUST reject a body containing such a cell.
-
-Dimension values MUST come from the existing allowlists, with unmatched values folded into
-`other`. Both heartbeat and day model names MUST use the application's bundled bootstrap slug
-allowlist, independent of operator configuration or upstream catalog discovery. Persisted upstream
-transport `websocket` MUST map to `ws`; `openai_compatible_http` and `http` MUST map to `http`.
-Unmatched upstream transport values MUST map to `other`.
-
-Persisted request transport `websocket` MUST map to `ws`, `http` MUST map to `http_bridge`,
-and all other values MUST map to `other`.
-
-Day discovery and aggregation MUST use the reports normal-traffic predicate, excluding rows with
-source `limit_warmup` or request kind `warmup` or `limit_warmup`.
 
 #### Scenario: Dimension totals are exact
 
@@ -247,6 +240,12 @@ source `limit_warmup` or request kind `warmup` or `limit_warmup`.
 - **WHEN** a payload is serialized containing a statistic keyed by both model and client family
 - **THEN** the outbound wire-schema test fails
 
+### Requirement: Telemetry dimensions use allowlisted values
+
+Dimension values MUST come from the existing allowlists, with unmatched values folded into
+`other`. Both heartbeat and day model names MUST use the application's bundled bootstrap slug
+allowlist, independent of operator configuration or upstream catalog discovery.
+
 #### Scenario: Unlisted dimension values fold to other
 
 - **WHEN** traffic uses a model or client value absent from the allowlist
@@ -257,6 +256,22 @@ source `limit_warmup` or request kind `warmup` or `limit_warmup`.
 - **WHEN** an upstream catalog advertises a private model alongside a bundled bootstrap model
 - **THEN** both serialized outbound bodies preserve the bootstrap model name and replace the
   private name with `other`
+
+### Requirement: Request and upstream transport have separate mappings
+
+Persisted upstream transport `websocket` MUST map to `ws`; `openai_compatible_http` and `http`
+MUST map to `http`. Persisted request transport `websocket` MUST map to `ws` and `http`
+MUST map to `http_bridge`. All unmatched values MUST map to `other` for their dimension.
+
+#### Scenario: An HTTP request uses an OpenAI-compatible upstream
+
+- **WHEN** a request records `http` for its transport and `openai_compatible_http` for upstream transport
+- **THEN** the request contributes to `http_bridge` for request transport and `http` for upstream transport
+
+### Requirement: Completed day aggregation excludes warmups
+
+Day discovery and aggregation MUST use the reports normal-traffic predicate, excluding rows with
+source `limit_warmup` or request kind `warmup` or `limit_warmup`.
 
 #### Scenario: Warmups do not populate a day aggregate
 
@@ -273,9 +288,6 @@ totals. Values outside the documented enumerations MUST be reported as `other`.
 Persisted failure phases MUST map `usage_settlement` to `settle`, `upstream` to `stream`, and
 `bridge` to `bridge_queue`; unrecognized phases MUST remain `other`.
 
-Free-text error messages, failure details, exception type names, and bridge stage strings MUST
-NOT be transmitted.
-
 #### Scenario: Upstream incident is sizable from telemetry
 
 - **WHEN** an upstream error class occurs during a completed day
@@ -286,9 +298,14 @@ NOT be transmitted.
 - **WHEN** the HTTP status class map is reported
 - **THEN** `429` is counted separately from other `4xx` responses
 
+### Requirement: Failure detail stays on the instance
+
+Free-text error messages, failure details, exception type names, and bridge stage strings MUST
+NOT be transmitted.
+
 #### Scenario: Free-text failure data never leaves the instance
 
-- **WHEN** request logs contain error messages, failure details, and exception type names
+- **WHEN** request logs contain error messages, failure details, exception type names or bridge stage strings
 - **THEN** none of those strings appear in any transmitted body
 
 ### Requirement: Collector retention and exposure tiers
@@ -297,17 +314,17 @@ The project-operated collector MUST retain per-instance detail for no longer tha
 which per-instance detail MUST be deleted. Fleet aggregates that carry no instance identifier MAY
 be retained beyond that period.
 
-Per-instance detail MUST be served only to authenticated administrative access. Public surfaces
-MUST serve only fleet aggregates, and MUST omit any aggregate cell whose contributing-instance
-count is below the documented minimum threshold.
-
-Registration counts, `active_7d`, and any similar liveness count MUST NOT be presented as unique
-users on any surface.
-
 #### Scenario: Detail expires at the retention boundary
 
 - **WHEN** per-instance detail becomes older than 365 days
 - **THEN** it is deleted from the collector while non-identifying fleet aggregates for that period remain available
+
+### Requirement: Collector limits access and public aggregation
+
+Per-instance detail MUST be served only to authenticated administrative access. Public surfaces
+MUST serve only fleet aggregates, and MUST omit any aggregate cell whose contributing-instance
+count is below the documented minimum threshold. Registration counts, `active_7d`, and similar
+liveness counts MUST NOT be presented as unique users on any surface.
 
 #### Scenario: Public surface withholds sparse cells
 

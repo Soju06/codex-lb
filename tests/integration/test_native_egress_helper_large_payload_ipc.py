@@ -6,7 +6,7 @@ Drives the actual ``codex-lb-native-egress`` worker binary and the Python
 crosses the bounded stdout IPC boundary as chunked ``websocket_text`` events
 and reassembles exactly in the wrapper, a >24 MiB client send crosses stdin
 as one command, and an over-budget receive fails through the configured
-websocket cap (the `websocket_text_chunking_v1` pair contract of
+websocket cap (the `websocket_ipc_fragments_v1` pair contract of
 allow-bounded-inline-images-on-bridge).
 
 The helper binary is located via ``CODEX_LB_NATIVE_EGRESS_TEST_BINARY`` (the
@@ -28,7 +28,7 @@ import pytest
 from websockets.asyncio.server import serve as websockets_serve
 
 from app.core.clients.native_egress import (
-    NativeEgressTransportError,
+    NativeEgressProtocolError,
     NativeWebSocketRequest,
     SubprocessNativeEgressClient,
 )
@@ -171,7 +171,7 @@ async def test_helper_sends_oversize_command_line(helper_client: SubprocessNativ
 async def test_helper_rejects_receive_over_configured_budget(helper_client: SubprocessNativeEgressClient) -> None:
     # The configured websocket message cap is enforced by the helper: a
     # message over ``max_message_bytes`` fails the connection through the
-    # typed transport error instead of being delivered.
+    # helper's typed protocol error instead of being delivered.
     async def handler(connection: Any) -> None:
         await connection.send(_big_text(2 * 1024 * 1024))
 
@@ -180,7 +180,7 @@ async def test_helper_rejects_receive_over_configured_budget(helper_client: Subp
             helper_client, _server_port(server), max_message_bytes=1024 * 1024, interpret_responses=False
         )
         try:
-            with pytest.raises(NativeEgressTransportError):
+            with pytest.raises(NativeEgressProtocolError, match="native websocket protocol failed"):
                 await asyncio.wait_for(websocket.receive(), timeout=30.0)
         finally:
             await websocket.close()

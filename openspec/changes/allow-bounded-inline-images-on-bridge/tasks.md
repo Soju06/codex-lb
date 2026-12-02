@@ -28,7 +28,7 @@
 - [x] 1.6 64 MiB receive envelope: `max_message_bytes` through
   `connect_responses_websocket`/`_connect_upstream_websocket` into every
   adapter, and `_open_upstream_websocket_with_budget` on the service.
-- [x] 1.7 Native pair: `websocket_text_chunking_v1` capability (protocol +
+- [x] 1.7 Native pair: `websocket_ipc_fragments_v1` capability (protocol +
   handshake fixture + required set), Python pump reassembly with fail-closed
   interruption, Rust chunked emission, and the coupled
   `max_frame_size`/`max_message_size`.

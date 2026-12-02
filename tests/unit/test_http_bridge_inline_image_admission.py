@@ -467,4 +467,4 @@ def test_native_chunking_capability_pair_is_required() -> None:
     # The parent must refuse a helper that cannot chunk large messages:
     # otherwise an oversize upstream message would arrive as one IPC line
     # that trips the parent's readline limit.
-    assert "websocket_text_chunking_v1" in _REQUIRED_NATIVE_CAPABILITIES
+    assert "websocket_ipc_fragments_v1" in _REQUIRED_NATIVE_CAPABILITIES

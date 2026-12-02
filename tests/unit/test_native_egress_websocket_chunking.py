@@ -1,4 +1,4 @@
-"""Chunked websocket text IPC reassembly (`websocket_text_chunking_v1`).
+"""Chunked websocket text IPC reassembly (`websocket_ipc_fragments_v1`).
 
 The helper splits an upstream websocket message that would exceed one bounded
 IPC line into ``websocket_text`` events whose ``text`` fields concatenate to
@@ -47,6 +47,7 @@ def _make_websocket(events: list[dict[str, object] | BaseException]) -> NativeEg
         request_id="ws-chunk-test",
         generation=1,
         events=queue,
+        max_message_bytes=64 * 1024 * 1024,
     )
 
 
@@ -68,7 +69,13 @@ async def test_chunk_sequence_reassembles_into_one_message() -> None:
             _chunk(payload[:3_145_728], True),
             _chunk(payload[3_145_728 : 2 * 3_145_728], True),
             _chunk(payload[2 * 3_145_728 :], False),
-            {"type": "websocket_close", "request_id": "ws-chunk-test", "code": 1000, "reason": ""},
+            {
+                "type": "websocket_close",
+                "request_id": "ws-chunk-test",
+                "code": 1000,
+                "reason": "",
+                "close_frame_received": True,
+            },
         ]
     )
     message = await websocket.receive()
@@ -102,7 +109,10 @@ async def test_invalid_more_flag_is_a_protocol_error() -> None:
     "interrupting",
     [
         pytest.param({"type": "websocket_binary", "request_id": "r", "data": "AAAA"}, id="binary"),
-        pytest.param({"type": "websocket_close", "request_id": "r", "code": 1000, "reason": ""}, id="close"),
+        pytest.param(
+            {"type": "websocket_close", "request_id": "r", "code": 1000, "reason": "", "close_frame_received": True},
+            id="close",
+        ),
         pytest.param({"type": "cancelled", "request_id": "r"}, id="cancelled"),
         pytest.param(
             {
@@ -124,7 +134,7 @@ async def test_interrupted_chunk_sequence_fails_closed(interrupting: dict[str, o
     # instead of silently truncating the message.
     events: list[dict[str, object] | BaseException] = [_chunk("part-", True), interrupting]
     websocket = _make_websocket(events)
-    with pytest.raises(NativeEgressProtocolError, match="interrupted a chunked text message"):
+    with pytest.raises(NativeEgressProtocolError, match="message fragments were interrupted"):
         await websocket.receive()
 
 

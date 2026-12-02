@@ -54,6 +54,7 @@ def _make_websocket(events: list[dict[str, object] | BaseException]) -> NativeEg
         request_id="ws-budget-test",
         generation=1,
         events=queue,
+        max_message_bytes=64 * 1024 * 1024,
     )
 
 
@@ -70,7 +71,7 @@ def _binary_event(payload: bytes, more: bool) -> dict[str, object]:
 
 @pytest.mark.asyncio
 async def test_completed_message_byte_budget_trips_before_count_limit() -> None:
-    # 1 MiB text messages: the 64-slot count limit would admit 64 MiB, but the
+    # 1 MiB text messages: the item-count limit would admit 64 MiB, but the
     # 32 MiB byte budget must fail the pump first with consumer_backpressure.
     websocket = _make_websocket([])
     chunk = "x" * (1024 * 1024)
@@ -78,7 +79,7 @@ async def test_completed_message_byte_budget_trips_before_count_limit() -> None:
         for _ in range(64):
             websocket._queue_message(NativeWebSocketMessage(kind="text", text=chunk))
     # Draining resets the budget so the next lone message fits again.
-    assert websocket._messages_bytes <= _EXPECTED_MESSAGE_QUEUE_BYTES_LIMIT
+    assert websocket._messages.queued_bytes <= _EXPECTED_MESSAGE_QUEUE_BYTES_LIMIT
 
 
 @pytest.mark.asyncio
@@ -89,7 +90,7 @@ async def test_lone_large_message_accepted_on_empty_queue() -> None:
     websocket = _make_websocket([])
     big = "y" * (40 * 1024 * 1024)
     websocket._queue_message(NativeWebSocketMessage(kind="text", text=big))
-    assert websocket._messages_bytes == len(big.encode("utf-8"))
+    assert websocket._messages.queued_bytes == len(big.encode("utf-8"))
 
 
 @pytest.mark.asyncio
@@ -101,7 +102,13 @@ async def test_binary_chunk_sequence_reassembles_into_one_message() -> None:
             _binary_event(part1, True),
             _binary_event(part2, True),
             _binary_event(part3, False),
-            {"type": "websocket_close", "request_id": "ws-budget-test", "code": 1000, "reason": ""},
+            {
+                "type": "websocket_close",
+                "request_id": "ws-budget-test",
+                "code": 1000,
+                "reason": "",
+                "close_frame_received": True,
+            },
         ]
     )
     message = await websocket.receive()
@@ -111,19 +118,19 @@ async def test_binary_chunk_sequence_reassembles_into_one_message() -> None:
 
 @pytest.mark.asyncio
 async def test_small_binary_keeps_single_event_shape() -> None:
-    websocket = _make_websocket([_binary_event(b"hello-binary", False)])
+    websocket = _make_websocket([_binary_event(b"hello-binary", False), _binary_event(b"second-message", False)])
     message = await websocket.receive()
     assert message.kind == "binary"
     assert message.data == b"hello-binary"
-    assert getattr(websocket, "_binary_fragments", None) == []
+    second = await websocket.receive()
+    assert second.kind == "binary"
+    assert second.data == b"second-message"
 
 
 @pytest.mark.asyncio
 async def test_invalid_binary_more_flag_is_protocol_error() -> None:
-    websocket = _make_websocket(
-        [{"type": "websocket_binary", "request_id": "r", "data": "AAAA", "more": "yes"}]
-    )
-    with pytest.raises(NativeEgressProtocolError, match="binary event is invalid"):
+    websocket = _make_websocket([{"type": "websocket_binary", "request_id": "r", "data": "AAAA", "more": "yes"}])
+    with pytest.raises(NativeEgressProtocolError, match="data event is invalid"):
         await websocket.receive()
 
 
@@ -132,8 +139,8 @@ async def test_interrupted_binary_sequence_fails_closed() -> None:
     websocket = _make_websocket(
         [
             _binary_event(b"part-", True),
-            {"type": "websocket_close", "request_id": "r", "code": 1000, "reason": ""},
+            {"type": "websocket_close", "request_id": "r", "code": 1000, "reason": "", "close_frame_received": True},
         ]
     )
-    with pytest.raises(NativeEgressProtocolError, match="interrupted a chunked binary message"):
+    with pytest.raises(NativeEgressProtocolError, match="message fragments were interrupted"):
         await websocket.receive()

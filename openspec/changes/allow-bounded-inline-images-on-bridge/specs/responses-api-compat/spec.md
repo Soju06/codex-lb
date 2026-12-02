@@ -4,45 +4,31 @@
 
 ### Requirement: Bounded inline images ride the HTTP responses bridge
 
-This requirement carves an explicit exception into "Responses input images
-bypass the HTTP responses bridge" and "Oversized responses request payloads
-fall back to HTTP": a request admitted by this contract keeps using the HTTP
-responses bridge despite carrying `input_image` parts, is exempt from the
-payload-size bridge bypass and the size-driven upstream-HTTP pin, and is
-exempt from historical slimming. Every image-bearing request that is NOT
-admitted keeps exactly the pre-existing bypass, pin and reject behavior.
+The HTTP responses bridge MUST admit bounded inline JPEG and PNG images when
+the inline-image setting is enabled. It MUST keep admitted requests on the
+bridge without size-driven rerouting or historical slimming. It MUST reject
+requests over the per-image or complete-frame limit with HTTP 400
+`payload_too_large`, `param=input`, and `error_type=invalid_request_error`
+before sending upstream.
 
-Admission is governed by `http_responses_session_bridge_inline_images_enabled`
-(env `CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED`), default
-`true`. A request is admitted iff the setting is enabled, the request
-declares no `image_generation` tool, and EVERY `input_image` part anywhere in
-the input (top-level items, nested message content, tool output content, any
-deeper nesting) has a string `image_url` of the form
-`data:image/jpeg;base64,<segment>` or `data:image/png;base64,<segment>`
-(prefix matched case-insensitively) whose non-empty segment is valid strict
-base64 decoding to at most 5,000,000 bytes (inclusive). A base64 segment
-longer than 6,666,668 characters MUST be rejected as over-budget without
-decoding. Setting the flag explicitly to `false` is the documented rollback:
-every image-bearing request then takes the blanket image bypass exactly as
-before this contract.
+#### Scenario: Admission checks the whole input
 
-A shape-valid request whose any image decodes above 5,000,000 bytes MUST be
-rejected with HTTP 400, code `payload_too_large`, `param=input`,
-`error_type=invalid_request_error`, before any upstream send; it MUST NOT
-take the image bypass, be slimmed, or fall back to raw HTTP for size. An
-admitted request whose complete serialized `response.create` frame —
-envelope, bridge operation id, thread-cache identity and account installation
-metadata included — exceeds 64 MiB (67,108,864 bytes) MUST be rejected with
-the same error, measured exactly at the final send, with an earlier
-serialized-size estimate MAY reject clear oversize earlier; multiple
-individually legal images and long history MUST NOT be silently slimmed,
-dropped or rerouted for size. Bridge upstream connections opened while the
-contract is enabled MUST use the 64 MiB receive cap on every adapter,
-including sockets first opened by a text turn; the explicit rollback and
-non-bridge callers keep their stock caps. The two documented fallbacks — an
-operator's explicit `upstream_stream_transport = "http"` pin and the
-recent-websocket-failure health fallback — keep their existing logged
-behavior; no size-only bypass may be introduced for admitted requests.
+- **GIVEN** `http_responses_session_bridge_inline_images_enabled` defaults to `true`
+- **WHEN** a Responses request carries inline images anywhere in its input
+- **THEN** each `input_image` must have a string `image_url` beginning with a case-insensitive JPEG or PNG data URL prefix and containing nonempty strict base64
+- **AND** the bridge checks images in message content, tool output, and deeper nesting
+- **AND** a base64 segment longer than 6,666,668 characters is over-budget without decoding
+
+#### Scenario: Bridge connections use the frame budget for receive
+
+- **WHEN** a WebSocket connection opens for the bridge while inline images are enabled
+- **THEN** every supported adapter uses a 64 MiB receive cap, including for a connection opened by a text turn
+- **AND** non-bridge callers and connections opened with inline images disabled keep their stock caps
+
+#### Scenario: Explicit pin and health fallback still apply
+
+- **WHEN** an operator explicitly pins upstream HTTP or recent WebSocket failures trigger the health fallback
+- **THEN** those routes retain their existing logged behavior for admitted image requests
 
 #### Scenario: Bounded inline image keeps the bridge session
 
@@ -89,24 +75,22 @@ behavior; no size-only bypass may be introduced for admitted requests.
 
 ### Requirement: Upstream websocket close 1009 is a terminal payload error
 
-An upstream websocket close carrying close code 1009 (message too big),
-observed through any adapter (aiohttp close frame, `websockets` library
-close, native helper `websocket_close` event, including a 1009 the local
-adapter generates when its own cap rejects an inbound message), MUST be
-classified as the terminal non-retryable client error `payload_too_large`
-(`invalid_request_error`, `param=input`): HTTP 400 with the OpenAI error
-envelope when the downstream response is uncommitted, and the SSE
-`response.failed` error envelope when response events have already streamed.
-This adds an exact-code exception to the retry/penalty handling in
-"Upstream websocket drops penalize affected accounts": a 1009 close MUST NOT
-be retried with an identical re-dispatch, MUST NOT replay through the
-pre-created retry circuit or transparent websocket replay, MUST NOT exclude
-or rotate the account, MUST NOT write account error-health, and MUST NOT be
-masked by a `no_accounts` selection failure. Pending slots,
-response-create gates, stream lanes and API-key reservations MUST settle
-through the ordinary terminal-finalization path. A generic disconnect (no
-close frame or close code 1006) and a clean close (1000) keep their existing
-semantics.
+An upstream WebSocket close carrying code 1009 MUST end the turn with
+`payload_too_large`, `invalid_request_error`, and `param=input`. The bridge
+and direct WebSocket relay MUST finish the turn without replay, account
+rotation, exclusion, or an account error-health write. Their normal terminal
+finalization MUST release pending slots, response-create gates, stream
+lanes, and API-key reservations.
+
+#### Scenario: Adapter reports a message-size close
+
+- **WHEN** an upstream adapter reports a close carrying code 1009, including a reported local message-cap close
+- **THEN** the payload error reaches the client without a retry or a masking selection failure
+
+#### Scenario: Replacement socket reports 1009
+
+- **WHEN** a replacement socket explicitly closes with code 1009 after a previous attempt recorded an authorization error fallback
+- **THEN** the relay clears that stale fallback and surfaces `payload_too_large`
 
 #### Scenario: Close 1009 before any event is a terminal 400
 

@@ -40,7 +40,7 @@ here; the contracts below are local engineering policy under that evidence.
 - **Transport plumbing for the 64 MiB envelope.** Bridge upstream sockets
   get per-connection 64 MiB receive caps on every adapter, and the native
   helper's oversized websocket-text IPC is carried as chunked
-  `websocket_text` events under the required `websocket_text_chunking_v1`
+  `websocket_text` events under the required `websocket_ipc_fragments_v1`
   pair capability, with the native frame/message caps coupled.
 
 ## Capabilities
@@ -57,5 +57,5 @@ here; the contracts below are local engineering policy under that evidence.
 - One new setting (settings surface 97, simplicity budget fenced to match);
   no dashboard column; docs go to `docs/routing.md` and this change only.
 - Python and the native egress helper must deploy as a pair: the parent
-  refuses a helper without `websocket_text_chunking_v1` at the handshake.
+  refuses a helper without `websocket_ipc_fragments_v1` at the handshake.
 - Refs #2465 (partial: Blocker 2), #2409, #2425, #2455.

@@ -2530,11 +2530,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                     async with session.pending_lock:
                         for request_state in session.pending_requests:
                             # Unmatched events veto zero-event replay but cannot prove
-                            # a request's lifecycle. Peer 1000 also qualifies after
-                            # response.created without business output; a completed
-                            # request has already been removed from pending_requests.
+                            # a request's lifecycle. Trusted peer 1000 and 1012
+                            # qualify after response.created without business output.
+                            # Completed requests have already left pending_requests.
                             accepted_before_completion = (
-                                public_terminal == _WEBSOCKET_CLOSED_BEFORE_COMPLETED
+                                public_terminal in {_WEBSOCKET_CLOSED_BEFORE_COMPLETED, "websocket_service_restart"}
                                 and request_state.response_id is not None
                                 and not request_state.awaiting_response_created
                             )
@@ -2844,10 +2844,14 @@ class _HTTPBridgeUpstreamEventsMixin:
         scheduler: Scheduler,
         clock: Clock,
     ) -> None:
-        connection_expired = (
-            event_type in {"error", "response.failed"}
-            and _websocket_event_error_code(event_type, payload) == _WEBSOCKET_CONNECTION_LIMIT
-        )
+        raw_error: JsonValue = None
+        if isinstance(payload, dict):
+            if event_type == "error":
+                nested_error = payload.get("error")
+                raw_error = nested_error if isinstance(nested_error, dict) else payload
+            elif event_type == "response.failed" and isinstance(response := payload.get("response"), dict):
+                raw_error = response.get("error")
+        connection_expired = isinstance(raw_error, dict) and raw_error.get("code") == _WEBSOCKET_CONNECTION_LIMIT
         if connection_expired:
             # Fence the physical generation before matching can suspend, even
             # when the lifecycle terminal turns out to have no request owner.
@@ -3075,6 +3079,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 if connection_expired:
                     terminal_request_state = matched_request_state
                     if terminal_request_state is not None:
+                        terminal_request_state.public_stream_terminal_code = _WEBSOCKET_CONNECTION_LIMIT
                         session.pending_requests.remove(terminal_request_state)
                 elif reserve_terminal_for_model_capacity_retry:
                     terminal_request_state = matched_request_state

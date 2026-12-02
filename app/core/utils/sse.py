@@ -180,6 +180,7 @@ class ParsedSseBlock(str):
     is_local: bool
     response_id_is_local: bool
     chat_dispatch_state: ChatDispatchState | None
+    chat_transport_terminal: bool
 
     def __new__(
         cls,
@@ -189,12 +190,14 @@ class ParsedSseBlock(str):
         is_local: bool = False,
         response_id_is_local: bool = False,
         chat_dispatch_state: ChatDispatchState | None = None,
+        chat_transport_terminal: bool = False,
     ) -> ParsedSseBlock:
         instance = super().__new__(cls, block)
         instance.payload = payload
         instance.is_local = is_local
         instance.response_id_is_local = response_id_is_local
         instance.chat_dispatch_state = chat_dispatch_state
+        instance.chat_transport_terminal = chat_transport_terminal
         return instance
 
 
@@ -223,6 +226,7 @@ def sse_block_with_payload(event_block: str, payload: dict[str, JsonValue] | Non
         is_local=isinstance(event_block, ParsedSseBlock) and event_block.is_local,
         response_id_is_local=isinstance(event_block, ParsedSseBlock) and event_block.response_id_is_local,
         chat_dispatch_state=event_block.chat_dispatch_state if isinstance(event_block, ParsedSseBlock) else None,
+        chat_transport_terminal=isinstance(event_block, ParsedSseBlock) and event_block.chat_transport_terminal,
     )
 
 

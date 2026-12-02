@@ -200,6 +200,7 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
 )
 from app.modules.proxy._service.http_bridge.upstream_events import (
     _WEBSOCKET_CLOSED_BEFORE_COMPLETED,
+    _WEBSOCKET_CONNECTION_LIMIT,
     _abandon_durable_http_bridge_continuity,
 )
 from app.modules.proxy._service.http_bridge.zero_event_recovery import (
@@ -6139,18 +6140,24 @@ class _HTTPBridgeStreamingMixin:
                         error_message=PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE,
                     )
                 if request_state.chat_recovery_enabled and block_payload is not None:
-                    # Only the socket reader can attest close-derived codes.
+                    # Only the socket reader can attest a public transport code.
                     # Keep the upstream message and internal settlement code intact.
                     error_code = _websocket_event_error_code(block_event_type, block_payload)
-                    public_code = (
-                        request_state.public_stream_terminal_code if error_code == "stream_incomplete" else None
-                    )
-                    if error_code in {
+                    reader_code = request_state.public_stream_terminal_code
+                    public_code = None
+                    if error_code == "stream_incomplete":
+                        public_code = reader_code
+                    elif error_code in {
+                        _WEBSOCKET_CONNECTION_LIMIT,
                         _WEBSOCKET_CLOSED_BEFORE_COMPLETED,
                         "websocket_service_restart",
                         "websocket_no_close_frame",
                     }:
-                        public_code = "stream_incomplete"
+                        public_code = (
+                            _WEBSOCKET_CONNECTION_LIMIT
+                            if error_code == reader_code == _WEBSOCKET_CONNECTION_LIMIT
+                            else "stream_incomplete"
+                        )
                     if public_code is not None and block_event_type in {"response.failed", "error"}:
                         response = (
                             block_payload.get("response") if block_event_type == "response.failed" else block_payload
@@ -6172,6 +6179,7 @@ class _HTTPBridgeStreamingMixin:
                                 chat_dispatch_state=(
                                     event_block.chat_dispatch_state if isinstance(event_block, ParsedSseBlock) else None
                                 ),
+                                chat_transport_terminal=public_code == reader_code,
                             )
                 if request_state.chat_quota_continuity_blocked and block_event_type == "response.failed":
                     response = block_payload.get("response") if block_payload is not None else None
@@ -6199,6 +6207,7 @@ class _HTTPBridgeStreamingMixin:
                 if (
                     not yielded_any
                     and propagate_http_errors
+                    and not (isinstance(event_block, ParsedSseBlock) and event_block.chat_transport_terminal)
                     and block_event_type == "response.failed"
                     and request_state.error_http_status_override is not None
                     and request_state.error_http_status_override >= 400

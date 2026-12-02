@@ -4457,6 +4457,7 @@ class _ChatRetryStreamingResponse(Response):
             self._retry.poll_disconnect = None
         try:
             async with anyio.create_task_group() as group:
+
                 async def send_response() -> None:
                     try:
                         response = await self._prepare_response()
@@ -4591,7 +4592,8 @@ async def v1_chat_completions(
                     chat_retry = parse_chat_retry(retry_values)
                 except ValueError as exc:
                     return _logged_error_json_response(
-                        request, 400,
+                        request,
+                        400,
                         openai_error("invalid_request_error", str(exc), error_type="invalid_request_error"),
                         headers=rate_limit_headers,
                     )
@@ -8284,6 +8286,11 @@ async def _probe_chat_stream_startup_error(
             return _prepend_items(buffered, _prepend_first(None, stream)), None
         except ProxyResponseError as exc:
             return _prepend_items(buffered, _prepend_first(None, stream)), exc
+
+        # The bridge has fenced the physical attempt and attested this terminal
+        # locally. Preserve its SSE envelope even if it beats response startup.
+        if isinstance(first, ParsedSseBlock) and first.chat_transport_terminal:
+            return _prepend_items([*buffered, first], stream), None
 
         first_error = _stream_event_error_envelope(first)
         if first_error is not None:

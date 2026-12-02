@@ -439,6 +439,13 @@ def committed_chat_stream(monkeypatch, async_client):
 @pytest.mark.parametrize(
     ("terminal", "expected_code", "expected_message"),
     [
+        ("restart-lifecycle", "websocket_service_restart", "service restart fixture"),
+        ("fast-restart-lifecycle", "websocket_service_restart", "service restart fixture"),
+        ("fast-peer-1000-lifecycle", "websocket_closed_before_completed_1000", "close_code=1000"),
+        ("fast-limit-lifecycle", "websocket_connection_limit_reached", "connection expired fixture"),
+        ("fast-generic-502-lifecycle", "server_error", "generic upstream fixture"),
+        ("type-only-limit", "stream_incomplete", "generic upstream fixture"),
+        ("uppercase-limit", "stream_incomplete", "generic upstream fixture"),
         ("restart", "websocket_service_restart", "service restart fixture"),
         ("abort", "websocket_no_close_frame", "no close frame received or sent"),
         ("limit", "websocket_connection_limit_reached", "connection expired fixture"),
@@ -457,9 +464,13 @@ async def test_public_stream_terminal_retires_socket(
 ):
     await _install_bridge(async_client, monkeypatch, [])
     key_id, key_headers = await _chat_key(async_client)
-    lifecycle_only = terminal == "peer-1000-lifecycle"
+    fast_start = terminal.startswith("fast-")
+    if fast_start:
+        monkeypatch.setattr(proxy_api, "_CHAT_COMPLETIONS_STARTUP_ERROR_PROBE_SECONDS", 2.0)
+    terminal = terminal.removeprefix("fast-")
+    lifecycle_only = terminal.endswith("-lifecycle")
     peer_1000 = terminal.startswith("peer-1000-")
-    expect_replacement = terminal in {"restart", "abort", "limit"} or peer_1000
+    expect_replacement = terminal in {"restart", "restart-lifecycle", "abort", "limit", "limit-lifecycle"} or peer_1000
     old_closed = asyncio.Event()
     old_output_visible = asyncio.Event()
     transport = async_client._transport
@@ -485,7 +496,8 @@ async def test_public_stream_terminal_retires_socket(
             await peer.send_success(ws, frame)
             await ws.wait_closed()
             return
-        await asyncio.wait_for(committed_chat_stream.wait(), timeout=5)
+        if not fast_start:
+            await asyncio.wait_for(committed_chat_stream.wait(), timeout=5)
         await ws.send(json.dumps({"type": "response.created", "response": {"id": "resp_old"}}))
         if lifecycle_only:
             await ws.send(json.dumps({"type": "response.in_progress", "response": {"id": "resp_old"}}))
@@ -494,26 +506,27 @@ async def test_public_stream_terminal_retires_socket(
             await asyncio.wait_for(old_output_visible.wait(), timeout=5)
         if peer_1000:
             await ws.close(code=1000)
-        elif terminal in {"restart", "peer-1011"}:
-            await ws.close(code=1012 if terminal == "restart" else 1011, reason=expected_message)
+        elif terminal in {"restart", "restart-lifecycle", "peer-1011"}:
+            await ws.close(code=1011 if terminal == "peer-1011" else 1012, reason=expected_message)
         elif terminal == "abort":
             ws.transport.abort()
         else:
             code = {
                 "limit": "websocket_connection_limit_reached",
+                "limit-lifecycle": "websocket_connection_limit_reached",
+                "uppercase-limit": "WEBSOCKET_CONNECTION_LIMIT_REACHED",
                 "near-match": "websocket_connection_limit_reached_extra",
                 "forged-code": "websocket_no_close_frame",
                 "forged-1000": "websocket_closed_before_completed_1000",
             }.get(terminal, "server_error")
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "error",
-                        "status": int(terminal[-3:]) if terminal.startswith("generic-") else 400,
-                        "error": {"code": code, "type": "server_error", "message": expected_message},
-                    }
-                )
-            )
+            error = {"code": code, "type": "server_error", "message": expected_message}
+            if terminal == "type-only-limit":
+                error.pop("code")
+                error["type"] = "websocket_connection_limit_reached"
+            status = 502 if terminal in {"generic-502-lifecycle", "type-only-limit", "uppercase-limit"} else 400
+            if terminal in {"generic-502", "generic-503"}:
+                status = int(terminal[-3:])
+            await ws.send(json.dumps({"type": "error", "status": status, "error": error}))
         # The connection-limit peer stays open; CLB must close it itself.
         await ws.wait_closed()
         old_closed.set()
@@ -528,6 +541,11 @@ async def test_public_stream_terminal_retires_socket(
         original = await asyncio.wait_for(
             _post_chat(async_client, "preserve-serial", stream=True, headers=original_headers), timeout=10
         )
+        if terminal == "generic-502-lifecycle":
+            assert original.status_code == 502, original.text
+            assert original.json()["error"]["code"] == expected_code
+            assert sends == handshakes and len(sends) == 1
+            return
         assert original.status_code == 200, original.text
         events = _chat_sse_objects(original)
         assert events[-1]["error"]["code"] == expected_code, original.text

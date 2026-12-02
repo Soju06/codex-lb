@@ -1645,17 +1645,19 @@ class RequestLogsRepository:
             error_codes_excluding=error_codes_excluding,
             exclude_soft_deleted=True,
         )
-        unfiltered = not any((since, until, account_ids, api_key_ids, model_options, models, reasoning_efforts))
-        unfiltered_status = (
+        has_other_filters = any((since, until, account_ids, api_key_ids, model_options, models, reasoning_efforts))
+        no_error_code_filter = not error_codes_in and not error_codes_excluding
+        all_statuses = include_success and include_cancelled and include_error_other and no_error_code_filter
+        postgres_success_only = (
             include_success
-            and include_cancelled
-            and include_error_other
-            and not error_codes_in
-            and not error_codes_excluding
+            and not include_cancelled
+            and not include_error_other
+            and no_error_code_filter
+            and self._session.get_bind().dialect.name == "postgresql"
         )
-        if unfiltered and unfiltered_status:
-            # Skip-scan idx_logs_model_source_time, same bounded contract as
-            # the other unfiltered facets.
+        if not has_other_filters and (all_statuses or postgres_success_only):
+            # PostgreSQL success-only DISTINCT can scan nearly the whole log.
+            # Use the source index probes, with the selected status still applied.
             source_ids = await self._distinct_skip_scan(RequestLog.model_source_id, filters.conditions)
         else:
             source_stmt = (

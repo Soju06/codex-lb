@@ -896,6 +896,38 @@ async def test_request_logs_options_status_narrows_upstreams_without_self_filter
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="PostgreSQL upstream probe selection")
+async def test_request_logs_options_success_only_upstreams_use_index_probes(async_client, db_setup):
+    from sqlalchemy import event
+
+    async with SessionLocal() as session:
+        logs_repo = RequestLogsRepository(session)
+        await _add_upstream_log(logs_repo, "req_success_pool", source_id=None)
+        await _add_upstream_log(logs_repo, "req_visible_success", source_id="src_success")
+        await _add_upstream_log(logs_repo, "req_failed_source", source_id="src_failed", status="error")
+        hidden = await _add_upstream_log(logs_repo, "req_deleted_success", source_id="src_failed")
+        hidden.deleted_at = utcnow()
+        await session.commit()
+
+    statements: list[str] = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if "request_logs.model_source_id" in statement:
+            statements.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", capture)
+    try:
+        response = await async_client.get("/api/request-logs/options", params={"status": "ok"})
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", capture)
+
+    assert response.status_code == 200
+    assert [option["id"] for option in response.json()["upstreams"]] == ["subscription_pool", "src_success"]
+    assert any("min(request_logs.model_source_id)" in statement for statement in statements)
+    assert all("SELECT DISTINCT" not in statement for statement in statements)
+
+
+@pytest.mark.asyncio
 async def test_request_logs_options_upstream_excludes_soft_deleted(async_client, db_setup):
     async with SessionLocal() as session:
         logs_repo = RequestLogsRepository(session)

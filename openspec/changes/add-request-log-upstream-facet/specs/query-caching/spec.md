@@ -23,3 +23,13 @@ When `GET /api/request-logs/options` is requested without user-supplied filters,
 - **WHEN** the options endpoint is called with no filters and with a time bound that covers every row
 - **THEN** both responses return the same `upstreams`
 - **AND** the unfiltered call issues no `DISTINCT` statement
+
+### Requirement: PostgreSQL upstream options use indexed probes for success-only requests
+
+When a PostgreSQL options request selects success status without other filters that narrow the upstream facet, the upstream query MUST traverse the source index with filtered probes. Results MUST include only sources with visible success rows.
+
+#### Scenario: Success status does not require a DISTINCT pass on PostgreSQL
+- **GIVEN** two sources with request logs, one with a visible success row and one with only failed or soft-deleted rows
+- **WHEN** upstream options are requested with only success status selected
+- **THEN** the upstream facet finds the visible success source using index probes
+- **AND** the query does not issue a DISTINCT pass

@@ -27,6 +27,7 @@ DEFAULT_TIMEOUT_SECONDS: Final = 10.0
 POLL_INTERVAL_SECONDS: Final = 0.01
 TIMEOUT_EXIT_CODE: Final = 124
 
+
 class MigrationMode(StrEnum):
     SUCCESS = "success"
     BLOCK = "block"

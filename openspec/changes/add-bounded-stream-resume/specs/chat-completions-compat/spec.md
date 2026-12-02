@@ -44,6 +44,11 @@ The DSH plugin SHALL allow at most one controlled re-entry for the same `agent`,
 
 Partial text, reasoning, and tool-call chunks SHALL NOT by themselves block retry. A trusted complete tool-call delivery or scheduling-handoff event SHALL block retry. The observer MUST be active from attempt start; unavailable, late, or missed observation SHALL fail closed.
 
+#### Scenario: Lifecycle-only early close
+- **WHEN** the attempt emitted only `response.created` and `response.in_progress` before a trusted typed terminal
+- **THEN** the stream-resume permit is eligible if no complete-tool witness exists
+- **AND** the replacement attempt starts without lifecycle or business output from the failed attempt
+
 #### Scenario: Partial tool-call only
 
 - **WHEN** the attempt contains partial tool-call chunks and no complete-tool witness

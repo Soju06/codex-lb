@@ -28,7 +28,7 @@ Evidence: unmodified stock rc.3 demonstrated clean same-step retry for three par
 
 ## 5. Stock and CLB isolation tests
 
-- [ ] 5.1 Partial text, reasoning, and tool-call attempts each recover through a clean second attempt for all four typed terminals.
+- [ ] 5.1 Partial text, reasoning, tool-call, and lifecycle-only attempts each recover through a clean second attempt for all four typed terminals.
 - [ ] 5.2 Complete tool delivery/handoff race, observer uncertainty, cancellation, second terminal, other request, and other provider do not dispatch again.
 - [ ] 5.3 Combined zero-event then stream-resume sequence without quota rejection/account switching has at most three physical sends and no fourth.
 - [ ] 5.4 Quota tests cover viable alternative retry, whole-pool exhaustion, and unsafe continuity.

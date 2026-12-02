@@ -303,7 +303,7 @@ git commit -m "fix: bound combined stream recovery sends"
 
 - [ ] **Step 1: Add parameterized fixtures**
 
-For each terminal in `websocket_connection_limit_reached`, `websocket_service_restart`, `websocket_no_close_frame`, `websocket_closed_before_completed_1000`, and each partial shape in `text`, `reasoning`, `tool-call`, create a first attempt that emits the partial shape and then the exact typed terminal.
+For each terminal in `websocket_connection_limit_reached`, `websocket_service_restart`, `websocket_no_close_frame`, `websocket_closed_before_completed_1000`, and each shape in `text`, `reasoning`, `tool-call`, `lifecycle-only`, create a first attempt that emits the shape and then the exact typed terminal. The `lifecycle-only` fixture sends `response.created` and `response.in_progress` with no text, reasoning, or tool-call delta, matching session-449b turn 32 / step 25.
 
 - [ ] **Step 2: Assert clean recovery**
 
@@ -321,7 +321,7 @@ Expected: FAIL until the permit and typed terminal path are fully wired.
 - [ ] **Step 5: Run GREEN**
 
 Run: `node --test tests/stock-stream-resume.test.mjs`
-Expected: PASS for all twelve combinations.
+Expected: PASS for all sixteen combinations.
 
 - [ ] **Step 6: Commit**
 

@@ -38,6 +38,8 @@ from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
 from app.modules.proxy._service import observability as proxy_observability_module
 from app.modules.proxy.account_cache import get_account_selection_cache
+from app.modules.proxy.load_balancer import AccountSelection
+from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED
 from app.modules.proxy.work_admission import AdmissionLease, WorkAdmissionController
 from app.modules.usage import updater as usage_updater_module
 from app.modules.usage.repository import UsageRepository
@@ -2267,8 +2269,11 @@ async def test_stream_model_not_found_sse_owner_bound_dispatch_preserves_rejecti
 
 
 @pytest.mark.asyncio
-async def test_stream_model_not_found_sse_exhaustion_preserves_error_envelope(async_client, monkeypatch):
-    await _import_account(
+@pytest.mark.parametrize("quota_exhausted", [False, True], ids=["no-accounts", "usage-limit"])
+async def test_stream_model_not_found_sse_exhaustion_preserves_error_envelope(
+    async_client, app_instance, monkeypatch, quota_exhausted
+):
+    account_id_a = await _import_account(
         async_client,
         "acc_model_not_found_sse_exhausted",
         "model-not-found-sse-exhausted@example.com",
@@ -2292,6 +2297,21 @@ async def test_stream_model_not_found_sse_exhaustion_preserves_error_envelope(as
         )
 
     monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    if quota_exhausted:
+        service = get_proxy_service_for_app(app_instance)
+        select_account = service._select_account_with_budget_compatible
+        quota_selection_seen = False
+
+        async def select_with_quota_exhaustion(deadline, **kwargs):
+            nonlocal quota_selection_seen
+            if account_id_a in kwargs["exclude_account_ids"]:
+                quota_selection_seen = True
+                return AccountSelection(
+                    account=None, error_code=USAGE_LIMIT_REACHED, error_message="Usage limit reached"
+                )
+            return await select_account(deadline, **kwargs)
+
+        monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_with_quota_exhaustion)
     async with async_client.stream(
         "POST",
         "/backend-api/codex/responses",
@@ -2300,7 +2320,9 @@ async def test_stream_model_not_found_sse_exhaustion_preserves_error_envelope(as
         lines = [line async for line in response.aiter_lines() if line]
 
     assert response.status_code == 200
-    assert len(seen_account_ids) == 1
+    assert seen_account_ids == ["acc_model_not_found_sse_exhausted"]
+    if quota_exhausted:
+        assert quota_selection_seen
     events = _extract_events(lines)
     terminal = next(event for event in events if event.get("type") == "response.failed")
     error = terminal["response"]["error"]

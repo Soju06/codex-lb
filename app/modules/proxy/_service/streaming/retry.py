@@ -1657,7 +1657,10 @@ class _StreamingRetryMixin:
                         await _drain_pending_post_refresh_penalty_on_terminal(settlement)
                         yield _render_http_stream_error(last_retryable_stream_error)
                         return
-                    if selection.error_code == USAGE_LIMIT_REACHED:
+                    if selection.error_code == USAGE_LIMIT_REACHED and not (
+                        isinstance(last_retryable_stream_error, _RetryableStreamError)
+                        and last_retryable_stream_error.code == "model_not_found"
+                    ):
                         await _drain_pending_post_refresh_penalty_on_terminal(settlement)
                         no_accounts_msg = selection.error_message or "Usage limit reached"
                         status_code, error_payload = selection_failure_response(selection)

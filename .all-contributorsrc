@@ -11,6 +11,16 @@
   "commitConvention": "angular",
   "contributors": [
     {
+      "login": "XIONGPEILIN",
+      "name": "XIONG PEILIN",
+      "avatar_url": "https://avatars.githubusercontent.com/u/169023948?v=4",
+      "profile": "https://github.com/XIONGPEILIN",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
       "login": "ale-benassi",
       "name": "Alessandro Benassi",
       "avatar_url": "https://avatars.githubusercontent.com/u/18260178?v=4",

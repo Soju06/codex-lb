@@ -116,4 +116,6 @@ def test_inline_computer_and_mcp_calls_do_not_block_migration(item):
     p.input.append(item)
     p.tools = [{"type": "mcp", "server_label": "service", "server_url": "https://example.com/mcp"}]
     assert quota_replay_block_reason(p) is None
-    assert quota_replay(p).to_payload() == p.to_payload()
+    replay = quota_replay(p)
+    assert replay is not None
+    assert replay.to_payload() == p.to_payload()

@@ -13,7 +13,7 @@ from tests.integration.test_proxy_transient_retry import _import_account, _sse_e
 async def test_tool_continuation_quota_recovery(async_client, monkeypatch, delivery, complete, native):
     await _import_account(async_client, "tool_a", "a@example.com")
     await _import_account(async_client, "tool_b", "b@example.com")
-    output = [
+    output: list[dict[str, object]] = [
         {"type": "reasoning", "encrypted_content": "owner", "summary": []},
         {"type": "custom_tool_call", "call_id": "c1", "name": "exec", "input": "read"},
         {"type": "custom_tool_call", "call_id": "c2", "name": "exec", "input": "read two"},
@@ -48,15 +48,16 @@ async def test_tool_continuation_quota_recovery(async_client, monkeypatch, deliv
             yield _success_sse_event("resp_recovered")
 
     monkeypatch.setattr(proxy_module, "core_stream_responses", upstream)
+    input_items: list[dict[str, object]] = [{"role": "user", "content": "retain CODE_82"}]
     payload = {
         "model": "gpt-5.6-sol",
         "instructions": "continue",
         "prompt_cache_key": "tool-replay",
-        "input": [{"role": "user", "content": "retain CODE_82"}],
+        "input": input_items,
         "stream": True,
     }
     if native:
-        payload["input"].insert(
+        input_items.insert(
             0,
             {
                 "type": "additional_tools",
@@ -71,7 +72,7 @@ async def test_tool_continuation_quota_recovery(async_client, monkeypatch, deliv
                 ],
             },
         )
-        payload["input"].insert(
+        input_items.insert(
             1,
             {
                 "type": "agent_message",
@@ -83,12 +84,15 @@ async def test_tool_continuation_quota_recovery(async_client, monkeypatch, deliv
     headers = {"session_id": "tool-session"}
     first = await async_client.post("/backend-api/codex/responses", json=payload, headers=headers)
     assert first.status_code == 200
-    payload["input"] += output + [
-        {"type": "custom_tool_call_output", "call_id": "c1", "output": "CODE_82"},
-        {"type": "custom_tool_call_output", "call_id": "c2", "output": "saved"},
-    ]
+    input_items.extend(
+        output
+        + [
+            {"type": "custom_tool_call_output", "call_id": "c1", "output": "CODE_82"},
+            {"type": "custom_tool_call_output", "call_id": "c2", "output": "saved"},
+        ]
+    )
     if native:
-        payload["input"].append(
+        input_items.append(
             {
                 "type": "agent_message",
                 "author": "/root/worker",
@@ -96,10 +100,10 @@ async def test_tool_continuation_quota_recovery(async_client, monkeypatch, deliv
                 "content": [{"type": "input_text", "text": "asynchronous worker result"}],
             }
         )
-        for item in payload["input"]:
+        for item in input_items:
             item["internal_chat_message_metadata_passthrough"] = {"turn_id": "local-client-turn"}
     if not complete:
-        payload["input"] = [x for x in payload["input"] if x.get("call_id") != "c2"]
+        input_items[:] = [item for item in input_items if item.get("call_id") != "c2"]
     second = await async_client.post("/backend-api/codex/responses", json=payload, headers=headers)
     # The payload is replayed verbatim regardless of its inline item shapes.
     # An upstream validation error still surfaces if the client sent an

@@ -205,6 +205,7 @@ async def test_unavailable_legacy_session_owner_can_move_before_dispatch(async_c
     async with SessionLocal() as session:
         session.add(StickySession(key="retired-hard-session", kind=StickySessionKind.CODEX_SESSION, account_id=owner))
         account = await session.get(Account, owner)
+        assert account is not None
         account.status = AccountStatus.RATE_LIMITED
         account.blocked_at = int(time.time())
         account.reset_at = int(time.time()) + 3600
@@ -240,6 +241,7 @@ async def test_unavailable_legacy_owner_does_not_bypass_migration_guards(async_c
     async with SessionLocal() as session:
         session.add(StickySession(key="blocked-hard-session", kind=StickySessionKind.CODEX_SESSION, account_id=owner))
         account = await session.get(Account, owner)
+        assert account is not None
         account.status = AccountStatus.RATE_LIMITED
         account.blocked_at = int(time.time())
         account.reset_at = int(time.time()) + 3600

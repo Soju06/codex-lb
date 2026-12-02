@@ -1,8 +1,10 @@
 ## 1. Stock host feasibility probe
 
-- [ ] 1.1 Identify the real stock `agent/request-error` retry contract and the always-active event that proves complete tool-call delivery or scheduling handoff.
-- [ ] 1.2 Prove in an isolated stock rc.3 host that a retried attempt discards partial text, reasoning, and tool-call chunks.
-- [ ] 1.3 Prove the observer is active from attempt start; unavailable, late-attached, or missed observation must fail closed. If no trustworthy witness exists, stop and keep the feature disabled.
+- [x] 1.1 Identify the real stock `agent/request-error` retry contract and the always-active event that proves complete tool-call delivery or scheduling handoff.
+- [x] 1.2 Prove in an isolated stock rc.3 host that a retried attempt discards partial text, reasoning, and tool-call chunks.
+- [x] 1.3 Prove the observer is active from attempt start; unavailable, late-attached, or missed observation must fail closed. If no trustworthy witness exists, stop and keep the feature disabled.
+
+Evidence: unmodified stock rc.3 demonstrated clean same-step retry for three partial shapes; the live post-assembly tool witness precedes a same-attempt error and fails closed on missing, late, or missed coverage. A separate test-only adapter preserved the three structured terminal codes. Production integration, combined send bounds, and enablement are not part of this gate.
 
 ## 2. CLB typed transport terminals
 

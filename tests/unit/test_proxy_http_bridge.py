@@ -22424,17 +22424,6 @@ async def test_should_attempt_local_bootstrap_rebind_for_session_header_without_
 
 
 @pytest.mark.parametrize(
-    ("owner_outcome", "error_code", "expected"),
-    [
-        ("receiver_rejected", "bridge_drain_active", False),
-        ("not_dispatched", "bridge_drain_active", False),
-        ("dispatch_ambiguous", "bridge_drain_active", False),
-        ("receiver_acknowledged", "bridge_drain_active", False),
-        ("receiver_rejected", "bridge_owner_unreachable", False),
-        ("receiver_rejected", "bridge_instance_mismatch", False),
-    ],
-)
-@pytest.mark.parametrize(
     ("lease_offset", "owner_instance_id", "expected"),
     [
         pytest.param(timedelta(minutes=5), "instance-a", False, id="live-foreign-lease-keeps-drain-error"),
@@ -22948,6 +22937,17 @@ async def test_drain_rebind_claim_refuses_foreign_lease_acquired_after_routing_l
     await engine.dispose()
 
 
+@pytest.mark.parametrize(
+    ("owner_outcome", "error_code", "expected"),
+    [
+        ("receiver_rejected", "bridge_drain_active", False),
+        ("not_dispatched", "bridge_drain_active", False),
+        ("dispatch_ambiguous", "bridge_drain_active", False),
+        ("receiver_acknowledged", "bridge_drain_active", False),
+        ("receiver_rejected", "bridge_owner_unreachable", False),
+        ("receiver_rejected", "bridge_instance_mismatch", False),
+    ],
+)
 def test_turn_state_bootstrap_rebind_requires_explicit_draining_owner_rejection(
     owner_outcome: str,
     error_code: str,

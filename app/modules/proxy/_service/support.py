@@ -1092,6 +1092,7 @@ class _WebSocketRequestState:
     # replacement connection is established so an empty replacement pool does
     # not turn the upstream 400 into a proxy-generated 5xx/no-accounts error.
     precreated_replay_reason: str | None = None
+    precreated_replay_reason_attempt: int | None = None
     # Explicit capacity rejection proves non-execution only for this send attempt.
     capacity_rejected_response_create_attempt: int | None = None
     precreated_replay_account_id: str | None = None

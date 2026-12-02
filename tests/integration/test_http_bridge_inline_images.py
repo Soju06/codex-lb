@@ -27,6 +27,7 @@ import pytest
 import pytest_asyncio
 
 import app.modules.proxy._service.http_bridge.helpers as http_bridge_helpers_module
+from app.core.clients.proxy_websocket import UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
 from app.core.clients.proxy_websocket import UpstreamWebSocketMessage as _FakeUpstreamMessage
 from app.dependencies import get_proxy_service_for_app
 from app.modules.proxy import service as proxy_module
@@ -119,9 +120,13 @@ class _Close1009UpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
 class _GenericDisconnectUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
     """Accepts the frame, then drops the socket without a close frame."""
 
+    def __init__(self, message: _FakeUpstreamMessage) -> None:
+        super().__init__()
+        self._disconnect_message = message
+
     async def send_text(self, text: str) -> None:
         self.sent_text.append(text)
-        await self._messages.put(_FakeUpstreamMessage("close", close_code=None))
+        await self._messages.put(self._disconnect_message)
 
 
 class _ImageRejectUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
@@ -533,12 +538,27 @@ async def test_close_1009_after_events_terminates_sse_without_replay(async_clien
 
 
 @pytest.mark.asyncio
-async def test_generic_disconnect_is_not_reclassified(async_client, inline_bridge_transport):
+@pytest.mark.parametrize(
+    "message",
+    [
+        pytest.param(_FakeUpstreamMessage("close"), id="frameless"),
+        pytest.param(
+            _FakeUpstreamMessage(
+                "error",
+                error="Upstream websocket response exceeded the local receive limit",
+                error_code=UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE,
+                transport_ended=True,
+            ),
+            id="local-receive-limit",
+        ),
+    ],
+)
+async def test_ambiguous_disconnect_warns_without_retry(async_client, inline_bridge_transport, message):
     # Control for the 1009 classification: a socket dropped without a close
     # frame keeps the legacy ``stream_incomplete`` semantics — never the
     # payload_too_large client error.
     state = inline_bridge_transport
-    dropping = _GenericDisconnectUpstreamWebSocket()
+    dropping = _GenericDisconnectUpstreamWebSocket(message)
     state.upstreams[0] = dropping
 
     response = await async_client.post("/v1/responses", json=_body(_image_turn(_SMALL_LEGAL_IMAGE_URL)))
@@ -552,7 +572,9 @@ async def test_generic_disconnect_is_not_reclassified(async_client, inline_bridg
         assert response.status_code in (502, 503), response.text
         error = response.json()["error"]
     assert error["code"] == "stream_incomplete"
-    assert state.connects >= 1
+    assert "Automatic replay was suppressed" in error["message"]
+    assert state.connects == 1
+    assert len(dropping.sent_text) == 1
 
 
 @pytest.mark.asyncio
@@ -574,9 +596,7 @@ async def test_silent_image_send_terminates_without_using_the_replacement(
     state.upstreams[0] = silent
     state.upstreams.append(recovered)
 
-    terminal = await async_client.post(
-        "/v1/responses", json=_body(_image_turn(_JPEG_SIZED_SYNTHETIC_DATA_URL))
-    )
+    terminal = await async_client.post("/v1/responses", json=_body(_image_turn(_JPEG_SIZED_SYNTHETIC_DATA_URL)))
     assert terminal.status_code == 502, terminal.text
     terminal_body = terminal.json()
     assert terminal_body["error"]["code"] == "upstream_request_timeout"
@@ -806,9 +826,7 @@ async def test_final_metadata_crossing_the_cap_fails_before_send(async_client, i
     # Pin the cap one byte below the final frame: the pre-stamp estimate
     # still fits, so admission passes and the stamped frame is what crosses.
     monkeypatch.setattr(http_bridge_helpers_module, "_HTTP_BRIDGE_IMAGE_REQUEST_MAX_FRAME_BYTES", final_len - 1)
-    response = await async_client.post(
-        "/v1/responses", json=_body(_image_turn(_SMALL_LEGAL_IMAGE_URL))
-    )
+    response = await async_client.post("/v1/responses", json=_body(_image_turn(_SMALL_LEGAL_IMAGE_URL)))
     assert response.status_code == 400, response.text
     error = response.json()["error"]
     assert error["code"] == "payload_too_large"

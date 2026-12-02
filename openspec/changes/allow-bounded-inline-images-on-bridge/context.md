@@ -2,11 +2,9 @@
 
 ## Purpose
 
-Let bounded inline JPEG/PNG/WebP images keep their HTTP-responses-bridge session
-(connection + prompt-cache reuse) by default, make every oversize outcome an
-explicit client error, and stop treating upstream close 1009 as transport
-failure. Full rationale for the budgets and the default-on decision lives
-here; the requirement text stays normative.
+Bounded inline images can preserve bridge connection and cache reuse on an
+image-bearing turn. The [Responses compatibility delta](specs/responses-api-compat/spec.md)
+defines admission, rollback, and failure behavior.
 
 ## Evidence and budget arithmetic
 
@@ -52,26 +50,9 @@ here; the requirement text stays normative.
   the raw path; malformed parts are upstream validation questions. Splitting
   the shape verdict from the size verdict is what makes "size never selects
   the bypass" enforceable.
-- **Why close 1009 is classified at the reader/relay layer:** all adapters
-  surface the peer close code on the shared message object, and the terminal
-  surfacing path is shared, so one exact-code classifier covers aiohttp,
-  `websockets` and the native helper. A locally generated 1009 (an adapter's
-  own cap rejecting an inbound message) is deliberately classified the same:
-  both mean "a websocket message exceeded a message-size limit".
-- **Mixed shapes:** any unsupported shape anywhere keeps the blanket bypass
-  even when a sibling image is over budget (unsupported wins); an all-inline
-  request with any over-budget image is the explicit 400.
-
-## Failure modes
-
-- Image > 5,000,000 decoded bytes: pre-send 400 `payload_too_large`
-  (`param=input`, `invalid_request_error`); lane and reservation settle; the
-  next request proceeds.
-- Final frame > 64 MiB: same 400, raised at the early estimate and again at
-  the authoritative final measurement (catches metadata growth).
-- Upstream close 1009: 400 when uncommitted, SSE `response.failed` envelope
-  when committed; no retry, no exclusion/rotation, no error-health write.
-- Rollback `false`: every image request takes the blanket bypass again.
+- **Why close provenance matters:** a peer can reject a request frame before
+  parsing it. A local receive cap instead applies to upstream output, when
+  the request may already have executed.
 
 ## Example
 

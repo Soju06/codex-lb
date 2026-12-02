@@ -96,6 +96,7 @@ REALTIME_LIVE_CALL_ID_ROUTE_REGEX = (
 )
 _LIVE_CALL_ID_PATTERN = re.compile(rf"{REALTIME_LIVE_CALL_ID_ROUTE_REGEX}\Z")
 UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE = "upstream_websocket_liveness_timeout"
+UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE = "upstream_websocket_receive_limit"
 _WEBSOCKETS_KEEPALIVE_TIMEOUT_REASON = "keepalive ping timeout"
 _AIOHTTP_HEARTBEAT_TIMEOUT_PREFIX = "No PONG received after "
 
@@ -259,11 +260,8 @@ def _websocket_transport_error_code(exc: BaseException, *, uses_proxy: bool) -> 
 
 
 # RFC 6455 close code 1009: a websocket message exceeded a message-size
-# limit — the peer rejected an inbound frame, or the local adapter's own cap
-# rejected an inbound message (the shared close-code surface does not
-# distinguish the two; both mean "message too big"). This is deterministic
-# payload evidence about the REQUEST, not transport or account evidence:
-# bridge/relay owners classify it as the terminal, non-retryable client
+# limit. Adapters expose this code only for a received peer rejection.
+# Bridge/relay owners classify it as the terminal, non-retryable client
 # error ``payload_too_large`` instead of ``stream_incomplete``, so the
 # account is neither penalized nor rotated. The classification is
 # close-code-exact: 1006/None (generic disconnect) and 1000 (clean) keep
@@ -286,6 +284,7 @@ def is_account_neutral_websocket_error_code(error_code: str | None) -> bool:
     return error_code in {
         PROCESS_NETWORK_UNAVAILABLE_CODE,
         UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
+        UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE,
         "upstream_keepalive_timeout",
     }
 
@@ -361,6 +360,7 @@ async def _raise_websocket_send_error(
         isinstance(exc, ConnectionClosedError)
         and exc.rcvd is not None
         and is_upstream_message_too_big_close_code(exc.rcvd.code)
+        and not _websockets_local_receive_limit(exc)
     ):
         raise UpstreamWebSocketTransportError(
             upstream_websocket_payload_too_large_message(), error_code="payload_too_large"
@@ -426,6 +426,8 @@ class WebsocketsUpstreamWebSocket:
                 transport_ended=True,
             )
         except ConnectionClosedError as exc:
+            if _websockets_local_receive_limit(exc):
+                return _websocket_receive_limit_message()
             if self._preserve_close_semantics and exc.rcvd is not None:
                 return UpstreamWebSocketMessage(
                     kind="close",
@@ -626,9 +628,12 @@ class CodexUpstreamWebSocket:
                     error_code=UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
                     transport_ended=True,
                 )
+            close_code = _aiohttp_ws_close_code(self._websocket, msg)
+            if msg.type != aiohttp.WSMsgType.CLOSE and is_upstream_message_too_big_close_code(close_code):
+                return _websocket_receive_limit_message()
             return UpstreamWebSocketMessage(
                 kind="close",
-                close_code=_aiohttp_ws_close_code(self._websocket, msg),
+                close_code=close_code,
                 close_reason=_aiohttp_ws_close_reason(msg),
                 close_frame_received=msg.type == aiohttp.WSMsgType.CLOSE,
                 transport_ended=True,
@@ -637,8 +642,8 @@ class CodexUpstreamWebSocket:
             exception = (
                 msg.data if isinstance(msg.data, Exception) else _aiohttp_stored_liveness_exception(self._websocket)
             )
-            if isinstance(exception, aiohttp.WebSocketError) and exception.code == 1009:
-                return UpstreamWebSocketMessage(kind="error", close_code=1009, error=str(exception))
+            if isinstance(exception, aiohttp.WebSocketError) and is_upstream_message_too_big_close_code(exception.code):
+                return _websocket_receive_limit_message()
             error_code = (
                 _websocket_transport_error_code(exception, uses_proxy=True)
                 if exception is not None
@@ -1416,6 +1421,23 @@ async def connect_live_websocket(
         allow_direct_egress=allow_direct_egress,
         policy=_LIVE_SIDEBAND_WEBSOCKET_POLICY,
         subprotocols=subprotocols,
+    )
+
+
+def _websocket_receive_limit_message() -> UpstreamWebSocketMessage:
+    return UpstreamWebSocketMessage(
+        kind="error",
+        error="Upstream websocket response exceeded the local receive limit",
+        error_code=UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE,
+        transport_ended=True,
+    )
+
+
+def _websockets_local_receive_limit(exc: ConnectionClosedError) -> bool:
+    return (
+        exc.sent is not None
+        and is_upstream_message_too_big_close_code(exc.sent.code)
+        and (exc.rcvd is None or exc.rcvd_then_sent is False)
     )
 
 

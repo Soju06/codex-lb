@@ -27,7 +27,7 @@ Every admitted image SHALL be a non-empty strict base64 JPEG/PNG/WebP data URL d
 
 ### Requirement: Complete frames preserve history under a local cap
 
-An admitted image request SHALL be measured as the complete serialized response.create frame, including final metadata, against 67,108,864 bytes. Oversize SHALL fail before send without slimming history. Bridge sockets SHALL use the paired receive cap. This local cap SHALL NOT be represented as an upstream acceptance guarantee.
+An admitted image request SHALL be measured as the complete serialized response.create frame, including final metadata, against 67,108,864 bytes. Oversize SHALL fail before send without slimming history. Python WebSocket adapters for bridge sockets SHALL use the paired receive cap. This local cap SHALL NOT be represented as an upstream acceptance guarantee.
 
 #### Scenario: Metadata crosses the frame limit
 - **WHEN** a request passes the estimate but final metadata crosses the cap
@@ -48,16 +48,20 @@ Explicit false for CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED 
 
 ### Requirement: Message-too-large closes are terminal payload failures
 
-Close code1009, including adapter-generated local message-limit errors, SHALL be classified as non-retryable payload_too_large, not a network failure. It SHALL NOT rotate/exclude accounts or write error-health. Pending work and reservations SHALL settle normally.
+A peer close with code 1009 SHALL be classified as non-retryable `payload_too_large`. It SHALL NOT rotate or exclude accounts or write error-health. Pending work and reservations SHALL settle normally. A local receive-limit failure SHALL follow the account-neutral ambiguous transport path.
 
 #### Scenario: Before downstream commitment
-- **WHEN** a dispatched request closes1009 before any response event
+- **WHEN** the peer closes with code 1009 before any response event for a dispatched request
 - **THEN** HTTP400 invalid_request_error with param=input is returned after exactly one dispatch
 - **AND** the account can serve the next request
 
 #### Scenario: After downstream commitment
-- **WHEN** events were already streamed before1009
+- **WHEN** HTTP response events were already streamed before the peer closed with code 1009
 - **THEN** an SSE response.failed ends the stream without duplicating prior events
+
+#### Scenario: After sequenced WebSocket output
+- **WHEN** a direct downstream WebSocket has forwarded sequenced response events before the peer closes with code 1009
+- **THEN** the downstream WebSocket closes with 1011 without emitting a synthetic unsequenced terminal
 
 ### Requirement: Unacknowledged image sends are not blindly replayed
 

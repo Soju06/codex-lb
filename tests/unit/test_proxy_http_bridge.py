@@ -34208,6 +34208,62 @@ async def test_http_bridge_reader_retirement_recovers_concurrent_gate_waiter(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rejected", [True, False])
+async def test_http_bridge_reader_fences_eventless_peer_rejection(
+    monkeypatch: pytest.MonkeyPatch, rejected: bool
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    request = _make_eventless_http_bridge_owner()
+    request.operation_id = "operation-peer-rejection"
+    request.operation_dispatched = True
+    session = _make_bridge_session(
+        key_value="bridge-peer-rejection",
+        pending_requests=deque([request]),
+        queued_request_count=1,
+    )
+    session.durable_session_id = "session-peer-rejection"
+    session.durable_owner_epoch = 7
+    writes = Mock()
+    writes.mark_operation_rejected = AsyncMock(return_value=rejected)
+    writes.update_operation = AsyncMock(return_value=True)
+    service._durable_bridge = cast(Any, writes)
+
+    monkeypatch.setattr(service, "_fail_pending_websocket_requests", AsyncMock())
+    monkeypatch.setattr(service, "_retire_stale_pending_http_bridge_session", AsyncMock())
+    await service._fail_http_bridge_reader_and_maybe_retire(
+        session,
+        error_code="payload_too_large",
+        error_message="peer rejection",
+        upstream_close_code=1009,
+        penalize_account=False,
+    )
+
+    assert [call[0] for call in writes.mock_calls] == (
+        ["mark_operation_rejected"] if rejected else ["mark_operation_rejected", "update_operation"]
+    )
+    rejected_kwargs = writes.mark_operation_rejected.await_args.kwargs
+    assert rejected_kwargs["operation_id"] == "operation-peer-rejection"
+    assert rejected_kwargs["session_id"] == "session-peer-rejection"
+    assert rejected_kwargs["owner_epoch"] == 7
+    if not rejected:
+        assert writes.update_operation.await_args.kwargs["state"] == "unknown"
+
+
+def test_model_replacement_evidence_only_exempts_the_rejected_image_attempt() -> None:
+    request = _make_eventless_http_bridge_owner()
+    request.response_create_max_bytes_override = 64 * 1024 * 1024
+    request.response_create_attempt_count = 1
+    request.precreated_replay_reason = "account_model_unsupported"
+    request.precreated_replay_reason_attempt = 1
+
+    assert not http_bridge_helpers_module._http_bridge_image_send_is_ambiguous(request)
+    request.response_create_attempt_count = 2
+    assert http_bridge_helpers_module._http_bridge_image_send_is_ambiguous(request)
+    request.response_create_max_bytes_override = None
+    assert not http_bridge_helpers_module._http_bridge_image_send_is_ambiguous(request)
+
+
+@pytest.mark.asyncio
 async def test_http_bridge_reader_failure_classifies_each_operation_from_its_own_events(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -35542,8 +35598,10 @@ async def test_http_bridge_reader_failed_precreated_replay_retires_when_request_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("image_sent", [False, True])
 async def test_http_bridge_reader_unexpected_processing_error_fails_pending_request(
     monkeypatch: pytest.MonkeyPatch,
+    image_sent: bool,
 ) -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     release_live_session = AsyncMock()
@@ -35561,6 +35619,11 @@ async def test_http_bridge_reader_unexpected_processing_error_fails_pending_requ
         event_queue=asyncio.Queue(),
         transport="http",
     )
+    if image_sent:
+        request_state.response_create_max_bytes_override = 64 * 1024 * 1024
+        request_state.response_create_attempt_count = 1
+    text_sibling = _make_eventless_http_bridge_owner()
+    text_sibling.event_queue = asyncio.Queue()
     event_queue = request_state.event_queue
     assert event_queue is not None
     await asyncio.wait_for(event_queue.put("seed"), timeout=0.1)
@@ -35583,10 +35646,10 @@ async def test_http_bridge_reader_unexpected_processing_error_fails_pending_requ
         account=cast(Any, SimpleNamespace(id="acc-1", status=AccountStatus.ACTIVE)),
         upstream=upstream,
         upstream_control=proxy_service._WebSocketUpstreamControl(),
-        pending_requests=deque([request_state]),
+        pending_requests=deque([request_state, text_sibling]),
         pending_lock=anyio.Lock(),
         response_create_gate=gate,
-        queued_request_count=1,
+        queued_request_count=2,
         last_used_at=time.monotonic(),
         idle_ttl_seconds=120.0,
         durable_session_id="durable-reader-crash",
@@ -35609,6 +35672,10 @@ async def test_http_bridge_reader_unexpected_processing_error_fails_pending_requ
     assert failed_event is not None
     assert '"code":"stream_incomplete"' in failed_event
     assert "reader" in failed_event
+    assert ("Automatic replay was suppressed" in failed_event) is image_sent
+    sibling_failure = await asyncio.wait_for(text_sibling.event_queue.get(), timeout=0.1)
+    assert sibling_failure is not None
+    assert "Automatic replay was suppressed" not in sibling_failure
     assert await asyncio.wait_for(event_queue.get(), timeout=0.1) is None
     assert session.closed is True
     assert list(session.pending_requests) == []
@@ -35620,7 +35687,7 @@ async def test_http_bridge_reader_unexpected_processing_error_fails_pending_requ
         draining=False,
     )
     cast(Any, upstream).close.assert_awaited_once()
-    write_request_log.assert_awaited_once()
+    assert write_request_log.await_count == 2
 
 
 @pytest.mark.asyncio

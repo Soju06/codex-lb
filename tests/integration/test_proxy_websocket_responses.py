@@ -14321,9 +14321,12 @@ def test_backend_responses_websocket_sequenced_accepted_capacity_error_is_not_re
     assert recovered_upstream.sent_text == []
 
 
+@pytest.mark.parametrize(("close_code", "expected_error"), [(1011, "stream_incomplete"), (1009, "payload_too_large")])
 def test_backend_responses_websocket_sequenced_accepted_abrupt_close_fails_closed_without_replay(
     app_instance,
     monkeypatch,
+    close_code,
+    expected_error,
 ):
     """#2127 round 4 P2-B, transport-close twin: after a sequenced accepted
     prelude the abrupt close keeps the existing contract (scenario "sequenced
@@ -14349,7 +14352,7 @@ def test_backend_responses_websocket_sequenced_accepted_abrupt_close_fails_close
                     },
                     1,
                 ),
-                _FakeUpstreamMessage("close", close_code=1011),
+                _FakeUpstreamMessage("close", close_code=close_code),
             ]
         ],
     )
@@ -14371,7 +14374,7 @@ def test_backend_responses_websocket_sequenced_accepted_abrupt_close_fails_close
     assert len(failover.request_logs) == 1
     assert failover.request_logs[0]["request_id"] == "resp_ws_seq_accepted_closed"
     assert failover.request_logs[0]["status"] == "error"
-    assert failover.request_logs[0]["error_code"] == "stream_incomplete"
+    assert failover.request_logs[0]["error_code"] == expected_error
 
 
 def test_backend_responses_websocket_does_not_replay_accepted_capacity_error_after_output_item(

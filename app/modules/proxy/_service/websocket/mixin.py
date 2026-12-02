@@ -59,6 +59,7 @@ from app.core.clients.proxy import codex_control_request as core_codex_control_r
 from app.core.clients.proxy import compact_responses as core_compact_responses  # noqa: F401
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
+    UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE,
     UpstreamWebSocket,
     UpstreamWebSocketTransportError,
     filter_inbound_websocket_headers,
@@ -1305,10 +1306,10 @@ async def _process_upstream_websocket_transport_end(
     # already-sent response.create was accepted. Keep it account-neutral and
     # terminal: replay here could duplicate work, billing, or tool side effects.
     account_neutral = is_account_neutral_websocket_error_code(message_error_code)
-    if account_neutral:
+    if account_neutral or payload_too_large_close:
         if any(state.last_downstream_sequence_number is not None for state in reader_owned):
             replay_refusal_reasons.append("sequenced_downstream_frame")
-    elif not payload_too_large_close:
+    else:
         replay_request_state = await _pop_replayable_precreated_websocket_request_state(
             reader_owned,
             pending_lock=anyio.Lock(),
@@ -1351,7 +1352,11 @@ async def _process_upstream_websocket_transport_end(
         account_id_value=account_id_value,
         pending_requests=reader_owned,
         pending_lock=anyio.Lock(),
-        error_code=message_error_code or "stream_incomplete",
+        error_code=(
+            "stream_incomplete"
+            if message_error_code == UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
+            else message_error_code or "stream_incomplete"
+        ),
         error_message=(
             _upstream_websocket_payload_too_large_message()
             if payload_too_large_close

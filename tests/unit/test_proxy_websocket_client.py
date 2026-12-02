@@ -264,6 +264,24 @@ class _FailingCodexClient:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("peer_first", [False, True])
+async def test_direct_adapter_distinguishes_local_receive_limit_from_peer_close(peer_first: bool) -> None:
+    close = Close(1009, "message too big")
+    connection = SimpleNamespace(recv=AsyncMock(side_effect=ConnectionClosedError(close, close, peer_first)))
+    message = await WebsocketsUpstreamWebSocket(
+        cast(Any, connection), uses_proxy=False, preserve_close_semantics=True
+    ).receive()
+
+    assert message.transport_ended
+    assert message.close_frame_received is peer_first
+    if peer_first:
+        assert (message.kind, message.close_code, message.error_code) == ("close", 1009, None)
+    else:
+        assert (message.kind, message.close_code) == ("error", None)
+        assert message.error_code == proxy_websocket_module.UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
+
+
+@pytest.mark.asyncio
 async def test_live_direct_adapter_preserves_abnormal_close_code_and_reason() -> None:
     class Connection:
         async def recv(self):
@@ -467,6 +485,26 @@ async def test_routed_adapter_classifies_heartbeat_timeout_stored_between_receiv
 
     assert message.kind == "error"
     assert message.error_code == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("peer_close", [False, True])
+async def test_routed_adapter_distinguishes_local_receive_limit_from_peer_close(peer_close: bool) -> None:
+    if peer_close:
+        incoming = aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1009, "message too big")
+    else:
+        incoming = aiohttp.WSMessage(aiohttp.WSMsgType.ERROR, aiohttp.WebSocketError(1009, "local receive limit"), None)
+    websocket = CodexUpstreamWebSocket(SimpleNamespace(receive=AsyncMock(return_value=incoming)))
+    message = await websocket.receive()
+
+    assert message.transport_ended
+    assert message.close_frame_received is peer_close
+    if peer_close:
+        assert (message.kind, message.close_code, message.error_code) == ("close", 1009, None)
+    else:
+        assert message.kind == "error"
+        assert message.close_code is None
+        assert message.error_code == proxy_websocket_module.UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
 
 
 @pytest.mark.asyncio

@@ -747,7 +747,7 @@ def _http_bridge_image_send_is_ambiguous(request_state: _WebSocketRequestState) 
         and request_state.response_create_attempt_count > 0
         and request_state.response_id is None
         and request_state.replay_downstream_response_id is None
-        and request_state.precreated_replay_reason is None
+        and request_state.precreated_replay_reason_attempt != request_state.response_create_attempt_count
         and request_state.capacity_rejected_response_create_attempt != request_state.response_create_attempt_count
     )
 

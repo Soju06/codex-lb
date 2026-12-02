@@ -33,6 +33,7 @@ from app.core.clients.proxy import compact_responses as core_compact_responses  
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
     UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
+    UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE,
     UpstreamWebSocketMessage,
     UpstreamWebSocketTransportError,
     is_account_neutral_websocket_error_code,
@@ -1187,19 +1188,12 @@ async def _http_bridge_receive_timeout_with_eventless_deadline(
             )
             is not None
         ]
-        ambiguous_image_send = any(
-            _http_bridge_image_send_is_ambiguous(request_state) for request_state in session.pending_requests
-        )
     if not deadlines:
         return receive_timeout
     eventless_timeout = _WebSocketReceiveTimeout(
         timeout_seconds=max(0.0, min(deadlines) - now),
         error_code=_HTTP_BRIDGE_MISSING_RESPONSE_CREATED_TIMEOUT_DETAIL,
-        error_message=(
-            _http_bridge_eventless_timeout_message(0, ambiguous_image_send=True)
-            if ambiguous_image_send
-            else "Upstream did not acknowledge response.create before the client-safe deadline"
-        ),
+        error_message="Upstream did not acknowledge response.create before the client-safe deadline",
         fail_all_pending=True,
     )
     if receive_timeout is None or eventless_timeout.timeout_seconds <= receive_timeout.timeout_seconds:
@@ -1763,6 +1757,18 @@ class _HTTPBridgeUpstreamEventsMixin:
                 default=0,
             )
             pending_request_states = list(session.pending_requests)
+            if error_code != "payload_too_large":
+                for request_state in pending_request_states:
+                    if getattr(request_state, "response_create_max_bytes_override", None) is not None and (
+                        _http_bridge_image_send_is_ambiguous(request_state)
+                    ):
+                        request_state.error_message_override = (
+                            _http_bridge_eventless_timeout_message(0, ambiguous_image_send=True)
+                            if retire_detail == _HTTP_BRIDGE_MISSING_RESPONSE_CREATED_TIMEOUT_DETAIL
+                            else _http_bridge_ambiguous_image_warning(
+                                request_state.error_message_override or error_message
+                            )
+                        )
         upstream_output_seen = any(
             getattr(request_state, "upstream_model_output_seen", False) for request_state in pending_request_states
         )
@@ -1840,6 +1846,35 @@ class _HTTPBridgeUpstreamEventsMixin:
                 or getattr(request_state, "upstream_model_output_seen", False)
                 else "unknown"
             )
+            if (
+                error_code == "payload_too_large"
+                and upstream_close_code is not None
+                and close_classification == "payload_too_large"
+                and len(pending_request_states) == 1
+                and operation_state == "unknown"
+                and request_state.response_id is None
+                and request_state.operation_dispatched
+                and session.durable_session_id is not None
+                and session.durable_owner_epoch is not None
+            ):
+                # A peer rejection can be attributed only to a lone,
+                # unacknowledged dispatch.
+                try:
+                    rejected = await self._durable_bridge.mark_operation_rejected(
+                        operation_id=request_state.operation_id,
+                        session_id=session.durable_session_id,
+                        instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                        owner_epoch=session.durable_owner_epoch,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to persist rejected HTTP bridge operation operation_id=%s",
+                        request_state.operation_id,
+                        exc_info=True,
+                    )
+                else:
+                    if rejected:
+                        continue
             await _update_http_bridge_operation_state(
                 self,
                 session,
@@ -2420,6 +2455,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                         error_code=(
                             "payload_too_large"
                             if payload_too_large_close
+                            else "stream_incomplete"
+                            if message.error_code == UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
                             else message.error_code or "stream_incomplete"
                         ),
                         error_message=(
@@ -3644,6 +3681,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         ):
             rejected_account_id = session.account.id
             status_request_state.precreated_replay_reason = _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
+            status_request_state.precreated_replay_reason_attempt = status_request_state.response_create_attempt_count
             status_request_state.precreated_replay_account_id = rejected_account_id
             previous_upstream_turn_state = session.upstream_turn_state
             previous_downstream_turn_state = session.downstream_turn_state

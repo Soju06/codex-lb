@@ -32,16 +32,13 @@ here; the contracts below are local engineering policy under that evidence.
   malformed base64, `file_id`/`sediment` references and `image_generation`
   requests keep today's bypass/reject behavior; any unsupported shape
   anywhere wins over an over-budget sibling.
-- **Close 1009 is terminal payload evidence.** An upstream websocket close
-  1009 is classified as the same non-retryable 400 `payload_too_large`
-  client error (SSE `response.failed` envelope once events have streamed),
-  with no account penalty, exclusion or rotation; 1006/None and 1000 keep
-  their existing semantics.
-- **Transport plumbing for the 64 MiB envelope.** Bridge upstream sockets
-  get per-connection 64 MiB receive caps on every adapter, and the native
-  helper's oversized websocket-text IPC is carried as chunked
-  `websocket_text` events under the required `websocket_text_chunking_v1`
-  pair capability, with the native frame/message caps coupled.
+- **Peer close 1009 is terminal payload evidence.** The bridge returns 400
+  before HTTP commitment and a terminal SSE failure after commitment. Direct
+  WebSocket clients with sequenced output receive a 1011 socket close to
+  preserve event ordering. Local receive-cap exhaustion is an ambiguous
+  transport outcome.
+- **Python transport plumbing for the 64 MiB envelope.** This change carries
+  Python per-connection sizing. Native large-frame IPC is deferred.
 
 ## Capabilities
 
@@ -56,6 +53,5 @@ here; the contracts below are local engineering policy under that evidence.
 - Text-only behavior is unchanged everywhere (same budgets, same slimming).
 - One new setting (settings surface 97, simplicity budget fenced to match);
   no dashboard column; docs go to `docs/routing.md` and this change only.
-- Python and the native egress helper must deploy as a pair: the parent
-  refuses a helper without `websocket_text_chunking_v1` at the handshake.
+- Native large-frame rollout needs separate IPC and compatibility validation.
 - Refs #2465 (partial: Blocker 2), #2409, #2425, #2455.

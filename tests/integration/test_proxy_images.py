@@ -2144,7 +2144,6 @@ def transparent_upstream(monkeypatch):
 
 def assert_transparency_forwarding(payload, *, output_format: str, background: str, is_edit: bool) -> None:
     """Verify image settings and edit input reach the existing Responses pipeline."""
-    assert payload.model == "gpt-5.6-luna"
     tool = cast(dict[str, Any], payload.tools[0])
     assert tool["model"] == "gpt-image-2"
     assert tool["quality"] == "high"

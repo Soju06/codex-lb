@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 
 from app.dependencies import get_proxy_service_for_app
-from app.modules.proxy._service.http_bridge import quarantine
+from app.modules.proxy._service.http_bridge import quarantine, upstream_events
 from tests.integration.http_quarantine_fixtures import arm, complete, seed_durable_poison
 from tests.integration.http_quarantine_fixtures import quarantine_clock as quarantine_clock
 from tests.integration.test_http_responses_bridge import (
@@ -126,8 +127,6 @@ async def test_completion_separates_local_failure_from_durable_adoption(
 async def test_predecessor_completion_preserves_replacement_evidence(
     async_client, app_instance, promotion_transport, monkeypatch, evidence, registered_owner
 ):
-    from dataclasses import replace
-
     service = get_proxy_service_for_app(app_instance)
     process = service._process_http_bridge_upstream_text
     register = service._register_http_bridge_previous_response_id
@@ -175,3 +174,72 @@ async def test_predecessor_completion_preserves_replacement_evidence(
     finally:
         if original is not None:
             service._http_bridge_sessions[original.key] = original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["detached-predecessor", "weak-successor", "canonical-successor"])
+async def test_completion_applies_explicit_fence_only_for_the_quarantine_owner(
+    async_client, app_instance, promotion_transport, monkeypatch, owner
+):
+    service = get_proxy_service_for_app(app_instance)
+    process = service._process_http_bridge_upstream_text
+    register = service._register_http_bridge_previous_response_id
+    clear = upstream_events._clear_http_bridge_quarantine
+    registry = quarantine._http_bridge_quarantine_registry(service)
+    predecessor = successor = entry = None
+    observed_generation = None
+
+    async def arrange_evidence(session, text, *args, **kwargs):
+        nonlocal predecessor, successor, entry
+        if json.loads(text).get("type") == "response.completed":
+            # Replace an expired strike before completion captures either
+            # fence. Both fences match the new entry, so identity must decide.
+            predecessor = session
+            arm(service, session, "first-strike")
+            evicted_generation = registry[session.key].generation
+            quarantine._prune_http_bridge_quarantine_registry(
+                registry, 101.0 + quarantine._HTTP_BRIDGE_QUARANTINE_TTL_SECONDS
+            )
+            assert session.key not in registry
+            successor = replace(session)
+            entry_owner = successor if owner == "weak-successor" else session
+            arm(service, entry_owner, "weaker")
+            entry = registry[session.key]
+            assert entry.generation > evicted_generation
+            assert entry.owner_ref is not None and entry.owner_ref() is entry_owner
+        return await process(session, text, *args, **kwargs)
+
+    async def detach_after_registration(session, *args, **kwargs):
+        assert await register(session, *args, **kwargs)
+        assert session is predecessor
+        async with service._http_bridge_lock:
+            assert service._detach_http_bridge_session_locked(session.key, expected_session=session) is session
+            if owner == "canonical-successor":
+                assert successor is not None
+                service._http_bridge_sessions[session.key] = successor
+        return True
+
+    def observe_clear(proxy, session, *, key_generation, **kwargs):
+        nonlocal observed_generation
+        assert session is predecessor
+        assert entry is not None
+        assert service._http_bridge_detached_sessions[id(session)] is session
+        assert service._http_bridge_sessions.get(session.key) is (successor if owner == "canonical-successor" else None)
+        assert key_generation == entry.generation
+        assert kwargs["local_failure_fence"] >= entry.local_failure_generation
+        observed_generation = key_generation
+        clear(proxy, session, key_generation=key_generation, **kwargs)
+
+    monkeypatch.setattr(service, "_process_http_bridge_upstream_text", arrange_evidence)
+    monkeypatch.setattr(service, "_register_http_bridge_previous_response_id", detach_after_registration)
+    monkeypatch.setattr(upstream_events, "_clear_http_bridge_quarantine", observe_clear)
+
+    await complete(async_client)
+    assert predecessor is not None and entry is not None
+    assert observed_generation == entry.generation
+    if owner == "detached-predecessor":
+        assert predecessor.key not in registry
+        assert not predecessor.quarantined
+    else:
+        assert registry[predecessor.key] is entry
+        assert entry.quarantined_until == 700.0

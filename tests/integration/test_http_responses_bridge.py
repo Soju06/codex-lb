@@ -24,13 +24,13 @@ from sqlalchemy import select, update
 import app.core.middleware.dashboard_overrides as dashboard_overrides_middleware_module
 import app.modules.proxy.load_balancer as load_balancer_module
 import app.modules.proxy.service as proxy_module
-from app.core.clients.proxy_websocket import UpstreamWebSocketMessage as _FakeUpstreamMessage
-from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.clients.proxy_websocket import (
     UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
     UpstreamWebSocketTransportError,
 )
+from app.core.clients.proxy_websocket import UpstreamWebSocketMessage as _FakeUpstreamMessage
 from app.core.clock import REAL_CLOCK, REAL_SCHEDULER
+from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import Settings
 from app.core.openai.model_registry import ModelRegistry
 from app.core.types import JsonValue
@@ -1727,7 +1727,7 @@ async def test_http_bridge_routing_hint_is_first_handshake_only(async_client, mo
     account_id = await _import_account(async_client, "acc_hint_reuse", "hint-reuse@example.com")
     account = await _get_account(account_id)
     upstream = _FakeBridgeUpstreamWebSocket("resp_hint_reuse")
-    handshakes: list[NativeWebSocketRequest] = []
+    handshake_headers: list[dict[str, str]] = []
 
     async def select_account(self, deadline, **kwargs):
         return AccountSelection(account=account, error_message=None, error_code=None)
@@ -1749,12 +1749,27 @@ async def test_http_bridge_routing_hint_is_first_handshake_only(async_client, mo
     native_socket.response_header = upstream.response_header
 
     async def connect_native(request: NativeWebSocketRequest):
-        handshakes.append(request)
+        handshake_headers.append(dict(request.headers))
         return native_socket
+
+    async def receive_python():
+        message = await upstream.receive()
+        assert message.kind == "text" and message.text is not None
+        return message.text
+
+    async def connect_python(_url, *, additional_headers, **_kwargs):
+        handshake_headers.append(dict(additional_headers))
+        return SimpleNamespace(
+            send=upstream.send_text,
+            recv=receive_python,
+            close=close_native,
+            response=SimpleNamespace(headers={}),
+        )
 
     native_client = Mock()
     native_client.websocket = connect_native
     monkeypatch.setattr(websocket_client, "discover_native_egress_client", lambda: native_client)
+    monkeypatch.setattr(websocket_client, "websocket_connect", connect_python)
     monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", select_account)
     monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
 
@@ -1787,8 +1802,8 @@ async def test_http_bridge_routing_hint_is_first_handshake_only(async_client, mo
 
     # Then the first header remains; second-frame tier absence never reconnects.
     assert any(event["type"] == "response.completed" for event in second)
-    assert len(handshakes) == 1
-    assert handshakes[0].headers.get("x-codex-routing-hint") == "model=gpt-5.4;tier=priority"
+    assert len(handshake_headers) == 1
+    assert handshake_headers[0].get("x-codex-routing-hint") == "model=gpt-5.4;tier=priority"
     frames = [json.loads(text) for text in upstream.sent_text]
     assert len(frames) == 2
     assert frames[0]["service_tier"] == "priority"

@@ -101,7 +101,6 @@ async def test_native_websocket_oversized_integers_preserve_peer_exchanges() -> 
 
 
 @pytest.mark.asyncio
-async def test_native_websocket_values_and_policy_match_python(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_bridge_parser_finishes_completed_scope_without_native_helper(bridge_parser_session: Any) -> None:
     process = AsyncMock()
     harness = SimpleNamespace(_process_parsed_http_bridge_upstream_event=process)

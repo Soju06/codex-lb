@@ -2612,6 +2612,60 @@ class _HTTPBridgeStreamingMixin:
                 switch_to_account_neutral_replay()
                 continue
             break
+
+        async def reject_abandoned_delta(
+            session: _HTTPBridgeSession,
+            key: _HTTPBridgeSessionKey,
+            candidate: ResponsesRequest,
+            has_previous_response_id: bool,
+        ) -> None:
+            if has_previous_response_id or _http_bridge_payload_looks_like_full_resend(candidate):
+                return
+            # A delta-only payload with no anchor anywhere relies on server
+            # memory this proxy may have just abandoned. When the key's
+            # poison quarantine is active — or the durable circuit row still
+            # records the poison episode, which is what another replica or a
+            # restarted worker sees — dispatching it unanchored would start a
+            # new conversation and silently drop the prior context, which
+            # the delta-only contract forbids. Fail closed instead so the
+            # client resends its full history.
+            unanchored_delta_poisoned = _http_bridge_session_key_poison_quarantined(self, key)
+            if not unanchored_delta_poisoned:
+                await self._load_http_bridge_retry_circuit(session)
+                unanchored_delta_poisoned = _http_bridge_session_key_poison_quarantined(self, key)
+            if not unanchored_delta_poisoned:
+                # A settled abandonment leaves neither a quarantine nor a
+                # poison row; the tombstone detail on the zeroed circuit row
+                # is the durable record a restarted worker or another
+                # replica reads before dispatching a delta as a brand-new
+                # conversation.
+                async with self._http_bridge_retry_circuit_lock:
+                    tombstone_state = self._http_bridge_retry_circuits.get(key)
+                unanchored_delta_poisoned = bool(
+                    tombstone_state is not None
+                    and tombstone_state.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
+                )
+            if unanchored_delta_poisoned:
+                _log_http_bridge_event(
+                    "previous_response_poisoned_anchor_fail_fast",
+                    key,
+                    account_id=None,
+                    model=candidate.model,
+                    detail="outcome=unanchored_delta_fail_closed",
+                    cache_key_family=key.affinity_kind,
+                    model_class=_extract_model_class(candidate.model) if candidate.model else None,
+                    owner_check_applied=True,
+                )
+                raise ProxyResponseError(
+                    404,
+                    openai_error(
+                        "bridge_previous_response_not_found",
+                        "The conversation state this request relies on was abandoned "
+                        "after repeated upstream failures; resend the full "
+                        "conversation history or start a new conversation.",
+                    ),
+                )
+
         if isinstance(session_or_forward, _HTTPBridgeOwnerForward):
             await _current_origin_legacy_owner_anchor_lookup(
                 durable_bridge=self._durable_bridge,
@@ -2658,17 +2712,60 @@ class _HTTPBridgeStreamingMixin:
                     effective_payload.previous_response_id is not None
                     and _http_bridge_should_attempt_local_previous_response_recovery(exc)
                 )
-                should_attempt_bootstrap_rebind = (
-                    not owner_forward_fresh_replay
-                    and _http_bridge_should_attempt_local_bootstrap_rebind(
-                        exc,
-                        owner_pre_dispatch=_owner_forward_failure_was_pre_dispatch(exc),
-                        key=bridge_session_key,
+                drain_refusal = _http_bridge_error_code(
+                    exc
+                ) == "bridge_drain_active" and _owner_forward_failure_was_pre_dispatch(exc)
+                rebind_key = session_or_forward.key if drain_refusal else bridge_session_key
+
+                def can_rebind(error: ProxyResponseError, lookup: DurableBridgeLookup | None) -> bool:
+                    return _http_bridge_should_attempt_local_bootstrap_rebind(
+                        error,
+                        owner_pre_dispatch=drain_refusal,
+                        key=rebind_key,
                         headers=headers,
                         payload=effective_payload,
                         previous_response_id=effective_payload.previous_response_id,
-                        durable_lookup=durable_lookup,
+                        durable_lookup=lookup,
                     )
+
+                if (
+                    drain_refusal
+                    and rebind_key == bridge_session_key
+                    and durable_lookup is not None
+                    and not can_rebind(exc, durable_lookup)
+                    and can_rebind(exc, None)
+                ):
+                    try:
+                        refreshed_lookup = await self._durable_bridge.lookup_request_targets(
+                            session_key_kind=rebind_key.affinity_kind,
+                            session_key_value=rebind_key.affinity_key,
+                            api_key_id=rebind_key.api_key_id,
+                            turn_state=None,
+                            session_header=durable_session_header_alias,
+                            previous_response_id=None,
+                        )
+                    except Exception as lookup_error:
+                        raise exc from lookup_error
+                    # Only the lease may have changed. The recovery decisions
+                    # above still depend on the original continuity metadata.
+                    if refreshed_lookup is not None:
+                        continuity_snapshot = dataclasses.replace(
+                            refreshed_lookup,
+                            owner_instance_id=durable_lookup.owner_instance_id,
+                            owner_process_epoch=durable_lookup.owner_process_epoch,
+                            owner_epoch=durable_lookup.owner_epoch,
+                            lease_expires_at=durable_lookup.lease_expires_at,
+                            state=durable_lookup.state,
+                        )
+                        if continuity_snapshot != durable_lookup:
+                            raise
+                    elif durable_lookup.latest_response_id is not None:
+                        raise
+                    durable_lookup = refreshed_lookup
+                should_attempt_bootstrap_rebind = (
+                    not owner_forward_fresh_replay
+                    and (not drain_refusal or rebind_key == bridge_session_key)
+                    and can_rebind(exc, durable_lookup)
                 )
                 should_attempt_turn_state_takeover = False
                 if (
@@ -2812,11 +2909,7 @@ class _HTTPBridgeStreamingMixin:
                                 (should_attempt_bootstrap_rebind or should_attempt_turn_state_takeover)
                                 and not owner_forward_fresh_replay
                             ),
-                            drain_recovery_rebind=(
-                                should_attempt_bootstrap_rebind
-                                and _owner_forward_failure_was_pre_dispatch(exc)
-                                and _http_bridge_error_code(exc) == "bridge_drain_active"
-                            ),
+                            drain_recovery_rebind=should_attempt_bootstrap_rebind and drain_refusal,
                             durable_lookup=durable_lookup,
                             request_stage=(
                                 request_state.request_stage
@@ -2829,6 +2922,7 @@ class _HTTPBridgeStreamingMixin:
                             ),
                             preferred_account_id=request_state.preferred_account_id,
                             preferred_account_has_continuity_provenance=preferred_account_has_continuity_provenance,
+                            fallback_on_preferred_account_unavailable=not file_required_preferred_account,
                             request_usage_budget=request_state.request_usage_budget,
                             session_header_fallback_key=session_header_fallback_key,
                             request_deadline=request_deadline,
@@ -2839,7 +2933,7 @@ class _HTTPBridgeStreamingMixin:
                     except ProxyResponseError as capacity_exc:
                         if (
                             should_attempt_bootstrap_rebind
-                            and _http_bridge_error_code(exc) == "bridge_drain_active"
+                            and drain_refusal
                             and _http_bridge_error_code(capacity_exc) == "bridge_instance_mismatch"
                         ):
                             # The claim lost a race to a live foreign lease:
@@ -2987,6 +3081,10 @@ class _HTTPBridgeStreamingMixin:
                             if recovery_payload.model
                             else None,
                         )
+                if should_attempt_bootstrap_rebind and drain_refusal:
+                    await reject_abandoned_delta(
+                        session, rebind_key, recovery_payload, recovery_payload.previous_response_id is not None
+                    )
                 recovery_injected_input = _http_bridge_interrupted_tool_outputs_input(
                     session,
                     payload=recovery_payload,
@@ -3025,6 +3123,7 @@ class _HTTPBridgeStreamingMixin:
                         request_state.request_stage if owner_forward_fresh_replay else "reattach"
                     )
                     retry_request_state.preferred_account_id = request_state.preferred_account_id
+                    retry_request_state.file_required_preferred_account = file_required_preferred_account
                     retry_request_state.excluded_account_ids.update(request_state.excluded_account_ids)
                     if recovery_anchor_input_count is not None:
                         retry_request_state.input_item_count = recovery_anchor_input_count
@@ -3223,51 +3322,7 @@ class _HTTPBridgeStreamingMixin:
         has_previous_response_id = (
             proxy_injected_previous_response_id or effective_payload.previous_response_id is not None
         )
-        if not has_previous_response_id and not _http_bridge_payload_looks_like_full_resend(effective_payload):
-            # A delta-only payload with no anchor anywhere relies on server
-            # memory this proxy may have just abandoned. When the key's
-            # poison quarantine is active — or the durable circuit row still
-            # records the poison episode, which is what another replica or a
-            # restarted worker sees — dispatching it unanchored would start a
-            # new conversation and silently drop the prior context, which
-            # the delta-only contract forbids. Fail closed instead so the
-            # client resends its full history.
-            unanchored_delta_poisoned = _http_bridge_session_key_poison_quarantined(self, bridge_session_key)
-            if not unanchored_delta_poisoned:
-                await self._load_http_bridge_retry_circuit(session)
-                unanchored_delta_poisoned = _http_bridge_session_key_poison_quarantined(self, bridge_session_key)
-            if not unanchored_delta_poisoned:
-                # A settled abandonment leaves neither a quarantine nor a
-                # poison row; the tombstone detail on the zeroed circuit row
-                # is the durable record a restarted worker or another
-                # replica reads before dispatching a delta as a brand-new
-                # conversation.
-                async with self._http_bridge_retry_circuit_lock:
-                    tombstone_state = self._http_bridge_retry_circuits.get(bridge_session_key)
-                unanchored_delta_poisoned = bool(
-                    tombstone_state is not None
-                    and tombstone_state.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
-                )
-            if unanchored_delta_poisoned:
-                _log_http_bridge_event(
-                    "previous_response_poisoned_anchor_fail_fast",
-                    bridge_session_key,
-                    account_id=None,
-                    model=effective_payload.model,
-                    detail="outcome=unanchored_delta_fail_closed",
-                    cache_key_family=bridge_session_key.affinity_kind,
-                    model_class=_extract_model_class(effective_payload.model) if effective_payload.model else None,
-                    owner_check_applied=True,
-                )
-                raise ProxyResponseError(
-                    404,
-                    openai_error(
-                        "bridge_previous_response_not_found",
-                        "The conversation state this request relies on was abandoned "
-                        "after repeated upstream failures; resend the full "
-                        "conversation history or start a new conversation.",
-                    ),
-                )
+        await reject_abandoned_delta(session, bridge_session_key, effective_payload, has_previous_response_id)
         incoming_input = effective_payload.input
         stored_count = session.last_completed_input_count
         stored_fingerprint = session.last_completed_input_prefix_fingerprint

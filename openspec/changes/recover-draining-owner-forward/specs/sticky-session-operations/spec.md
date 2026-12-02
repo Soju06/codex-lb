@@ -2,13 +2,11 @@
 
 ### Requirement: Draining owner-forward rejection can recover only before dispatch
 
-The origin MAY rebind an owner-forwarded HTTP bridge bootstrap request only
-after a pre-dispatch `bridge_drain_active` rejection. The bridge key MUST be a
-session-header or thread-header key, and the incoming request MUST NOT carry a
-turn-state header.
-The local claim MUST NOT replace a live foreign lease, regardless of the
-earlier routing lookup. If a live foreign lease blocks the claim, the origin
-MUST preserve the owner's rejection.
+The origin MAY rebind a pre-dispatch `bridge_drain_active` refusal for a
+forwarded session-header or thread-header bootstrap without incoming turn state.
+A refusal for an internal parallel fork MUST be preserved. A local claim MUST
+NOT replace a live foreign lease. If the lease blocks the claim, the origin MUST
+preserve the owner's rejection.
 
 #### Scenario: Pre-dispatch drain rejection rebinds bootstrap request
 
@@ -19,6 +17,18 @@ MUST preserve the owner's rejection.
 - **AND** no live foreign lease blocks the local claim
 - **WHEN** the origin evaluates local bootstrap recovery
 - **THEN** it may create or reuse a local bridge session for the request
+
+### Requirement: Drain recovery refreshes an earlier blocking lease
+
+The origin MUST refresh an earlier blocking lease lookup after receiving an
+eligible pre-dispatch drain refusal.
+
+#### Scenario: The owner released its lease during forwarding
+
+- **GIVEN** the origin read a live lease before forwarding an eligible request
+- **WHEN** it receives a pre-dispatch drain refusal
+- **THEN** it rechecks the lease and permits the claim only when ownership no
+  longer blocks recovery and the established continuity context is unchanged
 
 ### Requirement: Turn-state requests preserve the drain rejection
 
@@ -71,3 +81,21 @@ same request.
 - **WHEN** the origin submits it locally
 - **THEN** it has reused or settled the original reservation and does not hold two
   reservations for that request
+
+### Requirement: Drain rebind preserves continuity and file ownership
+
+A locally recovered request MUST apply the abandoned-anchor guard before
+submission. An input file's required account MUST remain mandatory through
+local session creation and reconnect.
+
+#### Scenario: An abandoned delta requires the client to resend history
+
+- **GIVEN** a drain rebind with an abandoned-anchor tombstone
+- **WHEN** the input is an unanchored delta
+- **THEN** the bridge returns the history-resend error without submitting upstream
+
+#### Scenario: Reconnect preserves a required file account
+
+- **GIVEN** a request with an input file that requires a specific account
+- **WHEN** a locally rebound session reconnects
+- **THEN** it fails closed when the file's account is unavailable

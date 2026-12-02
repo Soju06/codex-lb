@@ -147,7 +147,7 @@ async def list_request_log_filter_options(
     principal: DashboardPrincipal = Depends(validate_dashboard_session),
     context: RequestLogsContext = Depends(get_request_logs_context),
 ) -> RequestLogFilterOptionsResponse:
-    _ = status  # Keep input backward compatible but do not self-filter status facet.
+    """Return dashboard facets for the requested filters."""
     parsed_options: list[ServiceRequestLogModelOption] | None = None
     if model_option:
         parsed = [_parse_model_option(value) for value in model_option]
@@ -156,6 +156,7 @@ async def list_request_log_filter_options(
     options = await context.service.list_filter_options(
         since=effective_since,
         until=until,
+        status=status,
         account_ids=account_id,
         api_key_ids=api_key_id,
         model_options=parsed_options,

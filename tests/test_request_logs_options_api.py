@@ -737,6 +737,7 @@ async def _add_upstream_log(
     kind: str | None = "openai_compatible",
     model: str = "gpt-5.1",
     requested_at=None,
+    status: str = "success",
 ):
     return await logs_repo.add_log(
         account_id=None,
@@ -745,7 +746,7 @@ async def _add_upstream_log(
         input_tokens=1,
         output_tokens=1,
         latency_ms=10,
-        status="success",
+        status=status,
         error_code=None,
         requested_at=requested_at or utcnow(),
         model_source_id=source_id,
@@ -869,6 +870,27 @@ async def test_request_logs_options_upstream_narrowed_by_other_facets(async_clie
     response = await async_client.get("/api/request-logs/options", params={"modelOption": "source-model"})
 
     assert [option["id"] for option in response.json()["upstreams"]] == ["src_cross_a"]
+
+
+@pytest.mark.asyncio
+async def test_request_logs_options_status_narrows_upstreams_without_self_filtering(async_client, db_setup):
+    async with SessionLocal() as session:
+        logs_repo = RequestLogsRepository(session)
+        await _add_upstream_log(logs_repo, "req_status_pool", source_id=None)
+        await _add_upstream_log(logs_repo, "req_status_source", source_id="src_status", status="error")
+
+    response = await async_client.get("/api/request-logs/options", params={"status": "error"})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert [option["id"] for option in payload["upstreams"]] == ["src_status"]
+    assert payload["statuses"] == ["ok", "error"]
+
+    combined = await async_client.get(
+        "/api/request-logs/options", params=[("status", "error"), ("upstream", "subscription_pool")]
+    )
+    assert combined.status_code == 200
+    assert [option["id"] for option in combined.json()["upstreams"]] == ["src_status"]
 
 
 @pytest.mark.asyncio

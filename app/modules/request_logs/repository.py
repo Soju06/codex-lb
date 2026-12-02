@@ -1620,6 +1620,12 @@ class RequestLogsRepository:
         model_options: list[tuple[str, str | None]] | None = None,
         models: list[str] | None = None,
         reasoning_efforts: list[str] | None = None,
+        *,
+        include_success: bool = True,
+        include_cancelled: bool = True,
+        include_error_other: bool = True,
+        error_codes_in: list[str] | None = None,
+        error_codes_excluding: list[str] | None = None,
     ) -> RequestLogUpstreamFacet:
         """Observed upstreams for the options panel. Takes no upstream
         selection: the facet ignores its own filter so another upstream can
@@ -1632,15 +1638,22 @@ class RequestLogsRepository:
             model_options=model_options,
             models=models,
             reasoning_efforts=reasoning_efforts,
-            include_success=True,
-            include_cancelled=True,
-            include_error_other=True,
-            error_codes_in=None,
-            error_codes_excluding=None,
+            include_success=include_success,
+            include_cancelled=include_cancelled,
+            include_error_other=include_error_other,
+            error_codes_in=error_codes_in,
+            error_codes_excluding=error_codes_excluding,
             exclude_soft_deleted=True,
         )
         unfiltered = not any((since, until, account_ids, api_key_ids, model_options, models, reasoning_efforts))
-        if unfiltered:
+        unfiltered_status = (
+            include_success
+            and include_cancelled
+            and include_error_other
+            and not error_codes_in
+            and not error_codes_excluding
+        )
+        if unfiltered and unfiltered_status:
             # Skip-scan idx_logs_model_source_time, same bounded contract as
             # the other unfiltered facets.
             source_ids = await self._distinct_skip_scan(RequestLog.model_source_id, filters.conditions)

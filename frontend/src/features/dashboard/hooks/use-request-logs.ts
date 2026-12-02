@@ -165,8 +165,9 @@ export function useRequestLogs(options: UseRequestLogsOptions = {}) {
       apiKeyIds: filters.apiKeyIds,
       modelOptions: filters.modelOptions,
       upstreams: filters.upstreams,
+      statuses: filters.statuses,
     }),
-    [filters.accountIds, filters.apiKeyIds, filters.modelOptions, filters.upstreams, timeframe],
+    [filters.accountIds, filters.apiKeyIds, filters.modelOptions, filters.statuses, filters.upstreams, timeframe],
   );
 
   const {

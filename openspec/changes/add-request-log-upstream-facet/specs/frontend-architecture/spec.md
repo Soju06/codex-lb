@@ -2,7 +2,7 @@
 
 ### Requirement: Dashboard request-log filtering supports upstreams
 
-The dashboard request logs view SHALL allow operators to filter rows by one or more upstreams using stable upstream identifiers: `subscription_pool` for rows with no model source, or the exact `model_source_id` of a model source. `GET /api/request-logs` MUST accept repeated `upstream` parameters, combine the selected upstreams with OR semantics, and combine the upstream facet with the account, API-key, model, status, search, and timeframe filters with AND semantics. Requests without `upstream` MUST keep their existing results. `GET /api/request-logs/options` MUST return an `upstreams` list containing only upstreams observed in matching, non-soft-deleted request logs, each with `id`, `type` (`subscription_pool` or `model_source`), `displayName`, `modelSourceKind`, and `isDeleted`. The upstream options MUST ignore the request's own `upstream` selection while every other facet applies it. Labels MUST come from the current `model_sources` name and kind when the source exists; a source that no longer exists MUST keep its option with `isDeleted` set and the kind persisted on its request logs. The response MUST NOT expose model-source base URLs, credentials, or API-key material.
+The dashboard request logs view SHALL support filtering by stable upstream IDs: `subscription_pool` for rows with no model source and the exact `model_source_id` otherwise. `GET /api/request-logs` MUST accept repeated `upstream` parameters, OR upstream selections, and AND them with account, API-key, model, status, search, and timeframe filters. Requests without `upstream` MUST keep their existing results.
 
 #### Scenario: Filter by one model source
 - **GIVEN** request logs routed through the subscription pool and through model source `src_a`
@@ -20,10 +20,25 @@ The dashboard request logs view SHALL allow operators to filter rows by one or m
 - **WHEN** a client filters by `upstream=src_a`
 - **THEN** no `src_b` row is returned
 
+### Requirement: Dashboard request-log options include observed upstreams
+
+`GET /api/request-logs/options` MUST return upstreams from matching, non-soft-deleted rows, ignoring its own upstream selection while other facets apply it. The upstream facet MUST apply the selected statuses while the status facet ignores its own selection. Each option MUST include `id`, `type` (`subscription_pool` or `model_source`), `displayName`, `modelSourceKind`, and `isDeleted`. It MUST NOT expose source URLs, credentials, or API-key material.
+
+#### Scenario: Current labels use the source inventory
+- **GIVEN** a model source with visible request logs
+- **WHEN** the options endpoint is called
+- **THEN** the option uses the current source name and kind
+
 #### Scenario: Upstream options remain expandable
 - **WHEN** a user has already selected one upstream in the request logs filters
 - **THEN** the upstream options continue to show other matching upstreams
 - **AND** the other facets are narrowed by the selected upstream
+
+#### Scenario: Selected statuses narrow upstream options
+- **GIVEN** a subscription-pool success and a failed request from a model source
+- **WHEN** the client selects the error status
+- **THEN** only the failed request's upstream appears in the upstream options
+- **AND** the status options remain available independently of the status selection
 
 #### Scenario: Deleted model source keeps a filterable option
 - **GIVEN** request logs from model source `src_old` whose `model_sources` row was deleted

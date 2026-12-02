@@ -2,7 +2,7 @@
 
 ### Requirement: Upstream filters use exact listing counts with isolated cache identity
 
-When a request-log listing carries an `upstream` filter, its `total` MUST be counted from request-log rows rather than from the demand rollup, because the demand rollup has no model-source dimension. The request-log listing-count cache signature MUST include the normalized upstream selection in addition to every existing filter dimension, so listings that differ only by upstream selection MUST NOT reuse one another's cached count. Listings without an `upstream` filter MUST keep their existing count path.
+When an `upstream` filter is set, listing `total` MUST come from raw request-log rows, and the count-cache signature MUST include the normalized upstream selection and every existing filter dimension. Different upstream selections MUST NOT share cached counts. Listings without an upstream filter MUST retain their existing count path.
 
 #### Scenario: Upstream-filtered total is exact when demand rollups exist
 - **GIVEN** folded demand-rollup rows and raw request logs from two different upstreams

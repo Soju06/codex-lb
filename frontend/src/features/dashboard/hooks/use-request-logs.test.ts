@@ -282,7 +282,7 @@ describe("useRequestLogs", () => {
     expect(result.current.logsQuery.data?.total).toBe(firstTotal);
   });
 
-  it("uses facet filters for options query without status self-filter", async () => {
+  it("sends the selected status with the options query", async () => {
     const calls: Array<{
       statuses: string[];
       accountIds: string[];
@@ -330,7 +330,7 @@ describe("useRequestLogs", () => {
         call.modelOptions.includes("gpt-5.1:::high"),
     );
     expect(matchingCall).toBeDefined();
-    expect(matchingCall?.statuses).toEqual([]);
+    expect(matchingCall?.statuses).toEqual(["ok"]);
     expect(matchingCall?.timeframe).toBe("24h");
     expect(matchingCall?.since).toBeNull();
   });

@@ -40,6 +40,7 @@ export type RequestLogFacetFilters = {
   apiKeyIds?: string[];
   modelOptions?: string[];
   upstreams?: string[];
+  statuses?: string[];
 };
 
 export type DashboardOverviewParams = {
@@ -114,6 +115,7 @@ export function getRequestLogOptions(params: RequestLogFacetFilters = {}) {
   appendMany(query, "apiKeyId", params.apiKeyIds);
   appendMany(query, "modelOption", params.modelOptions);
   appendMany(query, "upstream", params.upstreams);
+  appendMany(query, "status", params.statuses);
   const suffix = query.size > 0 ? `?${query.toString()}` : "";
   return get(`${REQUEST_LOGS_PATH}/options${suffix}`, RequestLogFilterOptionsSchema);
 }

@@ -127,6 +127,7 @@ _SECRET_HINTS = (
     "authorization",
 )
 _LOG_REDACTION = "[REDACTED]"
+_ERROR_LOG_MESSAGE = "%s request_id=%s method=%s path=%s status=%s code=%s message=%s"
 
 
 def _redact_log_value(value: str | None) -> str | None:
@@ -240,6 +241,36 @@ def _redact_record_text(record: logging.LogRecord, text: str) -> str:
     return redact_rendered_log_text(text, keyed_secrets=record.levelno >= logging.WARNING)
 
 
+class _RedactedErrorLogField(str):
+    """A quoted error field already masked before the record reaches handlers."""
+
+
+def _render_redacted_record(record: logging.LogRecord, render: Callable[[logging.LogRecord], str]) -> str:
+    if record.msg is not _ERROR_LOG_MESSAGE or not isinstance(record.args, tuple):
+        return _redact_record_text(record, render(record))
+
+    # Keep these pre-redacted arguments opaque to the final pass. The record
+    # prefix, other arguments, and any exception or stack text still go through it.
+    protected = {}
+    args = []
+    for index, value in enumerate(record.args):
+        if isinstance(value, _RedactedErrorLogField):
+            marker = f"__clb_safe_field_{id(record):x}_{index}__"
+            protected[marker] = value
+            args.append(marker)
+        else:
+            args.append(value)
+    rendered_record = copy.copy(record)
+    rendered_record.args = tuple(args)
+    rendered = render(rendered_record)
+    if any(rendered.count(marker) != 1 for marker in protected):
+        return _redact_record_text(record, render(record))
+    redacted = _redact_record_text(record, rendered)
+    for marker, value in protected.items():
+        redacted = redacted.replace(marker, value, 1)
+    return redacted
+
+
 def _redact_path_secret(match: re.Match[str]) -> str:
     return f"{match.group(1)}{_LOG_REDACTION}"
 
@@ -287,7 +318,7 @@ class _RedactingFormatterMixin(logging.Formatter):
     """Redact the fully rendered record (message, exception text, stack info)."""
 
     def format(self, record: logging.LogRecord) -> str:
-        rendered = _redact_record_text(record, super().format(record))
+        rendered = _render_redacted_record(record, super().format)
         if rendered is _REDACTION_FAILED_PLACEHOLDER:
             # Fail closed but keep a secret-free prefix (time, level, logger)
             # so the line still says when and where it came from.
@@ -381,7 +412,7 @@ class JsonFormatter(logging.Formatter):
             "timestamp": datetime.now(UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": _redact_record_text(record, record.getMessage()),
+            "message": _render_redacted_record(record, lambda item: item.getMessage()),
         }
 
         try:
@@ -603,7 +634,7 @@ def log_error_response(
     level = logging.ERROR if status_code >= 500 else logging.WARNING
     logger.log(
         level,
-        "%s request_id=%s method=%s path=%s status=%s code=%s message=%s",
+        _ERROR_LOG_MESSAGE,
         category,
         get_request_id(),
         request.method,
@@ -619,7 +650,7 @@ def _error_log_field(value: str | None) -> str:
     redacted = _redact_log_value(value)
     if redacted is None:
         return "-"
-    return json.dumps(redacted)
+    return _RedactedErrorLogField(json.dumps(redacted))
 
 
 def _collapse_log_value(value: str | None) -> str | None:

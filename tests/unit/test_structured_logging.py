@@ -6,6 +6,7 @@ import logging
 import re
 
 import pytest
+from starlette.requests import Request
 
 import app.core.runtime_logging as runtime_logging
 from app.core.runtime_logging import (
@@ -584,6 +585,45 @@ def test_warning_record_basic_credential_keeps_the_comma_bound(text_formatter):
 
     assert output.endswith("upstream rejected Authorization: [REDACTED], request_id=123\n")
     assert "dXNlcjpwYXNz" not in output
+
+
+@pytest.mark.parametrize("formatter_fixture", ["text_formatter", "json_formatter"])
+@pytest.mark.parametrize(
+    ("authorization", "keeps_context"),
+    [("Basic dXNlcjpwYXNz", True), ("Example synthetic-value", False)],
+)
+def test_error_response_logging_preserves_basic_context(request, formatter_fixture, authorization, keeps_context):
+    formatter = request.getfixturevalue(formatter_fixture)
+    sink = io.StringIO()
+    handler = logging.StreamHandler(sink)
+    handler.setFormatter(formatter)
+    records = []
+    handler.addFilter(lambda record: records.append(record.getMessage()) or True)
+    logger = logging.Logger("test.error_response")
+    logger.addHandler(handler)
+    request_scope = {"type": "http", "path": "/example", "method": "GET", "headers": []}
+
+    try:
+        raise RuntimeError("password=example-exception-value")
+    except RuntimeError:
+        runtime_logging.log_error_response(
+            logger,
+            Request(request_scope),
+            502,
+            "bad_gateway",
+            f"Authorization: {authorization}, request_id=upstream-test",
+            category="test_error",
+            exc_info=True,
+        )
+
+    formatted = sink.getvalue()
+    assert len(records) == 1
+    assert "RuntimeError: password=[REDACTED]" in formatted
+    assert "example-exception-value" not in formatted
+    for output in (records[0], formatted):
+        assert authorization.split()[1] not in output
+        assert ("request_id=upstream-test" in output) is keeps_context
+        assert "Authorization: [REDACTED]" in output
 
 
 def test_authorization_followed_by_long_whitespace_run_redacts_in_linear_time():

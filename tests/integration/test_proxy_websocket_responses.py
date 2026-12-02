@@ -9020,7 +9020,7 @@ def test_backend_responses_websocket_emits_terminal_failure_when_upstream_send_b
 def test_backend_responses_websocket_logs_native_receive_failure_phase(
     app_instance, monkeypatch, phase, existing_phase
 ):
-    from app.core.clients.native_egress import NativeEgressTransportError
+    from app.core.clients.native_egress import NativeEgressTransportError, NativeWebSocketMessage
     from app.core.clients.proxy_websocket import NativeUpstreamWebSocket
 
     class FailingNativeSocket:
@@ -9031,22 +9031,15 @@ def test_backend_responses_websocket_logs_native_receive_failure_phase(
         async def send_text(self, text):
             self.sent.set()
 
-        async def receive(self):
+        async def receive(self) -> NativeWebSocketMessage:
             await self.sent.wait()
             if not self.received_created:
                 self.received_created = True
-                return SimpleNamespace(
+                return NativeWebSocketMessage(
                     kind="text",
                     text=json.dumps(
                         {"type": "response.created", "response": {"id": "resp_failure_phase", "status": "in_progress"}}
                     ),
-                    data=None,
-                    close_code=None,
-                    close_reason=None,
-                    responses_interpreted=False,
-                    event_type=None,
-                    payload=None,
-                    routing=None,
                 )
             raise NativeEgressTransportError("private helper detail", failure_phase=phase)
 

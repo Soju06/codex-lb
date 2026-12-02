@@ -4,56 +4,11 @@
 
 ### Requirement: API-key reasoning allowlists reject disallowed explicit efforts
 
-When an authenticated API key has a non-null
-`allowedReasoningEfforts` policy, the proxy MUST derive the client-selected
-effort before performing wire-level normalization. The derived effort is the
-last `configuration_update` input item that carries a non-blank
-`reasoning.effort` when one is present; otherwise a supported model alias that
-selects an effort; otherwise an explicit request-level `reasoning.effort`.
-Policy values remain exact client-plane
-choices: `xhigh` does not authorize `high`, and `ultra` does not authorize
-`max`, even where their downstream wire forms coincide. If the client-selected
-effort is not in the policy, the
-proxy MUST reject the request before quota reservation, account or source
-selection, or upstream dispatch. The rejection MUST use HTTP 403, OpenAI error type `permission_error`, code
-`reasoning_effort_not_allowed`, and parameter `reasoning.effort`.
-
-A `configuration_update` input item applies from its position onward. The
-proxy MUST authorize every update effort, even if a later item selects a
-different effort. The last update drives logging and accounting.
-Only a JSON object item whose `type` is `configuration_update` and whose
-`reasoning.effort` is a non-blank string participates. Item effort values MUST
-be trimmed and case-normalized before authorization, exactly like the
-request-level field. The item form MUST NOT be rewritten or removed: items are
-forwarded verbatim to upstream.
-
-Because items are forwarded verbatim, an API key with a non-null
-`enforcedReasoningEffort` MUST reject a request if any update item selects a
-different effort: rewriting only the request-level field would still let the
-item apply upstream. The rejection uses the same HTTP 403,
-`reasoning_effort_not_allowed` code and `reasoning.effort` parameter.
-
-The policy MUST apply to Responses, compact Responses, and WebSocket Responses
-requests. Its WebSocket error event MUST preserve the same error code and
-parameter. It MUST evaluate the client-plane effort before existing
-unsupported-effort fallback and `ultra` to `max` upstream-wire aliasing. A
-request that omits an effort MUST retain current default behavior.
-Applying the policy more than once to the same request, including across a
-signed internal HTTP bridge hop, MUST be idempotent and MUST NOT re-authorize
-an already-normalized wire value as though it were the original client choice.
-Before source-routed Responses traffic is forwarded, accepted reasoning
-aliases MUST be aligned with the authorized canonical `reasoning.effort` or
-removed so a conflicting alias cannot select a disallowed effort upstream.
-Blank alias strings MUST be treated as absent and MUST NOT mask a later
-effort-bearing alias during authorization.
-Disabled aliases MUST likewise be treated as inactive rather than masking a
-separate enabled reasoning alias.
-Provider reasoning metadata MUST be merged with enabled controls before effort
-authorization instead of masking their implicit `medium` effort.
-When no reasoning policy is active, source egress MUST retain existing
-provider-shaped reasoning controls and their source-specific fields.
-An allowlist MUST also preserve provider-shaped controls that select no effort;
-their unrelated fields do not participate in effort authorization.
+An API key's non-null `allowedReasoningEfforts` MUST check the last non-blank update effort,
+otherwise the effort-bearing model alias, otherwise the explicit request-level effort.
+The check MUST use the exact value before wire normalization. A disallowed effort MUST
+return HTTP 403, type `permission_error`, code `reasoning_effort_not_allowed`, and parameter
+`reasoning.effort` before quota reservation, account or source selection, or dispatch.
 
 #### Scenario: Reject max before upstream dispatch
 

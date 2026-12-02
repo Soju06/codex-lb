@@ -31,10 +31,17 @@ configured effort is available, persist the request-level value unchanged.
 #### Scenario: Enforced effort is the logged effort
 
 - **GIVEN** an API key with an enforced reasoning effort
-- **WHEN** a Responses request carries a different client effort or a
-  configuration update item
+- **WHEN** a Responses request carries a different request-level effort but
+  has no explicit configuration update effort that conflicts with the key
 - **THEN** the persisted request-log row stores the enforced effort
 - **AND** the upstream payload carries the same enforced effort
+
+#### Scenario: Conflicting configuration updates are rejected
+
+- **GIVEN** an API key with an enforced reasoning effort
+- **WHEN** a Responses request carries a configuration update with a conflicting effort
+- **THEN** the proxy returns HTTP 403 with code `reasoning_effort_not_allowed`
+- **AND** it sends no request upstream
 
 #### Scenario: Requests without updates keep the request-level value
 

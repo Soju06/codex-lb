@@ -1054,22 +1054,30 @@ async def test_bridge_connect_failure_records_prepared_anchor_provenance(
 
 
 @pytest.mark.asyncio
-async def test_http_bridge_prepared_anchor_failure_is_not_replayed_over_http(
+@pytest.mark.parametrize(
+    "continuity_marker",
+    [
+        http_bridge_streaming_module._HTTP_BRIDGE_PREPARED_ANCHOR_ATTR,
+        http_bridge_streaming_module._HTTP_BRIDGE_OWNER_BOUND_RESEND_ATTR,
+    ],
+)
+async def test_http_bridge_bound_continuity_failure_is_not_replayed_over_http(
     monkeypatch: pytest.MonkeyPatch,
+    continuity_marker: str,
 ) -> None:
     service = _bridge_service(monkeypatch, dashboard_transport="default")
 
-    async def anchor_losing_bridge(*_args: object, **_kwargs: object):
+    async def continuity_bound_bridge(*_args: object, **_kwargs: object):
         exc = _pre_submit_error()
-        setattr(exc, http_bridge_streaming_module._HTTP_BRIDGE_PREPARED_ANCHOR_ATTR, True)
+        setattr(exc, continuity_marker, True)
         raise exc
         yield ""
 
     async def fallback_must_not_run(*_args: object, **_kwargs: object):
-        raise AssertionError("fallback must not replay a payload missing the bridge-prepared anchor")
+        raise AssertionError("fallback must not replay a request with bridge-bound continuity")
         yield ""
 
-    monkeypatch.setattr(service, "_stream_via_http_bridge", anchor_losing_bridge)
+    monkeypatch.setattr(service, "_stream_via_http_bridge", continuity_bound_bridge)
     monkeypatch.setattr(service, "_stream_with_retry", fallback_must_not_run)
 
     with pytest.raises(ProxyResponseError):

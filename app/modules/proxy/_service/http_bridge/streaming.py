@@ -79,6 +79,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_EVENTLESS_COOLDOWN_MESSAGE,
     _HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL,
     _HTTP_BRIDGE_LOCAL_RESET_MESSAGE,
+    _HTTP_BRIDGE_OWNER_BOUND_RESEND_ATTR,
     _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR,
     _HTTP_BRIDGE_PREPARED_ANCHOR_ATTR,
     _await_task_deferring_cancellation,
@@ -1185,6 +1186,7 @@ class _HTTPBridgeStreamingMixin:
                     or api_key_reservation is not None
                     or not getattr(exc, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, False)
                     or getattr(exc, _HTTP_BRIDGE_PREPARED_ANCHOR_ATTR, False)
+                    or getattr(exc, _HTTP_BRIDGE_OWNER_BOUND_RESEND_ATTR, False)
                     or (transport_failure_code is None and not cooldown_suppression)
                 ):
                     # Continuity-owner failures are raised out of bridge session
@@ -2553,6 +2555,8 @@ class _HTTPBridgeStreamingMixin:
                 # carries its own continuity is a safe fresh raw-HTTP replay.
                 if effective_payload.previous_response_id != payload.previous_response_id:
                     setattr(exc, _HTTP_BRIDGE_PREPARED_ANCHOR_ATTR, True)
+                if durable_full_resend_proof is not None:
+                    setattr(exc, _HTTP_BRIDGE_OWNER_BOUND_RESEND_ATTR, True)
                 if switch_model_transition_to_account_neutral_fork(exc):
                     continue
                 if not owner_unavailable_allows_account_neutral_replay(exc):

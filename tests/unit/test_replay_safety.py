@@ -4070,6 +4070,17 @@ def test_a_field_that_identifies_an_item_decides_whether_it_was_restated(positio
     )
 
 
+@pytest.mark.parametrize("stored_status", ["completed", "failed"])
+@pytest.mark.parametrize("restated_status", ["completed", "failed"])
+def test_status_only_patch_output_uses_the_outcome_as_its_result(stored_status: str, restated_status: str) -> None:
+    stored = _call_of("apply_patch_call_output", status=stored_status)
+    restated = _call_of("apply_patch_call_output", status=restated_status)
+
+    assert (_relocation_comparison_key(stored) == _relocation_comparison_key(restated)) == (
+        stored_status == restated_status
+    )
+
+
 def test_item_types_saying_different_things_do_not_share_a_key() -> None:
     # The sweep varies one field inside one kind; this is the cross-kind half.
     # A call and the output that answers it carry the same ``call_id``, and the
@@ -4250,8 +4261,8 @@ def _key_builder_field_names() -> set[str]:
 def test_the_key_builder_names_no_field_outside_the_identity_set() -> None:
     # The behavioural rows above pass for a subtractive key too, as long as its
     # list happens to be complete today. This is the structural half: the code
-    # that builds a key cannot name a bookkeeping field at all, at any depth, so
-    # there is no list left to be incomplete.
+    # that builds a key can only name identity fields. Status is the result of
+    # a patch output without text, as covered by the status-only cases above.
     names = _key_builder_field_names()
 
     assert {
@@ -4274,7 +4285,7 @@ def test_the_key_builder_names_no_field_outside_the_identity_set() -> None:
         "text",
         "tools",
     } <= names
-    assert not names & {field for _, field in _IGNORED_FIELD_POSITIONS}
+    assert names & {field for _, field in _IGNORED_FIELD_POSITIONS} == {"status"}
 
 
 _RESTATABLE_MESSAGE_BOOKKEEPING = sorted(
@@ -4682,6 +4693,37 @@ def test_durable_rebuild_falls_back_to_item_events_when_an_incomplete_terminal_o
 
     assert rebuilt is not None
     assert rebuilt["input"] == [_user_item("first"), _replayed_assistant_item("partial"), _user_item("second")]
+
+
+@pytest.mark.parametrize(
+    ("terminal_fields", "settled"),
+    [
+        ({}, True),
+        ({"output": None}, False),
+        ({"output": []}, False),
+        ({"output": [_assistant_item("answer")]}, True),
+    ],
+    ids=["omitted", "null", "empty", "present"],
+)
+def test_incomplete_terminal_falls_back_only_when_output_is_omitted(
+    terminal_fields: dict[str, JsonValue], settled: bool
+) -> None:
+    answer = _assistant_item("answer")
+    events = (
+        _sse_block({"type": "response.output_item.done", "item": answer}),
+        _sse_block({"type": "response.incomplete", "response": {"id": "resp_1", **terminal_fields}}),
+    )
+
+    assert _terminal_response_output_items(events) == ([answer] if settled else None)
+
+
+def test_spool_record_without_event_type_does_not_yield_an_answer() -> None:
+    events = (
+        'data: {"response":{"id":"resp_1"}}\n\n',
+        _sse_block({"type": "response.completed", "response": {"output": [_assistant_item("answer")]}}),
+    )
+
+    assert _terminal_response_output_items(events) is None
 
 
 def test_durable_rebuild_prefers_the_terminal_output_over_accumulated_items() -> None:
@@ -5341,6 +5383,7 @@ def test_durable_rebuild_refuses_an_unusable_current_request(current_input: Json
         # The direct paths store the body alone.
         (json.dumps({"model": "gpt-5.4"}), {"model": "gpt-5.4"}),
         # Any other envelope is a frame whose body is not a turn to replay.
+        (json.dumps({"type": None, "model": "gpt-5.4"}), None),
         (json.dumps({"type": "response.cancel", "model": "gpt-5.4"}), None),
         (json.dumps({"type": "response.created", "model": "gpt-5.4"}), None),
         ("{not json", None),

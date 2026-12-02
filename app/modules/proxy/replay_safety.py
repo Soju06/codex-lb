@@ -1332,7 +1332,9 @@ def _relocation_comparison_key(item: JsonValue) -> object:
     if item_type in _TOOL_CALL_TYPES:
         return (item_type, item.get("call_id"), item.get("name"), _relocation_call_arguments_identity(item))
     if item_type in _TOOL_CALL_TYPE_BY_OUTPUT_TYPE:
-        return (item_type, item.get("call_id"), _relocation_tool_result_identity(item.get("output")))
+        output = item.get("output")
+        outcome = item.get("status") if item_type == "apply_patch_call_output" and output is None else None
+        return (item_type, item.get("call_id"), _relocation_tool_result_identity(output), outcome)
     return object()
 
 
@@ -1537,8 +1539,7 @@ def responses_request_frame_payload(request_text: str) -> dict[str, JsonValue] |
         return None
     if not isinstance(payload, dict):
         return None
-    event_type = payload.get("type")
-    if event_type is not None and event_type != _RESPONSE_CREATE_EVENT_TYPE:
+    if "type" in payload and payload["type"] != _RESPONSE_CREATE_EVENT_TYPE:
         return None
     return {key: value for key, value in payload.items() if key != "type"}
 
@@ -1615,13 +1616,16 @@ def _terminal_response_output_items(events: object) -> list[JsonValue] | None:
         if event_payload is None:
             continue
         event_type = event_payload.get("type")
+        if not isinstance(event_type, str):
+            return None
         if event_type in _ANSWERED_TERMINAL_EVENT_TYPES:
             response = event_payload.get("response")
             if not isinstance(response, dict):
                 return None
-            output = response.get("output")
-            settled_items = cast(list[JsonValue], output) if isinstance(output, list) else completed_items
-            return settled_items or None
+            if "output" not in response:
+                return completed_items or None
+            output = response["output"]
+            return cast(list[JsonValue], output) if isinstance(output, list) and output else None
         if event_type == _ATTEMPT_START_EVENT_TYPE or event_type in _ABANDONED_TERMINAL_EVENT_TYPES:
             completed_items.clear()
         elif event_type == _RESPONSE_OUTPUT_ITEM_DONE_EVENT_TYPE:

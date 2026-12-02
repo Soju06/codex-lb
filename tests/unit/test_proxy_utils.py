@@ -20185,7 +20185,7 @@ async def test_stream_with_retry_post_refresh_capacity_exhaustion_preserves_orig
         assert failed["response"]["error"]["code"] == "account_response_create_cap"
 
     assert select_account.await_count == 1
-    assert select_account.await_args.kwargs["preferred_account_id"] == account.id
+    assert select_account.await_args_list[0].kwargs["preferred_account_id"] == account.id
     assert streamed_account_ids == [account.id, account.id]
     release_account_lease.assert_awaited_once_with(stream_lease)
 

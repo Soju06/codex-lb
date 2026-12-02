@@ -1525,6 +1525,19 @@ async def internal_bridge_responses(
             )
         except ProxyResponseError as exc:
             return _logged_error_json_response(request, exc.status_code, exc.payload)
+    forward_context = forwarded_request_context.context
+    synthesized_turn_state = forward_context.downstream_turn_state_synthesized
+    if (
+        not synthesized_turn_state
+        and forwarded_request_context.authenticated_body
+        and forward_context.downstream_turn_state is not None
+    ):
+        # The origin may only have relayed the first turn. Resolve its echo
+        # against the receiving owner's exact API-key-scoped alias.
+        synthesized_turn_state = await context.service.http_bridge_turn_state_alias_is_synthesized(
+            forward_context.downstream_turn_state,
+            api_key.id if api_key is not None else None,
+        )
     skip_limit_enforcement = api_key is None or forwarded_request_context.context.reservation is not None
     forwarded_headers = _strip_internal_bridge_headers(request.headers)
     if forwarded_request_context.context.original_request_unanchored:
@@ -1548,9 +1561,7 @@ async def internal_bridge_responses(
         forwarded_legacy_signature=forwarded_request_context.context.signature_version is None,
         forwarded_headers=forwarded_headers,
         forwarded_downstream_turn_state=forwarded_request_context.context.downstream_turn_state,
-        forwarded_downstream_turn_state_synthesized=(
-            forwarded_request_context.context.downstream_turn_state_synthesized
-        ),
+        forwarded_downstream_turn_state_synthesized=synthesized_turn_state,
         forwarded_affinity_kind=forwarded_request_context.context.original_affinity_kind,
         forwarded_affinity_key=forwarded_request_context.context.original_affinity_key,
         forwarded_file_owner_account_id=forwarded_request_context.context.file_owner_account_id,

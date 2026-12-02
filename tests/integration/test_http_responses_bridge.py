@@ -3363,7 +3363,9 @@ async def test_v1_responses_http_bridge_generated_turn_state_fails_closed_withou
 
     with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
         await service._get_or_create_http_bridge_session(
-            proxy_module._HTTPBridgeSessionKey("turn_state_header", "http_turn_missing_alias", None),
+            proxy_module._HTTPBridgeSessionKey(
+                "turn_state_header", "http_turn_missing_alias", None, synthesized_turn_state=True
+            ),
             headers={"x-codex-turn-state": "http_turn_missing_alias"},
             affinity=proxy_module._AffinityPolicy(
                 key="http_turn_missing_alias",
@@ -5396,8 +5398,14 @@ async def test_signed_forward_preserves_generated_turn_state_provenance(
     app_instance,
     monkeypatch,
 ):
+    from dataclasses import replace
+
     from app.modules.proxy import api as proxy_api_module
-    from app.modules.proxy.http_bridge_forwarding import HTTPBridgeForwardContext, build_owner_forward_headers
+    from app.modules.proxy.http_bridge_forwarding import (
+        HTTP_BRIDGE_SIGNATURE_V2_HEADER,
+        HTTPBridgeForwardContext,
+        build_owner_forward_headers,
+    )
 
     target_settings = _make_app_settings(enabled=True, instance_id="instance-b")
     _install_proxy_settings(
@@ -5479,6 +5487,45 @@ async def test_signed_forward_preserves_generated_turn_state_provenance(
     owner_session = service._http_bridge_sessions[session_key]
     assert turn_state in owner_session.downstream_turn_state_aliases
     assert turn_state in owner_session.synthesized_downstream_turn_state_aliases
+
+    # The origin relayed turn one and has no local record that this echoed
+    # value was generated. The owner must recover provenance from its alias.
+    original_stream_events = service._stream_http_bridge_session_events
+    owner_provenance: list[bool] = []
+
+    async def capture_owner_provenance(session, *, request_state, **kwargs):
+        owner_provenance.append(request_state.downstream_turn_state_synthesized)
+        async for event in original_stream_events(session, request_state=request_state, **kwargs):
+            yield event
+
+    monkeypatch.setattr(service, "_stream_http_bridge_session_events", capture_owner_provenance)
+    echoed_headers = build_owner_forward_headers(
+        headers={"x-request-id": "forwarded-generated-echo", "x-codex-turn-state": turn_state},
+        payload=payload,
+        context=replace(
+            forward_context,
+            downstream_turn_state_synthesized=False,
+            original_request_unanchored=False,
+        ),
+    )
+    echoed_response = await async_client.post(
+        "/internal/bridge/responses",
+        json=payload.model_dump_for_forwarding(),
+        headers=echoed_headers,
+    )
+    assert echoed_response.status_code == 200, echoed_response.text
+    assert '"type":"response.completed"' in echoed_response.text
+    assert owner_provenance == [True]
+
+    echoed_headers.pop(HTTP_BRIDGE_SIGNATURE_V2_HEADER)
+    echoed_headers["x-request-id"] = "forwarded-generated-legacy-echo"
+    legacy_response = await async_client.post(
+        "/internal/bridge/responses",
+        json=payload.model_dump_for_forwarding(),
+        headers=echoed_headers,
+    )
+    assert legacy_response.status_code == 200, legacy_response.text
+    assert owner_provenance == [True, False]
 
 
 @pytest.mark.asyncio

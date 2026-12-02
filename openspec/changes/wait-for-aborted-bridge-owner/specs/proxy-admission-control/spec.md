@@ -59,9 +59,9 @@ session, the proxy MUST remove or settle that in-flight marker. A settled
 marker that stays registered while its owner closes the created session is a
 capacity placeholder only: an admission waiter MUST NOT adopt its terminal state
 as the waiter's own outcome and MUST NOT re-enter admission on it without
-waiting. A capacity waiter for an unrelated key MUST wait for release of that
-exact marker within the bounded observation interval and then retry admission
-or return the structured local-overload HTTP 429; the creator's own rejection
+waiting. An unrelated capacity waiter MUST retry admission if any slot opens during
+the bounded observation interval, and MUST return the structured local-overload
+HTTP 429 otherwise; the creator's own rejection
 (for example an account quota error) MUST NOT be returned to that waiter. A
 same-key waiter MUST treat a cancelled marker the same way and MAY adopt a
 creator's terminal error. The stale in-flight sweeper MUST reclaim a settled
@@ -181,7 +181,9 @@ sessions for teardown, every detached session MUST still have a cleanup owner.
 - **THEN** the waiter is not returned the creator's error
 - **AND** the waiter retries admission once the marker is released, or returns
   HTTP 429 `capacity_exhausted_active_sessions` when the bounded observation
-  expires first
+  expires before any slot becomes available
+- **AND** an unrelated capacity waiter MAY use a slot released by another owner
+  while the selected marker remains registered
 
 #### Scenario: Cancelled retained marker does not spin admission
 
@@ -203,7 +205,10 @@ sessions for teardown, every detached session MUST still have a cleanup owner.
   recorded it as generated on the session alias
 - **WHEN** the client echoes that value on its next request
 - **THEN** the bridge session key carries generated provenance
-- **AND** a value with no recorded generated alias stays explicit
+- **AND** the receiving owner resolves the exact API-key-scoped alias when a
+  tools-bound signed forward does not carry generated provenance
+- **AND** a value with no recorded generated alias stays explicit and follows
+  ordinary admission, including capacity accounting and same-key serialization
 
 #### Scenario: Generated turn-state owner is not silently replaced
 
@@ -215,3 +220,13 @@ sessions for teardown, every detached session MUST still have a cleanup owner.
 - **AND** if the owner later finishes creation after registration was aborted,
   the owner closes that unregistered session instead of returning it to the
   caller
+
+#### Scenario: Creator aborts during a durable claim or failed-creation cleanup
+
+- **WHEN** an admission waiter aborts a creator after its socket opens
+- **THEN** the creator MUST retain cleanup ownership until its socket and leases
+  are closed and its marker is released
+- **AND** a successful durable claim MUST record its fence before cleanup releases
+  the durable ownership
+- **AND** the creator MUST return the recorded overload error unless the client
+  also cancelled the request

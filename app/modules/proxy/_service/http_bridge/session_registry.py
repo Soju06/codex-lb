@@ -16,6 +16,7 @@ from app.core.metrics.prometheus import (
     bridge_instance_mismatch_total,
     http_bridge_operation_abandonment_total,
 )
+from app.core.utils.shared_future import _await_result_deferring_cancellation
 from app.core.utils.time import utcnow
 from app.db.models import StickySessionKind
 from app.modules.proxy._service.http_bridge import helpers as _http_bridge_helpers
@@ -277,6 +278,16 @@ class _HTTPBridgeSessionRegistryMixin:
         if cancellation is not None:
             raise cancellation
         return result
+
+    async def http_bridge_turn_state_alias_is_synthesized(
+        self: _HTTPBridgeServiceProtocol,
+        turn_state: str,
+        api_key_id: str | None,
+    ) -> bool:
+        async with self._http_bridge_lock:
+            return _http_bridge_helpers._http_bridge_local_turn_state_alias_is_synthesized_locked(
+                self, turn_state, api_key_id
+            )
 
     async def _register_http_bridge_turn_state(
         self: _HTTPBridgeServiceProtocol,
@@ -714,6 +725,39 @@ class _HTTPBridgeSessionRegistryMixin:
         session.headers = _headers_with_turn_state(session.headers, turn_state)
 
     async def _claim_durable_http_bridge_session(
+        self: _HTTPBridgeServiceProtocol,
+        session: _HTTPBridgeSession,
+        *,
+        allow_takeover: bool,
+        force_owner_epoch_advance: bool = False,
+        claim_account_id: str | None = None,
+        clear_latest_turn_state: bool = False,
+        record_restart_takeover: bool = False,
+    ) -> None:
+        # The database commit can finish before claim_live_session returns.
+        # Keep the claim owned until its release fence is on the session.
+        async def claim() -> Exception | None:
+            try:
+                await _HTTPBridgeSessionRegistryMixin._claim_and_record_durable_http_bridge_session(
+                    self,
+                    session,
+                    allow_takeover=allow_takeover,
+                    force_owner_epoch_advance=force_owner_epoch_advance,
+                    claim_account_id=claim_account_id,
+                    clear_latest_turn_state=clear_latest_turn_state,
+                    record_restart_takeover=record_restart_takeover,
+                )
+            except Exception as exc:
+                return exc
+            return None
+
+        error, cancellation = await _await_result_deferring_cancellation(claim(), scheduler=scheduler_for(self))
+        if cancellation is not None:
+            raise cancellation
+        if error is not None:
+            raise error
+
+    async def _claim_and_record_durable_http_bridge_session(
         self: _HTTPBridgeServiceProtocol,
         session: _HTTPBridgeSession,
         *,

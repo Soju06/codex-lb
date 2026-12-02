@@ -72,7 +72,11 @@ from app.core.openai.requests import (
 from app.core.resilience.overload import local_overload_error
 from app.core.types import JsonValue
 from app.core.utils.request_id import get_request_id
-from app.core.utils.shared_future import _await_task_deferring_cancellation, wait_on_shared_future
+from app.core.utils.shared_future import (
+    _await_cleanup_deferring_cancellation,
+    _await_task_deferring_cancellation,
+    wait_on_shared_future,
+)
 from app.core.utils.sse import format_sse_event, parse_sse_data_json
 from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import (
@@ -1066,6 +1070,8 @@ async def _observe_http_bridge_retained_inflight_marker(
     future: Any,
     timeout: float,
     request_deadline: float | None = None,
+    *,
+    max_sessions: int | None = None,
 ) -> None:
     """Wait for a settled marker's exact owner to finalize, then reclaim the marker.
 
@@ -1092,10 +1098,11 @@ async def _observe_http_bridge_retained_inflight_marker(
             marker_still_registered = any(
                 candidate is future for candidate in service._http_bridge_inflight_sessions.values()
             )
-        if marker_still_registered:
-            raise error
-        # The creator already released this exact marker (for example by falling
-        # back to raw HTTP); its request task no longer owns bridge capacity.
+            if marker_still_registered and (
+                max_sessions is None or _http_bridge_capacity_generation_count(service) >= max_sessions
+            ):
+                raise error
+        # An unrelated waiter may also use a different released slot.
         return
     await service._evict_http_bridge_inflight_waiter(future, error)
 
@@ -1988,22 +1995,25 @@ async def _settle_and_close_failed_http_bridge_creation(
     created_session: "_HTTPBridgeSession | None",
     session_registered: bool,
     exc: BaseException,
-) -> None:
-    retain_marker = created_session is not None and not session_registered
-    superseded = await _settle_failed_http_bridge_creation(
-        service,
-        key,
-        inflight_future=inflight_future,
-        created_session=created_session,
-        exc=exc,
-        retain_current_marker=retain_marker,
-    )
-    try:
-        if retain_marker:
-            await service._close_http_bridge_session(created_session, release_durable_session=not superseded)
-    finally:
-        if retain_marker:
-            await _release_failed_http_bridge_creation_marker(service, key, inflight_future=inflight_future)
+) -> asyncio.CancelledError | None:
+    async def settle_and_close() -> None:
+        retain_marker = created_session is not None and not session_registered
+        superseded = await _settle_failed_http_bridge_creation(
+            service,
+            key,
+            inflight_future=inflight_future,
+            created_session=created_session,
+            exc=exc,
+            retain_current_marker=retain_marker,
+        )
+        try:
+            if retain_marker:
+                await service._close_http_bridge_session(created_session, release_durable_session=not superseded)
+        finally:
+            if retain_marker:
+                await _release_failed_http_bridge_creation_marker(service, key, inflight_future=inflight_future)
+
+    return await _await_cleanup_deferring_cancellation(settle_and_close(), scheduler=scheduler_for(service))
 
 
 async def _close_http_bridge_session_resources(

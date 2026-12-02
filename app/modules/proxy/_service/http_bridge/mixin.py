@@ -1212,11 +1212,7 @@ class _HTTPBridgeMixin(
                                     error_type="server_error",
                                 ),
                             )
-                        elif (
-                            incoming_turn_state is not None
-                            and incoming_turn_state.startswith("http_turn_")
-                            and not allow_forward_to_owner
-                        ):
+                        elif _http_bridge_key_is_synthesized_turn_state(key) and not allow_forward_to_owner:
                             _record_continuity_fail_closed(
                                 surface="http_bridge",
                                 reason="generated_turn_state_continuity_lost",
@@ -1231,18 +1227,7 @@ class _HTTPBridgeMixin(
                                     error_type="server_error",
                                 ),
                             )
-                        else:
-                            _log_http_bridge_event(
-                                "turn_state_alias_miss_local_rebind",
-                                key,
-                                account_id=None,
-                                model=request_model,
-                                detail="outcome=local_rebind_without_alias",
-                                cache_key_family=key.affinity_kind,
-                                model_class=_extract_model_class(request_model) if request_model else None,
-                                owner_check_applied=owner_check_required,
-                            )
-                    elif session_to_return_after_close is None and inflight_future is None and owner_forward is None:
+                    if not (continuity_error or session_to_return_after_close or inflight_future or owner_forward):
                         # Owner forwards never resolve a local inflight reservation; skip admission.
                         # Detached generations remain globally capacity-owned
                         # until close finalization. This request may discount
@@ -1287,6 +1272,13 @@ class _HTTPBridgeMixin(
             try:
                 for close_index, session_to_close in enumerate(sessions_to_close_before_create):
                     await self._close_http_bridge_session_bounded(session_to_close, reason="registry_detach")
+                if owns_creation and sessions_to_close_before_create:
+                    await self._enforce_http_bridge_capacity_after_planned_closes(
+                        key=key,
+                        inflight_future=inflight_future,
+                        max_sessions=max_sessions,
+                        request_model=request_model,
+                    )
             except BaseException as exc:
                 # The bounded close tracks the interrupted session; schedule only the unstarted tail.
                 unstarted_closes = sessions_to_close_before_create[close_index + 1 :]
@@ -1300,13 +1292,6 @@ class _HTTPBridgeMixin(
                 raise
             if capacity_error_after_planned_closes is not None:
                 raise capacity_error_after_planned_closes
-            if owns_creation and sessions_to_close_before_create:
-                await self._enforce_http_bridge_capacity_after_planned_closes(
-                    key=key,
-                    inflight_future=inflight_future,
-                    max_sessions=max_sessions,
-                    request_model=request_model,
-                )
             if session_to_return_after_close is not None:
                 return session_to_return_after_close
             if owner_forward is not None:
@@ -1321,7 +1306,7 @@ class _HTTPBridgeMixin(
                     # A settled marker is a capacity placeholder for a creator that
                     # is still finalizing; its outcome is not this request's.
                     await _observe_http_bridge_retained_inflight_marker(
-                        self, capacity_wait_future, wait_timeout_seconds, request_deadline
+                        self, capacity_wait_future, wait_timeout_seconds, request_deadline, max_sessions=max_sessions
                     )
                     continue
                 try:
@@ -1364,11 +1349,11 @@ class _HTTPBridgeMixin(
                     # The creator's own rejection (for example a 402 quota
                     # error) belongs to the creator's key, not to this one.
                     await _observe_http_bridge_retained_inflight_marker(
-                        self, capacity_wait_future, wait_timeout_seconds, request_deadline
+                        self, capacity_wait_future, wait_timeout_seconds, request_deadline, max_sessions=max_sessions
                     )
                 except Exception:
                     await _observe_http_bridge_retained_inflight_marker(
-                        self, capacity_wait_future, wait_timeout_seconds, request_deadline
+                        self, capacity_wait_future, wait_timeout_seconds, request_deadline, max_sessions=max_sessions
                     )
                 continue
             if inflight_future is not None and not owns_creation:
@@ -1563,7 +1548,7 @@ class _HTTPBridgeMixin(
                         code="capacity_exhausted_active_sessions",
                     )
             except BaseException as exc:
-                await _settle_and_close_failed_http_bridge_creation(
+                cleanup_cancellation = await _settle_and_close_failed_http_bridge_creation(
                     self,
                     key,
                     inflight_future=inflight_future,
@@ -1571,9 +1556,13 @@ class _HTTPBridgeMixin(
                     session_registered=session_registered,
                     exc=exc,
                 )
-                admission_error = _http_bridge_admission_cancellation_error(inflight_future, exc)
+                admission_error = _http_bridge_admission_cancellation_error(
+                    inflight_future, cleanup_cancellation or exc
+                )
                 if admission_error is not None:
                     raise admission_error from None
+                if cleanup_cancellation is not None:
+                    raise cleanup_cancellation
                 raise
             assert created_session is not None
             _log_http_bridge_event(

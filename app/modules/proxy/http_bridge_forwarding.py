@@ -106,6 +106,7 @@ class HTTPBridgeForwardContext:
 @dataclass(frozen=True, slots=True)
 class HTTPBridgeForwardedRequest:
     context: HTTPBridgeForwardContext
+    authenticated_body: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -717,7 +718,9 @@ def _authenticated_bridge_forward_result(
         )
         if not provenance_valid:
             return None, _invalid_bridge_forward_signature_error()
-    return HTTPBridgeForwardedRequest(context=context), None
+    return HTTPBridgeForwardedRequest(
+        context=context, authenticated_body=authenticated_body_signature is not None
+    ), None
 
 
 def _bridge_forward_turn_state_provenance_signature(

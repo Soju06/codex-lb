@@ -358,6 +358,7 @@ from app.modules.proxy.source_dispatch import (
     open_with_disconnect_watch,
     settlement_stream,
 )
+from app.modules.proxy.tool_call_dedupe import response_id_from_payload
 from app.modules.proxy.types import (
     CreditStatusDetailsData,
     RateLimitResetCreditsData,
@@ -9190,7 +9191,7 @@ async def _normalize_public_responses_stream(
             enforce_openai_sdk_contract
             and not created_emitted
             and isinstance(event_type, str)
-            and event_type != "response.created"
+            and event_type not in {"response.created", "error"}
         ):
             synthetic_created = _synthetic_response_created_envelope(normalized_payload)
         normalized_payload, synthetic_created_sequence = normalize_public_failure_sequence(
@@ -9373,7 +9374,7 @@ def _public_response_failed_event_blocks_from_error(
             error.code or "upstream_error",
             message or "Upstream error",
             error_type or "server_error",
-            response_id=f"resp_{error.code or 'upstream_error'}",
+            response_id=response_id_from_payload(payload) or f"resp_{error.code or 'upstream_error'}",
             error_param=error.param_state,
         ),
     )

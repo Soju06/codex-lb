@@ -1384,7 +1384,9 @@ class _StreamingRetryMixin:
             for attempt in range(max_attempts):
                 remaining_budget = proxy._remaining_budget_seconds(deadline)
                 if remaining_budget <= 0:
-                    if last_account_model_rejection is not None:
+                    if last_account_model_rejection is not None or (
+                        not propagate_http_errors and isinstance(last_retryable_stream_error, ProxyResponseError)
+                    ):
                         break
                     await _drain_pending_post_refresh_penalty_on_terminal(settlement)
                     _facade().logger.warning(
@@ -1452,6 +1454,11 @@ class _StreamingRetryMixin:
                         error_code = _normalize_error_code(error.code if error else None, error.type if error else None)
                         error_message = error.message if error else None
                         if _facade()._is_proxy_budget_exhausted_error(exc):
+                            if not propagate_http_errors and isinstance(
+                                last_retryable_stream_error, ProxyResponseError
+                            ):
+                                yield _render_http_stream_error(last_retryable_stream_error)
+                                return
                             await proxy._write_stream_preflight_error(
                                 affinity_observation=affinity_observation,
                                 account_id=None,
@@ -1602,10 +1609,7 @@ class _StreamingRetryMixin:
                         )
                         and (
                             selection.error_code in _LOCAL_ACCOUNT_CAP_ERROR_CODES
-                            or (
-                                not isinstance(last_retryable_stream_error, _RetryableStreamError)
-                                and last_security_work_retry_error is None
-                            )
+                            or (last_retryable_stream_error is None and last_security_work_retry_error is None)
                         )
                     ):
                         recovery_sleep_seconds = _account_selection_recovery_sleep_seconds(selection)
@@ -1648,6 +1652,10 @@ class _StreamingRetryMixin:
                         if propagate_http_errors:
                             raise last_pre_dispatch_transport_error
                         yield _render_http_stream_error(last_pre_dispatch_transport_error, pre_dispatch=True)
+                        return
+                    if not propagate_http_errors and isinstance(last_retryable_stream_error, ProxyResponseError):
+                        await _drain_pending_post_refresh_penalty_on_terminal(settlement)
+                        yield _render_http_stream_error(last_retryable_stream_error)
                         return
                     if selection.error_code == USAGE_LIMIT_REACHED:
                         await _drain_pending_post_refresh_penalty_on_terminal(settlement)
@@ -2739,9 +2747,9 @@ class _StreamingRetryMixin:
                                         http_status=tex.status_code,
                                         retry_after_seconds=tex.retry_after_seconds,
                                     )
+                                    # Keep the latest HTTP envelope for either exhaustion renderer.
                                     last_transient_exc = tex
-                                    if code == "model_not_found":
-                                        last_retryable_stream_error = tex
+                                    last_retryable_stream_error = tex
                                     transient_failed_account_id = account.id
                                     await _release_tracked_stream_lease(current_account_lease)
                                     current_account_lease = None
@@ -2832,14 +2840,9 @@ class _StreamingRetryMixin:
                                 http_status=(tex.status_code if isinstance(tex, ProxyResponseError) else None),
                                 transient_retry_count=transient_retries,
                             )
-                            # Keep a later HTTP 500 ahead of a saved model frame in either mode.
                             if isinstance(tex, ProxyResponseError):
-                                if isinstance(last_retryable_stream_error, ProxyResponseError) or (
-                                    isinstance(last_retryable_stream_error, _RetryableStreamError)
-                                    and last_retryable_stream_error.code == "model_not_found"
-                                ):
-                                    last_retryable_stream_error = None if propagate_http_errors else tex
                                 last_transient_exc = tex
+                                last_retryable_stream_error = tex
                             if isinstance(tex, _TransientStreamError) and (
                                 tex.preserve_on_selection_exhausted or error_code == "stream_incomplete"
                             ):
@@ -3303,8 +3306,8 @@ class _StreamingRetryMixin:
                                 error.type if error else None,
                             )
                             if getattr(retry_exc, _POST_REFRESH_TRANSIENT_EXHAUSTED_ATTR, False):
-                                transient_error_payload = _stream_settlement_error_payload(settlement)
                                 last_transient_exc = retry_exc
+                                transient_error_payload = _stream_settlement_error_payload(settlement)
                                 last_retryable_stream_error = _RetryableStreamError(
                                     settlement.error_code or error_code or "upstream_error",
                                     transient_error_payload,
@@ -3499,6 +3502,7 @@ class _StreamingRetryMixin:
                                     retry_after_seconds=retry_exc.retry_after_seconds,
                                 )
                                 last_transient_exc = retry_exc
+                                last_retryable_stream_error = retry_exc
                                 await _release_tracked_stream_lease(current_account_lease)
                                 current_account_lease = None
                                 _move_verified_fresh_replay_from_owner(
@@ -3666,6 +3670,9 @@ class _StreamingRetryMixin:
                 # failures: surface the original sanitized failure rather than
                 # a generated ``no_accounts`` response.
                 yield _render_http_stream_error(last_pre_dispatch_transport_error, pre_dispatch=True)
+                return
+            if last_transient_exc is not None and last_retryable_stream_error is None:
+                yield _render_http_stream_error(last_transient_exc)
                 return
             if isinstance(last_retryable_stream_error, ProxyResponseError):
                 yield _render_http_stream_error(last_retryable_stream_error)

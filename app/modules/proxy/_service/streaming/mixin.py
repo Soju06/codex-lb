@@ -46,7 +46,7 @@ from app.core.openai.requests import ResponsesRequest
 from app.core.upstream_proxy import ResolvedUpstreamRoute, UpstreamProxyRouteError
 from app.core.utils.shared_future import _await_cleanup_deferring_cancellation
 from app.core.utils.sse import CODEX_KEEPALIVE_FRAME as CODEX_KEEPALIVE_FRAME  # noqa: F401
-from app.core.utils.sse import format_sse_event, parse_sse_data_json
+from app.core.utils.sse import ParsedSseBlock, format_sse_event, parse_sse_data_json
 from app.core.utils.time import utcnow as utcnow
 from app.db.models import (
     Account,
@@ -523,9 +523,15 @@ class _StreamingMixin(_StreamingRetryMixin):
         ttft_reasoning_deltas: dict[tuple[str | None, int | None, int | None], Any] = {}
         if tool_call_dedupe is None:
             tool_call_dedupe = _WebSocketUpstreamControl()
-        response_create_lease = AdmissionLease(None, stage="response_create", request_id=request_id)
+        response_create_lease: AdmissionLease | None = None
         account_response_create_lease: AccountLease | None = None
         api_key_reservation_touch_state = _ApiKeyReservationTouchState(last_touch_at=start)
+
+        def _release_response_create_lease() -> None:
+            nonlocal response_create_lease
+            if response_create_lease is not None:
+                response_create_lease.release()
+                response_create_lease = None
 
         async def _touch_api_key_reservation() -> None:
             api_key_reservation_touch_state.last_touch_at = await proxy._maybe_touch_api_key_reservation(
@@ -608,7 +614,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                 else:
                     error_code = "upstream_unavailable"
                     error_message = str(exc) or "Request to upstream timed out"
-                response_create_lease.release()
+                _release_response_create_lease()
                 await proxy._load_balancer.release_account_lease(account_response_create_lease)
                 account_response_create_lease = None
                 status = "error"
@@ -622,7 +628,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                     preserve_native_failure_lifecycle=preserve_native_failure_lifecycle,
                 )
                 return
-            response_create_lease.release()
+            _release_response_create_lease()
             await proxy._load_balancer.release_account_lease(account_response_create_lease)
             account_response_create_lease = None
             first_payload = parse_sse_data_json(first)
@@ -630,23 +636,31 @@ class _StreamingMixin(_StreamingRetryMixin):
             event = parse_sse_event_payload(first_payload) if event_type in _LIFECYCLE_EVENT_TYPES else None
             _publish_http_response_owner(proxy, event, first_payload, first, account_id_value, api_key, session_id)
             preserve_raw_sse_line = not enforce_openai_sdk_contract and event_type == "error"
+            error_response_id = tool_call_response_id_from_payload(first_payload) if event_type == "error" else None
             malformed_error_rewrite = _rewrite_malformed_stream_error_event(
                 enforce_openai_sdk_contract=enforce_openai_sdk_contract,
                 event=event,
                 event_type=event_type,
                 event_payload=first_payload,
-                response_id=response_id,
+                response_id=error_response_id or response_id,
             )
             if malformed_error_rewrite is not None:
                 first, event, first_payload, event_type = malformed_error_rewrite
             terminal_event_seen, response_id, usage = _settle_bg_ack(settlement, payload, first_payload, response_id)
+            if error_response_id is not None:
+                response_id = settlement.response_id = error_response_id
             if event_type not in {"response.completed", "response.failed", "response.incomplete", "error"}:
                 await _touch_api_key_reservation()
             event_service_tier = _facade()._service_tier_from_event_payload(first_payload)
             if event_service_tier is not None:
                 actual_service_tier = event_service_tier
                 service_tier = event_service_tier
-            if event and event.response and event.response.id:
+            if (
+                event
+                and event.response
+                and event.response.id
+                and not (isinstance(first, ParsedSseBlock) and first.response_id_is_local)
+            ):
                 response_id = event.response.id
                 settlement.response_id = response_id
             terminal_stream_error: _TerminalStreamError | None = None
@@ -796,6 +810,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                 event_payload = parse_sse_data_json(line)
                 event_type = classify_event_type(event_payload)
                 event = parse_sse_event_payload(event_payload) if event_type in _LIFECYCLE_EVENT_TYPES else None
+                response_id_is_local = isinstance(line, ParsedSseBlock) and line.response_id_is_local
                 _publish_http_response_owner(proxy, event, event_payload, line, account_id_value, api_key, session_id)
                 preserve_raw_sse_line = not enforce_openai_sdk_contract and event_type == "error"
                 malformed_error_rewrite = _rewrite_malformed_stream_error_event(
@@ -803,7 +818,11 @@ class _StreamingMixin(_StreamingRetryMixin):
                     event=event,
                     event_type=event_type,
                     event_payload=event_payload,
-                    response_id=response_id,
+                    response_id=(
+                        tool_call_response_id_from_payload(event_payload) or response_id
+                        if event_type == "error"
+                        else response_id
+                    ),
                 )
                 if malformed_error_rewrite is not None:
                     line, event, event_payload, event_type = malformed_error_rewrite
@@ -829,7 +848,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                         if event_type == "response.failed":
                             response = event.response
                             error = response.error if response else None
-                            if response and response.id:
+                            if response and response.id and not response_id_is_local:
                                 response_id = response.id
                                 settlement.response_id = response_id
                         else:
@@ -954,7 +973,7 @@ class _StreamingMixin(_StreamingRetryMixin):
             if not terminal_event_seen:
                 status, error_code, error_message, failure_metadata = _mark_upstream_stream_incomplete(settlement)
         except ProxyResponseError as exc:
-            response_create_lease.release()
+            _release_response_create_lease()
             failure_metadata = _facade()._request_log_failure_metadata(exc)
             error = _parse_openai_error(exc.payload)
             rewritten_error = _facade()._rewrite_previous_response_stream_error(
@@ -1025,6 +1044,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                 return
             raise
         finally:
+            _release_response_create_lease()
             api_key_reservation_heartbeat_stop.set()
             if api_key_reservation_heartbeat_task is not None:
                 proxy._cancel_api_key_reservation_heartbeat_task(api_key_reservation_heartbeat_task)

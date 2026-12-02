@@ -108,14 +108,15 @@ An unanchored HTTP bridge request that receives exact `model_not_found` before a
 
 ### Requirement: Movable streams retry pre-acceptance model frames
 
-A Responses stream MAY retry exact `model_not_found` only before `response.created` or visible output, and only for account-neutral dispatches. Any non-empty top-level `response_id`, nested `response.id`, or dispatch-owner binding MUST suppress cross-account retry, including generic retry. Suppressed retries MUST surface the selected account's original terminal error.
+A Responses stream MAY retry exact `model_not_found` only before `response.created` or visible output, and only for account-neutral dispatches. An upstream top-level `response_id`, upstream nested `response.id`, or dispatch-owner binding MUST suppress cross-account retry; a locally generated fallback ID MUST NOT count as acceptance.
+
+SDK-compatible HTTP SSE normalization MUST preserve the upstream response ID when rewriting a model rejection frame. When bounded failover exhausts in SSE mode, the terminal `response.failed` MUST preserve the latest upstream rejection's code, type, message, and parameter.
 
 #### Scenario: ID-less model rejection frame reaches an eligible sibling
 
 - **GIVEN** a movable, account-neutral stream has not received
   `response.created` or visible output
-- **AND** account A emits an `error` frame with `model_not_found` and neither a
-  top-level `response_id` nor a nested `response.id`
+- **AND** account A sends a `model_not_found` frame without either a top-level `response_id` or a nested `response.id`
 - **WHEN** account B is eligible
 - **THEN** the proxy retries on B and forwards B's response
 
@@ -127,7 +128,7 @@ A Responses stream MAY retry exact `model_not_found` only before `response.creat
   `response.id`
 - **WHEN** another eligible account is available
 - **THEN** the proxy does not dispatch the request to another account
-- **AND** the original model rejection and accepted response ID are surfaced
+- **AND** SDK-compatible HTTP SSE normalization preserves the original model rejection and accepted response ID
 
 #### Scenario: Dispatch-owned model rejection stays with the selected account
 
@@ -139,7 +140,7 @@ A Responses stream MAY retry exact `model_not_found` only before `response.creat
 
 #### Scenario: Exhausted movable rejection preserves the upstream envelope
 
-- **GIVEN** an account-neutral stream receives `model_not_found` with `type=invalid_request_error` and `param=model`
+- **GIVEN** an account-neutral stream receives HTTP 404 `model_not_found` with `type=invalid_request_error` and `param=model`
 - **AND** no replacement account is eligible
 - **WHEN** bounded retry selection is exhausted
 - **THEN** the terminal `response.failed` preserves the original error code, type, message, and parameter
@@ -161,8 +162,15 @@ A Responses stream MAY retry exact `model_not_found` only before `response.creat
 
 - **GIVEN** an account-neutral stream receives a pre-acceptance
   `model_not_found` frame from its first selected account
-- **AND** the replacement account later fails with HTTP 500
+- **AND** the replacement account later fails with HTTP 500 or 503
 - **WHEN** bounded replacement selection is exhausted
-- **THEN** the terminal `response.failed` surfaces the later HTTP 500 error
+- **THEN** the terminal `response.failed` preserves the later HTTP error's code, type, message, and parameter
 - **AND** it does not surface `no_accounts` or the earlier model rejection
+
+#### Scenario: Only HTTP 500 failures before acceptance
+
+- **GIVEN** every upstream attempt returns HTTP 500 before acceptance
+- **WHEN** retries are exhausted and no replacement account is eligible
+- **THEN** default SSE mode MUST emit `response.failed` with the latest upstream error's code, type, message, and parameter
+- **AND** HTTP-propagating mode MUST return HTTP 500 with that error envelope
 

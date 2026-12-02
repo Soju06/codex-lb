@@ -6,7 +6,7 @@ cleanup. A rejected arm must never cause an unrelated session to lose its anchor
 
 ## What Changes
 
-Propose bounded storage for rejected arms with classification by exact session
+Retain bounded storage for rejected arms with classification by exact session
 key and an expiry fixed when a key first enters overflow. Define saturation of
 that storage separately from evidence that an anchor is dead.
 
@@ -19,5 +19,5 @@ that storage separately from evidence that an anchor is dead.
 
 ## Impact
 
-Draft OpenSpec only. Scope extracted from [#2276](https://github.com/Soju06/codex-lb/pull/2276),
+Implementation and draft saturation policy. Scope extracted from [#2276](https://github.com/Soju06/codex-lb/pull/2276),
 original work by Yannic Charlon in `66789e130`. Cleanup is carried by #2345.

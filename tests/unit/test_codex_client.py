@@ -251,7 +251,7 @@ async def test_routed_stream_request_uses_identity_response_encoding(
         json={"input": "hello"},
         headers={"Accept-Encoding": "gzip, br, zstd"},
         buffer_response=False,
-        native_sse=NativeSseOptions(3, 1024),
+        native_sse=NativeSseOptions(3, 1024, interpret_responses=True),
     )
 
     request = native.request_calls[0]
@@ -271,11 +271,34 @@ async def test_routed_stream_fallback_uses_same_identity_headers(route: Resolved
         json={"input": "hello"},
         headers={"Accept-Encoding": "gzip, br, zstd"},
         buffer_response=False,
-        native_sse=NativeSseOptions(3, 1024),
+        native_sse=NativeSseOptions(3, 1024, interpret_responses=True),
     )
 
     forwarded = session.calls[0]["headers"]
     assert {name.lower(): value for name, value in forwarded.items()}["accept-encoding"] == "identity"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "native_sse",
+    [None, NativeSseOptions(3, 1024), NativeSseOptions(3, 1024, content_type_aware=True, collect_compact=True)],
+)
+async def test_non_responses_stream_requests_preserve_compression_header(
+    route: ResolvedUpstreamRoute, native_sse: NativeSseOptions | None
+) -> None:
+    native = _NativeClient()
+    client = CodexClient(_Session(), native_egress_client=cast(Any, native))
+
+    await client.request_with_route_metadata(
+        "POST",
+        "https://upstream.test/responses/compact",
+        route=route,
+        headers={"Accept-Encoding": "gzip"},
+        buffer_response=native_sse is None,
+        native_sse=native_sse,
+    )
+
+    assert native.request_calls[0].headers["Accept-Encoding"] == "gzip"
 
 
 @pytest.mark.asyncio

@@ -250,7 +250,7 @@ class CodexClient:
             raise ValueError("Native SSE framing requires buffer_response=False")
         _reject_reserved(kwargs)
         request_kwargs = dict(kwargs)
-        if native_sse is not None:
+        if native_sse is not None and native_sse.interpret_responses:
             request_kwargs["headers"] = _normalize_stream_response_encoding(request_kwargs.get("headers"))
         native_request = _prepare_native_request(url, request_kwargs)
         aiohttp_kwargs = dict(request_kwargs)

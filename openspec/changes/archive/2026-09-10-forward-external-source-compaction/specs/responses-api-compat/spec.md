@@ -2,7 +2,7 @@
 
 ### Requirement: Explicit compact requests route to Responses model sources
 
-The system MUST route explicit compact requests on `/v1/responses/compact` and `/backend-api/codex/responses/compact` to the selected Responses model source's `/responses/compact` endpoint when the matched model declares the boolean `supports_compaction: true` in its source metadata and subscription continuity or uploaded-file ownership does not require native routing. Source selection MUST preserve API-key source scope, model enforcement and native registry precedence. Disabled source ownership MUST produce the existing disabled-source error rather than subscription fallback.
+On `/v1/responses/compact` and `/backend-api/codex/responses/compact`, the proxy MUST forward to the selected Responses source's `/responses/compact` if its matched model declares boolean `supports_compaction: true`. Existing API-key scope, model enforcement and registry precedence MUST apply. Subscription continuity and uploaded-file ownership MUST take precedence over all source routing and refusal. Without a native owner, a disabled source MUST produce the existing disabled-source error without subscription fallback.
 
 #### Scenario: External compact works without subscription accounts
 - **GIVEN** an enabled Responses source serves an external model that declares compact support and no subscription accounts exist
@@ -22,7 +22,7 @@ The system MUST route explicit compact requests on `/v1/responses/compact` and `
 - **AND** the proxy performs neither source nor subscription admission and makes no upstream request
 
 #### Scenario: A disabled source does not fall through
-- **WHEN** a compact request selects an external source or source model that is disabled
+- **WHEN** a compact request has no native owner and resolves to a disabled source or source model
 - **THEN** the client receives `503 model_source_disabled`
 - **AND** neither source nor subscription upstream receives the request
 

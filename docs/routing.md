@@ -82,6 +82,7 @@ capability returns HTTP 400 `compaction_unsupported` before admission. Provider
 errors return directly without switching models or falling back to subscription
 accounts. Terminal `compaction_trigger` behavior is unchanged. Owning spec:
 [responses-api-compat](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/responses-api-compat).
+
 ---
 
 *Specs: [account-routing](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/account-routing) · [frontend-architecture](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/frontend-architecture) · [usage-refresh-policy](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/usage-refresh-policy)*

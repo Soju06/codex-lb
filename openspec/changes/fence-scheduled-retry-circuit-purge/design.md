@@ -14,7 +14,7 @@ For example, a selected row at generation 3 and timestamp 100 stays alive if a r
 
 ## Risks / Trade-offs
 
-A concurrent change can defer unrelated later batches until the next scheduled pass. That bounds the pass instead of chasing moving state. Existing age and tombstone rules continue to decide eligibility on that later pass.
+A concurrent change can defer unrelated later batches until the next scheduled pass. That bounds the pass instead of chasing moving state. An eligible early row that keeps changing can cap each pass at one batch and delay later rows. Existing age and tombstone rules continue to decide eligibility on the next pass.
 
 The #1954 receipt protocol also changes this method. Compatibility must preserve its active-receipt predicates and receipt snapshot fences while retaining this patch's existing-column checks. Shared-file textual conflicts do not justify a runtime dependency or dropping either contract. The original candidate and its held policy decisions remain untouched during extraction.
 

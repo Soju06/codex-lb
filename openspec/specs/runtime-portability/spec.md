@@ -97,6 +97,13 @@ The `codex-lb` server CLI SHALL accept integer main-listener ports in the inclus
 
 The CLI SHALL provide `codex-sessions metadata-mismatches --provider PROVIDER` with optional repeated `--session-id ID` and `--json`. It MUST accept only `openai` and `codex-lb`, compare session IDs in JSONL metadata under `sessions/` and `archived_sessions/` with `threads.id` and `threads.model_provider` in `state_*.sqlite`, and report sessions whose observed tags disagree. It MUST report unsupported observed tags without rewriting them. Preview MUST NOT create backups or change session files, database rows, or `config.toml`. Discovery MUST read at most 1 MiB per JSONL header and MUST NOT parse transcript bodies.
 
+#### Scenario: Preview cannot open a mounted SQLite database
+
+- **WHEN** a direct read reports that SQLite cannot open a state database
+- **THEN** preview MAY use a temporary read-only copy outside Codex home if it can hold SQLite-compatible locks on a clean rollback-mode source with its sidecars visible
+- **AND** preview MUST report the database path and fail if it cannot rule out a concurrent write or unincorporated journal state
+- **AND** repair MUST require direct access to the source database before changing its rows or session files
+
 #### Scenario: Preview a split provider tag
 
 - **WHEN** a session has JSONL tag `openai` and SQLite tag `codex-lb` and the target is `codex-lb`

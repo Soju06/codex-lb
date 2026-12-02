@@ -20,7 +20,9 @@ Repeat `--session-id` to select more sessions. Both commands accept `openai` or 
 
 With `--json`, stdout contains one result. Stderr contains newline-delimited progress records with `phase` and `completed`. Discovery reports items scanned; rewrite reports transcript bytes copied per file. Backup, SQLite and verification records report each completed item. Without `--json`, progress is plain text and the result is indented JSON.
 
-If SQLite cannot read a state database, both commands report its path and stop. Run them from an environment where SQLite can open the home, including any required journal sidecars. If a database rejects the staged write, repair stops before rewriting JSONL and reports its retained backup. Run the repair against the original home from an environment that supports in-place SQLite writes.
+If SQLite cannot open a state database on Linux, preview can read a temporary copy of a clean rollback-journal database. This requires working SQLite-compatible file locks and a directory mount that exposes the database and its journals together. Preview stops with the database path if it detects a concurrent writer, WAL mode, or a journal sidecar. The temporary copy is outside Codex home and is removed when preview finishes.
+
+Repair requires direct SQLite access to the original database. If SQLite rejects the staged write, repair stops before rewriting JSONL and reports its retained backup. Run repair where SQLite can access the original database and its journal sidecars.
 
 ## Recover after a failed repair
 

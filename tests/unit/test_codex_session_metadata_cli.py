@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -460,6 +462,7 @@ def test_unreadable_state_database_fails_without_partial_result(
     from app import codex_session_metadata, codex_sessions_retag
 
     make_home(tmp_path)
+    (tmp_path / "state_5.sqlite-journal").touch()
     before = snapshot(tmp_path)
 
     def refuse_read(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
@@ -501,3 +504,75 @@ def test_failed_sqlite_snapshot_retains_backup_without_touching_originals(
     assert {path: (tmp_path / path).read_bytes() for path in before} == before
     backups = list((tmp_path / "backups/session-metadata-repair").glob("repair-*/sessions/split.jsonl"))
     assert len(backups) == 1 and backups[0].read_bytes() == before["sessions/split.jsonl"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux SQLite rollback locking required")
+@pytest.mark.parametrize("journal", ["delete", "wal", "wal_without_sidecars", "writer", "file_mount"])
+def test_preview_uses_only_clean_locked_rollback_snapshot(
+    tmp_path: Path, journal: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from contextlib import ExitStack, closing
+
+    from app import codex_session_metadata
+
+    make_home(tmp_path)
+    home = tmp_path
+    database = home / "state_5.sqlite"
+    connect = codex_session_metadata._connect_sqlite
+
+    def deny_mount(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
+        if path == database:
+            raise sqlite3.OperationalError("unable to open database file")
+        return connect(path, read_only=read_only)
+
+    monkeypatch.setattr(codex_session_metadata, "_connect_sqlite", deny_mount)
+    with ExitStack() as fixtures:
+        if journal == "wal":
+            connection = fixtures.enter_context(closing(sqlite3.connect(database)))
+            assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            connection.execute("UPDATE threads SET title='Recent WAL write' WHERE id='split'")
+            connection.commit()
+        elif journal == "wal_without_sidecars":
+            with closing(sqlite3.connect(database)) as connection:
+                assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            assert not database.with_name(database.name + "-wal").exists()
+        elif journal == "file_mount":
+            mount_id = codex_session_metadata._linux_mount_id
+
+            def separate_mount(fd: int) -> str:
+                if os.readlink(f"/proc/self/fd/{fd}") == str(database):
+                    return "simulated-file-mount"
+                return mount_id(fd)
+
+            monkeypatch.setattr(codex_session_metadata, "_linux_mount_id", separate_mount)
+        elif journal == "writer":
+            worker = fixtures.enter_context(
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import sqlite3, sys; db=sqlite3.connect(sys.argv[1]); db.execute('BEGIN IMMEDIATE'); "
+                        "print('locked', flush=True); sys.stdin.readline()",
+                        str(database),
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                )
+            )
+            assert worker.stdin is not None and worker.stdout is not None
+            fixtures.callback(worker.stdin.close)
+            assert worker.stdout.readline() == "locked\n"
+        before = snapshot(home)
+        args = ["codex-sessions", "metadata-mismatches", "--provider", "codex-lb", "--codex-home", str(home), "--json"]
+        if journal == "delete":
+            cli.main(args)
+            result = json.loads(capsys.readouterr().out)
+            assert result["mismatches"] == [{"session_id": "split", "providers": ["codex-lb", "openai"]}]
+            with pytest.raises(SystemExit, match="Cannot read state database"):
+                cli.main(repair_args(home, "--provider", "codex-lb", "--session-id", "split", "--yes"))
+        else:
+            with pytest.raises(SystemExit, match="Cannot snapshot"):
+                cli.main(args)
+            assert capsys.readouterr().out == ""
+        assert snapshot(home) == before

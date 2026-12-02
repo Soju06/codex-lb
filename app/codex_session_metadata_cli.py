@@ -43,7 +43,7 @@ def run_metadata_command(args: argparse.Namespace) -> None:
                 "backup_path": str(backup) if backup else None,
             }
         else:
-            plan = discover_metadata(home, progress)
+            plan = discover_metadata(home, progress, preview_snapshot=True)
             if args.session_id:
                 plan = plan.select(args.session_id)
             mismatches = [

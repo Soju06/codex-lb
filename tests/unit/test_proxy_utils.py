@@ -10034,6 +10034,7 @@ async def test_native_transport_failure_after_event_closes_the_upstream_stream(m
     )
     settings = _make_proxy_settings()
     settings.http_responses_session_bridge_enabled = False
+    settings.http_responses_session_bridge_inline_images_enabled = True
     settings.http_responses_session_bridge_max_sessions = 256
     settings.http_responses_session_bridge_queue_limit = 8
     settings.http_responses_session_bridge_prompt_cache_idle_ttl_seconds = 3600

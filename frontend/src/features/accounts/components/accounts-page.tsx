@@ -55,6 +55,7 @@ export function AccountsPage() {
     deleteMutation,
     routingPolicyMutation,
     exportAuthMutation,
+    redeemAllResetCreditsMutation,
   } = useAccounts();
   const { settingsQuery } = useSettings();
   const canWrite = usePermission("accounts:write");
@@ -313,6 +314,7 @@ export function AccountsPage() {
         <RedeemAllResetCreditsDialog
           open={redeemAllDialog.open}
           targets={redeemAllDialog.data}
+          redeemAllMutation={redeemAllResetCreditsMutation}
           onOpenChange={redeemAllDialog.onOpenChange}
         />
       ) : null}

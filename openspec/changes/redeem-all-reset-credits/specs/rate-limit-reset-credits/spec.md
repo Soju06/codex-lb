@@ -27,6 +27,18 @@ The dashboard MUST NOT pool credits across accounts or use a bulk endpoint.
 - **THEN** one consume request is sent per listed account, one after the other, each with its own `redeem_request_id`
 - **AND** the dialog closes and a success notice is shown when every account redeemed
 
+### Requirement: Bulk redeem retries an unanswered request with its request id
+
+While the Accounts page stays open, an account whose bulk consume request
+ended without a consume result MUST reuse that `redeem_request_id` the next
+time it is redeemed in bulk, even after the dialog was closed and reopened.
+
+#### Scenario: An unanswered redeem is retried with its request id
+- **GIVEN** a bulk run in which one account's consume request ended without a consume result
+- **WHEN** the operator closes the dialog, reopens it and confirms again
+- **THEN** that account's consume request carries the same `redeem_request_id` as before
+- **AND** the other accounts receive new `redeem_request_id` values
+
 ### Requirement: Bulk redeem reports outcomes and refreshes account data
 
 A failure for one account MUST NOT stop processing other accounts. The

@@ -1,10 +1,9 @@
 import { CheckCircle2, XCircle } from "lucide-react";
-import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 
 import { isEmailLabel } from "@/components/blur-email";
 import { ConfirmDialog } from "@/components/confirm-dialog";
-import { useAccountMutations } from "@/features/accounts/hooks/use-accounts";
+import type { useAccountMutations } from "@/features/accounts/hooks/use-accounts";
 import type { RedeemAllResult, RedeemAllTarget } from "@/features/accounts/redeem-all";
 import { usePrivacyStore } from "@/hooks/use-privacy";
 import { formatCompactAccountId } from "@/utils/account-identifiers";
@@ -13,19 +12,25 @@ export type RedeemAllResetCreditsDialogProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   targets: RedeemAllTarget[];
+  /**
+   * Owned by the page rather than this dialog: the dialog unmounts when it
+   * closes, and the request IDs the mutation keeps for unanswered redeems must
+   * survive that so a later run retries them instead of spending another credit.
+   */
+  redeemAllMutation: ReturnType<typeof useAccountMutations>["redeemAllResetCreditsMutation"];
 };
 
 export function RedeemAllResetCreditsDialog({
   open,
   onOpenChange,
   targets,
+  redeemAllMutation,
 }: RedeemAllResetCreditsDialogProps) {
   const { t } = useTranslation();
   const blurred = usePrivacyStore((state) => state.blurred);
-  const { redeemAllResetCreditsMutation } = useAccountMutations();
-  const { mutateAsync, reset } = redeemAllResetCreditsMutation;
-  const pending = redeemAllResetCreditsMutation.isPending;
-  const results = redeemAllResetCreditsMutation.data;
+  const { mutateAsync, reset } = redeemAllMutation;
+  const pending = redeemAllMutation.isPending;
+  const results = redeemAllMutation.data;
   const resultsByAccountId = new Map<string, RedeemAllResult>(
     (results ?? []).map((result) => [result.accountId, result]),
   );
@@ -35,24 +40,25 @@ export function RedeemAllResetCreditsDialog({
     labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
   }
 
-  useEffect(() => {
-    if (!open) {
-      reset();
-    }
-  }, [open, reset]);
+  // The mutation outlives the dialog, so drop this run's results on close to
+  // keep them from showing up the next time the dialog opens.
+  const close = () => {
+    reset();
+    onOpenChange(false);
+  };
 
   const handleConfirm = () => {
     if (pending) {
       return;
     }
     if (results) {
-      onOpenChange(false);
+      close();
       return;
     }
     void mutateAsync(targets.map((target) => target.accountId))
       .then((outcome) => {
         if (outcome.every((result) => result.ok)) {
-          onOpenChange(false);
+          close();
         }
       })
       .catch(() => {
@@ -64,6 +70,10 @@ export function RedeemAllResetCreditsDialog({
     // Do not allow dismissing while redeems are in flight: closing would hide
     // the per-account outcome of a half-finished run.
     if (!next && pending) {
+      return;
+    }
+    if (!next) {
+      close();
       return;
     }
     onOpenChange(next);

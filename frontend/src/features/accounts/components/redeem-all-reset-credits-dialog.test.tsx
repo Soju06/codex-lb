@@ -1,11 +1,14 @@
 import { HttpResponse, http } from "msw";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ReactNode } from "react";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { RedeemAllResetCreditsDialog } from "@/features/accounts/components/redeem-all-reset-credits-dialog";
+import { useAccountMutations } from "@/features/accounts/hooks/use-accounts";
 import type { RedeemAllTarget } from "@/features/accounts/redeem-all";
+import { useDialogState } from "@/hooks/use-dialog-state";
 import { usePrivacyStore } from "@/hooks/use-privacy";
 import { server } from "@/test/mocks/server";
 
@@ -26,13 +29,53 @@ const TARGETS: RedeemAllTarget[] = [
 
 const consumeUrl = (accountId: string) => `/api/accounts/${accountId}/rate-limit-reset-credits/consume`;
 
-function renderDialog(onOpenChange = vi.fn(), targets = TARGETS) {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  render(
-    <QueryClientProvider client={queryClient}>
-      <RedeemAllResetCreditsDialog open onOpenChange={onOpenChange} targets={targets} />
-    </QueryClientProvider>,
+function DialogHarness({
+  onOpenChange,
+  targets,
+}: {
+  onOpenChange: (open: boolean) => void;
+  targets: RedeemAllTarget[];
+}) {
+  const { redeemAllResetCreditsMutation } = useAccountMutations();
+  return (
+    <RedeemAllResetCreditsDialog
+      open
+      onOpenChange={onOpenChange}
+      targets={targets}
+      redeemAllMutation={redeemAllResetCreditsMutation}
+    />
   );
+}
+
+// Mirrors AccountsPage: the page owns the mutation and mounts the dialog only
+// while it is open.
+function PageHarness({ targets }: { targets: RedeemAllTarget[] }) {
+  const { redeemAllResetCreditsMutation } = useAccountMutations();
+  const dialog = useDialogState<RedeemAllTarget[]>();
+  return (
+    <>
+      <button type="button" onClick={() => dialog.show(targets)}>
+        Open redeem all
+      </button>
+      {dialog.data ? (
+        <RedeemAllResetCreditsDialog
+          open={dialog.open}
+          targets={dialog.data}
+          redeemAllMutation={redeemAllResetCreditsMutation}
+          onOpenChange={dialog.onOpenChange}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function renderWithQueryClient(ui: ReactNode) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  render(<QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>);
+}
+
+function renderDialog(onOpenChange = vi.fn(), targets = TARGETS) {
+  renderWithQueryClient(<DialogHarness onOpenChange={onOpenChange} targets={targets} />);
   return onOpenChange;
 }
 
@@ -140,5 +183,43 @@ describe("RedeemAllResetCreditsDialog", () => {
     expect(screen.getByText("Redeemed")).toBeInTheDocument();
     expect(onOpenChange).not.toHaveBeenCalled();
     expect(toastWarning).toHaveBeenCalledWith("Redeemed on 1 of 2 accounts; 1 failed");
+  });
+
+  it("retries an unanswered account with the same request id after the dialog is reopened", async () => {
+    const user = userEvent.setup();
+    const requestIds: Record<string, string[]> = { acc_a: [], acc_b: [] };
+    let alphaAnswered = false;
+    server.use(
+      http.post(consumeUrl("acc_a"), async ({ request }) => {
+        requestIds.acc_a.push(((await request.json()) as { redeemRequestId: string }).redeemRequestId);
+        if (!alphaAnswered) {
+          alphaAnswered = true;
+          return HttpResponse.error();
+        }
+        return HttpResponse.json({ code: "already_redeemed", windowsReset: 0, redeemedAt: null });
+      }),
+      http.post(consumeUrl("acc_b"), async ({ request }) => {
+        requestIds.acc_b.push(((await request.json()) as { redeemRequestId: string }).redeemRequestId);
+        return HttpResponse.json({ code: "reset", windowsReset: 1, redeemedAt: "2026-01-01T12:00:00.000Z" });
+      }),
+    );
+    renderWithQueryClient(<PageHarness targets={TARGETS} />);
+
+    await user.click(screen.getByRole("button", { name: "Open redeem all" }));
+    await user.click(screen.getByRole("button", { name: "Redeem on 2 accounts" }));
+    expect(await screen.findByText("Failed")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: "Open redeem all" }));
+    // The earlier run's results are gone, so the reopened dialog asks again.
+    expect(screen.queryByText("Failed")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Redeem on 2 accounts" }));
+
+    expect(await screen.findByText("Usage reset was already applied")).toBeInTheDocument();
+    expect(requestIds.acc_a).toHaveLength(2);
+    expect(requestIds.acc_a[1]).toBe(requestIds.acc_a[0]);
+    expect(requestIds.acc_b).toHaveLength(2);
+    expect(requestIds.acc_b[1]).not.toBe(requestIds.acc_b[0]);
   });
 });

@@ -96,6 +96,7 @@ allowed = [
   "crates",
   "deny.toml",
   "deploy",
+  "desktop-app",
   "docker-compose.prod.yml",
   "docker-compose.yml",
   "docs",

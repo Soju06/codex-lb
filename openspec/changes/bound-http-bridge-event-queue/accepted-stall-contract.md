@@ -1,6 +1,9 @@
 # Accepted scope and remaining delivery-stall proof
 
-This records the accepted outcome and the regression needed before implementation. It does not select a duration or claim the stall path is implemented.
+This records the September 10 decision and the earlier implementation plan.
+The [later maintainer decision](https://github.com/Soju06/codex-lb/pull/1903#issuecomment-5662636957)
+selects the nonblocking per-request byte cap. See [the current design](design.md)
+for shared-reader delivery and native transport.
 
 ## Authority and boundary
 

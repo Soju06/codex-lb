@@ -127,9 +127,9 @@ PR delivery record.
 - [x] 13.2 Prove combined routed-client dispatch and assess retry/backoff overlap with queue and completion ownership
 - [x] 13.3 Run isolated affected tests, strict specs, and independent reviews on the composed candidate
 
-The later September 10 disposition accepts live-only budget scope and the
-delivery-stall failure/cleanup outcome. Numeric stall duration, native, and
-performance acceptance remain open. See section 14.
+The September 10 disposition accepted the live-only budget and the
+delivery failure and cleanup outcomes. Section 14 records the subsequent
+nonblocking design and native transport decision.
 
 ## 14. Nonblocking shared-reader delivery
 

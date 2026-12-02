@@ -15,15 +15,19 @@ from app.db.models import Base, HttpBridgeOperationRecord, HttpBridgeSessionReco
 from app.db.session import _configure_sqlite_engine, _sqlite_file_async_engine_kwargs, close_session
 from app.db.sqlite_utils import sqlalchemy_sqlite_url
 from app.modules.proxy.durable_bridge_coordinator import DurableBridgeSessionCoordinator
-from app.modules.proxy.http_bridge_event_batcher import HttpBridgeOperationEventBatcher
+from app.modules.proxy.http_bridge_event_batcher import (
+    HttpBridgeOperationEventBatcher,
+    TerminalOperationEventAppendResult,
+)
 
 pytestmark = pytest.mark.integration
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("spool_format", ["rows_v1", "chunks_v2"])
+@pytest.mark.parametrize("cancel_append", [False, True], ids=["retained-append", "explicit-cancellation"])
 async def test_terminal_timeout_releases_writer_for_bridge_and_leader(
-    tmp_path: Path, monkeypatch, spool_format
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spool_format: str, cancel_append: bool
 ) -> None:
     """A real transcript timeout releases SQLite writes and preserves settlement fences."""
     path = tmp_path / "bridge%20test.db"
@@ -108,7 +112,7 @@ async def test_terminal_timeout_releases_writer_for_bridge_and_leader(
     table = "http_bridge_operation_events" if spool_format == "rows_v1" else "http_bridge_operation_event_chunks"
     async with engine.begin() as connection:
         await connection.execute(text(f"CREATE TRIGGER stall BEFORE INSERT ON {table} BEGIN SELECT pause_write(); END"))
-    retained_tasks: list[asyncio.Task] = []
+    retained_tasks: list[asyncio.Task[TerminalOperationEventAppendResult]] = []
     wait = asyncio.wait
 
     async def wait_for_terminal_insert(tasks, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
@@ -136,16 +140,27 @@ async def test_terminal_timeout_releases_writer_for_bridge_and_leader(
             )
         assert not result.persisted
         assert result.settlement_required
+        (append_task,) = retained_tasks
+        assert not append_task.done()
+        assert not append_task.cancelling()
+        # The delivery deadline leaves the write running. Independently
+        # exercise actual driver cancellation while the INSERT is blocked.
+        if cancel_append:
+            append_task.cancel()
         release.set()
-        results = await asyncio.wait_for(asyncio.gather(*retained_tasks, return_exceptions=True), 3)
-        assert isinstance(results[0], asyncio.CancelledError)
-        assert retained_errors[0].__traceback__ is not None
+        (append_outcome,) = await asyncio.wait_for(asyncio.gather(append_task, return_exceptions=True), 3)
+        if cancel_append:
+            assert isinstance(append_outcome, asyncio.CancelledError)
+            assert retained_errors[0].__traceback__ is not None
+        else:
+            assert append_outcome == TerminalOperationEventAppendResult(persisted=True, settlement_required=False)
+            assert not retained_errors
         assert returning_inserts
         # Fail fast here if the writer lock is stranded, rather than waiting
         # through production's 30-second busy timeout on the next bridge write.
         with closing(sqlite3.connect(path, timeout=0.2)) as independent, independent:
             independent.execute("DROP TRIGGER stall")
-            assert independent.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+            assert independent.execute(f"SELECT count(*) FROM {table}").fetchone() == (0 if cancel_append else 1,)
         assert await coordinator.settle_terminal_append_failure(
             operation_id="operation",
             session_id="session",
@@ -158,7 +173,7 @@ async def test_terminal_timeout_releases_writer_for_bridge_and_leader(
         assert operation is not None
         assert operation.state == "completed"
         assert not operation.event_spool_complete
-        # Settlement fences the cancelled attempt even if it tries to append again.
+        # Settlement prevents reopening the spool in either outcome.
         append_method = (
             coordinator.append_terminal_operation_event
             if spool_format == "rows_v1"

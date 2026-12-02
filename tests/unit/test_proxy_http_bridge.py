@@ -46208,12 +46208,14 @@ def test_websocket_event_health_error_freezes_relative_reset_deadline() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("settlement_delay", [600, 4000])
 @pytest.mark.parametrize("prior_errors", [0, 15])
+@pytest.mark.parametrize("has_reset_metadata", [True, False], ids=["metadata", "message-only"])
 async def test_http_bridge_precreated_usage_limit_freezes_relative_reset_deadline(
     monkeypatch: pytest.MonkeyPatch,
     settlement_delay: int,
     prior_errors: int,
+    has_reset_metadata: bool,
 ) -> None:
-    """A relative-only upstream hint reaches the deferred penalty as the
+    """A relative upstream hint reaches the deferred penalty as the
     absolute deadline observed at rejection time, so the settlement delay
     cannot push the persisted deadline past the original observation.
     """
@@ -46260,21 +46262,18 @@ async def test_http_bridge_precreated_usage_limit_freezes_relative_reset_deadlin
     monkeypatch.setattr(session, "pending_lock", DelayedPendingLock())
     clock = ReceiptClock()
 
+    upstream_error: dict[str, str | int] = {
+        "type": "usage_limit_reached",
+        "message": "The usage limit has been reached. Try again in 3600s",
+        "plan_type": "team",
+    }
+    if has_reset_metadata:
+        upstream_error["message"] = "The usage limit has been reached. Try again in 7200s"
+        upstream_error["resets_in_seconds"] = 3600
+
     await service._process_http_bridge_upstream_text(
         session,
-        json.dumps(
-            {
-                "type": "error",
-                "status": 429,
-                "error": {
-                    "type": "usage_limit_reached",
-                    "message": "The usage limit has been reached. Try again in 3600s",
-                    "plan_type": "team",
-                    "resets_in_seconds": 3600,
-                },
-            },
-            separators=(",", ":"),
-        ),
+        json.dumps({"type": "error", "status": 429, "error": upstream_error}, separators=(",", ":")),
         clock=clock,
     )
 
@@ -46285,6 +46284,7 @@ async def test_http_bridge_precreated_usage_limit_freezes_relative_reset_deadlin
     assert frozen_deadline == int(math.ceil(observed_at + 3600))
     assert isinstance(frozen_deadline, (int, float))
     assert "resets_in_seconds" not in penalty.error
+    assert penalty.error.get("ignore_message_retry_after") is True
     assert _extract_reset_at(penalty.error, now=observed_at + 120) == frozen_deadline
 
     settled_at = observed_at + settlement_delay

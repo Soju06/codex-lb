@@ -38,9 +38,18 @@ When a fresh applicable exhausted sample omits reset metadata, an elapsed fallba
 - **WHEN** the proxy queues the account-health penalty for post-settlement application
 - **THEN** the queued penalty retains the deadline observed at rejection time (a valid absolute `resets_at`, or a relative `resets_in_seconds` frozen to an absolute deadline)
 - **AND** the settlement-time write persists that same deadline instead of the no-metadata fallback cooldown, even when settlement happened after the rejection
-- **AND** any relative retry duration in the error message does not affect settlement-time cooldown
+- **AND** valid reset metadata takes precedence over a retry duration in the error message
 - **AND** a future frozen deadline caps the replica-local fallback cooldown
 - **AND** an already-elapsed frozen deadline falls back to the no-metadata cooldown instead of starting a new hold
+
+#### Scenario: Deferred keyed health penalties retain a message-only retry duration
+
+- **GIVEN** a keyed pre-created request whose API-key reservation is still open
+- **AND** the upstream rate-limit rejection has a valid retry duration in its message and no usable reset metadata
+- **WHEN** the proxy queues the account-health penalty for post-settlement application
+- **THEN** the queued penalty MUST freeze that duration against the rejection-time clock using the same bounds and rounding as relative reset metadata
+- **AND** settlement MUST apply the frozen deadline while it remains in the future
+- **AND** settlement after the deadline MUST use the no-metadata cooldown without reinterpreting the message
 
 #### Scenario: Available usage permits early recovery on the marking replica
 

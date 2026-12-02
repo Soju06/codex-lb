@@ -42173,6 +42173,18 @@ async def test_canonicalized_continuity_loads_the_canonical_circuit_before_injec
         assert await service._load_http_bridge_retry_circuit(session)
         assert quarantine._http_bridge_session_key_poison_quarantined(service, canonical_key)
         assert not quarantine._http_bridge_session_key_has_unretained_poison(service, canonical_key)
+    if capacity == "reserve":
+        quarantine = http_bridge_quarantine_module
+        now += quarantine._HTTP_BRIDGE_QUARANTINE_TTL_SECONDS - 1.0
+        assert await service._load_http_bridge_retry_circuit(session)
+        # The existing planning cache is fresh, but its retained poison
+        # evidence expires before the next request. Planning must recheck.
+        now += 1.0
+        assert not quarantine._http_bridge_session_key_poison_quarantined(service, canonical_key)
+        await service._ensure_http_bridge_retry_circuit_loaded_for_key(
+            canonical_key, request_model=session.request_model
+        )
+        assert quarantine._http_bridge_session_key_poison_quarantined(service, canonical_key)
 
 
 @pytest.mark.asyncio

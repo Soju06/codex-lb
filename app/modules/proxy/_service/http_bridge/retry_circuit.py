@@ -16,6 +16,7 @@ from app.modules.proxy._service.http_bridge.quarantine import (
     _http_bridge_quarantine_clear_fence,
     _http_bridge_quarantine_generation,
     _http_bridge_quarantine_registry,
+    _http_bridge_session_key_has_poisoned_anchor,
     _http_bridge_session_key_poison_quarantined,
     _quarantine_http_bridge_session,
     _revoke_http_bridge_poison_quarantine,
@@ -396,6 +397,13 @@ class _HTTPBridgeRetryCircuitMixin:
                     state is not None
                     and clock_for(self).monotonic() - state.last_durable_load_monotonic
                     <= _HTTP_BRIDGE_RETRY_CIRCUIT_BASE_BACKOFF_SECONDS
+                    # A reserve may have expired even though the row's cache
+                    # is fresh. Recheck the known episode before planning.
+                    and (
+                        state.owed_poison_detail is None
+                        or state.poison_anchor_cleared
+                        or _http_bridge_session_key_has_poisoned_anchor(self, key)
+                    )
                 ):
                     return
             missed_at = self._http_bridge_retry_circuit_planning_misses.get(key)

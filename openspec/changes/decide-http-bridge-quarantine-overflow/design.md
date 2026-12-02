@@ -12,7 +12,8 @@ reason. It allocates no additional quarantine entry. If the retry circuit owns
 poison evidence for that exact key, planning and submission continue honoring
 that evidence through the existing circuit state. The durable load consults the
 actual registry entry when deciding whether to arm, so the same row can install
-a fence after a slot opens. Capacity alone cannot drop a continuity anchor.
+a fence after a slot opens. Planning rechecks a known durable episode if the
+reserve record expires while its cache is fresh. Capacity alone cannot drop a continuity anchor.
 
 ## Owner decisions
 

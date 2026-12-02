@@ -124,6 +124,7 @@ def retag_codex_sessions(
     sqlite_rows_matched = sum(counts_by_path[db][source_provider] for db in sqlite_dbs_to_update)
 
     methods_used = _methods_used(jsonl_files_to_update, sqlite_dbs_to_update)
+    total_targets = len(jsonl_files_to_update) + len(sqlite_dbs_to_update)
     log(f"JSONL sessions method scanned {len(jsonl_files)} files under {sessions_dir}")
     log(f"SQLite state DB method scanned {len(state_dbs)} state database file(s)")
 
@@ -138,7 +139,6 @@ def retag_codex_sessions(
             backup_path = _create_backup(codex_home, jsonl_files_to_update, sqlite_dbs_to_update, progress_callback)
             log(f"Created backup at {backup_path}")
 
-            total_targets = len(jsonl_files_to_update) + len(sqlite_dbs_to_update)
             _progress(progress_callback, "rewrite", 0, total_targets)
             for index, path in enumerate(jsonl_files_to_update, 1):
                 if _retag_jsonl_file(path, source_provider, target_provider):
@@ -156,7 +156,6 @@ def retag_codex_sessions(
             log(f"No {source_provider} Codex session tags were found")
 
         if not dry_run:
-            total_targets = len(jsonl_files_to_update) + len(sqlite_dbs_to_update)
             _progress(progress_callback, "verification", 0, total_targets)
             for index, path in enumerate(jsonl_files_to_update, 1):
                 verified = read_metadata(path).counts()
@@ -170,11 +169,14 @@ def retag_codex_sessions(
                 _progress(progress_callback, "verification", index, total_targets)
     except Exception as exc:
         if backup_path is not None:
-            raise ValueError(f"{exc}. Backup retained at {backup_path}; changes may be partial.") from exc
+            message = f"{exc}. Backup retained at {backup_path}; changes may be partial."
+            if isinstance(exc, sqlite3.OperationalError):
+                raise sqlite3.OperationalError(message) from exc
+            raise ValueError(message) from exc
         raise
     provider_counts_after = _sum_counts(counts_by_path.values())
 
-    _progress(progress_callback, "complete", total, total)
+    _progress(progress_callback, "complete", total_targets, total_targets)
     return RetagResult(
         codex_home=codex_home,
         source_provider=source_provider,

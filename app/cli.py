@@ -282,17 +282,21 @@ def _run_codex_sessions_retag(args: argparse.Namespace) -> None:
     if not args.dry_run:
         _confirm_retag_write(args.yes, progress_json=args.progress_json)
 
-    progress_enabled = args.progress_json
+    progress_closed = False
 
     def report_progress(event: RetagProgress) -> None:
-        nonlocal progress_enabled
-        if progress_enabled:
-            try:
-                print(json.dumps(asdict(event)), file=sys.stderr, flush=True)
-            except BrokenPipeError:
-                progress_enabled = False
-                # Python flushes stderr again at shutdown, including a failed buffered write.
-                sys.stderr = open(os.devnull, "w")
+        nonlocal progress_closed
+        if progress_closed:
+            return
+        line = json.dumps(asdict(event))
+        try:
+            if sys.stderr is sys.__stderr__:
+                # Avoid leaving a failed progress write buffered for interpreter shutdown.
+                os.write(sys.stderr.fileno(), (line + "\n").encode("ascii"))
+            else:
+                print(line, file=sys.stderr, flush=True)
+        except BrokenPipeError:
+            progress_closed = True
 
     try:
         result = retag_codex_sessions(
@@ -303,18 +307,19 @@ def _run_codex_sessions_retag(args: argparse.Namespace) -> None:
             progress_logger=lambda message: print(message, flush=True),
             progress_callback=report_progress if args.progress_json else None,
         )
-    except sqlite3.OperationalError as exc:
+    except (sqlite3.OperationalError, ValueError, OSError) as exc:
         message = str(exc)
-        if "locked" in message.casefold():
+        if isinstance(exc, sqlite3.OperationalError) and "locked" in message.casefold():
             message = (
                 f"{message}\n"
                 "Close Codex/Codex CLI and retry. The state_*.sqlite database can be locked while Codex is running."
             )
+        if isinstance(exc, OSError):
+            message = f"Unable to read or write Codex session files: {message}"
+        if progress_closed:
+            print(message, flush=True)
+            raise SystemExit(1) from exc
         raise SystemExit(message) from exc
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
-    except OSError as exc:
-        raise SystemExit(f"Unable to read or write Codex session files: {exc}") from exc
 
     _print_retag_summary(result)
 

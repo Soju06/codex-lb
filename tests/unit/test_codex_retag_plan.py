@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -317,3 +318,75 @@ def test_cli_closed_progress_pipe_exits_successfully(tmp_path):
     assert result.returncode == 0
     assert "Updated JSONL files: 1" in result.stdout
     assert json.loads(path.read_bytes().split(b"\n", 1)[0])["payload"]["model_provider"] == "codex-lb"
+
+
+@pytest.mark.parametrize("headers,body_size,too_large", [(2, 22_000, False), (3, 14_000, False), (3, 22_000, True)])
+def test_retag_preserves_the_entire_forked_session_metadata_prefix(tmp_path, headers, body_size, too_large):
+    path = tmp_path / "sessions" / "fork.jsonl"
+    path.parent.mkdir()
+    prefix = b"".join(
+        json.dumps(
+            {
+                "type": "session_meta",
+                "payload": {"id": str(index), "model_provider": "openai", "padding": "x" * body_size},
+            }
+        ).encode()
+        + b"\n"
+        for index in range(headers)
+    )
+    tail = b'{"type":"event_msg","payload":{"model_provider":"openai"}}\n'
+    original = prefix + tail
+    path.write_bytes(original)
+    if too_large:
+        with pytest.raises(SystemExit, match="metadata exceeds"):
+            _run(tmp_path, "--yes")
+        assert path.read_bytes() == original
+        assert not (tmp_path / "backups").exists()
+        return
+
+    _run(tmp_path, "--yes")
+    lines = path.read_bytes().splitlines(keepends=True)
+    assert [json.loads(line)["payload"]["model_provider"] for line in lines[:-1]] == ["codex-lb"] * headers
+    assert lines[-1] == tail
+    backup = next((tmp_path / "backups" / "provider-retag").glob("*/sessions/fork.jsonl"))
+    assert backup.read_bytes() == original
+
+
+def test_closed_progress_keeps_locked_database_failure_and_backup_visible(tmp_path, monkeypatch, capsys):
+    from app import codex_sessions_retag
+
+    db = tmp_path / "state_5.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT)")
+        conn.execute("INSERT INTO threads VALUES ('one', 'openai')")
+
+    class ClosedProgress:
+        def write(self, text):
+            raise BrokenPipeError("progress reader closed")
+
+        def flush(self):
+            pass
+
+    def lock_on_write(*args):
+        raise sqlite3.OperationalError("database is locked")
+
+    stream = ClosedProgress()
+    monkeypatch.setattr("sys.stderr", stream)
+    monkeypatch.setattr(codex_sessions_retag, "_update_sqlite_provider", lock_on_write)
+    with pytest.raises(SystemExit) as failure:
+        _run(tmp_path, "--yes", "--progress-json")
+    assert failure.value.code == 1
+    assert sys.stderr is stream
+    output = capsys.readouterr().out
+    assert "Close Codex/Codex CLI and retry" in output
+    assert "Backup retained at" in output
+    assert next((tmp_path / "backups" / "provider-retag").glob("*/state_5.sqlite")).exists()
+    assert "Codex session retag summary" not in output
+
+
+def test_complete_progress_counts_only_planned_targets(tmp_path, capsys):
+    _session(tmp_path, "selected")
+    _session(tmp_path, "skipped", "codex-lb")
+    _run(tmp_path, "--yes", "--progress-json")
+    progress = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    assert progress[-1] == {"phase": "complete", "completed": 1, "total": 1}

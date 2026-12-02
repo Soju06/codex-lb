@@ -10,7 +10,7 @@ Keep the existing public retag command and its session scope. No targeted previe
 
 Cache counts per discovered file/database. Use one grouped SQLite query to derive source matches and aggregate counts. After writes, replace only target contributions with verified counts. Preserve the current SQLite backup and replacement helpers.
 
-Bound JSONL metadata at 64 KiB. A canonical session_meta header ends discovery immediately. Legacy leading records continue until a non-provider record. Reject invalid or oversized initial metadata. After recognized legacy metadata, an incomplete next record at the byte bound belongs to the opaque tail; complete leading legacy metadata records remain supported. Copy the transcript tail without decoding. Metadata parsing belongs in a small separate module; orchestration stays in the retag module.
+Bound JSONL metadata at 64 KiB. Discovery continues through consecutive leading provider records, including multiple session_meta headers from forks and legacy records. A recognized transcript prefix can end discovery without decoding its body. If the boundary cannot be established within the limit, abort before backup or mutation. Copy the transcript tail without decoding. Metadata parsing belongs in a small separate module; orchestration stays in the retag module.
 
 Use an opt-in progress callback and CLI flag, keeping existing human output. Emit per-item counts and phase starts. Back up through hard links with copy fallback; replacement leaves the backup inode unchanged.
 

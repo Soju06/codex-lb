@@ -57,8 +57,8 @@ docker run --rm \
 See [the operator guide](../../../docs/session-retag.md) for `--progress-json`,
 metadata bounds and recovery behavior. Whole-home retag caches one metadata plan
 and grouped database counts, then verifies only matched targets. JSONL discovery
-is capped at 64 KiB and recognizes leading canonical or legacy metadata; it does
-not search transcript content. For example, a dry run against a 2 MiB transcript
+is capped at 64 KiB and covers consecutive leading canonical or legacy provider records, including multiple
+headers in a forked session. It does not search transcript content. For example, a dry run against a 2 MiB transcript
 reads the same bounded prefix as one against a 100 KiB transcript.
 
 Clients must remain stopped during writes. Hard-link backups are preserved by
@@ -67,4 +67,4 @@ backup inode. Failure reports retained backups without promising automatic
 rollback across files and databases. Targeted repair remains a separate command
 proposal in PR #2323.
 
-If a progress reader exits early, retag disables progress output and finishes the confirmed operation. For example, a supervisor can stop reading stderr without interrupting file writes. The CLI replaces the closed stderr stream to prevent Python from failing a second flush at shutdown. Stdout still reports the verified result.
+If a progress reader exits early, retag disables progress output and finishes the confirmed operation. For example, a supervisor can stop reading stderr without interrupting file writes. The CLI keeps the standard streams and reports any later failure on stdout. A successful run still prints its verified summary.

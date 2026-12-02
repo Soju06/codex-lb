@@ -3299,7 +3299,28 @@ async def test_compact_cost_limit_prefers_response_service_tier_over_request(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_v1_responses_cache_writes_charge_logs_and_cost_limit(async_client, monkeypatch, stream):
+@pytest.mark.parametrize("ultrafast", [False, True], ids=["standard", "ultrafast-rates"])
+async def test_v1_responses_cache_writes_charge_logs_and_cost_limit(async_client, monkeypatch, stream, ultrafast):
+    from app.core.usage import pricing
+
+    expected_microdollars = 576 if ultrafast else 1_250_000
+    expected_input_usd = 0.00027 if ultrafast else 1.25
+    input_tokens = 5 if ultrafast else 100_000
+    write_tokens = 2 if ultrafast else input_tokens
+    read_tokens = 1 if ultrafast else 0
+    output_tokens = 1 if ultrafast else 0
+    if ultrafast:
+        # Supply #2547's short-context rates and the 30-minute write rate at
+        # the pricing boundary without activating a new tier in this PR.
+        effective_rates = pricing._effective_rates
+
+        def rates(usage, price, *, service_tier):
+            if service_tier == "ultrafast":
+                return 60.0, 6.0, 300.0, 75.0
+            return effective_rates(usage, price, service_tier=service_tier)
+
+        monkeypatch.setattr(pricing, "_effective_rates", rates)
+
     enabled = await async_client.put("/api/settings", json={"apiKeyAuthEnabled": True})
     assert enabled.status_code == 200
     created = await async_client.post(
@@ -3321,12 +3342,14 @@ async def test_v1_responses_cache_writes_charge_logs_and_cost_limit(async_client
                 "model": "gpt-6-astra",
                 "status": "completed",
                 "usage": {
-                    "input_tokens": 100_000,
-                    "output_tokens": 0,
-                    "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 100_000},
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "input_tokens_details": {"cached_tokens": read_tokens, "cache_write_tokens": write_tokens},
                 },
             },
         }
+        if ultrafast:
+            event["response"]["service_tier"] = "ultrafast"
         yield f"data: {json.dumps(event)}\n\n"
 
     monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
@@ -3337,31 +3360,34 @@ async def test_v1_responses_cache_writes_charge_logs_and_cost_limit(async_client
 
     async with SessionLocal() as session:
         log = (await session.scalars(select(RequestLog))).one()
-        assert log.cost_usd == pytest.approx(1.25)
-        assert log.cache_write_input_tokens == 100_000
+        assert log.cost_usd == pytest.approx(expected_microdollars / 1_000_000)
+        assert log.cache_write_input_tokens == write_tokens
         reservation = (await session.scalars(select(ApiKeyUsageReservation))).one()
         assert reservation.status == "finalized"
-        assert reservation.cache_write_input_tokens == 100_000
-        assert reservation.cost_microdollars == 1_250_000
+        assert reservation.cache_write_input_tokens == write_tokens
+        assert reservation.cost_microdollars == expected_microdollars
         service = ApiKeysService(ApiKeysRepository(session))
         await service.finalize_usage_reservation(
             reservation.id,
             model="gpt-6-astra",
-            input_tokens=100_000,
-            output_tokens=0,
-            cache_write_input_tokens=100_000,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_input_tokens=read_tokens,
+            service_tier="ultrafast" if ultrafast else None,
+            cache_write_input_tokens=write_tokens,
         )
         limits = await ApiKeysRepository(session).get_limits_by_key(key["id"])
-        assert limits[0].current_value == 1_250_000
+        assert limits[0].current_value == expected_microdollars
 
     logs = await async_client.get("/api/request-logs?limit=1")
     assert logs.status_code == 200
-    assert logs.json()["requests"][0]["costUsd"] == pytest.approx(1.25)
-    assert logs.json()["requests"][0]["costBreakdown"]["inputUsd"] == pytest.approx(1.25)
-    assert logs.json()["requests"][0]["costBreakdown"]["totalUsd"] == pytest.approx(1.25)
-    blocked = await async_client.post("/v1/responses", headers=headers, json=body)
-    assert blocked.status_code == 429
-    assert blocked.json()["error"]["code"] == "rate_limit_exceeded"
+    assert logs.json()["requests"][0]["costUsd"] == pytest.approx(expected_microdollars / 1_000_000)
+    assert logs.json()["requests"][0]["costBreakdown"]["inputUsd"] == pytest.approx(expected_input_usd)
+    assert logs.json()["requests"][0]["costBreakdown"]["totalUsd"] == pytest.approx(expected_microdollars / 1_000_000)
+    if not ultrafast:
+        blocked = await async_client.post("/v1/responses", headers=headers, json=body)
+        assert blocked.status_code == 429
+        assert blocked.json()["error"]["code"] == "rate_limit_exceeded"
 
 
 @pytest.mark.asyncio

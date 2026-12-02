@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from decimal import Decimal
 from fnmatch import fnmatchcase
 from typing import Iterable, Mapping
 
@@ -538,6 +539,35 @@ def calculate_cost_from_usage(
     return breakdown.total_usd
 
 
+def _cost_components_microdollars(
+    usage: UsageTokens,
+    price: ModelPrice,
+    *,
+    service_tier: str | None,
+) -> tuple[Decimal, Decimal, Decimal]:
+    uncached_tokens = max(0.0, usage.input_tokens - usage.cached_input_tokens - usage.cache_write_input_tokens)
+    input_rate, cached_rate, output_rate, write_rate = _effective_rates(usage, price, service_tier=service_tier)
+    # USD per million tokens equals microdollars per token.
+    input_cost = Decimal(str(uncached_tokens)) * Decimal(str(input_rate)) + Decimal(
+        str(usage.cache_write_input_tokens)
+    ) * Decimal(str(write_rate))
+    cached_cost = Decimal(str(usage.cached_input_tokens)) * Decimal(str(cached_rate))
+    output_cost = Decimal(str(usage.output_tokens)) * Decimal(str(output_rate))
+    return input_cost, cached_cost, output_cost
+
+
+def calculate_cost_microdollars_from_usage(
+    usage: UsageTokens | ResponseUsage | None,
+    price: ModelPrice,
+    *,
+    service_tier: str | None = None,
+) -> int | None:
+    normalized = _normalize_usage(usage)
+    if normalized is None:
+        return None
+    return int(sum(_cost_components_microdollars(normalized, price, service_tier=service_tier)))
+
+
 def calculate_cost_breakdown_from_usage(
     usage: UsageTokens | ResponseUsage | None,
     price: ModelPrice,
@@ -548,21 +578,10 @@ def calculate_cost_breakdown_from_usage(
     normalized = _normalize_usage(usage)
     if not normalized:
         return None
-    billable_input = max(
-        0.0, normalized.input_tokens - normalized.cached_input_tokens - normalized.cache_write_input_tokens
-    )
-
-    input_rate, cached_rate, output_rate, write_rate = _effective_rates(
-        normalized,
-        price,
-        service_tier=service_tier,
-    )
-
-    input_usd = (billable_input / 1_000_000) * input_rate + (
-        normalized.cache_write_input_tokens / 1_000_000
-    ) * write_rate
-    cached_input_usd = (normalized.cached_input_tokens / 1_000_000) * cached_rate
-    output_usd = (normalized.output_tokens / 1_000_000) * output_rate
+    input_cost, cached_cost, output_cost = _cost_components_microdollars(normalized, price, service_tier=service_tier)
+    input_usd = float(input_cost / 1_000_000)
+    cached_input_usd = float(cached_cost / 1_000_000)
+    output_usd = float(output_cost / 1_000_000)
 
     if precision is not None:
         input_usd = round(input_usd, precision)

@@ -853,12 +853,13 @@ async def _create_profile_authorization(name: str) -> str:
 
 
 @pytest.mark.parametrize(
-    ("profile_name", "expected_provider_id", "expected_model", "expected_security_requirement"),
+    ("profile_name", "expected_provider_id", "expected_model", "model_override", "expected_security_requirement"),
     [
-        (None, "codex-lb", "gpt-6-astra", False),
-        ("daybreak-blue", "codex-lb-daybreak-blue", "gpt-5.6-sol", True),
+        (None, "codex-lb", "gpt-6-astra", None, False),
+        (None, "codex-lb", "gpt-6-astra", "gpt-5.6-sol", False),
+        ("daybreak-blue", "codex-lb-daybreak-blue", "gpt-5.6-sol", None, True),
     ],
-    ids=["ordinary", "daybreak-blue"],
+    ids=["ordinary", "ordinary-with-sol", "daybreak-blue"],
 )
 @pytest.mark.parametrize(
     "path",
@@ -875,6 +876,7 @@ def test_codex_provider_profiles_route_before_first_account_attempt(
     profile_name,
     expected_provider_id,
     expected_model,
+    model_override,
     expected_security_requirement,
 ):
     provider_id, model, provider = _codex_profile_provider(profile_name)
@@ -979,7 +981,7 @@ def test_codex_provider_profiles_route_before_first_account_attempt(
     )
 
     response_create = _websocket_response_create("inert profile routing check")
-    response_create["model"] = model
+    response_create["model"] = model_override or model
 
     with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
         assert client.portal is not None

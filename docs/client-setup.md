@@ -20,6 +20,10 @@ The client budgets below are conservative example settings, not Astra's maximum 
 
 `gpt-6-astra` requires Codex CLI **0.153.0 or newer**. Check `codex --version` before using the example.
 
+For non-Codex clients, codex-lb presents its own Codex version to upstream.
+If upstream asks for a newer Codex version for one of these requests, check
+the gateway's Codex version lookup and fallback version.
+
 `~/.codex/config.toml`:
 
 ```toml

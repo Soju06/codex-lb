@@ -2511,6 +2511,7 @@ async def _build_aggregate_credit_limits(session: AsyncSession) -> dict[str, V1U
     monthly_rows = [row for row in monthly_rows if row.account_id in active_account_ids]
     limits: dict[str, V1UsageLimitResponse] = {}
 
+    now_epoch = int(time.time())
     for window_key, rows, label in (
         ("primary", primary_rows, "5h"),
         ("secondary", secondary_rows, "7d"),
@@ -2518,7 +2519,8 @@ async def _build_aggregate_credit_limits(session: AsyncSession) -> dict[str, V1U
     ):
         if not rows:
             continue
-        summary = usage_core.summarize_usage_window(rows, account_map, window_key)
+        current_rows = usage_core.expire_elapsed_window_rows(rows, now_epoch=now_epoch)
+        summary = usage_core.summarize_usage_window(current_rows, account_map, window_key)
         max_value = max(0, int(round(summary.capacity_credits or 0.0)))
         if max_value <= 0:
             continue

@@ -1,11 +1,12 @@
 import { HttpResponse, http } from "msw";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { RedeemAllResetCreditsDialog } from "@/features/accounts/components/redeem-all-reset-credits-dialog";
 import type { RedeemAllTarget } from "@/features/accounts/redeem-all";
+import { usePrivacyStore } from "@/hooks/use-privacy";
 import { server } from "@/test/mocks/server";
 
 const { toastSuccess, toastError, toastWarning } = vi.hoisted(() => ({
@@ -25,11 +26,11 @@ const TARGETS: RedeemAllTarget[] = [
 
 const consumeUrl = (accountId: string) => `/api/accounts/${accountId}/rate-limit-reset-credits/consume`;
 
-function renderDialog(onOpenChange = vi.fn()) {
+function renderDialog(onOpenChange = vi.fn(), targets = TARGETS) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   render(
     <QueryClientProvider client={queryClient}>
-      <RedeemAllResetCreditsDialog open onOpenChange={onOpenChange} targets={TARGETS} />
+      <RedeemAllResetCreditsDialog open onOpenChange={onOpenChange} targets={targets} />
     </QueryClientProvider>,
   );
   return onOpenChange;
@@ -99,11 +100,32 @@ describe("RedeemAllResetCreditsDialog", () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
-  it("reports an account as failed when the response says no credit was consumed", async () => {
+  it("distinguishes duplicate email labels while keeping them blurred", () => {
+    const previous = usePrivacyStore.getState().blurred;
+    usePrivacyStore.setState({ blurred: true });
+    try {
+      renderDialog(vi.fn(), TARGETS.map((target) => ({
+        ...target, label: "same@example.com", email: "same@example.com",
+      })));
+
+      expect(screen.getByText("acc_a")).toBeInTheDocument();
+      expect(screen.getByText("acc_b")).toBeInTheDocument();
+      for (const label of screen.getAllByText("same@example.com")) {
+        expect(label).toHaveClass("privacy-blur");
+      }
+    } finally {
+      act(() => usePrivacyStore.setState({ blurred: previous }));
+    }
+  });
+
+  it.each([
+    ["no_credit", "No usage reset credits available"],
+    ["already_redeemed", "Usage reset was already applied"],
+  ])("reports %s as a failed redemption", async (code, message) => {
     const user = userEvent.setup();
     server.use(
       http.post(consumeUrl("acc_a"), () =>
-        HttpResponse.json({ code: "no_credit", windowsReset: 0, redeemedAt: null }),
+        HttpResponse.json({ code, windowsReset: 0, redeemedAt: null }),
       ),
       http.post(consumeUrl("acc_b"), () =>
         HttpResponse.json({ code: "reset", windowsReset: 1, redeemedAt: "2026-01-01T12:00:00.000Z" }),
@@ -114,6 +136,7 @@ describe("RedeemAllResetCreditsDialog", () => {
     await user.click(screen.getByRole("button", { name: "Redeem on 2 accounts" }));
 
     expect(await screen.findByText("Failed")).toBeInTheDocument();
+    expect(screen.getByText(message)).toBeInTheDocument();
     expect(screen.getByText("Redeemed")).toBeInTheDocument();
     expect(onOpenChange).not.toHaveBeenCalled();
     expect(toastWarning).toHaveBeenCalledWith("Redeemed on 1 of 2 accounts; 1 failed");

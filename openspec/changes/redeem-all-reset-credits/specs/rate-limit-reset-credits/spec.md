@@ -29,3 +29,15 @@ On confirmation the dashboard SHALL redeem each listed account's own soonest-exp
 - **WHEN** the operator confirms
 - **THEN** the second account is still attempted
 - **AND** the dialog stays open showing the failure reason for the first account and success for the second
+
+#### Scenario: Duplicate confirmation labels remain distinguishable
+- **GIVEN** two eligible accounts have the same display label
+- **WHEN** the operator opens the confirmation
+- **THEN** each matching label has an account identifier beside it
+- **AND** email labels retain privacy blurring when enabled
+
+#### Scenario: An already redeemed credit does not count as a new redemption
+- **GIVEN** the consume endpoint returns `already_redeemed` for an account
+- **WHEN** the bulk action reports the outcome
+- **THEN** that account is reported as failed with an explanation
+- **AND** the dialog stays open

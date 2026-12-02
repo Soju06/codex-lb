@@ -7,6 +7,7 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { useAccountMutations } from "@/features/accounts/hooks/use-accounts";
 import type { RedeemAllResult, RedeemAllTarget } from "@/features/accounts/redeem-all";
 import { usePrivacyStore } from "@/hooks/use-privacy";
+import { formatCompactAccountId } from "@/utils/account-identifiers";
 
 export type RedeemAllResetCreditsDialogProps = {
   open: boolean;
@@ -28,6 +29,11 @@ export function RedeemAllResetCreditsDialog({
   const resultsByAccountId = new Map<string, RedeemAllResult>(
     (results ?? []).map((result) => [result.accountId, result]),
   );
+
+  const labelCounts = new Map<string, number>();
+  for (const { label } of targets) {
+    labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
+  }
 
   useEffect(() => {
     if (!open) {
@@ -91,6 +97,9 @@ export function RedeemAllResetCreditsDialog({
                 <p className="truncate font-medium">
                   {labelIsEmail && blurred ? <span className="privacy-blur">{target.label}</span> : target.label}
                 </p>
+                {(labelCounts.get(target.label) ?? 0) > 1 ? (
+                  <p className="text-xs text-muted-foreground">{formatCompactAccountId(target.accountId)}</p>
+                ) : null}
                 {result && !result.ok ? (
                   <p className="text-xs text-destructive">{result.error}</p>
                 ) : null}

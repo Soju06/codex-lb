@@ -268,6 +268,13 @@ export function useAccountMutations() {
             results.push({ accountId, ok: false, error: t("accounts.toasts.nothingToReset") });
             continue;
           }
+          if (response.code !== "reset") {
+            const error = response.code === "already_redeemed"
+              ? t("accounts.toasts.usageResetAlreadyApplied")
+              : t("accounts.toasts.resetCreditRedeemFailed");
+            results.push({ accountId, ok: false, error });
+            continue;
+          }
           results.push({ accountId, ok: true });
         } catch (error) {
           results.push({

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-11-26T06:36:51.634804+00:00",
+  "updated_at": "2026-12-02T06:47:46.496765+00:00",
   "sources": [
     "https://models.dev/api.json",
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
@@ -24,13 +24,13 @@
       "output_per_1m": 12.0
     },
     "daybreak-blue-latest": {
-      "input_per_1m": 4.0,
-      "output_per_1m": 20.0,
-      "cached_input_per_1m": 0.39999999999999997,
+      "input_per_1m": 5.0,
+      "output_per_1m": 30.0,
+      "cached_input_per_1m": 0.5,
       "long_context_threshold_tokens": 272000.0,
-      "long_context_input_per_1m": 8.0,
-      "long_context_output_per_1m": 30.0,
-      "long_context_cached_input_per_1m": 0.7999999999999999
+      "long_context_input_per_1m": 10.0,
+      "long_context_output_per_1m": 45.0,
+      "long_context_cached_input_per_1m": 1.0
     },
     "daybreak-red-latest": {
       "input_per_1m": 12.5,
@@ -588,25 +588,25 @@
       "flex_long_context_cached_input_per_1m": 0.02
     },
     "gpt-5.6-sol": {
-      "input_per_1m": 4.0,
-      "output_per_1m": 20.0,
-      "cached_input_per_1m": 0.4,
-      "priority_input_per_1m": 8.0,
-      "priority_output_per_1m": 40.0,
-      "priority_cached_input_per_1m": 0.8,
-      "flex_input_per_1m": 2.0,
-      "flex_output_per_1m": 10.0,
-      "flex_cached_input_per_1m": 0.2,
+      "input_per_1m": 5.0,
+      "output_per_1m": 30.0,
+      "cached_input_per_1m": 0.5,
+      "priority_input_per_1m": 10.0,
+      "priority_output_per_1m": 60.0,
+      "priority_cached_input_per_1m": 1.0,
+      "flex_input_per_1m": 2.5,
+      "flex_output_per_1m": 15.0,
+      "flex_cached_input_per_1m": 0.25,
       "long_context_threshold_tokens": 272000.0,
-      "long_context_input_per_1m": 8.0,
-      "long_context_output_per_1m": 30.0,
-      "long_context_cached_input_per_1m": 0.8,
-      "priority_long_context_input_per_1m": 16.0,
-      "priority_long_context_output_per_1m": 60.0,
-      "priority_long_context_cached_input_per_1m": 1.5999999999999999,
-      "flex_long_context_input_per_1m": 4.0,
-      "flex_long_context_output_per_1m": 15.0,
-      "flex_long_context_cached_input_per_1m": 0.39999999999999997
+      "long_context_input_per_1m": 10.0,
+      "long_context_output_per_1m": 45.0,
+      "long_context_cached_input_per_1m": 1.0,
+      "priority_long_context_input_per_1m": 20.0,
+      "priority_long_context_output_per_1m": 90.0,
+      "priority_long_context_cached_input_per_1m": 2.0,
+      "flex_long_context_input_per_1m": 5.0,
+      "flex_long_context_output_per_1m": 22.5,
+      "flex_long_context_cached_input_per_1m": 0.5
     },
     "gpt-5.6-terra": {
       "input_per_1m": 2.0,
@@ -849,13 +849,13 @@
       "long_context_cached_input_per_1m": 0.2
     },
     "gpt-daybreak-blue-latest": {
-      "input_per_1m": 4.0,
-      "output_per_1m": 20.0,
-      "cached_input_per_1m": 0.4,
+      "input_per_1m": 5.0,
+      "output_per_1m": 30.0,
+      "cached_input_per_1m": 0.5,
       "long_context_threshold_tokens": 272000.0,
-      "long_context_input_per_1m": 8.0,
-      "long_context_output_per_1m": 30.0,
-      "long_context_cached_input_per_1m": 0.8
+      "long_context_input_per_1m": 10.0,
+      "long_context_output_per_1m": 45.0,
+      "long_context_cached_input_per_1m": 1.0
     },
     "gpt-daybreak-red-latest": {
       "input_per_1m": 12.5,

@@ -3,7 +3,7 @@ from __future__ import annotations
 import inspect
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from typing import Any, AsyncIterator, cast
+from typing import Any, AsyncGenerator, cast
 
 import pytest
 
@@ -56,7 +56,7 @@ def _service(
     selector: Any,
 ) -> proxy_service.ProxyService:
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(sticky_sessions=sticky)
 
     return cast(

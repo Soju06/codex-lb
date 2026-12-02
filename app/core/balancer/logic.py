@@ -1371,7 +1371,8 @@ def handle_rate_limit(state: AccountState, error: UpstreamError) -> None:
     reset_at = _extract_reset_at(error, now=now)
 
     message = error.get("message")
-    delay = parse_retry_after(message) if message and not error.get("ignore_message_retry_after") else None
+    ignore_message_retry_after = error.get("ignore_message_retry_after")
+    delay = parse_retry_after(message) if message and not ignore_message_retry_after else None
     if delay is None:
         delay = backoff_seconds(state.error_count)
         persisted_delay = max(delay, RATE_LIMITED_MIN_COOLDOWN_SECONDS)
@@ -1381,6 +1382,9 @@ def handle_rate_limit(state: AccountState, error: UpstreamError) -> None:
 
     if reset_at is not None:
         state.reset_at = reset_at
+        if ignore_message_retry_after:
+            # The marking replica must also recover by the frozen reset.
+            state.cooldown_until = min(state.cooldown_until, reset_at)
     else:
         # Persist the resolved cooldown deadline so replicas sharing the
         # database honor it instead of flipping the account back to ACTIVE

@@ -46089,9 +46089,11 @@ def test_websocket_event_health_error_freezes_relative_reset_deadline() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("settlement_delay", [600, 4000])
+@pytest.mark.parametrize("prior_errors", [0, 15])
 async def test_http_bridge_precreated_usage_limit_freezes_relative_reset_deadline(
     monkeypatch: pytest.MonkeyPatch,
     settlement_delay: int,
+    prior_errors: int,
 ) -> None:
     """A relative-only upstream hint reaches the deferred penalty as the
     absolute deadline observed at rejection time, so the settlement delay
@@ -46169,7 +46171,7 @@ async def test_http_bridge_precreated_usage_limit_freezes_relative_reset_deadlin
 
     settled_at = observed_at + settlement_delay
     monkeypatch.setattr(balancer_logic, "time", SimpleNamespace(time=lambda: settled_at))
-    state = AccountState(account_id=session.account.id, status=AccountStatus.ACTIVE)
+    state = AccountState(account_id=session.account.id, status=AccountStatus.ACTIVE, error_count=prior_errors)
 
     async def apply_penalty(_account: Account, error: UpstreamError, _code: str) -> None:
         handle_rate_limit(state, error)
@@ -46179,13 +46181,19 @@ async def test_http_bridge_precreated_usage_limit_freezes_relative_reset_deadlin
 
     assert state.status == AccountStatus.RATE_LIMITED
     assert state.cooldown_until is not None
-    assert settled_at <= state.cooldown_until < settled_at + 1
-    expected_reset = (
-        frozen_deadline
-        if settled_at < frozen_deadline
-        else math.ceil(settled_at + balancer_logic.RATE_LIMITED_MIN_COOLDOWN_SECONDS)
-    )
-    assert state.reset_at == expected_reset
+    if settled_at < frozen_deadline:
+        assert state.reset_at == frozen_deadline
+        if prior_errors:
+            assert state.cooldown_until == frozen_deadline
+        else:
+            assert settled_at <= state.cooldown_until < settled_at + 1
+        assert balancer_logic.select_account([state], now=frozen_deadline).account is state
+    elif prior_errors:
+        assert state.cooldown_until > settled_at + 3600
+        assert state.reset_at == math.ceil(state.cooldown_until)
+    else:
+        assert settled_at <= state.cooldown_until < settled_at + 1
+        assert state.reset_at == math.ceil(settled_at + balancer_logic.RATE_LIMITED_MIN_COOLDOWN_SECONDS)
 
 
 @pytest.mark.asyncio

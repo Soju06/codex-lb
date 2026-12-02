@@ -39,6 +39,7 @@ When a fresh applicable exhausted sample omits reset metadata, an elapsed fallba
 - **THEN** the queued penalty retains the deadline observed at rejection time (a valid absolute `resets_at`, or a relative `resets_in_seconds` frozen to an absolute deadline)
 - **AND** the settlement-time write persists that same deadline instead of the no-metadata fallback cooldown, even when settlement happened after the rejection
 - **AND** any relative retry duration in the error message does not affect settlement-time cooldown
+- **AND** a future frozen deadline caps the replica-local fallback cooldown
 - **AND** an already-elapsed frozen deadline falls back to the no-metadata cooldown instead of starting a new hold
 
 #### Scenario: Available usage permits early recovery on the marking replica

@@ -567,6 +567,8 @@ _PROBE_ROW_BOUND = 1
 # carries the status clause, so the status/error-code pair is matched last;
 # account probes have no live index (soft deletion detaches account_id).
 _LIVE_FACET_INDEX_BY_COLUMN: tuple[tuple[str, str | None], ...] = (
+    # The upstream facet uses a regular source index, not a live-row index.
+    ("request_logs.model_source_id", None),
     ("request_logs.api_key_id", "idx_logs_live_api_key"),
     ("request_logs.model", "idx_logs_live_model_effort"),
     ("request_logs.account_id", None),

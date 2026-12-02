@@ -2708,7 +2708,8 @@ class _WebSocketMixin:
                         and _is_websocket_response_create(payload)
                     ):
                         first_send_on_upstream = False
-                        await get_routing_availability_cache().observe_missing_status(account.id)
+                        if is_account_routing_unavailable(account.id):
+                            await get_routing_availability_cache().observe_missing_status(account.id)
                     if (
                         text_data is not None
                         and request_state is not None

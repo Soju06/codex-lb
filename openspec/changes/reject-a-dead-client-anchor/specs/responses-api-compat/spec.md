@@ -2,11 +2,12 @@
 
 ### Requirement: A client anchor on an unreachable owner is rejected, not deferred
 
-When an HTTP session bridge request carries a client-supplied anchor and its unavailable owner
-cannot return within the request budget, the proxy MUST retire the owner and return unmasked
-HTTP 404 with code `bridge_previous_response_not_found`. The error MUST advise resending the
-conversation or starting a new one. It MUST NOT enter pre-submit replay. Recoverable owners
-MUST still be waited for. Proxy-injected anchors MUST continue to use the rebinding path.
+For a client-supplied HTTP bridge anchor, if its owner cannot return within the request
+budget, the proxy MUST retire the owner and return unmasked HTTP 404 with code
+`bridge_previous_response_not_found`. This applies only without safe account-neutral replay
+or file ownership. The error MUST advise resending the conversation or starting a new one
+and MUST NOT enter pre-submit replay. Recoverable owners and proxy-injected anchors MUST
+retain their existing handling.
 
 #### Scenario: Client anchor on a durably unavailable owner
 
@@ -28,6 +29,16 @@ MUST still be waited for. Proxy-injected anchors MUST continue to use the rebind
 - **GIVEN** the durable lookup marks the client's continuity owner as retired
 - **WHEN** the client retries with its anchor and no different owner or file requirement applies
 - **THEN** the response is HTTP 404 with code `bridge_previous_response_not_found`
+
+#### Scenario: A peer rejects a retired client anchor
+
+- **WHEN** the peer owner returns the terminal dead-anchor 404 before forwarding any events
+- **THEN** the origin returns that error without creating a local session
+
+#### Scenario: A client anchor cannot be retired on this path
+
+- **WHEN** the client provides a verified portable full resend or the request requires a file owner
+- **THEN** the existing replay or file-owner routing rules apply
 
 #### Scenario: Owner returning inside the budget
 

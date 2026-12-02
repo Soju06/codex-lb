@@ -309,6 +309,18 @@ _HTTP_BRIDGE_CONTINUITY_OWNER_ERROR_CODES = frozenset(
 )
 
 
+_DEAD_CLIENT_ANCHOR_CODE = "bridge_previous_response_not_found"
+_DEAD_CLIENT_ANCHOR_MESSAGE = (
+    "The account that owns this conversation is no longer available; "
+    "resend the full conversation history or start a new conversation."
+)
+
+
+class _DeadClientAnchorError(ProxyResponseError):
+    def __init__(self) -> None:
+        super().__init__(404, openai_error(_DEAD_CLIENT_ANCHOR_CODE, _DEAD_CLIENT_ANCHOR_MESSAGE))
+
+
 def _durable_full_resend_anchor_rejection(
     payload: ResponsesRequest,
     lookup: DurableBridgeLookup,
@@ -1191,7 +1203,9 @@ class _HTTPBridgeStreamingMixin:
                     # an error row for a turn that then succeeded would corrupt
                     # the very error rate this row exists to show.
                     bridge_error_code, bridge_error_message = _proxy_error_code_message(exc)
-                    if bridge_error_code in _HTTP_BRIDGE_CONTINUITY_OWNER_ERROR_CODES:
+                    if bridge_error_code in _HTTP_BRIDGE_CONTINUITY_OWNER_ERROR_CODES or isinstance(
+                        exc, _DeadClientAnchorError
+                    ):
                         useragent, useragent_group, conversation_id = _request_log_client_fields(headers)
                         await self._write_stream_preflight_error(
                             account_id=None,
@@ -2354,16 +2368,17 @@ class _HTTPBridgeStreamingMixin:
             if client_anchor is None or rewritten_file_account_id is not None:
                 return None
             retiring_account_id = request_state.preferred_account_id
-            if durable_lookup is None or retiring_account_id is None:
+            anchor_lookup = durable_lookup or durable_model_transition_lookup
+            if anchor_lookup is None or retiring_account_id is None:
                 return None
-            if durable_lookup.account_id != retiring_account_id:
+            if anchor_lookup.account_id != retiring_account_id:
                 return None
             owner_retirement_attempted = True
             # Same horizon rule as the proxy-injected path: an owner returning
             # inside this request's budget is worth waiting for, and rejecting
             # its anchor would throw away recoverable continuity.
             if not await self._durable_bridge.retire_continuity_owner_if_unavailable(
-                session_id=durable_lookup.session_id,
+                session_id=anchor_lookup.session_id,
                 expected_account_id=retiring_account_id,
                 recovery_deadline_epoch=int(
                     clock.time() + max(0.0, request_deadline - clock.monotonic()),
@@ -2380,14 +2395,7 @@ class _HTTPBridgeStreamingMixin:
                 model_class=_extract_model_class(payload.model) if payload.model else None,
                 owner_check_applied=True,
             )
-            return ProxyResponseError(
-                404,
-                openai_error(
-                    "bridge_previous_response_not_found",
-                    "The account that owns this conversation is no longer available; "
-                    "resend the full conversation history or start a new conversation.",
-                ),
-            )
+            return _DeadClientAnchorError()
 
         def owner_unavailable_allows_account_neutral_replay(exc: ProxyResponseError) -> bool:
             if not _http_bridge_is_previous_response_owner_unavailable(exc):
@@ -2526,11 +2534,12 @@ class _HTTPBridgeStreamingMixin:
             )
             switch_to_account_neutral_replay()
 
+        anchor_lookup = durable_lookup or durable_model_transition_lookup
         if (
             payload.previous_response_id is not None
-            and durable_lookup is not None
-            and durable_lookup.continuity_abandoned
-            and continuity_preferred_account_id in (None, durable_lookup.retired_account_id)
+            and anchor_lookup is not None
+            and anchor_lookup.continuity_abandoned
+            and continuity_preferred_account_id in (None, anchor_lookup.retired_account_id)
             and rewritten_file_account_id is None
         ):
             _log_http_bridge_event(
@@ -2550,14 +2559,7 @@ class _HTTPBridgeStreamingMixin:
                 session_id=request_state.session_id,
                 upstream_error_code="owner_lookup_abandoned",
             )
-            raise ProxyResponseError(
-                404,
-                openai_error(
-                    "bridge_previous_response_not_found",
-                    "The account that owns this conversation is no longer available; "
-                    "resend the full conversation history or start a new conversation.",
-                ),
-            )
+            raise _DeadClientAnchorError()
 
         if required_continuity_owner_missing:
             owner_unavailable = ProxyResponseError(
@@ -2759,6 +2761,11 @@ class _HTTPBridgeStreamingMixin:
                         default_message="HTTP bridge owner request failed",
                     )
                     return
+                if exc.status_code == 404 and _proxy_error_code_message(exc) == (
+                    _DEAD_CLIENT_ANCHOR_CODE,
+                    _DEAD_CLIENT_ANCHOR_MESSAGE,
+                ):
+                    raise
                 owner_forward_fresh_replay = owner_unavailable_allows_account_neutral_replay(exc)
                 if owner_forward_fresh_replay:
                     switch_to_account_neutral_replay()
@@ -2941,6 +2948,9 @@ class _HTTPBridgeStreamingMixin:
                             switch_to_account_neutral_replay()
                             owner_forward_fresh_replay = True
                             continue
+                        dead_anchor_error = await retire_dead_client_anchor(capacity_exc)
+                        if dead_anchor_error is not None:
+                            raise dead_anchor_error from capacity_exc
                         wait_plan = _http_bridge_capacity_wait_plan(
                             capacity_exc, request_deadline=request_deadline, now=clock.monotonic()
                         )

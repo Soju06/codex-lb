@@ -7030,6 +7030,7 @@ class _WebSocketMixin:
             if request_state.zero_event_pending_settlement:
                 continue
             handoff = request_state.zero_event_settlement
+            attempt = request_state.response_create_attempt
             deadline = request_state.bridge_request_deadline
             effective_code = request_state.error_code_override or error_code
             evidence = None
@@ -7052,7 +7053,10 @@ class _WebSocketMixin:
                         close_origin="peer" if failure_kind is ZeroEventFailureKind.PEER_1011 else "none",
                         close_code=request_state.zero_event_close_code,
                         sent_unconfirmed=(
-                            request_state.response_create_attempt_count > 0
+                            attempt is not None
+                            and not attempt.disarmed
+                            and not attempt.response_observed
+                            and request_state.response_create_sent_at is not None
                             and request_state.response_id is None
                             and request_state.awaiting_response_created
                         ),
@@ -7074,8 +7078,14 @@ class _WebSocketMixin:
                 # leaves logical settlement with this finalizer.
                 if (
                     not handoff.done()
+                    and attempt is not None
+                    and request_state.response_create_attempt is attempt
+                    and not attempt.disarmed
+                    and not attempt.response_observed
+                    and request_state.response_create_sent_at is not None
                     and request_state.event_queue is not None
                     and not request_state.draining_until_terminal
+                    and request_state.response_id is None
                     and not request_state.application_event_seen
                     and not request_state.disconnect_output_yielded
                     and request_state.zero_event_retry_allowed
@@ -7092,25 +7102,6 @@ class _WebSocketMixin:
 
         deferred_settlement = len(settle_now) != len(remaining)
         remaining = settle_now
-        penalty_code: str | None = None
-        penalty_message: str | None = None
-        if penalize_account and not deferred_settlement:
-            for request_state in remaining:
-                request_error_code = request_state.error_code_override or error_code
-                request_error_message = request_state.error_message_override or error_message
-                if (
-                    request_error_code == "stream_incomplete"
-                    and request_state.previous_response_id is not None
-                    and request_error_message in STREAM_INCOMPLETE_ANCHOR_NEUTRAL_MESSAGES
-                ):
-                    continue
-                if request_error_code in _facade()._TRANSIENT_RETRY_CODES or _facade()._should_penalize_stream_error(
-                    request_error_code
-                ):
-                    penalty_code = request_error_code
-                    penalty_message = request_error_message
-                    break
-
         reservation_release_succeeded = True
         for request_state in remaining:
             try:
@@ -7130,6 +7121,25 @@ class _WebSocketMixin:
                     request_state.request_log_id or request_state.request_id,
                     exc_info=True,
                 )
+
+        penalty_code: str | None = None
+        penalty_message: str | None = None
+        if penalize_account:
+            for request_state in remaining:
+                request_error_code = request_state.error_code_override or error_code
+                request_error_message = request_state.error_message_override or error_message
+                if (
+                    request_error_code == "stream_incomplete"
+                    and request_state.previous_response_id is not None
+                    and request_error_message in STREAM_INCOMPLETE_ANCHOR_NEUTRAL_MESSAGES
+                ):
+                    continue
+                if request_error_code in _facade()._TRANSIENT_RETRY_CODES or _facade()._should_penalize_stream_error(
+                    request_error_code
+                ):
+                    penalty_code = request_error_code
+                    penalty_message = request_error_message
+                    break
 
         request_log_handoff_succeeded = True
         last_index = len(remaining) - 1

@@ -1,35 +1,41 @@
 import asyncio
-import json
 import time
 from collections import deque
 from dataclasses import replace
+from types import SimpleNamespace
 
 import anyio
 import pytest
 from sqlalchemy import select
 
 from app.core.clients.proxy_websocket import UpstreamWebSocketMessage
-from app.core.openai.parsing import parse_sse_event_payload
+from app.core.openai.requests import ResponsesRequest
 from app.core.utils.sse import parse_sse_data_json
-from app.db.models import ApiKeyUsageReservation, RequestLog
+from app.db.models import Account, ApiKeyUsageReservation, RequestLog
 from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import ApiKeysService
+from app.modules.proxy import service as proxy_module
 from app.modules.proxy._service.http_bridge import upstream_events
+from app.modules.proxy._service.http_bridge.request_submit import _send_http_bridge_request_text_with_archive_id
 from app.modules.proxy._service.http_bridge.zero_event_recovery import (
     ZeroEventAttemptEvidence,
     ZeroEventFailureKind,
     classify_zero_event_failure,
     is_zero_event_retry_eligible,
 )
-from app.modules.proxy._service.support import _WebSocketRequestState, _WebSocketUpstreamControl
+from app.modules.proxy._service.support import (
+    _HTTPBridgeResponseCreateAttempt,
+    _WebSocketRequestState,
+    _WebSocketUpstreamControl,
+)
 from tests.integration.test_chat_lite_bridge import _chat_sse_objects, _install_bridge, _post_chat
 from tests.integration.test_http_responses_bridge import (
     _cleanup_http_bridge_sessions,  # noqa: F401
+    _FailingSendThenCloseUpstreamWebSocket,
     _FakeBridgeUpstreamWebSocket,
     _get_account,
-    _import_account,
     _ReasoningThenAbruptCloseUpstreamWebSocket,
 )
 
@@ -106,6 +112,7 @@ async def test_buffered_reasoning_blocks_zero_event_retry(async_client, monkeypa
     "decision",
     [
         "allow",
+        "allow-with-sibling",
         "deny",
         "peer-1011",
         "cancelled",
@@ -115,6 +122,7 @@ async def test_buffered_reasoning_blocks_zero_event_retry(async_client, monkeypa
         "application-event",
         "business-output",
         "not-sent",
+        "failed-send",
         "accepted",
         "generic-error",
         "local-watchdog",
@@ -122,7 +130,10 @@ async def test_buffered_reasoning_blocks_zero_event_retry(async_client, monkeypa
     ],
 )
 async def test_zero_event_handoff_precedes_logical_settlement(async_client, app_instance, monkeypatch, decision):
-    account_id = await _import_account(async_client, "acc_zero_event_ordering", "ordering@example.com")
+    replacement = _FakeBridgeUpstreamWebSocket()
+    connected_accounts = await _install_bridge(async_client, monkeypatch, [replacement])
+    async with SessionLocal() as session:
+        account_id = (await session.scalars(select(Account.id))).one()
     account = await _get_account(account_id)
     key_response = await async_client.post(
         "/api/api-keys/",
@@ -144,7 +155,12 @@ async def test_zero_event_handoff_precedes_logical_settlement(async_client, app_
 
     class TerminalQueue(asyncio.Queue):
         async def put(self, item):
-            order.append("eof" if item is None else "terminal")
+            if item is None:
+                order.append("eof")
+            else:
+                payload = parse_sse_data_json(item)
+                if payload and payload["type"] in {"response.failed", "response.completed"}:
+                    order.append("terminal_success" if payload["type"] == "response.completed" else "terminal")
             await super().put(item)
 
     async def snapshot():
@@ -153,8 +169,14 @@ async def test_zero_event_handoff_precedes_logical_settlement(async_client, app_
             reservation_status = await session.scalar(
                 select(ApiKeyUsageReservation.status).where(ApiKeyUsageReservation.id == reservation.reservation_id)
             )
-            rows = await session.scalars(select(RequestLog.status).where(RequestLog.api_key_id == key.id))
-            return reservation_status, list(rows)
+            rows = await session.execute(
+                select(RequestLog.status, RequestLog.account_id).where(RequestLog.api_key_id == key.id)
+            )
+            statuses = []
+            for status, row_account_id in rows:
+                assert row_account_id == account_id
+                statuses.append(status)
+            return reservation_status, sorted(statuses)
 
     release = ApiKeysService.release_usage_reservation
     finalize = ApiKeysService.finalize_usage_reservation
@@ -191,6 +213,7 @@ async def test_zero_event_handoff_precedes_logical_settlement(async_client, app_
         awaiting_response_created=True,
         response_create_sent_at=time.monotonic(),
         response_create_attempt_count=1,
+        response_create_attempt=_HTTPBridgeResponseCreateAttempt(ordinal=1),
         bridge_request_deadline=time.monotonic() + 30,
         zero_event_retry_allowed=True,
         zero_event_close_origin="none",
@@ -215,6 +238,20 @@ async def test_zero_event_handoff_precedes_logical_settlement(async_client, app_
         first.disconnect_output_yielded = True
     elif decision == "not-sent":
         first.response_create_attempt_count = 0
+        first.response_create_attempt = None
+        first.response_create_sent_at = None
+    elif decision == "failed-send":
+        first.response_create_attempt_count = 0
+        first.response_create_attempt = None
+        send_session = SimpleNamespace(
+            upstream=_FailingSendThenCloseUpstreamWebSocket(),
+            upstream_control=_WebSocketUpstreamControl(),
+            upstream_reader_wakeup=asyncio.Event(),
+        )
+        with pytest.raises(RuntimeError, match="socket closed during send"):
+            await _send_http_bridge_request_text_with_archive_id(send_session, first, '{"type":"response.create"}')
+        assert first.response_create_attempt_count == 1
+        assert first.response_create_attempt.disarmed
     elif decision == "accepted":
         first.response_id = "resp_already_accepted"
         first.awaiting_response_created = False
@@ -227,17 +264,52 @@ async def test_zero_event_handoff_precedes_logical_settlement(async_client, app_
         error_message = "sent 1011 (internal error) keepalive ping timeout"
     elif decision == "unknown-close":
         first.zero_event_close_origin = "unknown"
+    pending = deque([first])
+    if decision == "allow-with-sibling":
+        sibling_reservation = await service._reserve_websocket_api_key_usage(
+            key, request_model="gpt-5.4", request_service_tier=None
+        )
+        assert sibling_reservation is not None
+        pending.append(
+            replace(
+                first,
+                request_id="ineligible-sibling",
+                event_queue=TerminalQueue(),
+                api_key_reservation=sibling_reservation,
+                zero_event_settlement=None,
+                zero_event_retry_allowed=False,
+                application_event_seen=True,
+                error_code_override="rate_limit_exceeded",
+                error_message_override="Sibling was rate limited",
+            )
+        )
+
+        async def capture_penalty(penalized_account, error, code):
+            assert penalized_account.id == account_id
+            assert code == "rate_limit_exceeded"
+            assert error["message"] == "Sibling was rate limited"
+            async with SessionLocal() as session:
+                status = await session.scalar(
+                    select(ApiKeyUsageReservation.status).where(
+                        ApiKeyUsageReservation.id == sibling_reservation.reservation_id
+                    )
+                )
+            assert status == "released"
+            order.append("sibling_penalty")
+
+        monkeypatch.setattr(service, "_handle_stream_error", capture_penalty)
+
     settled = await service._fail_pending_websocket_requests(
         account=account,
         account_id_value=account_id,
-        pending_requests=deque([first]),
+        pending_requests=pending,
         pending_lock=anyio.Lock(),
         error_code=error_code,
         error_message=error_message,
         api_key=key,
-        penalize_account=False,
+        penalize_account=decision == "allow-with-sibling",
     )
-    if decision not in {"allow", "deny", "peer-1011", "cancelled-after-handoff"}:
+    if decision not in {"allow", "allow-with-sibling", "deny", "peer-1011", "cancelled-after-handoff"}:
         assert settled
         assert not first.zero_event_pending_settlement
         assert future.cancelled()
@@ -246,9 +318,13 @@ async def test_zero_event_handoff_precedes_logical_settlement(async_client, app_
         return
 
     assert not settled  # The reader must not signal account health before logical settlement.
-    assert order == []
+    sibling_order = (
+        ["release", "terminal", "eof", "row_error", "sibling_penalty"] if decision == "allow-with-sibling" else []
+    )
+    sibling_rows = ["error"] if decision == "allow-with-sibling" else []
+    assert order == sibling_order
     assert queue.empty()
-    assert await snapshot() == ("reserved", [])
+    assert await snapshot() == ("reserved", sibling_rows)
     assert first.zero_event_pending_settlement
     handoff = future.result()
     order.append("evidence")
@@ -281,27 +357,39 @@ async def test_zero_event_handoff_precedes_logical_settlement(async_client, app_
         assert terminal["response"]["error"]["code"] == error_code
         return
 
-    replacement = _FakeBridgeUpstreamWebSocket()
-    order.append("replacement")
-    await replacement.send_text('{"type":"response.create"}')
-    await replacement.receive()  # response.created
-    completed = await replacement.receive()
-    payload = json.loads(completed.text)
-    assert payload["type"] == "response.completed"
-    order.append("terminal_success")
-    event = parse_sse_event_payload(payload)
-    assert event is not None
-    await service._finalize_websocket_request_state(
-        replace(first, request_id="replacement-attempt", zero_event_retry_allowed=False),
-        account=account,
-        account_id_value=account_id,
-        event=event,
-        event_type="response.completed",
-        payload=payload,
+    connect = proxy_module.connect_responses_websocket
+    prepare = service._prepare_http_bridge_request
+
+    async def capture_connect(*args, **kwargs):
+        assert future.result() is handoff
+        order.append("replacement_connect")
+        return await connect(*args, **kwargs)
+
+    def capture_prepare(*args, **kwargs):
+        state, text = prepare(*args, **kwargs)
+        state.event_queue = TerminalQueue()
+        return state, text
+
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", capture_connect)
+    monkeypatch.setattr(service, "_prepare_http_bridge_request", capture_prepare)
+    stream = service.stream_http_responses(
+        ResponsesRequest(model="gpt-5.4", instructions="Reply now.", input="Hello", stream=True),
+        {},
         api_key=key,
-        upstream_control=_WebSocketUpstreamControl(),
-        response_create_gate=asyncio.Semaphore(1),
+        api_key_reservation=reservation,
+        http_bridge_active=True,
     )
-    assert order == ["evidence", "replacement", "terminal_success", "settle_success", "row_success"]
+    events = [parse_sse_data_json(line) async for line in stream]
+    assert any(event and event["type"] == "response.completed" for event in events)
+    assert len(connected_accounts) == len(replacement.sent_text) == 1
+    assert await snapshot() == ("finalized", [*sibling_rows, "success"])
+    assert order == [
+        *sibling_order,
+        "evidence",
+        "replacement_connect",
+        "terminal_success",
+        "eof",
+        "settle_success",
+        "row_success",
+    ]
     assert queue.empty()
-    assert await snapshot() == ("finalized", ["success"])

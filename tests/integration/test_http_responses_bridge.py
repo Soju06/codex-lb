@@ -19102,6 +19102,7 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
             raise ProxyResponseError(503, openai_error("upstream_unavailable", "reconnect failed"))
 
         monkeypatch.setattr(proxy_module.ProxyService, "_reconnect_http_bridge_session", failing_reconnect)
+    reacquired_account_ids: list[str] = []
     if case in {"reconnect", "admission"}:
         reconnect = proxy_module.ProxyService._reconnect_http_bridge_session
         acquire_lease = proxy_module.ProxyService._acquire_account_response_create_lease_or_overload
@@ -19118,6 +19119,7 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
 
                 async def acquire_with_expiry(**lease_kwargs):
                     lease = await acquire_lease(self, **lease_kwargs)
+                    reacquired_account_ids.append(lease.account_id)
                     monkeypatch.setattr(self._clock, "monotonic", lambda: deadline)
                     return lease
 
@@ -19156,6 +19158,7 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
         assert selection_preferences[-1] == account.id
         assert first.closed
         assert len(first.sent_text) == len(second.sent_text) == 1
+        assert json.loads(first.sent_text[0]) == json.loads(second.sent_text[0])
         assert "event=zero_event_replay" in caplog.text
         assert "detail=resent" in caplog.text
     elif case in {"classified", "classified_exception"}:
@@ -19180,6 +19183,7 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
         assert error["code"] == "upstream_keepalive_timeout"
         assert error["message"] == "replacement keepalive expired"
     elif case in {"reconnect", "admission"}:
+        assert reacquired_account_ids == ([account.id] if case == "admission" else [])
         assert len(connects) == 2
         assert len(first.sent_text) == 1
         assert second.sent_text == []
@@ -19201,7 +19205,13 @@ async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, pa
         assert "detail=failed" in caplog.text
         assert "detail=refused" not in caplog.text
     else:
-        assert "stream_incomplete" in response.text
+        if events:
+            assert events[-1]["type"] == "response.failed"
+            error = events[-1]["response"]["error"]
+        else:
+            assert response.status_code == 502
+            error = response.json()["error"]
+        assert error["code"] == "stream_incomplete"
         assert len(connects) == (2 if case == "second" else 1)
         assert len(first.sent_text) == (2 if case == "anchor" else 1)
         assert len(second.sent_text) == (1 if case == "second" else 0)

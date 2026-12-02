@@ -612,7 +612,7 @@ class _StreamingRetryMixin:
                     burst_cooldown_recorded: bool = transient_burst_cooldown_recorded,
                 ) -> None:
                     try:
-                        await proxy._handle_stream_error(
+                        classified = await proxy._handle_stream_error(
                             account,
                             error_payload,
                             error_code,
@@ -620,7 +620,7 @@ class _StreamingRetryMixin:
                             **_retry_after_kwargs(retry_after_seconds),
                             **({"burst_cooldown_recorded": True} if burst_cooldown_recorded else {}),
                         )
-                        if retry_count > 1:
+                        if retry_count > 1 and not keeps_account_in_the_walk(classified):
                             await proxy._load_balancer.record_errors(account, retry_count - 1)
                     except Exception:
                         logger.warning(
@@ -725,7 +725,7 @@ class _StreamingRetryMixin:
                     http_status=http_status,
                     phase="first_event",
                 )
-                burst_cooldown_recorded = is_upstream_burst_rejection(
+                burst_cooldown_recorded = not keeps_account_in_the_walk(classified) and is_upstream_burst_rejection(
                     failure_class=classified["failure_class"],
                     http_status=http_status,
                 )
@@ -757,7 +757,7 @@ class _StreamingRetryMixin:
                 http_status=http_status,
                 **_retry_after_kwargs(retry_after_seconds),
             )
-            if transient_retry_count > 1:
+            if transient_retry_count > 1 and not keeps_account_in_the_walk(classified):
                 await proxy._load_balancer.record_errors(failed_account, transient_retry_count - 1)
             return classified
 
@@ -2674,11 +2674,12 @@ class _StreamingRetryMixin:
                                     # excluded nor released from its dispatch
                                     # anchor, and the stream lease is kept so the
                                     # redispatch stays inside the admitted slot.
-                                    await record_upstream_burst_rejection(
-                                        proxy._load_balancer,
-                                        account,
-                                        retry_after_seconds=tex.retry_after_seconds,
-                                    )
+                                    if not keeps_account_in_the_walk(classified):
+                                        await record_upstream_burst_rejection(
+                                            proxy._load_balancer,
+                                            account,
+                                            retry_after_seconds=tex.retry_after_seconds,
+                                        )
                                     retry_index = _next_burst_same_account_retry(account)
                                     delay = burst_same_account_backoff_seconds(
                                         retry_index,
@@ -3431,11 +3432,12 @@ class _StreamingRetryMixin:
                                 # pre-visible path only the burst cooldown is
                                 # engaged here; the transient penalty is written
                                 # once if the failure is finally surfaced.
-                                await record_upstream_burst_rejection(
-                                    proxy._load_balancer,
-                                    account,
-                                    retry_after_seconds=retry_exc.retry_after_seconds,
-                                )
+                                if not keeps_account_in_the_walk(classified):
+                                    await record_upstream_burst_rejection(
+                                        proxy._load_balancer,
+                                        account,
+                                        retry_after_seconds=retry_exc.retry_after_seconds,
+                                    )
                                 await _release_tracked_stream_lease(current_account_lease)
                                 current_account_lease = None
                                 retry_index = _next_burst_same_account_retry(account)

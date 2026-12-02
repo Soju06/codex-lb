@@ -1913,6 +1913,47 @@ async def _run_compact_429_pool_walk(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [500, 503])
+@pytest.mark.parametrize("capacity", [False, True])
+async def test_compact_capacity_does_not_back_off_the_first_account(async_client, monkeypatch, status, capacity):
+    from app.core.balancer import ERROR_BACKOFF_THRESHOLD
+    from app.dependencies import get_proxy_service_for_app
+
+    account_ids = {
+        name: await _import_account(async_client, name, f"{name}@example.com")
+        for name in ("acc_capacity_first", "acc_capacity_second")
+    }
+    assert (await async_client.put("/api/settings", json={"routingStrategy": "sequential_drain"})).status_code == 200
+    balancer = get_proxy_service_for_app(async_client._transport.app)._load_balancer
+    seen: list[str | None] = []
+    failed_attempts = 3 if status == 500 else 1
+
+    async def fake_compact(payload, headers, access_token, account_id):
+        seen.append(account_id)
+        if len(seen) == 1:
+            runtime = balancer._runtime[account_ids[account_id]]
+            runtime.error_count = ERROR_BACKOFF_THRESHOLD - 1
+            runtime.last_error_at = balancer._clock.time()
+        if len(seen) <= failed_attempts:
+            body = _CAPACITY_500_BODY if capacity else _ORDINARY_500_BODY
+            raise ProxyResponseError(status, body, failure_phase="status")
+        return CompactResponsePayload.model_validate({"object": "response.compaction", "output": []})
+
+    monkeypatch.setattr(proxy_module, "core_compact_responses", fake_compact)
+    response = await async_client.post(
+        "/backend-api/codex/responses/compact",
+        json={"model": "gpt-5.1", "instructions": "hi", "input": []},
+    )
+
+    assert response.status_code == 200
+    first, *_, final = seen
+    assert first is not None and seen[:-1] == [first] * failed_attempts
+    assert (final == first) is capacity
+    outcomes = balancer._runtime[account_ids[first]].outcome_buckets
+    assert outcomes is not None and sum(failures for _, failures in outcomes.values()) > 0
+
+
+@pytest.mark.asyncio
 async def test_compact_capacity_429_keeps_the_only_account_in_the_walk(async_client, monkeypatch):
     """The compact failover tail owes the same answer its 500 branch gives.
 

@@ -418,6 +418,7 @@ from app.modules.proxy.helpers import (
     is_model_scoped_upstream_rejection,
     is_upstream_model_capacity_error,
     is_upstream_usage_limit_rejection,
+    keeps_account_in_the_walk,
 )
 from app.modules.proxy.http_bridge_forwarding import (
     HTTPBridgeForwardContext as HTTPBridgeForwardContext,
@@ -1212,6 +1213,9 @@ async def _handle_stream_error(
             get_request_id(),
             code,
         )
+        return classified
+    if keeps_account_in_the_walk(classified):
+        await proxy._load_balancer.record_model_capacity_error(account)
         return classified
     if classified["failure_class"] == "rate_limit":
         await proxy._load_balancer.mark_rate_limit(account, error)

@@ -1,5 +1,6 @@
 """Offline route and adapter regressions for received peer 1009 during send."""
 
+import json
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -22,6 +23,7 @@ from app.modules.proxy._service import support as proxy_support
 from app.modules.proxy.load_balancer import AccountSelection
 from tests.integration.test_http_responses_bridge import (
     _cleanup_http_bridge_sessions,  # noqa: F401
+    _FakeUpstreamMessage,
     _get_account,
     _import_account,
     _install_proxy_settings,
@@ -143,6 +145,88 @@ async def test_send_close_1009_is_terminal_and_next_image_succeeds(
     assert "response.completed" in response.text
     assert state.connects == 2
     penalty.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("via_read", "write_rejected"),
+    [(False, False), (False, True), (True, False)],
+    ids=["send-committed", "send-not-committed", "read-committed"],
+)
+async def test_anchored_full_resend_after_attributed_peer_rejection(
+    async_client, app_instance, inline_bridge_transport, monkeypatch, via_read, write_rejected
+):
+    state = inline_bridge_transport
+    close = Close(1009, "message too big")
+    adapter = WebsocketsUpstreamWebSocket(
+        cast(Any, SimpleNamespace(send=AsyncMock(side_effect=ConnectionClosedError(close, close, True))))
+    )
+
+    class RejectFollowup(_PromotionUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            if not self.sent_text:
+                await super().send_text(text)
+            else:
+                self.sent_text.append(text)
+                if via_read:
+                    await self._messages.put(_FakeUpstreamMessage("close", close_code=1009))
+                else:
+                    await adapter.send_text(text)
+
+    upstream = RejectFollowup(response_id_prefix="resp_checkpoint_parent")
+    replacement = _PromotionUpstreamWebSocket(response_id_prefix="resp_checkpoint_retry")
+    state.upstreams[:] = [upstream, replacement]
+    durable = get_proxy_service_for_app(app_instance)._durable_bridge
+    mark_rejected = (
+        AsyncMock(return_value=False) if write_rejected else AsyncMock(wraps=durable.mark_operation_rejected)
+    )
+    monkeypatch.setattr(durable, "mark_operation_rejected", mark_rejected)
+
+    original_input = {"role": "user", "content": [{"type": "input_text", "text": "first turn"}]}
+    body = {
+        "model": "gpt-5.4",
+        "instructions": "Return OK",
+        "prompt_cache_key": "peer-checkpoint-regression",
+        "input": [original_input],
+    }
+    first = await async_client.post("/v1/responses", json=body)
+    assert first.status_code == 200, first.text
+    anchor = first.json()["id"]
+    resend = {
+        **body,
+        "previous_response_id": anchor,
+        "input": [
+            original_input,
+            {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "OK"}],
+            },
+            {"role": "user", "content": [{"type": "input_text", "text": "second turn"}]},
+        ],
+    }
+    rejected = await async_client.post("/v1/responses", json=resend, headers={"x-request-id": "first-send"})
+    assert rejected.status_code == 400, rejected.text
+    assert rejected.json()["error"]["code"] == "payload_too_large"
+    assert len(upstream.sent_text) == 2
+    assert len(replacement.sent_text) == 0
+
+    retry = await async_client.post("/v1/responses", json=resend, headers={"x-request-id": "identical-retry"})
+    assert len(upstream.sent_text) == 2
+    if write_rejected:
+        assert "could not record the rejection" in rejected.json()["error"]["message"]
+        assert retry.status_code == 502, retry.text
+        assert retry.json()["error"]["code"] == "bridge_continuity_persistence_failed"
+        assert len(replacement.sent_text) == 0
+    else:
+        assert retry.status_code == 200, retry.text
+        assert retry.json()["status"] == "completed"
+        assert len(replacement.sent_text) == 1
+        assert json.loads(replacement.sent_text[0])["previous_response_id"] == anchor
+
+    mark_rejected.assert_awaited_once()
+    assert mark_rejected.await_args.kwargs["recovery_checkpoint"] is not None
 
 
 @pytest.mark.asyncio

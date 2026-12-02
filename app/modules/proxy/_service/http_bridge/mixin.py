@@ -1985,6 +1985,7 @@ class _HTTPBridgeMixin(
         selection_affinity: _AffinityPolicy | None = None,
         dashboard_settings: DashboardSettings | None = None,
     ) -> None:
+        session.require_send_settled()
         request_state.response_create_sent_at = None
         goal_restart = request_state.affinity_policy.abandon_unavailable_legacy_owner
         if selection_affinity is None and goal_restart:
@@ -2411,8 +2412,8 @@ class _HTTPBridgeMixin(
                 if old_lease is not None:
                     await self._load_balancer.release_account_lease(old_lease)
                     session.account_lease = None
-            session.account_lease = selected_account_lease
             session.replace_connection(account, connect_headers, upstream, _token_expiry(account, self._encryptor))
+            session.account_lease = selected_account_lease
             session.catalog_omission_quota_admission = selection.catalog_omission_quota_admission
             session.upstream_control = _WebSocketUpstreamControl()
             session.closed = False

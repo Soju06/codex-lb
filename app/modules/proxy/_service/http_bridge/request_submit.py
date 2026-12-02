@@ -112,6 +112,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_request_counts_against_queue,
     _http_bridge_request_state_holds_safe_replay,
     _http_bridge_retry_circuit_attempt_selection_for_pending_requests,
+    _http_bridge_unclaimed_recovery_checkpoint,
     _log_http_bridge_event,
     _record_continuity_fail_closed,
     _record_http_bridge_prewarm_outcome,
@@ -2252,7 +2253,7 @@ class _HTTPBridgeRequestSubmitMixin:
                                 peer_close_code is not None
                                 or exc.error_code == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
                             ):
-                                session.send_settlement_claimed = True
+                                session.send_settlement_claimed = asyncio.Event()
                         raise
                     request_state.recovery_attempt_dispatched = True
                     request_state.operation_dispatched = request_state.operation_id is not None
@@ -2371,6 +2372,8 @@ class _HTTPBridgeRequestSubmitMixin:
                     name="http-bridge-send-settlement",
                 )
                 _, settlement_cancellation = await _await_task_deferring_cancellation(settlement_task)
+                if session.send_settlement_claimed is not None:
+                    session.send_settlement_claimed.set()
                 if settlement_cancellation is not None:
                     raise settlement_cancellation
             else:
@@ -2400,21 +2403,35 @@ class _HTTPBridgeRequestSubmitMixin:
                         and session.durable_owner_epoch is not None
                     ):
                         if error_code == "payload_too_large":
-                            mark_operation_rejected = getattr(self._durable_bridge, "mark_operation_rejected", None)
-                            if callable(mark_operation_rejected):
-                                try:
-                                    await mark_operation_rejected(
-                                        operation_id=request_state.operation_id,
-                                        session_id=session.durable_session_id,
-                                        instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
-                                        owner_epoch=session.durable_owner_epoch,
-                                    )
-                                except Exception:
-                                    logger.warning(
-                                        "Failed to mark rejected HTTP bridge operation operation_id=%s",
-                                        request_state.operation_id,
-                                        exc_info=True,
-                                    )
+                            try:
+                                rejected = await self._durable_bridge.mark_operation_rejected(
+                                    operation_id=request_state.operation_id,
+                                    session_id=session.durable_session_id,
+                                    instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                                    owner_epoch=session.durable_owner_epoch,
+                                    recovery_checkpoint=_http_bridge_unclaimed_recovery_checkpoint(request_state),
+                                )
+                            except Exception:
+                                rejected = False
+                                logger.warning(
+                                    "Failed to mark rejected HTTP bridge operation operation_id=%s",
+                                    request_state.operation_id,
+                                    exc_info=True,
+                                )
+                            if not rejected:
+                                # Keep the peer's terminal 400. An unchanged
+                                # ledger must continue fencing identical sends.
+                                _record_continuity_fail_closed(
+                                    surface="http_bridge",
+                                    reason="peer_rejection_persistence_failed",
+                                    previous_response_id=request_state.previous_response_id,
+                                    session_id=request_state.session_id,
+                                    upstream_error_code=error_code,
+                                )
+                                failure_error_message += (
+                                    " The bridge could not record the rejection; "
+                                    "an identical submission may still be blocked."
+                                )
                         else:
                             mark_operation_unknown = getattr(self._durable_bridge, "mark_operation_unknown", None)
                             marked_unknown = False
@@ -2480,6 +2497,8 @@ class _HTTPBridgeRequestSubmitMixin:
                         settle_current_request(), name="http-bridge-rejected-send-settlement"
                     )
                     _, settlement_cancellation = await _await_task_deferring_cancellation(settlement_task)
+                    if session.send_settlement_claimed is not None:
+                        session.send_settlement_claimed.set()
                     if settlement_cancellation is not None:
                         raise settlement_cancellation
                 else:

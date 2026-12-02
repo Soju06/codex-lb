@@ -52734,6 +52734,7 @@ async def test_submit_http_bridge_peer_1009_stays_terminal_400_when_operation_ma
     assert envelope["code"] == "payload_too_large"
     assert envelope["type"] == "invalid_request_error"
     assert envelope["param"] == "input"
+    assert "could not record the rejection" in envelope["message"]
     # Both failed write modes still attempted the correct owner fence.
     assert rejected_calls == [
         {
@@ -52741,11 +52742,13 @@ async def test_submit_http_bridge_peer_1009_stays_terminal_400_when_operation_ma
             "session_id": "durable-peer-1009",
             "instance_id": http_bridge_helpers_module._service_get_settings().http_responses_session_bridge_instance_id,
             "owner_epoch": 7,
+            "recovery_checkpoint": None,
         }
     ]
     fail_call = fail_pending.await_args
     assert fail_call is not None
     assert fail_call.kwargs["error_code"] == "payload_too_large"
+    assert fail_call.kwargs["error_message"] == envelope["message"]
     assert fail_call.kwargs["penalize_account"] is False
     assert session.closed is True
     upstream_close.assert_awaited_once()

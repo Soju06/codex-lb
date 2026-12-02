@@ -2324,6 +2324,7 @@ class DurableBridgeRepository:
         session_id: str,
         instance_id: str,
         owner_epoch: int,
+        recovery_checkpoint: tuple[str, str] | None = None,
     ) -> bool:
         """Fence a dispatched-but-proven-rejected SUBMITTED operation as FAILED.
 
@@ -2336,6 +2337,9 @@ class DurableBridgeRepository:
         ``upstream_operation_status_unknown``. Lock the row before changing
         it and leave an acknowledged or terminal operation untouched; those
         states carry stronger evidence than the transport rejection.
+
+        If this send created an UNKNOWN checkpoint, remove that exact request's
+        checkpoint in the same transaction. A claimed replay remains consumed.
         """
         async with sqlite_writer_section():
             owner_exists = await self._session.scalar(
@@ -2364,6 +2368,20 @@ class DurableBridgeRepository:
             if await self._operation_has_spool_material(operation_id):
                 await self._session.rollback()
                 return False
+            if recovery_checkpoint is not None:
+                fingerprint, request_id = recovery_checkpoint
+                checkpoint = await self._session.execute(
+                    delete(HttpBridgeRecoveryAttemptRecord).where(
+                        HttpBridgeRecoveryAttemptRecord.session_id == session_id,
+                        HttpBridgeRecoveryAttemptRecord.request_fingerprint == fingerprint,
+                        HttpBridgeRecoveryAttemptRecord.request_id == request_id,
+                        HttpBridgeRecoveryAttemptRecord.state == HttpBridgeRecoveryAttemptState.UNKNOWN,
+                        HttpBridgeRecoveryAttemptRecord.response_id.is_(None),
+                    )
+                )
+                if not getattr(checkpoint, "rowcount", 0):
+                    await self._session.rollback()
+                    return False
             operation.state = "failed"
             operation.updated_at = utcnow()
             await self._session.commit()

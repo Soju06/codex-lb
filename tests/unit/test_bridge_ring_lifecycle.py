@@ -1389,8 +1389,10 @@ async def test_operation_ledger_is_fenced_and_idempotent(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("checkpoint_state", ["absent", "matching", "different-request", "consumed"])
 async def test_rejected_operation_takes_failed_terminal_and_stays_reentrant(
     async_session_factory: Callable[[], AsyncSession],
+    checkpoint_state: str,
 ) -> None:
     """A proven peer rejection must not leave a submitted fence behind.
 
@@ -1421,15 +1423,64 @@ async def test_rejected_operation_takes_failed_terminal_and_stays_reentrant(
         assert created.created is True
         assert created.state == "submitted"
 
-        assert await repository.mark_operation_rejected(
+        checkpoint_fingerprint = durable_bridge_hash("full-resend")
+        if checkpoint_state != "absent":
+            assert await repository.record_recovery_attempt(
+                session_id=claim.id,
+                instance_id="inst-rejected",
+                owner_epoch=claim.owner_epoch,
+                request_fingerprint=checkpoint_fingerprint,
+                request_id="different-request" if checkpoint_state == "different-request" else "first-request",
+                account_id="account-rejected",
+                model="gpt-5.6",
+                replay_safe=True,
+            )
+            if checkpoint_state == "consumed":
+                assert await repository.mark_recovery_attempt_replayed(
+                    session_id=claim.id,
+                    instance_id="inst-rejected",
+                    owner_epoch=claim.owner_epoch,
+                    request_fingerprint=checkpoint_fingerprint,
+                )
+
+        rejected = await repository.mark_operation_rejected(
             operation_id=operation_id,
             session_id=claim.id,
             instance_id="inst-rejected",
             owner_epoch=claim.owner_epoch,
+            **(
+                {"recovery_checkpoint": (checkpoint_fingerprint, "first-request")}
+                if checkpoint_state != "absent"
+                else {}
+            ),
         )
         rejected_row = await session.get(HttpBridgeOperationRecord, operation_id)
         assert rejected_row is not None
+        if checkpoint_state in ("different-request", "consumed"):
+            assert rejected is False
+            assert rejected_row.state == "submitted"
+            if checkpoint_state == "different-request":
+                checkpoint = await repository.lookup_recovery_attempt(
+                    session_id=claim.id, request_fingerprint=checkpoint_fingerprint
+                )
+                assert checkpoint is not None
+                assert checkpoint.request_id == "different-request"
+            return
+        assert rejected is True
         assert rejected_row.state == "failed"
+        if checkpoint_state == "matching":
+            retry_checkpoint = await repository.record_recovery_attempt(
+                session_id=claim.id,
+                instance_id="inst-rejected",
+                owner_epoch=claim.owner_epoch,
+                request_fingerprint=checkpoint_fingerprint,
+                request_id="retry-request",
+                account_id="account-rejected",
+                model="gpt-5.6",
+                replay_safe=True,
+            )
+            assert retry_checkpoint is not None
+            assert retry_checkpoint.request_id == "retry-request"
 
         rebound = await repository.record_operation(
             operation_id=operation_id,

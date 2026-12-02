@@ -1433,7 +1433,8 @@ class _HTTPBridgeSession:
     resource_close_task: asyncio.Task[None] | None = None
     # Set beside a terminal send failure under lifecycle_lock. The reader
     # must leave the pending deque to the sender after it publishes this claim.
-    send_settlement_claimed: bool = False
+    # The event is set only after settlement; the replacement socket clears it.
+    send_settlement_claimed: asyncio.Event | None = None
     # Set when the session proved silent/wedged (reattached stream with
     # response events but no ``response.created``, or repeated eventless
     # timeouts). A quarantined session must never be selected for reuse or
@@ -1458,6 +1459,16 @@ class _HTTPBridgeSession:
     # apart from "upstream spoke and our matching lost the frame".
     unmatched_upstream_liveness_count: int = 0
 
+    def require_send_settled(self) -> None:
+        claim = self.send_settlement_claimed
+        if claim is not None and not claim.is_set():
+            # Some reconnect callers hold lifecycle_lock, which the sender
+            # may need to finish. Never wait for settlement under that lock.
+            raise ProxyResponseError(
+                502,
+                openai_error("upstream_unavailable", "HTTP bridge upstream send settlement is still in progress"),
+            )
+
     def replace_connection(
         self,
         account: Account,
@@ -1466,9 +1477,11 @@ class _HTTPBridgeSession:
         access_token_expires_at: float | None,
     ) -> None:
         """Replace account-bound transport state as one in-memory operation."""
+        self.require_send_settled()
         self.account = account
         self.headers = headers
         self.upstream = upstream
+        self.send_settlement_claimed = None
         self.access_token_expires_at = access_token_expires_at
 
 

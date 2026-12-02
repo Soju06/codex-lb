@@ -955,6 +955,7 @@ class DurableBridgeSessionCoordinator:
         session_id: str,
         instance_id: str,
         owner_epoch: int,
+        recovery_checkpoint: tuple[str, str] | None = None,
     ) -> bool:
         # The coordinator is the durable object the proxy service actually
         # holds (service.py constructs DurableBridgeSessionCoordinator), so a
@@ -966,6 +967,7 @@ class DurableBridgeSessionCoordinator:
                 session_id=session_id,
                 instance_id=instance_id,
                 owner_epoch=owner_epoch,
+                recovery_checkpoint=recovery_checkpoint,
             )
 
     async def mark_operation_unknown(

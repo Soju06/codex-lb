@@ -707,9 +707,10 @@ _HTTP_BRIDGE_EVENTLESS_TIMEOUT_UNMATCHED_LIVENESS_MESSAGE = (
     "HTTP responses session bridge saw upstream liveness before its pre-response budget expired, "
     "but no response events were matched; retry may duplicate upstream work"
 )
-_HTTP_BRIDGE_EVENTLESS_COOLDOWN_MESSAGE = (
-    "HTTP responses session bridge is cooling down after repeated upstream timeouts; retry shortly."
+_HTTP_BRIDGE_EVENTLESS_COOLDOWN_REASON = (
+    "HTTP responses session bridge is cooling down after repeated upstream timeouts"
 )
+_HTTP_BRIDGE_EVENTLESS_COOLDOWN_MESSAGE = f"{_HTTP_BRIDGE_EVENTLESS_COOLDOWN_REASON}; retry shortly."
 # Local bridge recovery closes and rebuilds our own upstream session. Reserve
 # upstream-close wording for frames the upstream actually sent.
 _HTTP_BRIDGE_LOCAL_RESET_MESSAGE = HTTP_BRIDGE_LOCAL_RESET_MESSAGE
@@ -741,6 +742,13 @@ _HTTP_BRIDGE_DETACHED_RETIRE_LOCK_WAIT_SECONDS = 5.0
 _HTTP_BRIDGE_STALE_INFLIGHT_TIMEOUT_MULTIPLIER = 6.0
 
 
+def _http_bridge_unclaimed_recovery_checkpoint(request_state: _WebSocketRequestState) -> tuple[str, str] | None:
+    fingerprint = request_state.recovery_attempt_fingerprint
+    if fingerprint is None or request_state.recovery_attempt_claimed:
+        return None
+    return fingerprint, request_state.request_id
+
+
 def _http_bridge_image_send_is_ambiguous(request_state: _WebSocketRequestState) -> bool:
     return (
         request_state.response_create_max_bytes_override is not None
@@ -757,6 +765,12 @@ def _http_bridge_ambiguous_image_warning(message: str) -> str:
         f"{message} The image request may still be executing. "
         "Automatic replay was suppressed because retrying may duplicate upstream work."
     )
+
+
+def _http_bridge_eventless_cooldown_message(*, ambiguous_image_send: bool) -> str:
+    if ambiguous_image_send:
+        return _http_bridge_ambiguous_image_warning(f"{_HTTP_BRIDGE_EVENTLESS_COOLDOWN_REASON}.")
+    return _HTTP_BRIDGE_EVENTLESS_COOLDOWN_MESSAGE
 
 
 def _http_bridge_eventless_timeout_message(

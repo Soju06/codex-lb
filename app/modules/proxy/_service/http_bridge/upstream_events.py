@@ -85,6 +85,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_request_counts_against_queue,
     _http_bridge_request_state_holds_safe_replay,
     _http_bridge_retry_circuit_attempt_selection_for_pending_requests,
+    _http_bridge_unclaimed_recovery_checkpoint,
     _log_http_bridge_event,
     _normalize_http_bridge_error_event,
     _record_http_bridge_denied_anchor_fence,
@@ -1871,6 +1872,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                         session_id=session.durable_session_id,
                         instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
                         owner_epoch=session.durable_owner_epoch,
+                        recovery_checkpoint=_http_bridge_unclaimed_recovery_checkpoint(request_state),
                     )
                 except Exception:
                     logger.warning(

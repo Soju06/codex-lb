@@ -164,7 +164,8 @@ def test_request_admission_requires_images() -> None:
     assert http_bridge_helpers._inline_input_image_request_admission(text_only).verdict == "unsupported"
 
 
-def test_runtime_config_maps_the_flag_with_default_true() -> None:
+def test_runtime_config_maps_the_flag_with_default_true(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED", raising=False)
     dashboard_settings = DashboardSettings(
         http_responses_session_bridge_prompt_cache_idle_ttl_seconds=3600,
         http_responses_session_bridge_gateway_safe_mode=False,

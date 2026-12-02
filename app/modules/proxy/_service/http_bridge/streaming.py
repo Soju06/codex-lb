@@ -91,9 +91,11 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _capture_http_bridge_denied_anchor_fence,
     _effective_http_bridge_idle_ttl_seconds,
     _http_bridge_abandonment_may_settle_circuit,
+    _http_bridge_ambiguous_image_warning,
     _http_bridge_continuity_bound_without_safe_replay,
     _http_bridge_durable_lookup_allows_turn_state_takeover,
     _http_bridge_eventless_budget_seconds,
+    _http_bridge_eventless_cooldown_message,
     _http_bridge_eventless_max_keepalive_count,
     _http_bridge_eventless_timeout_message,
     _http_bridge_image_request_max_frame_bytes,
@@ -4853,6 +4855,8 @@ class _HTTPBridgeStreamingMixin:
                 request_state.request_id,
                 initial_retry_cooldown_seconds,
             )
+            ambiguous_image_send = _http_bridge_image_send_is_ambiguous(request_state)
+            cooldown_message = _http_bridge_eventless_cooldown_message(ambiguous_image_send=ambiguous_image_send)
             terminal_event = format_sse_event(
                 cast(
                     Mapping[str, JsonValue],
@@ -4860,10 +4864,10 @@ class _HTTPBridgeStreamingMixin:
                         previous_response_id=_http_bridge_dead_owner_previous_response_id(request_state),
                         response_id=_websocket_downstream_response_id(request_state),
                     )
-                    if request_state.durable_owner_dead
+                    if request_state.durable_owner_dead and not ambiguous_image_send
                     else response_failed_event(
                         _HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL,
-                        _HTTP_BRIDGE_EVENTLESS_COOLDOWN_MESSAGE,
+                        cooldown_message,
                         response_id=_websocket_downstream_response_id(request_state),
                     ),
                 )
@@ -4874,9 +4878,13 @@ class _HTTPBridgeStreamingMixin:
             # upstream handoff for retirement.
             await self._detach_http_bridge_request(session, request_state=request_state)
             if propagate_http_errors:
-                if request_state.durable_owner_dead:
+                if request_state.durable_owner_dead and not ambiguous_image_send:
                     raise _http_bridge_dead_owner_previous_response_not_found_proxy_error(
                         previous_response_id=_http_bridge_dead_owner_previous_response_id(request_state),
+                    )
+                if ambiguous_image_send:
+                    raise ProxyResponseError(
+                        503, openai_error(_HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL, cooldown_message, "server_error")
                     )
                 block_seconds, block_reason = await self._http_bridge_precreated_retry_block(session)
                 suppressed_retry_after = max(1, math.ceil(max(block_seconds, initial_retry_cooldown_seconds)))
@@ -5102,6 +5110,7 @@ class _HTTPBridgeStreamingMixin:
                                     and request_state.fresh_upstream_request_text
                                 )
                                 continuity_bound = continuity_bound_without_safe_replay()
+                                ambiguous_image_send = _http_bridge_image_send_is_ambiguous(request_state)
                                 if retry_cooldown_seconds > 0 and (
                                     continuity_bound or (session.key.strength == "hard" and not fresh_replay_is_safe)
                                 ):
@@ -5135,6 +5144,9 @@ class _HTTPBridgeStreamingMixin:
                                         retry_cooldown_seconds,
                                         continuity_bound,
                                     )
+                                    cooldown_message = _http_bridge_eventless_cooldown_message(
+                                        ambiguous_image_send=ambiguous_image_send
+                                    )
                                     yield format_sse_event(
                                         cast(
                                             Mapping[str, JsonValue],
@@ -5144,10 +5156,10 @@ class _HTTPBridgeStreamingMixin:
                                                 ),
                                                 response_id=downstream_response_id,
                                             )
-                                            if request_state.durable_owner_dead
+                                            if request_state.durable_owner_dead and not ambiguous_image_send
                                             else response_failed_event(
                                                 _HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL,
-                                                _HTTP_BRIDGE_EVENTLESS_COOLDOWN_MESSAGE,
+                                                cooldown_message,
                                                 response_id=downstream_response_id,
                                             ),
                                         )
@@ -5179,13 +5191,17 @@ class _HTTPBridgeStreamingMixin:
                                             retry_cooldown_seconds,
                                             retry_cooldown_remaining_budget,
                                         )
+                                        cooldown_message = (
+                                            "HTTP responses session bridge retry cooldown exceeds the request budget"
+                                        )
                                         yield format_sse_event(
                                             cast(
                                                 Mapping[str, JsonValue],
                                                 response_failed_event(
                                                     _HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL,
-                                                    "HTTP responses session bridge retry cooldown "
-                                                    "exceeds the request budget",
+                                                    _http_bridge_ambiguous_image_warning(cooldown_message)
+                                                    if ambiguous_image_send
+                                                    else cooldown_message,
                                                     response_id=downstream_response_id,
                                                 ),
                                             )

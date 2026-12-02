@@ -45,6 +45,12 @@ before sending upstream.
 - **THEN** the client receives HTTP 400 `payload_too_large` with `param=input` before any upstream send
 - **AND** no bridge connection is opened and no account side effect outlives the request
 
+#### Scenario: Over-budget image above the stock frame limit
+
+- **GIVEN** the bridge would serve a shape-valid inline image request
+- **WHEN** an image exceeds the per-image decoded budget and the request also exceeds the stock WebSocket frame budget
+- **THEN** the bridge MUST return HTTP 400 `payload_too_large` with `param=input` before any upstream dispatch
+
 #### Scenario: Multiple legal images and long history fit the frame budget
 
 - **WHEN** a request carries several individually legal inline images plus long history and its complete serialized frame exceeds the stock websocket frame budget but stays at or below 64 MiB
@@ -75,8 +81,9 @@ before sending upstream.
 
 ### Requirement: Upstream websocket close 1009 is a terminal payload error
 
-An upstream WebSocket close carrying code 1009 MUST end the turn with
-`payload_too_large`, `invalid_request_error`, and `param=input`. The bridge
+An upstream WebSocket close carrying code 1009 MUST end the turn as
+`payload_too_large`. When the failure is delivered as an error envelope,
+it MUST use `invalid_request_error` and `param=input`. The bridge
 and direct WebSocket relay MUST finish the turn without replay, account
 rotation, exclusion, or an account error-health write. Their normal terminal
 finalization MUST release pending slots, response-create gates, stream
@@ -105,6 +112,12 @@ lanes, and API-key reservations.
 - **WHEN** the upstream closes with close code 1009
 - **THEN** the stream terminates with the SSE `response.failed` envelope carrying `payload_too_large`
 - **AND** no previously streamed event is duplicated or replayed
+
+#### Scenario: Close 1009 after sequenced direct WebSocket output
+
+- **GIVEN** the direct relay has forwarded sequence-numbered events for a pending request
+- **WHEN** the upstream WebSocket closes with code 1009
+- **THEN** the relay MUST close the downstream WebSocket with 1011 without emitting a synthetic terminal for the sequenced request
 
 #### Scenario: Generic disconnects are not reclassified
 

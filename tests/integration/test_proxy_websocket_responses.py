@@ -14322,16 +14322,14 @@ def test_backend_responses_websocket_sequenced_accepted_capacity_error_is_not_re
     assert recovered_upstream.sent_text == []
 
 
+@pytest.mark.parametrize(("close_code", "expected_error"), [(1011, "stream_incomplete"), (1009, "payload_too_large")])
 def test_backend_responses_websocket_sequenced_accepted_abrupt_close_fails_closed_without_replay(
     app_instance,
     monkeypatch,
+    close_code,
+    expected_error,
 ):
-    """#2127 round 4 P2-B, transport-close twin: after a sequenced accepted
-    prelude the abrupt close keeps the existing contract (scenario "sequenced
-    direct websocket closes before completion"): the request is recorded as
-    ``stream_incomplete``, no synthetic terminal is emitted under the visible
-    id, no replacement account is connected, and the downstream socket closes
-    with 1011 so the client retries on a fresh transport."""
+    """A close after sequenced output must not emit a synthetic terminal."""
     first_upstream = _SequencedUpstreamWebSocket(
         [],
         deferred_message_batches=[
@@ -14350,7 +14348,7 @@ def test_backend_responses_websocket_sequenced_accepted_abrupt_close_fails_close
                     },
                     1,
                 ),
-                _FakeUpstreamMessage("close", close_code=1011),
+                _FakeUpstreamMessage("close", close_code=close_code),
             ]
         ],
     )
@@ -14372,7 +14370,50 @@ def test_backend_responses_websocket_sequenced_accepted_abrupt_close_fails_close
     assert len(failover.request_logs) == 1
     assert failover.request_logs[0]["request_id"] == "resp_ws_seq_accepted_closed"
     assert failover.request_logs[0]["status"] == "error"
-    assert failover.request_logs[0]["error_code"] == "stream_incomplete"
+    assert failover.request_logs[0]["error_code"] == expected_error
+
+
+def test_backend_responses_websocket_peer_1009_preserves_sequence_with_two_pending_requests(app_instance, monkeypatch):
+    first_response_id = "resp_seq_before_two_pending_1009"
+    upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            [
+                _sequenced_ws_event(
+                    {"type": "response.created", "response": {"id": first_response_id, "status": "in_progress"}},
+                    0,
+                ),
+            ],
+            [_FakeUpstreamMessage("close", close_code=1009)],
+        ],
+    )
+    recovered_upstream = _recovered_upstream("resp_unused_two_pending_1009")
+    failover = _TwoAccountWebSocketFailover(upstream, recovered_upstream)
+    failover.install(monkeypatch)
+
+    with TestClient(app_instance) as client, client.websocket_connect("/backend-api/codex/responses") as websocket:
+        websocket.send_json(failover.response_create([failover.HISTORICAL_INPUT]))
+        created = websocket.receive_json()
+        assert (created["type"], created["sequence_number"]) == ("response.created", 0)
+        assert created["response"]["id"] == first_response_id
+        websocket.send_json(failover.response_create([failover.FOLLOW_UP_INPUT]))
+
+        events, _ = _receive_until_terminal(websocket)
+        assert len(events) == 1
+        terminal = events[0]
+        assert terminal["type"] in {"error", "response.failed"}
+        envelope = terminal.get("error") or terminal["response"]["error"]
+        assert envelope["code"] == "payload_too_large"
+        assert (terminal.get("response") or {}).get("id") != first_response_id
+        more_events, disconnect = _receive_until_terminal(websocket)
+        assert more_events == []
+        assert disconnect is not None and disconnect.code == 1011
+
+    assert len(upstream.sent_text) == 2
+    assert recovered_upstream.sent_text == []
+    assert failover.connect_accounts == [failover.FIRST_ACCOUNT_ID]
+    assert failover.stream_errors == []
+    assert [row["error_code"] for row in failover.request_logs] == ["payload_too_large"] * 2
 
 
 def test_backend_responses_websocket_does_not_replay_accepted_capacity_error_after_output_item(

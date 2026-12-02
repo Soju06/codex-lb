@@ -27,6 +27,7 @@ import pytest
 import pytest_asyncio
 
 import app.modules.proxy._service.http_bridge.helpers as http_bridge_helpers_module
+import app.modules.proxy._service.http_bridge.streaming as http_bridge_streaming_module
 from app.core.clients.proxy_websocket import UpstreamWebSocketMessage as _FakeUpstreamMessage
 from app.dependencies import get_proxy_service_for_app
 from app.modules.proxy import service as proxy_module
@@ -317,8 +318,18 @@ async def test_five_legal_images_and_long_history_fit_the_retained_budget(async_
 
 
 @pytest.mark.asyncio
-async def test_over_budget_image_is_explicit_400_and_never_dispatched(async_client, inline_bridge_transport):
+@pytest.mark.parametrize("lower_stock_budget", [False, True], ids=["stock-budget", "above-stock-budget"])
+async def test_over_budget_image_is_explicit_400_and_never_dispatched(
+    async_client,
+    inline_bridge_transport,
+    monkeypatch,
+    lower_stock_budget,
+):
     state = inline_bridge_transport
+    raw_transports: list[str | None] = []
+    _raw_stream_recorder(monkeypatch, raw_transports)
+    if lower_stock_budget:
+        monkeypatch.setattr(http_bridge_streaming_module, "_ws_transport_payload_budget_bytes", lambda: 1024)
     response = await async_client.post("/v1/responses", json=_body(_image_turn(_OVER_BUDGET_IMAGE_URL)))
     assert response.status_code == 400, response.text
     error = response.json()["error"]
@@ -329,6 +340,7 @@ async def test_over_budget_image_is_explicit_400_and_never_dispatched(async_clie
     # Nothing was dispatched upstream and no bridge connection was opened.
     assert state.connects == 0
     assert state.upstreams[0].sent_text == []
+    assert raw_transports == []
 
     # Settlement: the very next request on the same thread and account
     # proceeds normally (no exclusion, no health penalty, no no_accounts

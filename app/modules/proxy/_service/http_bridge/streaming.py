@@ -1046,10 +1046,13 @@ class _HTTPBridgeStreamingMixin:
             and not image_generation_request
             else _HTTPBridgeInlineImageAdmission(_HTTP_BRIDGE_INLINE_IMAGE_UNSUPPORTED, 0)
         )
-        inline_image_request_admitted = inline_image_admission.verdict == _HTTP_BRIDGE_INLINE_IMAGE_ADMITTED
+        inline_image_request_has_supported_shape = inline_image_admission.verdict in (
+            _HTTP_BRIDGE_INLINE_IMAGE_ADMITTED,
+            _HTTP_BRIDGE_INLINE_IMAGE_IMAGE_TOO_LARGE,
+        )
         if (
             runtime_config.enabled
-            and not inline_image_request_admitted
+            and not inline_image_request_has_supported_shape
             and payload_size_estimate_bytes > ws_payload_budget_bytes
         ):
             record_http_bridge_routing(stage="bypass", reason="payload_size")
@@ -1065,32 +1068,20 @@ class _HTTPBridgeStreamingMixin:
         # upstream websocket unchanged, so only the two websocket-specific
         # hazards keep the pin (#2363). ``image_request`` gates the predicate
         # because the predicate's own first check is that same walk of the whole
-        # input, and this runs on every request on the hot path. An admitted
-        # image request is exempt from the size-only leg of that pin: its
-        # payload may legitimately sit between the stock frame budget and the
-        # 64 MiB image frame cap, and pinning it "http" here would mislabel
-        # the raw fallback and block the recent-WS-failure gate below, which
-        # runs only while no override is set. The external-URL leg cannot
-        # apply to an admitted request (every part is inline by admission).
+        # input, and this runs on every request on the hot path. Supported
+        # shapes reach the bridge image limits below. Pinning them to HTTP
+        # based on size here would skip the recent-WS-failure routing check.
         force_upstream_stream_transport = (
             "http"
             if image_request
-            and not inline_image_request_admitted
+            and not inline_image_request_has_supported_shape
             and _input_image_request_requires_http_upstream(
                 payload, payload_size_estimate_bytes=payload_size_estimate_bytes
             )
             else None
         )
         if runtime_config.enabled and (
-            (
-                image_request
-                and not inline_image_request_admitted
-                # An over-budget (shape-valid) image request never takes the
-                # image bypass: it flows toward the explicit payload_too_large
-                # gate below (after the pin/health gates).
-                and inline_image_admission.verdict != _HTTP_BRIDGE_INLINE_IMAGE_IMAGE_TOO_LARGE
-            )
-            or image_generation_request
+            (image_request and not inline_image_request_has_supported_shape) or image_generation_request
         ):
             record_http_bridge_routing(stage="bypass", reason="image")
             logger.info(
@@ -1138,15 +1129,7 @@ class _HTTPBridgeStreamingMixin:
         # gate is the early advisory estimate of the 64 MiB complete-frame
         # budget (the exact final frame, metadata included, is measured again
         # at prepare and at the final send).
-        if (
-            runtime_config.enabled
-            and image_request
-            and inline_image_admission.verdict
-            in (
-                _HTTP_BRIDGE_INLINE_IMAGE_ADMITTED,
-                _HTTP_BRIDGE_INLINE_IMAGE_IMAGE_TOO_LARGE,
-            )
-        ):
+        if runtime_config.enabled and inline_image_request_has_supported_shape:
             if inline_image_admission.verdict == _HTTP_BRIDGE_INLINE_IMAGE_IMAGE_TOO_LARGE:
                 raise ProxyResponseError(
                     400,
@@ -1226,7 +1209,7 @@ class _HTTPBridgeStreamingMixin:
                     capacity_startup_ready_event=capacity_startup_ready_event,
                     deferred_account_backoff_tracker=deferred_account_backoff_tracker,
                     bridge_payload=bridge_payload,
-                    inline_image_request=inline_image_request_admitted,
+                    inline_image_request=inline_image_admission.verdict == _HTTP_BRIDGE_INLINE_IMAGE_ADMITTED,
                 ):
                     bridge_yielded_any = True
                     yield line

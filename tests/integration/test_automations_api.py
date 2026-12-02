@@ -651,6 +651,58 @@ async def test_automations_run_now_times_out_hung_compact_ping(async_client, mon
 
 
 @pytest.mark.asyncio
+async def test_automations_run_now_records_predispatch_expiry_without_request_log(async_client, monkeypatch):
+    from app.core.config.settings import get_settings
+
+    account = (await _create_accounts("auto-claim-expired"))[0]
+    started_at = utcnow()
+    elapsed = 0.0
+    dispatched = False
+    monkeypatch.setenv("CODEX_LB_COMPACT_REQUEST_BUDGET_SECONDS", "1")
+    get_settings.cache_clear()
+    monkeypatch.setattr("app.modules.automations.service.time", SimpleNamespace(monotonic=lambda: elapsed))
+
+    async def slow_route(*_args, **_kwargs):
+        nonlocal elapsed
+        elapsed += 1.25
+        return None
+
+    async def record_compact(*_args, **_kwargs):
+        nonlocal dispatched
+        dispatched = True
+        return SimpleNamespace()
+
+    monkeypatch.setattr("app.modules.automations.service._resolve_upstream_route_for_account", slow_route)
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", record_compact)
+    create_response = await async_client.post(
+        "/api/automations",
+        json={
+            "name": "Expired automation claim",
+            "enabled": False,
+            "schedule": {
+                "type": "daily",
+                "time": "05:00",
+                "timezone": "UTC",
+                "days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+            },
+            "model": "gpt-5.3-codex",
+            "prompt": "ping",
+            "accountIds": [account.id],
+        },
+    )
+    assert create_response.status_code == 200
+
+    run_response = await async_client.post(f"/api/automations/{create_response.json()['id']}/run-now")
+    assert run_response.status_code == 202
+    assert run_response.json()["status"] == "failed"
+    assert not dispatched
+    async with SessionLocal() as session:
+        logs = (await RequestLogsRepository(session).list_recent(limit=200, since=started_at)).logs
+    assert [log for log in logs if log.transport == "automation" and log.account_id == account.id] == []
+    assert run_response.json()["errorCode"] == "automation_claim_expired"
+
+
+@pytest.mark.asyncio
 async def test_automations_api_rejects_all_accounts_mode_without_accounts(async_client):
     create_response = await async_client.post(
         "/api/automations",
@@ -3652,25 +3704,31 @@ async def test_automations_scheduler_skips_ineligible_snapshot_accounts_without_
 async def test_scheduler_retry_uses_claim_wide_deadline(db_setup, monkeypatch):
     del db_setup
     accounts = await _create_accounts("auto-deadline-a", "auto-deadline-b")
-    now = utcnow()
+    now = utcnow().replace(second=1, microsecond=0)
     due_slot = now.replace(second=0, microsecond=0)
-    calls = []
-    second_completed = False
+    calls: list[str] = []
+    timeouts: list[float] = []
     elapsed = 0.0
     monkeypatch.setattr("app.modules.automations.service.time", SimpleNamespace(monotonic=lambda: elapsed))
 
+    async def recording_wait_for(awaitable, timeout):
+        timeouts.append(timeout)
+        return await asyncio.wait_for(awaitable, timeout)
+
+    monkeypatch.setattr("app.modules.automations.service.asyncio", SimpleNamespace(wait_for=recording_wait_for))
+
     async def fake_compact(*_args, **kwargs):
-        nonlocal elapsed, second_completed
+        nonlocal elapsed
         calls.append(kwargs["account_id"])
         if len(calls) == 1:
             elapsed += 0.25
             raise ProxyResponseError(429, openai_error("usage_limit_reached", "limit"))
-        try:
-            await asyncio.sleep(0.3)
-        except asyncio.CancelledError:
-            elapsed += 0.125
-            raise
-        second_completed = True
+        if len(calls) == 2:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                elapsed += 0.125
+                raise
         return SimpleNamespace()
 
     monkeypatch.setattr("app.modules.automations.service.core_compact_responses", fake_compact)
@@ -3698,9 +3756,14 @@ async def test_scheduler_retry_uses_claim_wide_deadline(db_setup, monkeypatch):
         runs = await repository.list_runs_for_cycle_key(cycle_key=_scheduled_cycle_key(job.id, due_slot))
 
     assert executed == 2
-    assert calls == [account.chatgpt_account_id for account in accounts]
-    assert not second_completed
-    assert [run.status for run in runs] == ["failed", "failed"]
+    assert calls == [accounts[0].chatgpt_account_id, accounts[1].chatgpt_account_id, accounts[1].chatgpt_account_id]
+    assert timeouts == [0.375, 0.125, 0.375]
+    assert sorted(run.status for run in runs) == ["failed", "success"]
+    first_claim = next(run for run in runs if run.status == "failed")
+    second_claim = next(run for run in runs if run.status == "success")
+    assert first_claim.attempt_count == 2
+    assert second_claim.attempt_count == 1
+    assert second_claim.started_at == now + timedelta(seconds=0.375)
 
 
 @pytest.mark.asyncio

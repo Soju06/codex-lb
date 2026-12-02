@@ -38,9 +38,11 @@ leases keep the existing TTL behavior, and stream leases are unchanged.
 - Automations (coupled consequence, acknowledged here): the scheduler's run
   reclaim window is `max(30, max(pinned, current budget) + 30)`
   (`automations` spec, "Scheduler is safe in multi-replica deployments"), and
-  all account attempts share one deadline anchored to the persisted claim start.
-  Predispatch and retry delays consume this budget; settlement remains outside
-  the compact timeout. With the new default a claim killed without an orderly
+  each account dispatch claim records its own acquisition time. Its account
+  attempts share one deadline anchored to that time. Predispatch and retry
+  delays consume this budget, and an expiry before dispatch fails the run
+  without logging an upstream ping. Settlement remains outside the compact
+  timeout. With the new default a claim killed without an orderly
   release (SIGKILL, OOM, rolling restart) becomes reclaimable after 930 s
   instead of 210 s. The reclaim formula is unchanged: the current-budget
   extension can shrink, but the pin still protects a pin-aware owner. Drain

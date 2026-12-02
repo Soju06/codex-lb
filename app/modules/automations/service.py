@@ -972,6 +972,7 @@ class AutomationsService:
                 )
                 executed += 1
                 continue
+            claimed_started_at = max(_claim_time_utc(clock), cycle_account.scheduled_for + timedelta(microseconds=1))
             if existing_cycle_run is not None:
                 existing_run_is_stale = _is_reclaimable_running_claim(
                     existing_cycle_run,
@@ -983,7 +984,7 @@ class AutomationsService:
                 claim = await self._repository.claim_scheduled_cycle_run_execution(
                     run_id=existing_cycle_run.id,
                     observed_started_at=existing_cycle_run.started_at,
-                    claimed_started_at=now_utc,
+                    claimed_started_at=claimed_started_at,
                     stale_started_before=_run_stale_started_before(
                         existing_cycle_run,
                         now_utc=now_utc,
@@ -993,7 +994,6 @@ class AutomationsService:
                 if claim is None:
                     continue
             else:
-                claimed_started_at = max(now_utc, cycle_account.scheduled_for + timedelta(microseconds=1))
                 claim_result = await self._repository.claim_scheduled_cycle_account_run(
                     job_id=job.id,
                     trigger=AUTOMATION_RUN_TRIGGER_SCHEDULED,
@@ -1062,7 +1062,7 @@ class AutomationsService:
                     )
                 continue
             claimed_started_at = max(
-                utcnow(),
+                _claim_time_utc(clock),
                 run.started_at + timedelta(microseconds=1),
                 run.scheduled_for + timedelta(microseconds=1),
             )
@@ -1186,7 +1186,11 @@ class AutomationsService:
         )
         run_prompt = run.prompt or job.prompt
 
+        claim_expired = ("automation_claim_expired", "Automation claim budget expired before dispatch")
         for account_id in account_ids_to_try:
+            if time.monotonic() >= deadline:
+                last_error_code, last_error_message = claim_expired
+                break
             request_started_at: float | None = None
             if cached_accounts_by_id is None:
                 account = await self._accounts_repository.get_by_id(account_id)
@@ -1217,13 +1221,15 @@ class AutomationsService:
                     instructions="Automation ping",
                     reasoning=ResponsesReasoning(effort=wire_reasoning_effort) if wire_reasoning_effort else None,
                 )
-                request_started_at = time.monotonic()
                 # C2-3 resilience toggles: background job, no request snapshot
                 # to inherit; take one so the breaker gate follows the dashboard.
                 bind_resilience_toggles(await get_settings_cache().get())
-                remaining = deadline - time.monotonic()
+                dispatch_started_at = time.monotonic()
+                remaining = deadline - dispatch_started_at
                 if remaining <= 0:
-                    raise TimeoutError
+                    last_error_code, last_error_message = claim_expired
+                    break
+                request_started_at = dispatch_started_at
                 compact_response = await asyncio.wait_for(
                     core_compact_responses(
                         ping_request,
@@ -2488,6 +2494,11 @@ def _automation_request_id(response_id: str | None, run_id: str, attempt_count: 
         if normalized:
             return normalized
     return f"automation-{run_id}-attempt-{attempt_count}"
+
+
+def _claim_time_utc(clock: tuple[datetime, float]) -> datetime:
+    tick_started_at, tick_monotonic = clock
+    return tick_started_at + timedelta(seconds=time.monotonic() - tick_monotonic)
 
 
 def _automation_compact_request_timeout_seconds(run: AutomationRunRecord) -> float:

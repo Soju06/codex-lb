@@ -2,7 +2,10 @@
 
 ### Requirement: Scheduler is safe in multi-replica deployments
 
-Replicas implementing the shared claim deadline MUST execute each due schedule slot `(job_id, scheduled_for)` at most once while its owner may still be sending a compact request. Each claim and reclaim MUST store its compact budget in `automation_runs.claim_budget_seconds`. All account attempts share one execution deadline at the persisted claim start plus that pin; predispatch and retry delays consume the same budget, and no compact request may be dispatched after the deadline. A claim MUST NOT be reclaimed until its age exceeds the larger of its pin (if present) and the current budget, plus 30 seconds. The no-overlap guarantee begins after active claims from older replicas that granted a full budget per attempt have drained. A rollout from pre-pin replicas MUST also drain their active claims before changing the budget.
+Replicas enforcing the shared deadline MUST execute each due schedule slot
+`(job_id, scheduled_for)` at most once while its owner can still send a ping.
+A claim MUST NOT be reclaimed until its age exceeds the larger of its pinned
+budget (if present) and the current budget, plus 30 seconds.
 
 #### Scenario: Two replicas contend for the same due job
 
@@ -44,10 +47,38 @@ Replicas implementing the shared claim deadline MUST execute each due schedule s
 - **THEN** the claim is still in flight
 - **AND** once the effective budget is 60 seconds the same claim is reclaimed, which is the documented limit for rows no pin-aware replica stored a budget on
 
-
 #### Scenario: Default reclaim window follows the default compact budget
 
 - **GIVEN** default configuration, where `compact_request_budget_seconds` is 900 seconds
 - **WHEN** a claimed run is abandoned without an orderly release (for example the replica is killed mid-flight)
 - **THEN** the slot becomes reclaimable once the claim has been held longer than 930 seconds (budget plus the 30-second grace)
 - **AND** the automation's own compact request is bounded by the same 900-second budget
+
+#### Scenario: Upgrading from replicas without a shared claim deadline
+
+- **GIVEN** an older replica can still grant the full budget to each attempt
+- **THEN** the no-overlap guarantee starts once those active claims have drained
+- **AND** when upgrading from pre-pin replicas, active claims MUST drain before the compact budget changes
+
+## ADDED Requirements
+
+### Requirement: Automation compact pings share the claim deadline
+
+Each dispatch claim and reclaim MUST record its own acquisition time and pin
+the effective compact budget in `automation_runs.claim_budget_seconds`. All
+account attempts MUST share a deadline at claim start plus that budget. Setup
+and retry delays MUST consume the same budget. A claim that expires before
+dispatch MUST fail with `automation_claim_expired` without logging an
+unsent ping.
+
+#### Scenario: Serial scheduled claims receive separate execution windows
+
+- **WHEN** a due run uses its entire budget and a second due run is claimed in the same scheduler tick
+- **THEN** the second claim receives its own budget starting at acquisition
+- **AND** retries within each claim share that claim's deadline
+
+#### Scenario: A claim expires during pre-dispatch setup
+
+- **WHEN** setup exhausts the claim budget before dispatch
+- **THEN** the run fails with `automation_claim_expired`
+- **AND** the unsent ping produces no account request log

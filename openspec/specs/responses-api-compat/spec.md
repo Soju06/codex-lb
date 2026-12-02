@@ -4973,7 +4973,7 @@ those paths.
 
 ### Requirement: Explicit compact requests route to Responses model sources
 
-On `/v1/responses/compact` and `/backend-api/codex/responses/compact`, the proxy MUST forward to the selected Responses source's `/responses/compact` if its matched model declares boolean `supports_compaction: true`. Existing API-key scope, model enforcement and registry precedence MUST apply. Subscription continuity and uploaded-file ownership MUST take precedence over all source routing and refusal. Without a native owner, a disabled source MUST produce the existing disabled-source error without subscription fallback.
+On `/v1/responses/compact` and `/backend-api/codex/responses/compact`, the proxy MUST forward to the selected Responses source's `/responses/compact` if its matched model declares boolean `supports_compaction: true`. Existing API-key scope, model enforcement and registry precedence MUST apply. Native continuity and uploaded-file ownership MUST take precedence. With no native owner, a disabled source MUST produce the existing error without subscription fallback.
 
 #### Scenario: External compact works without subscription accounts
 - **GIVEN** an enabled Responses source serves an external model that declares compact support and no subscription accounts exist

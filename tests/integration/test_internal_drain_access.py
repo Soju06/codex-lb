@@ -87,6 +87,23 @@ async def test_drain_control_allows_loopback_transport_peer(app_instance, monkey
 
 
 @pytest.mark.asyncio
+async def test_drain_control_requires_loopback_resolved_client(app_instance, monkeypatch):
+    _trust_every_forwarding_peer(monkeypatch)
+    headers = {"X-Forwarded-For": "192.0.2.41"}
+
+    async with _client(app_instance, _LOOPBACK_PEER) as client:
+        start = await client.post("/internal/drain/start", headers=headers)
+        assert start.status_code == 403
+        assert not shutdown_state.is_draining()
+
+        shutdown_state.begin_drain(timeout_seconds=30)
+        status = await client.get("/internal/drain/status", headers=headers)
+        stop = await client.post("/internal/drain/stop", headers=headers)
+        assert (status.status_code, stop.status_code) == (403, 403)
+        assert shutdown_state.is_draining()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("method", "path"),
     [("POST", "/internal/drain/start"), ("POST", "/internal/drain/stop"), ("GET", "/internal/drain/status")],

@@ -16563,18 +16563,16 @@ async def test_stream_with_retry_refresh_contention_exhaustion_preserves_lifecyc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("settlement_confirmed", [True, False])
-async def test_stream_with_retry_native_exhaustion_gates_terminal_on_settlement(
+@pytest.mark.parametrize(
+    ("settlement_confirmed", "health_confirmed"),
+    [(True, True), (False, True), (True, False)],
+    ids=["both-committed", "settlement-failed", "health-failed"],
+)
+async def test_stream_with_retry_native_exhaustion_gates_terminal_on_settlement_and_health(
     monkeypatch,
     settlement_confirmed: bool,
+    health_confirmed: bool,
 ):
-    """A native retry-exhaustion terminal is only emitted once keyed settlement confirms.
-
-    Regression for review P2 #1: when post-refresh penalties are still pending at
-    exhaustion and the reservation cannot settle, the client must not receive the
-    ``TransportRetryExhaustedSse`` confirmation; it falls back to the plain
-    non-native terminal instead.
-    """
     settings = _make_proxy_settings()
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     account = _make_account("acc_native_exhaustion_settle")
@@ -16584,6 +16582,8 @@ async def test_stream_with_retry_native_exhaustion_gates_terminal_on_settlement(
         key_id=api_key.id,
         model="gpt-5.1",
     )
+
+    writes: list[str] = []
 
     async def settle_usage(
         settled_api_key: ApiKeyData | None,
@@ -16596,7 +16596,14 @@ async def test_stream_with_retry_native_exhaustion_gates_terminal_on_settlement(
         assert settled_reservation is reservation
         assert kwargs.get("wait_for_settlement") is True
         stream_settlement.usage_settlement_transferred = True
+        writes.append("settlement")
         return settlement_confirmed
+
+    async def write_health(*_args: object, **_kwargs: object) -> None:
+        assert writes == ["settlement"]
+        writes.append("health")
+        if not health_confirmed:
+            raise RuntimeError("account-health write failed")
 
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
@@ -16613,13 +16620,17 @@ async def test_stream_with_retry_native_exhaustion_gates_terminal_on_settlement(
         AsyncMock(side_effect=lambda selected, **_kwargs: selected),
     )
     monkeypatch.setattr(service, "_settle_stream_api_key_usage", settle_usage)
-    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+    monkeypatch.setattr(service, "_handle_stream_error", write_health)
     monkeypatch.setattr(service, "_write_request_log", AsyncMock())
 
     async def fake_stream_once(*_args: object, **_kwargs: object):
         raise streaming_retry_module._RetryableStreamError(
             "upstream_unavailable",
-            cast(UpstreamError, {"message": "Proxy request budget exhausted"}),
+            UpstreamError(
+                message="Proxy request budget exhausted",
+                resets_at=1_800_000_000,
+                resets_in_seconds=12.5,
+            ),
         )
         yield ""  # pragma: no cover
 
@@ -16642,14 +16653,21 @@ async def test_stream_with_retry_native_exhaustion_gates_terminal_on_settlement(
             upstream_stream_transport_override="http",
         )
     ]
-    if not settlement_confirmed:
+    assert writes == (["settlement", "health"] if settlement_confirmed else ["settlement"])
+    if not (settlement_confirmed and health_confirmed):
         assert blocks == []
         return
     assert len(blocks) == 1
     assert isinstance(blocks[0], TransportRetryExhaustedSse)
     failed = json.loads(str(blocks[0]).split("data: ", 1)[1])
     assert failed["type"] == "response.failed"
-    assert failed["response"]["error"]["code"] == "upstream_unavailable"
+    assert failed["response"]["error"] == {
+        "type": "server_error",
+        "code": "upstream_unavailable",
+        "message": "Proxy request budget exhausted",
+        "resets_at": 1_800_000_000,
+        "resets_in_seconds": 12.5,
+    }
 
 
 @pytest.mark.asyncio
@@ -53043,9 +53061,14 @@ async def test_submit_http_bridge_request_checks_queue_before_inlining(monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("confirmed", "trailer_failed"), [(False, False), (True, False), (False, True)], ids=["eof", "confirmed", "trailer"]
+    ("confirmed", "trailer_terminal"),
+    [(False, None), (True, None), (False, "response.completed"), (False, "error")],
+    ids=["eof", "confirmed", "trailer-completed", "trailer-native-error"],
 )
-async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch, confirmed: bool, trailer_failed: bool):
+async def test_http_bridge_owner_forward_defers_image_inlining(
+    monkeypatch, confirmed: bool, trailer_terminal: str | None
+):
+    trailer_failed = trailer_terminal is not None
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     original_url = "https://example.com/forwarded.png"
     payload = ResponsesRequest.model_validate(
@@ -53064,8 +53087,10 @@ async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch, conf
     )
     forwarded_payloads: list[ResponsesRequest] = []
     completed = 'data: {"type":"response.completed","response":{"id":"resp_forward","status":"completed"}}\n\n'
-    if trailer_failed:
+    if trailer_terminal == "response.completed":
         completed = "event: response.completed\n" + completed
+    elif trailer_terminal == "error":
+        completed = 'event:error\ndata: {"type":"error","error":{"code":"server_error","message":"Failed"}}\n\n'
     failed = TransportRetryExhaustedSse(
         'data: {"type":"response.failed","response":{"id":"resp_forward",'
         '"error":{"code":"stream_incomplete","message":"Retry budget exhausted"}}}\n\n'

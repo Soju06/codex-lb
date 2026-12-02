@@ -1227,9 +1227,10 @@ def test_owner_relay_ordinary_terminal_stays_plain() -> None:
 
 
 @pytest.mark.parametrize("line_ending", ["\r", "\n", "\r\n"])
-def test_owner_relay_terminal_accounting_uses_sse_lines(line_ending: str) -> None:
+@pytest.mark.parametrize("event_field", ["event: response.completed", "event:response.completed"])
+def test_owner_relay_terminal_accounting_uses_sse_lines(line_ending: str, event_field: str) -> None:
     data = 'data: {"type":"response.completed","text":"héllo\u2028world\u2029again"}'
-    lines = ["retry: 1000", "event: response.completed", data, "", ""]
+    lines = ["retry: 1000", event_field, data, "", ""]
     block = line_ending.join(lines)
 
     assert split_sse_lines(block) == lines

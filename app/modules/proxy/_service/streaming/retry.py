@@ -537,6 +537,7 @@ class _StreamingRetryMixin:
         pending_post_refresh_transient_penalties: list[
             tuple[Account, UpstreamError, str, int | None, int, float | None, bool]
         ] = []
+        deferred_health_write_failed = False
         deferred_account_error_backoffs: dict[str, Account] = {}
         post_refresh_transient_replacement_selected = False
         require_security_work_authorized = False
@@ -584,6 +585,7 @@ class _StreamingRetryMixin:
             return format_sse_event(event)
 
         async def _flush_pending_post_refresh_penalties() -> None:
+            nonlocal deferred_health_write_failed
             # Consume one queued penalty at a time only after that entry's
             # health write finishes (success or logged failure). Clearing the
             # whole queue first would drop later accounts if one write raises
@@ -610,7 +612,7 @@ class _StreamingRetryMixin:
                     retry_count: int = transient_retry_count,
                     retry_after_seconds: float | None = transient_retry_after_seconds,
                     burst_cooldown_recorded: bool = transient_burst_cooldown_recorded,
-                ) -> None:
+                ) -> bool:
                     try:
                         await proxy._handle_stream_error(
                             account,
@@ -629,12 +631,15 @@ class _StreamingRetryMixin:
                             request_id,
                             exc_info=True,
                         )
+                        return False
+                    return True
 
                 apply_task = scheduler.create_task(
                     _apply_deferred_penalty(),
                     name=f"flush-deferred-keyed-stream-health-{failed_account.id}-{request_id}",
                 )
-                _, cancellation = await _await_task_deferring_cancellation(apply_task)
+                applied, cancellation = await _await_task_deferring_cancellation(apply_task)
+                deferred_health_write_failed |= not applied
                 del pending_post_refresh_transient_penalties[0]
                 if cancellation is not None:
                     raise cancellation
@@ -3650,6 +3655,11 @@ class _StreamingRetryMixin:
                     retries_exhausted_msg,
                     response_id=request_id,
                 )
+                if confirmed_native_exhaustion:
+                    saved_error = last_retryable_stream_error.error
+                    for field in ("resets_at", "resets_in_seconds"):
+                        if field in saved_error:
+                            event["response"]["error"][field] = saved_error[field]
                 if last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES:
                     event = synthetic_transport_failure_event(event)
                 # Native consumers can close at the terminal yield. Record any
@@ -3677,7 +3687,7 @@ class _StreamingRetryMixin:
                     )
                 block = format_sse_event(event)
                 if confirmed_native_exhaustion:
-                    if not settled_at_exhaustion:
+                    if not settled_at_exhaustion or deferred_health_write_failed:
                         return
                     block = TransportRetryExhaustedSse(block)
                 yield block

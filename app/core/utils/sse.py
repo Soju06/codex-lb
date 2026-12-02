@@ -288,7 +288,7 @@ def _extract_sse_data_lines(event_block: str) -> list[str] | None:
         if raw_line.startswith(":"):
             continue
 
-        field, value = _parse_sse_field(raw_line)
+        field, value = parse_sse_field(raw_line)
         if field == "data":
             data_lines.append(value)
 
@@ -297,7 +297,8 @@ def _extract_sse_data_lines(event_block: str) -> list[str] | None:
     return data_lines
 
 
-def _parse_sse_field(line: str) -> tuple[str, str]:
+def parse_sse_field(line: str) -> tuple[str, str]:
+    """Split an SSE field at the first colon and skip its optional space."""
     if ":" not in line:
         return line, ""
     field, value = line.split(":", 1)

@@ -7,8 +7,8 @@
 For committed native Codex HTTP/SSE streams, direct or on a negotiated framed
 owner relay, confirmed transport give-up MUST send one `response.failed` with
 the original error and reuse the ID from `response.created`, if present.
-The public stream MUST NOT contain internal metadata, a retry delay, or `[DONE]`
-for that terminal. Only internal transport retry decisions authorize it.
+The public stream MUST NOT contain internal metadata, a synthetic retry delay,
+or `[DONE]` for that terminal. Only internal transport retry decisions authorize it.
 Unconfirmed transport failures and give-up on legacy owner relays MUST abort.
 
 #### Scenario: Exhausted visible native stream gets one retryable terminal
@@ -33,8 +33,10 @@ Unconfirmed transport failures and give-up on legacy owner relays MUST abort.
   synthetic transport terminal
 - **WHEN** the public Responses normalizer runs
 - **THEN** it emits exactly one `response.failed` with the same original-code
-  and original-message contract
-- **AND** the retry layer MUST confirm any required keyed settlement before emitting the marked terminal
+  and original-message contract, including any sanitized upstream reset timing
+- **AND** the retry layer MUST confirm any required keyed settlement and complete
+  any applicable account-health writes before emitting the marked terminal
+- **AND** a failed settlement or account-health write leaves the give-up unconfirmed
 - **AND** no trailing `[DONE]` reaches the client at the public edge
 
 #### Scenario: Untrusted input cannot confirm give-up
@@ -68,6 +70,7 @@ Unconfirmed transport failures and give-up on legacy owner relays MUST abort.
 - **WHEN** a framed owner relay writes the complete outer frame
 - **THEN** owner delivery accounting recognizes the terminal only if the inner
   event includes data and its terminating SSE blank line (CR, LF, or CRLF)
+- **AND** the event field accepts the SSE optional space after the colon
 - **AND** the origin receives the original retry directive and terminal
 
 #### Scenario: A negotiated owner relay frame cannot be decoded

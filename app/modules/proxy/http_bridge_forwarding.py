@@ -26,7 +26,13 @@ from app.core.openai.requests import ResponsesRequest, extract_input_file_ids
 from app.core.types import JsonObject
 from app.core.utils.json_guards import is_json_mapping
 from app.core.utils.request_id import get_request_id
-from app.core.utils.sse import format_sse_event, parse_sse_data_json, split_sse_lines, sse_event_type_from_block
+from app.core.utils.sse import (
+    format_sse_event,
+    parse_sse_data_json,
+    parse_sse_field,
+    split_sse_lines,
+    sse_event_type_from_block,
+)
 from app.modules.api_keys.service import ApiKeyUsageReservationData
 from app.modules.proxy._service.http_bridge.helpers import _http_bridge_request_budget_seconds
 
@@ -149,9 +155,11 @@ def _relay_terminal_event_type(block: str) -> str | None:
                 return event_type
             event_type = None
             has_data = False
-        elif line.startswith("event: "):
-            event_type = line[len("event: ") :]
-        elif line == "data" or line.startswith("data:"):
+            continue
+        field, value = parse_sse_field(line)
+        if field == "event":
+            event_type = value
+        elif field == "data":
             has_data = True
     return None
 

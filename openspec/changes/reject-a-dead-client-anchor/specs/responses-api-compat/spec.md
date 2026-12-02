@@ -2,15 +2,11 @@
 
 ### Requirement: A client anchor on an unreachable owner is rejected, not deferred
 
-When an HTTP session bridge request fails because its continuity owner account is unavailable,
-the request carries a client-supplied `previous_response_id`, and that owner cannot return
-before the request's own budget expires, the proxy MUST retire the owner and answer with HTTP 404 and error code
-`bridge_previous_response_not_found`, rather than a retryable failure. The rejection MUST reach
-the client unmasked, MUST name a remedy the client can act on — resending the conversation or
-starting a new one — and MUST NOT be marked with the pre-submit provenance that would route the
-turn to the plain HTTP upstream. An owner whose reset horizon falls inside the budget MUST
-still be waited for, and a request whose anchor the proxy injected itself MUST continue to use
-the rebinding path instead.
+When an HTTP session bridge request carries a client-supplied anchor and its unavailable owner
+cannot return within the request budget, the proxy MUST retire the owner and return unmasked
+HTTP 404 with code `bridge_previous_response_not_found`. The error MUST advise resending the
+conversation or starting a new one. It MUST NOT enter pre-submit replay. Recoverable owners
+MUST still be waited for. Proxy-injected anchors MUST continue to use the rebinding path.
 
 #### Scenario: Client anchor on a durably unavailable owner
 
@@ -27,6 +23,12 @@ the rebinding path instead.
 - **WHEN** the client resends the same thread without an anchor
 - **THEN** the request is served on a healthy account
 
+#### Scenario: The client retries the retired anchor
+
+- **GIVEN** the durable lookup marks the client's continuity owner as retired
+- **WHEN** the client retries with its anchor and no different owner or file requirement applies
+- **THEN** the response is HTTP 404 with code `bridge_previous_response_not_found`
+
 #### Scenario: Owner returning inside the budget
 
 - **WHEN** the unavailable owner carries a reset horizon before the request's deadline
@@ -39,12 +41,10 @@ the rebinding path instead.
 
 ### Requirement: A retirement race answers terminally for every racer
 
-Retiring a continuity owner MUST report whether that owner is retired once the call returns, not
-whether this particular caller performed the write. When duplicate requests race, the one whose
-compare-and-set matches nothing because another already retired the same owner MUST receive the
-same terminal answer, not the retryable owner-unavailable failure it replaced. An owner that was
-deliberately kept — recovered, or returning inside the deadline — MUST still report as not
-retired, and a session that no longer exists MUST NOT report as retired.
+A continuity owner retirement call MUST report the owner's current retirement state, including
+when another caller already retired the same owner. Duplicate client requests in that race
+MUST receive the same terminal rejection. The call MUST report false if the owner recovered,
+can return within the request budget, or the session was removed.
 
 #### Scenario: The loser of the race
 

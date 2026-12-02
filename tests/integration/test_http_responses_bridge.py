@@ -8961,6 +8961,24 @@ async def test_v1_responses_http_bridge_reports_a_client_anchor_on_a_dead_owner_
     retired = [r.getMessage() for r in caplog.records if "dead_anchor_owner_retired" in r.getMessage()]
     assert len(retired) == 1
 
+    after_retirement = await asyncio.wait_for(
+        async_client.post(
+            "/backend-api/codex/responses",
+            headers=thread_headers,
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": "continue",
+                "prompt_cache_key": "http-bridge-dead-anchor",
+                "previous_response_id": first_anchor,
+            },
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+    assert after_retirement.status_code == 404, after_retirement.text
+    assert after_retirement.json()["error"]["code"] == "bridge_previous_response_not_found"
+    assert any("dead_anchor_owner_already_retired" in record.getMessage() for record in caplog.records)
+
     # The owner is retired, so the client's anchor-free retry binds elsewhere.
     third = await asyncio.wait_for(
         async_client.post(

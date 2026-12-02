@@ -80,7 +80,9 @@ endpoint using its configured credential. Native continuation and uploaded-file
 ownership still take precedence. A selected Responses source without the
 capability returns HTTP 400 `compaction_unsupported` before admission. Provider
 errors return directly without switching models or falling back to subscription
-accounts. Terminal `compaction_trigger` behavior is unchanged. Owning spec:
+accounts. The source receives conversation history and the tool definitions
+allowed by the same model capabilities as regular Responses. Terminal
+`compaction_trigger` behavior is unchanged. Owning spec:
 [responses-api-compat](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/responses-api-compat).
 
 ---

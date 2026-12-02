@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 
 import pytest
@@ -126,7 +127,8 @@ async def test_compact_rejects_non_compact_source_response(async_client, route):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/v1/responses/compact", "/backend-api/codex/responses/compact"])
-async def test_compact_preserves_source_history_and_public_output_contract(async_client, route):
+@pytest.mark.parametrize("supports_search_tool", [False, True], ids=["search-unsupported", "search-supported"])
+async def test_compact_preserves_source_history_and_public_output_contract(async_client, route, supports_search_tool):
     received = []
     history = [
         {"type": "compaction", "id": "cmp_prior", "encrypted_content": "prior-source-state"},
@@ -145,6 +147,7 @@ async def test_compact_preserves_source_history_and_public_output_contract(async
         {"type": "web_search"},
     ]
     tool_choice = {"type": "web_search"}
+    include = ["web_search_call.action.sources", "reasoning.encrypted_content"]
     source_output = [
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Retained input"}]},
         {"type": "compaction", "id": "cmp_next", "encrypted_content": "next-source-state"},
@@ -162,7 +165,7 @@ async def test_compact_preserves_source_history_and_public_output_contract(async
             model="external-compact-model",
             base_url=base,
             supports_responses=True,
-            raw_metadata_json='{"supports_compaction": true}',
+            raw_metadata_json=json.dumps({"supports_compaction": True, "supports_search_tool": supports_search_tool}),
         )
         response = await async_client.post(
             route,
@@ -172,6 +175,7 @@ async def test_compact_preserves_source_history_and_public_output_contract(async
                 "input": history,
                 "tools": definitions,
                 "tool_choice": tool_choice,
+                "include": include,
                 "reasoning": {"effort": "ultra", "summary": "auto"},
                 "client_metadata": {"private": "client-telemetry"},
             },
@@ -179,8 +183,14 @@ async def test_compact_preserves_source_history_and_public_output_contract(async
 
     assert response.status_code == 200, response.text
     assert received[0]["input"] == history
-    assert received[0]["tools"] == definitions
-    assert received[0]["tool_choice"] == tool_choice
+    if supports_search_tool:
+        assert received[0]["tools"] == definitions
+        assert received[0]["tool_choice"] == tool_choice
+        assert received[0]["include"] == include
+    else:
+        assert received[0]["tools"] == definitions[:1]
+        assert "tool_choice" not in received[0]
+        assert received[0]["include"] == ["reasoning.encrypted_content"]
     assert received[0]["reasoning"] == {"effort": "max", "summary": "auto"}
     assert "client_metadata" not in received[0]
     assert "store" not in received[0]
@@ -393,7 +403,16 @@ async def test_compact_applies_source_request_overrides(async_client, route):
             model="external-override-model",
             base_url=base,
             supports_responses=True,
-            raw_metadata_json='{"supports_compaction":true,"source_request_overrides":{"options":{"num_ctx":32768}}}',
+            raw_metadata_json=json.dumps(
+                {
+                    "supports_compaction": True,
+                    "source_request_overrides": {
+                        "options": {"num_ctx": 32768},
+                        "tools": [{"type": "web_search"}],
+                        "tool_choice": {"type": "web_search"},
+                    },
+                }
+            ),
         )
         await _enable_api_key_auth(async_client)
         created = await async_client.post(
@@ -409,3 +428,5 @@ async def test_compact_applies_source_request_overrides(async_client, route):
 
     assert response.status_code == 200, response.text
     assert received[0]["options"] == {"num_ctx": 32768}
+    assert "tools" not in received[0]
+    assert "tool_choice" not in received[0]

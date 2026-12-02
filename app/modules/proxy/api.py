@@ -5223,9 +5223,10 @@ async def _source_responses_response(
                 )
             ):
                 normalize_source_reasoning_aliases(compact_source_payload)
-            _apply_source_response_request_overrides(
-                compact_source_payload, source_model_request_overrides(source, payload.model)
-            )
+            reasoning = compact_source_payload.get("reasoning")
+            if isinstance(reasoning, dict) and isinstance(effort := reasoning.get("effort"), str):
+                _set_source_wire_reasoning_effort(compact_source_payload, effort)
+            _apply_source_response_projection(compact_source_payload, source, payload.model)
         admission_budget = estimate_api_key_request_usage(payload, upstream_payload=compact_source_payload)
         reservation = await _enforce_request_limits(
             api_key,
@@ -5372,23 +5373,25 @@ def _shape_source_responses_payload(
         else payload._codex_lb_client_reasoning_effort
     )
     if source_reasoning_effort is not None and not preserve_materialized_provider_alias:
-        source_reasoning_effort = resolve_wire_reasoning_effort(source_reasoning_effort)
-        reasoning = source_payload.get("reasoning")
-        if isinstance(reasoning, dict):
-            source_payload["reasoning"] = {
-                **reasoning,
-                "effort": source_reasoning_effort,
-            }
-        else:
-            source_payload["reasoning"] = {"effort": source_reasoning_effort}
+        _set_source_wire_reasoning_effort(source_payload, source_reasoning_effort)
     strip_replayed_tool_call_namespaces_from_payload(source_payload)
     source_payload["stream"] = bool(payload.stream)
-    _apply_source_response_request_overrides(source_payload, source_model_request_overrides(source, payload.model))
+    _apply_source_response_projection(source_payload, source, payload.model)
+    return source_payload
+
+
+def _set_source_wire_reasoning_effort(source_payload: dict[str, JsonValue], effort: str) -> None:
+    reasoning = source_payload.get("reasoning")
+    fields = reasoning if isinstance(reasoning, dict) else {}
+    source_payload["reasoning"] = {**fields, "effort": resolve_wire_reasoning_effort(effort)}
+
+
+def _apply_source_response_projection(source_payload: dict[str, JsonValue], source: ModelSource, model: str) -> None:
+    _apply_source_response_request_overrides(source_payload, source_model_request_overrides(source, model))
     _drop_unsupported_source_response_tools(
         source_payload,
-        supported_tool_types=source_model_supported_tool_types(source, payload.model),
+        supported_tool_types=source_model_supported_tool_types(source, model),
     )
-    return source_payload
 
 
 async def _finish_non_stream_source_dispatch(

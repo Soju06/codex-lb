@@ -5028,12 +5028,18 @@ On `/v1/responses/compact` and `/backend-api/codex/responses/compact`, the proxy
 
 ### Requirement: External compact preserves source protocol and dispatch ownership
 
-Source compact MUST preserve history, opaque compaction state and tool definitions. It MUST apply API-key policy, telemetry filtering and configured source overrides before admission. Existing source authentication, bounded transport, settlement and cancellation MUST apply. Source failures MUST remain explicit without fallback. The SDK route MUST retain the source envelope and the Codex route MUST apply its compact output normalization.
+Source compact MUST preserve history and opaque state. Before admission it MUST apply API-key policy, strip telemetry, resolve wire reasoning effort, apply source overrides, then filter tools by the model's declared capabilities as for regular Responses. Admission MUST use the outgoing payload. Authentication, bounded transport, settlement and cancellation MUST apply. Errors MUST return without fallback. The SDK MUST retain the source envelope and the Codex route MUST normalize output.
 
 #### Scenario: Source compact history is retained
 - **WHEN** external compact input contains messages, completed tool pairs and opaque source compaction state
 - **THEN** the source receives that history without silent removal
 - **AND** source compaction content is returned unchanged within the applicable public envelope
+
+#### Scenario: Hosted tool definitions follow the selected model's capabilities
+- **WHEN** the compact payload after source overrides includes supported and unsupported hosted tools
+- **THEN** the source receives the supported definitions and function tools
+- **AND** the proxy omits unsupported definitions and their dependent choice and include entries as in regular source Responses
+- **AND** completed tool history and function call namespaces remain intact
 
 #### Scenario: Limited-key compact usage settles
 - **WHEN** a source compact response reports usage for a limited API key
@@ -6144,7 +6150,7 @@ client-disconnect and drain behavior MUST remain unchanged.
 
 ### Requirement: Replayed tool-call namespace metadata is local-only on upstream input
 
-For standard and compact Responses requests, the proxy MUST omit `namespace` from every replayed `input` item whose `type` is `function_call`, `custom_tool_call`, or `apply_patch_call` before forwarding the request upstream. The proxy MUST preserve all other fields on that item, MUST retain the original namespace metadata for local call-identity and replay-deduplication processing, and MUST NOT alter client-provided top-level tool entries as part of this normalization.
+For standard Responses and subscription-routed Compact requests, the proxy MUST omit `namespace` from every replayed `input` item whose `type` is `function_call`, `custom_tool_call`, or `apply_patch_call` before forwarding the request upstream. The proxy MUST preserve all other fields on that item, MUST retain the original namespace metadata for local call-identity and replay-deduplication processing, and MUST NOT alter client-provided top-level tool entries as part of this normalization.
 
 #### Scenario: Standard Responses replay omits tool-call namespaces upstream
 
@@ -6153,9 +6159,9 @@ For standard and compact Responses requests, the proxy MUST omit `namespace` fro
 - **AND** preserves their remaining call fields
 - **AND** the local request input retains the namespace metadata
 
-#### Scenario: Compact Responses replay omits tool-call namespace upstream
+#### Scenario: Subscription-routed Compact replay omits tool-call namespace upstream
 
-- **WHEN** `/v1/responses/compact` replays a recognized tool-call input item with a namespace
+- **WHEN** `/v1/responses/compact` replays a recognized tool-call input item with a namespace to a subscription account
 - **THEN** its upstream payload omits the input item's `namespace`
 - **AND** preserves the remaining tool-call fields
 

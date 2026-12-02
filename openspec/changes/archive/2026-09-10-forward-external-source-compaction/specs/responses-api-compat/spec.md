@@ -28,12 +28,18 @@ On `/v1/responses/compact` and `/backend-api/codex/responses/compact`, the proxy
 
 ### Requirement: External compact preserves source protocol and dispatch ownership
 
-External compact forwarding MUST retain the supplied history and opaque source compaction state without subscription-specific trimming or tool removal. It MUST apply API-key policy and source telemetry filtering, use the source's configured authentication and bounded transport, and retain the existing source admission, usage settlement and cancellation guarantees. Admission MUST estimate usage from the actual source-bound payload, including retained tool definitions. Source failures MUST remain explicit without subscription or model fallback. The SDK route MUST retain the source compact envelope; the Codex route MUST apply its existing compact output normalization.
+Source compact MUST preserve history and opaque state. Before admission it MUST apply API-key policy, strip telemetry, resolve wire reasoning effort, apply source overrides, then filter tools by the model's declared capabilities as for regular Responses. Admission MUST use the outgoing payload. Authentication, bounded transport, settlement and cancellation MUST apply. Errors MUST return without fallback. The SDK MUST retain the source envelope and the Codex route MUST normalize output.
 
 #### Scenario: Source compact history is retained
 - **WHEN** external compact input contains messages, completed tool pairs and opaque source compaction state
 - **THEN** the source receives that history without silent removal
 - **AND** source compaction content is returned unchanged within the applicable public envelope
+
+#### Scenario: Hosted tool definitions follow the selected model's capabilities
+- **WHEN** the compact payload after source overrides includes supported and unsupported hosted tools
+- **THEN** the source receives the supported definitions and function tools
+- **AND** the proxy omits unsupported definitions and their dependent choice and include entries as in regular source Responses
+- **AND** completed tool history and function call namespaces remain intact
 
 #### Scenario: Limited-key compact usage settles
 - **WHEN** a source compact response reports usage for a limited API key

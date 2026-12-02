@@ -4,14 +4,18 @@ import { HttpResponse, http } from "msw";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { useAuthStore } from "@/features/auth/hooks/use-auth";
-import {
-  CONSENT_DIALOG_DISMISSED_STORAGE_KEY as DISMISSED_STORAGE_KEY,
-  TelemetryConsentDialog,
-} from "@/features/settings/components/telemetry-consent-dialog";
+import { TelemetryConsentDialog } from "@/features/settings/components/telemetry-consent-dialog";
 import i18n from "@/i18n";
 import { createTelemetryConsent, createTelemetrySnapshotEnvelope } from "@/test/mocks/factories";
 import { server } from "@/test/mocks/server";
 import { renderWithProviders } from "@/test/utils";
+
+const INSTANCE_ID = "00000000-0000-4000-8000-000000000000";
+const OTHER_INSTANCE_ID = "00000000-0000-4000-8000-000000000001";
+
+function telemetryDismissalKey(instanceId: string): string {
+  return `codex-lb.telemetry-consent-dismissed.${instanceId}`;
+}
 
 function undecidedConsent() {
   return createTelemetryConsent({ state: "undecided", source: "default", active: true });
@@ -22,7 +26,9 @@ describe("TelemetryConsentDialog", () => {
     useAuthStore.setState({ canWrite: true });
     // Dismissal is remembered per browser, so every case starts from a browser
     // that has not been asked yet.
-    window.localStorage.removeItem(DISMISSED_STORAGE_KEY);
+    window.localStorage.removeItem(telemetryDismissalKey(INSTANCE_ID));
+    window.localStorage.removeItem(telemetryDismissalKey(OTHER_INSTANCE_ID));
+    window.localStorage.removeItem("codex-lb.telemetry-consent-dismissed");
   });
 
   it("summarizes without dumping the envelope, and reveals it on request", async () => {
@@ -38,11 +44,7 @@ describe("TelemetryConsentDialog", () => {
     // The wall of JSON is what made this dialog read as a data grab; it stays
     // exact but collapsed until the operator asks for it.
     expect(within(dialog).queryByText(/"schema_version": 1/)).not.toBeInTheDocument();
-    // The opt-out notification paragraph belongs on the settings card, where
-    // the toggle that triggers it lives.
-    expect(
-      within(dialog).queryByText(i18n.t("settings.telemetry.optOutNotice")),
-    ).not.toBeInTheDocument();
+    expect(within(dialog).getByText(/opt-out notice with this installation/)).toBeVisible();
 
     await user.click(within(dialog).getByRole("button", { name: "View what is sent" }));
 
@@ -134,17 +136,27 @@ describe("TelemetryConsentDialog", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     // Dismissal is not a decision: consent stays undecided on the backend.
     expect(putCalled).toBe(false);
-    expect(window.localStorage.getItem(DISMISSED_STORAGE_KEY)).toBe("1");
+    expect(window.localStorage.getItem(telemetryDismissalKey(INSTANCE_ID))).toBe("1");
 
     unmount();
     const { queryClient } = renderWithProviders(<TelemetryConsentDialog />);
 
-    // Re-entering the dashboard must not ask again, and must not pay for the
-    // snapshot aggregation to find that out.
+    // Re-entering the same installation does not ask again.
     await waitFor(() =>
-      expect(queryClient.getQueryState(["settings", "telemetry"])?.fetchStatus).toBe("idle"),
+      expect(queryClient.getQueryState(["settings", "telemetry"])?.status).toBe("success"),
     );
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("asks again when the browser previously dismissed another installation", async () => {
+    window.localStorage.setItem(telemetryDismissalKey(OTHER_INSTANCE_ID), "1");
+    // The original browser-wide marker must also be ignored.
+    window.localStorage.setItem("codex-lb.telemetry-consent-dismissed", "1");
+    server.use(http.get("/api/settings/telemetry", () => HttpResponse.json(undecidedConsent())));
+
+    renderWithProviders(<TelemetryConsentDialog />);
+
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
   });
 
   it("stays hidden once a decision has been persisted", async () => {

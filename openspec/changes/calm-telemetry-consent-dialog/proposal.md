@@ -26,13 +26,12 @@ stop asking.
 ## What Changes
 
 - The dialog body becomes **one short paragraph** stating what is sent and what
-  is not. The separate `categories` and `optOutNotice` paragraphs leave the
-  dialog; the opt-out notice stays where it is actionable, on the settings card.
+  is not, including the one-time opt-out notice and its installation identifier.
 - The exact envelope stays in the dialog and stays exact, but **collapsed behind
   one disclosure control** instead of rendered as a wall. The decision actions
   are reachable without scrolling past it.
 - **Dismissing without deciding is remembered in the browser**, so the dialog is
-  shown once rather than on every dashboard entry. Consent state is untouched by
+  shown once per installation rather than on every dashboard entry. Consent state is untouched by
   a dismissal — it stays `undecided` and the backend behaves exactly as before.
 - Copy is rewritten to be short and flat across all three locales.
 

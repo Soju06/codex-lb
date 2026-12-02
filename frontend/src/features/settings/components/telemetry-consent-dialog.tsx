@@ -20,40 +20,34 @@ import { cn } from "@/lib/utils";
 // Same published page the backend startup notice points operators to
 // (TELEMETRY_FIELDS_DOCUMENTATION in app/modules/telemetry/scheduler.py).
 const TELEMETRY_DOCS_URL = "https://soju06.github.io/codex-lb/telemetry/";
-// Dismissing without deciding is remembered per browser so the dialog is asked
-// once rather than on every dashboard entry. It records only that the question
-// was shown; consent itself stays `undecided` and is owned by the backend.
-export const CONSENT_DIALOG_DISMISSED_STORAGE_KEY = "codex-lb.telemetry-consent-dismissed";
+// Store only which installation the browser has already asked about.
+function telemetryDismissalKey(instanceId: string): string {
+  return `codex-lb.telemetry-consent-dismissed.${instanceId}`;
+}
 
-function readDismissed(): boolean {
+function wasDismissed(instanceId: string): boolean {
   try {
-    return window.localStorage.getItem(CONSENT_DIALOG_DISMISSED_STORAGE_KEY) === "1";
+    return window.localStorage.getItem(telemetryDismissalKey(instanceId)) === "1";
   } catch {
-    // Private-mode or blocked storage: fall back to asking again rather than
-    // suppressing the dialog on a read failure.
     return false;
   }
 }
 
-function persistDismissed(): void {
+function persistDismissed(instanceId: string): void {
   try {
-    window.localStorage.setItem(CONSENT_DIALOG_DISMISSED_STORAGE_KEY, "1");
+    window.localStorage.setItem(telemetryDismissalKey(instanceId), "1");
   } catch {
-    // A browser that refuses the write keeps today's behaviour: the dialog may
-    // reappear. Nothing else depends on this key.
+    // A browser that refuses the write may ask again after a reload.
   }
 }
 
 export function TelemetryConsentDialog() {
   const { t } = useTranslation();
   const canWrite = useAuthStore((state) => state.canWrite);
-  const [dismissed, setDismissed] = useState(readDismissed);
+  const [dismissedInstance, setDismissedInstance] = useState<string | null>(null);
   const [payloadOpen, setPayloadOpen] = useState(false);
-  // Read-only guests can never act on the dialog, and a browser that already
-  // dismissed it will not show it again, so skip the preview aggregation
-  // request entirely in both cases instead of fetching and discarding it.
   const { telemetryConsentQuery, updateTelemetryConsentMutation } = useTelemetryConsent({
-    enabled: canWrite && !dismissed,
+    enabled: canWrite,
   });
 
   const consent = telemetryConsentQuery.data;
@@ -62,11 +56,12 @@ export function TelemetryConsentDialog() {
   const preview = consent?.preview ?? null;
   const open =
     canWrite &&
-    !dismissed &&
     consent !== undefined &&
     consent.state === "undecided" &&
     consent.source !== "env" &&
-    preview !== null;
+    preview !== null &&
+    preview.instance_id !== dismissedInstance &&
+    !wasDismissed(preview.instance_id);
 
   if (!open) {
     return null;
@@ -74,13 +69,13 @@ export function TelemetryConsentDialog() {
 
   const busy = updateTelemetryConsentMutation.isPending;
   const decide = (enabled: boolean) => {
-    updateTelemetryConsentMutation.mutate({ enabled }, { onSuccess: () => setDismissed(true) });
+    updateTelemetryConsentMutation.mutate({ enabled }, { onSuccess: () => setDismissedInstance(preview.instance_id) });
   };
   // Dismissing without a decision (ESC, backdrop, close button) persists no
   // consent decision; it only records that this browser was asked.
   const dismiss = () => {
-    persistDismissed();
-    setDismissed(true);
+    persistDismissed(preview.instance_id);
+    setDismissedInstance(preview.instance_id);
   };
 
   return (

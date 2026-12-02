@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from app.core.clients.native_egress import NativeWebSocketOpenTimeout
 from app.core.clients.proxy import ProxyResponseError
 from app.core.clock import Clock, Scheduler
 from app.core.errors import openai_error
-from app.core.openai.dispatch_recovery import ChatPreDispatchRetry
+from app.core.openai.dispatch_recovery import ChatPreDispatchRetry, ChatZeroEventRetry
+from app.core.utils.shared_future import _await_task_deferring_cancellation
+from app.modules.proxy._service.http_bridge.zero_event_recovery import (
+    ZeroEventPendingSettlement,
+    ZeroEventRetryIdentity,
+    log_zero_event_decision,
+)
+
+if TYPE_CHECKING:
+    from app.modules.proxy._service.support import _HTTPBridgeSession, _WebSocketRequestState
 
 logger = logging.getLogger("app.modules.proxy.service")
 _CHAT_QUOTA_ACCOUNT_LIMIT = 64
@@ -24,6 +35,11 @@ class _ChatBridgeRecovery:
     unsent_owner: str | None = None
     retry: ChatPreDispatchRetry | None = None
     fresh_tool_replay: bool = False
+    zero_event_retry: ChatZeroEventRetry | None = None
+    zero_event_reconnects: int = 0
+    zero_event_dispatched: bool = False
+    zero_event_pending: _ChatZeroEventReplacement | None = None
+    business_output_yielded: bool = False
 
     def check_deadline(self, clock: Clock, *, request_id: str) -> None:
         if clock.monotonic() >= self.deadline:
@@ -75,6 +91,45 @@ class _ChatBridgeRecovery:
             return
         logger.info("chat_bridge_recovery_stop request_id=%s reason=%s", request_id, reason)
         raise ProxyResponseError(503, openai_error(reason, "Chat account recovery stopped before pool exhaustion"))
+
+
+@dataclass(slots=True)
+class _ChatZeroEventReplacement:
+    original: _WebSocketRequestState
+    session: _HTTPBridgeSession
+    settlement: ZeroEventPendingSettlement
+    reader: asyncio.Task[None] | None = None
+
+    @property
+    def identity(self) -> ZeroEventRetryIdentity | None:
+        return self.original.zero_event_identity
+
+    async def settle_failure(self, *, scheduler: Scheduler, reason: str) -> None:
+        self.original.zero_event_pending_settlement = False
+        log_zero_event_decision(
+            request_id=self.original.request_id,
+            attempt=1,
+            evidence=self.settlement.evidence,
+            outcome=reason if reason in {"cancelled", "deadline"} else "ineligible",
+            stop_reason=reason,
+        )
+
+        async def settle() -> bool:
+            return await self.settlement.settle_failure()
+
+        task = scheduler.create_task(settle())
+        _, cancellation = await _await_task_deferring_cancellation(task)
+        if cancellation is not None:
+            raise cancellation
+
+
+class _ChatZeroEventHandoff(Exception):
+    """Unwind the original event iterator without publishing an intermediate failure."""
+
+
+class _ChatZeroEventIdentityMismatch(ProxyResponseError):
+    def __init__(self) -> None:
+        super().__init__(502, openai_error("stream_incomplete", "Zero-event replacement identity changed"))
 
 
 @dataclass(frozen=True, slots=True)

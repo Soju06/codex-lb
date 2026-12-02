@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -88,11 +89,16 @@ from app.modules.proxy._service.compact import (
     _sticky_key_from_compact_payload as _sticky_key_from_compact_payload,
 )
 from app.modules.proxy._service.http_bridge import helpers as _http_bridge_helpers
+from app.modules.proxy._service.http_bridge import zero_event_recovery
 from app.modules.proxy._service.http_bridge.accepted_replay import (
     _claim_websocket_replay_create_gate,
     _http_bridge_accepted_replay_may_exclude_account,
 )
-from app.modules.proxy._service.http_bridge.chat_recovery import _HTTPBridgeExpiredBeforeDispatch
+from app.modules.proxy._service.http_bridge.chat_recovery import (
+    _ChatZeroEventIdentityMismatch,
+    _ChatZeroEventReplacement,
+    _HTTPBridgeExpiredBeforeDispatch,
+)
 from app.modules.proxy._service.http_bridge.disconnect_diagnostics import (
     _current_disconnect_replay_trace,
     _disconnect_attempt_key,
@@ -500,9 +506,12 @@ async def _send_http_bridge_request_text_with_archive_id(
     *,
     on_send_started: Callable[[], None] | None = None,
     clock: Clock = REAL_CLOCK,
+    zero_event_replacement: _ChatZeroEventReplacement | None = None,
+    on_zero_event_dispatch: Callable[[], None] | None = None,
 ) -> None:
     text_data = _text_with_operation_id(text_data, request_state.operation_id)
-    text_data = _text_with_thread_cache_identity(text_data, _bridge_thread_cache_identity(session))
+    cache_identity = _bridge_thread_cache_identity(session)
+    text_data = _text_with_thread_cache_identity(text_data, cache_identity)
     # Operation metadata is added after the initial payload sizing pass. Check
     # the exact frame that will cross the websocket so the metadata cannot
     # push an otherwise-valid response.create over the upstream limit.
@@ -518,6 +527,36 @@ async def _send_http_bridge_request_text_with_archive_id(
         and clock.monotonic() >= request_state.bridge_request_deadline
     ):
         raise ProxyResponseError(504, openai_error("upstream_request_timeout", "Chat bridge request timed out"))
+    if request_state.zero_event_retry_allowed or zero_event_replacement is not None:
+        frame = json.loads(text_data)
+        request_state.zero_event_identity = zero_event_recovery.ZeroEventRetryIdentity(
+            account_id=session.account.id,
+            lite_frame_digest=(
+                hashlib.sha256(text_data.encode("utf-8")).hexdigest()
+                if request_state.chat_lite_bridge_selected
+                else None
+            ),
+            cache_identity=json.dumps(
+                [
+                    cache_identity.mode if cache_identity else THREAD_CACHE_IDENTITY_MODE_SHARED,
+                    frame.get("prompt_cache_key"),
+                ],
+                separators=(",", ":"),
+            ),
+        )
+    if zero_event_replacement is not None:
+        if (
+            request_state.operation_id is not None
+            or request_state.previous_response_id is not None
+            or request_state.payload_conversation_bound
+            or request_state.hard_continuity_anchor
+            or not zero_event_recovery.zero_event_identity_matches(
+                zero_event_replacement.identity, request_state.zero_event_identity
+            )
+        ):
+            raise _ChatZeroEventIdentityMismatch()
+        assert on_zero_event_dispatch is not None
+        on_zero_event_dispatch()
     if on_send_started is not None:
         on_send_started()
     token = set_request_id(request_state.archive_request_id)
@@ -1107,6 +1146,8 @@ class _HTTPBridgeRequestSubmitMixin:
         text_data: str,
         queue_limit: int,
         recovery_turn_state: str | None = None,
+        zero_event_replacement: _ChatZeroEventReplacement | None = None,
+        on_zero_event_dispatch: Callable[[], None] | None = None,
     ) -> None:
         request_scope_id = ensure_request_scope_id()
         owned_unanchored_handoff = session.unanchored_reservation_id == request_scope_id
@@ -1135,6 +1176,8 @@ class _HTTPBridgeRequestSubmitMixin:
                 owned_unanchored_handoff=owned_unanchored_handoff,
                 release_submit=release_submit,
                 recovery_turn_state=recovery_turn_state,
+                zero_event_replacement=zero_event_replacement,
+                on_zero_event_dispatch=on_zero_event_dispatch,
             )
         finally:
             release_submit()
@@ -1195,8 +1238,22 @@ class _HTTPBridgeRequestSubmitMixin:
         owned_unanchored_handoff: bool,
         release_submit: Callable[[], None] | None = None,
         recovery_turn_state: str | None = None,
+        zero_event_replacement: _ChatZeroEventReplacement | None = None,
+        on_zero_event_dispatch: Callable[[], None] | None = None,
     ) -> None:
         clock = clock_for(self)
+        if zero_event_replacement is not None and (
+            zero_event_replacement.identity is None
+            or session.account.id != zero_event_replacement.identity.account_id
+            or session.codex_session
+            or request_state.previous_response_id is not None
+            or request_state.hard_continuity_anchor
+            or request_state.payload_conversation_bound
+            or request_state.operation_id is not None
+            or request_state.operation_rebind_required
+            or request_state.recovery_attempt_fingerprint is not None
+        ):
+            raise _ChatZeroEventIdentityMismatch()
         # Own admission from submit entry, not from the dispatch registration:
         # a concurrent cooldown-suppressed sibling retires a session no turn
         # owns, and between the retry-circuit gate and that registration this
@@ -2357,8 +2414,10 @@ class _HTTPBridgeRequestSubmitMixin:
                             text_data,
                             on_send_started=mark_upstream_send_started,
                             clock=clock,
+                            zero_event_replacement=zero_event_replacement,
+                            on_zero_event_dispatch=on_zero_event_dispatch,
                         )
-                    except _HTTPBridgeExpiredBeforeDispatch:
+                    except (_HTTPBridgeExpiredBeforeDispatch, _ChatZeroEventIdentityMismatch):
                         raise
                     except BaseException as exc:
                         request_state.recovery_attempt_dispatched = upstream_send_started
@@ -2461,6 +2520,14 @@ class _HTTPBridgeRequestSubmitMixin:
             )
             try:
                 await _await_task_deferring_cancellation(cleanup_task)
+                if zero_event_replacement is not None and upstream_send_started:
+                    # The replacement took the reservation immediately before
+                    # send. A cancelled send is removed by submit cleanup, not
+                    # by the reader or the downstream detach path.
+                    release_task = scheduler_for(self).create_task(
+                        self._release_websocket_request_state_reservation(request_state)
+                    )
+                    await _await_task_deferring_cancellation(release_task)
             except Exception:
                 logger.warning("Failed to clean up cancelled HTTP bridge submit", exc_info=True)
             if session.upstream_control.retire_after_drain and not session.upstream_close_attempted:

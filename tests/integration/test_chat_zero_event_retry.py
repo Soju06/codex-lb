@@ -3,12 +3,16 @@ import time
 from collections import deque
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import cast
 
 import anyio
 import pytest
 from sqlalchemy import select
+from websockets.asyncio.client import ClientConnection
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosedError
 
-from app.core.clients.proxy_websocket import UpstreamWebSocketMessage
+from app.core.clients.proxy_websocket import UpstreamWebSocketMessage, WebsocketsUpstreamWebSocket
 from app.core.openai.requests import ResponsesRequest
 from app.core.utils.sse import parse_sse_data_json
 from app.db.models import Account, ApiKeyUsageReservation, RequestLog
@@ -16,6 +20,7 @@ from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import ApiKeysService
+from app.modules.proxy import api as proxy_api
 from app.modules.proxy import service as proxy_module
 from app.modules.proxy._service.http_bridge import upstream_events
 from app.modules.proxy._service.http_bridge.request_submit import _send_http_bridge_request_text_with_archive_id
@@ -30,7 +35,9 @@ from app.modules.proxy._service.support import (
     _WebSocketRequestState,
     _WebSocketUpstreamControl,
 )
-from tests.integration.test_chat_lite_bridge import _chat_sse_objects, _install_bridge, _post_chat
+from tests.integration.test_chat_bridge_request_recovery import _chat_key, _reservation_statuses
+from tests.integration.test_chat_lite_bridge import _assert_frame, _chat_sse_objects, _install_bridge, _post_chat
+from tests.integration.test_chat_pre_dispatch_retry import _loopback_transport, _LoopbackPeer
 from tests.integration.test_http_responses_bridge import (
     _cleanup_http_bridge_sessions,  # noqa: F401
     _FailingSendThenCloseUpstreamWebSocket,
@@ -244,6 +251,7 @@ async def test_zero_event_handoff_precedes_logical_settlement(async_client, app_
         first.response_create_attempt_count = 0
         first.response_create_attempt = None
         send_session = SimpleNamespace(
+            account=account,
             upstream=_FailingSendThenCloseUpstreamWebSocket(),
             upstream_control=_WebSocketUpstreamControl(),
             upstream_reader_wakeup=asyncio.Event(),
@@ -393,3 +401,170 @@ async def test_zero_event_handoff_precedes_logical_settlement(async_client, app_
         "row_success",
     ]
     assert queue.empty()
+
+
+_ZERO_EVENT_HEADER = {"X-Codex-LB-Zero-Event-Retry": "v=1; retries=1; initial-backoff-ms=0"}
+
+
+@pytest.fixture
+def committed_chat_stream(monkeypatch):
+    monkeypatch.setattr(proxy_api, "_CHAT_COMPLETIONS_STARTUP_ERROR_PROBE_SECONDS", 0.001)
+    # Keep the first upstream result behind the startup probe so failure must
+    # be delivered through the committed Chat stream rather than HTTP startup.
+    return 0.04
+
+
+class _NoCloseAfterSendConnection:
+    def __init__(self, close_delay: float) -> None:
+        self.sent_text: list[str] = []
+        self.sent = asyncio.Event()
+        self.closed = False
+        self.close_delay = close_delay
+
+    async def send(self, text: str) -> None:
+        self.sent_text.append(text)
+        self.sent.set()
+
+    async def recv(self) -> str:
+        await self.sent.wait()
+        await asyncio.sleep(self.close_delay)
+        raise ConnectionClosedError(None, None)
+
+    async def close(self, **kwargs) -> None:
+        self.closed = True
+
+    def upstream_socket(self) -> WebsocketsUpstreamWebSocket:
+        return WebsocketsUpstreamWebSocket(cast(ClientConnection, self))
+
+
+@pytest.mark.parametrize("replacement_succeeds", [True, False])
+async def test_lite_no_close_frame_retries_once(
+    async_client, app_instance, monkeypatch, replacement_succeeds, committed_chat_stream
+):
+    await _install_bridge(async_client, monkeypatch, [])
+    key_id, key_headers = await _chat_key(async_client)
+    peer = _LoopbackPeer(stall_handshakes=0)
+    tracked_frames = []
+    account_headers = []
+
+    async def record_handshake(ws, request):
+        assert "x-codex-lb-zero-event-retry" not in request.headers
+        account_headers.append(request.headers["chatgpt-account-id"])
+        return await peer.process_request(ws, request)
+
+    async def respond(ws):
+        frame = await ws.recv()
+        tracked_frames.append(frame)
+        if len(tracked_frames) == 1 or not replacement_succeeds:
+            await asyncio.sleep(committed_chat_stream)
+            # Abruptly end the real TCP connection without a close frame or
+            # any application event. The production connector decodes it.
+            ws.transport.abort()
+        else:
+
+            async def messages():
+                yield frame
+
+            class Replacement:
+                def __aiter__(self):
+                    return messages()
+
+                async def send(self, message):
+                    await ws.send(message)
+
+            await peer.respond(Replacement())
+            await ws.wait_closed()
+
+    async with serve(respond, "127.0.0.1", 0, process_request=record_handshake) as server:
+        _loopback_transport(monkeypatch, server.sockets[0].getsockname()[1])
+        response = await _post_chat(
+            async_client, "preserve-serial", stream=True, headers={**key_headers, **_ZERO_EVENT_HEADER}
+        )
+    assert len(account_headers) == 2 and account_headers[0] == account_headers[1]
+    original_frame, replacement_frame = tracked_frames
+    _assert_frame(original_frame, expect_lite=True)
+    assert replacement_frame == original_frame
+    assert response.status_code == 200, response.text
+    events = _chat_sse_objects(response)
+    if replacement_succeeds:
+        assert any(
+            choice.get("delta", {}).get("content") == "OK" for event in events for choice in event.get("choices", ())
+        ), response.text
+        assert not any("error" in event for event in events)
+        assert response.text.count("data: [DONE]") == 1
+    else:
+        assert events[-1]["error"]["code"] == "stream_incomplete"
+    assert await get_proxy_service_for_app(app_instance).drain_persistence_tasks(5)
+    assert await _reservation_statuses(key_id) == ["finalized" if replacement_succeeds else "released"]
+    async with SessionLocal() as session:
+        assert (await session.scalars(select(RequestLog.status).where(RequestLog.api_key_id == key_id))).all() == [
+            "success" if replacement_succeeds else "error"
+        ]
+
+
+async def test_identity_mismatch_fails_closed(async_client, app_instance, monkeypatch, committed_chat_stream):
+    from app.modules.proxy._service.http_bridge import zero_event_recovery
+
+    first = _NoCloseAfterSendConnection(committed_chat_stream)
+    replacement = _FakeBridgeUpstreamWebSocket()
+    await _install_bridge(async_client, monkeypatch, [first.upstream_socket(), replacement])
+    checks = []
+
+    def reject_identity(original, candidate):
+        checks.append((original, candidate))
+        return False
+
+    monkeypatch.setattr(zero_event_recovery, "zero_event_identity_matches", reject_identity)
+    response = await _post_chat(async_client, "preserve-serial", stream=True, headers=_ZERO_EVENT_HEADER)
+    assert checks and checks[-1][0] is not None
+    assert len(first.sent_text) == 1 and not replacement.sent_text
+    assert response.status_code == 200, response.text
+    assert _chat_sse_objects(response)[-1]["error"]["code"] == "stream_incomplete"
+    assert await get_proxy_service_for_app(app_instance).drain_persistence_tasks(5)
+    async with SessionLocal() as session:
+        assert (await session.scalars(select(RequestLog.status))).all() == ["error"]
+
+
+@pytest.mark.parametrize("stop", ["deadline", "cancelled"])
+async def test_zero_event_cleans_up_when_replacement_stops(
+    async_client, app_instance, monkeypatch, committed_chat_stream, stop
+):
+    from app.modules.proxy._service.http_bridge import streaming
+
+    first = _NoCloseAfterSendConnection(committed_chat_stream)
+    connects = await _install_bridge(async_client, monkeypatch, [first.upstream_socket()])
+    key_id, key_headers = await _chat_key(async_client)
+    headers = {**key_headers, **_ZERO_EVENT_HEADER}
+    if stop == "deadline":
+        monkeypatch.setattr(streaming, "_http_bridge_request_budget_seconds", lambda _: 5)
+        headers["X-Codex-LB-Zero-Event-Retry"] = "v=1; retries=1; initial-backoff-ms=10000"
+        response = await _post_chat(async_client, "preserve-serial", stream=True, headers=headers)
+        assert response.status_code == 200, response.text
+        assert _chat_sse_objects(response)[-1]["error"]["code"] == "stream_incomplete"
+    else:
+        backoff_started = asyncio.Event()
+        service = get_proxy_service_for_app(app_instance)
+        from app.core.openai.dispatch_recovery import ChatZeroEventRetry
+
+        def backoff(self, index):
+            assert first.closed
+            backoff_started.set()
+            return 2.0
+
+        monkeypatch.setattr(ChatZeroEventRetry, "delay", backoff)
+        request = asyncio.create_task(_post_chat(async_client, "preserve-serial", stream=True, headers=headers))
+        try:
+            await asyncio.wait_for(backoff_started.wait(), timeout=5)
+        finally:
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        assert await service.drain_persistence_tasks(5)
+
+    assert len(connects) == len(first.sent_text) == 1
+    assert await get_proxy_service_for_app(app_instance).drain_persistence_tasks(5)
+    assert await _reservation_statuses(key_id) == ["released"]
+    async with SessionLocal() as session:
+        assert (await session.scalars(select(RequestLog.status).where(RequestLog.api_key_id == key_id))).all() == [
+            "error"
+        ]

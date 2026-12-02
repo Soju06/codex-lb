@@ -37,6 +37,7 @@ from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler, clock_f
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.errors import (
     SYNTHETIC_TRANSPORT_FAILURE_CODES,
+    ResponseFailedEvent,
     openai_error,
     synthetic_transport_failure_event,
 )
@@ -144,22 +145,16 @@ def _response_failed_event_from_upstream_error(
     error: UpstreamError,
     *,
     response_id: str | None,
-) -> Any:
+) -> ResponseFailedEvent:
     """Build a terminal event without dropping the upstream reset timestamp."""
     message = str(error.get("message") or "Upstream error")
+    event = response_failed_event(code, message, response_id=response_id)
     resets_at = error.get("resets_at")
-    if (
-        isinstance(resets_at, bool)
-        or not isinstance(resets_at, int | float)
-        or (isinstance(resets_at, float) and not math.isfinite(resets_at))
+    if (isinstance(resets_at, int) and not isinstance(resets_at, bool)) or (
+        isinstance(resets_at, float) and math.isfinite(resets_at)
     ):
-        resets_at = None
-    return response_failed_event(
-        code,
-        message,
-        response_id=response_id,
-        resets_at=resets_at,
-    )
+        event["response"]["error"]["resets_at"] = resets_at
+    return event
 
 
 def _resolve_http_downstream_transport(policy: str, *, payload: ResponsesRequest, headers: Mapping[str, str]) -> str:

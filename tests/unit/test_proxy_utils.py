@@ -15725,10 +15725,11 @@ async def test_stream_responses_preserves_usage_limit_reset_hint(monkeypatch):
     assert request_logs.calls[0]["error_code"] == "usage_limit_reached"
 
 
-def test_response_failed_event_from_upstream_error_preserves_reset_metadata():
+@pytest.mark.parametrize("resets_at", [1_700_003_600, 1_700_003_600.5])
+def test_response_failed_event_from_upstream_error_preserves_reset_metadata(resets_at):
     event = streaming_retry_module._response_failed_event_from_upstream_error(
         "rate_limit_exceeded",
-        {"message": "quota exhausted", "resets_at": 1_700_003_600, "resets_in_seconds": 3600},
+        {"message": "quota exhausted", "resets_at": resets_at, "resets_in_seconds": 3600},
         response_id="resp-rate-limit",
     )
 
@@ -15736,7 +15737,7 @@ def test_response_failed_event_from_upstream_error_preserves_reset_metadata():
         "message": "quota exhausted",
         "type": "server_error",
         "code": "rate_limit_exceeded",
-        "resets_at": 1_700_003_600,
+        "resets_at": resets_at,
     }
 
 
@@ -15802,7 +15803,7 @@ async def test_stream_post_refresh_transient_terminal_preserves_reset_metadata(m
                 UpstreamError,
                 {
                     "message": "The usage limit has been reached",
-                    "resets_at": 1_700_003_600,
+                    "resets_at": 1_700_003_600.5,
                     "resets_in_seconds": 3600,
                 },
             ),
@@ -15833,7 +15834,7 @@ async def test_stream_post_refresh_transient_terminal_preserves_reset_metadata(m
     terminal = json.loads(chunks[-1].split("data: ", 1)[1])
     assert terminal["type"] == "response.failed"
     assert terminal["response"]["error"]["code"] == "usage_limit_reached"
-    assert terminal["response"]["error"]["resets_at"] == 1_700_003_600
+    assert terminal["response"]["error"]["resets_at"] == 1_700_003_600.5
 
 
 @pytest.mark.asyncio

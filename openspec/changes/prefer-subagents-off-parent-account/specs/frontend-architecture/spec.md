@@ -12,4 +12,3 @@ The routing settings UI MUST expose the persisted subagent account preference as
 - **GIVEN** an installation has not configured the preference
 - **WHEN** routing settings load after upgrade
 - **THEN** the dashboard displays `Off`
-

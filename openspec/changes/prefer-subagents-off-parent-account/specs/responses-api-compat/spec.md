@@ -1,7 +1,12 @@
 ## ADDED Requirements
 
 ### Requirement: Parent-bound subagent preference requires positive continuity evidence
-The system MUST treat nonblank `x-openai-subagent` and `x-codex-parent-thread-id` metadata as child lineage only when an exact child thread identity is also available. `parent_bound_only` MUST activate only when durable routing state positively records that the exact parent thread used a nonblank `previous_response_id` with a resolved account owner. A shared process/session identifier, a parent-thread header by itself, or a soft parent locality mapping MUST NOT count as positive previous-response binding evidence. The durable evidence MUST contain only internal derived keys and account identity, not raw thread or response identifiers.
+Child lineage MUST contain an exact child identity and nonblank
+`x-openai-subagent` and `x-codex-parent-thread-id`. The `parent_bound_only` mode
+MUST require durable evidence of the exact parent's nonblank
+`previous_response_id` with a resolved owner. Shared process or session IDs,
+standalone parent headers, and soft parent mappings do not qualify. Durable
+evidence MUST contain derived keys and account identity only.
 
 #### Scenario: Shared session is insufficient
 - **GIVEN** a parent and child share a process session and the parent has only soft locality on account A
@@ -13,4 +18,3 @@ The system MUST treat nonblank `x-openai-subagent` and `x-codex-parent-thread-id
 - **WHEN** the route is selected
 - **THEN** the system records derived durable evidence that the exact parent thread is response-bound to account A
 - **AND** it does not persist the raw parent thread id or response id in that evidence
-

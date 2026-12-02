@@ -2186,11 +2186,11 @@ async def test_history_probe_commits_only_after_ownership_claim(claims_owner: bo
         },
         secondary={},
     )
-    key = "history-probe-first-call"
+    history_key = "history-probe-first-call"
 
     class StickyRepository(_StubStickySessionsRepository):
-        async def insert_if_absent(self, sticky_key: str, account_id: str, kind: StickySessionKind) -> str:
-            assert (sticky_key, account_id, kind) == (key, probing.id, StickySessionKind.CODEX_SESSION)
+        async def insert_if_absent(self, key: str, account_id: str, kind: StickySessionKind) -> str:
+            assert (key, account_id, kind) == (history_key, probing.id, StickySessionKind.CODEX_SESSION)
             runtime = balancer._runtime[account_id]
             assert runtime.last_selected_at == now_epoch
             assert runtime.health_version == 7
@@ -2205,7 +2205,7 @@ async def test_history_probe_commits_only_after_ownership_claim(claims_owner: bo
     )
 
     outcome = await balancer.select_account(
-        sticky_key=key,
+        sticky_key=history_key,
         sticky_kind=StickySessionKind.CODEX_SESSION,
         sticky_source="history_session",
         routing_strategy="usage_weighted",

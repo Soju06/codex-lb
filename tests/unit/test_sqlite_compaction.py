@@ -161,6 +161,15 @@ def test_compaction_accepts_file_backed_sqlite_uri(tmp_path: Path) -> None:
     assert plan.source == source
 
 
+def test_compaction_uses_engine_path_with_literal_hash(tmp_path: Path) -> None:
+    source = tmp_path / "store#archive.db"
+    _create_fragmented_database(source)
+
+    plan = compact.plan_sqlite_compaction(_database_url(source))
+
+    assert plan.source == source
+
+
 def test_compaction_rejects_symbolic_link_database_path(tmp_path: Path) -> None:
     source = tmp_path / "store.db"
     _create_fragmented_database(source)

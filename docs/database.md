@@ -66,6 +66,21 @@ The Docker Compose `postgres` profile uses the Postgres 18 image and mounts the 
 [`docker-compose.yml`](https://github.com/Soju06/codex-lb/blob/main/docker-compose.yml)
 (`docker-compose.prod.yml` only defines the `server` service, for external PostgreSQL).
 
+## PostgreSQL 19 Compose volume recovery
+
+If Compose detects `19/docker/PG_VERSION`, it stops before PostgreSQL 18 can open an older cluster or initialize an
+empty one. The presence of an `18/docker` cluster does not establish which cluster contains the latest writes.
+
+1. Stop all writers to the database and preserve a full backup of the named volume, including both cluster directories.
+2. Use a PostgreSQL 19 image on an isolated copy of the volume to inspect the 19 cluster and export any data you need.
+   Do not run the PostgreSQL 18 upgrade helper against this volume.
+3. Recover into a separate volume. If a verified PostgreSQL 18 backup contains all required data, restore it. If
+   PostgreSQL 19 has required writes, plan a logical export and restore into a fresh PostgreSQL 18 cluster and verify
+   schema, data and application compatibility before switching. PostgreSQL does not support an in-place major downgrade.
+4. Keep the original volume until you have verified the recovered database, including the expected accounts and API keys.
+
+*Spec: [deployment-installation](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/deployment-installation)*
+
 ## Upgrading Postgres 16 → 18
 
 Existing Postgres 16 compose volumes must be upgraded before the Postgres 18 container starts:

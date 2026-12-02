@@ -21,7 +21,7 @@ from app.db.sqlite_utils import (
     SqliteIntegrityCheckMode,
     check_sqlite_integrity,
     sqlite_connection,
-    sqlite_db_path_from_url,
+    sqlite_engine_db_path,
 )
 
 _INCREMENTAL_AUTO_VACUUM = 2
@@ -83,7 +83,7 @@ class _FileMetadata(Protocol):
 
 
 def _resolve_source(database_url: str) -> Path:
-    source = sqlite_db_path_from_url(database_url)
+    source = sqlite_engine_db_path(database_url)
     if source is None:
         raise RuntimeError("compaction requires a file-backed SQLite database URL")
     if source.is_symlink():
@@ -316,9 +316,7 @@ def _exchange_paths(first: Path, second: Path) -> None:
         raise OSError(error, os.strerror(error), str(first))
 
 
-def _install_replacement_preserving_identity(
-    temporary: Path, source: Path, expected_identity: tuple[int, int]
-) -> None:
+def _install_replacement_preserving_identity(temporary: Path, source: Path, expected_identity: tuple[int, int]) -> None:
     """Install temporary at source only if source still has expected_identity.
 
     Validation and replacement happen as one atomic exchange on Linux: the
@@ -352,8 +350,7 @@ def _install_replacement_preserving_identity(
                     _exchange_paths(temporary, source)
                 except OSError:
                     raise RuntimeError(
-                        "source path changed before compacted replacement and the current target "
-                        "could not be restored"
+                        "source path changed before compacted replacement and the current target could not be restored"
                     ) from None
                 raise RuntimeError("source path changed before compacted replacement")
             temporary.unlink()

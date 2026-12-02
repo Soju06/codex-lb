@@ -3264,11 +3264,13 @@ async def test_usage_updater_retry_keeps_account_active_on_bare_404(
 
 
 @pytest.mark.asyncio
-async def test_successful_401_retry_records_its_own_fetch_start(monkeypatch) -> None:
+@pytest.mark.parametrize("http_retries", [False, True])
+async def test_successful_401_retry_records_its_own_fetch_start(monkeypatch, http_retries) -> None:
     from app.core.clients.usage import UsageFetchError
 
     initial_start = datetime(2026, 11, 30, 12)
     retry_start = initial_start + timedelta(seconds=2)
+    request_started_at = retry_start + timedelta(seconds=1) if http_retries else None
     now = initial_start
     account = _make_account("acc_retry_timestamp", "workspace_retry_timestamp")
     usage_repo = StubUsageRepository(return_rows=True)
@@ -3281,7 +3283,9 @@ async def test_successful_401_retry_records_its_own_fetch_start(monkeypatch) -> 
         if first:
             first = False
             raise UsageFetchError(401, "Unauthorized")
-        return UsagePayload.model_validate({"rate_limit": {"primary_window": {"used_percent": 1}}})
+        return usage_client_module._usage_payload_or_raise(
+            {"rate_limit": {"primary_window": {"used_percent": 1}}}, 200, request_started_at=request_started_at
+        )
 
     async def refresh_token(*_args, **_kwargs):
         nonlocal now
@@ -3295,7 +3299,7 @@ async def test_successful_401_retry_records_its_own_fetch_start(monkeypatch) -> 
     monkeypatch.setattr(usage_updater_module, "fetch_usage", fetch)
     assert await updater.force_refresh(account)
     assert persist.await_args is not None
-    assert persist.await_args.kwargs["recorded_at"] == retry_start
+    assert persist.await_args.kwargs["recorded_at"] == (request_started_at or retry_start)
 
 
 @pytest.mark.asyncio

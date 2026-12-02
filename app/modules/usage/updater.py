@@ -676,6 +676,7 @@ class UsageUpdater:
 
         if payload is None:
             return AccountRefreshResult(usage_written=False, fetch_succeeded=False)
+        fetch_started_at = payload.request_started_at or fetch_started_at
 
         if await _payload_mismatches_account_slot(account, payload):
             logger.warning(

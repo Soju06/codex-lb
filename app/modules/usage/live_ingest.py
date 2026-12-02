@@ -70,7 +70,7 @@ def _enroll_owned_task(task: asyncio.Task[None]) -> None:
     task.add_done_callback(_record_owned_task_result)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _QueuedSnapshot:
     account_id: str | None
     chatgpt_account_id: str | None
@@ -108,6 +108,7 @@ class LiveUsageIngestor:
         write_min_interval_seconds: float,
     ) -> None:
         self._queue: asyncio.Queue[_QueuedSnapshot] = asyncio.Queue(maxsize=max(1, queue_size))
+        self._queue_tail: _QueuedSnapshot | None = None
         self._write_min_interval_seconds = write_min_interval_seconds
         self._last_write: dict[str, tuple[tuple[object, ...], float, datetime]] = {}
         self._consumer: asyncio.Task[None] | None = None
@@ -129,6 +130,18 @@ class LiveUsageIngestor:
         try:
             self._queue.put_nowait(item)
         except asyncio.QueueFull:
+            tail = self._queue_tail
+            # A full FIFO still contains its last enqueue. Keep the newest
+            # observation of identical tail samples without evicting another owner.
+            if (
+                self._write_min_interval_seconds > 0
+                and tail is not None
+                and tail.account_id == account_id
+                and tail.chatgpt_account_id == chatgpt_account_id
+                and tail.snapshot == snapshot
+            ):
+                tail.recorded_at = item.recorded_at
+                return
             try:
                 self._queue.get_nowait()
             except asyncio.QueueEmpty:
@@ -139,7 +152,8 @@ class LiveUsageIngestor:
             try:
                 self._queue.put_nowait(item)
             except asyncio.QueueFull:
-                pass
+                return
+        self._queue_tail = item
 
     def start(self) -> None:
         if self._consumer is None or self._consumer.done():

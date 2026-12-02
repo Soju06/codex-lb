@@ -13,9 +13,12 @@ A confirmed credit reset with fresh available quota SHALL restore eligibility in
 - **AND** genuinely newer live usage SHALL remain authoritative
 - **AND** a newer exhausted observation SHALL retain its timestamp even if it matches the last committed live sample
 - **AND** coalescing SHALL NOT suppress a newer observation using a fingerprint superseded by a committed snapshot
-#### Scenario: Successful usage retry after credential refresh
-- **WHEN** the first usage request is unauthorized and a later retry succeeds
-- **THEN** the stored observation timestamp SHALL be the start of the successful request, not the failed request
+#### Scenario: Duplicate live sample at queue capacity
+- **WHEN** a full queue receives an exact duplicate of its last pending sample for the same identity and coalescing is enabled
+- **THEN** the pending sample SHALL retain the newer observation time without evicting another sample
+#### Scenario: Successful usage retry
+- **WHEN** an attempt fails with a retryable transport or authentication error and a later attempt succeeds
+- **THEN** the stored observation timestamp SHALL be the start of the successful attempt
 #### Scenario: Ambiguous relative deadline
 - **WHEN** only a relative reset duration is supplied for the blocked window
 - **THEN** processing delay SHALL NOT be accepted as evidence that its absolute deadline moved

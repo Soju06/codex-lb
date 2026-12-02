@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -161,6 +162,25 @@ async def test_ingestor_queue_overflow_drops_oldest() -> None:
     assert [item.snapshot.primary.used_percent for item in remaining if item.snapshot.primary is not None] == [
         2.0,
         3.0,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_tail_does_not_evict_another_account_when_queue_is_full(monkeypatch) -> None:
+    ingestor = live_ingest.LiveUsageIngestor(queue_size=2, write_min_interval_seconds=60.0)
+    first = datetime(2026, 11, 30, 12)
+    latest = datetime(2026, 11, 30, 12, 0, 2)
+    times = iter([first, datetime(2026, 11, 30, 12, 0, 1), latest])
+    monkeypatch.setattr(live_ingest, "utcnow", lambda: next(times))
+    ingestor.publish(_snapshot(primary_used=1.0), account_id="acc-a")
+    repeated = _snapshot(primary_used=2.0)
+    ingestor.publish(repeated, account_id="acc-b", chatgpt_account_id="workspace-b")
+    ingestor.publish(repeated, account_id="acc-b", chatgpt_account_id="workspace-b")
+
+    queued = [ingestor._queue.get_nowait(), ingestor._queue.get_nowait()]
+    assert [(item.account_id, item.recorded_at) for item in queued] == [
+        ("acc-a", first),
+        ("acc-b", latest),
     ]
 
 

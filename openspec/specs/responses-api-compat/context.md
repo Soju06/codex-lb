@@ -329,6 +329,10 @@ For example, an unpinned upload whose account A cannot connect to its proxy can 
 
 Finalization may issue several upstream polls within one downstream call. A refused connection on its first poll can still use an eligible fallback account. After a poll has returned `retry` from A, however, a later refused connection must fail the operation on A: the pre-dispatch status of the later request does not undo the earlier poll's account-local progress. This applies even when no file owner pin was found; direct transport polling retains its existing behavior.
 
+## Ready transcript backlog
+
+The background spooler continues bounded passes while eligible events remain, giving each operation one batch per pass. For example, 320 events queued before the first pass at batch size 32 require ten writes, without nine extra flush-interval waits. This changes backlog scheduling; paced-event coalescing and terminal persistence retain their existing behavior. See the [backlog regression coverage](../../changes/archive/2026-09-10-drain-ready-http-bridge-spool/verification.md#regression-proof).
+
 ## Owner-bound native HTTP tool history
 
 The native tool resend requirement in [spec.md](spec.md) extends context verification on the same durable owner. For example, a completed assistant commentary followed by `function_call` and its matching `function_call_output` can accompany native timestamp metadata. When the persisted prefix fingerprint and complete response-bound call manifest match, a replacement HTTP bridge forwards the original history without reusing a dead response ID.

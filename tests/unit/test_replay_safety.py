@@ -737,19 +737,28 @@ def test_full_resend_suffix_accepts_outputs_for_pending_calls_in_stored_prefix()
         responses_input_suffix_matches_pending_tool_calls(
             [*stored_input, *suffix],
             stored_count=len(stored_input),
-            pending_tool_calls={"call_current": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[1])))},
+            pending_tool_calls={
+                "call_current": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[1])))
+            },
         )
         is True
     )
+
 
 def test_prefix_settlement_requires_exact_durable_call_identity() -> None:
     call: dict[str, JsonValue] = {"type": "function_call", "call_id": "c", "name": "lookup", "arguments": "{}"}
     output: JsonValue = {"type": "function_call_output", "call_id": "c", "output": "ok"}
     identity = cast(str, durable_tool_call_identity(call))
-    assert responses_input_suffix_matches_pending_tool_calls([call, output], stored_count=1, pending_tool_calls={"c": identity})
-    assert not responses_input_suffix_matches_pending_tool_calls([call, output], stored_count=1, pending_tool_calls={"c": "function_call"})
-    changed = {**call, "arguments": "{\"x\":1}"}
-    assert not responses_input_suffix_matches_pending_tool_calls([changed, output], stored_count=1, pending_tool_calls={"c": identity})
+    assert responses_input_suffix_matches_pending_tool_calls(
+        [call, output], stored_count=1, pending_tool_calls={"c": identity}
+    )
+    assert not responses_input_suffix_matches_pending_tool_calls(
+        [call, output], stored_count=1, pending_tool_calls={"c": "function_call"}
+    )
+    changed = {**call, "arguments": '{"x":1}'}
+    assert not responses_input_suffix_matches_pending_tool_calls(
+        [changed, output], stored_count=1, pending_tool_calls={"c": identity}
+    )
 
 
 def test_settled_historical_nondirect_call_does_not_block_retained_answer() -> None:
@@ -763,9 +772,15 @@ def test_settled_historical_nondirect_call_does_not_block_retained_answer() -> N
 
 
 def test_tool_role_normalization_preserves_id_evidence() -> None:
-    request = ResponsesRequest.model_validate({"model": "test", "instructions": "", "input": [
-        {"role": "tool", "tool_call_id": "c", "content": "ok", "id": "item"},
-    ]})
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "test",
+            "instructions": "",
+            "input": [
+                {"role": "tool", "tool_call_id": "c", "content": "ok", "id": "item"},
+            ],
+        }
+    )
     assert isinstance(request.input, list)
     assert request.input[0] == {"type": "function_call_output", "call_id": "c", "output": "ok", "id": "item"}
 
@@ -934,7 +949,9 @@ def test_full_resend_suffix_accepts_prefix_settling_output_status(status: str) -
         responses_input_suffix_matches_pending_tool_calls(
             [*stored_input, *suffix],
             stored_count=len(stored_input),
-            pending_tool_calls={"call_current": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[1])))},
+            pending_tool_calls={
+                "call_current": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[1])))
+            },
         )
         is True
     )
@@ -1113,16 +1130,22 @@ def test_full_resend_raw_suffix_guard_rejects_recorded_only_id_without_fresh_cal
     ]
     pending = {"call_recorded": "function_call"}
 
-    assert responses_input_suffix_has_response_owned_prefix_settling_output_ids(
-        [*stored_input, *recorded_only_suffix],
-        stored_count=len(stored_input),
-        pending_tool_calls=pending,
-    ) is True
-    assert responses_input_suffix_has_response_owned_prefix_settling_output_ids(
-        [*stored_input, *fresh_call_suffix],
-        stored_count=len(stored_input),
-        pending_tool_calls=pending,
-    ) is False
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *recorded_only_suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls=pending,
+        )
+        is True
+    )
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *fresh_call_suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls=pending,
+        )
+        is False
+    )
 
 
 def test_full_resend_raw_suffix_guard_fails_closed_on_pending_manifest_mismatch() -> None:
@@ -1222,19 +1245,25 @@ def test_full_resend_raw_suffix_guard_fails_closed_on_manifest_mismatch_with_fre
             "output": "result",
         },
     ]
-    assert responses_input_suffix_has_response_owned_prefix_settling_output_ids(
-        [*stored_input, *build_suffix(response_owned=False), *recorded_output],
-        stored_count=len(stored_input),
-        pending_tool_calls={"call_recorded": "function_call"},
-    ) is True
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *build_suffix(response_owned=False), *recorded_output],
+            stored_count=len(stored_input),
+            pending_tool_calls={"call_recorded": "function_call"},
+        )
+        is True
+    )
     recorded_output_without_id: list[JsonValue] = [
         {"type": "function_call_output", "call_id": "call_recorded", "output": "result"},
     ]
-    assert responses_input_suffix_has_response_owned_prefix_settling_output_ids(
-        [*stored_input, *build_suffix(response_owned=False), *recorded_output_without_id],
-        stored_count=len(stored_input),
-        pending_tool_calls={"call_recorded": "function_call"},
-    ) is False
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *build_suffix(response_owned=False), *recorded_output_without_id],
+            stored_count=len(stored_input),
+            pending_tool_calls={"call_recorded": "function_call"},
+        )
+        is False
+    )
 
 
 def test_full_resend_tool_loop_manifest_tolerates_fresh_developer_interleave_after_historical_one() -> None:

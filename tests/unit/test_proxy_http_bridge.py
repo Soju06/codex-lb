@@ -17682,9 +17682,7 @@ async def test_stream_via_http_bridge_preserves_context_after_owner_unavailable(
             )
         ]
 
-    if not takeover_context_matches or (
-        raw_response_owned_output and takeover_account_id != durable_lookup.account_id
-    ):
+    if not takeover_context_matches or (raw_response_owned_output and takeover_account_id != durable_lookup.account_id):
         with pytest.raises(ProxyResponseError) as exc_info:
             await collect_chunks()
         assert exc_info.value is owner_unavailable
@@ -28828,14 +28826,17 @@ async def test_stream_via_http_bridge_raw_response_owned_rejection_blocks_owner_
             "instructions": "hi",
             "input": [
                 *historical_input,
-                ({"role": "tool", "tool_call_id": "call_old", "id": "fc_owner_output", "content": "old output"}
-                 if tool_role else {
-                    "type": "function_call_output",
-                    "id": "fc_owner_output",
-                    "call_id": "call_old",
-                    "output": "old output",
-                    "internal_chat_message_metadata_passthrough": owner_metadata,
-                }),
+                (
+                    {"role": "tool", "tool_call_id": "call_old", "id": "fc_owner_output", "content": "old output"}
+                    if tool_role
+                    else {
+                        "type": "function_call_output",
+                        "id": "fc_owner_output",
+                        "call_id": "call_old",
+                        "output": "old output",
+                        "internal_chat_message_metadata_passthrough": owner_metadata,
+                    }
+                ),
                 {
                     "role": "user",
                     "content": [{"type": "input_text", "text": "next question"}],

@@ -988,7 +988,11 @@ def _durable_pending_tool_call_manifest(
     output = response.get("output") if isinstance(response, dict) else None
     if isinstance(output, list):
         for item in output:
-            if isinstance(item, dict) and isinstance(item.get("call_id"), str) and item.get("call_id") in terminal_calls:
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("call_id"), str)
+                and item.get("call_id") in terminal_calls
+            ):
                 call_id = item.get("call_id")
                 if isinstance(call_id, str) and durable_tool_call_identity(item) != (
                     request_state.pending_tool_call_identities.get(call_id)

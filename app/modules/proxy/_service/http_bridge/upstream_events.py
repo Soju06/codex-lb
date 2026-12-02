@@ -2623,6 +2623,10 @@ class _HTTPBridgeUpstreamEventsMixin:
             scheduler = scheduler_for(self)
         if clock is None:
             clock = clock_for(self)
+        # SSE comments and blank frames carry no application event. Drop them
+        # before anonymous matching so they cannot mark a pending request.
+        if all(not line.strip() or line.startswith(":") for line in text.splitlines()):
+            return
         # One JSON document per websocket text frame: parse it directly instead
         # of framing it as SSE and running the line parser over it. The
         # data-only block is what unmatched events relay.

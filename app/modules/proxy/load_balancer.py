@@ -175,12 +175,16 @@ from app.modules.usage.additional_quota_keys import (
     normalize_additional_quota_key,
 )
 from app.modules.usage.mappers import usage_history_to_window_row
+from app.modules.usage.updater import UsageUpdater
 
 if TYPE_CHECKING:
     from app.modules.accounts.repository import AccountsRepository
     from app.modules.proxy.sticky_repository import StickyOwnerLookup, StickySessionsRepository
 
 logger = logging.getLogger(__name__)
+
+_WEEKLY_REFRESH_MAX_ACCOUNTS = 3
+_WEEKLY_REFRESH_WAIT_SECONDS = 0.75
 
 # Rows written by the same upstream fetch land within milliseconds of each
 # other; a sibling row only proves a *later* fetch (one that no longer
@@ -640,7 +644,10 @@ class LoadBalancer:
         # (the same one that produced ``concurrency_caps``), never re-read here.
         resilience = resolve_resilience_toggles(dashboard_settings)
 
+        weekly_refresh_attempted = False
+
         async def load_unresolved_selection_inputs() -> _SelectionInputs:
+            nonlocal weekly_refresh_attempted
             selection_inputs = await self._load_selection_inputs(
                 model=model,
                 service_tier=service_tier,
@@ -703,6 +710,30 @@ class LoadBalancer:
                     for account in selection_inputs.accounts
                 }
                 candidates = _weekly_first_candidates(selection_inputs.accounts, weekly_quota)
+                selection_scope = {
+                    account.id
+                    for account in selection_inputs.accounts
+                    if account.id not in excluded_ids
+                    and (required_account_id is None or account.id == required_account_id)
+                }
+                if not weekly_refresh_attempted and not any(account.id in selection_scope for account in candidates):
+                    unknown_ids = sorted(
+                        account.id
+                        for account in selection_inputs.accounts
+                        if account.id in selection_scope
+                        and account.status != AccountStatus.REAUTH_REQUIRED
+                        and weekly_quota[account.id].used is None
+                    )
+                    if unknown_ids:
+                        weekly_refresh_attempted = True
+                        await _refresh_missing_weekly_usage(unknown_ids[:_WEEKLY_REFRESH_MAX_ACCOUNTS])
+                        return await load_unresolved_selection_inputs()
+                if weekly_refresh_attempted:
+                    candidates = [
+                        account
+                        for account in candidates
+                        if (used := weekly_quota[account.id].used) is not None and used < 100
+                    ]
                 selection_inputs = replace(selection_inputs, accounts=candidates, weekly_quota=weekly_quota)
                 if not candidates:
                     return replace(
@@ -2606,6 +2637,21 @@ def _state_from_account(
     )
 
 
+async def _refresh_missing_weekly_usage(account_ids: list[str]) -> None:
+    async def refresh(account_id: str) -> None:
+        request = UsageUpdater.request_refresh(account_id, join_inflight=True)
+        if request is not None:
+            await request
+
+    try:
+        async with asyncio.timeout(_WEEKLY_REFRESH_WAIT_SECONDS):
+            await asyncio.gather(*(refresh(account_id) for account_id in account_ids))
+    except TimeoutError:
+        # The usage updater owns shared fetches. A timed-out selection may
+        # continue without their evidence while other waiters can still join.
+        pass
+
+
 def _weekly_quota(
     account: Account, primary: UsageHistory | None, secondary: UsageHistory | None, *, now_epoch: int
 ) -> _WeeklyQuota:
@@ -2613,7 +2659,14 @@ def _weekly_quota(
         account=account, primary_entry=primary, secondary_entry=secondary, now_epoch=now_epoch
     )
     entry = usage.effective_secondary_entry
-    weekly_used = usage.secondary_used if entry and usage_core.is_weekly_window_minutes(entry.window_minutes) else None
+    weekly_used = (
+        usage.secondary_used
+        if entry is not None
+        and usage_core.is_weekly_window_minutes(entry.window_minutes)
+        and (entry.reset_at is None or entry.reset_at > now_epoch)
+        and _usage_entry_is_recent_enough(entry.recorded_at, now=now_epoch)
+        else None
+    )
     has, unlimited, balance = _extract_credit_status(primary, secondary)
     primary_used = _health_tier_primary_used(plan_type=account.plan_type, primary_used=usage.primary_used)
     return _WeeklyQuota(

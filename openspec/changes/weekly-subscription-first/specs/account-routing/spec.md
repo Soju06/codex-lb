@@ -19,6 +19,13 @@ Weekly-first routing SHALL prioritize eligible accounts with the highest reporte
 - **WHEN** an eligible account has unknown weekly usage
 - **THEN** that uncertainty prevents fallback to purchased credits.
 
+#### Scenario: Refresh missing weekly evidence before declining
+
+- **WHEN** weekly-first selection finds no usable confirmed subscription and an otherwise scoped routing candidate has missing, expired, or stale weekly evidence
+- **THEN** the selector SHALL make one bounded round of coalesced account usage refreshes and rerun subscription selection with committed quota evidence
+- **AND** a timeout, refresh error, or missing weekly window SHALL leave that quota unknown
+- **AND** this recovery round SHALL NOT admit purchased fallback or bypass account scope, ownership, or retry exclusions
+
 #### Scenario: Retry excludes the funded account
 
 - **WHEN** eligible account A has used 100% of weekly quota and has purchased credits, account B has used 97%, and a retry excludes B

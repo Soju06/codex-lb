@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import timedelta, timezone
@@ -7,17 +8,21 @@ from datetime import timedelta, timezone
 import pytest
 
 from app.core.balancer import HEALTH_TIER_DRAINING
+from app.core.clients.usage import UsageFetchError
 from app.core.crypto import TokenEncryptor
+from app.core.usage.models import UsagePayload
 from app.core.utils.time import utcnow
 from app.db.models import Account, AccountStatus
 from app.db.session import SessionLocal
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
+from app.modules.proxy import load_balancer as load_balancer_module
 from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.proxy.load_balancer import LoadBalancer
 from app.modules.proxy.repo_bundle import ProxyRepositories
 from app.modules.proxy.sticky_repository import StickySessionsRepository
 from app.modules.request_logs.repository import RequestLogsRepository
+from app.modules.usage import updater as usage_updater_module
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
 
 pytestmark = pytest.mark.integration
@@ -803,6 +808,130 @@ async def test_weekly_first_subscription_pool(db_setup, used_a, used_b, balance_
         )
         assert (selected.account.id if selected.account else None) == target
     if used_a == 100 and used_b == 97:
-        for constraints in [{"exclude_account_ids": {"b"}}, {"required_account_id": "a"}]:
-            selected = await balancer.select_account(routing_strategy="weekly_first", **constraints)
-            assert selected.account is None
+        excluded = await balancer.select_account(routing_strategy="weekly_first", exclude_account_ids={"b"})
+        required = await balancer.select_account(routing_strategy="weekly_first", required_account_id="a")
+        assert excluded.account is None
+        assert required.account is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usage_refresh_request_path
+@pytest.mark.parametrize(
+    "outcome", ["available", "exhausted", "missing", "error", "timeout", "stale", "expired", "scoped", "bounded"]
+)
+async def test_weekly_first_refreshes_missing_evidence_without_paid_spillover(db_setup, monkeypatch, outcome):
+    now = utcnow()
+    expires = int(now.replace(tzinfo=timezone.utc).timestamp()) + 3600
+    fetches: list[str] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+    joined = asyncio.Event()
+    usage_updater_module._clear_usage_refresh_state()
+    encryptor = TokenEncryptor()
+    token = encryptor.encrypt("test-token")
+
+    async with _repo_factory() as repos:
+        account_ids = ["funded", "unknown"]
+        if outcome == "bounded":
+            account_ids.extend(["unknown-b", "unknown-c", "unknown-d"])
+        for account_id in account_ids:
+            await repos.accounts.upsert(
+                Account(
+                    id=account_id,
+                    chatgpt_account_id=account_id,
+                    email=f"{account_id}@example.com",
+                    plan_type="prolite",
+                    access_token_encrypted=token,
+                    refresh_token_encrypted=token,
+                    id_token_encrypted=token,
+                    last_refresh=now,
+                    status=AccountStatus.ACTIVE,
+                )
+            )
+        await repos.usage.add_entry(
+            "funded", 100, window="primary", window_minutes=10080, credits_has=True, credits_balance=500
+        )
+        if outcome in {"stale", "expired"}:
+            await repos.usage.add_entry(
+                "unknown",
+                25,
+                window="primary",
+                window_minutes=10080,
+                recorded_at=now - timedelta(minutes=30) if outcome == "stale" else now,
+                reset_at=expires if outcome == "stale" else expires - 3700,
+            )
+
+    async def fetch_usage(*, account_id, **kwargs):
+        fetches.append(account_id)
+        started.set()
+        if outcome in {"available", "timeout"}:
+            await release.wait()
+        if outcome == "error":
+            raise UsageFetchError(503, "usage unavailable")
+        if outcome in {"missing", "bounded"}:
+            return UsagePayload.model_validate(
+                {"rate_limit": {"primary_window": {"used_percent": 10, "limit_window_seconds": 18000}}}
+            )
+        # Seven days can be reported in the upstream primary slot for weekly-only plans.
+        return UsagePayload.model_validate(
+            {
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": 100 if outcome == "exhausted" else 25,
+                        "limit_window_seconds": 604800,
+                        "reset_at": expires,
+                    }
+                },
+                "credits": {"has_credits": True, "balance": "500"},
+            }
+        )
+
+    monkeypatch.setattr(usage_updater_module, "fetch_usage", fetch_usage)
+    balancer = LoadBalancer(_repo_factory)
+    if outcome == "available":
+        original_request = usage_updater_module.UsageUpdater.request_refresh
+
+        def request_refresh(account_id, *, join_inflight=False):
+            request = original_request(account_id, join_inflight=join_inflight)
+            if started.is_set() and join_inflight and request is not None:
+                joined.set()
+            return request
+
+        monkeypatch.setattr(usage_updater_module.UsageUpdater, "request_refresh", staticmethod(request_refresh))
+        first = asyncio.create_task(balancer.select_account(routing_strategy="weekly_first"))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            second = asyncio.create_task(LoadBalancer(_repo_factory).select_account(routing_strategy="weekly_first"))
+            await asyncio.wait_for(joined.wait(), timeout=2)
+            release.set()
+            selections = await asyncio.gather(first, second)
+        finally:
+            release.set()
+            await asyncio.gather(first, return_exceptions=True)
+        assert [result.account.id if result.account else None for result in selections] == ["unknown", "unknown"]
+    elif outcome == "timeout":
+        monkeypatch.setattr(load_balancer_module, "_WEEKLY_REFRESH_WAIT_SECONDS", 0.05)
+        try:
+            result = await asyncio.wait_for(balancer.select_account(routing_strategy="weekly_first"), timeout=1)
+            assert started.is_set()
+            assert result.account is None
+        finally:
+            release.set()
+            active = usage_updater_module._requested_refresh_inflight("unknown")
+            if active is not None:
+                await active
+        result = await balancer.select_account(routing_strategy="weekly_first")
+        assert result.account is not None and result.account.id == "unknown"
+    else:
+        result = await balancer.select_account(
+            routing_strategy="weekly_first", exclude_account_ids={"unknown"} if outcome == "scoped" else None
+        )
+        if outcome in {"stale", "expired"}:
+            assert result.account is not None and result.account.id == "unknown"
+        else:
+            assert result.account is None
+
+    if outcome == "bounded":
+        assert sorted(fetches) == ["unknown", "unknown-b", "unknown-c"]
+    else:
+        assert fetches == ([] if outcome == "scoped" else ["unknown"])

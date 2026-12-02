@@ -12,20 +12,21 @@ control when that would replace the explicit profile. The maintained profile is
 connection receive window, 16,384 bytes for maximum frame size, and 16,384
 bytes for maximum header-list size.
 
-Every persistent native HTTP client pool entry MUST configure TCP keepalive
-and HTTP/2 keepalive PING frames on pooled connections (`tcp_keepalive`,
-`http2_keep_alive_interval`, `http2_keep_alive_timeout`, and
-`http2_keep_alive_while_idle`) with a 15-second TCP idle time before keepalive
-probing, a 20-second HTTP/2 PING interval during active streams, and a 20-second
-PING acknowledgement timeout, disabled while idle, to maintain peer connection
-activity during quiet stream periods without altering idle connection pooling.
-
 #### Scenario: Native helper starts a new HTTP/2 connection
 
 - **WHEN** a direct or routed native HTTP request creates a fresh connection
 - **THEN** its ordered initial SETTINGS and pre-request connection-control shape
   match the maintained direct-Codex profile
 - **AND** the route choice does not select a different HTTP/2 profile
+
+## ADDED Requirements
+
+### Requirement: Native HTTP client keepalive during quiet streams
+
+Every pooled native HTTP client MUST use TCP keepalive with a 15-second idle
+time. Active HTTP/2 streams MUST send keepalive PINGs at 20-second intervals
+with a 20-second acknowledgement timeout. HTTP/2 keepalive MUST be disabled
+while the connection is idle.
 
 #### Scenario: Native HTTP client pool configures TCP and HTTP/2 keepalive probes
 

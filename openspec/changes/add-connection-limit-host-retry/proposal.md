@@ -1,5 +1,7 @@
 ## Why
 
+> Superseded by `add-bounded-stream-resume`, which consolidates connection-limit, service-restart 1012, no-close-frame partial recovery, and quota continuity retry.
+
 An explicit upstream `websocket_connection_limit_reached` terminal currently ends the DSH turn. CLB retires the expired bridge and surfaces the typed error; the DSH recovery plugin's host fence then prevents a second request. Production session `session-449b01af-52b2-45bb-9116-1f543b5421b9` stopped this way even though its attempt contained only partial tool-call chunks and no completed tool-call delivery or execution event.
 
 Partial text, reasoning, and tool-call chunks are not by themselves a tool-execution boundary. The desired behavior is one clean host-level retry for this exact typed terminal, using the host's real attempt boundary so partial blocks are discarded rather than stitched into the ordinary Chat SSE stream.

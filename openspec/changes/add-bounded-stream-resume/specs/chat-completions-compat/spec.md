@@ -1,0 +1,51 @@
+## ADDED Requirements
+
+### Requirement: Exact typed stream-resume terminals
+
+CLB SHALL emit the exact public error codes `websocket_connection_limit_reached`, `websocket_service_restart`, and `websocket_no_close_frame` for their trusted upstream terminal evidence. The DSH plugin SHALL arm a stream-resume permit only for these exact codes. Message substrings, generic 502/503, local watchdog closes, and unknown provenance SHALL remain ineligible.
+
+#### Scenario: Trusted 1012 service restart
+
+- **WHEN** CLB observes trusted 1012 service-restart close evidence
+- **THEN** it emits `websocket_service_restart`
+- **AND** the DSH plugin may arm one stream-resume permit if the complete-tool witness is absent
+
+#### Scenario: No close frame after partial output
+
+- **WHEN** CLB observes trusted no-close-frame evidence after partial output
+- **THEN** it emits `websocket_no_close_frame`
+- **AND** the DSH plugin may arm one stream-resume permit if the complete-tool witness is absent
+
+### Requirement: Host attempt-boundary retry
+
+The DSH plugin SHALL allow at most one controlled re-entry for the same `agent`, `turn`, `step`, and `signal` after a trusted typed terminal. The replacement attempt SHALL start from the host's real attempt boundary and SHALL NOT stitch a new upstream response into an already-output Chat SSE stream.
+
+#### Scenario: One controlled retry
+
+- **WHEN** a trusted typed terminal occurs and the permit is eligible
+- **THEN** exactly one replacement host request is admitted
+- **AND** a second re-entry remains blocked
+
+### Requirement: Complete-tool hard stop
+
+Partial text, reasoning, and tool-call chunks SHALL NOT by themselves block retry. A trusted complete tool-call delivery or scheduling-handoff event SHALL block retry. The observer MUST be active from attempt start; unavailable, late, or missed observation SHALL fail closed.
+
+#### Scenario: Partial tool-call only
+
+- **WHEN** the attempt contains partial tool-call chunks and no complete-tool witness
+- **THEN** retry is eligible after stock proof of clean discard
+
+#### Scenario: Complete tool delivered
+
+- **WHEN** a complete tool call is delivered or handed off before the terminal
+- **THEN** no retry is dispatched
+
+### Requirement: Bounded combined recovery
+
+The controlled replacement HTTP request SHALL set zero-event allowance to 0. Without quota rejection or account switching, the original send plus zero-event and stream-resume recovery SHALL dispatch at most three physical sends.
+
+#### Scenario: Combined recovery
+
+- **WHEN** the first HTTP request uses its zero-event retry and then receives a trusted stream-resume terminal
+- **THEN** the replacement HTTP request carries zero-event `retries=0`
+- **AND** no fourth physical send is dispatched by these mechanisms

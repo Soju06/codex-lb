@@ -23,14 +23,15 @@ async def test_refresh_only_clears_the_unavailable_mark_it_observed(monkeypatch,
     cache.mark_unavailable(account_id)
     assert cache.is_unavailable(account_id)
 
-    async def finish_read() -> None:
+    async def finish_read(_statement):
         if renew_mark:
             cache.mark_unavailable(account_id)
+        return result
 
-    session.close = AsyncMock(side_effect=finish_read)
+    session.execute = AsyncMock(side_effect=finish_read)
     await cache.refresh_from_db()
     assert cache.is_unavailable(account_id) is renew_mark
 
-    session.close = AsyncMock()
+    session.execute = AsyncMock(return_value=result)
     await cache.refresh_from_db()
     assert not cache.is_unavailable(account_id)

@@ -237,6 +237,7 @@ async def test_compact_retains_enforced_tier_in_source_request_log(async_client,
     logs = await async_client.get("/api/request-logs")
     assert logs.status_code == 200, logs.text
     row = next(row for row in logs.json()["requests"] if row["requestId"] == "cmp_tier")
+    assert [payload["service_tier"] for payload in received] == ["priority"]
     assert row["requestedServiceTier"] == "priority"
     assert row["serviceTier"] is None
 

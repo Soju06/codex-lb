@@ -23,8 +23,8 @@ When a replica discovers through a fenced renewal or fenced alias write that ano
 
 ## ADDED Requirements
 
-### Requirement: Periodic bridge upkeep is isolated and bounded
-Every replica MUST run durable-ownership reconciliation, stale-operation abandonment, and idle bridge-session sweeping independently of request traffic and ring-heartbeat renewal, with idle sweeping owned separately from the two sequential durable reconciliation passes. Each durable pass MUST be attempted even if the other fails, and a failed stale-operation protection snapshot or durable cleanup MUST surface as a failed `durable_ownership` outcome rather than a successful no-op. Each phase MUST have a bounded wait, MUST retain one strongly referenced owner until completion or shutdown abandonment, and MUST NOT start a duplicate invocation while its previous owner remains unfinished. A phase failure or timeout MUST NOT terminate future cycles of another phase or ring renewal. Existing reconciliation, abandonment eligibility and fencing, idle eligibility, and bounded close semantics MUST remain unchanged.
+### Requirement: Periodic bridge upkeep is isolated from traffic and heartbeat renewal
+Every replica MUST run durable-ownership reconciliation, stale-operation abandonment, and idle bridge-session sweeping independently of request traffic and ring renewal. Idle sweeping MUST have an owner separate from the sequential durable passes. Existing reconciliation, abandonment eligibility and fencing, idle eligibility, and bounded close semantics MUST remain unchanged.
 
 #### Scenario: Quiet replica still sweeps idle sessions
 - **GIVEN** a replica holds a bridge session past its idle TTL and receives no further bridge requests
@@ -32,17 +32,14 @@ Every replica MUST run durable-ownership reconciliation, stale-operation abandon
 - **THEN** the existing idle eligibility selects the session
 - **AND** the existing bounded close path owns its closure
 
+### Requirement: Periodic bridge upkeep has one bounded owner per phase
+Each phase MUST have a bounded wait and one strongly referenced owner until completion or shutdown abandonment. It MUST NOT start a duplicate invocation while that owner remains unfinished. A phase failure or timeout MUST NOT stop another phase's future cycles or ring renewal.
+
 #### Scenario: Blocked reconciliation does not skip idle sweeping
 - **GIVEN** durable-ownership reconciliation remains unfinished past its phase deadline
 - **WHEN** the idle-sweep cadence becomes due
 - **THEN** the idle sweep runs under its own owner
 - **AND** no second reconciliation invocation starts while the first remains unfinished
-
-#### Scenario: Stale-operation abandonment failure is visible
-- **GIVEN** the stale-operation protection snapshot or durable abandonment query fails
-- **WHEN** the durable-ownership phase records its outcome
-- **THEN** the phase outcome is failure
-- **AND** later durable-ownership and idle-sweep cycles remain scheduled
 
 #### Scenario: Failed idle sweep does not stop later reconciliation
 - **WHEN** one idle-sweep invocation fails
@@ -53,3 +50,16 @@ Every replica MUST run durable-ownership reconciliation, stale-operation abandon
 - **WHEN** graceful shutdown begins with a bridge maintenance phase in flight
 - **THEN** the phase owner is cancelled and drained within the existing shutdown deadline
 - **AND** no maintenance task is left untracked
+
+### Requirement: Both durable upkeep passes run and failures are visible
+Each durable pass MUST be attempted even if the other fails. A failed stale-operation protection snapshot or durable cleanup MUST be recorded as a failed `durable_ownership` outcome.
+
+#### Scenario: Stale-operation abandonment failure is visible
+- **GIVEN** the stale-operation protection snapshot or durable abandonment query fails
+- **WHEN** the durable-ownership phase records its outcome
+- **THEN** the phase outcome is failure
+- **AND** later durable-ownership and idle-sweep cycles remain scheduled
+
+#### Scenario: One durable pass fails before the other runs
+- **WHEN** the first durable pass fails
+- **THEN** the second pass is still attempted

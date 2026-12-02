@@ -47,7 +47,7 @@ Each registered replica MUST refresh its ring row via an upsert heartbeat every 
 ## ADDED Requirements
 
 ### Requirement: Heartbeat diagnostics preserve readiness policy
-When the HTTP Responses session bridge is enabled and bridge registration has completed, `/health/ready` MUST preserve the empty-active-ring exemption. Absence from a nonempty active ring MUST remain unready. Every HTTP 503 readiness outcome MUST use one validated response envelope containing `status="unavailable"`, nullable `checks`, nullable `bridge_ring`, and a string `detail`, including draining, database failure, bridge-schema failure, registration-incomplete, ring-lookup failure, and nonmembership outcomes. Liveness MUST remain independent of ring membership. When the bridge is disabled, a non-draining replica whose database probe succeeds MUST return HTTP 200 from `/health/ready` regardless of bridge schema readiness, registration state, ring lookup errors, or ring membership.
+With the HTTP Responses session bridge enabled and registration complete, `/health/ready` MUST exempt an empty active ring and MUST fail when the local replica is absent from a nonempty active ring. Liveness MUST remain independent of ring membership.
 
 #### Scenario: Single replica ages out of an empty ring
 - **GIVEN** bridge registration completed for the only replica
@@ -61,6 +61,18 @@ When the HTTP Responses session bridge is enabled and bridge registration has co
 - **WHEN** `/health/ready` checks infrastructure readiness
 - **THEN** ring membership does not make the probe fail
 
+#### Scenario: Liveness ignores stale membership
+- **GIVEN** the probed replica is absent from the active ring
+- **WHEN** `/health/live` is requested
+- **THEN** liveness remains successful
+
+### Requirement: Readiness failures share a validated response envelope
+Every HTTP 503 response from `/health/ready` MUST use one validated envelope with `status="unavailable"`, nullable `checks`, nullable `bridge_ring`, and a string `detail`.
+
+#### Scenario: Infrastructure readiness failures use the shared envelope
+- **WHEN** readiness fails because of draining, database failure, bridge-schema failure, ring-lookup failure, or ring nonmembership
+- **THEN** the response has HTTP status 503 and uses the common readiness failure envelope
+
 #### Scenario: Registration-incomplete readiness uses the shared failure envelope
 - **GIVEN** the bridge is enabled and its database probe succeeds
 - **AND** bridge registration is not complete
@@ -68,14 +80,12 @@ When the HTTP Responses session bridge is enabled and bridge registration has co
 - **THEN** the probe returns HTTP 503
 - **AND** the response has status `unavailable`, database checks, bridge-ring diagnostics, and the registration-incomplete detail in the same envelope used by every other readiness failure
 
+### Requirement: Bridge-disabled readiness depends on the database and draining state
+When the HTTP Responses session bridge is disabled, a non-draining replica whose database probe succeeds MUST return HTTP 200 from `/health/ready` regardless of bridge schema readiness, registration state, ring lookup errors, or ring membership.
+
 #### Scenario: Bridge-disabled readiness ignores ring state
 - **GIVEN** the HTTP Responses session bridge is disabled
 - **AND** the replica is not draining and its database probe succeeds
 - **WHEN** `/health/ready` is requested
 - **THEN** the probe returns HTTP 200 with status `ok`
 - **AND** bridge schema readiness, registration state, ring lookup errors, and ring membership do not make the probe fail
-
-#### Scenario: Liveness ignores stale membership
-- **GIVEN** the probed replica is absent from the active ring
-- **WHEN** `/health/live` is requested
-- **THEN** liveness remains successful

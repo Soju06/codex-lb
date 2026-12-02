@@ -1060,6 +1060,23 @@ def test_configuration_update_last_item_wins() -> None:
     assert client_reasoning_effort_for_log(request) == "high"
 
 
+def test_configuration_update_log_effort_survives_owner_forwarding() -> None:
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "reasoning": {"effort": "low"},
+            "input": [_configuration_update_item("high"), _configuration_update_item("ultra")],
+        }
+    )
+    apply_api_key_enforcement(request, None)
+    forwarded = ResponsesRequest.model_validate_json(request.model_dump_json())
+    assert client_reasoning_effort_for_log(request) == "max"
+    assert client_reasoning_effort_for_log(forwarded) == "max"
+    assert forwarded.reasoning is not None
+    assert forwarded.reasoning.effort == "low"
+
+
 @pytest.mark.parametrize(
     ("update_effort", "expected_log_effort"),
     [("ultra", "max"), ("minimal", "low"), ("xhigh", "xhigh")],

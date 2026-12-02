@@ -224,7 +224,11 @@ def client_reasoning_effort_for_log(payload: ResponsesRequest | ResponsesCompact
     """
     update_effort = payload._codex_lb_configuration_update_effort
     if update_effort is None:
-        return payload.reasoning.effort if payload.reasoning else None
+        # Owner-forwarded requests are reparsed without private policy state.
+        update_efforts = _client_configuration_update_efforts(payload.input)
+        if not update_efforts:
+            return payload.reasoning.effort if payload.reasoning else None
+        update_effort = update_efforts[-1]
     normalized_effort = update_effort.strip().lower()
     wire_effort = resolve_wire_reasoning_effort(normalized_effort)
     if wire_effort != normalized_effort:

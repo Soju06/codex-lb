@@ -21,6 +21,13 @@ configured effort is available, persist the request-level value unchanged.
 - **WHEN** a request carries configuration updates for `low` and then `medium`
 - **THEN** the persisted request-log row stores `reasoning_effort = "medium"`
 
+#### Scenario: Forwarded requests preserve the effective logged effort
+
+- **WHEN** a receiving bridge reparses a forwarded Responses request whose
+  last update selects a different effort from its request-level field
+- **THEN** its log uses the last update's wire-safe effort
+- **AND** its request-level field remains as forwarded
+
 #### Scenario: Enforced effort is the logged effort
 
 - **GIVEN** an API key with an enforced reasoning effort

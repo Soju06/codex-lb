@@ -13,12 +13,11 @@
   pre-hoist check.
 
 
-- [x] 1.5 Match recovery fingerprints against the unanchored client input before projection.
+- [x] 1.5 Use one canonical anchor-free client fingerprint for recovery lookup and dispatch recording, preserving original tool-search IDs before outbound projection.
 - [x] 1.6 Preserve the original client-history fingerprint across sanitized WebSocket retries.
 - [x] 1.7 Enforce unique one-to-one tool-search call/output matching without repeated suffix scans.
 - [x] 1.8 Treat malformed status values as non-completion markers and fail closed.
-- [x] 1.9 Preserve client-history fingerprints for client-supplied `previous_response_id` anchors.
-  Leave the existing proxy-injected-anchor behavior unchanged.
+- [x] 1.9 Preserve original client-history count and fingerprint for retry-safe full resends under client-supplied and proxy-injected anchors; keep raw identity separate from anchor-free, ID-sanitized fresh retry bodies.
 - [x] 1.10 Check full-input tool-search IDs before trimming.
   A removable-prefix call ID must be unique across every tool-search call;
   if ambiguous, retain the full input and do not trim.
@@ -40,9 +39,9 @@
 - [x] 2.6 Cover WebSocket owner-loss failover delivering the upstream-shaped
   tool-search pair to the replacement account.
 
-- [x] 2.7 Cover recovery lookup with original client IDs before outbound ID stripping.
-- [x] 2.8 Cover WebSocket continuity after a sanitized retry and original-ID next-turn resend.
-- [x] 2.9 Cover duplicate/unmatched tool-search pairs and non-string status without exceptions.
+- [x] 2.7 Cover recovery lookup and recording with one raw client key before outbound tool-search ID stripping.
+- [x] 2.8 Cover HTTP bridge and WebSocket continuity after sanitized retries; a next-turn resend with original IDs matches under client-supplied and proxy-injected anchors.
+- [x] 2.9 Cover duplicate/unmatched tool-search pairs and explicit null/non-string status without exceptions.
 - [x] 2.10 Correct trim-test fixtures to include dictionary call arguments; preserve the accepted `tools` list, expected output, and following input.
 
 ## 3. Validation
@@ -51,4 +50,4 @@
 - [x] 3.2 Run strict OpenSpec validation for this change.
 
 - [x] 3.3 Run the targeted safe tests, including the two previously hosted-failing trim tests locally, and strict changed-folder OpenSpec validation; do not rerun the hosted CI workflow.
-- [ ] 3.4 Run existing focused ordinary replay and WebSocket continuity tests without adding adversarial fixtures.
+- [x] 3.4 Run existing focused ordinary replay and WebSocket continuity tests without adding adversarial fixtures.

@@ -14982,7 +14982,7 @@ async def _run_session_anchor_owner_stream(
     event_queue = request_state.event_queue
     assert event_queue is not None
     await event_queue.put(None)
-    prepared_payloads: list[proxy_service.ResponsesRequest] = []
+    submitted_payloads: list[proxy_service.ResponsesRequest] = []
 
     def fake_prepare(
         prepared_payload: proxy_service.ResponsesRequest,
@@ -14994,8 +14994,20 @@ async def _run_session_anchor_owner_stream(
         client_ip: str | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
-        prepared_payloads.append(prepared_payload)
-        return request_state, '{"type":"response.create"}'
+        text_data = json.dumps(prepared_payload.to_payload())
+        return request_state, text_data
+
+    async def fake_submit(
+        _session: proxy_service._HTTPBridgeSession,
+        *,
+        request_state: proxy_service._WebSocketRequestState,
+        text_data: str,
+        queue_limit: int,
+        recovery_turn_state: str | None = None,
+        recovery_journal_fingerprint: str | None = None,
+    ) -> None:
+        del _session, request_state, queue_limit, recovery_turn_state, recovery_journal_fingerprint
+        submitted_payloads.append(proxy_service.ResponsesRequest.model_validate(json.loads(text_data)))
 
     session = proxy_service._HTTPBridgeSession(
         key=proxy_service._HTTPBridgeSessionKey("session_header", "sid-anchor-owner", None),
@@ -15043,7 +15055,7 @@ async def _run_session_anchor_owner_stream(
     monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
     monkeypatch.setattr(service, "_prepare_http_bridge_request", fake_prepare)
     monkeypatch.setattr(service, "_get_or_create_http_bridge_session", AsyncMock(return_value=session))
-    monkeypatch.setattr(service, "_submit_http_bridge_request", AsyncMock())
+    monkeypatch.setattr(service, "_submit_http_bridge_request", fake_submit)
     monkeypatch.setattr(service, "_detach_http_bridge_request", AsyncMock())
 
     async for _chunk in service._stream_via_http_bridge(
@@ -15061,7 +15073,7 @@ async def _run_session_anchor_owner_stream(
         queue_limit=4,
     ):
         pass
-    return prepared_payloads
+    return submitted_payloads
 
 
 @pytest.mark.asyncio
@@ -15069,9 +15081,9 @@ async def test_stream_via_http_bridge_injects_session_anchor_when_account_owns_i
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Serving account owns the anchor -> the compact anchor is injected as normal.
-    prepared = await _run_session_anchor_owner_stream(monkeypatch, account_id="acc-1", anchor_owner_account_id="acc-1")
-    # Injection re-prepares the payload, so the final (sent) request carries the anchor.
-    assert prepared[-1].previous_response_id == "resp_session_latest"
+    submitted = await _run_session_anchor_owner_stream(monkeypatch, account_id="acc-1", anchor_owner_account_id="acc-1")
+    # The submitted request—not internal prepare calls—must carry the anchor.
+    assert submitted[-1].previous_response_id == "resp_session_latest"
 
 
 @pytest.mark.asyncio
@@ -15083,9 +15095,9 @@ async def test_stream_via_http_bridge_skips_session_anchor_after_cross_account_f
     # send an unresolvable anchor with the history trimmed away -> upstream never
     # emits response.created -> the response-create gate wedges. It must be skipped
     # and the full history resent instead.
-    prepared = await _run_session_anchor_owner_stream(monkeypatch, account_id="acc-2", anchor_owner_account_id="acc-1")
-    assert all(payload.previous_response_id != "resp_session_latest" for payload in prepared)
-    assert prepared[-1].input == [
+    submitted = await _run_session_anchor_owner_stream(monkeypatch, account_id="acc-2", anchor_owner_account_id="acc-1")
+    assert all(payload.previous_response_id != "resp_session_latest" for payload in submitted)
+    assert submitted[-1].input == [
         {"role": "user", "content": [{"type": "input_text", "text": "a"}]},
         {"role": "assistant", "content": [{"type": "output_text", "text": "b"}]},
         {"role": "user", "content": [{"type": "input_text", "text": "c"}]},
@@ -34760,8 +34772,10 @@ async def test_stream_via_http_bridge_same_owner_fresh_replay_pins_owner_without
         propagate_http_errors: bool,
         downstream_turn_state: str | None,
         request_deadline: float | None = None,
+        recovery_journal_fingerprint: str | None = None,
     ):
         del text_data, queue_limit, propagate_http_errors, downstream_turn_state, request_deadline
+        del recovery_journal_fingerprint
         stream_attempts.append(
             (request_state.previous_response_id, request_state.preferred_account_id, _session.account.id)
         )

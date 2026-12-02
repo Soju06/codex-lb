@@ -77,6 +77,33 @@ def test_account_neutral_fresh_replay_accepts_upstream_tool_search_pair() -> Non
     assert responses_payload_is_account_neutral_fresh_replay({"input": input_items}) is True
 
 
+@pytest.mark.parametrize("item_index", [0, 1])
+@pytest.mark.parametrize("status", [None, "completed", "omitted"])
+def test_tool_search_status_requires_completion_when_present(item_index: int, status: str | None) -> None:
+    input_items = _tool_search_pair()
+    item = cast(dict[str, JsonValue], input_items[item_index])
+    if status == "omitted":
+        del item["status"]
+    else:
+        item["status"] = status
+
+    expected = status is not None
+    assert responses_input_items_are_self_contained_fresh_replay(input_items) is expected
+    assert responses_payload_is_account_neutral_fresh_replay({"input": input_items}) is expected
+
+
+@pytest.mark.parametrize("item_index", [0, 1])
+def test_function_pair_still_accepts_null_status(item_index: int) -> None:
+    input_items: list[JsonValue] = [
+        {"type": "function_call", "call_id": "call_function", "name": "read_file", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_function", "output": "done"},
+    ]
+    cast(dict[str, JsonValue], input_items[item_index])["status"] = None
+
+    assert responses_input_items_are_self_contained_fresh_replay(input_items) is True
+    assert responses_payload_is_account_neutral_fresh_replay({"input": input_items}) is True
+
+
 def test_account_neutral_fresh_replay_accepts_tool_search_pair_without_execution_owner() -> None:
     input_items: list[JsonValue] = [
         {

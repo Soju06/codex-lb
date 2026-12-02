@@ -3266,10 +3266,11 @@ class _WebSocketMixin:
             and client_full_resend_input_items is not None
             and previous_response_input_items is not None
         ):
-            previous_response_trimmed_input_count = len(previous_response_input_items)
-            previous_response_trimmed_input_fingerprint = _facade()._fingerprint_input_items(
-                previous_response_input_items
-            )
+            if previous_response_trimmed_input_fingerprint is None:
+                previous_response_trimmed_input_count = len(previous_response_input_items)
+                previous_response_trimmed_input_fingerprint = _facade()._fingerprint_input_items(
+                    previous_response_input_items
+                )
             if trusted_incremental_responses_lite and client_metadata is not None:
                 # The transparent fresh replay clears ``previous_response_id``
                 # and this input carries no ``additional_tools`` prefix, so the

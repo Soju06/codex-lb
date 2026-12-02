@@ -6105,15 +6105,22 @@ async def test_v1_responses_http_bridge_trims_replayed_apply_patch_previous_resp
         "incomplete-pair",
         "server-owned-pair",
         "anchored-full-prefix",
+        "misordered-search-outputs-across-prefix",
+        "session-injected-anchor",
+        "durable-injected-anchor",
     ],
 )
 @pytest.mark.asyncio
 async def test_v1_responses_http_bridge_trims_replayed_tool_search_previous_response_prefix(
     async_client,
+    app_instance,
     monkeypatch,
     scenario,
 ):
     _install_bridge_settings(monkeypatch, enabled=True)
+    injected_anchor = scenario in {"session-injected-anchor", "durable-injected-anchor"}
+    route = "/backend-api/codex/responses" if injected_anchor else "/v1/responses"
+    headers = {"x-codex-session-id": f"tool-search-{scenario}"} if injected_anchor else {}
     account_id = await _import_account(
         async_client,
         "acc_http_bridge_tool_search_trim",
@@ -6121,6 +6128,18 @@ async def test_v1_responses_http_bridge_trims_replayed_tool_search_previous_resp
     )
     account = await _get_account(account_id)
     fake_upstream = _FakeBridgeUpstreamWebSocket()
+    replacement_upstream = _FakeBridgeUpstreamWebSocket("resp_search_retry")
+    initial_send = fake_upstream.send_text
+
+    async def close_on_injected_anchor(text: str) -> None:
+        if json.loads(text).get("previous_response_id") is None:
+            await initial_send(text)
+            return
+        fake_upstream.sent_text.append(text)
+        await fake_upstream._messages.put(_FakeUpstreamMessage("close", close_code=1000))
+
+    if injected_anchor:
+        monkeypatch.setattr(fake_upstream, "send_text", close_on_injected_anchor)
 
     async def fake_select_account_with_budget(
         self,
@@ -6173,7 +6192,7 @@ async def test_v1_responses_http_bridge_trims_replayed_tool_search_previous_resp
         session=None,
     ):
         del headers, access_token, account_id_header, base_url, session
-        return fake_upstream
+        return replacement_upstream if injected_anchor and len(fake_upstream.sent_text) == 2 else fake_upstream
 
     monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
     monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
@@ -6198,55 +6217,139 @@ async def test_v1_responses_http_bridge_trims_replayed_tool_search_previous_resp
         "execution": call_execution,
     }
     next_user_message = {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}
+    prior_assistant_message = {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "context found"}],
+    }
     first_input = [original_user_message]
-    if scenario == "anchored-full-prefix":
+    if scenario == "anchored-full-prefix" or injected_anchor:
         first_input.extend([replayed_tool_search_call, replayed_tool_search_output])
     if scenario == "output-only":
         second_input = [replayed_tool_search_output, next_user_message]
+    elif injected_anchor:
+        second_input = [*first_input, prior_assistant_message, next_user_message]
     elif scenario == "anchored-full-prefix":
         second_input = [*first_input, next_user_message]
+    elif scenario == "misordered-search-outputs-across-prefix":
+        function_call = {
+            "type": "function_call",
+            "id": "fc_replay",
+            "status": "completed",
+            "call_id": "call_function",
+            "name": "lookup",
+            "arguments": "{}",
+        }
+        function_output = {"type": "function_call_output", "call_id": "call_function", "output": "OK"}
+        second_input = [
+            function_call,
+            replayed_tool_search_call,
+            function_output,
+            {**replayed_tool_search_call, "id": "tsc_second", "call_id": "call_search_2"},
+            {**replayed_tool_search_output, "id": "tso_second", "call_id": "call_search_2"},
+            replayed_tool_search_output,
+            next_user_message,
+        ]
     else:
         second_input = [replayed_tool_search_call, replayed_tool_search_output, next_user_message]
 
-    first = await async_client.post(
-        "/v1/responses",
-        json={
+    async def send_turn(input_items, *, previous_response_id=None):
+        payload = {
             "model": "gpt-5.1",
             "instructions": "Search the tools.",
-            "input": first_input,
+            "input": input_items,
             "prompt_cache_key": "http-bridge-tool-search-trim-1",
-        },
-    )
-    assert first.status_code == 200
-    first_body = first.json()
-    assert first_body["id"] == "resp_bridge_1"
+            "stream": injected_anchor,
+        }
+        if previous_response_id is not None:
+            payload["previous_response_id"] = previous_response_id
+        if injected_anchor:
+            events = await _collect_sse_events(async_client, route, json_body=payload, headers=headers)
+            assert events[-1]["type"] == "response.completed"
+            return events[-1]["response"]["id"]
+        response = await async_client.post(route, json=payload, headers=headers)
+        assert response.status_code == 200
+        return response.json()["id"]
 
-    second = await async_client.post(
-        "/v1/responses",
-        json={
-            "model": "gpt-5.1",
-            "instructions": "Search the tools.",
-            "previous_response_id": first_body["id"],
-            "input": second_input,
-            "prompt_cache_key": "http-bridge-tool-search-trim-1",
-        },
+    first_response_id = await send_turn(first_input)
+    assert first_response_id == "resp_bridge_1"
+    saved_retry_bodies: list[str] = []
+    if injected_anchor:
+        service = get_proxy_service_for_app(app_instance)
+        async with service._http_bridge_lock:
+            first_session = next(iter(service._http_bridge_sessions.values()))
+            if scenario == "durable-injected-anchor":
+                service._http_bridge_sessions.pop(first_session.key)
+        if scenario == "durable-injected-anchor":
+            await service._close_http_bridge_session(first_session)
+            # Force the durable reattach branch rather than the separate path
+            # that dispatches a sealed full resend without an anchor.
+            monkeypatch.setattr(http_bridge_streaming_module, "_verify_durable_full_resend", lambda *_: None)
+
+        submit = service._submit_http_bridge_request
+
+        async def capture_retry_body(session, *, request_state, **kwargs):
+            assert (session is first_session) == (scenario == "session-injected-anchor")
+            assert request_state.proxy_injected_previous_response_id
+            assert request_state.fresh_upstream_request_is_retry_safe, f"scenario={scenario}"
+            assert request_state.fresh_upstream_request_text is not None
+            saved_retry_bodies.append(request_state.fresh_upstream_request_text)
+            await submit(session, request_state=request_state, **kwargs)
+
+        monkeypatch.setattr(service, "_submit_http_bridge_request", capture_retry_body)
+
+    second_response_id = await send_turn(
+        second_input, previous_response_id=None if injected_anchor else first_response_id
     )
-    assert second.status_code == 200
-    assert second.json()["id"] == "resp_bridge_2"
+    assert second_response_id == ("resp_search_retry_1" if injected_anchor else "resp_bridge_2")
 
     assert len(fake_upstream.sent_text) == 2
     second_upstream_payload = json.loads(fake_upstream.sent_text[1])
     assert second_upstream_payload["previous_response_id"] == "resp_bridge_1"
     sanitized_call = {key: value for key, value in replayed_tool_search_call.items() if key != "id"}
     sanitized_output = {key: value for key, value in replayed_tool_search_output.items() if key != "id"}
-    if scenario == "anchored-full-prefix":
+    if injected_anchor:
+        expected_input = [prior_assistant_message, next_user_message]
+    elif scenario == "anchored-full-prefix":
         expected_input = [next_user_message]
     elif scenario in {"output-only", "matching-pair"}:
         expected_input = [sanitized_output, next_user_message]
+    elif scenario == "misordered-search-outputs-across-prefix":
+        expected_input = [
+            second_input[0],
+            sanitized_call,
+            second_input[2],
+            {**sanitized_call, "call_id": "call_search_2"},
+            {**sanitized_output, "call_id": "call_search_2"},
+            sanitized_output,
+            next_user_message,
+        ]
     else:
         expected_input = [sanitized_call, sanitized_output, next_user_message]
     assert second_upstream_payload["input"] == expected_input
     assert replayed_tool_search_call["id"] == "tsc_replay"
+    if injected_anchor:
+        assert len(saved_retry_bodies) == 1
+        assert len(replacement_upstream.sent_text) == 1
+        retry_body = json.loads(replacement_upstream.sent_text[0])
+        assert retry_body["input"] == json.loads(saved_retry_bodies[0])["input"]
+        assert retry_body.get("previous_response_id") is None
+        assert retry_body["input"] == [
+            original_user_message,
+            sanitized_call,
+            sanitized_output,
+            prior_assistant_message,
+            next_user_message,
+        ]
+        followup = {"role": "user", "content": [{"type": "input_text", "text": "continue again"}]}
+        monkeypatch.setattr(service, "_submit_http_bridge_request", submit)
+        third_response_id = await send_turn([*second_input, followup])
+        assert third_response_id == "resp_search_retry_2"
+        assert len(replacement_upstream.sent_text) == 2
+        third_upstream_payload = json.loads(replacement_upstream.sent_text[-1])
+        assert third_upstream_payload["previous_response_id"] == second_response_id
+        assert third_upstream_payload["input"] == [followup]
 
 
 @pytest.mark.asyncio
@@ -15035,10 +15138,19 @@ async def test_backend_responses_http_bridge_replays_verified_full_resend_after_
     owner_chatgpt_account_id = cast(str, owner_account.chatgpt_account_id)
     alternate_chatgpt_account_id = cast(str, alternate_account.chatgpt_account_id)
     owner_upstream = _FakeBridgeUpstreamWebSocket("resp_stale_owner")
+    tool_search_journal = replay_case == "inactive-unknown-tool-search-journal"
     if transport_only:
         rejecting_upstream = _PrecreatedCloseUpstreamWebSocket("resp_transport_only")
     elif prior_replay_ambiguous_after_event or stale_rejection_after_event_first_attempt:
         rejecting_upstream = _PreviousResponseNotFoundAfterOutputUpstreamWebSocket()
+    elif tool_search_journal:
+        rejecting_upstream = _RecordingUpstreamWebSocket()
+
+        async def record_ambiguous_send(text: str) -> None:
+            rejecting_upstream.sent_text.append(text)
+            raise RuntimeError("socket lost after dispatch")
+
+        monkeypatch.setattr(rejecting_upstream, "send_text", record_ambiguous_send)
     else:
         rejecting_upstream = _PreviousResponseNotFoundUpstreamWebSocket()
     alternate_upstream = _FakeBridgeUpstreamWebSocket("resp_stale_alternate")
@@ -15206,16 +15318,18 @@ async def test_backend_responses_http_bridge_replays_verified_full_resend_after_
                 lease_expires_at=datetime.now(timezone.utc),
             )
 
-        monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", lookup_inactive_unknown_target)
-        recovery_lookup = AsyncMock(return_value=SimpleNamespace())
-        monkeypatch.setattr(service._durable_bridge, "lookup_recovery_attempt", recovery_lookup)
+        if not tool_search_journal:
+            monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", lookup_inactive_unknown_target)
+            monkeypatch.setattr(
+                service._durable_bridge, "lookup_recovery_attempt", AsyncMock(return_value=SimpleNamespace())
+            )
         prepared_recovery_texts: list[str] = []
         original_prepare_recovery_request = service._prepare_http_bridge_request
 
         def capture_recovery_request(request_payload, *args, **kwargs):
             request_state, request_text = original_prepare_recovery_request(request_payload, *args, **kwargs)
             if (
-                replay_case == "inactive-unknown-tool-search-journal"
+                tool_search_journal
                 and request_payload.previous_response_id is None
                 and isinstance(request_payload.input, list)
                 and any(isinstance(item, dict) and item.get("id") == "tsc_retry" for item in request_payload.input)
@@ -15349,6 +15463,22 @@ async def test_backend_responses_http_bridge_replays_verified_full_resend_after_
         for item in cast(list[Any], replay_payload_input)
     ]
     if inactive_unknown_journal:
+        if tool_search_journal:
+            initial_response = await async_client.post(
+                "/backend-api/codex/responses",
+                json=second_payload,
+                headers={**session_headers, "x-codex-turn-state": f"http_turn_stale_{case}"},
+            )
+            assert initial_response.status_code == 502
+            assert len(rejecting_upstream.sent_text) == 1
+            assert len(prepared_recovery_texts) == 1
+            raw_fingerprint = durable_bridge_hash(prepared_recovery_texts[0])
+            checkpoint = await service._durable_bridge.lookup_recovery_attempt(
+                session_id=original_durable_session_id,
+                request_fingerprint=raw_fingerprint,
+            )
+            assert checkpoint is not None and checkpoint.state.value == "unknown"
+            monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", lookup_inactive_unknown_target)
         failed_response = await async_client.post(
             "/backend-api/codex/responses",
             json=second_payload,
@@ -15358,23 +15488,17 @@ async def test_backend_responses_http_bridge_replays_verified_full_resend_after_
         assert failed_response.json()["error"]["code"] == "bridge_continuity_persistence_failed"
         assert connected_account_ids == [owner_chatgpt_account_id]
         assert len(owner_upstream.sent_text) == 1
-        assert rejecting_upstream.sent_text == []
+        assert len(rejecting_upstream.sent_text) == int(tool_search_journal)
         assert alternate_upstream.sent_text == []
         claim_live_session.assert_not_awaited()
         mark_recovery_attempt_replayed.assert_not_awaited()
-        if replay_case == "inactive-unknown-tool-search-journal":
-            assert recovery_lookup.await_count == 1
-            lookup_call = recovery_lookup.await_args
-            assert lookup_call is not None
-            assert len(prepared_recovery_texts) == 1
-            prepared_payload = json.loads(prepared_recovery_texts[0])
-            prepared_input = prepared_payload["input"]
-            assert isinstance(prepared_input, list)
-            prepared_ids = [item.get("id") for item in prepared_input if isinstance(item, dict)]
-            assert "tsc_retry" in prepared_ids
-            assert "tso_retry" in prepared_ids
-            assert prepared_payload.get("previous_response_id") is None
-            assert lookup_call.kwargs["request_fingerprint"] == durable_bridge_hash(prepared_recovery_texts[0])
+        if tool_search_journal:
+            assert "prior HTTP response outcome is ambiguous" in failed_response.json()["error"]["message"]
+            assert len(prepared_recovery_texts) == 2
+            assert prepared_recovery_texts[0] == prepared_recovery_texts[1]
+            raw_body = json.loads(prepared_recovery_texts[0])
+            assert raw_body.get("previous_response_id") is None
+            assert raw_body["input"] == replay_payload_input
         return
     if account_neutral and newer_circuit_before_submit:
         failed_response = await async_client.post(
@@ -15503,6 +15627,24 @@ async def test_backend_responses_http_bridge_replays_verified_full_resend_after_
         assert retained_circuit.cooldown_until > time.monotonic()
         durable_clear_retry_circuit.assert_not_awaited()
         clear_http_bridge_quarantine.assert_called_once()
+        if replay_case == "owner-bound-tool-history":
+            # The next client resend still contains the original search IDs.
+            followup = {"role": "user", "content": [{"type": "input_text", "text": "third question"}]}
+            recovery_response_id = second_events[-1]["response"]["id"]
+            third_events = await _collect_sse_events(
+                async_client,
+                "/backend-api/codex/responses",
+                json_body={
+                    **second_payload,
+                    "previous_response_id": recovery_response_id,
+                    "input": [*full_resend, followup],
+                },
+                headers={**session_headers, "x-codex-turn-state": f"http_turn_stale_{case}"},
+            )
+            assert third_events[-1]["response"]["id"] == "resp_stale_owner_3"
+            next_upstream_payload = json.loads(owner_upstream.sent_text[-1])
+            assert next_upstream_payload["previous_response_id"] == recovery_response_id
+            assert next_upstream_payload["input"] == [followup]
     else:
         assert second_events[-1]["response"]["id"] == "resp_stale_owner_2"
         assert connected_account_ids == [owner_chatgpt_account_id, owner_chatgpt_account_id]

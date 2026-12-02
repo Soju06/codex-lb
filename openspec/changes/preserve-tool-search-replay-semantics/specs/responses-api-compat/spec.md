@@ -36,11 +36,12 @@ A completed tool-search call/output pair is portable only when self-contained, c
 - **WHEN** the HTTP bridge or WebSocket path attempts previous-response prefix trimming
 - **THEN** no prefix is removed; all items remain in original order with existing tool-search item-ID stripping applied
 
-#### Scenario: Malformed status is not a completion marker
+#### Scenario: Explicit null status is not completion
 
-- **GIVEN** a tool-search item lacks a usable string `id` and has a non-string `status`
-- **WHEN** the proxy evaluates the item for completed replay state
-- **THEN** the replay fails closed without raising an exception
+- **GIVEN** a `tool_search_call` or `tool_search_output` has a present `status` value other than the string `"completed"`, including `null`
+- **WHEN** the proxy evaluates the item for replay or prefix trimming
+- **THEN** the item is not treated as completed and replay fails closed without raising an exception
+- **AND** an omitted `status` retains the existing compatibility behavior
 
 #### Scenario: Tool-search call IDs are nonblank strings
 
@@ -70,17 +71,33 @@ HTTP bridge and WebSocket retries MAY trim a replayed `tool_search_call` only af
 - **WHEN** an HTTP bridge or WebSocket retry trims the replayed call
 - **THEN** the matching output and following user input remain in order
 
-### Requirement: WebSocket retry preserves client-history identity
+### Requirement: Retry bodies preserve client-history identity after sanitization
 
-After a WebSocket retry strips response-owned item IDs from an upstream body, the proxy MUST retain the original client-input item count and fingerprint for a retry-safe full resend, whether the client supplied `previous_response_id` or the proxy injected the continuity anchor. The next turn's resend with original IDs MUST match the stored prefix.
+When an HTTP bridge or WebSocket retry creates a fresh unanchored body from a retry-safe full resend, the proxy MUST preserve the original client-input item count and fingerprint for recovery proof and subsequent continuity matching, whether the continuity anchor was client-supplied or proxy-injected. The outbound body MAY remove the anchor and response-owned tool-search item IDs, but those transformations MUST NOT replace or mutate the raw client input used for prefix proof.
 
-#### Scenario: Client-history identity survives sanitized retries
+#### Scenario: Original client history survives a sanitized retry
 
-- **GIVEN** a retry-safe WebSocket full resend contains the client's original input item IDs
-- **AND** `previous_response_id` is either client-supplied or proxy-injected
-- **AND** a successful upstream retry strips response-owned IDs from the fresh body
-- **WHEN** the client resends the same history with original IDs on the next turn
-- **THEN** the proxy matches the stored prefix using the original client-input item count and fingerprint and retains the continuity anchor
+- **GIVEN** a retry-safe HTTP bridge or WebSocket full resend contains the client's original input IDs and a completed assistant boundary followed by fresh input
+- **AND** the continuity anchor was client-supplied or proxy-injected
+- **WHEN** the retry strips response-owned IDs from its fresh body
+- **THEN** the stored input count and fingerprint still represent the original client input
+- **AND** a next-turn resend with the original IDs matches the stored prefix and retains the continuity anchor
+
+#### Scenario: Recovery journal lookup and recording share one raw key
+
+- **GIVEN** a retry-safe HTTP bridge resend has client-supplied tool-search item IDs and a proxy-injected anchor
+- **WHEN** the bridge looks up and records the recovery attempt for the fresh retry
+- **THEN** both operations use the same fingerprint of the anchor-free client request with the original input IDs
+- **AND** outbound ID sanitization does not change that recovery key
+
+#### Scenario: Durable reattach uses verified history when session state is absent
+
+- **GIVEN** a durable row stores a positive input count and fingerprint for a completed response
+- **AND** an HTTP bridge reattaches without an in-memory input snapshot and the client supplies a matching full resend
+- **WHEN** the proxy injects the durable response anchor and prepares a safe fresh retry body
+- **THEN** the raw prefix is checked against the durable count and fingerprint before projection
+- **AND** the fresh body omits the proxy-injected anchor and strips response-owned tool-search IDs
+- **AND** the original full-input count and fingerprint remain available for the next turn
 
 ### Requirement: Compact triggers are terminal and singular
 

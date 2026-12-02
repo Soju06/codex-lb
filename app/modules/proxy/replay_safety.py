@@ -283,6 +283,8 @@ def responses_input_items_are_self_contained_fresh_replay(input_items: list[Json
         call_id = call_id_value if isinstance(call_id_value, str) and call_id_value else None
         if item_type in {"tool_search_call", "tool_search_output"} and not _is_nonblank_string(call_id_value):
             return False
+        if item_type in {"tool_search_call", "tool_search_output"} and "status" in item and item["status"] is None:
+            return False
         if item_type in _TOOL_CALL_TYPES:
             if (
                 call_id is None

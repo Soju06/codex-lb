@@ -24,7 +24,7 @@ behind a trailing developer message.
   nested namespaces fail closed.
 - Strip response-owned tool-search item ids from upstream retry bodies while
   retaining the original unanchored client-input identity for recovery lookup
-  and future WebSocket continuity matching.
+  and future HTTP bridge and WebSocket continuity matching.
 - Require unique one-to-one tool-search call/output pairing and index matches
   once per request instead of rescanning each remaining input suffix.
 - Treat malformed completion statuses as non-markers without raising exceptions.

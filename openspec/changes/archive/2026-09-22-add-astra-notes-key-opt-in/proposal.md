@@ -11,4 +11,3 @@ Users currently maintain a local Codex model catalog to enable experimental hist
 
 ## Impact
 API keys, their migration, native model discovery, the dashboard, and the existing Codex context-management documentation. This extends the same experimental context capability as PR #2102. No environment variable, new navigation item, or global setting is added.
-

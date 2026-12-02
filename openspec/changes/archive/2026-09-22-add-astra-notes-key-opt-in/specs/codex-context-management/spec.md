@@ -29,4 +29,3 @@ Disabling the preference SHALL stop applying its catalog override without deleti
 - **WHEN** a key disables the preference
 - **THEN** subsequent catalog responses use unmodified upstream defaults
 - **AND** existing notes and context operations retain their existing ownership and authorization rules
-

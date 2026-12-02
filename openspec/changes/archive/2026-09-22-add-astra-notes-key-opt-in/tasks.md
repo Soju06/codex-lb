@@ -7,4 +7,3 @@
 - [x] Verify dashboard behavior and capture before/after screenshots.
 - [x] Verify real Codex clients against an isolated proxy, including actual Astra notes and Sol/Luna turns.
 - [x] Run required checks, sync specifications, and prepare the PR #2102 update.
-

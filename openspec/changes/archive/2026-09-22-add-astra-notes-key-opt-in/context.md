@@ -9,4 +9,3 @@ The catalog is built for each authenticated key; apply the overlay after model s
 No global switch or model-rule editor is needed. The existing key editor is the control surface. Key-management permissions remain unchanged. Keys shared by several people share this preference. Opting in does not grant an upstream account access to an experimental feature it lacks.
 
 UI copy: label “Experimental Astra notes”; description “Automatically enables experimental notes for new GPT-6 Astra conversations.”
-

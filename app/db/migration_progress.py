@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from time import monotonic
 
@@ -11,10 +11,11 @@ logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def revision_progress(context: MigrationContext) -> Iterator[None]:
+def revision_progress(context: MigrationContext) -> Generator[None]:
     """Report online revision execution while Alembic retains transaction control."""
     # Alembic exposes only an after-apply callback. Keep the iterator adapter
     # here so starts and failures can be reported without replacing its runner.
+    # The real-runner tests cover this adapter against the locked Alembic version.
     original = context._migrations_fn
     assert original is not None
     active: RevisionStep | None = None
@@ -40,6 +41,9 @@ def revision_progress(context: MigrationContext) -> Iterator[None]:
             active = None
 
     context._migrations_fn = steps
+    alembic_logger = logging.getLogger("alembic.runtime.migration")
+    previous_level = alembic_logger.level
+    alembic_logger.setLevel(logging.WARNING)
     try:
         yield
     except BaseException:
@@ -52,4 +56,5 @@ def revision_progress(context: MigrationContext) -> Iterator[None]:
             )
         raise
     finally:
+        alembic_logger.setLevel(previous_level)
         context._migrations_fn = original

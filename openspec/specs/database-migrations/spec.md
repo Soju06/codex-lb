@@ -514,7 +514,7 @@ remain for operator recovery.
 
 ### Requirement: Online migration revision progress
 
-Online upgrades SHALL log each revision identifier and direction before execution and SHALL log elapsed seconds when execution completes or fails. Progress SHALL NOT include SQL, parameters, database URLs, revision descriptions, or exception messages. Execution completion SHALL NOT claim transaction commit. Failures SHALL propagate without executing later revisions. An upgrade with no pending revisions SHALL NOT emit revision execution events.
+Online upgrades SHALL log each revision identifier and direction before execution and SHALL log elapsed seconds when execution completes or fails. Progress SHALL NOT include SQL, parameters, database URLs, revision descriptions, or exception messages. CLI upgrade MUST render progress using the configured text or JSON logging format. Execution completion SHALL NOT claim transaction commit. Failures SHALL propagate without executing later revisions. An upgrade with no pending revisions SHALL NOT emit revision execution events.
 
 #### Scenario: Pending revisions execute
 

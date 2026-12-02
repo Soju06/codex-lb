@@ -8,6 +8,7 @@ import warnings
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from logging.config import dictConfig
 from pathlib import Path
 from typing import Any, Iterator, cast
 
@@ -24,6 +25,7 @@ from sqlalchemy import exc as sa_exc
 from sqlalchemy.engine import Connection
 
 from app.core.config.settings import get_settings
+from app.core.runtime_logging import build_log_config
 from app.db.alembic.revision_ids import LEGACY_MIGRATION_TO_NEW_REVISION, OLD_TO_NEW_REVISION_MAP, REVISION_ID_PATTERN
 from app.db.migration_lock import migration_lock
 from app.db.migration_url import to_sync_database_url
@@ -1182,14 +1184,17 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
-    progress_logger = logging.getLogger("app.db.migration_progress")
-    progress_handler = logging.StreamHandler()
-    progress_handler.setLevel(logging.INFO)
-    progress_logger.addHandler(progress_handler)
-    progress_logger.setLevel(logging.INFO)
     database_url = get_settings().database_url if args.db_url is None else args.db_url
 
     if args.command == "upgrade":
+        log_config = build_log_config()
+        root_config = log_config["root"]
+        assert isinstance(root_config, dict)
+        root_config["level"] = "WARNING"
+        log_config["loggers"] = {
+            name: {"level": "INFO"} for name in (__name__, "app.db.migration_progress", "app.db.migration_lock")
+        }
+        dictConfig(log_config)
         result = run_upgrade(
             database_url,
             args.revision,

@@ -1042,16 +1042,16 @@ async def _codex_control_proxy(
         capability_transport_denial = await _required_capability_http_transport_denial(request, api_key)
         if capability_transport_denial is not None:
             return capability_transport_denial
-    payload = await request.body() if request.method.upper() not in {"GET", "HEAD"} else None
-    body_session_id = None
-    allow_cross_account_retry = True
-    if path in _NATIVE_HISTORY_NOTES_CONTROL_PATHS and payload is not None:
-        # History and notes are account-local upstream state with no
-        # idempotency contract, so they never fail over to another account,
-        # even when the body carries no usable identity.
-        body_session_id = _native_history_notes_session_id(payload)
-        allow_cross_account_retry = False
     try:
+        payload = await request.body() if request.method.upper() not in {"GET", "HEAD"} else None
+        body_session_id = None
+        allow_cross_account_retry = True
+        if path in _NATIVE_HISTORY_NOTES_CONTROL_PATHS and payload is not None:
+            # History and notes are account-local upstream state with no
+            # idempotency contract, so they never fail over to another account,
+            # even when the body carries no usable identity.
+            body_session_id = _native_history_notes_session_id(payload)
+            allow_cross_account_retry = False
         response = await context.service.codex_control_request(
             path,
             method=request.method,
@@ -1172,7 +1172,7 @@ async def codex_alpha_search(
 async def codex_native_history_notes(
     request: Request,
     context: ProxyContext = Depends(get_proxy_context),
-    api_key: ApiKeyData | None = Security(validate_proxy_api_key),
+    api_key: ApiKeyData = Security(validate_required_proxy_api_key),
 ) -> Response:
     operation = request.scope["route"].path.removeprefix("/backend-api/codex/")
     return await _codex_control_proxy(request, operation, context, api_key)

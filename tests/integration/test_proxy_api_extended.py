@@ -778,6 +778,7 @@ async def test_native_history_notes_routes_preserve_body_and_native_headers(
     monkeypatch,
     upstream_path: str,
 ) -> None:
+    auth_headers, _ = await _create_realtime_api_key(async_client, "history-notes-body")
     await _import_account(async_client, "acc_history_notes", "history-notes@example.com")
     calls: list[dict[str, object]] = []
 
@@ -814,6 +815,7 @@ async def test_native_history_notes_routes_preserve_body_and_native_headers(
         f"/backend-api/codex/{upstream_path}",
         content=body,
         headers={
+            **auth_headers,
             "content-type": "application/json",
             "x-openai-encrypted-tool-arguments": "true",
             "x-openai-tool-output-truncation-policy": '{"type":"bytes","limit":4000}',
@@ -841,6 +843,7 @@ async def test_mounted_native_history_uses_matched_operation_and_pins_owner(asyn
     from app.modules.proxy.affinity import _history_session_selection_key
     from app.modules.proxy.sticky_repository import StickySessionsRepository
 
+    auth_headers, _ = await _create_realtime_api_key(async_client, "history-notes-mounted")
     account_id = await _import_account(async_client, "acc_mounted_history", "mounted-history@example.com")
     session_id = "mounted-history-session"
     forwarded: list[str] = []
@@ -854,7 +857,9 @@ async def test_mounted_native_history_uses_matched_operation_and_pins_owner(asyn
     parent.mount("/lb", app_instance)
     async with AsyncClient(transport=ASGITransport(app=parent), base_url="http://testserver") as mounted:
         response = await mounted.post(
-            "/lb/backend-api/codex/alpha/history/v2/list_windows", json={"context": {"session_id": session_id}}
+            "/lb/backend-api/codex/alpha/history/v2/list_windows",
+            headers=auth_headers,
+            json={"context": {"session_id": session_id}},
         )
 
     assert response.status_code == 200, response.text
@@ -874,6 +879,7 @@ async def test_native_history_notes_body_session_reuses_codex_session_owner_and_
     from app.modules.proxy.affinity import _history_session_selection_key
     from app.modules.proxy.sticky_repository import StickySessionsRepository
 
+    auth_headers, _ = await _create_realtime_api_key(async_client, "history-notes-owner")
     owner_id = await _import_account(async_client, "acc_history_notes_owner", "history-notes-owner@example.com")
     await _import_account(async_client, "acc_history_notes_other", "history-notes-other@example.com")
     session_id = "history-notes-owner-session"
@@ -903,6 +909,7 @@ async def test_native_history_notes_body_session_reuses_codex_session_owner_and_
 
     response = await async_client.post(
         "/backend-api/codex/alpha/notes/v2/write_file",
+        headers=auth_headers,
         json={"context": {"session_id": session_id, "current_agent_name": "/root"}, "path": "memory.md"},
     )
 
@@ -917,6 +924,7 @@ async def test_concurrent_first_native_history_calls_dispatch_only_to_claimed_ow
     from app.modules.proxy.load_balancer import LoadBalancer
     from app.modules.proxy.sticky_repository import StickySessionsRepository
 
+    auth_headers, _ = await _create_realtime_api_key(async_client, "history-notes-race")
     upstream_a = "acc_history_race_a"
     upstream_b = "acc_history_race_b"
     account_a = await _import_account(async_client, upstream_a, "history-race-a@example.com")
@@ -952,7 +960,9 @@ async def test_concurrent_first_native_history_calls_dispatch_only_to_claimed_ow
 
     async def post():
         return await async_client.post(
-            "/backend-api/codex/alpha/history/v2/list_windows", json={"context": {"session_id": session_id}}
+            "/backend-api/codex/alpha/history/v2/list_windows",
+            headers=auth_headers,
+            json={"context": {"session_id": session_id}},
         )
 
     async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
@@ -980,6 +990,7 @@ async def test_native_history_notes_seed_from_process_session_owner_and_fail_clo
     from app.modules.proxy.affinity import _codex_session_selection_key, _history_session_selection_key
     from app.modules.proxy.sticky_repository import StickySessionsRepository
 
+    auth_headers, _ = await _create_realtime_api_key(async_client, "history-notes-seed")
     account_a_id = await _import_account(async_client, "acc_history_session_a", "history-session-a@example.com")
     account_b_id = await _import_account(async_client, "acc_history_session_b", "history-session-b@example.com")
     account_ids_by_upstream = {"acc_history_session_a": account_a_id, "acc_history_session_b": account_b_id}
@@ -1043,6 +1054,7 @@ async def test_native_history_notes_seed_from_process_session_owner_and_fail_clo
     # and persists its own hard history row.
     notes_response = await bounded_post(
         "/backend-api/codex/alpha/notes/v2/thread_hint",
+        headers=auth_headers,
         json={"context": {"session_id": session_id, "current_agent_name": "/root"}},
     )
     assert notes_response.status_code == 200
@@ -1096,6 +1108,7 @@ async def test_native_history_notes_seed_from_process_session_owner_and_fail_clo
     # budget so an artificial deadline cannot mask the selector's refusal.
     paused_notes = await bounded_post(
         "/backend-api/codex/alpha/notes/v2/write_file",
+        headers=auth_headers,
         json={"context": {"session_id": session_id, "current_agent_name": "/root"}, "path": "memory.md"},
     )
     assert paused_notes.status_code == 503, paused_notes.text
@@ -1108,6 +1121,7 @@ async def test_native_history_notes_seed_from_process_session_owner_and_fail_clo
 async def test_native_history_notes_without_body_session_forward_once_without_affinity(
     async_client, monkeypatch
 ) -> None:
+    auth_headers, _ = await _create_realtime_api_key(async_client, "history-notes-unpinned")
     await _import_account(async_client, "acc_history_notes_unpinned", "history-notes-unpinned@example.com")
     calls: list[tuple[str, bytes | None, str | None]] = []
 
@@ -1133,15 +1147,16 @@ async def test_native_history_notes_without_body_session_forward_once_without_af
     missing_session = await async_client.post(
         "/backend-api/codex/alpha/notes/v2/thread_hint",
         content=body,
-        headers={"content-type": "application/json"},
+        headers={**auth_headers, "content-type": "application/json"},
     )
     malformed = await async_client.post(
         "/backend-api/codex/alpha/notes/v2/thread_hint",
         content=b"{",
-        headers={"content-type": "application/json"},
+        headers={**auth_headers, "content-type": "application/json"},
     )
     unknown_route = await async_client.post(
         "/backend-api/codex/alpha/notes/v2/delete_file",
+        headers=auth_headers,
         json={"context": {"session_id": "known-session", "current_agent_name": "/root"}},
     )
 
@@ -1249,6 +1264,28 @@ async def test_codex_alpha_search_preserves_normalized_control_error_contract(as
             "type": "rate_limit_error",
         }
     }
+
+
+@pytest.mark.asyncio
+async def test_codex_realtime_body_read_failure_returns_unavailable(async_client, monkeypatch):
+    auth_headers, _ = await _create_realtime_api_key(async_client, "realtime-body-read")
+    read_body = Request.body
+
+    async def fail_realtime_body(request: Request) -> bytes:
+        if request.url.path == "/backend-api/codex/realtime/calls":
+            raise OSError("request body unavailable")
+        return await read_body(request)
+
+    monkeypatch.setattr(Request, "body", fail_realtime_body)
+    response = await async_client.post(
+        "/backend-api/codex/realtime/calls",
+        headers={"content-type": "application/sdp", **auth_headers},
+        content=b"v=offer",
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "realtime_call_unavailable"
+    assert "request body unavailable" not in response.text
 
 
 @pytest.mark.asyncio

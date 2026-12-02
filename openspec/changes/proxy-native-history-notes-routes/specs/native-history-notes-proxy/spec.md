@@ -3,12 +3,11 @@
 ### Requirement: Native history and notes v2 operations proxy through Codex control
 
 Under `/backend-api/codex/alpha/`, the system MUST expose authenticated `POST`
-routes for `history/v2/` operations `list_windows`, `list_items`, `read_item`,
-`search_contents` and `notes/v2/` operations `thread_hint`, `list_files_by_prefix`,
+routes requiring a valid proxy API key even when global proxy API-key
+authentication is disabled. Supported `history/v2/` operations are `list_windows`, `list_items`, `read_item`,
+`search_contents`. Supported `notes/v2/` operations are `thread_hint`, `list_files_by_prefix`,
 `read_file`, `search_contents`, `append_to_file`, `write_file`. The proxy MUST
-forward the body and accepted native headers unchanged to the selected account,
-including `x-openai-encrypted-tool-arguments` and
-`x-openai-tool-output-truncation-policy`.
+forward the body and accepted native headers unchanged.
 
 #### Scenario: Encrypted notes search reaches the selected upstream account
 
@@ -65,6 +64,12 @@ Responses for the same ID and persist a separate `history_session` row.
 - **WHEN** stale-session cleanup runs and a native notes or history call then arrives for `S`
 - **THEN** it fails without selecting account B
 - **AND** the stored `history_session` owner remains account A
+
+#### Scenario: An older replica leaves a history-owner tombstone
+
+- **GIVEN** an older replica retired the history owner and a tombstone remains
+- **WHEN** a native history or notes call arrives for that session
+- **THEN** the proxy MUST refuse the call without selecting a replacement account
 
 ### Requirement: Responses and compact keep their existing affinity
 

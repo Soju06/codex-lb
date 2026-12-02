@@ -553,6 +553,14 @@ async def run_sticky_selection_path(
             # always has, rather than silently bypassing the ambiguous
             # owner check below.
             sticky_continuity_abandoned = sticky_owner_lookup.continuity_abandoned is True
+            if sticky_source == "history_session" and sticky_continuity_abandoned:
+                # An earlier replica can retire this row. A tombstone cannot
+                # justify choosing a replacement for account-local history.
+                return _direct_error(
+                    account=None,
+                    error_message="Hard affinity owner account is unavailable",
+                    error_code="hard_affinity_saturated",
+                )
             # ``isinstance`` for the same test-double reason as above. The
             # deadline is only ever an optimization hint: None always
             # falls back to today's write-on-every-request refresh

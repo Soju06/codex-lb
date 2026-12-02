@@ -733,15 +733,12 @@ def test_full_resend_suffix_accepts_outputs_for_pending_calls_in_stored_prefix()
         {"type": "function_call_output", "call_id": "call_current", "output": "result"},
     ]
 
-    assert (
-        responses_input_suffix_matches_pending_tool_calls(
-            [*stored_input, *suffix],
-            stored_count=len(stored_input),
-            pending_tool_calls={
-                "call_current": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[1])))
-            },
-        )
-        is True
+    manifest = {"call_current": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[1])))}
+    assert not responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+        [*stored_input, *suffix], stored_count=len(stored_input), pending_tool_calls=manifest
+    )
+    assert responses_input_suffix_matches_pending_tool_calls(
+        [*stored_input, *suffix], stored_count=len(stored_input), pending_tool_calls=manifest
     )
 
 
@@ -1189,7 +1186,7 @@ def test_full_resend_raw_suffix_guard_fails_closed_on_pending_manifest_mismatch(
 
 
 def test_full_resend_raw_suffix_guard_fails_closed_on_manifest_mismatch_with_fresh_call_present() -> None:
-    """A mismatch stays fail-closed when a settling output carries an id, even with fresh calls."""
+    """Conflicting durable metadata refuses replay independently of the output IDs."""
 
     stored_input: list[JsonValue] = [
         {"role": "user", "content": "first question"},
@@ -1235,7 +1232,7 @@ def test_full_resend_raw_suffix_guard_fails_closed_on_manifest_mismatch_with_fre
             stored_count=len(stored_input),
             pending_tool_calls={"call_recorded": "function_call"},
         )
-        is False
+        is True
     )
     recorded_output: list[JsonValue] = [
         {
@@ -1262,7 +1259,7 @@ def test_full_resend_raw_suffix_guard_fails_closed_on_manifest_mismatch_with_fre
             stored_count=len(stored_input),
             pending_tool_calls={"call_recorded": "function_call"},
         )
-        is False
+        is True
     )
 
 

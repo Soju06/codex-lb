@@ -430,6 +430,33 @@ def _manifest_call_type(value: str) -> str:
     return parts[1] if len(parts) == 3 and parts[0] == "v1" else value
 
 
+def _pending_prefix_matches_manifest(
+    prefix: list[JsonValue],
+    pending: Mapping[str, str],
+    manifest: Mapping[str, str],
+    *,
+    allow_legacy_types: bool = False,
+) -> bool:
+    if pending.keys() != manifest.keys():
+        return False
+    for item in prefix:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item_type := item.get("type"), str)
+            or item_type not in _TOOL_CALL_TYPES
+        ):
+            continue
+        call_id = item.get("call_id")
+        if not isinstance(call_id, str) or call_id not in pending:
+            continue
+        expected = manifest[call_id]
+        if allow_legacy_types and expected == pending[call_id]:
+            continue
+        if durable_tool_call_identity(item) != expected or not _caller_is_self_contained(item):
+            return False
+    return True
+
+
 def responses_input_suffix_matches_pending_tool_calls(
     input_items: list[JsonValue],
     *,
@@ -452,23 +479,7 @@ def responses_input_suffix_matches_pending_tool_calls(
     expected = {call_id: _manifest_call_type(value) for call_id, value in pending_tool_calls.items()}
     prefix_pending = {call_id: call_type for call_type, call_id in prefix_pending_calls}
     if prefix_pending:
-        if prefix_pending != expected:
-            return False
-        pending_items = {
-            item.get("call_id"): item
-            for item in input_items[:stored_count]
-            if isinstance(item, dict)
-            and isinstance(item.get("call_id"), str)
-            and item.get("call_id") in prefix_pending
-            and isinstance(item.get("type"), str)
-            and item.get("type") in _TOOL_CALL_TYPES
-        }
-        if any(
-            (identity := durable_tool_call_identity(pending_items[call_id])) is None
-            or identity != pending_tool_calls[call_id]
-            or not _caller_is_self_contained(pending_items[call_id])
-            for call_id in prefix_pending
-        ):
+        if not _pending_prefix_matches_manifest(input_items[:stored_count], prefix_pending, pending_tool_calls):
             return False
     elif prefix_seen_call_ids & pending_tool_calls.keys():
         return False
@@ -531,7 +542,7 @@ def responses_input_suffix_has_response_owned_prefix_settling_output_ids(
 
     This runs on the raw client body before projection, so the canonical
     Responses-Lite developer position is recomputed against the raw items. An
-    unparseable prefix fails closed. Pending calls in the raw prefix count even
+    unparseable prefix or a conflicting recorded manifest fails closed. Pending calls count even
     without a manifest. A recorded call can be supplied freshly in the suffix
     only when the raw prefix has no pending calls.
     """
@@ -547,6 +558,14 @@ def responses_input_suffix_has_response_owned_prefix_settling_output_ids(
         return True
     prefix_pending_calls, _prefix_seen_call_ids = prefix_state
     prefix_pending = {call_id: call_type for call_type, call_id in prefix_pending_calls}
+    if (
+        prefix_pending
+        and pending_tool_calls is not None
+        and not _pending_prefix_matches_manifest(
+            input_items[:stored_count], prefix_pending, pending_tool_calls, allow_legacy_types=True
+        )
+    ):
+        return True
     if not prefix_pending and not pending_tool_calls:
         return False
     suffix = input_items[stored_count:]

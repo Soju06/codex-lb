@@ -32,6 +32,12 @@ The raw guard MUST inspect unprojected input and reject unparseable prefixes or 
 - **THEN** account-neutral replay proof fails
 - **AND** the raw guard does not reject the same suffix without the `id`
 
+#### Scenario: Conflicting pending-call manifest fails closed
+
+- **GIVEN** a raw prefix contains pending calls and a recorded manifest is present
+- **WHEN** their call IDs, call types or recorded versioned identities disagree
+- **THEN** the raw guard refuses replay before projection and preserves the durable owner
+
 #### Scenario: Unparseable raw prefix fails closed
 
 - **GIVEN** raw prefix content cannot be parsed under the canonical contract

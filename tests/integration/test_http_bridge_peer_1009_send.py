@@ -226,7 +226,9 @@ async def test_anchored_full_resend_after_attributed_peer_rejection(
         assert json.loads(replacement.sent_text[0])["previous_response_id"] == anchor
 
     mark_rejected.assert_awaited_once()
-    assert mark_rejected.await_args.kwargs["recovery_checkpoint"] is not None
+    rejected_call = mark_rejected.await_args
+    assert rejected_call is not None
+    assert rejected_call.kwargs["recovery_checkpoint"] is not None
 
 
 @pytest.mark.asyncio

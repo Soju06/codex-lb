@@ -451,7 +451,9 @@ async def test_lite_no_close_frame_retries_once(
     service = get_proxy_service_for_app(app_instance)
     prepare = service._prepare_http_bridge_request
     select_frame = request_submit._maybe_select_chat_lite_bridge_frame
+    stamp_installation = service._http_bridge_text_with_account_installation_id
     calls = []
+    installation_stamps = []
 
     def record_prepare(*args, **kwargs):
         calls.append("prepare")
@@ -461,6 +463,11 @@ async def test_lite_no_close_frame_retries_once(
         calls.append("select")
         return select_frame(*args, **kwargs)
 
+    def record_stamp(session, request_state, text_data):
+        installation_stamps.append(request_state.is_zero_event_replacement)
+        return stamp_installation(session, request_state, text_data)
+
+    monkeypatch.setattr(service, "_http_bridge_text_with_account_installation_id", record_stamp)
     monkeypatch.setattr(service, "_prepare_http_bridge_request", record_prepare)
     monkeypatch.setattr(request_submit, "_maybe_select_chat_lite_bridge_frame", record_selection)
     caplog.set_level("INFO", logger="app.modules.proxy.service")
@@ -509,6 +516,7 @@ async def test_lite_no_close_frame_retries_once(
     _assert_frame(original_frame, expect_lite=True)
     assert replacement_frame == original_frame
     assert calls == ["prepare", "select"]
+    assert installation_stamps and not any(installation_stamps), installation_stamps
     failure_kind = "peer_1011" if peer_1011 else "no_close_frame"
     assert f"failure_kind={failure_kind}" in caplog.text
     assert response.status_code == 200, response.text

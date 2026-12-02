@@ -1490,7 +1490,9 @@ class _HTTPBridgeRequestSubmitMixin:
         # Account installation metadata is part of the final upstream frame.
         # Apply and size-check it before recording the operation so a local
         # payload-too-large rejection cannot leave a submitted retry fence.
-        text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
+        # A zero-event replacement already owns a finalized wire frame.
+        if not request_state.is_zero_event_replacement:
+            text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
         if request_state.chat_dispatch is not None and (
             request_state.operation_id is not None
             or request_state.previous_response_id is not None
@@ -1821,7 +1823,8 @@ class _HTTPBridgeRequestSubmitMixin:
                 counted_in_queue=False,
             )
 
-        text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
+        if not request_state.is_zero_event_replacement:
+            text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
         if request_state.response_id is not None or request_state.response_event_count > 0:
             await _cleanup_unsubmitted_recovery_claim()
             _log_http_bridge_event(
@@ -1929,7 +1932,8 @@ class _HTTPBridgeRequestSubmitMixin:
                             502,
                             openai_error("upstream_unavailable", "HTTP responses session bridge is closed"),
                         )
-        text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
+        if not request_state.is_zero_event_replacement:
+            text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
         request_state.session_previous_gap_ms = int(max(0.0, request_state.started_at - session.last_used_at) * 1000)
         gate_acquired = False
         request_enqueued = False
@@ -2061,7 +2065,8 @@ class _HTTPBridgeRequestSubmitMixin:
         expiration_submit_cleaned = False
         try:
             text_data = await self._inline_http_bridge_image_urls(text_data, request_state)
-            text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
+            if not request_state.is_zero_event_replacement:
+                text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
             self._start_request_state_api_key_reservation_heartbeat(
                 request_state,
                 api_key=request_state.api_key,

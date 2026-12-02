@@ -5,6 +5,7 @@ from typing import Protocol
 from app.core.errors import OpenAIErrorEnvelope, openai_error
 from app.core.resilience.overload import is_local_overload_error_code
 
+ACCOUNT_QUOTA_CONTINUITY_BLOCKED = "account_quota_continuity_blocked"
 USAGE_LIMIT_REACHED = "usage_limit_reached"
 
 

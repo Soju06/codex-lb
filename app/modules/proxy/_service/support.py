@@ -992,6 +992,10 @@ class _HTTPBridgeResponseCreateAttempt:
     non_terminal_response_observed: bool = False
     retry_circuit_failure_recorded: bool = False
     retry_circuit_failure_settled: anyio.Event | None = None
+    disconnect_event_types: deque[str] | None = None
+    disconnect_event_count: int = 0
+    disconnect_accepted: bool = False
+    disconnect_output_seen: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1045,6 +1049,11 @@ class _WebSocketRequestState:
     chat_dispatch: LocalChatDispatchEvidence | None = None
     chat_recovery_enabled: bool = False
     chat_quota_switch_allowed: bool = False
+    chat_quota_tool_replay_anchor: str | None = None
+    chat_quota_tool_replay_fresh_bridge: bool = False
+    chat_quota_continuation: bool = False
+    chat_quota_continuity_blocked: bool = False
+    chat_quota_request_configuration: str | None = None
     chat_quota_rejection: _ChatBridgeQuotaRejected | None = None
     chat_lite_bridge_prefix: tuple[JsonValue, JsonValue] | None = None
     chat_lite_bridge_selected: bool = False
@@ -1059,6 +1068,8 @@ class _WebSocketRequestState:
     session_previous_gap_ms: int | None = None
     request_log_id: str | None = None
     archive_request_id: str | None = None
+    disconnect_request_scope_id: str | None = None
+    disconnect_output_yielded: bool = False
     requested_service_tier: str | None = None
     actual_service_tier: str | None = None
     response_id: str | None = None
@@ -1430,6 +1441,7 @@ class _HTTPBridgeSession:
     last_completed_response_account_id: str | None = None
     last_completed_input_prefix_fingerprint: str | None = None
     last_pending_tool_calls: dict[str, str] = field(default_factory=dict)
+    chat_quota_last_tool_completion: tuple[str, str, str] | None = None
     durable_session_id: str | None = None
     durable_owner_epoch: int | None = None
     upstream_reader: asyncio.Task[None] | None = None
@@ -1750,10 +1762,20 @@ def _websocket_request_can_replay_before_visible_output(
     *,
     allow_clean_close_retry: bool = False,
 ) -> bool:
-    if not request_state.request_text or request_state.chat_lite_bridge_selected:
-        return False
+    return _websocket_request_replay_blocker(request_state, allow_clean_close_retry=allow_clean_close_retry) is None
+
+
+def _websocket_request_replay_blocker(
+    request_state: _WebSocketRequestState,
+    *,
+    allow_clean_close_retry: bool = False,
+) -> str | None:
+    if not request_state.request_text:
+        return "missing_request_frame"
+    if request_state.chat_lite_bridge_selected:
+        return "chat_lite_replay_unsupported"
     if request_state.transport == _REQUEST_TRANSPORT_WEBSOCKET and request_state.response_create_sent_at is None:
-        return False
+        return "not_sent"
     # The bounded clean-close retry is a pre-created affordance. An accepted
     # lifecycle (``replay_downstream_response_id`` captured) is re-sent exactly
     # once; a clean close of the replacement socket before its
@@ -1766,7 +1788,7 @@ def _websocket_request_can_replay_before_visible_output(
         and request_state.clean_close_replay_count == 0
         and request_state.replay_downstream_response_id is None
     ):
-        return False
+        return "replay_budget"
     # A sequenced downstream frame pins the request to its socket: a fresh
     # upstream generation restarts ``sequence_number`` from zero (openspec
     # requirement "Direct WebSocket replay never mixes numeric response
@@ -1781,23 +1803,23 @@ def _websocket_request_can_replay_before_visible_output(
         and not request_state.downstream_visible
     )
     if request_state.last_downstream_sequence_number is not None and not sequenced_created_only_prewarm:
-        return False
+        return "downstream_sequence_observed"
     if request_state.downstream_visible:
-        return False
+        return "downstream_output_observed"
     if request_state.upstream_model_output_seen:
-        return False
+        return "upstream_output_observed"
     has_retry_safe_fresh_payload = (
         request_state.fresh_upstream_request_is_retry_safe and request_state.fresh_upstream_request_text is not None
     )
     precreated_pending = request_state.response_id is None and request_state.awaiting_response_created
     if precreated_pending and request_state.previous_response_id is not None and not has_retry_safe_fresh_payload:
-        return False
+        return "continuity_proof_missing"
     accepted_lifecycle_only_pending = _websocket_request_is_accepted_lifecycle_only(request_state) and (
         request_state.previous_response_id is None or has_retry_safe_fresh_payload
     )
     if precreated_pending and request_state.response_event_count > 0:
-        return False
-    return precreated_pending or accepted_lifecycle_only_pending
+        return "unexpected_response_events"
+    return None if precreated_pending or accepted_lifecycle_only_pending else "lifecycle_not_replayable"
 
 
 def _websocket_request_is_accepted_lifecycle_only(request_state: _WebSocketRequestState) -> bool:

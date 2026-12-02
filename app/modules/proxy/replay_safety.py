@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Container, Mapping
 from dataclasses import dataclass
+from hashlib import sha256
+from json import dumps
 from typing import cast
 from urllib.parse import urlsplit
 
@@ -394,6 +396,30 @@ def responses_input_suffix_retains_prior_output(
             continue
         return False
     return retained_output_seen and fresh_followup_seen and not pending_suffix_calls
+
+
+def chat_function_call_fingerprint(items: list[JsonValue], *, allow_outputs: bool = False) -> str | None:
+    """Fingerprint ordered, exact function call content, with no unrepresented prior output."""
+    calls: list[tuple[str, str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        item_type = item.get("type")
+        if allow_outputs and item_type == "function_call_output":
+            continue
+        # Chat does not expose upstream private reasoning as a history item.
+        # Do not attest or re-send it, and never ignore visible text or tool work.
+        if not allow_outputs and item_type == "reasoning":
+            continue
+        if item.get("type") != "function_call" or item.get("status") not in (None, "completed"):
+            return None
+        call_id, name, arguments = item.get("call_id"), item.get("name"), item.get("arguments")
+        if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name:
+            return None
+        if not isinstance(arguments, str):
+            return None
+        calls.append((call_id, name, arguments))
+    return sha256(dumps(calls, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest() if calls else None
 
 
 def responses_input_suffix_matches_pending_tool_calls(

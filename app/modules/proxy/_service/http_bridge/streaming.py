@@ -212,6 +212,7 @@ from app.modules.proxy._service.observability import (
 from app.modules.proxy._service.support import (
     _ACCOUNT_SELECTION_RECOVERY_HEARTBEAT_SECONDS,
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
+    _MODEL_OUTPUT_EVENT_TYPES,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _account_capacity_wait_payload,
     _account_selection_recovery_sleep_seconds_from_message,
@@ -293,12 +294,13 @@ from app.modules.proxy.helpers import (
 )
 from app.modules.proxy.replay_safety import (
     AccountNeutralReplayProjection,
+    chat_function_call_fingerprint,
     project_responses_input_for_account_neutral_fresh_replay,
     responses_input_suffix_matches_pending_tool_calls,
     responses_input_suffix_retains_prior_output,
     responses_payload_is_account_neutral_fresh_replay,
 )
-from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED
+from app.modules.proxy.selection_errors import ACCOUNT_QUOTA_CONTINUITY_BLOCKED, USAGE_LIMIT_REACHED
 
 logger = logging.getLogger("app.modules.proxy.service")
 T = TypeVar("T")
@@ -528,6 +530,53 @@ def _verify_durable_full_resend(
     if durable_lookup is None or durable_lookup.account_id is None or durable_lookup.latest_response_id is None:
         return None
     return _VerifiedDurableFullResend._verify(payload, durable_lookup)
+
+
+def _chat_tool_quota_replay_proven(
+    payload: ResponsesRequest, lookup: DurableBridgeLookup, *, completed_call_fingerprint: str
+) -> bool:
+    """Validate complete portable history against the old completion and exact calls."""
+    inputs = payload.input
+    pending_calls = lookup.latest_pending_tool_calls
+    stored_count = lookup.latest_input_item_count
+    if (
+        not isinstance(inputs, list)
+        or not pending_calls
+        or stored_count is None
+        or not responses_payload_is_account_neutral_fresh_replay(payload.to_payload())
+    ):
+        return False
+
+    def matches_calls(items: list[JsonValue], count: int, *, lite_developer_index: int | None = None) -> bool:
+        return chat_function_call_fingerprint(
+            items[count:], allow_outputs=True
+        ) == completed_call_fingerprint and responses_input_suffix_matches_pending_tool_calls(
+            items,
+            stored_count=count,
+            pending_tool_calls=pending_calls,
+            canonical_lite_developer_index=lite_developer_index,
+        )
+
+    items = cast(list[JsonValue], inputs)
+    if _input_prefix_matches_stored_context(
+        items, stored_count=stored_count, stored_fingerprint=lookup.latest_input_full_fingerprint
+    ):
+        return matches_calls(items, stored_count)
+    # Lite records the bridge-generated prefix in its wire fingerprint.
+    variant = payload._codex_lb_chat_lite_variant
+    if variant is None or not isinstance(variant.input, list):
+        return False
+    items = cast(list[JsonValue], variant.input)
+    if not _input_prefix_matches_stored_context(
+        items, stored_count=stored_count, stored_fingerprint=lookup.latest_input_full_fingerprint
+    ):
+        return False
+    projection = project_responses_input_for_account_neutral_fresh_replay(items, stored_count=stored_count)
+    return projection is not None and matches_calls(
+        projection.input_items,
+        projection.stored_prefix_count,
+        lite_developer_index=projection.canonical_lite_developer_index,
+    )
 
 
 _HTTP_BRIDGE_DEAD_OWNER_NOT_FOUND_DETAIL = "The previous bridge owner is no longer available."
@@ -1607,6 +1656,10 @@ class _HTTPBridgeStreamingMixin:
                 )
             request_state.chat_dispatch = chat_dispatch
             request_state.chat_recovery_enabled = chat_recovery is not None
+            if chat_recovery is not None:
+                request_state.chat_quota_request_configuration = _fingerprint_input_items(
+                    [request_payload.instructions, request_payload.tools]
+                )
             if chat_dispatch is not None and request_payload.previous_response_id is not None:
                 chat_dispatch.exclusive = False
             request_state.capacity_startup_wait_event = capacity_startup_wait_event
@@ -1671,6 +1724,10 @@ class _HTTPBridgeStreamingMixin:
             forwarded_affinity_kind=forwarded_affinity_kind,
             forwarded_affinity_key=forwarded_affinity_key,
         )
+        fresh_tool_replay = chat_recovery is not None and chat_recovery.fresh_tool_replay
+        if fresh_tool_replay:
+            replay_kind, replay_key = make_http_bridge_account_neutral_replay_key(uuid4().hex)
+            bridge_session_key = _HTTPBridgeSessionKey(replay_kind, replay_key, bridge_session_key.api_key_id)
         durable_lookup_turn_state = (
             downstream_turn_state
             if forwarded_request
@@ -3642,12 +3699,13 @@ class _HTTPBridgeStreamingMixin:
                 request_state.fresh_upstream_request_text = client_full_resend_fresh_upstream_request_text
                 request_state.fresh_upstream_request_is_retry_safe = True
         lite_variant = payload._codex_lb_chat_lite_variant
+        request_state.chat_quota_tool_replay_fresh_bridge = fresh_tool_replay
         if (
             lite_variant is not None
             and not forwarded_request
             and not _http_bridge_requires_cluster_registration(settings)
-            and bridge_session_key.affinity_kind == "prompt_cache"
-            and bridge_session_key.strength == "soft"
+            and (bridge_session_key.affinity_kind == "prompt_cache" or fresh_tool_replay)
+            and (bridge_session_key.strength == "soft" or fresh_tool_replay)
             and not file_required_preferred_account
             and (
                 not fresh_replay_excluded_account_ids
@@ -3676,18 +3734,45 @@ class _HTTPBridgeStreamingMixin:
             request_deadline=request_deadline,
         )
         request_state.file_required_preferred_account = file_required_preferred_account
-        request_state.chat_quota_switch_allowed = (
+        quota_replay_base = (
             chat_recovery is not None
-            and bridge_session_key.strength == "soft"
-            and session.key.strength == "soft"
+            and (
+                (bridge_session_key.strength == "soft" and session.key.strength == "soft")
+                or (fresh_tool_replay and session.key == bridge_session_key and account_neutral_recovery)
+            )
             and incoming_turn_state_header is None
             and incoming_session_header is None
-            and (durable_lookup is None or durable_lookup.latest_response_id is None)
             and not file_required_preferred_account
             and request_state.preferred_account_id is None
             and not request_state.hard_continuity_anchor
             and not request_state.proxy_injected_previous_response_id
             and responses_payload_is_account_neutral_fresh_replay(effective_payload.to_payload())
+        )
+        durable_anchor = durable_lookup.latest_response_id if durable_lookup is not None else None
+        live_anchor = session.last_completed_response_id
+        completed_calls = session.chat_quota_last_tool_completion
+        if (
+            quota_replay_base
+            and durable_lookup is not None
+            and durable_anchor is not None
+            and bridge_session_key.affinity_kind == "prompt_cache"
+            and session.key == bridge_session_key
+            and durable_lookup.state == HttpBridgeSessionState.ACTIVE
+            and session.durable_session_id == durable_lookup.session_id
+            and session.durable_owner_epoch == durable_lookup.owner_epoch
+            and session.account.id == durable_lookup.account_id == session.last_completed_response_account_id
+            and live_anchor == durable_anchor
+            and completed_calls is not None
+            and completed_calls[0] == durable_anchor
+            and completed_calls[2] == request_state.chat_quota_request_configuration
+            and _chat_tool_quota_replay_proven(payload, durable_lookup, completed_call_fingerprint=completed_calls[1])
+        ):
+            request_state.chat_quota_tool_replay_anchor = durable_anchor
+        request_state.chat_quota_switch_allowed = quota_replay_base and (
+            (durable_anchor is None and live_anchor is None) or request_state.chat_quota_tool_replay_anchor is not None
+        )
+        request_state.chat_quota_continuation = chat_recovery is not None and (
+            durable_anchor is not None or live_anchor is not None
         )
         request_state.bridge_soft_capacity_reroute_allowed = (
             bridge_session_key.strength == "soft"
@@ -4956,7 +5041,7 @@ class _HTTPBridgeStreamingMixin:
                 yield startup_terminal_event
                 return
             try:
-                if account_neutral_recovery:
+                if account_neutral_recovery and not request_state.chat_quota_tool_replay_fresh_bridge:
                     await self._submit_http_bridge_request(
                         session,
                         request_state=request_state,
@@ -5126,6 +5211,7 @@ class _HTTPBridgeStreamingMixin:
             yielded_any = False
             keepalive_sent = False
             keepalive_count = 0
+            quota_replay_alias_pending = request_state.chat_quota_tool_replay_fresh_bridge and downstream_turn_state
             completed_delivery_suppression_logged = False
             circuit_keepalive_waiting = False
             circuit_keepalive_until: float | None = None
@@ -5610,6 +5696,18 @@ class _HTTPBridgeStreamingMixin:
                 circuit_keepalive_until = None
                 block_payload = parse_sse_data_json(event_block)
                 block_event_type = _event_type_from_payload(None, block_payload)
+                if quota_replay_alias_pending and block_event_type in {"response.created", "response.completed"}:
+                    # Rejected attempts never publish the downstream alias, so the
+                    # next account does not race a previous hop's durable lease.
+                    if not await self._register_http_bridge_turn_state(session, quota_replay_alias_pending):
+                        raise ProxyResponseError(
+                            502,
+                            openai_error(
+                                "bridge_continuity_persistence_failed",
+                                "Accepted response continuity could not be persisted.",
+                            ),
+                        )
+                    quota_replay_alias_pending = None
                 if request_state.latency_first_token_ms is None:
                     ttft_visible_at = _ttft_event_visible_at(
                         block_event_type, block_payload, request_state.ttft_reasoning_deltas, now=clock.monotonic()
@@ -5641,6 +5739,29 @@ class _HTTPBridgeStreamingMixin:
                         # app.modules.proxy.api._mask_previous_response_not_found_error).
                         error_message=PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE,
                     )
+                if request_state.chat_quota_continuity_blocked and block_event_type == "response.failed":
+                    response = block_payload.get("response") if block_payload is not None else None
+                    if block_payload is not None and isinstance(response, dict):
+                        # The reader classified the original terminal before
+                        # settlement. Rewrite only the public copy of the error.
+                        error = _openai_error_envelope_from_response_failed_payload(block_payload)["error"]
+                        error["code"] = ACCOUNT_QUOTA_CONTINUITY_BLOCKED
+                        error["message"] = (
+                            "The upstream account reached its usage limit; "
+                            "this continuation cannot safely switch accounts."
+                        )
+                        rewritten_response: dict[str, JsonValue] = {**response, "error": dict(error)}
+                        block_payload = {**block_payload, "response": rewritten_response}
+                        event_block = ParsedSseBlock(
+                            format_sse_event(block_payload),
+                            block_payload,
+                            response_id_is_local=(
+                                isinstance(event_block, ParsedSseBlock) and event_block.response_id_is_local
+                            ),
+                            chat_dispatch_state=(
+                                event_block.chat_dispatch_state if isinstance(event_block, ParsedSseBlock) else None
+                            ),
+                        )
                 if (
                     not yielded_any
                     and propagate_http_errors
@@ -5665,6 +5786,8 @@ class _HTTPBridgeStreamingMixin:
                     raise terminal
                 # Carry the parsed payload so the API-layer normalizers reuse
                 # it instead of parsing the same block again.
+                if block_event_type in _MODEL_OUTPUT_EVENT_TYPES:
+                    request_state.disconnect_output_yielded = True
                 yield sse_block_with_payload(event_block, block_payload)
                 yielded_any = True
         finally:

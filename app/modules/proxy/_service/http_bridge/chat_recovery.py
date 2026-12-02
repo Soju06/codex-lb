@@ -23,6 +23,7 @@ class _ChatBridgeRecovery:
     reconnects: int = 0
     unsent_owner: str | None = None
     retry: ChatPreDispatchRetry | None = None
+    fresh_tool_replay: bool = False
 
     def check_deadline(self, clock: Clock, *, request_id: str) -> None:
         if clock.monotonic() >= self.deadline:
@@ -64,6 +65,7 @@ class _ChatBridgeRecovery:
         else:
             self.quota_rejections[rejection.account_id] = rejection.resets_at
             self.unsent_owner = None
+            self.fresh_tool_replay |= rejection.fresh_tool_replay
             logger.info(
                 "chat_bridge_quota_switch request_id=%s rejected_account_id=%s excluded_count=%d",
                 request_id,
@@ -79,6 +81,7 @@ class _ChatBridgeRecovery:
 class _ChatBridgeQuotaRejected(Exception):
     account_id: str
     resets_at: int | float | None
+    fresh_tool_replay: bool = False
 
 
 def _chat_retryable_pre_send_transport(exc: ProxyResponseError, *, configured: bool) -> bool:

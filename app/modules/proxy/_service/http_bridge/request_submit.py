@@ -67,6 +67,7 @@ from app.core.utils.request_id import (
     ensure_request_id,
     ensure_request_scope_id,
     get_request_id,
+    get_request_scope_id,
     reset_request_id,
     set_request_id,
 )
@@ -92,6 +93,10 @@ from app.modules.proxy._service.http_bridge.accepted_replay import (
     _http_bridge_accepted_replay_may_exclude_account,
 )
 from app.modules.proxy._service.http_bridge.chat_recovery import _HTTPBridgeExpiredBeforeDispatch
+from app.modules.proxy._service.http_bridge.disconnect_diagnostics import (
+    _current_disconnect_replay_trace,
+    _disconnect_attempt_key,
+)
 from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_COOLDOWN_SUPPRESSION_ATTR,
     _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR,
@@ -189,6 +194,7 @@ from app.modules.proxy._service.support import (
     _HTTPBridgeSession,
     _request_log_client_fields,
     _websocket_request_can_replay_before_visible_output,
+    _websocket_request_replay_blocker,
     _WebSocketRequestState,
 )
 from app.modules.proxy._service.support import (
@@ -430,9 +436,14 @@ def _maybe_select_chat_lite_bridge_frame(
         prefix is None
         or request_state.response_create_attempt_count != 0
         or request_state.model is None
-        or session.key.affinity_kind != "prompt_cache"
-        or _http_bridge_key_strength(session.key) != "soft"
-        or session.codex_session
+        or (
+            not request_state.chat_quota_tool_replay_fresh_bridge
+            and (
+                session.key.affinity_kind != "prompt_cache"
+                or _http_bridge_key_strength(session.key) != "soft"
+                or session.codex_session
+            )
+        )
         or request_state.previous_response_id is not None
         or request_state.hard_continuity_anchor
         or request_state.payload_conversation_bound
@@ -828,6 +839,7 @@ class _HTTPBridgeRequestSubmitMixin:
             request_state.conversation_id,
         ) = _request_log_client_fields(headers, payload)
         request_state.client_ip = client_ip
+        request_state.disconnect_request_scope_id = get_request_scope_id()
         return request_state, text_data
 
     def _prepare_response_bridge_request_state(
@@ -4001,16 +4013,26 @@ class _HTTPBridgeRequestSubmitMixin:
             key=session.key.affinity_key,
         )
 
+        trace = _current_disconnect_replay_trace()
+
+        def blocked(reason: str, request: _WebSocketRequestState | None = None) -> Literal[False]:
+            if trace is not None:
+                trace.block(reason, request)
+            return False
+
         def request_is_retryable(request_state: _WebSocketRequestState) -> bool:
-            if (request_state.chat_recovery_enabled and request_state.response_create_attempt_count > 0
-                and request_state.precreated_replay_reason is None):
-                return False
+            if (
+                request_state.chat_recovery_enabled
+                and request_state.response_create_attempt_count > 0
+                and request_state.precreated_replay_reason is None
+            ):
+                return blocked("post_send_without_rejection", request_state)
             # Inline-image bridge requests carry the dedicated frame budget.
             # Once send was attempted, no created event is not proof of non-
             # execution. Only explicit upstream rejection evidence may permit
             # the existing proof-gated recovery; transport silence may not.
             if _http_bridge_image_send_is_ambiguous(request_state):
-                return False
+                return blocked("ambiguous_image_dispatch", request_state)
             transport_only_unanchored_replay = bool(
                 request_state.precreated_replay_reason is None
                 and (
@@ -4024,8 +4046,9 @@ class _HTTPBridgeRequestSubmitMixin:
                 )
             )
             if transport_only_unanchored_replay:
-                return False
-            if _websocket_request_can_replay_before_visible_output(request_state):
+                return blocked("continuity_requires_explicit_rejection", request_state)
+            blocker = _websocket_request_replay_blocker(request_state)
+            if blocker is None:
                 return True
             if (
                 clean_close_retry_max_count <= 0
@@ -4039,11 +4062,9 @@ class _HTTPBridgeRequestSubmitMixin:
                 )
                 != "clean"
             ):
-                return False
-            return _websocket_request_can_replay_before_visible_output(
-                request_state,
-                allow_clean_close_retry=True,
-            )
+                return blocked(blocker, request_state)
+            blocker = _websocket_request_replay_blocker(request_state, allow_clean_close_retry=True)
+            return blocker is None or blocked(blocker, request_state)
 
         fresh_hard_request_account_switch_candidate = False
         proof_gated_continuity_replay_candidate = False
@@ -4077,7 +4098,7 @@ class _HTTPBridgeRequestSubmitMixin:
             allow_proof_gated_continuity_replay=proof_gated_continuity_replay_candidate,
             claimed_lease_out=admission_claimed_leases,
         ):
-            return False
+            return blocked("retry_admission_denied")
 
         account_neutral_recovery = is_http_bridge_account_neutral_replay(
             kind=session.key.affinity_kind,
@@ -4093,7 +4114,7 @@ class _HTTPBridgeRequestSubmitMixin:
                     or not _http_bridge_request_counts_against_queue(request_state)
                     or not request_is_retryable(request_state)
                 ):
-                    return False
+                    return blocked("pending_request_not_eligible", request_state)
             else:
                 retryable_requests = [
                     request_state
@@ -4101,7 +4122,7 @@ class _HTTPBridgeRequestSubmitMixin:
                     if not request_state.draining_until_terminal and request_is_retryable(request_state)
                 ]
                 if len(retryable_requests) != 1:
-                    return False
+                    return blocked("no_unique_replay_candidate")
                 request_state = retryable_requests[0]
                 # An accepted lifecycle is replayed only when it is the sole
                 # request on the socket (the terminal path's other-pending
@@ -4114,12 +4135,13 @@ class _HTTPBridgeRequestSubmitMixin:
                     and not request_state.awaiting_response_created
                     and any(pending_request is not request_state for pending_request in session.pending_requests)
                 ):
-                    return False
+                    return blocked("other_pending_requests", request_state)
             # A request that already saw response.created released the session
             # create gate. Its replay must hold the gate again before it can
             # own the pre-created identity, and never waits for a contended one.
             if not await _claim_websocket_replay_create_gate(request_state, session.response_create_gate):
-                return False
+                return blocked("create_gate_unavailable", request_state)
+            source_attempt = _disconnect_attempt_key(request_state) if trace is not None else None
             if retry_send_baselines is not None:
                 # The send-attempt baseline: a retried request already carries
                 # prior attempts, so the release keys on advancement past
@@ -4135,7 +4157,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 # injected anchors and proof-gated client full resends are
                 # equivalent to the client's own retry once the anchor is
                 # stripped. The latter remains pinned to the current owner.
-                return False
+                return blocked("continuity_proof_missing", request_state)
             close_classification = _classify_upstream_close(
                 session.last_upstream_close_code,
                 response_events_seen=request_state.response_event_count,
@@ -4169,7 +4191,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 and request_state.clean_close_replay_count < clean_close_retry_max_count
             )
             if request_state.replay_count >= 1 and not additional_clean_close_retry:
-                return False
+                return blocked("replay_budget", request_state)
             account_bound_replay = False
             if request_state.previous_response_id is not None:
                 require_preferred_reconnect = False
@@ -4190,12 +4212,12 @@ class _HTTPBridgeRequestSubmitMixin:
                     finally:
                         request_state.fresh_upstream_request_is_retry_safe = fresh_retry_safe
                     if request_text is None:
-                        return False
+                        return blocked("replay_frame_unavailable", request_state)
                     require_preferred_reconnect = request_state.preferred_account_id is not None
                 else:
                     request_text = _prepare_websocket_request_state_for_visible_output_replay(request_state)
                     if request_text is None:
-                        return False
+                        return blocked("replay_frame_unavailable", request_state)
                     if not hard_owner_bound:
                         request_state.excluded_account_ids.add(session.account.id)
             else:
@@ -4216,7 +4238,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 )
                 request_text = _prepare_websocket_request_state_for_visible_output_replay(request_state)
                 if request_text is None or request_text != candidate_text:
-                    return False
+                    return blocked("replay_frame_unavailable", request_state)
                 account_bound_replay = not candidate_portable
                 require_preferred_reconnect = (
                     account_neutral_recovery or account_bound_replay or request_state.file_required_preferred_account
@@ -4245,7 +4267,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 }
             if close_classification == "clean":
                 if not clean_close_retry_for_current_close:
-                    return False
+                    return blocked("close_generation_already_retried", request_state)
                 request_state.clean_close_retry_in_progress = True
                 request_state.clean_close_retry_result = None
                 request_state.clean_close_retry_close_generation = close_generation
@@ -4293,7 +4315,9 @@ class _HTTPBridgeRequestSubmitMixin:
                         now_monotonic >= request_deadline,
                     )
                     request_state.clean_close_retry_result = False
-                    return False
+                    return blocked("deadline_or_request_detached", request_state)
+            if trace is not None:
+                trace.mark_attempted(request_state, source_attempt=source_attempt)
             # A fresh hard-session replay may select a replacement account.
             # The admission lease is account-scoped, so release the old
             # account's lease before reconnecting; the post-reconnect path

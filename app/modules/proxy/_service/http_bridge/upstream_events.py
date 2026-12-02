@@ -70,6 +70,13 @@ from app.modules.proxy._service.http_bridge.accepted_replay import (
     _stage_websocket_request_state_for_replay,
 )
 from app.modules.proxy._service.http_bridge.chat_recovery import _ChatBridgeQuotaRejected
+from app.modules.proxy._service.http_bridge.disconnect_diagnostics import (
+    _disconnect_attempt_key,
+    _disconnect_replay_trace,
+    _disconnect_snapshot,
+    _DisconnectReplayTrace,
+    _log_disconnect_snapshots,
+)
 from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_MISSING_RESPONSE_CREATED_TIMEOUT_DETAIL,
     _await_task_deferring_cancellation,
@@ -230,6 +237,7 @@ from app.modules.proxy.helpers import (
     is_upstream_model_capacity_error,
     is_upstream_usage_limit_rejection,
 )
+from app.modules.proxy.replay_safety import chat_function_call_fingerprint
 from app.modules.proxy.tool_call_dedupe import (
     mark_duplicate_tool_call_downstream_event,
     rewrite_parallel_tool_call_text,
@@ -902,6 +910,12 @@ def _schedule_denied_http_bridge_anchor_clear_retry(
 
 T = TypeVar("T")
 _TEXT_DELTA_EVENT_TYPES = frozenset({"response.output_text.delta", "response.refusal.delta"})
+_DISCONNECT_ACCEPTANCE_EVENT_TYPES = frozenset({"response.created", "response.in_progress", "response.completed"})
+_DISCONNECT_EVENT_TYPES = _DISCONNECT_ACCEPTANCE_EVENT_TYPES | _MODEL_OUTPUT_EVENT_TYPES | frozenset({
+    "response.content_part.added", "response.content_part.done", "response.failed", "response.incomplete", "error",
+    "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
+    "response.output_text.done", "response.function_call_arguments.done",
+})
 _UNSUPPORTED_DURABLE_TOOL_CALL_ITEM_TYPES = frozenset(
     {
         "computer_call",
@@ -2367,6 +2381,13 @@ class _HTTPBridgeUpstreamEventsMixin:
 
                 async with session.pending_lock:
                     archive_request_state = session.pending_requests[0] if len(session.pending_requests) == 1 else None
+                    disconnect_snapshots = [
+                        (_disconnect_attempt_key(request), _disconnect_snapshot(request))
+                        for request in session.pending_requests
+                        if message.kind in {"close", "error"}
+                        and not request.draining_until_terminal
+                        and not request.skip_request_log
+                    ]
                     response_events_seen = max(
                         (request_state.response_event_count for request_state in session.pending_requests),
                         default=0,
@@ -2394,6 +2415,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     )
                 _archive_http_bridge_upstream_message(session, message, archive_request_state)
                 session.last_upstream_close_generation += 1
+                close_generation = session.last_upstream_close_generation
                 session.last_upstream_close_code = message.close_code
                 retried = False
                 # Close code 1009 (message too big) is terminal payload
@@ -2417,19 +2439,42 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # Only a terminal transport message (close or error) may replay
                 # an accepted turn: a protocol-invalid binary frame did not end
                 # the socket, so it keeps the pre-created retry semantics only.
-                if (
-                    not account_neutral
-                    and not payload_too_large_close
-                    and (message.kind in {"close", "error"} or not accepted_response_pending)
-                ):
-                    retried = await self._retry_http_bridge_precreated_request(session)
-                if retried:
-                    continue
                 close_classification = (
                     _classify_upstream_close(message.close_code, response_events_seen=response_events_seen)
                     if message.close_code is not None
                     else None
                 )
+                trace = _DisconnectReplayTrace() if disconnect_snapshots else None
+                token = _disconnect_replay_trace.set(trace) if trace is not None else None
+                interrupted = True
+                try:
+                    if (
+                        not account_neutral
+                        and not payload_too_large_close
+                        and (message.kind in {"close", "error"} or not accepted_response_pending)
+                    ):
+                        retried = await self._retry_http_bridge_precreated_request(session)
+                    elif trace is not None:
+                        trace.block("payload_too_large" if payload_too_large_close else "account_neutral_transport")
+                    interrupted = False
+                finally:
+                    if token is not None:
+                        _disconnect_replay_trace.reset(token)
+                    if trace is not None:
+                        _log_disconnect_snapshots(
+                            disconnect_snapshots,
+                            trace,
+                            close_code=message.close_code,
+                            close_generation=close_generation,
+                            classification=(
+                                f"websocket_close_{close_classification}" if close_classification
+                                else "websocket_transport_error"
+                            ),
+                            replayed=retried,
+                            interrupted=interrupted,
+                        )
+                if retried:
+                    continue
                 # An abrupt drop with no close frame and no response events is
                 # weaker account-health evidence than a graceful pre-created
                 # close, which is already exempted below. Keep the individual
@@ -2832,6 +2877,24 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # physical response.create received an upstream response. Publish
                 # that attempt transition before any later recovery await can
                 # classify the send as eventless.
+                attempt = matched_request_state.response_create_attempt
+                if attempt is not None:
+                    recent_event_types = attempt.disconnect_event_types
+                    if recent_event_types is None:
+                        recent_event_types = deque(maxlen=8)
+                        attempt.disconnect_event_types = recent_event_types
+                    attempt.disconnect_event_count += 1
+                    safe_event_name = (
+                        event_type if event_type is not None and event_type in _DISCONNECT_EVENT_TYPES else "other"
+                    )
+                    recent_event_types.append(safe_event_name)
+                    model_output = event_type in _MODEL_OUTPUT_EVENT_TYPES
+                    if model_output:
+                        attempt.disconnect_output_seen = True
+                    # Anonymous output may be assigned heuristically by the relay.
+                    # Preserve that routing but require explicit identity for confirmation.
+                    if response_id is not None and (model_output or event_type in _DISCONNECT_ACCEPTANCE_EVENT_TYPES):
+                        attempt.disconnect_accepted = True
                 _mark_response_create_attempt_observed(matched_request_state, event_type)
                 if (
                     (created_request_state is not None or event_type in _MODEL_OUTPUT_EVENT_TYPES)
@@ -3054,12 +3117,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             and response_id is None
             and terminal_request_state is not None
             and terminal_request_state is matched_request_state
-            and pending_request_count == 1
-            and not has_other_pending_requests
             and terminal_request_state.terminal_settlement_phase == "claimed"
-            and terminal_request_state.chat_quota_switch_allowed
-            and terminal_request_state.operation_id is None
-            and not terminal_request_state.operation_registered
             and not terminal_request_state.draining_until_terminal
             and terminal_request_state.event_queue is not None
             and terminal_request_state.awaiting_response_created
@@ -3081,36 +3139,60 @@ class _HTTPBridgeUpstreamEventsMixin:
             if quota_code in {"insufficient_quota", "quota_exceeded", "usage_not_included"} or (
                 is_upstream_usage_limit_rejection(error_code=quota_code, message=error_message)
             ):
-                # Fence reuse before the gate is released. The original
-                # consumer retains the logical reservation and health queue.
-                session.upstream_control.reconnect_requested = True
-                session.upstream_control.retire_after_drain = True
-                now = clock.time()
-                error = _websocket_event_health_error(event_type, payload, error_message, now=now)
-                await self._handle_or_defer_precreated_stream_health(
-                    terminal_request_state,
-                    session.account,
-                    error,
-                    "usage_limit_reached" if quota_code in {"upstream_error", "server_error"} else quota_code,
-                )
-                self._cancel_request_state_api_key_reservation_heartbeat(terminal_request_state)
-                await _release_websocket_response_create_gate(
-                    terminal_request_state, session.response_create_gate, scheduler=scheduler
-                )
-                await self._maybe_release_idle_http_bridge_session_lease(session)
-                queue = terminal_request_state.event_queue
-                if queue is None:
-                    await self._release_websocket_request_state_reservation(terminal_request_state)
+                if (
+                    not terminal_request_state.chat_quota_switch_allowed
+                    or terminal_request_state.chat_quota_tool_replay_anchor != session.last_completed_response_id
+                    or pending_request_count != 1
+                    or has_other_pending_requests
+                    or terminal_request_state.operation_id is not None
+                    or terminal_request_state.operation_registered
+                    or terminal_request_state.operation_rebind_required
+                    or terminal_request_state.recovery_attempt_claimed
+                    or (
+                        terminal_request_state.recovery_attempt_dispatched
+                        and terminal_request_state.recovery_attempt_fingerprint is not None
+                    )
+                ):
+                    terminal_request_state.chat_quota_continuity_blocked = (
+                        terminal_request_state.chat_recovery_enabled
+                        and (
+                            terminal_request_state.chat_quota_continuation
+                            or session.last_completed_response_id is not None
+                        )
+                    )
+                else:
+                    # Fence reuse before the gate is released. The original
+                    # consumer retains the logical reservation and health queue.
+                    session.upstream_control.reconnect_requested = True
+                    session.upstream_control.retire_after_drain = True
+                    now = clock.time()
+                    error = _websocket_event_health_error(event_type, payload, error_message, now=now)
+                    await self._handle_or_defer_precreated_stream_health(
+                        terminal_request_state,
+                        session.account,
+                        error,
+                        "usage_limit_reached" if quota_code in {"upstream_error", "server_error"} else quota_code,
+                    )
+                    self._cancel_request_state_api_key_reservation_heartbeat(terminal_request_state)
+                    await _release_websocket_response_create_gate(
+                        terminal_request_state, session.response_create_gate, scheduler=scheduler
+                    )
+                    await self._maybe_release_idle_http_bridge_session_lease(session)
+                    queue = terminal_request_state.event_queue
+                    if queue is None:
+                        await self._release_websocket_request_state_reservation(terminal_request_state)
+                        return
+                    terminal_request_state.chat_quota_rejection = _ChatBridgeQuotaRejected(
+                        session.account.id,
+                        freeze_reset_deadline(error, now=now),
+                        fresh_tool_replay=terminal_request_state.chat_quota_tool_replay_anchor is not None,
+                    )
+                    lifecycle = terminal_request_state.deferred_account_backoff_lifecycle
+                    if lifecycle is not None:
+                        lifecycle.settlement_owned = False
+                    terminal_request_state.terminal_settlement_phase = None
+                    queue.put_nowait(None)
                     return
-                terminal_request_state.chat_quota_rejection = _ChatBridgeQuotaRejected(
-                    session.account.id, freeze_reset_deadline(error, now=now)
-                )
-                lifecycle = terminal_request_state.deferred_account_backoff_lifecycle
-                if lifecycle is not None:
-                    lifecycle.settlement_owned = False
-                terminal_request_state.terminal_settlement_phase = None
-                queue.put_nowait(None)
-                return
 
         if len(grouped_previous_response_request_states) > 1:
             session.upstream_control.reconnect_requested = True
@@ -4279,6 +4361,17 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # (interrupted turn) can receive synthetic interrupted
                 # outputs instead of an upstream missing-tool-output 400.
                 session.last_pending_tool_calls = dict(terminal_request_state.pending_tool_call_types)
+                response = payload.get("response") if isinstance(payload, dict) else None
+                output = response.get("output") if isinstance(response, dict) else None
+                calls = (
+                    chat_function_call_fingerprint(output)
+                    if isinstance(output, list) and terminal_request_state.chat_recovery_enabled
+                    else None
+                )
+                configuration = terminal_request_state.chat_quota_request_configuration
+                session.chat_quota_last_tool_completion = (
+                    (response_id, calls, configuration) if calls is not None and configuration is not None else None
+                )
             # Prefix trimming is only meaningful for list-shaped inputs, so
             # keep the input-count / fingerprint update scoped to that path.
             if terminal_request_state.input_item_count > 0:

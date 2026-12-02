@@ -345,7 +345,7 @@ from app.modules.proxy.schemas import (
     WarmupSkippedAccount,
     WarmupSubmittedAccount,
 )
-from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED
+from app.modules.proxy.selection_errors import ACCOUNT_QUOTA_CONTINUITY_BLOCKED, USAGE_LIMIT_REACHED
 from app.modules.proxy.source_admission import try_claim as try_claim_source_admission
 from app.modules.proxy.source_dispatch import (
     ABANDON_CLIENT_DISCONNECTED_BEFORE_BODY,
@@ -10411,7 +10411,12 @@ def _status_for_error(error_value: OpenAIError | None) -> int:
         return 503
     if error_value and error_value.code in _UNAVAILABLE_SELECTION_ERROR_CODES:
         return 503
-    if error_value and error_value.code in {"rate_limit_exceeded", "usage_limit_reached", "insufficient_quota"}:
+    if error_value and error_value.code in {
+        ACCOUNT_QUOTA_CONTINUITY_BLOCKED,
+        "rate_limit_exceeded",
+        "usage_limit_reached",
+        "insufficient_quota",
+    }:
         return 429
     if error_value and error_value.code in {"invalid_api_key", "invalid_authentication", "token_invalidated"}:
         return 401

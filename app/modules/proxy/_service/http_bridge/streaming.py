@@ -199,6 +199,7 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _websocket_event_error_type,
 )
 from app.modules.proxy._service.http_bridge.upstream_events import (
+    _WEBSOCKET_CLOSED_BEFORE_COMPLETED,
     _abandon_durable_http_bridge_continuity,
 )
 from app.modules.proxy._service.http_bridge.zero_event_recovery import (
@@ -6137,6 +6138,41 @@ class _HTTPBridgeStreamingMixin:
                         # app.modules.proxy.api._mask_previous_response_not_found_error).
                         error_message=PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE,
                     )
+                if request_state.chat_recovery_enabled and block_payload is not None:
+                    # Only the socket reader can attest close-derived codes.
+                    # Keep the upstream message and internal settlement code intact.
+                    error_code = _websocket_event_error_code(block_event_type, block_payload)
+                    public_code = (
+                        request_state.public_stream_terminal_code if error_code == "stream_incomplete" else None
+                    )
+                    if error_code in {
+                        _WEBSOCKET_CLOSED_BEFORE_COMPLETED,
+                        "websocket_service_restart",
+                        "websocket_no_close_frame",
+                    }:
+                        public_code = "stream_incomplete"
+                    if public_code is not None and block_event_type in {"response.failed", "error"}:
+                        response = (
+                            block_payload.get("response") if block_event_type == "response.failed" else block_payload
+                        )
+                        if isinstance(response, dict) and isinstance(error := response.get("error"), dict):
+                            rewritten = {**response, "error": {**error, "code": public_code}}
+                            block_payload = (
+                                {**block_payload, "response": rewritten}
+                                if block_event_type == "response.failed"
+                                else rewritten
+                            )
+                            event_block = ParsedSseBlock(
+                                format_sse_event(block_payload),
+                                block_payload,
+                                is_local=isinstance(event_block, ParsedSseBlock) and event_block.is_local,
+                                response_id_is_local=(
+                                    isinstance(event_block, ParsedSseBlock) and event_block.response_id_is_local
+                                ),
+                                chat_dispatch_state=(
+                                    event_block.chat_dispatch_state if isinstance(event_block, ParsedSseBlock) else None
+                                ),
+                            )
                 if request_state.chat_quota_continuity_blocked and block_event_type == "response.failed":
                     response = block_payload.get("response") if block_payload is not None else None
                     if block_payload is not None and isinstance(response, dict):

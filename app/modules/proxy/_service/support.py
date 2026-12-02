@@ -1060,6 +1060,7 @@ class _WebSocketRequestState:
     zero_event_close_origin: str = "unknown"
     zero_event_close_code: int | None = None
     zero_event_retry_allowed: bool = False
+    public_stream_terminal_code: str | None = None
     chat_dispatch: LocalChatDispatchEvidence | None = None
     chat_recovery_enabled: bool = False
     chat_quota_switch_allowed: bool = False

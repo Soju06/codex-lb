@@ -249,6 +249,27 @@ from app.modules.proxy.tool_call_dedupe import (
 logger = logging.getLogger("app.modules.proxy.service")
 
 
+_WEBSOCKET_CONNECTION_LIMIT = "websocket_connection_limit_reached"
+_WEBSOCKET_CLOSED_BEFORE_COMPLETED = "websocket_closed_before_completed_1000"
+
+
+def classify_public_stream_terminal(
+    close_origin: str, close_code: int | None, error_code: str | None, error_message: str | None
+) -> str | None:
+    # Messages are preserved for display, never used as transport evidence.
+    if error_code == _WEBSOCKET_CONNECTION_LIMIT:
+        return _WEBSOCKET_CONNECTION_LIMIT
+    if error_code is not None:
+        return None
+    if close_origin == "peer" and close_code == 1000:
+        return _WEBSOCKET_CLOSED_BEFORE_COMPLETED
+    if close_origin == "peer" and close_code == 1012:
+        return "websocket_service_restart"
+    if close_origin == "none" and close_code is None:
+        return "websocket_no_close_frame"
+    return None
+
+
 def _is_sse_comment_or_blank(text: str) -> bool:
     return all(not line.strip() or line.startswith(":") for line in text.splitlines())
 
@@ -916,11 +937,23 @@ def _schedule_denied_http_bridge_anchor_clear_retry(
 T = TypeVar("T")
 _TEXT_DELTA_EVENT_TYPES = frozenset({"response.output_text.delta", "response.refusal.delta"})
 _DISCONNECT_ACCEPTANCE_EVENT_TYPES = frozenset({"response.created", "response.in_progress", "response.completed"})
-_DISCONNECT_EVENT_TYPES = _DISCONNECT_ACCEPTANCE_EVENT_TYPES | _MODEL_OUTPUT_EVENT_TYPES | frozenset({
-    "response.content_part.added", "response.content_part.done", "response.failed", "response.incomplete", "error",
-    "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
-    "response.output_text.done", "response.function_call_arguments.done",
-})
+_DISCONNECT_EVENT_TYPES = (
+    _DISCONNECT_ACCEPTANCE_EVENT_TYPES
+    | _MODEL_OUTPUT_EVENT_TYPES
+    | frozenset(
+        {
+            "response.content_part.added",
+            "response.content_part.done",
+            "response.failed",
+            "response.incomplete",
+            "error",
+            "response.reasoning_summary_part.added",
+            "response.reasoning_summary_part.done",
+            "response.output_text.done",
+            "response.function_call_arguments.done",
+        }
+    )
+)
 _UNSUPPORTED_DURABLE_TOOL_CALL_ITEM_TYPES = frozenset(
     {
         "computer_call",
@@ -2476,7 +2509,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                             close_code=message.close_code,
                             close_generation=close_generation,
                             classification=(
-                                f"websocket_close_{close_classification}" if close_classification
+                                f"websocket_close_{close_classification}"
+                                if close_classification
                                 else "websocket_transport_error"
                             ),
                             replayed=retried,
@@ -2484,6 +2518,31 @@ class _HTTPBridgeUpstreamEventsMixin:
                         )
                 if retried:
                     continue
+                # Publish transport provenance separately from stream_incomplete,
+                # which still drives retry eligibility, accounting and settlement.
+                public_terminal = None
+                if message.kind in {"close", "error"}:
+                    public_terminal = classify_public_stream_terminal(
+                        message.close_origin, message.close_code, message.error_code, message.error
+                    )
+                retire_public_terminal = False
+                if public_terminal is not None:
+                    async with session.pending_lock:
+                        for request_state in session.pending_requests:
+                            # Unmatched events veto zero-event replay but cannot prove
+                            # a request's lifecycle. Peer 1000 also qualifies after
+                            # response.created without business output; a completed
+                            # request has already been removed from pending_requests.
+                            accepted_before_completion = (
+                                public_terminal == _WEBSOCKET_CLOSED_BEFORE_COMPLETED
+                                and request_state.response_id is not None
+                                and not request_state.awaiting_response_created
+                            )
+                            if request_state.chat_recovery_enabled and (
+                                request_state.downstream_visible or accepted_before_completion
+                            ):
+                                request_state.public_stream_terminal_code = public_terminal
+                                retire_public_terminal = True
                 # An abrupt drop with no close frame and no response events is
                 # weaker account-health evidence than a graceful pre-created
                 # close, which is already exempted below. Keep the individual
@@ -2541,10 +2600,9 @@ class _HTTPBridgeUpstreamEventsMixin:
                         account_neutral_transport_drop=account_neutral_transport_drop,
                         **(
                             # An admission waiter must not inherit a socket whose
-                            # heartbeat already proved it dead. Other failures
-                            # preserve the existing deferred-retirement handoff.
+                            # heartbeat or trusted transport terminal proved it dead.
                             {"force_retire": True}
-                            if message.error_code == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
+                            if message.error_code == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE or retire_public_terminal
                             else {}
                         ),
                     )
@@ -2788,7 +2846,7 @@ class _HTTPBridgeUpstreamEventsMixin:
     ) -> None:
         connection_expired = (
             event_type in {"error", "response.failed"}
-            and _websocket_event_error_code(event_type, payload) == "websocket_connection_limit_reached"
+            and _websocket_event_error_code(event_type, payload) == _WEBSOCKET_CONNECTION_LIMIT
         )
         if connection_expired:
             # Fence the physical generation before matching can suspend, even

@@ -436,6 +436,173 @@ def committed_chat_stream(monkeypatch, async_client):
     return committed
 
 
+@pytest.mark.parametrize(
+    ("terminal", "expected_code", "expected_message"),
+    [
+        ("restart", "websocket_service_restart", "service restart fixture"),
+        ("abort", "websocket_no_close_frame", "no close frame received or sent"),
+        ("limit", "websocket_connection_limit_reached", "connection expired fixture"),
+        ("near-match", "websocket_connection_limit_reached_extra", "websocket_connection_limit_reached"),
+        ("forged-code", "stream_incomplete", "no close frame received or sent"),
+        ("generic-502", "server_error", "no close frame received or sent"),
+        ("generic-503", "server_error", "service restart fixture"),
+        ("peer-1000-lifecycle", "websocket_closed_before_completed_1000", "close_code=1000"),
+        ("peer-1000-partial", "websocket_closed_before_completed_1000", "close_code=1000"),
+        ("forged-1000", "stream_incomplete", "close_code=1000"),
+        ("peer-1011", "stream_incomplete", "service restart fixture"),
+    ],
+)
+async def test_public_stream_terminal_retires_socket(
+    async_client, app_instance, monkeypatch, committed_chat_stream, terminal, expected_code, expected_message
+):
+    await _install_bridge(async_client, monkeypatch, [])
+    key_id, key_headers = await _chat_key(async_client)
+    lifecycle_only = terminal == "peer-1000-lifecycle"
+    peer_1000 = terminal.startswith("peer-1000-")
+    expect_replacement = terminal in {"restart", "abort", "limit"} or peer_1000
+    old_closed = asyncio.Event()
+    old_output_visible = asyncio.Event()
+    transport = async_client._transport
+    app = transport.app
+
+    async def observe_old_output(scope, receive, send):
+        async def capture(message):
+            await send(message)
+            if b'"content":"OLD"' in message.get("body", b""):
+                old_output_visible.set()
+
+        await app(scope, receive, capture)
+
+    monkeypatch.setattr(transport, "app", observe_old_output)
+    handshakes = []
+    sends = []
+    peer = _ZeroEventLoopbackPeer(stall_handshakes=0)
+
+    async def respond(ws):
+        sends.append(ws.id)
+        frame = await asyncio.wait_for(ws.recv(), timeout=5)
+        if len(sends) != 1:
+            await peer.send_success(ws, frame)
+            await ws.wait_closed()
+            return
+        await asyncio.wait_for(committed_chat_stream.wait(), timeout=5)
+        await ws.send(json.dumps({"type": "response.created", "response": {"id": "resp_old"}}))
+        if lifecycle_only:
+            await ws.send(json.dumps({"type": "response.in_progress", "response": {"id": "resp_old"}}))
+        else:
+            await ws.send(json.dumps({"type": "response.output_text.delta", "delta": "OLD", "output_index": 0}))
+            await asyncio.wait_for(old_output_visible.wait(), timeout=5)
+        if peer_1000:
+            await ws.close(code=1000)
+        elif terminal in {"restart", "peer-1011"}:
+            await ws.close(code=1012 if terminal == "restart" else 1011, reason=expected_message)
+        elif terminal == "abort":
+            ws.transport.abort()
+        else:
+            code = {
+                "limit": "websocket_connection_limit_reached",
+                "near-match": "websocket_connection_limit_reached_extra",
+                "forged-code": "websocket_no_close_frame",
+                "forged-1000": "websocket_closed_before_completed_1000",
+            }.get(terminal, "server_error")
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "error",
+                        "status": int(terminal[-3:]) if terminal.startswith("generic-") else 400,
+                        "error": {"code": code, "type": "server_error", "message": expected_message},
+                    }
+                )
+            )
+        # The connection-limit peer stays open; CLB must close it itself.
+        await ws.wait_closed()
+        old_closed.set()
+
+    async def record_handshake(ws, request):
+        handshakes.append(ws.id)
+        await peer.process_request(ws, request)
+
+    async with serve(respond, "127.0.0.1", 0, process_request=record_handshake) as server:
+        _loopback_transport(monkeypatch, server.sockets[0].getsockname()[1])
+        original_headers = {**key_headers, **_ZERO_EVENT_HEADER} if terminal == "abort" or peer_1000 else key_headers
+        original = await asyncio.wait_for(
+            _post_chat(async_client, "preserve-serial", stream=True, headers=original_headers), timeout=10
+        )
+        assert original.status_code == 200, original.text
+        events = _chat_sse_objects(original)
+        assert events[-1]["error"]["code"] == expected_code, original.text
+        assert expected_message in events[-1]["error"]["message"]
+        assert ('"content":"OLD"' in original.text) is not lifecycle_only
+        assert '"content":"OK"' not in original.text
+        assert sends == handshakes and len(sends) == 1
+        if expect_replacement:
+            await asyncio.wait_for(old_closed.wait(), timeout=5)
+            replacement = await asyncio.wait_for(
+                _post_chat(async_client, "preserve-serial", stream=True, headers=key_headers), timeout=10
+            )
+            assert sends == handshakes and len(set(sends)) == 2
+            assert replacement.status_code == 200, replacement.text
+            assert '"content":"OK"' in replacement.text and '"content":"OLD"' not in replacement.text
+            assert not any("error" in event for event in _chat_sse_objects(replacement))
+            assert replacement.text.count("data: [DONE]") == 1
+    assert await get_proxy_service_for_app(app_instance).drain_persistence_tasks(5)
+    expected_statuses = ["finalized", "released"] if expect_replacement else ["released"]
+    assert sorted(await _reservation_statuses(key_id)) == expected_statuses
+
+
+@pytest.mark.parametrize(
+    ("origin", "close_code", "error_code", "message", "expected"),
+    [
+        ("peer", 1000, None, "", "websocket_closed_before_completed_1000"),
+        ("local", 1000, None, "close_code=1000", None),
+        ("unknown", 1000, None, "close_code=1000", None),
+        ("peer", 1000, "invalid_json_schema", "close_code=1000", None),
+        ("peer", 1012, None, None, "websocket_service_restart"),
+        ("none", None, None, "arbitrary diagnostic", "websocket_no_close_frame"),
+        ("local", 1012, None, "service restart", None),
+        ("unknown", None, None, "no close frame received or sent", None),
+        ("none", None, "upstream_keepalive_timeout", "no close frame received or sent", None),
+        ("none", None, "upstream_websocket_liveness_timeout", "no close frame received or sent", None),
+        (
+            "unknown",
+            None,
+            "websocket_connection_limit_reached",
+            "connection expired",
+            "websocket_connection_limit_reached",
+        ),
+        ("unknown", None, "WEBSOCKET_CONNECTION_LIMIT_REACHED", "connection expired", None),
+        ("unknown", None, "websocket_connection_limit_reached_extra", "connection expired", None),
+    ],
+)
+async def test_public_stream_terminal_classifier(origin, close_code, error_code, message, expected):
+    assert upstream_events.classify_public_stream_terminal(origin, close_code, error_code, message) == expected
+
+
+@pytest.mark.parametrize("error_code", ["invalid_json_schema", "invalid_function_parameters"])
+async def test_public_stream_terminal_prevalidation_rejects_without_sending(async_client, monkeypatch, error_code):
+    connects = await _install_bridge(async_client, monkeypatch, [])
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+    payload = {"model": "gpt-5.4", "messages": [{"role": "user", "content": "Return JSON."}], "stream": True}
+    if error_code == "invalid_json_schema":
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "fixture_schema", "strict": True, "schema": schema},
+        }
+    else:
+        payload["tools"] = [
+            {"type": "function", "function": {"name": "fixture_tool", "strict": True, "parameters": schema}}
+        ]
+    response = await async_client.post(
+        "/v1/chat/completions",
+        json=payload,
+        headers={**_ZERO_EVENT_HEADER, "x-codex-lb-chat-instructions": "preserve-serial"},
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == error_code
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert not connects
+
+
 class _ZeroEventLoopbackPeer(_LoopbackPeer):
     async def send_success(self, ws, frame):
         async def messages():

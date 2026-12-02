@@ -64,9 +64,11 @@ From the application's loopback interface, `GET /internal/drain/status` reports 
 | `request_persistence_state` | `pending`, `drained`, or `unknown` |
 | `request_persistence_pending` | Decimal count of registered persistence owners, present only when observation is known |
 
-A completed HTTP stream can report `in_flight=0`, bridge pending0 and bridge restart blockingfalse while its detached reservation finalizer still reports persistence `pending` with count1. Completed tasks remain counted until their callbacks finish transferring any follow-up ownership. Polling does not wait for settlement, query the database or change admission.
+The persistence fields are diagnostic only. Kubernetes preStop still uses its existing drain and in-flight checks, and lifespan shutdown still waits for persistence using its configured timeout.
 
-Treat absent or unknown observation as unsupported, never as zero. `drained` with count0 means no registered request-persistence ownership at that instant. It does not certify historical write success or replace admission, bridge and graceful-shutdown controls. Updating a later candidate does not add this observation to an already-running predecessor.
+A completed HTTP stream can report `in_flight=0`, zero pending bridge requests, and `http_bridge_restart_blocking=false` while its detached reservation finalizer reports persistence `pending` with count `1`. Completed tasks remain counted until their callbacks finish transferring any follow-up ownership. Polling does not wait for settlement, query the database or change admission.
+
+Treat absent or unknown observation as unsupported, never as zero. `drained` with count `0` means no registered request-persistence ownership at that instant. It does not certify historical write success or replace admission, bridge and graceful-shutdown controls. Updating a later candidate does not add this observation to an already-running predecessor.
 
 ## Auth mode examples
 

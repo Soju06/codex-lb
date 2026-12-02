@@ -2,7 +2,7 @@
 
 ### Requirement: Drain status distinguishes request-persistence ownership
 
-The loopback drain-status response MUST expose the state of tracked proxy request-persistence ownership separately from HTTP bridge activity. It MUST expose `checks.request_persistence_state` as `pending`, `drained` or `unknown`. When the pending count is known, the response MUST expose `checks.request_persistence_pending` as a nonnegative decimal string without task names, request IDs, API-key IDs or content. Missing, invalid or unsupported observation MUST report `unknown` and omit the pending count. Zero registered owners MUST report `drained` and count `0`; a positive count MUST report `pending`.
+The loopback drain status MUST expose tracked request persistence separately from bridge activity as `checks.request_persistence_state` and, when known, `checks.request_persistence_pending`. A zero count MUST report `drained` and a positive count MUST report `pending`. The count MUST be a nonnegative decimal string without task names, IDs or content. Missing, invalid or unsupported observations MUST report `unknown` and omit the count.
 
 #### Scenario: HTTP response ends before reservation settlement
 

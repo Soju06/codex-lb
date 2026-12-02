@@ -119,7 +119,7 @@ class RoutingAvailabilityCache:
     def __init__(self, session_factory: Callable[[], AsyncSession] | None = None) -> None:
         self._session_factory = session_factory
         self._snapshot: dict[str, AccountStatus] | None = None
-        self._local_marks: set[str] = set()
+        self._local_marks: dict[str, object] = {}
         self._refresh_lock = anyio.Lock()
 
     @property
@@ -127,11 +127,11 @@ class RoutingAvailabilityCache:
         return self._snapshot is not None
 
     def mark_unavailable(self, account_id: str) -> None:
-        self._local_marks.add(account_id)
+        self._local_marks[account_id] = object()
         _request_account_routing_bump()
 
     def clear_unavailable(self, account_id: str) -> None:
-        self._local_marks.discard(account_id)
+        self._local_marks.pop(account_id, None)
         if self._snapshot is not None:
             self._snapshot[account_id] = AccountStatus.ACTIVE
         _request_account_routing_bump()
@@ -180,10 +180,9 @@ class RoutingAvailabilityCache:
         Local overlay marks whose committed status became routable again are dropped —
         this is what lets a reactivation or re-authentication served by another replica
         clear this replica's marker without a restart. Only marks that already existed
-        when this refresh started are eligible to be dropped: a mark added while the
-        SELECT is in flight may not be reflected in the rows it read (the status commit
-        can land after the read), so filtering it against that snapshot would silently
-        lose the mark. Such marks are preserved and re-evaluated by the next refresh,
+        when this refresh started are eligible to be dropped. A mark added or renewed
+        while the SELECT is in flight may reflect a status committed after the read.
+        Such marks are preserved and re-evaluated by the next refresh,
         which the mark's own queued ``account_routing`` bump guarantees.
 
         Database errors propagate to the caller: when invoked as an
@@ -194,7 +193,7 @@ class RoutingAvailabilityCache:
         """
         # A full refresh and a point observation publish in read order.
         async with self._refresh_lock:
-            marks_before_refresh = frozenset(self._local_marks)
+            marks_before_refresh = self._local_marks.copy()
             factory = self._session_factory or SessionLocal
             session = factory()
             try:
@@ -204,9 +203,9 @@ class RoutingAvailabilityCache:
                 await close_session(session)
             self._snapshot = snapshot
             self._local_marks = {
-                account_id
-                for account_id in self._local_marks
-                if account_id not in marks_before_refresh
+                account_id: mark
+                for account_id, mark in self._local_marks.items()
+                if mark is not marks_before_refresh.get(account_id)
                 or (status := snapshot.get(account_id)) is None
                 or status in _ROUTING_UNAVAILABLE_STATUSES
             }

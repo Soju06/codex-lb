@@ -114,8 +114,6 @@ A pooled HTTP Responses upstream WebSocket that ends before any response event o
 
 Downstream recovery MUST cancel and await the old reader before closing its socket, then start exactly one replacement reader. The local close MUST NOT count as an upstream clean-close failure, increment the retry circuit, or retire transferred work. The old reader's finalizer MUST keep the session live through replacement selection and connection.
 
-A silent anchored request without a response ID or `response.created` latency MUST become stale within two retire thresholds.
-
 #### Scenario: downstream idle recovery transfers reader ownership
 
 - **GIVEN** the upstream reader is blocked on the current bridge socket
@@ -127,6 +125,15 @@ A silent anchored request without a response ID or `response.created` latency MU
 - **AND** exactly one reader owns the replacement socket
 - **AND** the local close does not open or increment the retry circuit
 - **AND** pending work remains attached to the replacement session
+
+### Requirement: HTTP bridge pre-response idle recovery is bounded
+
+At the default ten-second keepalive interval the bridge MUST start eligible
+pre-response recovery after at most six silent intervals. The watchdog MUST
+use time since upstream activity and the absence of a response ID or
+`response.created` latency. It MUST cap silent anchored grace at two retire
+thresholds and log session state, candidate count, and pending-state verdicts
+when skipping a candidate.
 
 #### Scenario: silent pre-response recovery precedes the client timeout
 

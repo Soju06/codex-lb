@@ -16,13 +16,22 @@ The Accounts page SHALL offer a **Redeem all resets** action to principals with 
 
 ### Requirement: Bulk redeem reuses the per-account redemption path
 
-On confirmation the dashboard SHALL redeem each listed account's own soonest-expiring credit through the per-account consume endpoint, once per account, sequentially, with a distinct `redeem_request_id` per account. It MUST NOT pool credits across accounts or add a bulk backend endpoint, so each redemption keeps the single-account serialization, idempotency ledger, cache invalidation, usage refresh and audit event. A failure on one account MUST NOT stop the rest. The dashboard SHALL report each account's outcome, keep the dialog open while any account failed, and refresh account data afterwards.
+On confirmation the dashboard SHALL redeem each listed account's own
+soonest-expiring credit through the per-account consume endpoint. Each account
+MUST receive one request, sequentially, with a distinct `redeem_request_id`.
+The dashboard MUST NOT pool credits across accounts or use a bulk endpoint.
 
 #### Scenario: Confirming redeems each account once
 - **GIVEN** the dialog lists two accounts
 - **WHEN** the operator confirms
 - **THEN** one consume request is sent per listed account, one after the other, each with its own `redeem_request_id`
 - **AND** the dialog closes and a success notice is shown when every account redeemed
+
+### Requirement: Bulk redeem reports outcomes and refreshes account data
+
+A failure for one account MUST NOT stop processing other accounts. The
+dashboard SHALL report each account's outcome, keep the dialog open while any
+account failed, and refresh account data afterwards.
 
 #### Scenario: One account failing does not hide the others
 - **GIVEN** the dialog lists two accounts and the first consume request is rejected

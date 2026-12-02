@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM ghcr.io/astral-sh/uv:0.13.9 AS uv-bin
+FROM ghcr.io/astral-sh/uv:0.13.10 AS uv-bin
 
 FROM rust:1.99.1-slim-trixie AS native-egress-build
 
@@ -12,7 +12,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked --package codex-lb-egress-worker --bin codex-lb-native-egress \
     && cp target/release/codex-lb-native-egress /tmp/codex-lb-native-egress
 
-FROM oven/bun:1.4.4-alpine AS frontend-build
+FROM oven/bun:1.4.5-alpine AS frontend-build
 
 WORKDIR /app/frontend
 

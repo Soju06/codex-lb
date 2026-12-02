@@ -2,12 +2,17 @@
 
 ### Requirement: Exact typed stream-resume terminals
 
-CLB SHALL emit the exact public error codes `websocket_connection_limit_reached`, `websocket_service_restart`, and `websocket_no_close_frame` for their trusted upstream terminal evidence. The DSH plugin SHALL arm a stream-resume permit only for these exact codes. Message substrings, generic 502/503, local watchdog closes, and unknown provenance SHALL remain ineligible.
+CLB SHALL emit the exact public error codes `websocket_connection_limit_reached`, `websocket_service_restart`, `websocket_no_close_frame`, and `websocket_closed_before_completed_1000` for their trusted upstream terminal evidence. The DSH plugin SHALL arm a stream-resume permit only for these exact codes. Message substrings, generic 502/503, local watchdog closes, and unknown provenance SHALL remain ineligible.
 
 #### Scenario: Trusted 1012 service restart
 
 - **WHEN** CLB observes trusted 1012 service-restart close evidence
 - **THEN** it emits `websocket_service_restart`
+- **AND** the DSH plugin may arm one stream-resume permit if the complete-tool witness is absent
+
+#### Scenario: Peer close 1000 before response.completed
+- **WHEN** CLB observes trusted peer close code 1000 before `response.completed` and deterministic payload validation has not rejected the request
+- **THEN** it emits `websocket_closed_before_completed_1000`
 - **AND** the DSH plugin may arm one stream-resume permit if the complete-tool witness is absent
 
 #### Scenario: No close frame after partial output

@@ -8,7 +8,7 @@ Quota continuity is a separate axis. The existing guard correctly prevents unsaf
 
 **Goals**
 
-- One clean host retry for the three typed transport terminals.
+- One clean host retry for the four typed transport terminals.
 - One safe quota rebind/retry when another eligible account exists.
 - Preserve complete-tool and cancellation hard stops.
 - Preserve standalone zero-event semantics and bound combined sends.
@@ -29,8 +29,9 @@ CLB SHALL emit one of these exact public error codes:
 - `websocket_connection_limit_reached` for the existing connection-expiry terminal.
 - `websocket_service_restart` for trusted 1012 service-restart close evidence.
 - `websocket_no_close_frame` for trusted no-close-frame evidence.
+- `websocket_closed_before_completed_1000` for trusted peer close code 1000 before `response.completed`, after deterministic payload validation has ruled out known invalid schema/function-parameter requests.
 
-The plugin SHALL NOT infer eligibility from message text. Generic `stream_incomplete`, 502/503, local watchdog, and unknown provenance remain ineligible.
+The plugin SHALL NOT infer eligibility from message text. Generic `stream_incomplete`, 502/503, local watchdog, and unknown provenance remain ineligible. Close code 1000 SHALL NOT be retried when CLB has deterministic client-payload evidence such as an invalid strict schema or invalid function parameters; the existing local 400 pre-validation remains authoritative.
 
 Because the stock Chat adapter erases the exact wire code, the plugin SHALL own a single-route trusted `clb` adapter that consumes only structured top-level SSE error codes from the configured trusted endpoint, preserves the existing Chat stream semantics, header waterfall, attribution, cancellation, and host fence, and rejects duplicate route ownership. Global fetch patching, message classification, and cross-request side channels are forbidden.
 

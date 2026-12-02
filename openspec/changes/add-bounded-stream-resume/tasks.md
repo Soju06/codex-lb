@@ -8,15 +8,15 @@ Evidence: unmodified stock rc.3 demonstrated clean same-step retry for three par
 
 ## 2. CLB typed transport terminals
 
-- [ ] 2.1 Add exact public codes `websocket_service_restart` and `websocket_no_close_frame`; preserve `websocket_connection_limit_reached`.
-- [ ] 2.2 Map trusted 1012 service-restart and no-close-frame evidence to the new codes; reject local watchdog, unknown provenance, generic 502/503, and substring matches.
+- [ ] 2.1 Add exact public codes `websocket_service_restart`, `websocket_no_close_frame`, and `websocket_closed_before_completed_1000`; preserve `websocket_connection_limit_reached`.
+- [ ] 2.2 Map trusted 1012 service-restart, no-close-frame, and peer close-1000-before-completed evidence to the new codes; reject local watchdog, unknown provenance, generic 502/503, substring matches, and deterministic invalid-schema/function-parameter payloads.
 - [ ] 2.3 Verify CLB retires the old socket and the replacement request opens a fresh connection without SSE concatenation.
 
 ## 3. Trusted adapter and DSH one-shot stream-resume permit
 
 - [ ] 3.1 Add a plugin-owned single-route `clb` adapter that preserves exact structured terminal codes and retains header waterfall, attribution, Chat semantics, cancellation, and the host fence; reject duplicate ownership.
 - [ ] 3.2 Add plugin state keyed by agent/turn/step/signal with one controlled re-entry.
-- [ ] 3.3 Arm only for the three trusted typed terminals and confirmed absence of complete-tool delivery/handoff.
+- [ ] 3.3 Arm only for the four trusted typed terminals and confirmed absence of complete-tool delivery/handoff.
 - [ ] 3.4 Set zero-event allowance to 0 on the controlled replacement HTTP request.
 - [ ] 3.5 Keep the existing fence, pre-dispatch header, other providers, other requests, cancellation, and second-terminal behavior unchanged.
 
@@ -28,7 +28,7 @@ Evidence: unmodified stock rc.3 demonstrated clean same-step retry for three par
 
 ## 5. Stock and CLB isolation tests
 
-- [ ] 5.1 Partial text, reasoning, and tool-call attempts each recover through a clean second attempt for all three typed terminals.
+- [ ] 5.1 Partial text, reasoning, and tool-call attempts each recover through a clean second attempt for all four typed terminals.
 - [ ] 5.2 Complete tool delivery/handoff race, observer uncertainty, cancellation, second terminal, other request, and other provider do not dispatch again.
 - [ ] 5.3 Combined zero-event then stream-resume sequence without quota rejection/account switching has at most three physical sends and no fourth.
 - [ ] 5.4 Quota tests cover viable alternative retry, whole-pool exhaustion, and unsafe continuity.

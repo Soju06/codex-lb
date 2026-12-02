@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add one clean host-level retry for typed connection-limit, service-restart 1012, and no-close-frame terminals after partial output, and retry quota continuity when a safe eligible alternative account exists.
+**Goal:** Add one clean host-level retry for typed connection-limit, service-restart 1012, no-close-frame, and close-1000-before-completed terminals after partial output, and retry quota continuity when a safe eligible alternative account exists.
 
 **Architecture:** CLB exposes exact typed transport terminals and preserves socket retirement. The DSH plugin owns a one-shot permit at the real host attempt boundary, guarded by an always-active complete-tool witness. Quota continuity evaluates the remaining eligible pool before blocking and reuses the existing safe rebind path.
 
@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Exact typed terminals only: `websocket_connection_limit_reached`, `websocket_service_restart`, `websocket_no_close_frame`.
+- Exact typed terminals only: `websocket_connection_limit_reached`, `websocket_service_restart`, `websocket_no_close_frame`, `websocket_closed_before_completed_1000`.
 - One DSH host retry keyed by the same `agent`, `turn`, `step`, and `signal`.
 - One plugin-owned trusted `clb` adapter; no global fetch patch, no message-text classification, no cross-request side channel.
 - Partial text/reasoning/tool-call chunks are eligible only after stock proof that the new attempt discards them.
@@ -81,7 +81,7 @@ git commit -m "test: probe stock stream-resume boundary"
 
 **Interfaces:**
 - Produces: `classify_public_stream_terminal(close_origin, close_code, error_code, error_message) -> str | None`.
-- Public codes: `websocket_connection_limit_reached`, `websocket_service_restart`, `websocket_no_close_frame`.
+- Public codes: `websocket_connection_limit_reached`, `websocket_service_restart`, `websocket_no_close_frame`, `websocket_closed_before_completed_1000`.
 
 - [ ] **Step 1: Write failing typed-terminal tests**
 
@@ -91,6 +91,9 @@ def test_public_stream_terminal_1012_service_restart():
 
 def test_public_stream_terminal_no_close_frame():
     assert classify_public_stream_terminal("none", None, None, "no close frame received or sent") == "websocket_no_close_frame"
+
+def test_public_stream_terminal_close_1000_before_completed():
+    assert classify_public_stream_terminal("peer", 1000, None, "Upstream websocket closed before response.completed (close_code=1000)") == "websocket_closed_before_completed_1000"
 
 def test_public_stream_terminal_rejects_local_and_unknown():
     assert classify_public_stream_terminal("local", 1012, None, "service restart") is None
@@ -164,6 +167,7 @@ const STREAM_RESUME_CODES = new Set([
   "websocket_connection_limit_reached",
   "websocket_service_restart",
   "websocket_no_close_frame",
+  "websocket_closed_before_completed_1000",
 ])
 
 export function isStreamResumeTerminal(error) {
@@ -299,7 +303,7 @@ git commit -m "fix: bound combined stream recovery sends"
 
 - [ ] **Step 1: Add parameterized fixtures**
 
-For each terminal in `websocket_connection_limit_reached`, `websocket_service_restart`, `websocket_no_close_frame`, and each partial shape in `text`, `reasoning`, `tool-call`, create a first attempt that emits the partial shape and then the exact typed terminal.
+For each terminal in `websocket_connection_limit_reached`, `websocket_service_restart`, `websocket_no_close_frame`, `websocket_closed_before_completed_1000`, and each partial shape in `text`, `reasoning`, `tool-call`, create a first attempt that emits the partial shape and then the exact typed terminal.
 
 - [ ] **Step 2: Assert clean recovery**
 
@@ -317,7 +321,7 @@ Expected: FAIL until the permit and typed terminal path are fully wired.
 - [ ] **Step 5: Run GREEN**
 
 Run: `node --test tests/stock-stream-resume.test.mjs`
-Expected: PASS for all nine combinations.
+Expected: PASS for all twelve combinations.
 
 - [ ] **Step 6: Commit**
 
@@ -422,7 +426,7 @@ Add both fields to the existing recovery panel with atomic save and revision che
 
 - [ ] **Step 5: Update README**
 
-Document the three exact terminals, partial-output behavior, complete-tool hard stop, observer fail-closed rule, replacement zero-event disable, quota policy, bounded send count, and 0-disable option.
+Document the four exact terminals, partial-output behavior, complete-tool hard stop, observer fail-closed rule, replacement zero-event disable, quota policy, bounded send count, and 0-disable option.
 
 - [ ] **Step 6: Run tests**
 

@@ -10,7 +10,7 @@ The current `account_quota_continuity_blocked` behavior is too broad for the agr
 
 - Add a plugin-owned, single-owner trusted `clb` adapter that preserves exact structured terminal codes while retaining the existing header waterfall, attribution, Chat semantics, and host fence.
 - Add a DSH-plugin one-shot stream-resume permit keyed by the same `agent`, `turn`, `step`, and `signal`.
-- Arm the permit only for trusted CLB typed terminals: `websocket_connection_limit_reached`, `websocket_service_restart`, and `websocket_no_close_frame`.
+- Arm the permit only for trusted CLB typed terminals: `websocket_connection_limit_reached`, `websocket_service_restart`, `websocket_no_close_frame`, and `websocket_closed_before_completed_1000`.
 - Allow partial text, reasoning, and tool-call chunks only after stock rc.3 proof that the replacement attempt discards them.
 - Block retry after complete tool-call delivery or scheduling handoff. The observer must be active from attempt start; unavailable, late, or missed observation fails closed.
 - Keep CLB responsible for retiring the old socket and opening a fresh connection; never concatenate a replacement response into an already-output Chat SSE stream.

@@ -110,8 +110,6 @@ An unanchored HTTP bridge request that receives exact `model_not_found` before a
 
 A Responses stream MAY retry exact `model_not_found` only before `response.created` or visible output, and only for account-neutral dispatches. An upstream top-level `response_id`, upstream nested `response.id`, or dispatch-owner binding MUST suppress cross-account retry; a locally generated fallback ID MUST NOT count as acceptance.
 
-SDK-compatible HTTP SSE normalization MUST preserve the upstream response ID when rewriting a model rejection frame. When bounded failover exhausts in SSE mode, the terminal `response.failed` MUST preserve the latest upstream rejection's code, type, message, and parameter.
-
 #### Scenario: ID-less model rejection frame reaches an eligible sibling
 
 - **GIVEN** a movable, account-neutral stream has not received
@@ -174,3 +172,12 @@ SDK-compatible HTTP SSE normalization MUST preserve the upstream response ID whe
 - **THEN** default SSE mode MUST emit `response.failed` with the latest upstream error's code, type, message, and parameter
 - **AND** HTTP-propagating mode MUST return HTTP 500 with that error envelope
 
+#### Scenario: Normalize a model rejection for an SDK-compatible SSE client
+
+- **WHEN** the proxy rewrites the upstream model rejection frame for an HTTP SSE client
+- **THEN** SDK-compatible HTTP SSE normalization MUST preserve the upstream response ID when rewriting a model rejection frame.
+
+#### Scenario: Return the latest rejection when bounded SSE failover exhausts
+
+- **WHEN** bounded failover exhausts in SSE mode
+- **THEN** the terminal `response.failed` MUST preserve the latest upstream rejection's code, type, message, and parameter.

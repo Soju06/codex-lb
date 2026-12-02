@@ -13843,6 +13843,15 @@ async def test_v1_responses_http_bridge_owner_bound_model_not_found_is_not_repla
     upstream.message = message
     connect_calls: list[str | None] = []
     selection_exclusions: list[set[str]] = []
+    terminal_slots: list[tuple[int, int]] = []
+    detach_request = proxy_module.ProxyService._detach_http_bridge_request
+
+    async def observe_terminal_slots(self, session, *, request_state):
+        async with session.pending_lock:
+            terminal_slots.append((len(session.pending_requests), session.queued_request_count))
+        return await detach_request(self, session, request_state=request_state)
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_detach_http_bridge_request", observe_terminal_slots)
 
     async def fake_select_account_with_budget(self, deadline, **kwargs):
         del self, deadline
@@ -13886,6 +13895,7 @@ async def test_v1_responses_http_bridge_owner_bound_model_not_found_is_not_repla
     assert len(selection_exclusions) == 1
     assert len(connect_calls) == 1
     assert len(upstream.sent_text) == 1
+    assert terminal_slots == [(0, 0)]
 
 
 @pytest.mark.asyncio
@@ -19013,6 +19023,78 @@ async def test_v1_responses_http_bridge_retries_accepted_output_free_capacity_er
     assert first_account.id in selection_exclusions[-1]
     assert len(failing_upstream.sent_text) == 1
     assert len(retry_upstream.sent_text) == 1
+
+
+@pytest.mark.parametrize(
+    ("accepted", "failover_enabled"),
+    [(True, True), (False, True), (False, False)],
+    ids=["accepted-capacity-message", "precreated-enabled", "precreated-dashboard-disabled"],
+)
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_model_not_found_replay_policy(
+    async_client, monkeypatch, accepted, failover_enabled
+):
+    dashboard_settings = _make_dashboard_settings()
+    dashboard_settings.deterministic_failover_enabled = failover_enabled
+    app_settings = _make_app_settings(enabled=True)
+    app_settings.deterministic_failover_enabled = not failover_enabled
+    _install_proxy_settings(
+        monkeypatch,
+        app_settings=app_settings,
+        dashboard_settings=dashboard_settings,
+    )
+    monkeypatch.setattr(http_bridge_upstream_events_module, "_ACCOUNT_SELECTION_RECOVERY_DEFAULT_SLEEP_SECONDS", 0.01)
+    first = await _get_account(await _import_account(async_client, "acc_bridge_missing_a", "bridge-missing-a@test.com"))
+    second = await _get_account(
+        await _import_account(async_client, "acc_bridge_missing_b", "bridge-missing-b@test.com")
+    )
+    message = "Selected model is at capacity. Please try a different model."
+    if accepted:
+        failing_upstream = _AcceptedOutputFreeCapacityErrorUpstreamWebSocket(
+            error_code="model_not_found", error_message=message
+        )
+    else:
+        failing_upstream = _ModelNotFoundOnlyUpstreamWebSocket()
+        failing_upstream.message = message
+    replacement = _FakeBridgeUpstreamWebSocket("resp_bridge_missing_replacement")
+    connects, exclusions = _install_two_account_bridge_failover(
+        monkeypatch, first_account=first, second_account=second, upstreams=[failing_upstream, replacement]
+    )
+    response = await async_client.post(
+        "/v1/responses",
+        json={"model": "gpt-5.5", "input": "hello", "stream": True, "prompt_cache_key": "bridge-missing-replay"},
+    )
+
+    assert len(failing_upstream.sent_text) == 1
+    if not accepted and failover_enabled:
+        assert response.status_code == 200
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        assert _assert_single_response_lifecycle_completed(events) == "resp_bridge_missing_replacement_1"
+        assert connects == [first.chatgpt_account_id, second.chatgpt_account_id]
+        assert first.id in exclusions[-1]
+        assert len(replacement.sent_text) == 1
+        return
+
+    assert connects == [first.chatgpt_account_id]
+    assert exclusions == [frozenset()]
+    assert replacement.sent_text == []
+    if accepted:
+        assert response.status_code == 200
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        assert [event["type"] for event in events] == ["response.created", "response.in_progress", "response.failed"]
+        assert events[-1]["response"]["error"] == {
+            "code": "model_not_found",
+            "message": message,
+            "type": "service_unavailable_error",
+        }
+    else:
+        assert response.status_code == 404
+        assert response.json()["error"] == {
+            "code": "model_not_found",
+            "message": message,
+            "param": "model",
+            "type": "invalid_request_error",
+        }
 
 
 class _PromotionUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):

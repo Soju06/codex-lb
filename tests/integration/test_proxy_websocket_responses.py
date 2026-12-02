@@ -4644,7 +4644,7 @@ def test_v1_responses_websocket_reuses_upstream_for_sequential_requests(app_inst
                         separators=(",", ":"),
                     ),
                 ),
-            ]
+            ],
         ],
     )
     connect_calls: list[dict[str, object]] = []
@@ -10562,26 +10562,16 @@ def test_backend_responses_websocket_retries_stale_account_model_route_on_anothe
     )
 
 
-def test_backend_responses_websocket_retries_precreated_model_not_found_on_another_account(app_instance, monkeypatch):
-    """The public WebSocket route retries only an unaccepted model rejection."""
-    first_upstream = _FakeUpstreamWebSocket(
-        [
-            _FakeUpstreamMessage(
-                "text",
-                text=json.dumps(
-                    {
-                        "type": "error",
-                        "status": 404,
-                        "error": {
-                            "type": "invalid_request_error",
-                            "code": "model_not_found",
-                            "message": "The model `gpt-5.5` does not exist or you do not have access to it.",
-                        },
-                    },
-                    separators=(",", ":"),
-                ),
-            )
-        ]
+@pytest.mark.parametrize("failover_enabled", [True, False], ids=["enabled", "dashboard_disabled"])
+def test_backend_responses_websocket_model_not_found_failover(app_instance, monkeypatch, failover_enabled):
+    error = {
+        "type": "invalid_request_error",
+        "code": "model_not_found",
+        "message": "The selected model is at capacity.",
+        "param": "model",
+    }
+    first_upstream = _SequencedUpstreamWebSocket(
+        [], deferred_message_batches=[[_ws_event({"type": "error", "status": 404, "error": error})]]
     )
     second_upstream = _FakeUpstreamWebSocket(_websocket_response_batch("resp_ws_model_not_found_retried"))
     upstreams = [first_upstream, second_upstream]
@@ -10591,7 +10581,7 @@ def test_backend_responses_websocket_retries_precreated_model_not_found_on_anoth
 
     class _FakeSettingsCache:
         async def get(self):
-            return _websocket_settings()
+            return _websocket_settings(deterministic_failover_enabled=failover_enabled)
 
     async def allow_firewall(_websocket):
         return None
@@ -10625,13 +10615,21 @@ def test_backend_responses_websocket_retries_precreated_model_not_found_on_anoth
     with TestClient(app_instance) as client:
         with client.websocket_connect("/backend-api/codex/responses") as websocket:
             websocket.send_text(json.dumps(_websocket_response_create("retry model rejection")))
-            created = json.loads(websocket.receive_text())
-            completed = json.loads(websocket.receive_text())
+            events, disconnect = _receive_until_terminal(websocket)
 
-    assert created["type"] == "response.created"
-    assert completed["type"] == "response.completed"
-    assert selected_accounts == account_ids
-    assert excluded_snapshots == [set(), {account_ids[0]}]
+    assert disconnect is None
+    if failover_enabled:
+        assert [event["type"] for event in events] == ["response.created", "response.completed"]
+        assert selected_accounts == account_ids
+        assert excluded_snapshots == [set(), {account_ids[0]}]
+    else:
+        assert [event["type"] for event in events] == ["error"]
+        assert events[-1]["status"] == 404
+        assert events[-1]["error"] == error
+        assert selected_accounts == account_ids[:1]
+        assert excluded_snapshots == [set()]
+        assert not second_upstream.sent_text
+    assert len(first_upstream.sent_text) == 1
 
 
 @pytest.mark.parametrize(

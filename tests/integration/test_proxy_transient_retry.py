@@ -32,11 +32,12 @@ from app.core.errors import OpenAIErrorDetail, OpenAIErrorEnvelope, openai_error
 from app.core.openai.models import CompactResponsePayload
 from app.core.usage.models import RateLimitPayload, UsagePayload, UsageWindow
 from app.core.utils.request_id import get_request_id, reset_request_id, set_request_id
-from app.core.utils.sse import ParsedSseBlock, parse_sse_data_json
+from app.core.utils.sse import ParsedSseBlock, format_sse_event, parse_sse_data_json
 from app.db.models import Account, AccountStatus, ApiKeyUsageReservation
 from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
 from app.modules.proxy._service import observability as proxy_observability_module
+from app.modules.proxy._service.streaming import retry as stream_retry_module
 from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.proxy.load_balancer import AccountSelection
 from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED
@@ -1845,6 +1846,34 @@ async def test_codex_responses_dashboard_disables_model_rejection_failover(async
 
 
 @pytest.mark.asyncio
+async def test_codex_responses_legacy_entitlement_replays_with_dashboard_failover_disabled(async_client, monkeypatch):
+    accounts = {"acc_legacy_a", "acc_legacy_b"}
+    for account_id in sorted(accounts):
+        await _import_account(async_client, account_id, f"{account_id}@example.com")
+    settings = await async_client.put("/api/settings", json={"deterministicFailoverEnabled": False})
+    assert settings.status_code == 200
+    assert settings.json()["deterministicFailoverEnabled"] is False
+    dispatches = []
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        dispatches.append(account_id)
+        if len(dispatches) == 1:
+            message = "The 'gpt-5.5' model is not supported when using Codex with a ChatGPT account."
+            raise ProxyResponseError(
+                400, openai_error("invalid_request_error", message, error_type="invalid_request_error")
+            )
+        yield _success_sse_event()
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    response = await async_client.post(
+        "/backend-api/codex/responses", json={"model": "gpt-5.5", "instructions": "hi", "input": [], "stream": True}
+    )
+    assert response.status_code == 200
+    assert _extract_events(response.text.splitlines())[-1]["type"] == "response.completed"
+    assert len(dispatches) == 2 and set(dispatches) == accounts
+
+
+@pytest.mark.asyncio
 async def test_codex_responses_retries_model_rejection_after_forced_refresh(async_client, app_instance, monkeypatch):
     account_a = "acc_refresh_model_a"
     account_b = "acc_refresh_model_b"
@@ -2029,10 +2058,129 @@ async def test_stream_http_model_rejection_exhaustion_preserves_sse(
         expected_timeline.extend(
             [("select", replacement_id), (replacement_post, replacement_id), ("close", replacement_id)]
         )
-        expected_eligibility.append((frozenset({first, replacement_id}), None))
-    expected_timeline.append(("select", None))
+        if first_failure != "both_404":
+            expected_eligibility.append((frozenset({first, replacement_id}), None))
+    if first_failure != "both_404":
+        expected_timeline.append(("select", None))
     assert timeline == expected_timeline
     assert eligibility == expected_eligibility
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_kind", ["pool_quota", "loop_deadline", "selector_deadline", "unrelated_pool_quota"])
+@pytest.mark.parametrize("propagate_http_errors", [False, True])
+async def test_stream_retained_http_model_error_takes_precedence(
+    async_client, app_instance, monkeypatch, exit_kind, propagate_http_errors
+):
+    account_id = await _import_account(async_client, "acc_retained_model", "retained-model@example.com")
+    service = get_proxy_service_for_app(app_instance)
+    original_select = service._select_account_with_budget_compatible
+    original_remaining = service._remaining_budget_seconds
+    selected_exclusions: list[frozenset[str]] = []
+    dispatched: list[str | None] = []
+    upstream_error = (
+        ProxyResponseError(503, openai_error("server_error", "Unavailable"), failure_phase="status")
+        if exit_kind == "unrelated_pool_quota"
+        else ProxyResponseError(
+            404,
+            {
+                "error": {
+                    "code": "model_not_found",
+                    "type": "invalid_request_error",
+                    "message": "No model",
+                    "param": "model",
+                }
+            },
+            failure_phase="status",
+        )
+    )
+
+    async def select_account(deadline, **kwargs):
+        selected_exclusions.append(frozenset(kwargs["exclude_account_ids"]))
+        if not dispatched:
+            return await original_select(deadline, **kwargs)
+        if exit_kind == "selector_deadline":
+            raise ProxyResponseError(504, openai_error("upstream_request_timeout", "Proxy request budget exhausted"))
+        assert exit_kind in {"pool_quota", "unrelated_pool_quota"}
+        return AccountSelection(account=None, error_message="Pool quota exhausted", error_code=USAGE_LIMIT_REACHED)
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        dispatched.append(account_id)
+        if len(dispatched) == 1:
+            raise upstream_error
+        yield _success_sse_event()
+
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    if exit_kind == "loop_deadline":
+        monkeypatch.setattr(
+            service, "_remaining_budget_seconds", lambda deadline: 0 if dispatched else original_remaining(deadline)
+        )
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    payload = proxy_module.ResponsesRequest.model_validate(
+        {"model": "gpt-5.5", "instructions": "hi", "input": [], "stream": True}
+    )
+    stream = service.stream_responses(payload, {}, propagate_http_errors=propagate_http_errors)
+    if propagate_http_errors:
+        with pytest.raises(ProxyResponseError) as raised:
+            assert not [block async for block in stream]
+        if exit_kind == "unrelated_pool_quota":
+            assert raised.value.status_code == 429
+            assert raised.value.payload["error"]["code"] == USAGE_LIMIT_REACHED
+        else:
+            assert raised.value is upstream_error
+    else:
+        lines = [line async for block in stream for line in block.splitlines()]
+        (terminal,) = _extract_events(lines)
+        assert terminal["type"] == "response.failed"
+        error = terminal["response"]["error"]
+        if exit_kind == "unrelated_pool_quota":
+            assert error["code"] == USAGE_LIMIT_REACHED
+        else:
+            assert error == upstream_error.payload["error"]
+    assert dispatched == ["acc_retained_model"]
+    assert selected_exclusions == ([frozenset()] if exit_kind == "loop_deadline" else [frozenset(), {account_id}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_type", ["error", "response.failed"])
+@pytest.mark.parametrize("terminal_sequence", [None, 6, 19])
+async def test_public_responses_stream_sequences_buffered_output_before_error(
+    async_client, app_instance, monkeypatch, terminal_type, terminal_sequence
+):
+    error = {"type": "invalid_request_error", "code": "model_not_found", "message": "No model", "param": "model"}
+
+    async def stream_http_responses(*args, **kwargs):
+        yield _sse_event({"type": "response.output_text.delta", "delta": "partial", "sequence_number": 5})
+        frame = (
+            {"type": "error", "response_id": "resp_err", "error": error}
+            if terminal_type == "error"
+            else {"type": "response.failed", "response": {"id": "resp_err", "status": "failed", "error": error}}
+        )
+        if terminal_sequence is not None:
+            frame["sequence_number"] = terminal_sequence
+        yield _sse_event(frame)
+
+    service = get_proxy_service_for_app(app_instance)
+    monkeypatch.setattr(service, "stream_http_responses", stream_http_responses)
+    response = await async_client.post("/v1/responses", json={"model": "gpt-5.5", "input": "hello", "stream": True})
+
+    assert response.status_code == 200
+    events = _extract_events(response.text.splitlines())
+    assert [event["type"] for event in events] == [
+        "response.created",
+        "response.output_item.added",
+        "response.content_part.added",
+        "response.output_text.delta",
+        *([] if terminal_sequence == 6 else ["response.output_item.done"]),
+        "response.failed",
+    ]
+    sequences = [event["sequence_number"] for event in events]
+    assert sequences == sorted(set(sequences))
+    assert sequences[3] == 5
+    assert sequences[-1] == (7 if terminal_sequence is None else terminal_sequence)
+    assert events[0]["response"]["id"] == events[-1]["response"]["id"] == "resp_err"
+    assert events[3]["delta"] == "partial"
+    assert events[-1]["response"]["error"] == error
 
 
 @pytest.mark.asyncio
@@ -2140,6 +2288,71 @@ async def test_stream_model_not_found_sse_frame_fails_over_before_output(async_c
     assert any(event.get("type") == "response.completed" for event in events)
 
 
+@pytest.mark.asyncio
+async def test_stream_model_not_found_sse_then_http_404_stops_after_one_replay(async_client, app_instance, monkeypatch):
+    await _assert_mixed_model_rejections_stop_after_one_replay(
+        async_client, app_instance, monkeypatch, http_first=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_model_not_found_http_404_then_sse_stops_after_one_replay(async_client, app_instance, monkeypatch):
+    await _assert_mixed_model_rejections_stop_after_one_replay(async_client, app_instance, monkeypatch, http_first=True)
+
+
+async def _assert_mixed_model_rejections_stop_after_one_replay(async_client, app_instance, monkeypatch, *, http_first):
+    accounts = {}
+    for suffix in ("a", "b", "c"):
+        account_id = f"acc_model_mixed_{suffix}"
+        accounts[account_id] = await _import_account(async_client, account_id, f"model-mixed-{suffix}@example.com")
+    service = get_proxy_service_for_app(app_instance)
+    selections: list[tuple[str, str | None]] = []
+    _trace_stream_selections(service, monkeypatch, selections)
+    dispatches = []
+    first_error = openai_error("model_not_found", "No model on first account", error_type="invalid_request_error")
+    replacement_error: OpenAIErrorEnvelope = {
+        "error": {
+            "code": "model_not_found",
+            "message": "No model on replacement account",
+            "type": "invalid_request_error",
+            "param": "model",
+        }
+    }
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        dispatches.append(account_id)
+        if len(dispatches) == 1:
+            if http_first:
+                raise ProxyResponseError(404, first_error, failure_phase="status")
+            yield _sse_event({"type": "error", **first_error})
+        elif len(dispatches) == 2:
+            if http_first:
+                yield _sse_event({"type": "error", **replacement_error})
+                return
+            raise ProxyResponseError(404, replacement_error, failure_phase="status")
+        else:
+            yield _success_sse_event()
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    response = await async_client.post(
+        "/backend-api/codex/responses", json={"model": "gpt-5.5", "instructions": "hi", "input": [], "stream": True}
+    )
+
+    if http_first:
+        assert response.status_code == 200
+        events = _extract_events(response.text.splitlines())
+        terminal = events[-1]
+        assert terminal["type"] in {"error", "response.failed"}
+        error = terminal["error"] if terminal["type"] == "error" else terminal["response"]["error"]
+        assert error == replacement_error["error"]
+    else:
+        assert response.status_code == 404
+        assert response.json() == replacement_error
+    first, replacement = dispatches
+    assert first != replacement
+    assert selections == [("select", accounts[first]), ("select", accounts[replacement])]
+
+
 @pytest.mark.parametrize("response_id_shape", ["top_level", "nested", "flat_top_level", "flat_nested"])
 @pytest.mark.asyncio
 async def test_stream_model_not_found_sse_response_id_blocks_replay(async_client, monkeypatch, response_id_shape):
@@ -2207,6 +2420,260 @@ async def test_stream_model_not_found_sse_response_id_blocks_replay(async_client
         for event in events
     )
     assert not any(event.get("type") == "response.completed" for event in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("normalize_in_core", [False, True], ids=["public", "core"])
+async def test_sdk_stream_replays_partial_text_before_nested_id_error(async_client, monkeypatch, normalize_in_core):
+    await _import_account(async_client, "acc_partial_model_error", "partial-model-error@example.com")
+    response_id = "resp_partial_model_error"
+    error = {"type": "invalid_request_error", "code": "model_not_found", "message": "No model", "param": "model"}
+
+    async def fake_stream(*args, **kwargs):
+        yield _sse_event({"type": "response.output_text.delta", "delta": "Partial text"})
+        block = _sse_event({"type": "error", "response": {"id": response_id}, "error": error})
+        if normalize_in_core:
+            block, event_type = core_proxy_module._normalize_stream_payload_for_http_block(block)
+            assert event_type == "response.failed"
+        yield block
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    response = await async_client.post(
+        "/v1/responses", json={"model": "gpt-5.5", "instructions": "hi", "input": [], "stream": True}
+    )
+
+    assert response.status_code == 200
+    events = _extract_events(response.text.splitlines())
+    assert [event["sequence_number"] for event in events] == list(range(6))
+    assert events[0]["type"] == "response.created"
+    assert events[0]["response"]["id"] == response_id
+    assert [event["delta"] for event in events[1:-1] if event["type"] == "response.output_text.delta"] == [
+        "Partial text"
+    ]
+    assert events[-1]["type"] == "response.failed"
+    assert events[-1]["response"]["id"] == response_id
+    assert events[-1]["response"]["error"] == error
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["sdk", "native"])
+@pytest.mark.asyncio
+async def test_stream_failed_with_top_level_response_id(async_client, monkeypatch, native):
+    await _import_account(async_client, "acc_failed_top_level_id", "failed-top-level-id@example.com")
+    response_id = "resp_failed_top_level"
+    error = {"type": "invalid_request_error", "code": "model_not_found", "message": "No model", "param": "model"}
+    frame = {
+        "type": "response.failed",
+        "response_id": response_id,
+        "response": {"object": "response", "status": "failed", "created_at": 1, "error": error},
+    }
+    raw_failure = format_sse_event(frame)
+    dispatches = []
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        dispatches.append(account_id)
+        yield raw_failure
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    response = await async_client.post(
+        "/backend-api/codex/responses" if native else "/v1/responses",
+        json={"model": "gpt-5.5", "instructions": "hi", "input": [], "stream": True},
+        headers=_NATIVE_CODEX_HEADERS if native else {},
+    )
+
+    assert response.status_code == 200
+    assert dispatches == ["acc_failed_top_level_id"]
+    events = _extract_events(response.text.splitlines())
+    if native:
+        assert response.content.count(raw_failure.encode()) == 1
+        assert events == [frame]
+    else:
+        assert [(event["type"], event["response"]["id"]) for event in events] == [
+            ("response.created", response_id),
+            ("response.failed", response_id),
+        ]
+        assert events[-1]["response"]["error"] == error
+
+
+@pytest.mark.parametrize("retained_rejection", [True, False], ids=["retained-404", "local-429"])
+@pytest.mark.asyncio
+async def test_propagating_stream_preserves_model_not_found_over_account_stream_cap(
+    async_client, app_instance, monkeypatch, retained_rejection
+):
+    account_id = await _import_account(async_client, "acc_model_stream_cap", "model-stream-cap@example.com")
+    service = get_proxy_service_for_app(app_instance)
+    select_account = service._select_account_with_budget_compatible
+    selections = []
+    dispatches = []
+    rejection: OpenAIErrorEnvelope = {
+        "error": {"code": "model_not_found", "message": "No model", "type": "invalid_request_error", "param": "model"}
+    }
+    cap_message = "Account stream concurrency limit reached"
+
+    async def select_with_cap(deadline, **kwargs):
+        excluded = set(kwargs["exclude_account_ids"])
+        selections.append(excluded)
+        if retained_rejection and not excluded:
+            return await select_account(deadline, **kwargs)
+        return AccountSelection(account=None, error_code="account_stream_cap", error_message=cap_message)
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        dispatches.append(account_id)
+        if retained_rejection:
+            raise ProxyResponseError(404, rejection, failure_phase="status")
+        yield _success_sse_event()
+
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_with_cap)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    # Exercise terminal selection after the bounded recovery wait is unavailable.
+    monkeypatch.setattr(stream_retry_module, "_account_selection_recovery_sleep_seconds", lambda selection: None)
+    payload = proxy_module.ResponsesRequest.model_validate(
+        {"model": "gpt-5.5", "instructions": "hi", "input": [], "stream": True}
+    )
+    stream = service.stream_responses(payload, {}, propagate_http_errors=True)
+    with pytest.raises(ProxyResponseError) as raised:
+        assert not [block async for block in stream]
+
+    assert dispatches == (["acc_model_stream_cap"] if retained_rejection else [])
+    assert selections == ([set(), {account_id}] if retained_rejection else [set()])
+    if retained_rejection:
+        assert raised.value.status_code == 404
+        assert raised.value.payload == rejection
+    else:
+        assert raised.value.status_code == 429
+        assert raised.value.payload == openai_error("account_stream_cap", cap_message, error_type="rate_limit_error")
+
+
+@pytest.mark.asyncio
+async def test_codex_stream_preserves_sse_model_not_found_over_account_stream_cap(
+    async_client, app_instance, monkeypatch
+):
+    upstream_id = "acc_sse_model_stream_cap"
+    account_id = await _import_account(async_client, upstream_id, "sse-model-stream-cap@example.com")
+    service = get_proxy_service_for_app(app_instance)
+    select_account = service._select_account_with_budget_compatible
+    selections = []
+    dispatches = []
+    error = {"code": "model_not_found", "message": "No model", "type": "invalid_request_error", "param": "model"}
+
+    async def select_with_cap(deadline, **kwargs):
+        excluded = set(kwargs["exclude_account_ids"])
+        selections.append(excluded)
+        if not excluded:
+            return await select_account(deadline, **kwargs)
+        return AccountSelection(
+            account=None, error_code="account_stream_cap", error_message="Account stream concurrency limit reached"
+        )
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        dispatches.append(account_id)
+        yield _sse_event({"type": "error", "error": error})
+
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_with_cap)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(stream_retry_module, "_account_selection_recovery_sleep_seconds", lambda selection: None)
+    response = await async_client.post(
+        "/backend-api/codex/responses", json={"model": "gpt-5.5", "instructions": "hi", "input": [], "stream": True}
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    events = _extract_events(response.text.splitlines())
+    assert not any(event["type"] == "response.completed" for event in events)
+    terminal = events[-1]
+    assert terminal["type"] == "response.failed"
+    assert terminal["response"]["error"] == error
+    assert dispatches == [upstream_id]
+    assert selections == [set(), {account_id}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("created_first", [False, True], ids=["first-frame", "later-frame"])
+async def test_native_stream_keeps_raw_flat_model_error(async_client, monkeypatch, created_first):
+    await _import_account(async_client, "acc_raw_model_error", "raw-model-error@example.com")
+    raw_error = (
+        'event: error\nid: wire-id\ndata: { "type": "error", "code": "model_not_found", '
+        '"message": "No model", "param": "model", "response_id": "resp_raw", "error_type": "custom_error" }\n\n'
+    )
+
+    async def fake_stream(*args, **kwargs):
+        if created_first:
+            yield _sse_event({"type": "response.created", "response": {"id": "resp_raw"}})
+        yield raw_error
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.5", "instructions": "hi", "input": [], "stream": True},
+        headers=_NATIVE_CODEX_HEADERS,
+    )
+
+    assert response.status_code == 200
+    assert response.content.count(raw_error.encode()) == 1
+    assert [event["type"] for event in _extract_events(response.text.splitlines())] == (
+        ["response.created", "error"] if created_first else ["error"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_kind", ["cleanup-deadline", "selection-deadline", "pool-quota"])
+async def test_stream_retry_preserves_terminal_error_at_retry_exit(async_client, app_instance, monkeypatch, exit_kind):
+    account_id = await _import_account(async_client, "acc_retry_exit", "retry-exit@example.com")
+    service = get_proxy_service_for_app(app_instance)
+    select_account = service._select_account_with_budget_compatible
+    remaining_budget = service._remaining_budget_seconds
+    budget_exhausted = False
+    excluded_selections: list[set[str]] = []
+    upstream_attempts: list[str | None] = []
+    resets_at = 1_900_000_000
+    rejection = {"type": "invalid_request_error", "code": "model_not_found", "message": "No model", "param": "model"}
+
+    async def select_on_retry(deadline, **kwargs):
+        excluded = kwargs["exclude_account_ids"]
+        if account_id not in excluded:
+            return await select_account(deadline, **kwargs)
+        excluded_selections.append(set(excluded))
+        if exit_kind == "selection-deadline":
+            raise ProxyResponseError(504, openai_error("upstream_request_timeout", "Proxy request budget exhausted"))
+        assert exit_kind == "pool-quota"
+        return AccountSelection(
+            account=None, error_code=USAGE_LIMIT_REACHED, error_message="Pool quota exhausted", resets_at=resets_at
+        )
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        nonlocal budget_exhausted
+        upstream_attempts.append(account_id)
+        if exit_kind == "pool-quota":
+            raise ProxyResponseError(
+                502, openai_error("bad_gateway", "Upstream gateway failed"), failure_phase="status"
+            )
+        try:
+            yield _sse_event({"type": "error", "error": rejection})
+        finally:
+            budget_exhausted = exit_kind == "cleanup-deadline"
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_on_retry)
+    monkeypatch.setattr(
+        service, "_remaining_budget_seconds", lambda deadline: 0 if budget_exhausted else remaining_budget(deadline)
+    )
+    payload = proxy_module.ResponsesRequest.model_validate(
+        {"model": "gpt-5.5", "instructions": "hi", "input": [], "stream": True}
+    )
+    stream = service.stream_responses(payload, {})
+    (terminal,) = _extract_events([line async for block in stream for line in block.splitlines()])
+
+    assert upstream_attempts == ["acc_retry_exit"]
+    assert excluded_selections == ([] if exit_kind == "cleanup-deadline" else [{account_id}])
+    assert terminal["type"] == "response.failed"
+    if exit_kind == "pool-quota":
+        assert terminal["response"]["error"] == {
+            "type": USAGE_LIMIT_REACHED,
+            "code": USAGE_LIMIT_REACHED,
+            "message": "Pool quota exhausted",
+            "resets_at": resets_at,
+        }
+    else:
+        assert terminal["response"]["error"] == rejection
 
 
 @pytest.mark.asyncio

@@ -91,7 +91,7 @@ from app.core.resilience.network_recovery import (
     ProcessNetworkRecovery,
     process_network_error_code,
 )
-from app.core.resilience.toggles import bind_resilience_toggles
+from app.core.resilience.toggles import bind_resilience_toggles, current_resilience_toggles
 from app.core.types import JsonValue
 from app.core.upstream_proxy import UpstreamProxyRouteError
 from app.core.utils.request_id import get_request_id, reset_request_id, set_request_id
@@ -5974,7 +5974,9 @@ class _WebSocketMixin:
                 request_state.request_text = safe_request_text
         if retry_error_code in _WEBSOCKET_MODEL_REJECTION_REPLAY_CODES:
             retry_text = None
-            if not request_state.file_required_preferred_account:
+            if not request_state.file_required_preferred_account and (
+                retry_error_code != "model_not_found" or current_resilience_toggles().deterministic_failover_enabled
+            ):
                 retry_text = _prepare_websocket_request_state_for_account_switch(request_state)
             if retry_text is not None and not _websocket_accepted_replay_can_switch_account(request_state):
                 # Decide ownership only after the body prep: a proxy-injected

@@ -36,6 +36,7 @@ from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler, clock_f
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.errors import (
     SYNTHETIC_TRANSPORT_FAILURE_CODES,
+    ResponseFailedEvent,
     openai_error,
     synthetic_transport_failure_event,
 )
@@ -1251,6 +1252,25 @@ class _StreamingRetryMixin:
                 )
             return format_sse_event({**event, "status_code": exc.status_code})
 
+        def _retained_model_rejection() -> _RetryableStreamError | ProxyResponseError | None:
+            retained = last_retryable_stream_error
+            if isinstance(retained, ProxyResponseError):
+                error = _parse_openai_error(retained.payload)
+                if error is not None and _normalize_error_code(error.code, error.type) == "model_not_found":
+                    return retained
+            elif retained is not None and retained.code == "model_not_found":
+                return retained
+            return None
+
+        def _stream_rejection_event(exc: _RetryableStreamError) -> ResponseFailedEvent:
+            return response_failed_event(
+                exc.code,
+                str(exc.error.get("message") or "Upstream error"),
+                error_type=exc.error_type or "server_error",
+                response_id=request_id,
+                error_param=exc.error_param,
+            )
+
         async def _retry_account_model_rejection(
             exc: ProxyResponseError,
             account: Account,
@@ -1265,6 +1285,9 @@ class _StreamingRetryMixin:
                 error.code if error else None,
                 error.type if error else None,
             )
+            if account_model_replay_attempted and error_code == "model_not_found":
+                # HTTP and SSE model rejections share one replacement account.
+                return False
             if not _is_account_model_unsupported_error(
                 code=error_code,
                 message=error.message if error else None,
@@ -1278,7 +1301,6 @@ class _StreamingRetryMixin:
             )
             can_try_other_account = bool(
                 not account_model_replay_attempted
-                and resilience.deterministic_failover_enabled
                 and proxy._remaining_budget_seconds(deadline) > 0
                 and not _stream_owner_bound_to(account)
                 and attempt < max_attempts - 1
@@ -1384,8 +1406,10 @@ class _StreamingRetryMixin:
             for attempt in range(max_attempts):
                 remaining_budget = proxy._remaining_budget_seconds(deadline)
                 if remaining_budget <= 0:
-                    if last_account_model_rejection is not None or (
-                        not propagate_http_errors and isinstance(last_retryable_stream_error, ProxyResponseError)
+                    if (
+                        last_account_model_rejection is not None
+                        or _retained_model_rejection() is not None
+                        or (not propagate_http_errors and isinstance(last_retryable_stream_error, ProxyResponseError))
                     ):
                         break
                     await _drain_pending_post_refresh_penalty_on_terminal(settlement)
@@ -1454,6 +1478,20 @@ class _StreamingRetryMixin:
                         error_code = _normalize_error_code(error.code if error else None, error.type if error else None)
                         error_message = error.message if error else None
                         if _facade()._is_proxy_budget_exhausted_error(exc):
+                            if last_account_model_rejection is not None:
+                                if propagate_http_errors:
+                                    raise last_account_model_rejection
+                                yield await _render_account_model_rejection(
+                                    last_account_model_rejection,
+                                    account_id=last_account_model_rejection_account_id,
+                                )
+                                return
+                            rejection = _retained_model_rejection()
+                            if isinstance(rejection, _RetryableStreamError):
+                                yield format_sse_event(_stream_rejection_event(rejection))
+                                return
+                            if propagate_http_errors and isinstance(rejection, ProxyResponseError):
+                                raise rejection
                             if not propagate_http_errors and isinstance(
                                 last_retryable_stream_error, ProxyResponseError
                             ):
@@ -1653,14 +1691,7 @@ class _StreamingRetryMixin:
                             raise last_pre_dispatch_transport_error
                         yield _render_http_stream_error(last_pre_dispatch_transport_error, pre_dispatch=True)
                         return
-                    if not propagate_http_errors and isinstance(last_retryable_stream_error, ProxyResponseError):
-                        await _drain_pending_post_refresh_penalty_on_terminal(settlement)
-                        yield _render_http_stream_error(last_retryable_stream_error)
-                        return
-                    if selection.error_code == USAGE_LIMIT_REACHED and not (
-                        isinstance(last_retryable_stream_error, _RetryableStreamError)
-                        and last_retryable_stream_error.code == "model_not_found"
-                    ):
+                    if selection.error_code == USAGE_LIMIT_REACHED and _retained_model_rejection() is None:
                         await _drain_pending_post_refresh_penalty_on_terminal(settlement)
                         no_accounts_msg = selection.error_message or "Usage limit reached"
                         status_code, error_payload = selection_failure_response(selection)
@@ -1695,8 +1726,18 @@ class _StreamingRetryMixin:
                             )
                         )
                         return
+                    if not propagate_http_errors and isinstance(last_retryable_stream_error, ProxyResponseError):
+                        await _drain_pending_post_refresh_penalty_on_terminal(settlement)
+                        yield _render_http_stream_error(last_retryable_stream_error)
+                        return
                     if selection.error_code in _LOCAL_ACCOUNT_CAP_ERROR_CODES:
                         await _drain_pending_post_refresh_penalty_on_terminal(settlement)
+                        retained_rejection = _retained_model_rejection()
+                        if isinstance(retained_rejection, _RetryableStreamError):
+                            yield format_sse_event(_stream_rejection_event(retained_rejection))
+                            return
+                        if propagate_http_errors and isinstance(retained_rejection, ProxyResponseError):
+                            raise retained_rejection
                         no_accounts_msg = selection.error_message or "Local account capacity is exhausted"
                         error_code = selection.error_code
                         event = response_failed_event(
@@ -1763,13 +1804,7 @@ class _StreamingRetryMixin:
                         return
                     if last_retryable_stream_error is not None:
                         error_message = str(last_retryable_stream_error.error.get("message") or "Upstream error")
-                        event = response_failed_event(
-                            last_retryable_stream_error.code,
-                            error_message,
-                            error_type=last_retryable_stream_error.error_type or "server_error",
-                            response_id=request_id,
-                            error_param=last_retryable_stream_error.error_param,
-                        )
+                        event = _stream_rejection_event(last_retryable_stream_error)
                         yield format_sse_event(event)
                         await proxy._write_request_log(
                             affinity_observation=affinity_observation,
@@ -2743,6 +2778,8 @@ class _StreamingRetryMixin:
                                     # Budget spent during the wait: surface the
                                     # original rejection below (one health write).
                                 if action == "failover_next":
+                                    if code == "model_not_found":
+                                        account_model_replay_attempted = True
                                     await _handle_or_defer_keyed_stream_health(
                                         account,
                                         _upstream_error_from_openai(error),
@@ -3497,6 +3534,8 @@ class _StreamingRetryMixin:
                                 # Budget spent during the wait: surface the
                                 # original rejection below (one health write).
                             if action == "failover_next":
+                                if current_error_code == "model_not_found":
+                                    account_model_replay_attempted = True
                                 await _handle_or_defer_keyed_stream_health(
                                     account,
                                     current_error_payload,
@@ -3656,8 +3695,7 @@ class _StreamingRetryMixin:
                     yield format_sse_event(event)
                     return
             await _drain_pending_post_refresh_penalty_on_terminal(settlement)
-            # When HTTP error propagation is enabled and the last failure was
-            # a transient 500, re-raise to preserve the upstream status/payload.
+            # Preserve the retained upstream status and payload when propagating HTTP errors.
             if last_account_model_rejection is not None:
                 if propagate_http_errors:
                     raise last_account_model_rejection
@@ -3682,13 +3720,7 @@ class _StreamingRetryMixin:
                 return
             if last_retryable_stream_error is not None:
                 retries_exhausted_msg = str(last_retryable_stream_error.error.get("message") or "Upstream error")
-                event = response_failed_event(
-                    last_retryable_stream_error.code,
-                    retries_exhausted_msg,
-                    error_type=last_retryable_stream_error.error_type or "server_error",
-                    response_id=request_id,
-                    error_param=last_retryable_stream_error.error_param,
-                )
+                event = _stream_rejection_event(last_retryable_stream_error)
                 if last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES:
                     event = synthetic_transport_failure_event(event)
                 if not (

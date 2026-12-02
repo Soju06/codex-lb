@@ -748,11 +748,14 @@ def _raw_stream_error_fields(
     raw_error_type = _websocket_event_error_type(event_type, event_payload)
     raw_error_message = _websocket_event_error_message(event_type, event_payload)
     raw_error_param = _websocket_event_error_param(event_type, event_payload)
+    raw_error_code = _websocket_event_error_code(event_type, event_payload)
+    if raw_error_code == "model_not_found" and raw_error_type is None:
+        raw_error_type = "invalid_request_error"
     return (
         raw_error_type,
         raw_error_message,
         raw_error_param,
-        _normalize_error_code(_websocket_event_error_code(event_type, event_payload), raw_error_type),
+        _normalize_error_code(raw_error_code, raw_error_type),
     )
 
 
@@ -874,7 +877,9 @@ def _rewrite_malformed_stream_error_event(
     event_payload: dict[str, JsonValue] | None,
     response_id: str,
 ) -> tuple[str, OpenAIEvent | None, dict[str, JsonValue] | None, str | None] | None:
-    """Normalize a flat model rejection before the SDK malformed-error fallback.
+    """Normalize incomplete failure envelopes for public SDK streams.
+
+    An upstream ID on a failed frame belongs in its nested response for SDK consumers.
 
     A malformed frame like ``{"type":"error","message":"..."}`` classifies as
     ``error`` but carries no error envelope (``event`` is None or has no
@@ -883,21 +888,26 @@ def _rewrite_malformed_stream_error_event(
     frame is not a malformed error (well-formed errors keep their
     envelope-driven handling).
     """
+    if not enforce_openai_sdk_contract or not isinstance(event_payload, dict):
+        return None
+    if event_type == "response.failed":
+        response = event_payload.get("response")
+        upstream_id = event_payload.get("response_id")
+        if isinstance(response, dict) and not response.get("id") and isinstance(upstream_id, str) and upstream_id:
+            normalized = {**event_payload, "response": {**response, "id": upstream_id}}
+            block = format_sse_event(normalized)
+            return block, parse_sse_event(block), normalized, event_type
+        return None
     if event_type != "error":
         return None
-    if (event is not None and event.error is not None) or not isinstance(event_payload, dict):
+    if event is not None and event.error is not None:
         return None
-    if event_payload.get("code") == "model_not_found" and (
-        enforce_openai_sdk_contract
-        or not is_upstream_model_capacity_error(_websocket_event_error_message(event_type, event_payload))
-    ):
+    if event_payload.get("code") == "model_not_found":
         error = {key: event_payload[key] for key in ("code", "message", "param") if key in event_payload}
         error["type"] = "invalid_request_error"
         normalized = {**event_payload, "error": error}
         block = format_sse_event(normalized)
         return block, parse_sse_event(block), normalized, event_type
-    if not enforce_openai_sdk_contract:
-        return None
     message_value = event_payload.get("message")
     message = message_value.strip() if isinstance(message_value, str) and message_value.strip() else "Upstream error"
     return _build_rewritten_stream_response_failed_event(

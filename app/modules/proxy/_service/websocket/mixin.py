@@ -355,6 +355,7 @@ from app.modules.proxy._service.support import (
     _StreamSettlement,
     _wait_for_websocket_continuity_gap,
     _websocket_full_replay_should_wait_for_continuity,
+    _websocket_unacknowledged_dispatch,
     _WebSocketConnectFailureEmitted,
     _WebSocketContinuityState,
     _WebSocketReceiveTimeout,
@@ -1293,15 +1294,12 @@ async def _process_upstream_websocket_transport_end(
     replay_refusal_reasons: list[str] = []
     replay_request_state = None
     message_error_code = getattr(message, "error_code", None)
-    # Close code 1009 (message too big) is terminal payload evidence, not
-    # transport evidence: the frame this request produced exceeded a
-    # websocket message-size limit, so replaying the identical frame —
-    # transparent or pre-created — can only repeat it. Classify it as the
-    # non-retryable client error ``payload_too_large`` with no account
-    # penalty, exclusion or rotation (allow-bounded-inline-images-on-bridge).
+    # A peer 1009 suppresses replay and account penalties for this socket.
+    # Only a lone unacknowledged dispatch can take the client payload error.
     payload_too_large_close = is_upstream_message_too_big_close_code(message.close_code)
-    if payload_too_large_close:
-        message_error_code = "payload_too_large"
+    payload_rejection_attributed = (
+        payload_too_large_close and len(reader_owned) == 1 and _websocket_unacknowledged_dispatch(reader_owned[0])
+    )
     # A classified local transport failure says nothing about whether an
     # already-sent response.create was accepted. Keep it account-neutral and
     # terminal: replay here could duplicate work, billing, or tool side effects.
@@ -1353,13 +1351,15 @@ async def _process_upstream_websocket_transport_end(
         pending_requests=reader_owned,
         pending_lock=anyio.Lock(),
         error_code=(
-            "stream_incomplete"
-            if message_error_code == UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
+            "payload_too_large"
+            if payload_rejection_attributed
+            else "stream_incomplete"
+            if payload_too_large_close or message_error_code == UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
             else message_error_code or "stream_incomplete"
         ),
         error_message=(
             _upstream_websocket_payload_too_large_message()
-            if payload_too_large_close
+            if payload_rejection_attributed
             else _upstream_websocket_disconnect_message(message)
         ),
         api_key=api_key,

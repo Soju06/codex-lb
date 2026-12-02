@@ -60,5 +60,6 @@ A 4,999,999-byte PNG rides the bridge verbatim on the thread's existing
 connection. A 5,000,001-byte PNG gets 400 `payload_too_large` before any
 upstream send. Five 4.9 MB images plus long history (frame > 16 MiB but
 < 64 MiB) are locally admitted; if the upstream then closes 1009, the client
-sees the terminal 400/SSE `payload_too_large`, the account stays healthy,
-and the next turn on the thread proceeds.
+sees `payload_too_large` when the peer closes before acknowledging the
+only pending request. A streamed turn settles under the
+[close contract](specs/responses-api-compat/spec.md#requirement-message-too-large-closes-are-terminal).

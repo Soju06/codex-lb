@@ -34264,8 +34264,10 @@ def test_model_replacement_evidence_only_exempts_the_rejected_image_attempt() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("peer_rejection", [False, True])
 async def test_http_bridge_reader_failure_classifies_each_operation_from_its_own_events(
     monkeypatch: pytest.MonkeyPatch,
+    peer_rejection: bool,
 ) -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     eventless = proxy_service._WebSocketRequestState(
@@ -34302,6 +34304,9 @@ async def test_http_bridge_reader_failure_classifies_each_operation_from_its_own
         response_event_count=0,
     )
     buffered_output.upstream_model_output_seen = True
+    for request in (eventless, streamed, buffered_output):
+        request.response_create_sent_at = 1.0
+        request.operation_dispatched = True
     session = _make_bridge_session(
         key_value="per-operation-close-classification",
         pending_requests=deque([eventless, streamed, buffered_output]),
@@ -34316,15 +34321,25 @@ async def test_http_bridge_reader_failure_classifies_each_operation_from_its_own
     update_operation.side_effect = lambda *args, **kwargs: event_order.append(f"update:{kwargs['state']}")
     service._http_bridge_operation_event_batcher = cast(Any, SimpleNamespace(discard_operation=discard_operation))
     monkeypatch.setattr(http_bridge_upstream_events_module, "_update_http_bridge_operation_state", update_operation)
-    monkeypatch.setattr(service, "_fail_pending_websocket_requests", AsyncMock())
-    monkeypatch.setattr(service, "_retire_stale_pending_http_bridge_session", AsyncMock())
+    mark_rejected = AsyncMock()
+    service._durable_bridge = cast(Any, SimpleNamespace(mark_operation_rejected=mark_rejected))
+    fail_pending = AsyncMock()
+    retire = AsyncMock()
+    monkeypatch.setattr(service, "_fail_pending_websocket_requests", fail_pending)
+    monkeypatch.setattr(service, "_retire_stale_pending_http_bridge_session", retire)
 
     await service._fail_http_bridge_reader_and_maybe_retire(
         session,
-        error_code="stream_incomplete",
+        error_code="payload_too_large" if peer_rejection else "stream_incomplete",
         error_message="closed",
+        upstream_close_code=1009 if peer_rejection else None,
+        penalize_account=not peer_rejection,
     )
 
+    mark_rejected.assert_not_awaited()
+    assert fail_pending.await_args.kwargs["error_code"] == "stream_incomplete"
+    assert fail_pending.await_args.kwargs["penalize_account"] is not peer_rejection
+    assert retire.await_args.kwargs["detail"] == ("payload_too_large" if peer_rejection else "stream_incomplete")
     assert [call.kwargs["state"] for call in update_operation.await_args_list] == [
         "unknown",
         "acknowledged",

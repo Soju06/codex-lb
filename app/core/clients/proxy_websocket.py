@@ -97,6 +97,7 @@ REALTIME_LIVE_CALL_ID_ROUTE_REGEX = (
 _LIVE_CALL_ID_PATTERN = re.compile(rf"{REALTIME_LIVE_CALL_ID_ROUTE_REGEX}\Z")
 UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE = "upstream_websocket_liveness_timeout"
 UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE = "upstream_websocket_receive_limit"
+_UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_MESSAGE = "Upstream websocket response exceeded the local receive limit"
 _WEBSOCKETS_KEEPALIVE_TIMEOUT_REASON = "keepalive ping timeout"
 _AIOHTTP_HEARTBEAT_TIMEOUT_PREFIX = "No PONG received after "
 
@@ -354,17 +355,16 @@ async def _raise_websocket_send_error(
     endpoint_id: str | None = None,
     uses_proxy: bool,
 ) -> NoReturn:
-    # Only a received peer close proves peer rejection; a local-only close
-    # can instead reflect our receive limit and must retain transport semantics.
-    if (
-        isinstance(exc, ConnectionClosedError)
-        and exc.rcvd is not None
-        and is_upstream_message_too_big_close_code(exc.rcvd.code)
-        and not _websockets_local_receive_limit(exc)
-    ):
-        raise UpstreamWebSocketTransportError(
-            upstream_websocket_payload_too_large_message(), error_code="payload_too_large"
-        ) from None
+    if isinstance(exc, ConnectionClosedError):
+        if _websockets_local_receive_limit(exc):
+            # A connection-local size limit gives no process-network failure signal.
+            raise UpstreamWebSocketTransportError(
+                _UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_MESSAGE, error_code=UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
+            ) from None
+        if exc.rcvd is not None and is_upstream_message_too_big_close_code(exc.rcvd.code):
+            raise UpstreamWebSocketTransportError(
+                upstream_websocket_payload_too_large_message(), error_code="payload_too_large"
+            ) from None
     error_code = _websocket_transport_error_code(exc, uses_proxy=uses_proxy)
     await _rotate_after_websocket_network_failure(error_code)
     # A send exception does not prove whether the peer received the complete
@@ -1427,7 +1427,7 @@ async def connect_live_websocket(
 def _websocket_receive_limit_message() -> UpstreamWebSocketMessage:
     return UpstreamWebSocketMessage(
         kind="error",
-        error="Upstream websocket response exceeded the local receive limit",
+        error=_UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_MESSAGE,
         error_code=UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE,
         transport_ended=True,
     )

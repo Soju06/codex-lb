@@ -32,11 +32,11 @@ here; the contracts below are local engineering policy under that evidence.
   malformed base64, `file_id`/`sediment` references and `image_generation`
   requests keep today's bypass/reject behavior; any unsupported shape
   anywhere wins over an over-budget sibling.
-- **Peer close 1009 is terminal payload evidence.** The bridge returns 400
-  before HTTP commitment and a terminal SSE failure after commitment. Direct
-  WebSocket clients with sequenced output receive a 1011 socket close to
-  preserve event ordering. Local receive-cap exhaustion is an ambiguous
-  transport outcome.
+- **Peer close 1009 ends pending work.** A single unacknowledged dispatch
+  receives 400. Accepted requests and requests on a socket with multiple
+  pending dispatches settle as interrupted streams. The direct relay
+  closes the downstream socket with 1011 after sequenced output. A local
+  receive limit follows the ambiguous transport path.
 - **Python transport plumbing for the 64 MiB envelope.** This change carries
   Python per-connection sizing. Native large-frame IPC is deferred.
 

@@ -9,7 +9,12 @@ import pytest_asyncio
 from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
 
-from app.core.clients.proxy_websocket import UpstreamWebSocketTransportError, WebsocketsUpstreamWebSocket
+from app.core.clients import proxy_websocket
+from app.core.clients.proxy_websocket import (
+    UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE,
+    UpstreamWebSocketTransportError,
+    WebsocketsUpstreamWebSocket,
+)
 from app.dependencies import get_proxy_service_for_app
 from app.modules.proxy import service as proxy_module
 from app.modules.proxy._service import support as proxy_support
@@ -77,13 +82,17 @@ async def inline_bridge_transport(async_client, app_instance, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/v1/responses", "/v1/responses/"])
-async def test_peer_1009_send_is_terminal_and_next_image_succeeds(
-    async_client, inline_bridge_transport, monkeypatch, path
+@pytest.mark.parametrize("peer_rejection", [True, False], ids=["peer-rejection", "local-receive-limit"])
+async def test_send_close_1009_is_terminal_and_next_image_succeeds(
+    async_client, inline_bridge_transport, monkeypatch, path, peer_rejection
 ):
     state = inline_bridge_transport
     penalty = AsyncMock()
     monkeypatch.setattr(proxy_module.ProxyService, "_handle_stream_error", penalty)
-    exc = ConnectionClosedError(Close(1009, "too big"), Close(1009, "too big"), True)
+    rotate = AsyncMock()
+    monkeypatch.setattr(proxy_websocket, "_rotate_after_websocket_network_failure", rotate)
+    close = Close(1009, "message too big")
+    exc = ConnectionClosedError(close if peer_rejection else None, close, True if peer_rejection else None)
     adapter = WebsocketsUpstreamWebSocket(SimpleNamespace(send=AsyncMock(side_effect=exc)))
 
     class Rejected(_PromotionUpstreamWebSocket):
@@ -115,9 +124,16 @@ async def test_peer_1009_send_is_terminal_and_next_image_succeeds(
         ],
     }
     response = await async_client.post(path, json=body, follow_redirects=True)
-    assert response.status_code == 400
-    assert response.json()["error"]["code"] == "payload_too_large"
-    assert response.json()["error"]["type"] == "invalid_request_error"
+    error = response.json()["error"]
+    if peer_rejection:
+        assert response.status_code == 400
+        assert error["code"] == "payload_too_large"
+        assert error["type"] == "invalid_request_error"
+    else:
+        assert response.status_code == 502
+        assert error["code"] == UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
+        assert "Automatic replay was suppressed" in error["message"]
+    rotate.assert_not_awaited()
     assert len(rejected.sent_text) == 1
     assert state.connects == 1
     penalty.assert_not_awaited()
@@ -137,5 +153,13 @@ async def test_send_classification_requires_received_peer_1009(method, payload, 
     adapter = WebsocketsUpstreamWebSocket(connection)
     with pytest.raises(UpstreamWebSocketTransportError) as error:
         await getattr(adapter, method)(payload)
-    assert error.value.error_code == ("payload_too_large" if peer == 1009 else "upstream_unavailable")
+    assert (
+        error.value.error_code
+        == {
+            1009: "payload_too_large",
+            1000: "upstream_unavailable",
+            1006: "upstream_unavailable",
+            None: UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE,
+        }[peer]
+    )
     connection.send.assert_awaited_once()

@@ -1330,6 +1330,19 @@ class _WebSocketRequestState:
     capacity_startup_ready_event: asyncio.Event | None = None
 
 
+def _websocket_unacknowledged_dispatch(request_state: _WebSocketRequestState) -> bool:
+    return (
+        request_state.response_create_sent_at is not None
+        and request_state.response_id is None
+        and request_state.replay_downstream_response_id is None
+        and request_state.latency_response_created_ms is None
+        and request_state.response_event_count == 0
+        and not request_state.downstream_visible
+        and not request_state.upstream_model_output_seen
+        and request_state.last_downstream_sequence_number is None
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _HTTPBridgeSessionKey:
     affinity_kind: str

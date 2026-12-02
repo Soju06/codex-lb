@@ -46,18 +46,22 @@ Explicit false for CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED 
 - **WHEN** the inline-image flag is false
 - **THEN** image requests take the old bypass and log reason=image
 
-### Requirement: Message-too-large closes are terminal payload failures
+### Requirement: Message-too-large closes are terminal
 
-A peer close with code 1009 SHALL be classified as non-retryable `payload_too_large`. It SHALL NOT rotate or exclude accounts or write error-health. Pending work and reservations SHALL settle normally. A local receive-limit failure SHALL follow the account-neutral ambiguous transport path.
+A peer close with code 1009 SHALL produce `payload_too_large` only for a lone dispatched request without upstream acknowledgement or output evidence. Other pending requests SHALL settle as interrupted streams. These failures SHALL NOT trigger replay, account rotation, exclusion, or an error-health write. A local receive-limit failure SHALL follow the account-neutral ambiguous transport path on send and receive, without shared transport rotation.
 
 #### Scenario: Before downstream commitment
-- **WHEN** the peer closes with code 1009 before any response event for a dispatched request
+- **WHEN** the peer closes with code 1009 before acknowledgement, with exactly one dispatched request pending
 - **THEN** HTTP400 invalid_request_error with param=input is returned after exactly one dispatch
 - **AND** the account can serve the next request
 
 #### Scenario: After downstream commitment
 - **WHEN** HTTP response events were already streamed before the peer closed with code 1009
-- **THEN** an SSE response.failed ends the stream without duplicating prior events
+- **THEN** an SSE `response.failed` with `stream_incomplete` ends the stream without duplicating prior events
+
+#### Scenario: A close cannot identify a rejected frame among multiple requests
+- **WHEN** the peer closes with code 1009 while multiple dispatched requests are pending
+- **THEN** pending requests settle as interrupted streams without replay or account penalty
 
 #### Scenario: After sequenced WebSocket output
 - **WHEN** a direct downstream WebSocket has forwarded sequenced response events before the peer closes with code 1009

@@ -52636,12 +52636,11 @@ async def test_submit_http_bridge_marks_ambiguous_operation_before_releasing_own
     service._durable_bridge.mark_operation_unknown.assert_awaited_once()
 
 
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mark_failure", ["returns_false", "raises"])
 async def test_submit_http_bridge_peer_1009_stays_terminal_400_when_operation_marking_fails(monkeypatch, mark_failure):
     # A deterministic peer 1009 rejection is a client payload error. When the
-    # durable UNKNOWN marking cannot complete, the request MUST still settle
+    # owner-fenced rejection write cannot complete, the request MUST still settle
     # as the terminal 400 payload_too_large it is: rewriting it into a
     # retryable bridge_continuity_persistence_failed 502 would tell the
     # client to resend an oversized frame forever.
@@ -52657,7 +52656,9 @@ async def test_submit_http_bridge_peer_1009_stays_terminal_400_when_operation_ma
     async def mark_operation_rejected(**kwargs: object) -> bool:
         events.append("reject")
         rejected_calls.append(kwargs)
-        return True
+        if mark_failure == "raises":
+            raise RuntimeError("durable store unavailable")
+        return False
 
     rejected_calls: list[dict[str, object]] = []
     service._durable_bridge = SimpleNamespace(
@@ -52731,8 +52732,7 @@ async def test_submit_http_bridge_peer_1009_stays_terminal_400_when_operation_ma
     assert envelope["code"] == "payload_too_large"
     assert envelope["type"] == "invalid_request_error"
     assert envelope["param"] == "input"
-    # The row takes the explicit-failure terminal under the owner fence, so a
-    # later identical attempt rebinds instead of being fenced as unknown.
+    # Both failed write modes still attempted the correct owner fence.
     assert rejected_calls == [
         {
             "operation_id": "operation-peer-1009-durable",
@@ -52747,6 +52747,7 @@ async def test_submit_http_bridge_peer_1009_stays_terminal_400_when_operation_ma
     assert fail_call.kwargs["penalize_account"] is False
     assert session.closed is True
     upstream_close.assert_awaited_once()
+
 
 @pytest.mark.asyncio
 async def test_submit_http_bridge_ambiguous_image_keeps_duplicate_warning_when_marking_fails(monkeypatch):

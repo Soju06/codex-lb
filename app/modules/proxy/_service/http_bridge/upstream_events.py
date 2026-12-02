@@ -182,6 +182,7 @@ from app.modules.proxy._service.support import (
     _signal_propagated_capacity_startup_wait,
     _websocket_request_can_replay_before_visible_output,
     _websocket_should_defer_reasoning_prelude,
+    _websocket_unacknowledged_dispatch,
     _WebSocketReceiveTimeout,
     _WebSocketRequestState,
 )
@@ -1757,6 +1758,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                 default=0,
             )
             pending_request_states = list(session.pending_requests)
+            if error_code == "payload_too_large" and upstream_close_code is not None:
+                if len(pending_request_states) == 1 and _websocket_unacknowledged_dispatch(pending_request_states[0]):
+                    error_message = _upstream_websocket_payload_too_large_message()
+                else:
+                    error_code = "stream_incomplete"
             if error_code != "payload_too_large":
                 for request_state in pending_request_states:
                     if getattr(request_state, "response_create_max_bytes_override", None) is not None and (
@@ -1795,6 +1801,9 @@ class _HTTPBridgeUpstreamEventsMixin:
             _classify_upstream_close(observed_close_code, response_events_seen=observed_response_events)
             if observed_close_code is not None
             else None
+        )
+        termination_detail = (
+            "payload_too_large" if close_classification == "payload_too_large" else retire_detail or error_code
         )
         _log_http_bridge_event(
             "reader_failure",
@@ -1850,9 +1859,6 @@ class _HTTPBridgeUpstreamEventsMixin:
                 error_code == "payload_too_large"
                 and upstream_close_code is not None
                 and close_classification == "payload_too_large"
-                and len(pending_request_states) == 1
-                and operation_state == "unknown"
-                and request_state.response_id is None
                 and request_state.operation_dispatched
                 and session.durable_session_id is not None
                 and session.durable_owner_epoch is not None
@@ -1935,7 +1941,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 retry_circuit_detail = None
                 if close_classification == "clean":
                     retry_circuit_detail = "clean_close"
-                elif observed_response_events == 0:
+                elif observed_response_events == 0 and close_classification != "payload_too_large":
                     retry_circuit_detail = next(
                         (
                             detail
@@ -2044,7 +2050,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                         account_id=session.account.id,
                         model=session.request_model,
                         pending_count=session.admission_waiter_count,
-                        detail=retire_detail or error_code,
+                        detail=termination_detail,
                         cache_key_family=session.key.affinity_kind,
                         model_class=_extract_model_class(session.request_model) if session.request_model else None,
                     )
@@ -2065,7 +2071,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 else:
                     waiterless_retirement = self._retire_stale_pending_http_bridge_session(
                         session,
-                        detail=retire_detail or error_code,
+                        detail=termination_detail,
                         response_events_seen=observed_response_events,
                         # ``_fail_pending_websocket_requests`` has already
                         # claimed and drained these states. Carry the count
@@ -2390,14 +2396,9 @@ class _HTTPBridgeUpstreamEventsMixin:
                 session.last_upstream_close_generation += 1
                 session.last_upstream_close_code = message.close_code
                 retried = False
-                # Close code 1009 (message too big) is terminal payload
-                # evidence, not transport evidence: the frame this request
-                # produced exceeded a websocket message-size limit, so an
-                # identical re-dispatch on another socket or account can
-                # only repeat it. Classify it as the non-retryable client
-                # error ``payload_too_large`` (HTTP 400 / SSE error
-                # envelope), with no account penalty, exclusion or rotation
-                # (allow-bounded-inline-images-on-bridge).
+                # A peer 1009 ends this transport without replay. Settlement
+                # attributes the rejection only when one unacknowledged send
+                # can explain the close.
                 payload_too_large_close = message.kind in ("close", "error") and (
                     _classify_upstream_close(message.close_code, response_events_seen=response_events_seen)
                     == "payload_too_large"
@@ -2459,11 +2460,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                             if message.error_code == UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
                             else message.error_code or "stream_incomplete"
                         ),
-                        error_message=(
-                            _upstream_websocket_payload_too_large_message()
-                            if payload_too_large_close
-                            else _upstream_websocket_disconnect_message(message)
-                        ),
+                        error_message=_upstream_websocket_disconnect_message(message),
                         upstream_close_code=message.close_code,
                         response_events_seen=response_events_seen,
                         transport_classification=(

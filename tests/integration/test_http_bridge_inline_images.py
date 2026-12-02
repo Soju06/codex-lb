@@ -7,8 +7,8 @@ continuity), a 5,000,001-byte decoded image and an over-budget complete frame
 are rejected with the explicit 400 ``payload_too_large`` before any upstream
 send (lane settled, same account serves the next request), the explicit-false
 rollback restores the blanket bypass, and an upstream websocket close 1009 is
-the terminal client error (400 before any event, SSE ``response.failed``
-envelope after events) with no retry — while a generic disconnect keeps the
+terminal (400 for a lone unacknowledged send, SSE ``response.failed`` with
+``stream_incomplete`` after acknowledgement) — while a generic disconnect keeps the
 legacy ``stream_incomplete`` semantics. Upstream frames are synthetic:
 compact single-line JSON only, no production image bytes.
 """
@@ -523,9 +523,9 @@ async def test_close_1009_after_events_terminates_sse_without_replay(async_clien
     event_types = [event["type"] for event in events]
     assert event_types == ["response.created", "response.output_text.delta", "response.failed"]
     terminal = events[-1]["response"]["error"]
-    assert terminal["code"] == "payload_too_large"
-    assert terminal["type"] == "invalid_request_error"
-    assert terminal["param"] == "input"
+    assert terminal["code"] == "stream_incomplete"
+    assert terminal["type"] == "server_error"
+    assert terminal.get("param") is None
     # The streamed events appear exactly once — no duplicate output, no
     # replayed dispatch on a replacement socket.
     assert state.connects == 1

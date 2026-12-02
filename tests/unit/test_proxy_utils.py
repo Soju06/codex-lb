@@ -11,7 +11,7 @@ import ssl
 import sys
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from datetime import timedelta
@@ -7804,7 +7804,7 @@ class _SessionGenerationHarness:
     async def lease_http_session(
         self,
         session: aiohttp.ClientSession | None = None,
-    ) -> AsyncIterator[aiohttp.ClientSession]:
+    ) -> AsyncGenerator[aiohttp.ClientSession]:
         assert session is None
         selected = self.current_session
         self.leased_sessions.append(selected)
@@ -10050,6 +10050,86 @@ async def test_native_codex_stream_reraises_transport_failure_without_terminal_e
         ]
 
     assert _proxy_error_code(exc_info.value) == "upstream_request_timeout"
+
+
+@pytest.mark.asyncio
+async def test_native_transport_failure_after_event_closes_the_upstream_stream(monkeypatch) -> None:
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account("acc_native_giveup_lease")
+    lease = AccountLease(
+        lease_id="lease-native-giveup",
+        account_id=account.id,
+        kind="stream",
+        acquired_at=0.0,
+    )
+    settings = _make_proxy_settings()
+    settings.http_responses_session_bridge_enabled = False
+    settings.http_responses_session_bridge_max_sessions = 256
+    settings.http_responses_session_bridge_queue_limit = 8
+    settings.http_responses_session_bridge_prompt_cache_idle_ttl_seconds = 3600
+    settings.http_responses_session_bridge_gateway_safe_mode = False
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        service._load_balancer,
+        "select_account",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None, lease=lease)),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(return_value=account))
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", AsyncMock(return_value=True))
+    release_lease = AsyncMock()
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", release_lease)
+
+    opened: list[int] = []
+    closed: list[int] = []
+
+    async def stream_then_transport_failure(*args, **kwargs):
+        del args, kwargs
+        generator_id = len(opened)
+        opened.append(generator_id)
+        try:
+            yield 'data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}\n\n'
+            yield (
+                'data: {"type":"response.failed","_codex_lb_synthetic_transport_failure":true,'
+                '"response":{"status":"failed","error":{"code":"upstream_request_timeout",'
+                '"message":"Proxy request budget exhausted"}}}\n\n'
+            )
+        finally:
+            closed.append(generator_id)
+
+    monkeypatch.setattr(proxy_service, "core_stream_responses", stream_then_transport_failure)
+
+    chain = proxy_api._normalize_public_responses_stream(
+        proxy_api._stream_response_error_events(
+            service.stream_http_responses(
+                _make_transport_policy_payload(),
+                {"user-agent": "codex_exec/0.150.1 (Ubuntu; x86_64)", "originator": "codex_exec"},
+                codex_session_affinity=False,
+                propagate_http_errors=False,
+                openai_cache_affinity=False,
+                api_key=None,
+                api_key_reservation=None,
+                suppress_text_done_events=False,
+                http_bridge_active=False,
+            ),
+            owns_reservation=False,
+            reservation=None,
+            preserve_native_failure_lifecycle=True,
+        ),
+        preserve_native_failure_lifecycle=True,
+    )
+    with pytest.raises(proxy_module.ProxyResponseError):
+        async for _event in chain:
+            pass
+
+    # The native give-up raises from the middle of the chain while the
+    # upstream generator is suspended at its yield. Its finally must run,
+    # and the account lease must be released.
+    assert opened
+    release_lease.assert_any_await(lease)
+    assert closed == opened
 
 
 @pytest.mark.asyncio
@@ -26680,24 +26760,21 @@ async def test_websocket_lite_prewarm_acceptance_preserves_incremental_marker(
     }
     continuity_state = proxy_service._WebSocketContinuityState()
     first = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {
-                "type": "response.create",
-                "model": "gpt-5.6-sol",
-                "instructions": "",
-                "generate": False,
-                "input": [
-                    {
-                        "type": "additional_tools",
-                        "role": "developer",
-                        "tools": [{"type": "custom", "name": "shell"}],
-                    },
-                    {"type": "message", "role": "developer", "content": "use repository tools"},
-                ],
-                "client_metadata": {marker.upper(): "stale"},
-            },
-        ),
+        {
+            "type": "response.create",
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "generate": False,
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [{"type": "custom", "name": "shell"}],
+                },
+                {"type": "message", "role": "developer", "content": "use repository tools"},
+            ],
+            "client_metadata": {marker.upper(): "stale"},
+        },
         headers=prewarm_headers,
         codex_session_affinity=False,
         openai_cache_affinity=True,
@@ -26908,21 +26985,18 @@ async def test_websocket_lite_fresh_replay_strips_trusted_marker(monkeypatch):
     )
 
     trusted = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {
-                "type": "response.create",
-                "model": "gpt-5.6-sol",
-                "instructions": "",
-                "previous_response_id": "resp_ws_lite_prev",
-                "input": [
-                    {"role": "user", "content": "continue"},
-                    {"role": "user", "content": "with details"},
-                ],
-                "client_metadata": {marker: "true", "keep": "yes"},
-                "reasoning": {"context": "last_turn", "effort": "high"},
-            },
-        ),
+        {
+            "type": "response.create",
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "previous_response_id": "resp_ws_lite_prev",
+            "input": [
+                {"role": "user", "content": "continue"},
+                {"role": "user", "content": "with details"},
+            ],
+            "client_metadata": {marker: "true", "keep": "yes"},
+            "reasoning": {"context": "last_turn", "effort": "high"},
+        },
         headers={},
         codex_session_affinity=False,
         openai_cache_affinity=True,
@@ -26948,25 +27022,22 @@ async def test_websocket_lite_fresh_replay_strips_trusted_marker(monkeypatch):
     assert trusted.request_state.fresh_upstream_request_responses_lite_model is None
 
     body_lite = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {
-                "type": "response.create",
-                "model": "gpt-5.6-sol",
-                "instructions": "",
-                "previous_response_id": "resp_ws_lite_prev",
-                "input": [
-                    {
-                        "type": "additional_tools",
-                        "role": "developer",
-                        "tools": [{"type": "custom", "name": "shell"}],
-                    },
-                    {"role": "user", "content": "continue"},
-                ],
-                "client_metadata": {marker: "stale", "keep": "yes"},
-                "reasoning": {"context": 7, "summary": "auto", "vendor_hint": 9},
-            },
-        ),
+        {
+            "type": "response.create",
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "previous_response_id": "resp_ws_lite_prev",
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [{"type": "custom", "name": "shell"}],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+            "client_metadata": {marker: "stale", "keep": "yes"},
+            "reasoning": {"context": 7, "summary": "auto", "vendor_hint": 9},
+        },
         headers={},
         codex_session_affinity=False,
         openai_cache_affinity=True,
@@ -27081,14 +27152,11 @@ async def test_prepare_websocket_response_create_request_injects_anchor_for_code
     monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
 
     prepared = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {
-                "type": "response.create",
-                "model": "gpt-5.1",
-                "input": [*historical_input, new_input],
-            },
-        ),
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "input": [*historical_input, new_input],
+        },
         headers={"session_id": "turn_ws_trim"},
         codex_session_affinity=True,
         openai_cache_affinity=True,
@@ -27165,14 +27233,11 @@ async def test_prepare_websocket_response_create_request_retires_injected_anchor
     monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
 
     prepared = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {
-                "type": "response.create",
-                "model": "gpt-5.1",
-                "input": [*historical_input, new_input],
-            },
-        ),
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "input": [*historical_input, new_input],
+        },
         headers={"session_id": "turn_ws_stale_anchor"},
         codex_session_affinity=True,
         openai_cache_affinity=True,
@@ -27242,17 +27307,12 @@ async def test_prepare_websocket_goal_restart_keeps_full_resend_without_injected
     monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
 
     prepared = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {
-                "type": "response.create",
-                "model": "gpt-5.1",
-                "instructions": (
-                    '<codex_internal_context source="goal">\nContinue working toward the active thread goal.'
-                ),
-                "input": [*historical_input, retained_output, new_input],
-            },
-        ),
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "instructions": ('<codex_internal_context source="goal">\nContinue working toward the active thread goal.'),
+            "input": [*historical_input, retained_output, new_input],
+        },
         headers={"session_id": "goal-restart-direct-websocket"},
         codex_session_affinity=True,
         openai_cache_affinity=True,
@@ -27311,14 +27371,11 @@ async def test_prepare_websocket_response_create_request_does_not_fresh_retry_in
     monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
 
     prepared = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {
-                "type": "response.create",
-                "model": "gpt-5.1",
-                "input": [*historical_input, new_input],
-            },
-        ),
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "input": [*historical_input, new_input],
+        },
         headers={"session_id": "turn_ws_trim_tool_delta"},
         codex_session_affinity=True,
         openai_cache_affinity=True,
@@ -27374,15 +27431,12 @@ async def test_prepare_websocket_response_create_request_captures_client_full_re
     monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
 
     prepared = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {
-                "type": "response.create",
-                "model": "gpt-5.1",
-                "previous_response_id": "resp_client_anchor",
-                "input": full_resend_input,
-            },
-        ),
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "previous_response_id": "resp_client_anchor",
+            "input": full_resend_input,
+        },
         headers={"session_id": "turn_ws_client_full_resend"},
         codex_session_affinity=True,
         openai_cache_affinity=True,
@@ -27436,15 +27490,12 @@ async def test_prepare_websocket_response_create_request_does_not_fresh_retry_to
     monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
 
     prepared = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {
-                "type": "response.create",
-                "model": "gpt-5.1",
-                "previous_response_id": "resp_client_anchor",
-                "input": tool_output_delta,
-            },
-        ),
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "previous_response_id": "resp_client_anchor",
+            "input": tool_output_delta,
+        },
         headers={"session_id": "turn_ws_tool_delta"},
         codex_session_affinity=True,
         openai_cache_affinity=True,
@@ -27579,15 +27630,12 @@ async def test_prepare_websocket_response_create_request_fills_interrupted_pendi
     monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
 
     prepared = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {
-                "type": "response.create",
-                "model": "gpt-5.1",
-                "previous_response_id": "resp_pending_tool_calls",
-                "input": interrupted_input,
-            },
-        ),
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "previous_response_id": "resp_pending_tool_calls",
+            "input": interrupted_input,
+        },
         headers={"session_id": "turn_ws_interrupted_tools"},
         codex_session_affinity=True,
         openai_cache_affinity=True,
@@ -27698,15 +27746,12 @@ async def test_prepare_websocket_response_create_request_fills_interrupted_custo
     monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
 
     prepared = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {
-                "type": "response.create",
-                "model": "gpt-5.1",
-                "previous_response_id": "resp_pending_custom_tool_calls",
-                "input": interrupted_input,
-            },
-        ),
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "previous_response_id": "resp_pending_custom_tool_calls",
+            "input": interrupted_input,
+        },
         headers={"session_id": "turn_ws_interrupted_custom_tools"},
         codex_session_affinity=True,
         openai_cache_affinity=True,
@@ -27784,15 +27829,12 @@ async def test_prepare_websocket_full_replay_retry_text_uses_size_guard(monkeypa
     monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
 
     prepared = await service._prepare_websocket_response_create_request(
-        cast(
-            dict[str, JsonValue],
-            {
-                "type": "response.create",
-                "model": "gpt-5.6-sol",
-                "input": [*historical_input, new_input],
-                "reasoning": {"context": "last_turn", "effort": "high"},
-            },
-        ),
+        {
+            "type": "response.create",
+            "model": "gpt-5.6-sol",
+            "input": [*historical_input, new_input],
+            "reasoning": {"context": "last_turn", "effort": "high"},
+        },
         headers={"session_id": "turn_ws_trim_size"},
         codex_session_affinity=True,
         openai_cache_affinity=True,
@@ -27857,14 +27899,11 @@ async def test_prepare_websocket_full_replay_rejects_oversized_unslimmable_paylo
 
     with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
         await service._prepare_websocket_response_create_request(
-            cast(
-                dict[str, JsonValue],
-                {
-                    "type": "response.create",
-                    "model": "gpt-5.1",
-                    "input": [*historical_input, new_input],
-                },
-            ),
+            {
+                "type": "response.create",
+                "model": "gpt-5.1",
+                "input": [*historical_input, new_input],
+            },
             headers={"session_id": "turn_ws_trim_too_large"},
             codex_session_affinity=True,
             openai_cache_affinity=True,
@@ -35035,7 +35074,7 @@ async def test_stream_api_key_settlement_detaches_and_closes_repo(monkeypatch):
     repo = SimpleNamespace(api_keys=object())
 
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         try:
             yield repo
         finally:
@@ -35126,7 +35165,7 @@ async def test_stream_api_key_settlement_wait_option_blocks_until_finalized(monk
     repo = SimpleNamespace(api_keys=object())
 
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield repo
 
     class FakeApiKeysService:
@@ -35206,7 +35245,7 @@ async def test_stream_api_key_settlement_wait_option_reports_fallback_release_re
     repo = SimpleNamespace(api_keys=object())
 
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield repo
 
     class FakeApiKeysService:
@@ -35268,7 +35307,7 @@ async def test_stream_api_key_settlement_detached_finalizes_without_release(monk
     repo = SimpleNamespace(api_keys=object())
 
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield repo
 
     class FakeApiKeysService:
@@ -35333,7 +35372,7 @@ async def test_stream_api_key_background_settlement_failure_falls_back_to_releas
     repo = SimpleNamespace(api_keys=object())
 
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield repo
 
     class FakeApiKeysService:
@@ -35402,7 +35441,7 @@ async def test_stream_api_key_cancelled_settlement_transfers_to_release(monkeypa
     repo = SimpleNamespace(api_keys=object())
 
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield repo
 
     class FakeApiKeysService:
@@ -35474,7 +35513,7 @@ async def test_image_api_key_settlement_maps_captured_usage_once(
     repo = SimpleNamespace(api_keys=object())
 
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield repo
 
     service = proxy_service.ProxyService(cast(proxy_service.ProxyRepoFactory, repo_factory))
@@ -35572,7 +35611,7 @@ async def test_stream_api_key_release_retries_bound_concurrent_repository_attemp
     repo = SimpleNamespace(api_keys=object())
 
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         nonlocal active_repository_attempts, max_active_repository_attempts, repository_entries
         active_repository_attempts += 1
         repository_entries += 1
@@ -46197,21 +46236,17 @@ async def test_startup_cleanup_guard_runs_after_initial_heartbeat_disconnect(
         ": keepalive\n\n",
         request_id="startup-guard-heartbeat",
     )
-    stream = proxy_api._guard_responses_startup_handoff(
-        stream,
+    guard = proxy_api._guard_responses_startup_handoff(
         startup_task=startup_task,
-        streams_to_close=(service_stream,),
+        streams_to_close=(stream,),
         reservation_cleanup=reservation_cleanup,
         responses_service_cleanup_ready_event=cleanup_ready,
         responses_owner_forward_dispatched_event=asyncio.Event(),
         responses_owner_forward_rejected_event=asyncio.Event(),
     )
 
-    assert await anext(stream) == ": keepalive\n\n"
-    close = getattr(stream, "aclose", None)
-    assert callable(close)
-    await close()
-    await asyncio.sleep(0)
+    async with guard:
+        assert await anext(stream) == ": keepalive\n\n"
 
     assert startup_task.cancelled()
     assert released == ["responses startup handoff"]
@@ -46258,20 +46293,17 @@ async def test_startup_cleanup_guard_closes_stream_when_probe_already_completed(
         ": keepalive\n\n",
         request_id="completed-probe-guard",
     )
-    stream = proxy_api._guard_responses_startup_handoff(
-        stream,
+    guard = proxy_api._guard_responses_startup_handoff(
         startup_task=None,
-        streams_to_close=(service_stream,),
+        streams_to_close=(stream,),
         reservation_cleanup=reservation_cleanup,
         responses_service_cleanup_ready_event=asyncio.Event(),
         responses_owner_forward_dispatched_event=asyncio.Event(),
         responses_owner_forward_rejected_event=asyncio.Event(),
     )
 
-    assert await anext(stream) == ": keepalive\n\n"
-    close = getattr(stream, "aclose", None)
-    assert callable(close)
-    await close()
+    async with guard:
+        assert await anext(stream) == ": keepalive\n\n"
 
     assert closed == ["service"]
     assert released == ["responses startup handoff"]
@@ -46622,19 +46654,17 @@ def test_classify_upstream_close_clean_for_clean_close_before_any_response_event
     assert proxy_service._classify_upstream_close(1011, response_events_seen=0) == "transient"
 
 
-def test_account_neutral_transport_drop_requires_no_close_frame_and_no_response_events():
-    # Issue #1754: only a frame-less drop before any application-layer
-    # response event is account-neutral; any close frame or streamed events
-    # keep the account penalty semantics.
-    assert proxy_service._is_account_neutral_transport_drop(None, response_events_seen=0) is True
-    assert proxy_service._is_account_neutral_transport_drop(None, response_events_seen=8) is False
-    assert proxy_service._is_account_neutral_transport_drop(1000, response_events_seen=0) is False
-    assert proxy_service._is_account_neutral_transport_drop(1008, response_events_seen=0) is False
-    assert proxy_service._is_account_neutral_transport_drop(1011, response_events_seen=0) is False
+def test_account_neutral_transport_drop_requires_no_upstream_close_frame():
+    assert proxy_service._is_account_neutral_transport_drop(None) is True
+    assert proxy_service._is_account_neutral_transport_drop(None, close_frame_received=True) is False
+    assert proxy_service._is_account_neutral_transport_drop(1000) is True
+    assert proxy_service._is_account_neutral_transport_drop(1000, close_frame_received=True) is False
+    assert proxy_service._is_account_neutral_transport_drop(1008) is False
+    assert proxy_service._is_account_neutral_transport_drop(1011) is False
     # RFC 6455 reserves 1006: it never travels in an actual close frame, so a
     # synthesized abnormal-closure code counts as frame-less.
-    assert proxy_service._is_account_neutral_transport_drop(1006, response_events_seen=0) is True
-    assert proxy_service._is_account_neutral_transport_drop(1006, response_events_seen=1) is False
+    assert proxy_service._is_account_neutral_transport_drop(1006) is True
+    assert proxy_service._is_account_neutral_transport_drop(1006, close_frame_received=True) is False
 
 
 @pytest.mark.asyncio

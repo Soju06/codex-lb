@@ -1183,3 +1183,68 @@ async def test_zero_event_replacement_stop_paths(async_client, app_instance, mon
         assert setup_cancelled.is_set()
     assert await service.drain_persistence_tasks(5)
     assert await _reservation_statuses(key_id) == ["released"]
+
+
+@pytest.mark.parametrize("before_send", [False, True])
+async def test_zero_event_disconnect_during_startup_probe(async_client, app_instance, monkeypatch, before_send):
+    # Start with a quiet sent attempt while the HTTP startup probe is still
+    # running. The ASGI disconnect is ready before the typed upstream failure.
+    disconnect_ready = asyncio.Event()
+    disconnect_received = asyncio.Event()
+    response_started = asyncio.Event()
+    if before_send:
+        disconnect_ready.set()
+
+    class StartupClose(_NoCloseAfterSendConnection):
+        async def send(self, text):
+            await super().send(text)
+            disconnect_ready.set()
+
+    first = StartupClose(disconnect_ready)
+    spare = _FakeBridgeUpstreamWebSocket()
+    connects = await _install_bridge(async_client, monkeypatch, [first.upstream_socket(), spare])
+    key_id, key_headers = await _chat_key(async_client)
+    headers = {"Authorization": key_headers["Authorization"], **_ZERO_EVENT_HEADER}
+    service = get_proxy_service_for_app(app_instance)
+    monkeypatch.setattr(proxy_api, "_CHAT_COMPLETIONS_STARTUP_ERROR_PROBE_SECONDS", 5)
+
+    async def transport_app(scope, receive, send):
+        scope["asgi"] = {"version": "3.0", "spec_version": "2.4"}
+        body_read = False
+        ended = False
+
+        async def receive_disconnect():
+            nonlocal body_read
+            if not body_read:
+                message = await receive()
+                body_read = not message.get("more_body", False)
+                return message
+            await disconnect_ready.wait()
+            disconnect_received.set()
+            return {"type": "http.disconnect"}
+
+        async def capture(message):
+            nonlocal ended
+            if message["type"] == "http.response.start":
+                response_started.set()
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                ended = True
+            await send(message)
+
+        await app_instance(scope, receive_disconnect, capture)
+        # HTTPX is an in-process collector; a disconnected peer needs no
+        # response, so complete only the collector if the app sent nothing.
+        if not response_started.is_set():
+            await send({"type": "http.response.start", "status": 499, "headers": []})
+        if not ended:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    async with AsyncClient(transport=ASGITransport(app=transport_app), base_url="http://testserver") as client:
+        await asyncio.wait_for(_post_chat(client, "preserve-serial", stream=True, headers=headers), timeout=8)
+
+    assert disconnect_received.is_set()
+    assert len(connects) == len(first.sent_text) == (0 if before_send else 1)
+    assert not spare.sent_text
+    assert not response_started.is_set()
+    assert await service.drain_persistence_tasks(5)
+    assert await _reservation_statuses(key_id) == ["released"]

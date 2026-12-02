@@ -2380,7 +2380,10 @@ async def _guard_chat_bridge_reservation(
     *,
     reservation: ApiKeyUsageReservationData | None,
     service: object,
+    started: asyncio.Event | None = None,
 ) -> AsyncIterator[str]:
+    if started is not None:
+        started.set()
     cleanup = _ResponsesReservationCleanup(
         owns_reservation=True,
         reservation=reservation,
@@ -4432,32 +4435,43 @@ def _raw_optional_string(raw: Mapping[str, JsonValue], key: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
-class _ChatRetryStreamingResponse(StreamingResponse):
-    """Observe disconnect even on ASGI 2.4, including before the first SSE body."""
+class _ChatRetryStreamingResponse(Response):
+    """Own ASGI receive from startup probing through the last SSE body."""
 
     def __init__(
-        self, *args, retry: ChatPreDispatchRetry | None, close_stream: Callable[[], Awaitable[None]], **kwargs
-    ):
-        super().__init__(*args, **kwargs)
+        self,
+        *,
+        retry: ChatPreDispatchRetry | None,
+        prepare_response: Callable[[], Awaitable[Response]],
+        close_stream: Callable[[], Awaitable[None]],
+    ) -> None:
+        super().__init__()
         self._retry = retry
+        self._prepare_response = prepare_response
         self._close_stream = close_stream
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        del scope
-        # The response, not a second poller inside the bridge, owns receive
-        # once startup hands off. Starlette's 2.4 path would only check sends.
+        # The body was consumed by FastAPI. Do not let the pre-dispatch poller
+        # or Starlette's pre-2.4 streaming path also consume ASGI receive.
         if self._retry is not None:
             self._retry.poll_disconnect = None
         try:
             async with anyio.create_task_group() as group:
-                async def stream_body() -> None:
+                async def send_response() -> None:
                     try:
-                        await self.stream_response(send)
+                        response = await self._prepare_response()
+                        if isinstance(response, StreamingResponse):
+                            await response.stream_response(send)
+                            if response.background is not None:
+                                await response.background()
+                        else:
+                            await response(scope, receive, send)
                     finally:
                         group.cancel_scope.cancel()
 
-                group.start_soon(stream_body)
-                await self.listen_for_disconnect(receive)
+                group.start_soon(send_response)
+                while (await receive())["type"] != "http.disconnect":
+                    pass
                 if self._retry is not None:
                     self._retry.disconnected = True
                 group.cancel_scope.cancel()
@@ -4626,6 +4640,7 @@ async def v1_chat_completions(
             )
             if lite_payload is not responses_payload:
                 responses_payload._codex_lb_chat_lite_variant = lite_payload
+    bridge_stream_started = asyncio.Event()
     if bridge_active:
         downstream_turn_state = proxy_affinity_module.ensure_http_downstream_turn_state(request.headers)
         rate_limit_headers = {
@@ -4652,7 +4667,9 @@ async def v1_chat_completions(
                 else {}
             ),
         )
-        stream = _guard_chat_bridge_reservation(stream, reservation=reservation, service=context.service)
+        stream = _guard_chat_bridge_reservation(
+            stream, reservation=reservation, service=context.service, started=bridge_stream_started
+        )
     else:
         stream = context.service.stream_responses(
             responses_payload,
@@ -4674,31 +4691,36 @@ async def v1_chat_completions(
     turn_clock = clock_for(context.service)
     capacity_wait_event = asyncio.Event()
     capacity_ready_event = _CapacityStartupReadyEvent(clock=turn_clock)
-    capacity_wait_token = _bind_propagated_capacity_startup_wait(capacity_wait_event)
-    capacity_ready_token = _bind_propagated_capacity_startup_ready(capacity_ready_event)
     zero_event_retry = (
         parse_chat_zero_event_retry(request.headers.getlist(ZERO_EVENT_RETRY_HEADER))
         if bridge_active and payload.stream
         else None
     )
-    listen_for_disconnect = chat_retry is not None or bool(zero_event_retry and zero_event_retry.max_retries)
+    listen_during_startup = bool(zero_event_retry and zero_event_retry.max_retries)
+    listen_for_disconnect = chat_retry is not None or listen_during_startup
     retry_startup_tasks: list[asyncio.Task[str]] | None = [] if listen_for_disconnect else None
     guarded_stream = stream
-    try:
-        stream, startup_error = await _probe_chat_stream_startup_error(
-            stream,
-            timeout_seconds=startup_probe_timeout,
-            capacity_wait_event=capacity_wait_event,
-            capacity_ready_event=capacity_ready_event,
-            handoff_task_sink=retry_startup_tasks,
-            scheduler=turn_scheduler,
-            clock=turn_clock,
-        )
-    finally:
-        _reset_propagated_capacity_startup_ready(capacity_ready_token)
-        _reset_propagated_capacity_startup_wait(capacity_wait_token)
-    if startup_error is not None:
-        if cursor_compat_client and _is_context_length_startup_error(startup_error):
+    body: AsyncIterator[str] | None = None
+
+    async def probe_startup() -> tuple[AsyncIterator[str], ProxyResponseError | OpenAIErrorEnvelopeModel | None]:
+        capacity_wait_token = _bind_propagated_capacity_startup_wait(capacity_wait_event)
+        capacity_ready_token = _bind_propagated_capacity_startup_ready(capacity_ready_event)
+        try:
+            return await _probe_chat_stream_startup_error(
+                guarded_stream,
+                timeout_seconds=startup_probe_timeout,
+                capacity_wait_event=capacity_wait_event,
+                capacity_ready_event=capacity_ready_event,
+                handoff_task_sink=retry_startup_tasks,
+                scheduler=turn_scheduler,
+                clock=turn_clock,
+            )
+        finally:
+            _reset_propagated_capacity_startup_ready(capacity_ready_token)
+            _reset_propagated_capacity_startup_wait(capacity_wait_token)
+
+    async def startup_error_response(error: ProxyResponseError | OpenAIErrorEnvelopeModel) -> Response:
+        if cursor_compat_client and _is_context_length_startup_error(error):
             if not bridge_active:
                 await _release_reservation(reservation)
             if payload.stream:
@@ -4710,8 +4732,13 @@ async def v1_chat_completions(
                 payload,
                 headers=rate_limit_headers,
             )
-        return _stream_startup_error_response(request, startup_error, headers=rate_limit_headers, chat=True)
-    if payload.stream:
+        return _stream_startup_error_response(request, error, headers=rate_limit_headers, chat=True)
+
+    async def prepare_chat_stream() -> Response:
+        nonlocal body
+        stream, startup_error = await probe_startup()
+        if startup_error is not None:
+            return await startup_error_response(startup_error)
         stream_options = payload.stream_options
         include_usage = cursor_compat_client or bool(stream_options and stream_options.include_usage)
         chat_stream = stream_chat_chunks(
@@ -4733,20 +4760,48 @@ async def v1_chat_completions(
             on_keepalive=record_chat_keepalive,
         )
         response_headers = {"Cache-Control": "no-cache", **rate_limit_headers}
+        return StreamingResponse(body, media_type="text/event-stream", headers=response_headers)
+
+    if payload.stream:
         if listen_for_disconnect:
+            if listen_during_startup:
+                prepare_response = prepare_chat_stream
+            else:
+                # Preserve the pre-dispatch-only startup poll and response
+                # semantics. Zero-event replacement needs continuous receive.
+                prepared = await prepare_chat_stream()
+                if not isinstance(prepared, StreamingResponse):
+                    return prepared
+
+                async def prepare_response() -> Response:
+                    return prepared
+
             async def close_chat_retry_stream() -> None:
                 for task in retry_startup_tasks or ():
                     if not task.done():
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
-                await _close_responses_stream_best_effort(body, action="Chat retry body")
+                if body is not None:
+                    await _close_responses_stream_best_effort(body, action="Chat retry body")
                 await _close_responses_stream_best_effort(guarded_stream, action="Chat retry source")
+                if not bridge_stream_started.is_set():
+                    # Closing a never-entered async generator does not run its
+                    # finally block. Receive can win before the first pull.
+                    await _release_reservation_best_effort(
+                        reservation,
+                        action="Chat retry before startup",
+                        scheduler=_responses_cleanup_scheduler(context.service),
+                        request_id=ensure_request_id(),
+                    )
 
             return _ChatRetryStreamingResponse(
-                body, retry=chat_retry, close_stream=close_chat_retry_stream,
-                media_type="text/event-stream", headers=response_headers,
+                retry=chat_retry, prepare_response=prepare_response, close_stream=close_chat_retry_stream
             )
-        return StreamingResponse(body, media_type="text/event-stream", headers=response_headers)
+        return await prepare_chat_stream()
+
+    stream, startup_error = await probe_startup()
+    if startup_error is not None:
+        return await startup_error_response(startup_error)
 
     try:
         try:

@@ -36,7 +36,7 @@ The handler will not wait, poll, log, or raise. Child reaping remains in the mai
 
 ### Reap once and give parent interruption precedence
 
-The supervisor will first observe child exit with `waitid(..., WEXITED | WNOWAIT)`, which leaves the exited child unreaped so its PID cannot be reused. It will then clear the active-child reference, reap exactly once through `Popen.wait()`, restore the original signal dispositions, and decide the outcome:
+The supervisor will first observe child exit with `waitid(..., WEXITED | WNOWAIT)`, which leaves the exited child unreaped so its PID cannot be reused. It will then clear the active-child reference, reap exactly once through `Popen.wait()`, restore the original SIGCHLD disposition, and decide the outcome. Restore SIGTERM and SIGINT dispositions before handoff on uninterrupted startup. On interrupted startup keep the migration handlers until launcher exit so a second signal cannot replace the latched status:
 
 - A latched parent signal exits with `128 + signal`, even if the child reports success after handling it.
 - A negative child return code is normalized to `128 + abs(returncode)`.

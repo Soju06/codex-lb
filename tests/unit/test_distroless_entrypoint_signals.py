@@ -57,6 +57,7 @@ class FakeChild:
         self.returncode: int | None = None
 
     def wait(self) -> int:
+        assert self._harness.waitid_calls == [(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)]
         handler = self._harness.parent_handler
         assert handler is not None
         handler(signal.SIGTERM, None)
@@ -83,6 +84,10 @@ def test_signal_after_exit_observation_does_not_target_stale_child_pid(
     ) -> ParentSignalHandler | signal.Handlers:
         if callable(handler):
             harness.parent_handler = handler
+        elif _signum == signal.SIGINT:
+            # A second stop signal arriving immediately after restoration
+            # would raise via the launcher's previous SIGINT handler.
+            raise KeyboardInterrupt
         return signal.SIG_DFL
 
     def record_kill(pid: int, signum: int) -> None:
@@ -97,7 +102,10 @@ def test_signal_after_exit_observation_does_not_target_stale_child_pid(
     monkeypatch.setattr(os, "kill", record_kill)
     monkeypatch.setattr(os, "waitid", observe_exit)
 
-    status = run_migration()
+    try:
+        status = run_migration()
+    except KeyboardInterrupt:
+        pytest.fail("later SIGINT replaced the latched SIGTERM exit")
 
     assert status == 143
     assert harness.kill_attempts == [], f"stale os.kill attempts after child exit observation: {harness.kill_attempts}"

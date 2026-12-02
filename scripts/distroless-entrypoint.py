@@ -59,8 +59,11 @@ def run_migration() -> int:
         child_returncode = child.wait()
     finally:
         signal.signal(signal.SIGCHLD, previous_sigchld)
-        signal.signal(signal.SIGTERM, previous_sigterm)
-        signal.signal(signal.SIGINT, previous_sigint)
+        if state.first_signal is None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+            signal.signal(signal.SIGINT, previous_sigint)
+        # An interrupted launcher exits immediately. Keep its handlers in place
+        # so a later stop signal cannot replace the recorded status on that path.
     return _migration_status(state.first_signal, child_returncode)
 
 

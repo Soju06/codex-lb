@@ -1262,3 +1262,22 @@ Before forwarding each new response.create frame on a direct WebSocket, the serv
 - **GIVEN** an open socket belongs to unavailable account A
 - **WHEN** a response-create without previous_response_id arrives
 - **THEN** it fails with preferred_account_unavailable without dispatch or account switching
+
+### Requirement: New direct WebSockets can use newly imported accounts
+
+On a new socket's first response-create, a missing account in the routing
+snapshot MAY trigger a bounded committed-status read after admission. The
+observation MUST preserve newer pause and removal decisions. A missing or
+unavailable row MUST fail closed. Later frames MUST use the routing cache.
+
+#### Scenario: A fresh import is missing from a stale routing snapshot
+
+- **GIVEN** the socket selected a newly imported account absent from the routing snapshot
+- **WHEN** its first response-create reaches dispatch and the committed row is routable
+- **THEN** the first frame can dispatch and subsequent frames use the cache
+
+#### Scenario: The selected account becomes unavailable before its first send
+
+- **GIVEN** a new socket selected an account absent from the routing snapshot
+- **WHEN** committed status or a newer cache mark indicates unavailability before dispatch
+- **THEN** the unsent request is rejected without sending a frame

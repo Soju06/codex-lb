@@ -5,7 +5,7 @@ from collections import deque
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 
 import app.modules.proxy.api as proxy_api_module
 import app.modules.proxy.service as proxy_module
@@ -16,7 +16,10 @@ from app.modules.accounts.service import AccountsService
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import ApiKeyCreateData, ApiKeysService, LimitRuleInput
 from app.modules.proxy._load_balancer.types import AccountLease
-from app.modules.proxy.account_cache import clear_account_routing_unavailable
+from app.modules.proxy.account_cache import (
+    RoutingAvailabilityCache,
+    clear_account_routing_unavailable,
+)
 from tests.integration.test_proxy_websocket_responses import (
     _assert_ws_single_response_lifecycle_completed,
     _completed_first_turn_upstream_batch,
@@ -93,7 +96,7 @@ class _OpenSocketFixture:
         monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", write_request_log)
         monkeypatch.setattr(proxy_module.LoadBalancer, "release_account_lease", release)
 
-    async def prepare(self):
+    async def prepare(self, publish_routing_status=True):
         async with SessionLocal() as session:
             account = Account(
                 id="paused_socket_owner",
@@ -111,7 +114,8 @@ class _OpenSocketFixture:
             await session.refresh(account)
             session.expunge(account)
             self.account = account
-            clear_account_routing_unavailable(account.id)
+            if publish_routing_status:
+                clear_account_routing_unavailable(account.id)
         async with SessionLocal() as session:
             service = ApiKeysService(ApiKeysRepository(session))
             for name in ("first", "second"):
@@ -257,3 +261,88 @@ def test_pause_rejects_new_frame_without_interrupting_streaming_response(app_ins
         finally:
             client.portal.call(_set_paused, fixture, False)
     assert fixture.released_leases == ["paused-test-0"]
+
+
+@pytest.mark.parametrize(
+    "change", ["none", "remove", "pause", "pause_after_read", "remove_after_read", "remove_after_first"]
+)
+def test_first_send_reconciles_a_missing_routing_snapshot(app_instance, monkeypatch, change):
+    upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            _completed_first_turn_upstream_batch(_PARENT),
+            _completed_first_turn_upstream_batch("resp_next"),
+        ],
+    )
+    fixture = _OpenSocketFixture(monkeypatch, [upstream])
+    status_reads = 0
+
+    async def make_unavailable(*, notify=False):
+        assert fixture.account is not None
+        account_id = fixture.account.id
+        async with SessionLocal() as session:
+            if change.startswith("remove"):
+                await session.execute(delete(Account).where(Account.id == account_id))
+            else:
+                await session.execute(
+                    update(Account).where(Account.id == account_id).values(status=AccountStatus.PAUSED)
+                )
+            await session.commit()
+        if notify:
+            replica.mark_unavailable(account_id)
+
+    class StatusSession:
+        def __init__(self):
+            self.session = SessionLocal()
+            self.read_status = False
+
+        async def scalar(self, statement):
+            nonlocal status_reads
+            status_reads += 1
+            self.read_status = True
+            return await self.session.scalar(statement)
+
+        async def close(self):
+            await self.session.close()
+            if self.read_status and change.endswith("after_read"):
+                await make_unavailable(notify=True)
+
+        def __getattr__(self, name):
+            return getattr(self.session, name)
+
+    replica = RoutingAvailabilityCache(StatusSession)
+    original_acquire = proxy_module.ProxyService._acquire_account_response_create_lease_or_overload
+
+    async def acquire(service, **kwargs):
+        lease = await original_acquire(service, **kwargs)
+        if change in {"remove", "pause"}:
+            await make_unavailable()
+        return lease
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_acquire_account_response_create_lease_or_overload", acquire)
+    with TestClient(app_instance) as client:
+        assert client.portal is not None
+        client.portal.call(replica.refresh_from_db)
+        client.portal.call(fixture.prepare, False)
+        assert fixture.account is not None
+        monkeypatch.setattr("app.modules.proxy.account_cache._routing_availability_cache", replica)
+        assert replica.is_unavailable(fixture.account.id)
+        with client.websocket_connect(_PATH, headers=fixture.headers()) as websocket:
+            if change in {"none", "remove_after_first"}:
+                _complete(websocket, _create([_FIRST]), _PARENT)
+            if change == "none":
+                _complete(websocket, _create([_DELTA], parent=_PARENT), "resp_next")
+                assert len(upstream.sent_text) == 2
+            else:
+                if change == "remove_after_first":
+                    client.portal.call(make_unavailable)
+                    client.portal.call(replica.refresh_from_db)
+                websocket.send_json(_create([_DELTA]))
+                events, disconnect = _receive_until_terminal(websocket)
+                assert disconnect is None
+                assert events[-1]["response"]["error"]["code"] == "preferred_account_unavailable"
+                assert len(upstream.sent_text) == int(change == "remove_after_first")
+                assert not upstream.closed
+                assert replica.is_unavailable(fixture.account.id)
+            assert status_reads == 1
+            assert len(fixture.connects) == 1

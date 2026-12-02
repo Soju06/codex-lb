@@ -8,7 +8,7 @@ Apply the existing unavailable-account policy at each response-create dispatch, 
 
 ## Decisions
 
-Use the existing synchronous routing-availability cache immediately after admission waits and before binding the dispatch owner. A stale ORM status is not authoritative. A database query per frame would add latency and duplicate the existing invalidation mechanism.
+Use the existing synchronous routing-availability cache immediately after admission waits and before binding the dispatch owner. A stale ORM status is not authoritative. A newly connected socket may observe a seeded snapshot miss once through a bounded database read after admission. Full refreshes and point reads publish in order, and a newer local unavailable mark wins. Further frames use only the routing cache.
 
 Reject only the unsent request through existing reservation/gate cleanup and terminal error handling. Record its failure without marking the account unhealthy or closing its transport. A continuation receives `previous_response_owner_unavailable`; a fresh request receives `preferred_account_unavailable`.
 

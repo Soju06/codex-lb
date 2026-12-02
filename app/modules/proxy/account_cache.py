@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -7,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import anyio
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.cache.invalidation import (
     NAMESPACE_ACCOUNT_ROUTING,
@@ -20,6 +22,8 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from app.modules.proxy.load_balancer import SelectionInputs
+
+logger = logging.getLogger(__name__)
 
 _AssignedAccountsKey = tuple[str, ...] | None
 _CacheKey = tuple[str | None, str | None, str | None, str, _AssignedAccountsKey]
@@ -102,7 +106,7 @@ class RoutingAvailabilityCache:
     The cache keeps a snapshot of committed account statuses (``{account_id: status}``)
     seeded at poller start and rebuilt on every ``account_routing`` bump. An account is
     routing-unavailable when its committed status is PAUSED / DEACTIVATED, or the id
-    is absent from the snapshot (deleted), or a local mark
+    is absent from the snapshot, or a local mark
     overlay entry exists (covering the same-replica window between a mark and the
     snapshot rebuild). RATE_LIMITED and QUOTA_EXCEEDED deliberately do NOT map to
     unavailable, preserving cooldown-state bridge-session reuse.
@@ -115,6 +119,7 @@ class RoutingAvailabilityCache:
         self._session_factory = session_factory
         self._snapshot: dict[str, AccountStatus] | None = None
         self._local_marks: set[str] = set()
+        self._refresh_lock = anyio.Lock()
 
     @property
     def seeded(self) -> bool:
@@ -139,6 +144,35 @@ class RoutingAvailabilityCache:
         status = snapshot.get(account_id)
         return status is None or status in _ROUTING_UNAVAILABLE_STATUSES
 
+    async def observe_missing_status(self, account_id: str) -> None:
+        """Fill a seeded snapshot miss for a newly connected WebSocket."""
+        snapshot = self._snapshot
+        if snapshot is None or account_id in snapshot or account_id in self._local_marks:
+            return
+        try:
+            with anyio.fail_after(1.0):
+                async with self._refresh_lock:
+                    snapshot = self._snapshot
+                    if snapshot is None or account_id in snapshot or account_id in self._local_marks:
+                        return
+                    factory = self._session_factory or SessionLocal
+                    session = factory()
+                    try:
+                        status = await session.scalar(select(Account.status).where(Account.id == account_id))
+                    finally:
+                        await close_session(session)
+                    # A pause or deletion may have been marked while the read
+                    # was in flight. The local mark stays authoritative.
+                    if (
+                        status is not None
+                        and snapshot is self._snapshot
+                        and account_id not in snapshot
+                        and account_id not in self._local_marks
+                    ):
+                        snapshot[account_id] = status
+        except (SQLAlchemyError, TimeoutError):
+            logger.warning("Could not observe missing WebSocket account status", exc_info=True)
+
     async def refresh_from_db(self) -> None:
         """Rebuild the snapshot from committed account statuses.
 
@@ -157,22 +191,24 @@ class RoutingAvailabilityCache:
         a transient failure cannot make a replica permanently miss a pause,
         deletion, or deactivation.
         """
-        marks_before_refresh = frozenset(self._local_marks)
-        factory = self._session_factory or SessionLocal
-        session = factory()
-        try:
-            result = await session.execute(select(Account.id, Account.status))
-            snapshot: dict[str, AccountStatus] = {account_id: status for account_id, status in result.all()}
-        finally:
-            await close_session(session)
-        self._snapshot = snapshot
-        self._local_marks = {
-            account_id
-            for account_id in self._local_marks
-            if account_id not in marks_before_refresh
-            or (status := snapshot.get(account_id)) is None
-            or status in _ROUTING_UNAVAILABLE_STATUSES
-        }
+        # A full refresh and a point observation publish in read order.
+        async with self._refresh_lock:
+            marks_before_refresh = frozenset(self._local_marks)
+            factory = self._session_factory or SessionLocal
+            session = factory()
+            try:
+                result = await session.execute(select(Account.id, Account.status))
+                snapshot: dict[str, AccountStatus] = {account_id: status for account_id, status in result.all()}
+            finally:
+                await close_session(session)
+            self._snapshot = snapshot
+            self._local_marks = {
+                account_id
+                for account_id in self._local_marks
+                if account_id not in marks_before_refresh
+                or (status := snapshot.get(account_id)) is None
+                or status in _ROUTING_UNAVAILABLE_STATUSES
+            }
 
     def reset(self) -> None:
         """Drop all state (snapshot back to unseeded). Test isolation helper."""

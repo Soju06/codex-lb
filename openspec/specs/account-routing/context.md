@@ -183,8 +183,9 @@ later failure.
 
 Selection-time eligibility does not protect later turns on an existing socket.
 The sender checks the shared routing-availability cache after admission waits,
-without a database query for each frame. The existing invalidation bus governs
-cross-replica convergence.
+without a database query for each frame. A newly connected socket can look up
+a missing account once to cover imports that have not reached the local
+snapshot. The existing invalidation bus governs cross-replica convergence.
 
 For example, after account A completes response R, pausing A rejects a new
 `response.create` that references R, while an already dispatched response can

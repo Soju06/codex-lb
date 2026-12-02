@@ -2644,8 +2644,10 @@ class _HTTPBridgeUpstreamEventsMixin:
         finalization does not apply a duplicate penalty.
         """
         if request_state is not None and request_state.api_key_reservation is not None:
+            # Message durations are relative to the upstream rejection, not settlement.
+            deferred_error: UpstreamError = {**error, "ignore_message_retry_after": True}
             request_state.deferred_keyed_stream_health.append(
-                _DeferredKeyedStreamHealthPenalty(account=account, error=error, code=code)
+                _DeferredKeyedStreamHealthPenalty(account=account, error=deferred_error, code=code)
             )
         else:
             await self._handle_stream_error(account, error, code)

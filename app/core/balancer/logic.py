@@ -1371,7 +1371,7 @@ def handle_rate_limit(state: AccountState, error: UpstreamError) -> None:
     reset_at = _extract_reset_at(error, now=now)
 
     message = error.get("message")
-    delay = parse_retry_after(message) if message else None
+    delay = parse_retry_after(message) if message and not error.get("ignore_message_retry_after") else None
     if delay is None:
         delay = backoff_seconds(state.error_count)
         persisted_delay = max(delay, RATE_LIMITED_MIN_COOLDOWN_SECONDS)

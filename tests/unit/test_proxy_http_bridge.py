@@ -30,7 +30,9 @@ from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
 
 from app.core.auth.refresh import RefreshError
-from app.core.balancer.logic import _extract_reset_at
+from app.core.balancer import logic as balancer_logic
+from app.core.balancer.logic import AccountState, _extract_reset_at, handle_rate_limit
+from app.core.balancer.types import UpstreamError
 from app.core.clients.proxy import (
     CODEX_RESPONSES_LITE_WEBSOCKET_METADATA_KEY,
     ProxyResponseError,
@@ -51,7 +53,7 @@ from app.core.errors import HTTP_BRIDGE_EVENTLESS_TIMEOUT_CODE, openai_error
 from app.core.openai.models import OpenAIError, OpenAIResponsePayload
 from app.core.openai.requests import ResponsesRequest
 from app.core.utils.request_id import get_request_id, reset_request_scope_id, set_request_scope_id
-from app.db.models import AccountStatus, Base, DashboardSettings, HttpBridgeSessionState
+from app.db.models import Account, AccountStatus, Base, DashboardSettings, HttpBridgeSessionState
 from app.modules.proxy import affinity as proxy_affinity
 from app.modules.proxy import api as proxy_api
 from app.modules.proxy import http_bridge_forwarding as http_bridge_forwarding_module
@@ -46086,8 +46088,10 @@ def test_websocket_event_health_error_freezes_relative_reset_deadline() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("settlement_delay", [600, 4000])
 async def test_http_bridge_precreated_usage_limit_freezes_relative_reset_deadline(
     monkeypatch: pytest.MonkeyPatch,
+    settlement_delay: int,
 ) -> None:
     """A relative-only upstream hint reaches the deferred penalty as the
     absolute deadline observed at rejection time, so the settlement delay
@@ -46144,7 +46148,7 @@ async def test_http_bridge_precreated_usage_limit_freezes_relative_reset_deadlin
                 "status": 429,
                 "error": {
                     "type": "usage_limit_reached",
-                    "message": "The usage limit has been reached",
+                    "message": "The usage limit has been reached. Try again in 3600s",
                     "plan_type": "team",
                     "resets_in_seconds": 3600,
                 },
@@ -46159,8 +46163,29 @@ async def test_http_bridge_precreated_usage_limit_freezes_relative_reset_deadlin
     penalty = request_state.deferred_keyed_stream_health[0]
     frozen_deadline = penalty.error.get("resets_at")
     assert frozen_deadline == int(math.ceil(observed_at + 3600))
+    assert isinstance(frozen_deadline, (int, float))
     assert "resets_in_seconds" not in penalty.error
     assert _extract_reset_at(penalty.error, now=observed_at + 120) == frozen_deadline
+
+    settled_at = observed_at + settlement_delay
+    monkeypatch.setattr(balancer_logic, "time", SimpleNamespace(time=lambda: settled_at))
+    state = AccountState(account_id=session.account.id, status=AccountStatus.ACTIVE)
+
+    async def apply_penalty(_account: Account, error: UpstreamError, _code: str) -> None:
+        handle_rate_limit(state, error)
+
+    monkeypatch.setattr(service, "_handle_stream_error", apply_penalty)
+    await service._drain_deferred_keyed_stream_health(request_state)
+
+    assert state.status == AccountStatus.RATE_LIMITED
+    assert state.cooldown_until is not None
+    assert settled_at <= state.cooldown_until < settled_at + 1
+    expected_reset = (
+        frozen_deadline
+        if settled_at < frozen_deadline
+        else math.ceil(settled_at + balancer_logic.RATE_LIMITED_MIN_COOLDOWN_SECONDS)
+    )
+    assert state.reset_at == expected_reset
 
 
 @pytest.mark.asyncio

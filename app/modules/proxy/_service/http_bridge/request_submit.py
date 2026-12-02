@@ -12,6 +12,8 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal, Mapping, cast
 from uuid import uuid4
 
+from anyio.lowlevel import checkpoint
+
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
 from app.core.clients.files import finalize_file as core_finalize_file  # noqa: F401
 from app.core.clients.proxy import (  # noqa: F401
@@ -529,6 +531,10 @@ async def _send_http_bridge_request_text_with_archive_id(
     evidence = request_state.chat_dispatch
     if evidence is not None and evidence.retry is not None and await evidence.retry.is_disconnected():
         raise asyncio.CancelledError
+    if zero_event_replacement is not None:
+        # The response owns ASGI receive; honor its cancellation before any
+        # reservation transfer or send, without polling receive from here.
+        await checkpoint()
     if session.upstream_control.http_bridge_connection_expired:
         raise _HTTPBridgeExpiredBeforeDispatch()
     if (
@@ -2538,16 +2544,19 @@ class _HTTPBridgeRequestSubmitMixin:
             )
             try:
                 await _await_task_deferring_cancellation(cleanup_task)
+            except Exception:
+                logger.warning("Failed to clean up cancelled HTTP bridge submit", exc_info=True)
+            finally:
                 if zero_event_replacement is not None and upstream_send_started:
-                    # The replacement took the reservation immediately before
-                    # send. A cancelled send is removed by submit cleanup, not
-                    # by the reader or the downstream detach path.
+                    # Physical cleanup can fail after dequeue. The transferred
+                    # logical reservation still needs independent settlement.
                     release_task = scheduler_for(self).create_task(
                         self._release_websocket_request_state_reservation(request_state)
                     )
-                    await _await_task_deferring_cancellation(release_task)
-            except Exception:
-                logger.warning("Failed to clean up cancelled HTTP bridge submit", exc_info=True)
+                    try:
+                        await _await_task_deferring_cancellation(release_task)
+                    except Exception:
+                        logger.warning("Failed to settle cancelled zero-event replacement", exc_info=True)
             if session.upstream_control.retire_after_drain and not session.upstream_close_attempted:
                 retire_task = scheduler_for(self).create_task(self._retire_http_bridge_after_drain_if_ready(session))
                 try:

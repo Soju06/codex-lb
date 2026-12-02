@@ -39,6 +39,11 @@ def test_classify_exact_close_evidence():
         is None
     )
     assert classify_zero_event_failure(close_origin="none", close_code=None, error_message="generic 502") is None
+    for reason in ("", "peer restarted"):
+        assert (
+            classify_zero_event_failure(close_origin="peer", close_code=1011, error_message=reason)
+            is ZeroEventFailureKind.PEER_1011
+        )
 
 
 def test_close_origin_uses_frame_ordering():
@@ -67,9 +72,12 @@ async def test_adapter_exposes_no_close_frame_origin():
     message = await WebsocketsUpstreamWebSocket(Connection()).receive()
     assert message.close_origin == "none"
     assert message.close_code is None
-    assert classify_zero_event_failure(
-        close_origin=message.close_origin, close_code=message.close_code, error_message=message.error or ""
-    ) is ZeroEventFailureKind.NO_CLOSE_FRAME
+    assert (
+        classify_zero_event_failure(
+            close_origin=message.close_origin, close_code=message.close_code, error_message=message.error or ""
+        )
+        is ZeroEventFailureKind.NO_CLOSE_FRAME
+    )
 
 
 def _evidence(**changes):
@@ -157,4 +165,4 @@ def test_request_local_evidence_can_be_recorded_and_taken():
 def test_comment_only_and_blank_sse_frames_are_not_application_events():
     assert _is_sse_comment_or_blank(": keepalive\n\n")
     assert _is_sse_comment_or_blank("\n  \n")
-    assert not _is_sse_comment_or_blank("data: {\"type\":\"response.created\"}\n\n")
+    assert not _is_sse_comment_or_blank('data: {"type":"response.created"}\n\n')

@@ -20,4 +20,5 @@ def test_parse_zero_event_retry_missing_or_malformed_is_inactive():
     assert parse_chat_zero_event_retry(["v=1; retries=2; initial-backoff-ms=0"]) is None
     assert parse_chat_zero_event_retry(["v=1; retries=-1; initial-backoff-ms=0"]) is None
     assert parse_chat_zero_event_retry(["v=1; retries=1; initial-backoff-ms=10001"]) is None
-    assert parse_chat_zero_event_retry(["v=1; retries=1; initial-backoff-ms=0", "v=1; retries=1; initial-backoff-ms=0"]) is None
+    duplicate = "v=1; retries=1; initial-backoff-ms=0"
+    assert parse_chat_zero_event_retry([duplicate, duplicate]) is None

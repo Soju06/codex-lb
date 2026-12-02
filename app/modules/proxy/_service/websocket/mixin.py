@@ -1009,7 +1009,7 @@ async def _await_owned_websocket_task_after_reader_cancellation(
 async def _release_websocket_response_create_ownership_for_cleanup(
     request_state: _WebSocketRequestState,
     response_create_gate: asyncio.Semaphore,
-) -> None:
+) -> bool:
     """Release every create owner even when one release side effect fails."""
 
     response_create_admission = request_state.response_create_admission
@@ -1023,11 +1023,13 @@ async def _release_websocket_response_create_ownership_for_cleanup(
     request_state.response_create_gate = None
     request_state.response_create_gate_acquired = False
 
+    ownership_released = True
     try:
         if response_create_admission is not None:
             try:
                 response_create_admission.release()
             except Exception:
+                ownership_released = False
                 _facade().logger.warning(
                     "Failed to release websocket work admission during terminal cleanup request_id=%s",
                     request_state.request_log_id or request_state.request_id,
@@ -1037,6 +1039,7 @@ async def _release_websocket_response_create_ownership_for_cleanup(
             try:
                 await account_response_create_release(account_response_create_lease)
             except Exception:
+                ownership_released = False
                 _facade().logger.warning(
                     "Failed to release websocket account create lease during terminal cleanup request_id=%s",
                     request_state.request_log_id or request_state.request_id,
@@ -1045,6 +1048,7 @@ async def _release_websocket_response_create_ownership_for_cleanup(
     finally:
         if response_create_gate_acquired:
             response_create_gate.release()
+    return ownership_released
 
 
 async def _process_and_forward_upstream_websocket_text(
@@ -7073,11 +7077,14 @@ class _WebSocketMixin:
                     cancelled=request_state.draining_until_terminal,
                 )
             ):
-                await self._release_failed_websocket_attempt_ownership(request_state, response_create_gate)
+                ownership_released = await self._release_failed_websocket_attempt_ownership(
+                    request_state, response_create_gate
+                )
                 # Cleanup may suspend. A cancelled waiter or expired deadline
                 # leaves logical settlement with this finalizer.
                 if (
-                    not handoff.done()
+                    ownership_released
+                    and not handoff.done()
                     and attempt is not None
                     and request_state.response_create_attempt is attempt
                     and not attempt.disarmed
@@ -7353,9 +7360,10 @@ class _WebSocketMixin:
         self,
         request_state: _WebSocketRequestState,
         response_create_gate: asyncio.Semaphore | None,
-    ) -> None:
+    ) -> bool:
+        ownership_released = True
         if response_create_gate is not None:
-            await _release_websocket_response_create_ownership_for_cleanup(
+            ownership_released = await _release_websocket_response_create_ownership_for_cleanup(
                 request_state,
                 response_create_gate,
             )
@@ -7365,11 +7373,14 @@ class _WebSocketMixin:
             try:
                 await cast(_WebSocketServiceProtocol, self)._load_balancer.release_account_lease(websocket_stream_lease)
             except Exception:
+                ownership_released = False
                 _facade().logger.warning(
                     "Failed to release websocket stream lease during terminal cleanup request_id=%s",
                     request_state.request_log_id or request_state.request_id,
                     exc_info=True,
                 )
+
+        return ownership_released
 
     async def _emit_websocket_terminal_error(
         self,

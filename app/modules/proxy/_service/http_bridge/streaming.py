@@ -2962,8 +2962,16 @@ class _HTTPBridgeStreamingMixin:
                         else {}
                     ),
                     **({"configured_chat_retry": True} if chat_recovery is not None and chat_recovery.retry else {}),
-                    deferred_account_backoff_lifecycle=request_state.deferred_account_backoff_lifecycle,
-                    defer_account_health_writes=request_state.api_key_reservation is not None,
+                    deferred_account_backoff_lifecycle=(
+                        zero_event_replacement.original.deferred_account_backoff_lifecycle
+                        if zero_event_replacement is not None
+                        else request_state.deferred_account_backoff_lifecycle
+                    ),
+                    defer_account_health_writes=(
+                        zero_event_replacement.original.api_key_reservation is not None
+                        if zero_event_replacement is not None
+                        else request_state.api_key_reservation is not None
+                    ),
                 )
                 if chat_recovery is None:
                     session_or_forward = await create
@@ -4877,7 +4885,17 @@ class _HTTPBridgeStreamingMixin:
                 )
                 try:
                     async with contextlib.aclosing(inner_stream):
-                        async for event_block in inner_stream:
+                        while True:
+                            try:
+                                if chat_recovery is not None and chat_recovery.zero_event_pending is not None:
+                                    event_block = await scheduler.wait_for(
+                                        anext(inner_stream),
+                                        timeout=max(0.0, chat_recovery.deadline - clock.monotonic()),
+                                    )
+                                else:
+                                    event_block = await anext(inner_stream)
+                            except StopAsyncIteration:
+                                break
                             if chat_recovery is not None and not _is_sse_comment_block(event_block):
                                 if chat_recovery.zero_event_pending is not None:
                                     raise _ChatZeroEventIdentityMismatch()
@@ -4926,11 +4944,13 @@ class _HTTPBridgeStreamingMixin:
                         close_task = pending.session.resource_close_task
                         if close_task is None:
                             raise _ChatZeroEventIdentityMismatch()
-                        await wait_on_shared_future(
+                        cleanup_succeeded = await wait_on_shared_future(
                             close_task,
                             timeout=max(0.0, chat_recovery.deadline - clock.monotonic()),
                             scheduler=scheduler,
                         )
+                        if not cleanup_succeeded:
+                            raise _ChatZeroEventIdentityMismatch()
                         await scheduler.wait_for(
                             pending.session.expiration_close_finished.wait(),
                             timeout=max(0.0, chat_recovery.deadline - clock.monotonic()),
@@ -4949,6 +4969,17 @@ class _HTTPBridgeStreamingMixin:
                         yield await deny_zero_event("retirement_unconfirmed")
                         return
                     replacement_evidence = pending.settlement.evidence
+                except TimeoutError:
+                    if chat_recovery is None or not chat_recovery.zero_event_reconnects:
+                        raise
+                    if chat_recovery.zero_event_pending is not None:
+                        yield await deny_zero_event("deadline")
+                        return
+                    replacement_outcome = "deadline"
+                    replacement_stop_reason = "deadline"
+                    raise ProxyResponseError(
+                        504, openai_error("upstream_request_timeout", "Chat bridge request timed out")
+                    ) from None
                 except _ChatBridgeQuotaRejected as rejection:
                     # A local keepalive can commit the HTTP stream without accepting this send.
                     assert chat_recovery is not None

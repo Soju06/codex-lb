@@ -1828,7 +1828,7 @@ async def _close_http_bridge_session_resources(
     *,
     turn_state_lock_held: bool = False,
     release_durable_session: bool = True,
-) -> None:
+) -> bool:
     session.closed = True
     if session.upstream_control.http_bridge_connection_expired and session.active_submit_count:
         # Keep the old durable epoch available for admitted requests that
@@ -1844,9 +1844,11 @@ async def _close_http_bridge_session_resources(
         await service._unregister_http_bridge_turn_states(session)
         await service._unregister_http_bridge_previous_response_ids(session)
     account_lease = getattr(session, "account_lease", None)
+    released_account_lease = True
     try:
         await service._load_balancer.release_account_lease(account_lease)
     except Exception:
+        released_account_lease = False
         logger.warning("Failed to release HTTP bridge account lease during close", exc_info=True)
     finally:
         session.account_lease = None
@@ -1898,9 +1900,11 @@ async def _close_http_bridge_session_resources(
             )
             if session.upstream_reader is upstream_reader:
                 session.upstream_reader = None
+    socket_closed = True
     try:
         await session.upstream.close()
     except Exception:
+        socket_closed = False
         logger.debug("Failed to close HTTP bridge upstream websocket", exc_info=True)
     pending_requests = getattr(session, "pending_requests", None)
     pending_lock = getattr(session, "pending_lock", None)
@@ -1927,6 +1931,8 @@ async def _close_http_bridge_session_resources(
         model_class=_extract_model_class(session.request_model) if session.request_model else None,
     )
 
+    return released_account_lease and durable_release_succeeded and socket_closed
+
 
 async def _close_http_bridge_session(
     service: Any,
@@ -1940,7 +1946,7 @@ async def _close_http_bridge_session(
     # leases are actually finalized; only then may detached-capacity tracking
     # disappear. Otherwise cancellation can turn a live predecessor into an
     # unowned generation that neither shutdown nor capacity accounting sees.
-    def resource_close_task() -> asyncio.Task[None]:
+    def resource_close_task() -> asyncio.Task[bool]:
         existing = session.resource_close_task
         if existing is not None and (
             not existing.done() or (not existing.cancelled() and existing.exception() is None)

@@ -139,10 +139,12 @@ from app.core.openai.dispatch_recovery import (
     CHAT_RETRY_HEADER,
     DISPATCH_RECOVERY_FIELD,
     DISPATCH_RECOVERY_HEADER,
+    ZERO_EVENT_RETRY_HEADER,
     ChatDispatchState,
     ChatPreDispatchRetry,
     chat_dispatch_detail,
     parse_chat_retry,
+    parse_chat_zero_event_retry,
 )
 from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.host_models import resolve_default_host_model
@@ -4433,7 +4435,9 @@ def _raw_optional_string(raw: Mapping[str, JsonValue], key: str) -> str | None:
 class _ChatRetryStreamingResponse(StreamingResponse):
     """Observe disconnect even on ASGI 2.4, including before the first SSE body."""
 
-    def __init__(self, *args, retry: ChatPreDispatchRetry, close_stream: Callable[[], Awaitable[None]], **kwargs):
+    def __init__(
+        self, *args, retry: ChatPreDispatchRetry | None, close_stream: Callable[[], Awaitable[None]], **kwargs
+    ):
         super().__init__(*args, **kwargs)
         self._retry = retry
         self._close_stream = close_stream
@@ -4442,7 +4446,8 @@ class _ChatRetryStreamingResponse(StreamingResponse):
         del scope
         # The response, not a second poller inside the bridge, owns receive
         # once startup hands off. Starlette's 2.4 path would only check sends.
-        self._retry.poll_disconnect = None
+        if self._retry is not None:
+            self._retry.poll_disconnect = None
         try:
             async with anyio.create_task_group() as group:
                 async def stream_body() -> None:
@@ -4453,7 +4458,8 @@ class _ChatRetryStreamingResponse(StreamingResponse):
 
                 group.start_soon(stream_body)
                 await self.listen_for_disconnect(receive)
-                self._retry.disconnected = True
+                if self._retry is not None:
+                    self._retry.disconnected = True
                 group.cancel_scope.cancel()
         finally:
             with anyio.CancelScope(shield=True):
@@ -4670,7 +4676,13 @@ async def v1_chat_completions(
     capacity_ready_event = _CapacityStartupReadyEvent(clock=turn_clock)
     capacity_wait_token = _bind_propagated_capacity_startup_wait(capacity_wait_event)
     capacity_ready_token = _bind_propagated_capacity_startup_ready(capacity_ready_event)
-    retry_startup_tasks: list[asyncio.Task[str]] | None = [] if chat_retry is not None else None
+    zero_event_retry = (
+        parse_chat_zero_event_retry(request.headers.getlist(ZERO_EVENT_RETRY_HEADER))
+        if bridge_active and payload.stream
+        else None
+    )
+    listen_for_disconnect = chat_retry is not None or bool(zero_event_retry and zero_event_retry.max_retries)
+    retry_startup_tasks: list[asyncio.Task[str]] | None = [] if listen_for_disconnect else None
     guarded_stream = stream
     try:
         stream, startup_error = await _probe_chat_stream_startup_error(
@@ -4721,7 +4733,7 @@ async def v1_chat_completions(
             on_keepalive=record_chat_keepalive,
         )
         response_headers = {"Cache-Control": "no-cache", **rate_limit_headers}
-        if chat_retry is not None:
+        if listen_for_disconnect:
             async def close_chat_retry_stream() -> None:
                 for task in retry_startup_tasks or ():
                     if not task.done():

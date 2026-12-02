@@ -418,11 +418,22 @@ _ZERO_EVENT_HEADER = {"X-Codex-LB-Zero-Event-Retry": "v=1; retries=1; initial-ba
 
 
 @pytest.fixture
-def committed_chat_stream(monkeypatch):
+def committed_chat_stream(monkeypatch, async_client):
     monkeypatch.setattr(proxy_api, "_CHAT_COMPLETIONS_STARTUP_ERROR_PROBE_SECONDS", 0.001)
-    # Keep the first upstream result behind the startup probe so failure must
-    # be delivered through the committed Chat stream rather than HTTP startup.
-    return 0.10
+    committed = asyncio.Event()
+    transport = async_client._transport
+    app = transport.app
+
+    async def observe_response_start(scope, receive, send):
+        async def capture(message):
+            await send(message)
+            if message["type"] == "http.response.start" and scope["path"].rstrip("/") == "/v1/chat/completions":
+                committed.set()
+
+        await app(scope, receive, capture)
+
+    monkeypatch.setattr(transport, "app", observe_response_start)
+    return committed
 
 
 class _ZeroEventLoopbackPeer(_LoopbackPeer):
@@ -441,11 +452,11 @@ class _ZeroEventLoopbackPeer(_LoopbackPeer):
 
 
 class _NoCloseAfterSendConnection:
-    def __init__(self, close_delay: float) -> None:
+    def __init__(self, committed: asyncio.Event) -> None:
         self.sent_text: list[str] = []
         self.sent = asyncio.Event()
         self.closed = False
-        self.close_delay = close_delay
+        self.committed = committed
 
     async def send(self, text: str) -> None:
         self.sent_text.append(text)
@@ -453,7 +464,7 @@ class _NoCloseAfterSendConnection:
 
     async def recv(self) -> str:
         await self.sent.wait()
-        await asyncio.sleep(self.close_delay)
+        await asyncio.wait_for(self.committed.wait(), timeout=5)
         raise ConnectionClosedError(None, None)
 
     async def close(self, **kwargs) -> None:
@@ -507,11 +518,11 @@ async def test_lite_no_close_frame_retries_once(
         frame = await ws.recv()
         tracked_frames.append(frame)
         if len(tracked_frames) == 1 or not replacement_succeeds:
-            await asyncio.sleep(committed_chat_stream)
+            await asyncio.wait_for(committed_chat_stream.wait(), timeout=5)
             # Abruptly end the real TCP connection without a close frame or
             # any application event. The production connector decodes it.
             if peer_1011:
-                await ws.close(code=1011, reason="keepalive ping timeout")
+                await ws.close(code=1011, reason="peer restarting")
             else:
                 ws.transport.abort()
         else:
@@ -650,7 +661,7 @@ async def test_cancelled_zero_event_replacement_logs_cancelled_stop_reason(
     async def respond(ws):
         await ws.recv()
         if len(handshakes) == 1:
-            await asyncio.sleep(committed_chat_stream)
+            await asyncio.wait_for(committed_chat_stream.wait(), timeout=5)
             ws.transport.abort()
             return
         replacement_dispatched.set()
@@ -795,7 +806,7 @@ async def test_stock_dsh_zero_event_joint(async_client, app_instance, monkeypatc
                 if mode == "keepalive":
                     await asyncio.wait_for(downstream_comment.wait(), timeout=5)
                 else:
-                    await asyncio.sleep(committed_chat_stream)
+                    await asyncio.wait_for(committed_chat_stream.wait(), timeout=5)
                 ws.transport.abort()
                 return
             if mode == "tool" and len(frames) == 2:
@@ -811,6 +822,8 @@ async def test_stock_dsh_zero_event_joint(async_client, app_instance, monkeypatc
 
     async def app(scope, receive, send):
         async def capture(message):
+            if message["type"] == "http.response.start":
+                committed_chat_stream.set()
             if message["type"] == "http.response.body":
                 body = message.get("body", b"")
                 if mode == "keepalive" and not downstream_comment.is_set() and body:
@@ -935,7 +948,7 @@ async def test_ineligible_sent_lite_stream_is_never_replaced(
         async def recv(self):
             await self.sent.wait()
             if case != "business-text":
-                await asyncio.sleep(committed_chat_stream)
+                await asyncio.wait_for(committed_chat_stream.wait(), timeout=5)
             self.events += 1
             if case == "business-text":
                 if self.events == 1:
@@ -970,7 +983,7 @@ async def test_ineligible_sent_lite_stream_is_never_replaced(
 
         async def receive(self):
             message = await super().receive()
-            await asyncio.sleep(committed_chat_stream)
+            await asyncio.wait_for(committed_chat_stream.wait(), timeout=5)
             return message
 
     spare = _FakeBridgeUpstreamWebSocket()
@@ -1008,3 +1021,165 @@ async def test_ineligible_sent_lite_stream_is_never_replaced(
     assert await service.drain_persistence_tasks(5)
     async with SessionLocal() as session:
         assert (await session.scalars(select(RequestLog.status))).all() == ["error"]
+
+
+@pytest.mark.parametrize(
+    "failure", ["socket-close", "stream-lease", "dial", "setup-deadline", "disconnect", "send-cancel"]
+)
+async def test_zero_event_replacement_stop_paths(async_client, app_instance, monkeypatch, failure):
+    from app.core.clients.proxy import ProxyResponseError
+    from app.core.errors import openai_error
+    from app.core.openai.dispatch_recovery import ChatZeroEventRetry
+    from app.modules.proxy._service.http_bridge import streaming
+
+    committed = asyncio.Event()
+    disconnected = asyncio.Event()
+    backoff_started = asyncio.Event()
+    send_started = asyncio.Event()
+    setup_cancelled = asyncio.Event()
+    health_statuses = []
+    first = _NoCloseAfterSendConnection(committed)
+
+    async def fail_close(**kwargs):
+        raise RuntimeError("fixture old socket close failed")
+
+    if failure == "socket-close":
+        first.close = fail_close
+
+    class BlockedSend(_NoCloseAfterSendConnection):
+        async def send(self, text):
+            await super().send(text)
+            send_started.set()
+            await asyncio.Future()
+
+        async def recv(self):
+            await asyncio.Future()
+
+    replacement = BlockedSend(committed) if failure == "send-cancel" else _FakeBridgeUpstreamWebSocket()
+    replacement_socket = replacement.upstream_socket() if failure == "send-cancel" else replacement
+    if failure == "dial":
+        replacement_socket = ProxyResponseError(
+            502,
+            openai_error("upstream_unavailable", "fixture dial failure"),
+            retryable_same_contract=True,
+            failure_phase="connect",
+        )
+    connects = await _install_bridge(async_client, monkeypatch, [first.upstream_socket(), replacement_socket])
+    key_id, key_headers = await _chat_key(async_client)
+    headers = {"Authorization": key_headers["Authorization"], **_ZERO_EVENT_HEADER}
+    service = get_proxy_service_for_app(app_instance)
+    monkeypatch.setattr(proxy_api, "_CHAT_COMPLETIONS_STARTUP_ERROR_PROBE_SECONDS", 0.001)
+
+    if failure == "stream-lease":
+        release_attempt = service._release_failed_websocket_attempt_ownership
+
+        async def fail_stream_lease(state, gate):
+            if state.zero_event_retry_allowed:
+                state.websocket_stream_lease = object()
+                release_lease = service._load_balancer.release_account_lease
+
+                async def fail_marker(lease):
+                    if lease is state_lease:
+                        raise RuntimeError("fixture stream lease release failed")
+                    await release_lease(lease)
+
+                state_lease = state.websocket_stream_lease
+                with monkeypatch.context() as scoped:
+                    scoped.setattr(service._load_balancer, "release_account_lease", fail_marker)
+                    return await release_attempt(state, gate)
+            return await release_attempt(state, gate)
+
+        monkeypatch.setattr(service, "_release_failed_websocket_attempt_ownership", fail_stream_lease)
+    elif failure == "dial":
+
+        async def record_backoff(account):
+            health_statuses.extend(await _reservation_statuses(key_id))
+
+        monkeypatch.setattr(service._load_balancer, "record_error_backoff", record_backoff)
+    elif failure == "setup-deadline":
+        submit = service._submit_http_bridge_request
+        monkeypatch.setattr(streaming, "_http_bridge_request_budget_seconds", lambda _: 2)
+
+        async def block_replacement_submit(*args, **kwargs):
+            if kwargs["request_state"].is_zero_event_replacement:
+                try:
+                    await asyncio.Future()
+                finally:
+                    setup_cancelled.set()
+            return await submit(*args, **kwargs)
+
+        monkeypatch.setattr(service, "_submit_http_bridge_request", block_replacement_submit)
+    elif failure == "disconnect":
+
+        def backoff(self, index):
+            backoff_started.set()
+            return 30.0
+
+        monkeypatch.setattr(ChatZeroEventRetry, "delay", backoff)
+    elif failure == "send-cancel":
+        cleanup = service._cleanup_http_bridge_submit_interruption
+
+        async def fail_after_cleanup(session, *, request_state, **kwargs):
+            await cleanup(session, request_state=request_state, **kwargs)
+            if request_state.is_zero_event_replacement:
+                raise RuntimeError("fixture physical cleanup failed after dequeue")
+
+        monkeypatch.setattr(service, "_cleanup_http_bridge_submit_interruption", fail_after_cleanup)
+
+    async def transport_app(scope, receive, send):
+        scope["asgi"] = {"version": "3.0", "spec_version": "2.4"}
+        body_read = False
+        ended = False
+
+        async def receive_disconnect():
+            nonlocal body_read
+            if not body_read:
+                message = await receive()
+                body_read = not message.get("more_body", False)
+                return message
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        async def capture(message):
+            nonlocal ended
+            await send(message)
+            if message["type"] == "http.response.start":
+                committed.set()
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                ended = True
+
+        await app_instance(scope, receive_disconnect, capture)
+        if not ended:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    async with AsyncClient(transport=ASGITransport(app=transport_app), base_url="http://testserver") as client:
+        request = asyncio.create_task(_post_chat(client, "preserve-serial", stream=True, headers=headers))
+        try:
+            if failure == "disconnect":
+                await asyncio.wait_for(backoff_started.wait(), timeout=5)
+                disconnected.set()
+            elif failure == "send-cancel":
+                await asyncio.wait_for(send_started.wait(), timeout=5)
+                request.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+            if failure != "send-cancel":
+                response = await asyncio.wait_for(request, timeout=3)
+                assert response.status_code == 200, response.text
+                if failure != "disconnect":
+                    assert _chat_sse_objects(response)[-1]["error"]["code"] == "stream_incomplete"
+        finally:
+            if not request.done():
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+
+    assert len(first.sent_text) == 1
+    assert len(connects) == (2 if failure in {"dial", "setup-deadline", "send-cancel"} else 1)
+    assert len(replacement.sent_text) == (1 if failure == "send-cancel" else 0)
+    if failure == "dial":
+        assert connects[0] == connects[1]
+        assert health_statuses == ["released"]
+    if failure == "setup-deadline":
+        assert setup_cancelled.is_set()
+    assert await service.drain_persistence_tasks(5)
+    assert await _reservation_statuses(key_id) == ["released"]

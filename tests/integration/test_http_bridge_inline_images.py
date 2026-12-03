@@ -44,8 +44,10 @@ from tests.integration.test_http_responses_bridge import (  # noqa: F401 — aut
     _get_account,
     _import_account,
     _install_proxy_settings,
+    _install_two_account_bridge_failover,
     _make_app_settings,
     _make_dashboard_settings,
+    _PrecreatedOverloadUpstreamWebSocket,
     _PromotionUpstreamWebSocket,
     _SilentUpstreamWebSocket,
 )
@@ -624,6 +626,37 @@ async def test_silent_image_send_terminates_without_using_the_replacement(
     _assert_created_text_delta_completed(follow_up)
     assert state.connects == 2
     assert len(recovered.sent_text) == 1
+
+
+@pytest.mark.asyncio
+async def test_capacity_refusal_then_silent_image_does_not_send_a_third_time(
+    async_client, inline_bridge_transport, monkeypatch
+):
+    monkeypatch.setattr(http_bridge_helpers_module, "HTTP_BRIDGE_STUCK_GATE_RETIRE_AFTER_SECONDS", 0.05)
+    first_account = inline_bridge_transport.account
+    second_id = await _import_account(async_client, "acc_image_retry", "image-retry@example.com")
+    second_account = await _get_account(second_id)
+    overloaded = _PrecreatedOverloadUpstreamWebSocket("capacity")
+    silent = _SilentUpstreamWebSocket()
+    healthy = _PromotionUpstreamWebSocket(response_id_prefix="third")
+    connects, _ = _install_two_account_bridge_failover(
+        monkeypatch, first_account=first_account, second_account=second_account, upstreams=[overloaded, silent, healthy]
+    )
+
+    response = await asyncio.wait_for(
+        async_client.post("/v1/responses", json=_body(_image_turn(_SMALL_LEGAL_IMAGE_URL))),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+
+    assert [len(socket.sent_text) for socket in (overloaded, silent, healthy)] == [1, 1, 0]
+    assert connects == [first_account.chatgpt_account_id, second_account.chatgpt_account_id]
+    assert all(
+        _collect_input_image_urls(socket.sent_text[0]) == [_SMALL_LEGAL_IMAGE_URL] for socket in (overloaded, silent)
+    )
+    assert response.status_code == 502, response.text
+    error = response.json()["error"]
+    assert error["code"] == "upstream_request_timeout"
+    assert "Automatic replay was suppressed" in error["message"]
 
 
 @pytest.mark.asyncio

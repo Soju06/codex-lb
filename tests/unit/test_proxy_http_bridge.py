@@ -30840,10 +30840,12 @@ async def test_http_bridge_liveness_timeout_is_neutral_not_replayed_and_forces_r
     ids=["normal", "cancelled-after-claim"],
 )
 @pytest.mark.parametrize("peer_rejection", [False, True])
+@pytest.mark.parametrize("settlement_failure", [False, True], ids=["settles", "settlement-raises"])
 async def test_http_bridge_send_receive_race_settles_pending_requests_once(
     monkeypatch: pytest.MonkeyPatch,
     cancel_submitter: bool,
     peer_rejection: bool,
+    settlement_failure: bool,
 ) -> None:
     failure_code = "stream_incomplete" if peer_rejection else UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
 
@@ -30943,6 +30945,19 @@ async def test_http_bridge_send_receive_race_settles_pending_requests_once(
     settlement_started = asyncio.Event()
     allow_settlement = asyncio.Event()
     fail_reader = service._fail_http_bridge_reader_and_maybe_retire
+    close_session = AsyncMock()
+
+    async def discard_operation(**_kwargs: object) -> None:
+        raise RuntimeError("operation spool cleanup failed")
+
+    if settlement_failure:
+        # Raise on the real reader failure path after its queue accounting,
+        # but before it has handed off the pending requests for finalization.
+        sibling_state.operation_id = "send-race-sibling"
+        monkeypatch.setattr(
+            service, "_http_bridge_operation_event_batcher", SimpleNamespace(discard_operation=discard_operation)
+        )
+        monkeypatch.setattr(service, "_close_http_bridge_session_bounded", close_session)
 
     async def controlled_fail_reader(
         controlled_session: proxy_service._HTTPBridgeSession,
@@ -31013,6 +31028,14 @@ async def test_http_bridge_send_receive_race_settles_pending_requests_once(
     assert session.closed is True
     claim = session.send_settlement_claimed
     assert claim is not None and claim.is_set()
+    if settlement_failure:
+        close_session.assert_awaited_once_with(session, reason="send_settlement_failed")
+        assert session.key not in service._http_bridge_sessions
+        assert service._http_bridge_detached_sessions[id(session)] is session
+        retire.assert_not_awaited()
+        mark_rejected.assert_not_awaited()
+        update_operation.assert_not_awaited()
+        return
     retire.assert_awaited_once()
     retire_call = retire.await_args
     assert retire_call is not None
@@ -31035,6 +31058,61 @@ async def test_http_bridge_send_receive_race_settles_pending_requests_once(
             ("send-race-sibling", "acknowledged", "send-race-session", 7),
             ("send-race-current", "unknown", "send-race-session", 7),
         ]
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_attributed_send_finishes_when_retirement_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="bridge-rejected-retirement")
+    service._http_bridge_sessions[session.key] = session
+    error = UpstreamWebSocketTransportError(
+        "Upstream websocket closed before response.completed",
+        error_code="stream_incomplete",
+        close_code=1009,
+    )
+    send = AsyncMock(side_effect=error)
+    close = AsyncMock()
+    session.upstream = cast(UpstreamWebSocket, SimpleNamespace(send_text=send, close=close))
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+    request = proxy_service._WebSocketRequestState(
+        request_id="req-rejected-retirement",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        awaiting_response_created=True,
+        event_queue=queue,
+        transport="http",
+        skip_request_log=True,
+    )
+    retire = AsyncMock(side_effect=RuntimeError("retirement bookkeeping failed"))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service, "_retire_stale_pending_http_bridge_session", retire)
+
+    with pytest.raises(ProxyResponseError) as exc_info:
+        await service._submit_http_bridge_request(
+            session,
+            request_state=request,
+            text_data='{"type":"response.create","model":"gpt-5.4","input":"hello"}',
+            queue_limit=8,
+        )
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.payload["error"]["code"] == "payload_too_large"
+    terminal = queue.get_nowait()
+    assert terminal is not None and "payload_too_large" in terminal
+    assert queue.get_nowait() is None
+    assert queue.empty()
+    assert not session.pending_requests
+    assert session.queued_request_count == 0
+    assert session.key not in service._http_bridge_sessions
+    assert id(session) not in service._http_bridge_detached_sessions
+    session.require_send_settled()
+    retire.assert_awaited_once()
+    send.assert_awaited_once()
+    close.assert_awaited_once()
+    assert session.closed is True
 
 
 @pytest.mark.asyncio

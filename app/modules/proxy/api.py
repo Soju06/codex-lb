@@ -1746,7 +1746,11 @@ async def v1_usage(
     async with get_background_session() as session:
         service = ApiKeysService(ApiKeysRepository(session), usage_repository=UsageRepository(session))
         usage = await service.get_key_usage_summary_for_self(api_key.id)
-        aggregate_limits = await _build_aggregate_credit_limits(session) if "upstream_limits" in usage_sections else {}
+        aggregate_limits = (
+            await _build_aggregate_credit_limits(session, clock=REAL_CLOCK)
+            if "upstream_limits" in usage_sections
+            else {}
+        )
         hide_upstream_limits = await _hide_upstream_quota_for_api_key_clients(api_key)
         account_pool_usage = (
             await _build_account_pool_usage(
@@ -2482,7 +2486,7 @@ def _attach_codex_usage_reset_credits(
     return replace(payload, rate_limit_reset_credits=reset_credits)
 
 
-async def _build_aggregate_credit_limits(session: AsyncSession) -> dict[str, V1UsageLimitResponse]:
+async def _build_aggregate_credit_limits(session: AsyncSession, *, clock: Clock) -> dict[str, V1UsageLimitResponse]:
     usage_repository = UsageRepository(session)
     primary_latest = await usage_repository.latest_by_account(window="primary")
     secondary_latest = await usage_repository.latest_by_account(window="secondary")
@@ -2511,7 +2515,7 @@ async def _build_aggregate_credit_limits(session: AsyncSession) -> dict[str, V1U
     monthly_rows = [row for row in monthly_rows if row.account_id in active_account_ids]
     limits: dict[str, V1UsageLimitResponse] = {}
 
-    now_epoch = int(time.time())
+    now_epoch = int(clock.time())
     for window_key, rows, label in (
         ("primary", primary_rows, "5h"),
         ("secondary", secondary_rows, "7d"),

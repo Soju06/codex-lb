@@ -55,6 +55,7 @@ def test_direct_close_1009_is_terminal_without_replay_or_account_penalty(
         )
     events.append(_FakeUpstreamMessage("close", close_code=1009))
     upstream = _SequencedUpstreamWebSocket([], deferred_message_batches=[events])
+
     async def connect_upstream(*_args, request_state, **_kwargs):
         # The existing security-work retry carries these fallback fields onto
         # the replacement socket. Simulate that state at the adapter boundary.

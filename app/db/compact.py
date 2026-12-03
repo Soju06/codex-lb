@@ -9,7 +9,7 @@ import stat
 import sys
 import tempfile
 import urllib.parse
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -228,7 +228,7 @@ def _checkpoint_wal(connection: sqlite3.Connection) -> None:
 
 
 @contextmanager
-def _existing_sqlite_connection(path: Path) -> Iterator[sqlite3.Connection]:
+def _existing_sqlite_connection(path: Path) -> Generator[sqlite3.Connection]:
     encoded_path = urllib.parse.quote(str(path), safe="/:")
     connection = sqlite3.connect(f"file:{encoded_path}?mode=rw", uri=True)
     try:

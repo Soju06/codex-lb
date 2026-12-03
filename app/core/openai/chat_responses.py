@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Literal, cast
+from typing import Literal, Self, TypedDict, cast
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -166,6 +167,14 @@ class ToolCallIndex:
             self.output_index_map[output_index] = idx
         return idx
 
+    def peek_index(self, output_index: int | None, routing_id: str | None, name: str | None) -> int:
+        if output_index is not None and output_index in self.output_index_map:
+            return self.output_index_map[output_index]
+        key = _tool_call_key(routing_id, name)
+        if key is not None:
+            return self.indexes.get(key, self.next_index)
+        return self.next_index if output_index is not None else 0
+
     def register_alias(self, alias_id: str, index: int) -> None:
         """Register an additional ID that maps to the same index."""
         key = f"id:{alias_id}"
@@ -178,12 +187,449 @@ class ToolCallIndex:
             self.output_index_map[output_index] = index
 
 
+class CompletedTool(TypedDict):
+    call_id: str
+    item_type: Literal["function_call"]
+    name: str
+    arguments: str
+
+
+class ChatCompletedToolBlock(ParsedSseBlock):
+    """In-process provenance from the HTTP bridge, never read from wire fields."""
+
+    response_id: str | None
+    suppressed: bool
+
+    def __new__(
+        cls,
+        block: str,
+        payload: dict[str, JsonValue],
+        *,
+        response_id: str | None,
+        suppressed: bool = False,
+    ) -> Self:
+        instance = cast(Self, super().__new__(cls, block, payload))
+        instance.response_id = response_id
+        instance.suppressed = suppressed
+        return instance
+
+
+def raw_response_ids(payload: Mapping[str, JsonValue]) -> tuple[str, ...] | None:
+    """Empty is genuinely anonymous; None is malformed or contradictory."""
+    values = [payload["response_id"]] if "response_id" in payload else []
+    if "response" in payload:
+        response = payload["response"]
+        if not isinstance(response, dict):
+            return None
+        if "id" in response:
+            values.append(response["id"])
+    return _consistent_ids(values)
+
+
+def _consistent_ids(values: Iterable[JsonValue]) -> tuple[str, ...] | None:
+    ids: list[str] = []
+    for value in values:
+        if not isinstance(value, str) or not value or value != value.strip() or (ids and value != ids[0]):
+            return None
+        ids.append(value)
+    return tuple(ids)
+
+
+def _present_fields(source: Mapping[str, JsonValue], *keys: str) -> tuple[JsonValue, ...]:
+    return tuple(source[key] for key in keys if key in source)
+
+
+@dataclass(frozen=True)
+class _ToolEventIdentity:
+    item_aliases: tuple[JsonValue, ...]
+    call_aliases: tuple[JsonValue, ...]
+    name_aliases: tuple[JsonValue, ...]
+    kind_aliases: tuple[JsonValue, ...]
+    slot: int | None
+    malformed_slot: bool
+    compat_call: str | None
+    compat_name: str | None
+    compat_kind: str | None
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, JsonValue]) -> Self:
+        item = _as_mapping(payload.get("item")) or {}
+        candidate = _select_tool_call_candidate(payload)
+        delta = _as_mapping(candidate.get("delta")) or {}
+        direct_delta = _as_mapping(payload.get("delta")) or {}
+        item_delta = _as_mapping(item.get("delta")) or {}
+
+        # The same helpers supply the compatibility precedence and the complete
+        # evidence inventory. item.id normally names the item, not the call;
+        # when used as a legacy call fallback it also enters the call inventory.
+        def direct_calls(source: Mapping[str, JsonValue]) -> tuple[JsonValue, ...]:
+            return _present_fields(source, "call_id", "tool_call_id")
+
+        def delta_calls(source: Mapping[str, JsonValue]) -> tuple[JsonValue, ...]:
+            return _present_fields(source, "id", "call_id", "tool_call_id")
+
+        def names(source: Mapping[str, JsonValue], fragment: Mapping[str, JsonValue]) -> tuple[JsonValue, ...]:
+            return (
+                *_present_fields(source, "name", "tool_name"),
+                *_present_fields(fragment, "name"),
+                *_present_fields(_as_mapping(source.get("function")) or {}, "name"),
+                *_present_fields(_as_mapping(fragment.get("function")) or {}, "name"),
+            )
+
+        compat_direct = _first_str(*direct_calls(candidate))
+        compat_fallback = _first_str(candidate.get("id")) if compat_direct is None else None
+        compat_kind = _normalize_tool_kind(_first_str(candidate.get("tool_type"), candidate.get("type")))
+        # Root type is the event envelope. Item and structured delta types
+        # are tool evidence even when the compatibility projection ignores them.
+        kind_aliases = (
+            *_present_fields(payload, "tool_type"),
+            *_present_fields(item, "tool_type", "type"),
+            *_present_fields(direct_delta, "tool_type", "type"),
+            *_present_fields(item_delta, "tool_type", "type"),
+        )
+        value = payload.get("output_index")
+        slot = value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+        return cls(
+            (*_present_fields(payload, "item_id"), *_present_fields(item, "id")),
+            (
+                *direct_calls(payload),
+                *_present_fields(payload, "id"),
+                *direct_calls(item),
+                *delta_calls(direct_delta),
+                *delta_calls(item_delta),
+                *((compat_fallback,) if compat_fallback is not None else ()),
+            ),
+            (
+                *names(payload, direct_delta),
+                *names(item, item_delta),
+                *_present_fields(direct_delta, "tool_name"),
+                *_present_fields(item_delta, "tool_name"),
+            ),
+            kind_aliases,
+            slot,
+            "output_index" in payload and slot is None,
+            compat_direct or compat_fallback or _first_str(*delta_calls(delta)),
+            _first_str(*names(candidate, delta)),
+            compat_kind,
+        )
+
+    def binding(self) -> _ToolIdentityBinding | None:
+        item = _consistent_ids(self.item_aliases)
+        call = _consistent_ids(self.call_aliases)
+        name = _consistent_ids(self.name_aliases)
+        kind = _consistent_ids(
+            _normalize_tool_kind(value) if isinstance(value, str) else value for value in self.kind_aliases
+        )
+        if self.malformed_slot or item is None or call is None or name is None or kind is None:
+            return None
+        return _ToolIdentityBinding(
+            item[0] if item else None,
+            self.slot,
+            call[0] if call else None,
+            name[0] if name else None,
+            kind[0] if kind else None,
+        )
+
+
+@dataclass(frozen=True)
+class _ToolIdentityBinding:
+    item: str | None = None
+    slot: int | None = None
+    call: str | None = None
+    name: str | None = None
+    kind: str | None = None
+
+    def merged_with(self, other: _ToolIdentityBinding) -> _ToolIdentityBinding | None:
+        if (
+            self.item is not None
+            and other.item not in (None, self.item)
+            or self.slot is not None
+            and other.slot not in (None, self.slot)
+            or self.call is not None
+            and other.call not in (None, self.call)
+            or self.name is not None
+            and other.name not in (None, self.name)
+            or self.kind is not None
+            and other.kind not in (None, self.kind)
+        ):
+            return None
+        return _ToolIdentityBinding(
+            self.item or other.item,
+            self.slot if self.slot is not None else other.slot,
+            self.call or other.call,
+            self.name or other.name,
+            self.kind or other.kind,
+        )
+
+
+def _normalize_tool_kind(value: str | None) -> str | None:
+    if value is None or value.startswith("response."):
+        return None
+    return "function" if value in ("tool_call", "function_call") else value
+
+
+def is_chat_tool_completion_candidate(payload: Mapping[str, JsonValue]) -> bool:
+    item = payload.get("item")
+    return (
+        not isinstance(item, dict)
+        or item.get("type") not in ("message", "reasoning")
+        or _is_tool_call_event(payload)
+        or any(key in payload for key in ("arguments", "function", "tool_name"))
+    )
+
+
+# Only normalized identity metadata (never arguments or whole frames) is retained.
+_MAX_PENDING_TOOL_IDENTITIES = 64
+_MAX_PENDING_TOOL_IDENTITY_CHARS = 1024
+
+
 @dataclass
 class _ChatChunkState:
     tool_index: ToolCallIndex = field(default_factory=ToolCallIndex)
     tool_calls: list["ToolCallState"] = field(default_factory=list)
     saw_tool_call: bool = False
     sent_role: bool = False
+    tool_identities: dict[int, _ToolIdentityBinding] = field(default_factory=dict)
+    identity_ids: dict[str, int] = field(default_factory=dict)
+    identity_slots: dict[int, int] = field(default_factory=dict)
+    contradictory_identity: bool = False
+    pending_identities: set[tuple[_ToolIdentityBinding, bool]] = field(default_factory=set)
+    completed: dict[int, tuple[str, CompletedTool]] = field(default_factory=dict)
+    invalid_completion: bool = False
+
+    def identity_owners(self, identity: _ToolEventIdentity) -> set[int]:
+        owners = {
+            index
+            for alias in (*identity.item_aliases, *identity.call_aliases)
+            if isinstance(alias, str)
+            for index in (self.identity_ids.get(alias), self.tool_index.indexes.get(f"id:{alias}"))
+            if index is not None
+        }
+        if identity.slot is not None:
+            owners.update(
+                index
+                for index in (
+                    self.identity_slots.get(identity.slot),
+                    self.tool_index.output_index_map.get(identity.slot),
+                )
+                if index is not None
+            )
+        return owners
+
+    def defer_identity(self, identity: _ToolEventIdentity, *, tool_event: bool) -> None:
+        if self.contradictory_identity:
+            return
+        if (
+            not tool_event
+            and identity.slot is None
+            and not any(isinstance(alias, str) and alias and alias == alias.strip() for alias in identity.item_aliases)
+        ):
+            return  # An unrelated non-tool add without a stable item/slot cannot claim one.
+        evidence = identity.binding()
+        if (
+            evidence is None
+            or (evidence.item is None and evidence.slot is None and evidence.call is None)
+            or sum(len(value) for value in (evidence.item, evidence.call, evidence.name, evidence.kind) if value)
+            > _MAX_PENDING_TOOL_IDENTITY_CHARS
+            or (
+                len(self.pending_identities) >= _MAX_PENDING_TOOL_IDENTITIES
+                and (evidence, tool_event) not in self.pending_identities
+            )
+        ):
+            self.contradictory_identity = True
+            self.pending_identities.clear()
+        else:
+            self.pending_identities.add((evidence, tool_event))
+
+    def reconcile_pending_identities(self) -> None:
+        # Resolve only through independently observed delivery bindings. A match
+        # on one locator may expose a conflict on another, but may not supply a
+        # missing locator or teach the permissive Chat indexer any aliases.
+        # Non-tool observations reserve their locators for collision detection;
+        # unlike tool observations, disjoint non-tool records need no delivery.
+        for evidence, tool_event in tuple(self.pending_identities):
+            owners = {
+                self.identity_ids[alias]
+                for alias in (evidence.item, evidence.call)
+                if alias is not None and alias in self.identity_ids
+            }
+            if evidence.slot is not None and evidence.slot in self.identity_slots:
+                owners.add(self.identity_slots[evidence.slot])
+            if not owners:
+                continue
+            index = next(iter(owners))
+            bound = self.tool_identities[index]
+            merged = bound.merged_with(evidence)
+            if not tool_event or len(owners) != 1 or merged is None:
+                self.contradictory_identity = True
+                self.pending_identities.clear()
+                return
+            if any(
+                value is not None and value != canonical
+                for value, canonical in (
+                    (evidence.item, bound.item),
+                    (evidence.slot, bound.slot),
+                    (evidence.call, bound.call),
+                )
+            ):
+                continue
+            self.tool_identities[index] = merged
+            self.pending_identities.remove((evidence, tool_event))
+
+    def observe_tool_identity(self, identity: _ToolEventIdentity, index: int, *, projects: bool) -> None:
+        # The Chat index is the delivery anchor, not an authority for raw aliases.
+        # Commit at most one value per field and never rebind conflicting evidence.
+        evidence = identity.binding()
+        binding = self.tool_identities.get(index, _ToolIdentityBinding())
+        merged = binding.merged_with(evidence) if evidence is not None else None
+        prior = self.tool_calls[index] if index < len(self.tool_calls) else None
+        if merged is not None and prior is not None:
+            delivered = _ToolIdentityBinding(
+                call=prior.emitted_call_id, name=prior.emitted_name, kind=prior.emitted_tool_type
+            )
+            merged = merged.merged_with(delivered)
+        if merged is not None and projects:
+            projected = _ToolIdentityBinding(
+                call=identity.compat_call,
+                name=identity.compat_name,
+                kind=identity.compat_kind or (prior.tool_type if prior is not None else "function"),
+            )
+            merged = merged.merged_with(projected)
+        if merged is None or self.identity_owners(identity) - {index}:
+            self.contradictory_identity = True
+            return
+        self.tool_identities[index] = merged
+        if merged.slot is not None:
+            self.identity_slots[merged.slot] = index
+        for alias in (merged.item, merged.call):
+            if alias is not None:
+                self.identity_ids[alias] = index
+        if self.pending_identities and not self.contradictory_identity:
+            self.reconcile_pending_identities()
+
+    def completion_matches_delivery(self, item: JsonValue, identity: _ToolEventIdentity) -> bool:
+        # A done must corroborate independently bound prefix values. It cannot
+        # supply missing item/slot evidence or learn ownership from its own projection.
+        observed = identity.binding()
+        if (
+            self.contradictory_identity
+            or not isinstance(item, dict)
+            or item.get("type") != "function_call"
+            or observed is None
+            or observed.item is None
+            or observed.slot is None
+            or not isinstance(call_id := item.get("call_id"), str)
+            or observed.call != call_id
+        ):
+            return False
+        index = self.identity_ids.get(call_id)
+        if index is None or index >= len(self.tool_calls):
+            return False
+        bound = self.tool_identities[index]
+        return (
+            bound.item == observed.item
+            and bound.slot == observed.slot
+            and bound.merged_with(observed) is not None
+            and self.identity_owners(identity) == {index}
+            and self.tool_calls[index].emitted_call_id == call_id
+        )
+
+    def record_completed_tool(
+        self,
+        block: ChatCompletedToolBlock,
+        item: JsonValue,
+        tool: ToolCallState | None,
+        *,
+        previous: tuple[str | None, str | None, str, str] | None,
+    ) -> None:
+        if block.response_id is None or block.suppressed or not isinstance(item, dict) or tool is None:
+            self.invalid_completion = True
+            return
+        call_id, name, arguments = item.get("call_id"), item.get("name"), item.get("arguments")
+        if (
+            item.get("type") != "function_call"
+            or ("status" in item and item["status"] != "completed")
+            or not isinstance(call_id, str)
+            or not call_id.strip()
+            or not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(arguments, str)
+            or not _is_arguments_object(arguments)
+            or (tool.emitted_call_id, tool.emitted_name, tool.emitted_arguments, tool.emitted_tool_type)
+            != (call_id, name, arguments, "function")
+            or (
+                previous is not None
+                and (
+                    previous[0] not in (None, call_id)
+                    or previous[1] not in (None, name)
+                    or not arguments.startswith(previous[2])
+                    or previous[3] != "function"
+                )
+            )
+            or tool.index in self.completed
+            or any(t["call_id"] == call_id for _, t in self.completed.values())
+        ):
+            self.invalid_completion = True
+            return
+        self.completed[tool.index] = (
+            block.response_id,
+            CompletedTool(call_id=call_id, item_type="function_call", name=name, arguments=arguments),
+        )
+
+    def completed_tool_detail(self, payload: Mapping[str, JsonValue]) -> JsonValue:
+        response_ids = raw_response_ids(payload)
+        # The bridge also attests an anonymous lifetime-limit error only after
+        # matching it to exactly one dispatched request. Other terminals must
+        # carry the matching response ID.
+        anonymous_limit = (
+            response_ids == ()
+            and payload.get("type") == "error"
+            and isinstance(error := payload.get("error"), dict)
+            and error.get("code") == "websocket_connection_limit_reached"
+        )
+        if (
+            self.invalid_completion
+            or self.contradictory_identity
+            or any(tool_event for _, tool_event in self.pending_identities)
+            or any(
+                (not anonymous_limit and (not response_ids or response_ids[0] != owner))
+                or sum(tool.emitted_call_id == entry["call_id"] for tool in self.tool_calls) != 1
+                for owner, entry in self.completed.values()
+            )
+        ):
+            return None  # A present, unusable claim is distinct from no completion event.
+        result: list[JsonValue] = [
+            {
+                "call_id": entry["call_id"],
+                "item_type": entry["item_type"],
+                "name": entry["name"],
+                "arguments": entry["arguments"],
+            }
+            for _, entry in self.completed.values()
+        ]
+        return result
+
+
+def strict_tool_json(value: str) -> JsonValue:
+    """Reject ambiguous JSON members and non-JSON constants in completion evidence."""
+
+    def unique_fields(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate JSON member")
+        return fields
+
+    def reject_constant(token: str) -> None:
+        raise ValueError(token)
+
+    return cast(JsonValue, json.loads(value, object_pairs_hook=unique_fields, parse_constant=reject_constant))
+
+
+def _is_arguments_object(arguments: str) -> bool:
+    try:
+        return isinstance(strict_tool_json(arguments), dict)
+    except (ValueError, RecursionError):
+        return False
 
 
 @dataclass
@@ -285,6 +731,9 @@ def iter_chat_chunks(
     created = created or int(time.time())
     state = state or _ChatChunkState()
     for line in lines:
+        if isinstance(line, ChatCompletedToolBlock) and line.suppressed:
+            state.invalid_completion = True
+            continue
         payload = _parse_data(line)
         if not payload:
             continue
@@ -319,8 +768,49 @@ def iter_chat_chunks(
             yield _dump_chunk(chunk, include_usage=include_usage)
             if role is not None:
                 state.sent_role = True
-        tool_delta = _tool_call_delta_from_payload(payload, state.tool_index)
+        item = payload.get("item")
+        item_done = event_type == "response.output_item.done"
+        tool_event = _is_tool_call_event(payload)
+        item_added = event_type == "response.output_item.added"
+        identity = _ToolEventIdentity.from_payload(payload) if item_done or item_added or tool_event else None
+        completion_event = (
+            item_done
+            and identity is not None
+            and (
+                is_chat_tool_completion_candidate(payload)
+                # Even inconsistent aliases can claim an existing tool. Do not
+                # collapse the aliases before classifying the done event.
+                or state.identity_owners(identity)
+            )
+        )
+        matches_delivery = (
+            completion_event and identity is not None and state.completion_matches_delivery(item, identity)
+        )
+        tool_delta = None
+        if identity is not None:
+            fields = _extract_tool_call_fields(payload, identity) if tool_event else None
+            if fields is not None:
+                routing_id = identity.compat_call or _first_str(*identity.item_aliases)
+                output_index = _resolve_output_index(payload)
+                if not item_done:
+                    index = state.tool_index.peek_index(output_index, routing_id, identity.compat_name)
+                    state.observe_tool_identity(identity, index, projects=True)
+                tool_delta = _index_tool_call_delta(payload, state.tool_index, fields, output_index, routing_id)
+            elif not item_done and (owners := state.identity_owners(identity)):
+                if tool_event and len(owners) == 1:
+                    state.observe_tool_identity(identity, next(iter(owners)), projects=False)
+                else:
+                    state.contradictory_identity = True
+            elif not item_done:
+                state.defer_identity(identity, tool_event=tool_event)
+        tool_state = None
+        previous = None
         if tool_delta is not None:
+            if tool_delta.index in state.completed:
+                state.invalid_completion = True
+            if completion_event and tool_delta.index < len(state.tool_calls):
+                prior = state.tool_calls[tool_delta.index]
+                previous = (prior.call_id, prior.name, prior.arguments, prior.tool_type)
             tool_state = _merge_tool_call_delta(state.tool_calls, tool_delta)
             stream_delta = tool_state.build_stream_delta()
             if stream_delta is not None:
@@ -346,6 +836,11 @@ def iter_chat_chunks(
                 yield _dump_chunk(chunk, include_usage=include_usage)
                 if role is not None:
                     state.sent_role = True
+        if completion_event:
+            if matches_delivery and isinstance(line, ChatCompletedToolBlock):
+                state.record_completed_tool(line, item, tool_state, previous=previous)
+            else:
+                state.invalid_completion = True
         if event_type in ("response.failed", "error"):
             error = None
             if event_type == "response.failed":
@@ -370,6 +865,7 @@ def iter_chat_chunks(
                 else:
                     public_error = sanitize_public_error_detail(error_mapping)
                     public_error.pop(DISPATCH_RECOVERY_FIELD, None)
+                    public_error.pop("completed_tools", None)
                     if (
                         isinstance(line, ParsedSseBlock)
                         and line.chat_dispatch_state is not None
@@ -378,6 +874,13 @@ def iter_chat_chunks(
                         public_error[DISPATCH_RECOVERY_FIELD] = cast(
                             JsonValue, chat_dispatch_detail(line.chat_dispatch_state)
                         )
+                    if (
+                        isinstance(line, ParsedSseBlock)
+                        and line.chat_transport_terminal
+                        and (state.completed or state.invalid_completion)
+                    ):
+                        error_detail = state.completed_tool_detail(payload)
+                        public_error["completed_tools"] = error_detail
                     error_payload = {"error": public_error}
             else:
                 error_payload = cast(
@@ -759,18 +1262,22 @@ def _register_item_id_alias(payload: Mapping[str, JsonValue], index: int, indexe
 def _tool_call_delta_from_payload(payload: Mapping[str, JsonValue], indexer: ToolCallIndex) -> ToolCallDelta | None:
     if not _is_tool_call_event(payload):
         return None
-    fields = _extract_tool_call_fields(payload)
+    identity = _ToolEventIdentity.from_payload(payload)
+    fields = _extract_tool_call_fields(payload, identity)
     if fields is None:
         return None
+    routing_id = identity.compat_call or _first_str(*identity.item_aliases)
+    return _index_tool_call_delta(payload, indexer, fields, _resolve_output_index(payload), routing_id)
+
+
+def _index_tool_call_delta(
+    payload: Mapping[str, JsonValue],
+    indexer: ToolCallIndex,
+    fields: tuple[str | None, str | None, str | None, str | None],
+    output_index: int | None,
+    routing_id: str | None,
+) -> ToolCallDelta:
     call_id, name, arguments, tool_type = fields
-    output_index = _resolve_output_index(payload)
-    routing_id = call_id
-    if routing_id is None:
-        item = payload.get("item")
-        routing_id = _first_str(
-            payload.get("item_id"),
-            item.get("id") if isinstance(item, dict) else None,
-        )
     index = indexer.index_for_output_index(output_index, routing_id, name)
     _register_item_id_alias(payload, index, indexer)
     return ToolCallDelta(
@@ -803,35 +1310,12 @@ def _is_tool_call_event(payload: Mapping[str, JsonValue]) -> bool:
 
 def _extract_tool_call_fields(
     payload: Mapping[str, JsonValue],
+    identity: _ToolEventIdentity,
 ) -> tuple[str | None, str | None, str | None, str | None] | None:
     candidate = _select_tool_call_candidate(payload)
     delta = candidate.get("delta")
     delta_map = _as_mapping(delta)
     delta_text = delta if isinstance(delta, str) else None
-
-    call_id = _first_str(
-        candidate.get("call_id"),
-        candidate.get("tool_call_id"),
-        candidate.get("id"),
-    )
-    if call_id is None and delta_map is not None:
-        call_id = _first_str(
-            delta_map.get("id"),
-            delta_map.get("call_id"),
-            delta_map.get("tool_call_id"),
-        )
-
-    name = _first_str(candidate.get("name"), candidate.get("tool_name"))
-    if name is None and delta_map is not None:
-        name = _first_str(delta_map.get("name"))
-    if name is None:
-        function = _as_mapping(candidate.get("function"))
-        if function is not None:
-            name = _first_str(function.get("name"))
-    if name is None and delta_map is not None:
-        function = _as_mapping(delta_map.get("function"))
-        if function is not None:
-            name = _first_str(function.get("name"))
 
     arguments = None
     candidate_arguments = candidate.get("arguments")
@@ -850,15 +1334,9 @@ def _extract_tool_call_fields(
                 if isinstance(function_arguments, str):
                     arguments = function_arguments
 
-    tool_type = _first_str(candidate.get("tool_type"), candidate.get("type"))
-    if tool_type and tool_type.startswith("response."):
-        tool_type = None
-    if tool_type in ("tool_call", "function_call"):
-        tool_type = "function"
-
-    if call_id is None and name is None and arguments is None:
+    if identity.compat_call is None and identity.compat_name is None and arguments is None:
         return None
-    return call_id, name, arguments, tool_type
+    return identity.compat_call, identity.compat_name, arguments, identity.compat_kind
 
 
 def _select_tool_call_candidate(payload: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
@@ -937,6 +1415,3 @@ def _pending_stream_arguments(emitted: str, current: str) -> str | None:
     if current.startswith(emitted):
         suffix = current[len(emitted) :]
         return suffix or None
-    # Chat Completions tool-call arguments are append-only, so snapshot rewrites
-    # that change previously emitted bytes cannot be represented safely.
-    return None

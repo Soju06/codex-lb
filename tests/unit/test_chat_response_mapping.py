@@ -5,6 +5,7 @@ import json
 import pytest
 
 from app.core.openai.chat_responses import (
+    ChatCompletedToolBlock,
     ChatCompletion,
     ChatMessageToolCall,
     collect_chat_completion,
@@ -12,6 +13,8 @@ from app.core.openai.chat_responses import (
     stream_chat_chunks,
 )
 from app.core.openai.models import OpenAIErrorEnvelope
+from app.core.types import JsonValue
+from app.core.utils.sse import ParsedSseBlock, format_sse_event
 
 
 def _tool_call_args(tool_call: ChatMessageToolCall) -> str:
@@ -975,3 +978,84 @@ async def test_collect_completion_registers_call_id_when_output_index_already_ma
     assert len(tool_calls) == 1
     assert _tool_call_name(tool_calls[0]) == "get_weather"
     assert json.loads(_tool_call_args(tool_calls[0])) == {"city": "Paris"}
+
+
+def _ownership_message(item_id: str, slot: int) -> dict[str, JsonValue]:
+    return {
+        "type": "response.output_item.added",
+        "output_index": slot,
+        "item": {"type": "message", "id": item_id, "role": "assistant"},
+    }
+
+
+def _ownership_attempt(prefix: list[dict[str, JsonValue]]) -> tuple[object, list[object]]:
+    tool: dict[str, JsonValue] = {
+        "type": "function_call",
+        "id": "fc_tool",
+        "call_id": "call_tool",
+        "name": "lookup",
+        "arguments": "{}",
+    }
+    added: dict[str, JsonValue] = {"type": "response.output_item.added", "output_index": 0, "item": tool}
+    done: dict[str, JsonValue] = {"type": "response.output_item.done", "output_index": 0, "item": tool}
+    error: dict[str, JsonValue] = {
+        "type": "response.failed",
+        "response": {
+            "id": "resp_ownership",
+            "error": {"code": "websocket_no_close_frame", "type": "server_error", "message": "fixture"},
+        },
+    }
+    frames = [
+        *(ParsedSseBlock(format_sse_event(payload), payload) for payload in [*prefix, added]),
+        ChatCompletedToolBlock(format_sse_event(done), done, response_id="resp_ownership"),
+        ParsedSseBlock(format_sse_event(error), error, chat_transport_terminal=True),
+    ]
+    chunks = list(iter_chat_chunks(frames, model="fixture", created=1))
+    assert chunks[-1] == "data: [DONE]\n\n"
+    wire = [json.loads(chunk.removeprefix("data: ")) for chunk in chunks[:-1]]
+    calls = [call for chunk in wire[:-1] for choice in chunk["choices"] for call in choice["delta"]["tool_calls"]]
+    return wire[-1]["error"]["completed_tools"], calls
+
+
+@pytest.mark.parametrize("locator", ["item", "slot", "shadowed_call"])
+def test_disagreeing_item_ownership_rejects_completion_without_changing_chat_projection(locator):
+    message = _ownership_message("fc_tool" if locator == "item" else "msg_other", 0 if locator == "slot" else 1)
+    if locator == "shadowed_call":
+        message["delta"] = {"call_id": "call_tool"}
+    evidence, projected = _ownership_attempt([message])
+    _, normal_projection = _ownership_attempt([])
+    assert projected == normal_projection
+    assert evidence is None
+
+
+@pytest.mark.parametrize("count", [64, 65])
+@pytest.mark.parametrize("pending_tool", [False, True], ids=["only_non_tools", "shared_budget"])
+def test_ownership_distinct_observation_budget(count, pending_tool):
+    prefix = [_ownership_message(f"msg_{i}", i + 1) for i in range(count - pending_tool)]
+    if pending_tool:
+        prefix.append(
+            {
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "item": {"type": "function_call"},
+                "delta": {"call_id": "call_tool"},
+            }
+        )
+    evidence, _ = _ownership_attempt(prefix)
+    assert evidence == (
+        [{"call_id": "call_tool", "item_type": "function_call", "name": "lookup", "arguments": "{}"}]
+        if count == 64
+        else None
+    )
+
+
+@pytest.mark.parametrize("size", [1024, 1025])
+def test_non_tool_ownership_character_budget_deduplicates_repeated_observations(size):
+    # The normalized kind 'message' contributes seven characters.
+    prefix = [_ownership_message("m" * (size - 7), 1)] * 65
+    evidence, _ = _ownership_attempt(prefix)
+    assert evidence == (
+        [{"call_id": "call_tool", "item_type": "function_call", "name": "lookup", "arguments": "{}"}]
+        if size == 1024
+        else None
+    )

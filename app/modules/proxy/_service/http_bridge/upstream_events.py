@@ -41,6 +41,12 @@ from app.core.clients.proxy_websocket import (
 )
 from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler, clock_for, scheduler_for
 from app.core.errors import response_failed_event
+from app.core.openai.chat_responses import (
+    ChatCompletedToolBlock,
+    is_chat_tool_completion_candidate,
+    raw_response_ids,
+    strict_tool_json,
+)
 from app.core.openai.models import OpenAIEvent
 from app.core.openai.parsing import (
     _LIFECYCLE_EVENT_TYPES,
@@ -2944,6 +2950,16 @@ class _HTTPBridgeUpstreamEventsMixin:
                 release_create_gate = False
 
             if matched_request_state is None and payload is not None:
+                if event_type == "response.output_item.done" and is_chat_tool_completion_candidate(payload):
+                    # No owner means we cannot safely distinguish this from a
+                    # malformed completion of one of the in-flight responses.
+                    for pending in session.pending_requests:
+                        if pending.chat_recovery_enabled and pending.event_queue is not None:
+                            pending.event_queue.put_nowait(
+                                ChatCompletedToolBlock(
+                                    ": unresolved tool completion\n\n", {}, response_id=None, suppressed=True
+                                )
+                            )
                 # A decoded but unroutable event (e.g. output with an ID before
                 # response.created) may belong to an unconfirmed send. Do not
                 # deliver it speculatively, but veto zero-event replay.
@@ -3011,6 +3027,26 @@ class _HTTPBridgeUpstreamEventsMixin:
                     if completed_call_id not in matched_request_state.pending_function_call_ids:
                         matched_request_state.pending_function_call_ids.append(completed_call_id)
                     matched_request_state.pending_tool_call_types[completed_call_id] = completed_call_type
+                completion_owner = None
+                chat_done = matched_request_state.chat_recovery_enabled and event_type == "response.output_item.done"
+                raw_item = None
+                if chat_done and payload is not None and matched_request_state.response_id is not None:
+                    try:
+                        raw_payload = strict_tool_json(original_text)
+                    except (ValueError, RecursionError):
+                        pass
+                    else:
+                        if isinstance(raw_payload, dict):
+                            ids = raw_response_ids(raw_payload)
+                            if (
+                                ids
+                                and ids[0] == response_id == matched_request_state.response_id
+                                or ids == ()
+                                and response_id is None
+                                and sum(p.response_id is not None for p in session.pending_requests) == 1
+                            ):
+                                completion_owner = _websocket_downstream_response_id(matched_request_state)
+                                raw_item = raw_payload.get("item")
                 if mark_duplicate_tool_call_downstream_event(
                     payload,
                     seen_tool_call_keys=matched_request_state.seen_tool_call_keys,
@@ -3018,6 +3054,12 @@ class _HTTPBridgeUpstreamEventsMixin:
                     scope_side_effects_by_response_id=False,
                 ):
                     matched_request_state.suppressed_duplicate_tool_call = True
+                    if chat_done and payload is not None and matched_request_state.event_queue is not None:
+                        matched_request_state.event_queue.put_nowait(
+                            ChatCompletedToolBlock(
+                                ": duplicate tool completion\n\n", {}, response_id=None, suppressed=True
+                            )
+                        )
                     return
                 if event_type in _TEXT_DELTA_EVENT_TYPES:
                     matched_request_state.downstream_visible = True
@@ -3039,7 +3081,14 @@ class _HTTPBridgeUpstreamEventsMixin:
                     # ``response.output_item.done`` items without returning a new
                     # object, so those (rare, per-item) events are always
                     # re-serialized. Every other pre-framing step is read-only.
-                    if rewritten_payload is not payload or event_type == "response.output_item.done":
+                    if chat_done:
+                        payload = rewritten_payload
+                        event_block = ChatCompletedToolBlock(
+                            format_sse_event(payload),
+                            payload,
+                            response_id=completion_owner if payload.get("item") == raw_item else None,
+                        )
+                    elif rewritten_payload is not payload or event_type == "response.output_item.done":
                         payload = rewritten_payload
                         event_block = format_sse_event(payload)
                     else:

@@ -22,9 +22,9 @@ Evidence: unmodified stock rc.3 demonstrated clean same-step retry for three par
 
 ## 4. Quota continuity retry
 
-- [ ] 4.1 Evaluate the remaining eligible pool before returning `account_quota_continuity_blocked`.
-- [ ] 4.2 Retry through the existing quota switch/rebind path when another eligible account exists and continuity can be safely re-established.
-- [ ] 4.3 Preserve the block for whole-pool exhaustion or no safe alternative; add tests for all three cases.
+- [x] 4.1 Evaluate the remaining eligible pool before returning `account_quota_continuity_blocked`.
+- [x] 4.2 Retry through the existing quota switch/rebind path when another eligible account exists and continuity can be safely re-established.
+- [x] 4.3 Preserve the block for whole-pool exhaustion or no safe alternative; add tests for all three cases.
 
 ## 5. Authoritative completed-tool evidence and same-attempt veto
 
@@ -38,7 +38,7 @@ Evidence: unmodified stock rc.3 demonstrated clean same-step retry for three par
 - [x] 6.2 Prove partial text, reasoning, tool-call, and lifecycle-only attempts each recover through a clean second attempt for all four typed terminals.
 - [x] 6.3 Prove observer uncertainty, cancellation, second terminal, other request, and other provider do not dispatch again.
 - [x] 6.4 Prove the combined zero-event then stream-resume sequence has at most three physical sends and no fourth.
-- [ ] 6.5 Quota tests cover viable alternative retry, whole-pool exhaustion, and unsafe continuity.
+- [x] 6.5 Quota tests cover viable alternative retry, whole-pool exhaustion, and unsafe continuity.
 
 ## 7. Configuration and documentation
 

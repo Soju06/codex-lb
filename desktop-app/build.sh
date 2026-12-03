@@ -21,5 +21,12 @@ xcrun --sdk macosx swiftc -target "$(uname -m)-apple-macosx13.0" \
     -parse-as-library -O -warnings-as-errors \
     "$source_dir/CodexLBApp.swift" -o "$staged_app/Contents/MacOS/CodexLB"
 codesign --force --sign - "$staged_app"
-mv "$staged_app" "$app"
+# Publish the signed bundle only if the destination is still unused.
+xcrun --sdk macosx swift -e '
+import Darwin
+if renamex_np(CommandLine.arguments[1], CommandLine.arguments[2], UInt32(RENAME_EXCL)) != 0 {
+    perror(CommandLine.arguments[2])
+    exit(1)
+}
+' "$staged_app" "$app"
 printf '%s\n' "$app"

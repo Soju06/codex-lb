@@ -6,7 +6,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 
 from app.core.clients.rate_limit_reset_credits import (
@@ -805,6 +805,57 @@ async def test_reset_matches_weekly_window_after_slot_moves(async_client, monkey
     response = await async_client.post(f"/api/accounts/{account_id}/rate-limit-reset-credits/consume")
     assert response.status_code == 200, response.text
     if weekly_changed:
+        await _assert_active(account_id)
+    else:
+        await _assert_rate_limited(account_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("minutes", "omitted_window", "recovers"),
+    [(10_080, False, True), (10_080, True, False), (300, False, False)],
+    ids=["single-weekly", "missing-known-window", "single-short-window"],
+)
+async def test_reset_returned_only_in_secondary_slot(
+    async_client, monkeypatch, minutes: int, omitted_window: bool, recovers: bool
+) -> None:
+    account_id = await _blocked_account(async_client, "secondary-only-credit", primary_minutes=minutes)
+    async with SessionLocal() as session:
+        baseline = (
+            await session.execute(select(UsageHistory).where(UsageHistory.account_id == account_id))
+        ).scalar_one()
+        assert baseline.reset_at is not None
+        old_deadline = baseline.reset_at
+        if omitted_window:
+            session.add(
+                UsageHistory(
+                    account_id=account_id,
+                    recorded_at=baseline.recorded_at,
+                    window="secondary",
+                    used_percent=100,
+                    reset_at=old_deadline + 600,
+                    reset_at_is_absolute=True,
+                    window_minutes=300,
+                )
+            )
+            await session.commit()
+
+    async def fetch(**_kwargs):
+        return UsagePayload(
+            plan_type="pro",
+            rate_limit=RateLimitPayload(
+                secondary_window=UsageWindow(
+                    used_percent=0, reset_at=old_deadline + 3600, limit_window_seconds=minutes * 60
+                ),
+            ),
+        )
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch)
+    await _patch_dashboard_redeem(monkeypatch, code="reset", windows_reset=1)
+    await _prime_dashboard_credit(account_id)
+    response = await async_client.post(f"/api/accounts/{account_id}/rate-limit-reset-credits/consume")
+    assert response.status_code == 200, response.text
+    if recovers:
         await _assert_active(account_id)
     else:
         await _assert_rate_limited(account_id)

@@ -819,7 +819,9 @@ class UsageUpdater:
         reset_credit_cleared_block = reset_credit_redemption is not None and _reset_credit_cleared_block(
             account,
             redemption=reset_credit_redemption,
-            fresh_windows=tuple(window for window in (primary, secondary, monthly) if window is not None),
+            primary=primary,
+            secondary=secondary,
+            monthly=monthly,
         )
         entries = await self._usage_repo.add_account_snapshot(
             account.id,
@@ -953,7 +955,11 @@ class UsageUpdater:
                     expected_usage_snapshot = reset_credit_snapshot
             long_window = monthly or secondary
             if primary is None and monthly is None:
-                return
+                # A secondary-only poll is sufficient only when the redemption
+                # proved this is the account's single known weekly window.
+                if reset_credit_snapshot is None:
+                    return
+                expected_usage_snapshot = reset_credit_snapshot
             if primary is not None and not _window_has_available_quota(primary):
                 return
             if primary is None and (long_window is None or not _window_has_available_quota(long_window)):
@@ -1431,7 +1437,9 @@ def _reset_credit_cleared_block(
     account: Account,
     *,
     redemption: ResetCreditRedemption,
-    fresh_windows: Collection[UsageWindow],
+    primary: UsageWindow | None,
+    secondary: UsageWindow | None,
+    monthly: UsageWindow | None,
 ) -> bool:
     """Return whether a confirmed reset credit reset the window this 429 came from.
 
@@ -1469,6 +1477,10 @@ def _reset_credit_cleared_block(
         return False
     if sum(row.window_minutes == duration for row in redemption.baseline_reset_at) != 1:
         return False
+    if primary is None and monthly is None:
+        if len(redemption.baseline_reset_at) != 1 or not usage_core.is_weekly_window_minutes(duration):
+            return False
+    fresh_windows = (window for window in (primary, secondary, monthly) if window is not None)
     # The same weekly window may move between the primary and secondary slots.
     fresh = [window for window in fresh_windows if _window_minutes(window.limit_window_seconds) == duration]
     return len(fresh) == 1 and fresh[0].reset_at is not None and abs(fresh[0].reset_at - baseline.reset_at) > tolerance

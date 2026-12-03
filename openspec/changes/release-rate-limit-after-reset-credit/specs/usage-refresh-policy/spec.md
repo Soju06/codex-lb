@@ -4,6 +4,13 @@
 
 Only `code="reset"` with `windows_reset > 0` permits bypassing a `RATE_LIMITED` cooldown. `blocked_at`'s whole second MUST precede consume start. The newest committed pre-consume snapshot MUST bind `reset_at` within 5 s to one upstream absolute deadline. The same unambiguous duration MUST have a fresh absolute deadline changed by more than 5 s. The recovery snapshot MUST still be newest at release. Ordinary refresh, quota checks, and `QUOTA_EXCEEDED` recovery MUST stay unchanged.
 
+#### Scenario: A single known weekly window returns in the secondary slot
+
+- **GIVEN** the pre-consume snapshot identifies only the weekly window and its absolute deadline matches the block
+- **WHEN** a confirmed redemption moves that deadline and the fresh secondary window reports available quota
+- **THEN** recovery accepts this evidence even if the primary window is absent
+- **AND** a secondary-only response MUST NOT release the block if another window was present in the baseline
+
 #### Scenario: API-key redemption releases only the confirmed block
 
 - **GIVEN** an eligible API-key account with a future weekly quota block and matching absolute baseline

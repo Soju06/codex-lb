@@ -25,6 +25,11 @@ bodies.
 - **WHEN** an account is selected and freshness work may exchange tokens before a later selector refusal
 - **THEN** the response MUST NOT carry the proof header, even if no Responses generation began
 
+#### Scenario: Weekly quota discovery precedes refusal
+- **WHEN** weekly-first selection requests or joins a provider quota refresh and subsequently refuses the request
+- **THEN** the response omits the proof header, including when the refresh outlives the selection deadline
+- **AND** a refusal based entirely on cached quota remains eligible for the header
+
 ### Requirement: Selector refusal proof is local and does not change replay policy
 
 The proxy MUST NOT infer proof from an error code, upstream payload or

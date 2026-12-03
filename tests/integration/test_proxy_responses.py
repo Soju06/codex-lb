@@ -4348,6 +4348,39 @@ async def test_selector_refusal_proves_no_upstream_attempt(async_client, monkeyp
         assert response.json()["error"]["code"] == code
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/backend-api/codex/responses", "/v1/responses"])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.usage_refresh_request_path
+@pytest.mark.parametrize("suppressed", [False, True])
+async def test_selector_refusal_after_requesting_quota(async_client, monkeypatch, path, stream, suppressed):
+    from app.modules.usage import updater
+
+    account_id = "selector-quota"
+    fetches = []
+
+    async def refresh(account_id, **kwargs):
+        fetches.append(account_id)
+
+    monkeypatch.setattr(updater, "_run_requested_refresh", refresh)
+    monkeypatch.setattr(updater, "_is_usage_refresh_in_cooldown", lambda account: suppressed)
+    monkeypatch.setattr(updater, "_usage_request_refresh_deadlines", {})
+
+    async def select_none(*args, **kwargs):
+        pending = updater.UsageUpdater.request_refresh(account_id)
+        if pending is not None:
+            await asyncio.create_task(pending)
+        return proxy_module.AccountSelection(
+            account=None, error_message="No eligible account", error_code="no_accounts"
+        )
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", select_none)
+    response = await async_client.post(path, json={"model": "gpt-5.4", "input": [], "stream": stream})
+    assert response.status_code == (200 if stream else 503)
+    assert fetches == ([] if suppressed else [account_id])
+    assert response.headers.get("X-Codex-LB-No-Upstream-Attempt") == ("1" if suppressed else None)
+
+
 async def _marker_account(async_client):
     account_id = "selector_marker_account"
     auth = _make_auth_json(account_id, "selector-marker@example.com")

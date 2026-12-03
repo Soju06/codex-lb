@@ -49,6 +49,7 @@ from app.core.resilience.network_recovery import (
 )
 from app.core.resilience.toggles import bind_resilience_toggles, set_resilience_toggles
 from app.core.upstream_proxy import UpstreamProxyRouteError
+from app.core.usage.refresh_activity import track_refresh_requests
 from app.core.utils.request_id import ensure_request_id
 from app.core.utils.retry import backoff_seconds
 from app.core.utils.shared_future import _await_task_deferring_cancellation
@@ -1425,29 +1426,30 @@ class _StreamingRetryMixin:
                         require_preferred_account or payload_replay_required_account_id is not None
                     )
                     try:
-                        selection = await proxy._select_account_with_budget_compatible(
-                            deadline,
-                            request_id=request_id,
-                            kind="stream",
-                            api_key=api_key,
-                            affinity_policy=affinity,
-                            prefer_earlier_reset_accounts=prefer_earlier_reset,
-                            prefer_earlier_reset_window=_facade()._prefer_earlier_reset_window(settings),
-                            routing_strategy=routing_strategy,
-                            model=payload.model,
-                            service_tier=payload.service_tier,
-                            exclude_account_ids=excluded_account_ids,
-                            preferred_account_id=effective_preferred_account_id,
-                            require_security_work_authorized=require_security_work_authorized,
-                            lease_kind="stream",
-                            estimated_lease_tokens=estimated_lease_tokens,
-                            # Keep stored-object and file ownership strict. The
-                            # verified-fresh replay branch below removes its
-                            # anchor before it permits cross-account movement.
-                            fallback_on_preferred_account_unavailable=not (
-                                effective_require_preferred_account or file_required_preferred_account
-                            ),
-                        )
+                        with track_refresh_requests() as refresh_activity:
+                            selection = await proxy._select_account_with_budget_compatible(
+                                deadline,
+                                request_id=request_id,
+                                kind="stream",
+                                api_key=api_key,
+                                affinity_policy=affinity,
+                                prefer_earlier_reset_accounts=prefer_earlier_reset,
+                                prefer_earlier_reset_window=_facade()._prefer_earlier_reset_window(settings),
+                                routing_strategy=routing_strategy,
+                                model=payload.model,
+                                service_tier=payload.service_tier,
+                                exclude_account_ids=excluded_account_ids,
+                                preferred_account_id=effective_preferred_account_id,
+                                require_security_work_authorized=require_security_work_authorized,
+                                lease_kind="stream",
+                                estimated_lease_tokens=estimated_lease_tokens,
+                                # Keep stored-object and file ownership strict. The
+                                # verified-fresh replay branch below removes its
+                                # anchor before it permits cross-account movement.
+                                fallback_on_preferred_account_unavailable=not (
+                                    effective_require_preferred_account or file_required_preferred_account
+                                ),
+                            )
                     except ProxyResponseError as exc:
                         await _drain_pending_post_refresh_penalty_on_terminal(settlement)
                         error = _parse_openai_error(exc.payload)
@@ -1486,7 +1488,7 @@ class _StreamingRetryMixin:
                         yield format_sse_event(event)
                         return
                     account = selection.account
-                    if account is not None:
+                    if account is not None or refresh_activity.requested:
                         selector_proof_unattempted = False
                     current_account_lease = selection.lease
                     if selection.lease is not None:

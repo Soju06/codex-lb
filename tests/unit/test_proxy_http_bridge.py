@@ -33908,6 +33908,43 @@ async def test_http_bridge_retry_circuit_reacquires_probe_after_abandoned_lease_
 
 
 @pytest.mark.asyncio
+async def test_http_bridge_retry_circuit_does_not_renew_expired_pending_probe() -> None:
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = VirtualScheduler(clock)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock, scheduler=scheduler)
+    original = _make_bridge_session(key_value="bridge-expired-pending-probe")
+    replacement = _make_bridge_session(key_value="bridge-expired-pending-probe")
+    sibling = _make_bridge_session(key_value="bridge-expired-pending-probe")
+    original_request = _make_eventless_http_bridge_owner(request_id="req-expired-pending-probe")
+    original_request.response_create_attempt_count = 1
+    original.pending_requests.append(original_request)
+    lease_seconds = http_bridge_retry_circuit_module._HTTP_BRIDGE_RETRY_CIRCUIT_HALF_OPEN_LEASE_SECONDS
+    original_request.bridge_request_deadline = clock.monotonic() + lease_seconds
+    state = http_bridge_retry_circuit_module._HTTPBridgeRetryCircuitState(
+        consecutive_failures=2,
+        last_detail="stream_incomplete",
+        last_touched_monotonic=clock.monotonic(),
+        half_open_until=original_request.bridge_request_deadline,
+        half_open_owner_session=original,
+        half_open_owner_token=original_request,
+        half_open_lease_generation=17,
+    )
+    cast(Any, service)._http_bridge_retry_circuits[original.key] = state
+    cast(Any, service)._http_bridge_retry_circuit_half_open_generation = state.half_open_lease_generation
+    service._durable_bridge = SimpleNamespace(lookup_retry_circuit=AsyncMock(return_value=None))
+
+    await scheduler.advance(lease_seconds)
+
+    replacement_owner = object()
+    assert await service._http_bridge_precreated_retry_allowed(replacement, probe_owner=replacement_owner) is True
+    assert original.pending_requests[0] is original_request
+    assert state.half_open_owner_session is replacement
+    assert state.half_open_owner_token is replacement_owner
+    assert state.half_open_lease_generation == 18
+    assert await service._http_bridge_precreated_retry_allowed(sibling) is False
+
+
+@pytest.mark.asyncio
 async def test_http_bridge_retry_circuit_keeps_live_probe_after_lease_window() -> None:
     """A pending probe may outlive the default lease while its request runs."""
     clock = VirtualClock(monotonic_value=100.0)

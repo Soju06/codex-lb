@@ -2,15 +2,7 @@
 
 ### Requirement: Open dialogs leave page-level third-party surfaces usable
 
-While a dashboard dialog built on the shared `Dialog` primitive is open, `<body>`
-MUST NOT have pointer events disabled. Elements that a third party appends to the
-document outside the dialog content, such as the suggestion list a password manager
-draws next to a focused field, MUST receive clicks. The dialog's overlay MUST
-remain the barrier that keeps the page behind the dialog from being clicked. A press
-outside the dialog content MUST dismiss the dialog only when it lands on the overlay.
-Pressing any other surface outside the content MUST NOT dismiss the dialog. Dialogs
-SHALL keep focus trapping, hiding the rest of the document from assistive
-technology, scroll locking, and Escape dismissal.
+The shared dashboard dialog MUST keep pointer events enabled on `<body>` so third-party surfaces above the overlay can receive clicks. The overlay MUST block clicks to the page behind it. Outside presses MUST dismiss a dismissible dialog only when they land on the overlay. Dialogs MUST retain focus trapping, assistive-technology isolation, scroll locking, and Escape dismissal.
 
 #### Scenario: Password-manager suggestion over an open dialog
 

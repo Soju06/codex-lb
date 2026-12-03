@@ -53514,7 +53514,7 @@ async def test_stream_with_retry_validates_only_lifecycle_frames_and_settles_usa
     # lifecycle frames keep it, with byte-identical SSE output and unchanged
     # usage settlement from the validated response.completed frame.
     from app.modules.proxy import tool_call_dedupe
-    from app.modules.proxy._service.streaming import mixin as streaming_mixin_module
+    from app.modules.proxy._service.streaming import frames as streaming_frames_module
 
     settings = _make_proxy_settings()
     request_logs = _RequestLogsRecorder()
@@ -53529,8 +53529,8 @@ async def test_stream_with_retry_validates_only_lifecycle_frames_and_settles_usa
         AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
     )
     monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=account))
-    mixin_validate = MagicMock(wraps=streaming_mixin_module.parse_sse_event_payload)
-    monkeypatch.setattr(streaming_mixin_module, "parse_sse_event_payload", mixin_validate)
+    mixin_validate = MagicMock(wraps=streaming_frames_module.parse_sse_event_payload)
+    monkeypatch.setattr(streaming_frames_module, "parse_sse_event_payload", mixin_validate)
     dedupe_validate = MagicMock(wraps=tool_call_dedupe.parse_sse_event_payload)
     monkeypatch.setattr(tool_call_dedupe, "parse_sse_event_payload", dedupe_validate)
 
@@ -53725,13 +53725,11 @@ async def test_process_upstream_websocket_text_validates_only_lifecycle_frames(m
 
 
 @pytest.mark.asyncio
-async def test_stream_with_retry_rewrites_malformed_error_when_it_is_the_first_frame(monkeypatch):
-    # Regression: a malformed first upstream frame like
-    # {"type":"error","message":"..."} classifies as "error" but carries no
-    # error envelope (event=None). The first-frame path must apply the same
-    # SDK-contract fallback as the later-frame loop: rewrite to a terminal
-    # response.failed and settle as an error instead of leaking the raw frame
-    # with a success settlement.
+@pytest.mark.parametrize("after_created", [False, True], ids=["first-frame", "later-frame"])
+@pytest.mark.parametrize("sdk_contract", [False, True], ids=["native", "sdk"])
+async def test_stream_with_retry_preserves_frame_error_contract(
+    monkeypatch: pytest.MonkeyPatch, after_created: bool, sdk_contract: bool
+) -> None:
     settings = _make_proxy_settings()
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
@@ -53746,8 +53744,12 @@ async def test_stream_with_retry_rewrites_malformed_error_when_it_is_the_first_f
     )
     monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=account))
 
+    error_line = 'data: {"type": "error", "message": "upstream exploded"}\n\n'
+
     async def fake_core_stream_responses(*_args: object, **_kwargs: object):
-        yield 'data: {"type":"error","message":"upstream exploded first"}\n\n'
+        if after_created:
+            yield 'data: {"type":"response.created","response":{"id":"resp-before-error"}}\n\n'
+        yield error_line
 
     monkeypatch.setattr(proxy_service, "core_stream_responses", fake_core_stream_responses)
 
@@ -53765,16 +53767,21 @@ async def test_stream_with_retry_rewrites_malformed_error_when_it_is_the_first_f
             suppress_text_done_events=False,
             request_transport="http",
             upstream_stream_transport_override="http",
+            enforce_openai_sdk_contract=sdk_contract,
         )
     ]
 
-    assert chunks
-    terminal = json.loads(chunks[-1].split("data: ", 1)[1])
-    assert terminal["type"] == "response.failed"
-    assert terminal["response"]["error"]["message"] == "upstream exploded first"
-    assert terminal["response"]["error"]["code"] == "upstream_error"
+    assert len(chunks) == (2 if after_created else 1)
+    if after_created:
+        assert json.loads(chunks[0].split("data: ", 1)[1])["response"]["id"] == "resp-before-error"
+    if sdk_contract:
+        terminal = json.loads(chunks[-1].split("data: ", 1)[1])
+        assert terminal["type"] == "response.failed"
+        assert terminal["response"]["error"]["message"] == "upstream exploded"
+        assert terminal["response"]["error"]["code"] == "upstream_error"
+    else:
+        assert chunks[-1] == error_line
     assert await service.drain_persistence_tasks(timeout_seconds=1)
-    assert request_logs.calls[0]["status"] != "success"
     assert request_logs.calls[0]["status"] == "error"
 
 
@@ -54020,7 +54027,7 @@ async def test_stream_with_retry_relays_unmodified_canonical_delta_frames_verbat
     # relayed with upstream bytes (raw UTF-8, upstream spacing) and are never
     # JSON-parsed; usage settlement from the parsed terminal frame is
     # unchanged.
-    from app.modules.proxy._service.streaming import mixin as streaming_mixin_module
+    from app.modules.proxy._service.streaming import frames as streaming_frames_module
 
     settings = _make_proxy_settings()
     request_logs = _RequestLogsRecorder()
@@ -54035,8 +54042,8 @@ async def test_stream_with_retry_relays_unmodified_canonical_delta_frames_verbat
         AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
     )
     monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=account))
-    mixin_parse = MagicMock(wraps=streaming_mixin_module.parse_sse_data_json)
-    monkeypatch.setattr(streaming_mixin_module, "parse_sse_data_json", mixin_parse)
+    mixin_parse = MagicMock(wraps=streaming_frames_module.parse_sse_data_json)
+    monkeypatch.setattr(streaming_frames_module, "parse_sse_data_json", mixin_parse)
 
     verbatim_delta = (
         'event: response.output_text.delta\ndata: {"type": "response.output_text.delta", "delta": "안녕 upstream"}\n\n'

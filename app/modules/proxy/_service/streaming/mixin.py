@@ -42,11 +42,10 @@ from app.core.errors import (
 )
 from app.core.errors import synthetic_stream_failure_event as response_failed_event
 from app.core.openai.model_registry import get_model_registry
-from app.core.openai.parsing import _LIFECYCLE_EVENT_TYPES, classify_event_type, parse_sse_event_payload
 from app.core.openai.requests import ResponsesRequest
 from app.core.upstream_proxy import ResolvedUpstreamRoute, UpstreamProxyRouteError
 from app.core.utils.sse import CODEX_KEEPALIVE_FRAME as CODEX_KEEPALIVE_FRAME  # noqa: F401
-from app.core.utils.sse import format_sse_event, parse_sse_data_json
+from app.core.utils.sse import format_sse_event
 from app.core.utils.time import utcnow as utcnow
 from app.db.models import (
     Account,
@@ -263,14 +262,13 @@ from app.modules.proxy._service.observability import (
 from app.modules.proxy._service.observability import (
     _truncate_identifier as _truncate_identifier,
 )
+from app.modules.proxy._service.streaming.frames import _prepare_stream_frame
 from app.modules.proxy._service.streaming.helpers import (
     _classify_terminal_stream_error_frame,
     _mark_downstream_stream_cancelled,
     _mark_upstream_stream_incomplete,
     _observe_terminal_stream_error_frame,
     _openai_error_fields,
-    _publish_http_response_owner,
-    _rewrite_malformed_stream_error_event,
     _stamp_terminal,
     _stream_transport_failure_event_or_raise,
     _upstream_terminal_latency_ms,
@@ -640,20 +638,15 @@ class _StreamingMixin(_StreamingRetryMixin):
             response_create_lease.release()
             await proxy._load_balancer.release_account_lease(account_response_create_lease)
             account_response_create_lease = None
-            first_payload = parse_sse_data_json(first)
-            event_type = classify_event_type(first_payload)
-            event = parse_sse_event_payload(first_payload) if event_type in _LIFECYCLE_EVENT_TYPES else None
-            _publish_http_response_owner(proxy, event, first_payload, first, account_id_value, api_key, session_id)
-            preserve_raw_sse_line = not enforce_openai_sdk_contract and event_type == "error"
-            malformed_error_rewrite = _rewrite_malformed_stream_error_event(
-                enforce_openai_sdk_contract=enforce_openai_sdk_contract,
-                event=event,
-                event_type=event_type,
-                event_payload=first_payload,
+            first, event, first_payload, event_type, preserve_raw_sse_line = _prepare_stream_frame(
+                proxy,
+                first,
                 response_id=response_id,
+                account_id=account_id_value,
+                api_key=api_key,
+                session_id=session_id,
+                enforce_openai_sdk_contract=enforce_openai_sdk_contract,
             )
-            if malformed_error_rewrite is not None:
-                first, event, first_payload, event_type = malformed_error_rewrite
             terminal_event_seen, response_id, usage = _settle_bg_ack(settlement, payload, first_payload, response_id)
             if event_type not in {"response.completed", "response.failed", "response.incomplete", "error"}:
                 await _touch_api_key_reservation()
@@ -798,20 +791,15 @@ class _StreamingMixin(_StreamingRetryMixin):
                     settlement.downstream_visible = True
                     yield line
                     continue
-                event_payload = parse_sse_data_json(line)
-                event_type = classify_event_type(event_payload)
-                event = parse_sse_event_payload(event_payload) if event_type in _LIFECYCLE_EVENT_TYPES else None
-                _publish_http_response_owner(proxy, event, event_payload, line, account_id_value, api_key, session_id)
-                preserve_raw_sse_line = not enforce_openai_sdk_contract and event_type == "error"
-                malformed_error_rewrite = _rewrite_malformed_stream_error_event(
-                    enforce_openai_sdk_contract=enforce_openai_sdk_contract,
-                    event=event,
-                    event_type=event_type,
-                    event_payload=event_payload,
+                line, event, event_payload, event_type, preserve_raw_sse_line = _prepare_stream_frame(
+                    proxy,
+                    line,
                     response_id=response_id,
+                    account_id=account_id_value,
+                    api_key=api_key,
+                    session_id=session_id,
+                    enforce_openai_sdk_contract=enforce_openai_sdk_contract,
                 )
-                if malformed_error_rewrite is not None:
-                    line, event, event_payload, event_type = malformed_error_rewrite
                 if event_type not in {"response.completed", "response.failed", "response.incomplete", "error"}:
                     await _touch_api_key_reservation()
                 event_service_tier = _facade()._service_tier_from_event_payload(event_payload)

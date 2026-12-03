@@ -37309,6 +37309,25 @@ async def test_prune_idle_http_bridge_sessions_spares_sessions_with_pending_work
 
 
 @pytest.mark.asyncio
+async def test_prune_idle_http_bridge_sessions_spares_handoff_and_reserved_generations() -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    handoff = _make_bridge_session(key_value="idle-during-handoff")
+    handoff.handoff_in_progress = True
+    expired = _make_bridge_session(key_value="idle-while-expired")
+    expired.upstream_control.http_bridge_connection_expired = True
+    reserved = _make_bridge_session(key_value="idle-with-unanchored-reservation")
+    reserved.unanchored_reservation_id = "unanchored-reservation"
+    for session in (handoff, expired, reserved):
+        session.last_used_at = time.monotonic() - (session.idle_ttl_seconds + 60.0)
+        service._http_bridge_sessions[session.key] = session
+
+    assert await service.prune_idle_http_bridge_sessions() == 0
+    assert tuple(service._http_bridge_sessions.values()) == (handoff, expired, reserved)
+    assert all(not session.closed for session in (handoff, expired, reserved))
+    assert not service._background_cleanup_tasks
+
+
+@pytest.mark.asyncio
 async def test_prune_idle_http_bridge_sessions_is_a_noop_on_an_empty_registry() -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
 

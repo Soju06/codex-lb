@@ -48,7 +48,7 @@ Evidence: unmodified stock rc.3 demonstrated clean same-step retry for three par
 
 ## 8. Verification
 
-- [ ] 8.1 Run plugin unit tests and stock isolated-host tests.
-- [ ] 8.2 Run CLB typed-terminal, connection-expiration, quota, and zero-event regression suites.
-- [ ] 8.3 Validate this OpenSpec change strictly and validate all capability specs.
-- [ ] 8.4 Perform final whole-branch review and record acceptance evidence; do not deploy or restart the active service from this change alone.
+- [x] 8.1 Run plugin unit tests and stock isolated-host tests.
+- [x] 8.2 Run CLB typed-terminal, connection-expiration, quota, and zero-event regression suites.
+- [x] 8.3 Validate this OpenSpec change strictly and validate all capability specs.
+- [x] 8.4 Perform final whole-branch review and record acceptance evidence; do not deploy or restart the active service from this change alone.

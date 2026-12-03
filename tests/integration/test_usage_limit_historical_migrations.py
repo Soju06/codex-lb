@@ -180,6 +180,26 @@ def _assert_upgraded(url: str, *, overrides: bool, password: str) -> None:
         engine.dispose()
 
 
+def test_published_scim_overflow_merge_name_upgrades(migration_url: str) -> None:
+    # The September PR used a different ID for the same two-parent, no-DDL merge.
+    historical = "20260918_000000_merge_scim_and_overflow_removal"
+    migrate.run_upgrade(migration_url, _UPSTREAM, bootstrap_legacy=False)
+    engine = create_engine(to_sync_database_url(migration_url))
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("UPDATE alembic_version SET version_num = :old"), {"old": historical})
+            connection.execute(text("INSERT INTO audit_logs (action, timestamp) VALUES ('saved', '2026-09-28')"))
+
+        head = migrate.inspect_migration_state(migration_url).head_revision
+        assert migrate.run_upgrade(migration_url, bootstrap_legacy=False).current_revision == head
+        assert migrate.run_upgrade(migration_url, bootstrap_legacy=False).current_revision == head
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT count(*) FROM audit_logs WHERE action = 'saved'")).scalar_one() == 1
+        assert migrate.check_schema_drift(migration_url) == ()
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize("parent", _PARENTS)
 @pytest.mark.parametrize("stamp", [_SCALAR, _OVERRIDE])
 def test_observed_historical_parent_schemas_upgrade(migration_url: str, parent: str, stamp: str) -> None:

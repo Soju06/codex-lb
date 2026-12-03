@@ -6190,7 +6190,11 @@ async def _isolate_source_chat_recovery_sse(stream: AsyncIterator[bytes]) -> Asy
     blocks = _iter_source_sse_event_blocks(stream)
     try:
         async for block in blocks:
-            payload = parse_sse_data_json(block)
+            # Stock recognizes one leading BOM per line. Inspect that view,
+            # but keep the original bytes of fields we do not replace.
+            lines = re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$", block)
+            field_lines = [line.removeprefix("\ufeff") for line in lines]
+            payload = parse_sse_data_json("".join(field_lines))
             sanitized = _strip_chat_dispatch_error(payload) if payload is not None else None
             error = sanitized.get("error") if sanitized is not None else None
             if sanitized is not None and isinstance(error, dict):
@@ -6207,16 +6211,16 @@ async def _isolate_source_chat_recovery_sse(stream: AsyncIterator[bytes]) -> Asy
                 # Replace only data fields; retain event/id/retry/comments
                 # and the source's LF, CRLF or CR record framing.
                 replaced = False
-                lines = []
-                for line in re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$", block):
-                    if line.startswith("data:") or line.rstrip("\r\n") == "data":
+                public_lines = []
+                for line, field_line in zip(lines, field_lines, strict=True):
+                    if field_line.startswith("data:") or field_line.rstrip("\r\n") == "data":
                         if not replaced:
                             ending = line[len(line.rstrip("\r\n")) :]
-                            lines.append(f"data: {rendered}{ending}")
+                            public_lines.append(f"data: {rendered}{ending}")
                             replaced = True
                     else:
-                        lines.append(line)
-                block = "".join(lines)
+                        public_lines.append(line)
+                block = "".join(public_lines)
             yield block.encode("utf-8")
     finally:
         await _aclose_stream(blocks)

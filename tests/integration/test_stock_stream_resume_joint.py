@@ -35,6 +35,8 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
         "lifecycle_abort",
         "raw_source",
         "raw_buffered",
+        "raw_source_bom",
+        "raw_buffered_bom",
         "completed_tools_same_attempt",
         "partial_tools_same_attempt",
         "mixed_same_attempt",
@@ -109,7 +111,9 @@ async def test_stock_bounded_stream_resume_joint(async_client, app_instance, mon
     source_case = outcome.startswith("raw_")
     fixture_case = lifecycle or source_case
     model = "fixture-resume-source" if source_case else "gpt-5.4"
-    if outcome == "raw_source":
+    buffered = outcome.startswith("raw_buffered")
+    bom_field = outcome.endswith("_bom")
+    if source_case and not buffered:
         key_id, key_headers = None, {"Authorization": "Bearer synthetic-unlimited-fixture"}
     else:
         key_id, key_headers = await _chat_key(async_client)
@@ -120,6 +124,13 @@ async def test_stock_bounded_stream_resume_joint(async_client, app_instance, mon
         '"content":"SOURCE_PARTIAL"},"finish_reason":null}]}\r\n\r\n'
     )
 
+    if bom_field:
+        raw_prefix = ": fixture progress\r\n\ufeff" + raw_prefix
+    raw_usage = 'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}\r\n\r\n'
+    raw_fields = ": fixture comment\r\nid: source-terminal\r\n\ufeffevent: error\r\n" if bom_field else ""
+    raw_error = '{"error":{"type":"server_error", "code":"websocket_no_close_frame",'
+    raw_error += '"message":"synthetic source terminal"}}'
+
     async def source_response(request):
         nonlocal source_requests
         source_requests += 1
@@ -127,17 +138,11 @@ async def test_stock_bounded_stream_resume_joint(async_client, app_instance, mon
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
         await response.write(raw_prefix.encode())
-        if outcome == "raw_buffered":
-            await response.write(
-                b'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}\r\n\r\n'
-            )
+        if buffered:
+            await response.write(raw_usage.encode())
         if source_requests == 1:
-            await response.write(
-                (
-                    'data: {"error":{"type":"server_error", "code":"websocket_no_close_frame",'
-                    '"message":"synthetic source terminal"}}\r\n\r\n'
-                ).encode()
-            )
+            await response.write(raw_fields.encode())
+            await response.write((("\ufeff" if bom_field else "") + "data: " + raw_error + "\r\n\r\n").encode())
         else:
             # An unexpected replacement is answered; the real POST count is the failing assertion.
             await response.write(raw_prefix.replace("SOURCE_PARTIAL", "REPLACEMENT_SOURCE").encode())
@@ -596,9 +601,8 @@ async def test_stock_bounded_stream_resume_joint(async_client, app_instance, mon
         first, *replacement = requests
         assert first["status"] == 200 and first["type"].startswith("text/event-stream")
         events = [json.loads(line[6:]) for line in first["sse"].splitlines() if line.startswith("data: {")]
-        error = events[-1]["error"]
         if lifecycle:
-            assert error["code"] == "websocket_no_close_frame", first["sse"]
+            assert events[-1]["error"]["code"] == "websocket_no_close_frame", first["sse"]
             assert all("choices" not in event for event in events)
             assert len(replacement) == 1 and '"content":"OK"' in replacement[0]["sse"]
             assert replacement[0]["zero"] == ["v=1; retries=0; initial-backoff-ms=37"]
@@ -607,8 +611,10 @@ async def test_stock_bounded_stream_resume_joint(async_client, app_instance, mon
         else:
             assert len(requests) == source_requests == 1, output
             assert not sends and not handshakes
-            assert first["sse"].startswith(raw_prefix)
-            assert error == {
+            assert first["sse"].startswith(raw_prefix + (raw_usage if buffered else "") + raw_fields)
+            assert "REPLACEMENT_SOURCE" not in first["sse"]
+            assert "websocket_no_close_frame" not in first["sse"]
+            assert events[-1]["error"] == {
                 "type": "server_error",
                 "code": "stream_incomplete",
                 "message": "synthetic source terminal",

@@ -177,13 +177,25 @@ async def test_astra_notes_catalog_is_per_key_and_tracks_edits(async_client, pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["hidden", "disallowed", "hidden_by_key", "enforced_other", "external", "missing"])
+@pytest.mark.parametrize(
+    "case", ["hidden", "disallowed", "hidden_by_key", "enforced_other", "external", "retained", "missing"]
+)
 async def test_astra_notes_opt_in_preserves_model_restrictions(async_client, monkeypatch, case):
     astra = _notes_model("gpt-6-astra", visibility="hide" if case == "hidden" else "list")
     native = [_notes_model("gpt-6-sol")]
-    if case not in ("external", "missing"):
+    registry = get_model_registry()
+    if case == "retained":
+        await registry.update({"plus": [*native, astra]})
+    if case not in ("external", "retained", "missing"):
         native.append(astra)
-    await get_model_registry().update({"plus": native})
+    await registry.update({"plus": native})
+    if case == "missing":
+        # Bootstrap metadata otherwise supplies a hidden Astra entry.
+        state = await registry.export_state()
+        await registry.import_state(
+            ModelRegistryExport(snapshot=state.snapshot, metadata_models={model.slug: model for model in native}),
+            content_hash="catalog-without-astra",
+        )
     if case == "external":
 
         async def sources(*args, **kwargs):

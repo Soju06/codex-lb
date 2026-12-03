@@ -761,6 +761,10 @@ async def test_client_cancellation_while_image_pending_settles(app_instance, asy
     assert await _bridge_settled(), "cancelled image request left bridge state unsettled"
     assert silent.closed is True
 
+    # The short keepalive interval is only needed for the cancellation. A
+    # busy worker could otherwise insert an in-progress heartbeat into the
+    # healthy response before the completion event is delivered.
+    app_settings.sse_keepalive_interval_seconds = 0
     # The subsequent good request proceeds on a fresh upstream.
     follow_up = await _collect_sse_events(async_client, "/v1/responses", json_body=_body(_text_turn("after cancel")))
     _assert_created_text_delta_completed(follow_up)

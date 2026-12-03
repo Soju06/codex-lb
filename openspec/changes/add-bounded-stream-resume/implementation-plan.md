@@ -440,7 +440,7 @@ When the decision is `"retry"`, set `chat_quota_rejection`, release the old rese
 
 - [ ] **Step 5: Preserve blocked cases**
 
-Return `account_quota_continuity_blocked` only when the candidate set is empty or continuity cannot be safely re-established.
+Use the existing selector and pool-exhaustion error for whole-pool quota exhaustion; return `account_quota_continuity_blocked` for unsafe continuity.
 
 - [ ] **Step 6: Run focused and regression tests**
 
@@ -464,7 +464,7 @@ git commit -m "fix: retry safe quota continuations"
 - Modify: `README.md`
 
 **Interfaces:**
-- Produces: `streamResumeRetries` (0..1, default 0 until acceptance then 1).
+- Produces: `streamResumeRetries` (0..1, default 0 including after acceptance).
 - Produces: `streamResumeBackoffMs` (0..10000, default 500).
 
 - [ ] **Step 1: Add schema tests**

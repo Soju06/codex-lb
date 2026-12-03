@@ -63,11 +63,11 @@ If the host exposes no trustworthy always-active witness, implementation stops a
 
 ### 5. Independent budget and default
 
-The stream-resume permit is one-shot and independent of zero-event N=1. The replacement HTTP request MUST set zero-event allowance to 0. Without quota rejection or account switching, the original send plus the two recovery mechanisms is capped at three physical sends. Default remains 0 until acceptance, then 1; 0 disables.
+The stream-resume permit is one-shot and independent of zero-event N=1. The replacement HTTP request MUST set zero-event allowance to 0. Without quota rejection or account switching, the original send plus the two recovery mechanisms is capped at three physical sends. The default remains 0, including after acceptance; 0 disables recovery and 1 explicitly opts in.
 
 ### 6. Quota continuity retry
 
-When the current account returns a trusted usage-limit terminal, CLB SHALL evaluate the remaining eligible pool before returning `account_quota_continuity_blocked`. If another eligible account exists and the continuation can be safely re-established, CLB SHALL use the existing quota switch/rebind path and retry within the existing budget. The block remains only when the whole eligible pool is exhausted or no safe alternative exists. Tests must cover current-account exhaustion with a viable alternative, whole-pool exhaustion, and unsafe continuity.
+When the current account returns a trusted usage-limit terminal, CLB SHALL evaluate the remaining eligible pool before returning `account_quota_continuity_blocked`. If another eligible account exists and the continuation can be safely re-established, CLB SHALL use the existing quota switch/rebind path and retry within the existing budget. Whole-pool quota exhaustion retains the existing pool-exhaustion error (`usage_limit_reached`); unsafe continuity retains `account_quota_continuity_blocked`. Tests must cover current-account exhaustion with a viable alternative, whole-pool exhaustion, and unsafe continuity.
 
 ## Risks / Trade-offs
 

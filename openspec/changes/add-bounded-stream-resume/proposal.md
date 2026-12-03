@@ -4,7 +4,7 @@ This change consolidates and supersedes the earlier `add-connection-limit-host-r
 
 Production session `session-449b01af-52b2-45bb-9116-1f543b5421b9` exposed four terminal shapes that the current zero-event retry does not cover: current-account quota exhaustion with a viable pool, service-restart 1012, no-close-frame after partial output, and websocket connection-limit. The first three require a clean host attempt boundary or safe account rebind; the last already has a dedicated but unimplemented plan.
 
-The current `account_quota_continuity_blocked` behavior is too broad for the agreed policy: when the current account is exhausted but another eligible account can safely continue, CLB should retry through the existing quota switch/rebind path. Only whole-pool exhaustion or the absence of a safe alternative should block.
+The current `account_quota_continuity_blocked` behavior is too broad for the agreed policy: when the current account is exhausted but another eligible account can safely continue, CLB should retry through the existing quota switch/rebind path. Whole-pool quota exhaustion retains the existing pool-exhaustion error; unsafe continuity remains blocked.
 
 ## What Changes
 
@@ -16,7 +16,7 @@ The current `account_quota_continuity_blocked` behavior is too broad for the agr
 - Block retry after complete tool-call delivery or scheduling handoff. The observer must be active from attempt start; unavailable, late, or missed observation fails closed.
 - Keep CLB responsible for retiring the old socket and opening a fresh connection; never concatenate a replacement response into an already-output Chat SSE stream.
 - Set zero-event allowance to 0 on the controlled replacement HTTP request. Without quota rejection or account switching, the original send plus the two recovery mechanisms is capped at three physical sends.
-- Change quota continuity so a viable eligible account is retried; preserve `account_quota_continuity_blocked` only for whole-pool exhaustion or no safe alternative.
+- Change quota continuity so a viable eligible account is retried; preserve the existing pool-exhaustion error for whole-pool quota exhaustion and `account_quota_continuity_blocked` for unsafe continuity.
 - Add stock isolated-host tests, CLB typed-terminal tests, quota pool-walk tests, configuration, README, and final review.
 
 ## Capabilities

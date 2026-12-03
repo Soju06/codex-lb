@@ -1572,8 +1572,12 @@ async def test_bulk_history_since_capped_floor_query_plan_is_index_only_postgres
                     """
                     EXPLAIN (ANALYZE, FORMAT JSON)
                     SELECT recent.*
-                    FROM (VALUES ('acc1', timezone('UTC', now()) - interval '7 days', timezone('UTC', now()) - interval '2 hours'),
-                                 ('acc2', timezone('UTC', now()) - interval '7 days', timezone('UTC', now()) - interval '2 hours'))
+                    FROM (VALUES
+                        ('acc1', timezone('UTC', now()) - interval '7 days',
+                         timezone('UTC', now()) - interval '2 hours'),
+                        ('acc2', timezone('UTC', now()) - interval '7 days',
+                         timezone('UTC', now()) - interval '2 hours')
+                    )
                          AS account_cutoffs (account_id, cutoff, uncapped_floor)
                     JOIN LATERAL (
                         (SELECT id, account_id, used_percent, recorded_at, reset_at, window_minutes

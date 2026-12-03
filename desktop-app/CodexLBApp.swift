@@ -98,7 +98,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
 
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        let response = navigationResponse.response
+        let disposition = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")
+        let kind = disposition?.components(separatedBy: ";").first?.trimmingCharacters(in: .whitespaces)
+        if kind?.lowercased() == "attachment" || !navigationResponse.canShowMIMEType {
+            decisionHandler(response.url.map(isDashboardURL) == true ? .download : .cancel)
+        } else {
+            decisionHandler(.allow)
+        }
+    }
+
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        manage(download)
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        manage(download)
+    }
+
+    private func manage(_ download: WKDownload) {
         downloads.insert(download)
         download.delegate = self
     }

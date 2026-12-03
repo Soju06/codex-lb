@@ -31,3 +31,8 @@ The application SHALL ask the operator to choose a destination before saving a d
 
 - **WHEN** the dashboard initiates a supported file download
 - **THEN** the application opens a macOS save dialog for the operator
+
+#### Scenario: Download an attachment returned by the dashboard
+
+- **WHEN** a loopback dashboard link returns an HTTP attachment without a download attribute on the link
+- **THEN** the application presents the save dialog with the suggested filename

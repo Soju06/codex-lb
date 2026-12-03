@@ -75,11 +75,17 @@ Authenticated Responses with `reasoning.context=all_turns` and a canonical `clie
 - **THEN** HTTP streaming SHALL record participation only after parsing an upstream event with a classified event type; startup failures, empty streams, SSE comments and unclassified frames before that event MUST NOT add a participant.
 - **AND** Leading non-event frames MUST NOT prevent recording a later parsed event.
 
-#### Scenario: Tracking dispatch over a socket
-- **WHEN** the proxy dispatches an HTTP-bridge or native WebSocket request
-- **THEN** HTTP-bridge and native WebSocket participation SHALL persist before send.
-- **AND** A rejected attempt after these observation boundaries MAY leave an empty history participant.
-- **AND** Native WebSocket requests MUST set their sent timestamp immediately before send, without an intervening await.
+#### Scenario: Tracking dispatch through the HTTP bridge
+- **WHEN** the bridge sends a context-tracked request
+- **THEN** it MUST persist session ownership before sending the request.
+- **AND** it MUST record the account as a history participant only after matching a classified upstream event to the real request.
+- **AND** prewarm events alone MUST NOT add a history participant.
+
+#### Scenario: Tracking dispatch over a native WebSocket
+- **WHEN** the proxy dispatches a context-tracked native WebSocket request
+- **THEN** it MUST persist participation before sending the request.
+- **AND** it MUST set the sent timestamp immediately before send, without an intervening await.
+- **AND** a subsequent rejection MAY leave a participant with empty history.
 
 #### Scenario: Loading session participants
 - **WHEN** the proxy resolves participants for a context operation
@@ -253,17 +259,20 @@ API-key create, update, list, and detail responses SHALL expose `auto_enable_ast
 - **AND** an unrelated edit does not reset the preference
 
 ### Requirement: Native catalog carries the per-key Astra activation defaults
-For an authenticated opted-in key, the native Codex model catalog SHALL set `supports_experimental_context`, `model_messages.token_budget.enabled`, and `model_messages.token_budget.use_history_notes_extension` to true only for an allowed, visible native `gpt-6-astra` entry with existing complete token-budget metadata. The proxy SHALL preserve all other metadata and SHALL NOT mutate the shared registry, add a missing model, expose a hidden model, apply the override to external source models, or alter generic OpenAI model lists. Native catalogs SHALL be marked private and requiring revalidation.
+For an authenticated opted-in key, the native Codex model catalog SHALL set `supports_experimental_context`, `model_messages.token_budget.enabled`, and `model_messages.token_budget.use_history_notes_extension` to true only for an allowed, visible native `gpt-6-astra` entry with existing complete token-budget metadata.
 
 #### Scenario: Two keys discover models
 - **GIVEN** two keys with access to Astra, Sol, and Luna, only one of which opts in
 - **WHEN** each calls the native models route or `/v1/models?client_version=...`
 - **THEN** only the opted-in key receives the three Astra activation overrides
 - **AND** Sol, Luna, and the other key retain the upstream metadata
+- **AND** the proxy SHALL preserve all other metadata and leave the shared registry unchanged.
+- **AND** the native catalog responses SHALL be private and require revalidation.
 
 #### Scenario: Astra is unavailable or has incomplete metadata
 - **WHEN** an opted-in key has no allowed visible native Astra entry or that entry lacks complete token-budget metadata
 - **THEN** the proxy leaves the catalog unchanged rather than inventing a model or incomplete activation defaults
+- **AND** the proxy SHALL NOT add missing models, expose hidden models, apply these overrides to external source models, or alter generic OpenAI model lists.
 
 ### Requirement: Automatic activation preserves client and session control
 Disabling the preference SHALL stop applying its catalog override without deleting notes, changing context endpoint authorization, or modifying running sessions. Documentation SHALL explain that the preference requires compatible remote discovery, respects explicit client configuration, and takes effect after catalog refresh for new conversations.

@@ -70,11 +70,17 @@ Authenticated Responses with `reasoning.context=all_turns` and a canonical `clie
 - **THEN** HTTP streaming SHALL record participation only after parsing an upstream event with a classified event type; startup failures, empty streams, SSE comments and unclassified frames before that event MUST NOT add a participant.
 - **AND** Leading non-event frames MUST NOT prevent recording a later parsed event.
 
-#### Scenario: Tracking dispatch over a socket
-- **WHEN** the proxy dispatches an HTTP-bridge or native WebSocket request
-- **THEN** HTTP-bridge and native WebSocket participation SHALL persist before send.
-- **AND** A rejected attempt after these observation boundaries MAY leave an empty history participant.
-- **AND** Native WebSocket requests MUST set their sent timestamp immediately before send, without an intervening await.
+#### Scenario: Tracking dispatch through the HTTP bridge
+- **WHEN** the bridge sends a context-tracked request
+- **THEN** it MUST persist session ownership before sending the request.
+- **AND** it MUST record the account as a history participant only after matching a classified upstream event to the real request.
+- **AND** prewarm events alone MUST NOT add a history participant.
+
+#### Scenario: Tracking dispatch over a native WebSocket
+- **WHEN** the proxy dispatches a context-tracked native WebSocket request
+- **THEN** it MUST persist participation before sending the request.
+- **AND** it MUST set the sent timestamp immediately before send, without an intervening await.
+- **AND** a subsequent rejection MAY leave a participant with empty history.
 
 #### Scenario: Loading session participants
 - **WHEN** the proxy resolves participants for a context operation

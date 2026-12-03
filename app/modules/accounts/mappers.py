@@ -4,11 +4,12 @@ from datetime import datetime, timedelta, timezone
 
 from app.core import usage as usage_core
 from app.core.auth import DEFAULT_EMAIL, DEFAULT_PLAN, extract_id_token_claims, token_expiry_epoch_ms
-from app.core.config import settings as config_settings
 from app.core.crypto import TokenEncryptor
 from app.core.plan_types import coerce_account_plan_type
 from app.core.usage.quota import apply_usage_quota
+from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
 from app.core.usage.types import UsageTrendBucket, UsageWindowRow
+from app.core.utils.masking import mask_email
 from app.core.utils.time import from_epoch_seconds
 from app.db.models import Account, AccountLimitWarmup, AccountStatus, UsageHistory
 from app.modules.accounts.schemas import (
@@ -32,10 +33,7 @@ from app.modules.rate_limit_reset_credits.store import (
 from app.modules.usage.mappers import usage_history_to_window_row
 
 _ACCOUNT_ROUTING_POLICIES = frozenset({"burn_first", "normal", "preserve"})
-_RESET_CREDITS_INELIGIBLE_STATUSES = frozenset(
-    {AccountStatus.PAUSED, AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED}
-)
-_DEFAULT_USAGE_REFRESH_INTERVAL_SECONDS = 60
+_RESET_CREDITS_INELIGIBLE_STATUSES = frozenset({AccountStatus.PAUSED, AccountStatus.DEACTIVATED})
 
 
 def build_account_summaries(
@@ -51,6 +49,7 @@ def build_account_summaries(
     include_auth: bool = True,
     reset_credits_store: RateLimitResetCreditsStore | None = None,
     routing_runtime: dict[str, RuntimeState] | None = None,
+    redact_identity: bool = False,
 ) -> list[AccountSummary]:
     store = reset_credits_store or get_rate_limit_reset_credits_store()
     duplicate_keys = _duplicate_detection_keys_appearing_more_than_once(accounts)
@@ -68,6 +67,7 @@ def build_account_summaries(
             is_email_duplicate=_duplicate_detection_key(account) in duplicate_keys,
             reset_credits_snapshot=_reset_credits_snapshot_for_account(account, store),
             routing_runtime=(routing_runtime or {}).get(account.id),
+            redact_identity=redact_identity,
         )
         for account in accounts
     ]
@@ -116,8 +116,12 @@ def _account_to_summary(
     is_email_duplicate: bool = False,
     reset_credits_snapshot: RateLimitResetCreditsSnapshot | None = None,
     routing_runtime: RuntimeState | None = None,
+    redact_identity: bool = False,
 ) -> AccountSummary:
     plan_type = coerce_account_plan_type(account.plan_type, DEFAULT_PLAN)
+    # Principals without account write access see the account, its status and
+    # quota, but not who it belongs to upstream.
+    email = mask_email(account.email) if redact_identity else account.email
     auth_status = _build_auth_status(account, encryptor) if include_auth else None
     effective_primary_usage, effective_secondary_usage = _effective_usage_windows(
         primary_usage,
@@ -232,6 +236,7 @@ def _account_to_summary(
     effective_status = _effective_status_from_usage(
         account,
         status_seed=status_seed,
+        now=now_epoch,
         primary_usage=status_primary_usage,
         primary_used_percent=status_primary_used_percent,
         secondary_usage=effective_secondary_usage,
@@ -261,12 +266,12 @@ def _account_to_summary(
 
     return AccountSummary(
         account_id=account.id,
-        chatgpt_account_id=account.chatgpt_account_id,
-        email=account.email,
+        chatgpt_account_id=None if redact_identity else account.chatgpt_account_id,
+        email=email,
         alias=account.alias,
-        display_name=account.alias or account.email,
-        workspace_id=account.workspace_id,
-        workspace_label=account.workspace_label,
+        display_name=account.alias or email,
+        workspace_id=None if redact_identity else account.workspace_id,
+        workspace_label=None if redact_identity else account.workspace_label,
         seat_type=account.seat_type,
         plan_type=plan_type,
         status=effective_status.value,
@@ -347,6 +352,7 @@ def _effective_status_from_usage(
     account: Account,
     *,
     status_seed: AccountStatus,
+    now: float | None = None,
     primary_usage: UsageHistory | None,
     primary_used_percent: float | None,
     secondary_usage: UsageHistory | None,
@@ -360,6 +366,8 @@ def _effective_status_from_usage(
     allow_missing_runtime_reset_recovery: bool = False,
     routing_runtime: RuntimeState | None = None,
 ) -> AccountStatus:
+    if now is None:
+        now = datetime.now(timezone.utc).timestamp()
     long_window_usage = monthly_usage or secondary_usage
     long_window_used_percent = monthly_used_percent if monthly_usage is not None else secondary_used_percent
     if credits_has is None and credits_unlimited is None and credits_balance is None:
@@ -379,14 +387,31 @@ def _effective_status_from_usage(
         credits_unlimited=credits_unlimited,
         credits_balance=credits_balance,
     )
-    if account.status == AccountStatus.RATE_LIMITED and status != AccountStatus.QUOTA_EXCEEDED:
+    if (
+        account.status == AccountStatus.RATE_LIMITED
+        and status != AccountStatus.QUOTA_EXCEEDED
+        and (routing_runtime is not None or (account.reset_at is not None and account.reset_at <= now))
+    ):
         return standard_quota_status_from_account(
             account,
             primary_entry=primary_usage,
             secondary_entry=secondary_usage,
             monthly_entry=monthly_usage,
             runtime=routing_runtime,
+            now=now,
         )
+    if account.status == AccountStatus.RATE_LIMITED and status == AccountStatus.ACTIVE:
+        if runtime_reset is None and allow_missing_runtime_reset_recovery:
+            return status
+        if _has_credit_override(
+            credits_has=credits_has,
+            credits_unlimited=credits_unlimited,
+            credits_balance=credits_balance,
+        ):
+            return status
+        if account.blocked_at is None and account.reset_at is not None and account.reset_at <= now:
+            return status
+        return account.status
     return status
 
 
@@ -413,14 +438,9 @@ def _usage_entry_is_recent_enough(recorded_at: datetime | None) -> bool:
     if recorded_at is None:
         return False
     current_time = datetime.now(timezone.utc)
-    interval_seconds = max(_usage_refresh_interval_seconds() * 2, 180)
+    interval_seconds = usage_freshness_horizon_seconds()
     recorded_time = recorded_at if recorded_at.tzinfo is not None else recorded_at.replace(tzinfo=timezone.utc)
     return recorded_time >= current_time - timedelta(seconds=interval_seconds)
-
-
-def _usage_refresh_interval_seconds() -> int:
-    settings = config_settings.get_settings()
-    return int(getattr(settings, "usage_refresh_interval_seconds", _DEFAULT_USAGE_REFRESH_INTERVAL_SECONDS))
 
 
 def _display_window_expired(entry: UsageHistory | None, now_epoch: int) -> bool:

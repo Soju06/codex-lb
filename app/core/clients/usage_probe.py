@@ -4,12 +4,13 @@ import asyncio
 
 import aiohttp
 
-from app.core.clients.codex import CodexClient, CodexTransportError, create_codex_session
+from app.core.clients.codex import CodexClient, CodexTransportError, create_codex_session, release_codex_response
 from app.core.clients.http import lease_http_session
+from app.core.clients.proxy import _codex_response_status
 from app.core.config.settings import get_settings
+from app.core.openai.host_models import resolve_default_host_model
 from app.core.upstream_proxy import ResolvedUpstreamRoute
-
-DEFAULT_PROBE_MODEL = "gpt-5.5"
+from app.core.utils.shared_future import _await_cleanup_deferring_cancellation
 
 
 async def send_usage_probe(
@@ -17,7 +18,7 @@ async def send_usage_probe(
     access_token: str,
     chatgpt_account_id: str | None,
     route: ResolvedUpstreamRoute | None,
-    model: str = DEFAULT_PROBE_MODEL,
+    model: str | None = None,
 ) -> int:
     """Wake one account's limiter without selection or cross-account fallback."""
     base = get_settings().upstream_base_url.rstrip("/")
@@ -32,10 +33,9 @@ async def send_usage_probe(
     if chatgpt_account_id and not chatgpt_account_id.startswith(("email_", "local_")):
         headers["chatgpt-account-id"] = chatgpt_account_id
     body = {
-        "model": model,
+        "model": model or resolve_default_host_model(),
         "instructions": "Respond with a single dot.",
         "input": [{"role": "user", "content": [{"type": "input_text", "text": "."}]}],
-        "max_output_tokens": 1,
         "stream": True,
         "store": False,
     }
@@ -43,6 +43,7 @@ async def send_usage_probe(
     try:
         if route is not None:
             client = CodexClient(create_codex_session())
+            response = None
             try:
                 response = await client.request(
                     "POST",
@@ -51,12 +52,22 @@ async def send_usage_probe(
                     headers=headers,
                     json=body,
                     timeout=timeout,
+                    buffer_response=False,
                 )
-                return response.status
+                return _codex_response_status(response)
             finally:
-                await client.close()
+                try:
+                    if response is not None:
+                        cancellation = await _await_cleanup_deferring_cancellation(release_codex_response(response))
+                        if cancellation is not None:
+                            raise cancellation
+                finally:
+                    cancellation = await _await_cleanup_deferring_cancellation(client.close())
+                    if cancellation is not None:
+                        raise cancellation
         async with lease_http_session() as session:
             async with session.post(url, headers=headers, json=body, timeout=timeout) as response:
+                # Receipt of headers is enough to wake the limiter.
                 return response.status
     except (aiohttp.ClientError, asyncio.TimeoutError, CodexTransportError):
         # Transport exceptions may contain proxy credentials; never log them.

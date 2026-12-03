@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Collection
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
 
 from app.core.auth.refresh import RefreshError
+from app.core.balancer import account_status_for_permanent_failure
+from app.core.clients import usage as usage_client_module
 from app.core.crypto import TokenEncryptor
 from app.core.upstream_proxy import ResolvedProxyEndpoint, ResolvedUpstreamRoute
 from app.core.usage import refresh_scheduler as refresh_scheduler_module
@@ -25,7 +28,7 @@ from app.modules.usage.additional_quota_keys import canonicalize_additional_quot
 from app.modules.usage.repository import UsageWindowWrite
 from app.modules.usage.updater import UsageUpdater
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usage_refresh_request_path]
 
 
 @pytest.fixture(autouse=True)
@@ -239,6 +242,8 @@ async def test_refresh_accounts_owned_singleflight_session_outlives_caller_cance
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     account = _make_account("acc_owned_session", "workspace_owned")
+    stored_account = _make_account("acc_owned_session", "workspace_owned")
+    stored_account.status = AccountStatus.PAUSED
     refresh_started = asyncio.Event()
     allow_refresh_finish = asyncio.Event()
     non_owned_started = asyncio.Event()
@@ -246,12 +251,6 @@ async def test_refresh_accounts_owned_singleflight_session_outlives_caller_cance
     allow_non_owned_finish = asyncio.Event()
     inner_session_closed = asyncio.Event()
     session_was_open_during_refresh: list[bool] = []
-
-    @dataclass(frozen=True, slots=True)
-    class Settings:
-        usage_refresh_enabled: bool = True
-        usage_refresh_interval_seconds: int = 0
-        usage_refresh_auth_failure_cooldown_seconds: int = 0
 
     class OuterUsageRepository:
         async def latest_entry_for_account(self, account_id: str, *, window: str | None = None):
@@ -283,26 +282,25 @@ async def test_refresh_accounts_owned_singleflight_session_outlives_caller_cance
             return []
 
     class InnerUsageRepository(OuterUsageRepository):
-        def __init__(self, session) -> None:
-            self.session = session
+        pass
 
     class InnerAdditionalUsageRepository:
-        def __init__(self, session) -> None:
-            self.session = session
-
-    class InnerAccountsRepository:
-        def __init__(self, session) -> None:
-            self.session = session
-
-        async def get_by_id(self, account_id: str):
-            return account if account_id == account.id else None
+        pass
 
     @asynccontextmanager
-    async def recording_background_session():
+    async def owned_session_scope():
         try:
-            yield object()
+            yield
         finally:
             inner_session_closed.set()
+
+    class InnerAccountsRepository:
+        async def get_by_id(self, account_id: str):
+            async with owned_session_scope():
+                return account if account_id == account.id else None
+
+        async def get_by_id_fresh(self, account_id: str):
+            return stored_account if account_id == account.id else None
 
     async def fake_refresh_account_if_stale(
         self,
@@ -316,12 +314,12 @@ async def test_refresh_accounts_owned_singleflight_session_outlives_caller_cance
         session_was_open_during_refresh.append(not inner_session_closed.is_set())
         return usage_updater_module.AccountRefreshResult(usage_written=True)
 
-    monkeypatch.setattr(usage_updater_module, "get_background_session", recording_background_session)
-    monkeypatch.setattr(usage_updater_module, "SessionAccountsRepository", InnerAccountsRepository)
-    monkeypatch.setattr(usage_updater_module, "SessionUsageRepository", InnerUsageRepository)
-    monkeypatch.setattr(usage_updater_module, "AdditionalUsageRepository", InnerAdditionalUsageRepository)
+    monkeypatch.setattr(usage_updater_module, "BackgroundAccountsRepository", InnerAccountsRepository)
+    monkeypatch.setattr(usage_updater_module, "BackgroundUsageRepository", InnerUsageRepository)
+    monkeypatch.setattr(usage_updater_module, "BackgroundAdditionalUsageRepository", InnerAdditionalUsageRepository)
     monkeypatch.setattr(UsageUpdater, "_refresh_account_if_stale", fake_refresh_account_if_stale)
-    monkeypatch.setattr(usage_updater_module, "get_settings", Settings)
+    monkeypatch.setattr(usage_updater_module, "USAGE_REFRESH_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(usage_updater_module, "_USAGE_REFRESH_AUTH_FAILURE_COOLDOWN_SECONDS", 0.0)
 
     def non_owned_refresh_factory(started: asyncio.Event):
         async def factory() -> usage_updater_module.AccountRefreshResult:
@@ -348,6 +346,7 @@ async def test_refresh_accounts_owned_singleflight_session_outlives_caller_cance
             [account],
             {},
             own_singleflight_sessions=True,
+            join_existing=True,
         )
     )
     await asyncio.wait_for(refresh_started.wait(), timeout=1)
@@ -357,13 +356,87 @@ async def test_refresh_accounts_owned_singleflight_session_outlives_caller_cance
         await task
     await asyncio.sleep(0)
 
-    assert not inner_session_closed.is_set()
+    assert inner_session_closed.is_set()
     allow_refresh_finish.set()
-    await asyncio.wait_for(inner_session_closed.wait(), timeout=1)
+    await asyncio.sleep(0)
+    assert session_was_open_during_refresh == [False]
     allow_non_owned_finish.set()
     await non_owned_task
     await prefixed_non_owned_task
-    assert session_was_open_during_refresh == [True]
+    assert session_was_open_during_refresh == [False]
+
+
+@pytest.mark.parametrize(
+    ("join_existing", "expected_calls"),
+    [(True, 1), (False, 2)],
+)
+@pytest.mark.asyncio
+async def test_refresh_accounts_owned_session_join_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    join_existing: bool,
+    expected_calls: int,
+) -> None:
+    account = _make_account("acc_owned_join_policy", "workspace_owned_join_policy")
+    stored_account = _make_account("acc_owned_join_policy", "workspace_owned_join_policy")
+    stored_account.status = AccountStatus.PAUSED
+    started = asyncio.Event()
+    release = asyncio.Event()
+    refresh_calls = 0
+
+    class AccountsRepo:
+        async def get_by_id(self, account_id: str):
+            return account if account_id == account.id else None
+
+        async def get_by_id_fresh(self, account_id: str):
+            return stored_account if account_id == account.id else None
+
+    async def fake_owned_refresh(
+        self: UsageUpdater,
+        account_id: str,
+        *,
+        interval_seconds: int,
+    ) -> usage_updater_module.AccountRefreshResult:
+        nonlocal refresh_calls
+        assert self is not None
+        assert account_id == account.id
+        assert interval_seconds == 0
+        refresh_calls += 1
+        started.set()
+        await release.wait()
+        return usage_updater_module.AccountRefreshResult(usage_written=False)
+
+    monkeypatch.setattr(usage_updater_module, "USAGE_REFRESH_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(usage_updater_module, "_USAGE_REFRESH_AUTH_FAILURE_COOLDOWN_SECONDS", 0.0)
+    monkeypatch.setattr(UsageUpdater, "_refresh_account_if_stale_with_owned_session", fake_owned_refresh)
+
+    updater = UsageUpdater(
+        StubUsageRepository(),
+        cast(usage_updater_module.AccountsRepositoryPort, AccountsRepo()),
+    )
+    first = asyncio.create_task(
+        updater.refresh_accounts(
+            [account],
+            {},
+            own_singleflight_sessions=True,
+            join_existing=join_existing,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=1)
+    second = asyncio.create_task(
+        updater.refresh_accounts(
+            [account],
+            {},
+            own_singleflight_sessions=True,
+            join_existing=join_existing,
+        )
+    )
+
+    release.set()
+    await asyncio.gather(first, second)
+
+    assert refresh_calls == expected_calls
+    if join_existing:
+        assert account.status == AccountStatus.PAUSED
 
 
 @pytest.mark.asyncio
@@ -373,12 +446,6 @@ async def test_owned_singleflight_reload_skips_account_that_became_ineligible(
     account = _make_account("acc_owned_session_paused", "workspace_owned_paused")
     account.status = AccountStatus.PAUSED
     refresh_called = False
-
-    @dataclass(frozen=True, slots=True)
-    class Settings:
-        usage_refresh_enabled: bool = True
-        usage_refresh_interval_seconds: int = 0
-        usage_refresh_auth_failure_cooldown_seconds: int = 0
 
     class OuterUsageRepository:
         async def latest_entry_for_account(self, account_id: str, *, window: str | None = None):
@@ -410,23 +477,17 @@ async def test_owned_singleflight_reload_skips_account_that_became_ineligible(
             return []
 
     class InnerUsageRepository(OuterUsageRepository):
-        def __init__(self, session) -> None:
-            self.session = session
+        pass
 
     class InnerAdditionalUsageRepository:
-        def __init__(self, session) -> None:
-            self.session = session
+        pass
 
     class InnerAccountsRepository:
-        def __init__(self, session) -> None:
-            self.session = session
-
         async def get_by_id(self, account_id: str):
             return account if account_id == account.id else None
 
-    @asynccontextmanager
-    async def background_session():
-        yield object()
+        async def get_by_id_fresh(self, account_id: str):
+            return account if account_id == account.id else None
 
     async def fail_if_refreshed(
         self,
@@ -439,12 +500,12 @@ async def test_owned_singleflight_reload_skips_account_that_became_ineligible(
         refresh_called = True
         return usage_updater_module.AccountRefreshResult(usage_written=True)
 
-    monkeypatch.setattr(usage_updater_module, "get_background_session", background_session)
-    monkeypatch.setattr(usage_updater_module, "SessionAccountsRepository", InnerAccountsRepository)
-    monkeypatch.setattr(usage_updater_module, "SessionUsageRepository", InnerUsageRepository)
-    monkeypatch.setattr(usage_updater_module, "AdditionalUsageRepository", InnerAdditionalUsageRepository)
+    monkeypatch.setattr(usage_updater_module, "BackgroundAccountsRepository", InnerAccountsRepository)
+    monkeypatch.setattr(usage_updater_module, "BackgroundUsageRepository", InnerUsageRepository)
+    monkeypatch.setattr(usage_updater_module, "BackgroundAdditionalUsageRepository", InnerAdditionalUsageRepository)
     monkeypatch.setattr(UsageUpdater, "_refresh_account_if_stale", fail_if_refreshed)
-    monkeypatch.setattr(usage_updater_module, "get_settings", Settings)
+    monkeypatch.setattr(usage_updater_module, "USAGE_REFRESH_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(usage_updater_module, "_USAGE_REFRESH_AUTH_FAILURE_COOLDOWN_SECONDS", 0.0)
 
     initial_snapshot = _make_account("acc_owned_session_paused", "workspace_owned_paused")
 
@@ -951,7 +1012,7 @@ async def test_force_refresh_usage_recovers_rate_limited_monthly_only_account() 
 
 
 @pytest.mark.asyncio
-async def test_force_refresh_usage_recovers_rate_limited_account_with_secondary_only_quota() -> None:
+async def test_force_refresh_usage_keeps_rate_limited_account_without_primary_or_monthly_quota() -> None:
     accounts_repo = StubAccountsRepository()
     updater = UsageUpdater(StubUsageRepository(), accounts_repo)
     account = _make_account("acc_force_secondary_only", "workspace_force_secondary_only")
@@ -969,9 +1030,9 @@ async def test_force_refresh_usage_recovers_rate_limited_account_with_secondary_
         monthly=None,
     )
 
-    assert len(accounts_repo.status_updates) == 1
-    assert account.status == AccountStatus.ACTIVE
-    assert account.reset_at is None
+    assert accounts_repo.status_updates == []
+    assert account.status == AccountStatus.RATE_LIMITED
+    assert account.reset_at == 12345
 
 
 @pytest.mark.asyncio
@@ -1089,10 +1150,6 @@ async def test_recover_restores_rate_limited_account_after_persisted_cooldown_el
 
 @pytest.mark.asyncio
 async def test_usage_refresh_keeps_rate_limited_retry_after_cooldown(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -1137,10 +1194,7 @@ async def test_usage_refresh_keeps_rate_limited_retry_after_cooldown(monkeypatch
 
 @pytest.mark.asyncio
 async def test_force_refresh_bypasses_fresh_usage_cache(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
 
-    get_settings.cache_clear()
     usage_repo = StubUsageRepository()
     updater = UsageUpdater(usage_repo)
     account = _make_account("acc_force_probe", "workspace_force_probe")
@@ -1160,17 +1214,14 @@ async def test_force_refresh_bypasses_fresh_usage_cache(monkeypatch: pytest.Monk
         account,
         usage_account_id=account.chatgpt_account_id,
         access_token_override=None,
+        reset_credit_redemption=None,
     )
     sync_account.assert_awaited_once_with(account)
-    get_settings.cache_clear()
 
 
 @pytest.mark.asyncio
 async def test_force_refresh_does_not_join_stale_refresh_singleflight(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
 
-    get_settings.cache_clear()
     usage_repo = StubUsageRepository()
     updater = UsageUpdater(usage_repo)
     account = _make_account("acc_force_probe_singleflight", "workspace_force_probe_singleflight")
@@ -1214,21 +1265,17 @@ async def test_force_refresh_does_not_join_stale_refresh_singleflight(monkeypatc
         account,
         usage_account_id=account.chatgpt_account_id,
         access_token_override=None,
+        reset_credit_redemption=None,
     )
     assert sync_account.await_count == 2
     sync_account.assert_awaited_with(account)
-
-    get_settings.cache_clear()
 
 
 @pytest.mark.asyncio
 async def test_force_refresh_preserves_cancellation_while_waiting_on_stale_refresh(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
 
-    get_settings.cache_clear()
     usage_repo = StubUsageRepository()
     updater = UsageUpdater(usage_repo)
     account = _make_account("acc_force_probe_cancel", "workspace_force_probe_cancel")
@@ -1265,16 +1312,11 @@ async def test_force_refresh_preserves_cancellation_while_waiting_on_stale_refre
     release_stale.set()
     assert await stale_task is False
     force_refresh_account.assert_not_awaited()
-    get_settings.cache_clear()
 
 
 @pytest.mark.asyncio
 async def test_force_refresh_bypasses_auth_failure_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_AUTH_FAILURE_COOLDOWN_SECONDS", "300")
-    from app.core.config.settings import get_settings
 
-    get_settings.cache_clear()
     usage_repo = StubUsageRepository()
     updater = UsageUpdater(usage_repo)
     account = _make_account("acc_force_probe_cooldown", "workspace_force_probe_cooldown")
@@ -1294,63 +1336,14 @@ async def test_force_refresh_bypasses_auth_failure_cooldown(monkeypatch: pytest.
         account,
         usage_account_id=account.chatgpt_account_id,
         access_token_override=None,
+        reset_credit_redemption=None,
     )
     sync_account.assert_awaited_once_with(account)
     assert usage_updater_module._is_usage_refresh_in_cooldown(account.id) is False
-    get_settings.cache_clear()
-
-
-@pytest.mark.asyncio
-async def test_force_refresh_respects_usage_refresh_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "false")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
-    updater = UsageUpdater(StubUsageRepository())
-    account = _make_account("acc_force_probe_disabled", "workspace_force_probe_disabled")
-    refresh_account = AsyncMock()
-    monkeypatch.setattr(updater, "_refresh_account", refresh_account)
-
-    refreshed = await updater.force_refresh(account)
-
-    assert refreshed is False
-    refresh_account.assert_not_awaited()
-    get_settings.cache_clear()
-
-
-@pytest.mark.asyncio
-async def test_force_refresh_can_ignore_usage_refresh_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "false")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
-    updater = UsageUpdater(StubUsageRepository())
-    account = _make_account("acc_force_probe_disabled_override", "workspace_force_probe_disabled_override")
-    refresh_account = AsyncMock(
-        return_value=usage_updater_module.AccountRefreshResult(usage_written=True),
-    )
-    sync_account = AsyncMock()
-    monkeypatch.setattr(updater, "_refresh_account", refresh_account)
-    monkeypatch.setattr(updater, "_sync_account_from_repo", sync_account)
-
-    refreshed = await updater.force_refresh(account, ignore_refresh_disabled=True)
-
-    assert refreshed is True
-    refresh_account.assert_awaited_once_with(
-        account,
-        usage_account_id=account.chatgpt_account_id,
-        access_token_override=None,
-    )
-    sync_account.assert_awaited_once_with(account)
-    get_settings.cache_clear()
 
 
 @pytest.mark.asyncio
 async def test_usage_updater_includes_chatgpt_account_id_even_when_shared(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     calls: list[dict[str, Any]] = []
 
@@ -1390,10 +1383,6 @@ async def test_usage_updater_includes_chatgpt_account_id_even_when_shared(monkey
 
 @pytest.mark.asyncio
 async def test_force_refresh_uses_access_token_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     calls: list[dict[str, Any]] = []
 
@@ -1407,19 +1396,14 @@ async def test_force_refresh_uses_access_token_override(monkeypatch: pytest.Monk
     updater = UsageUpdater(usage_repo, accounts_repo=None)
     account = _make_account("acc_override", "workspace_override")
 
-    refreshed = await updater.force_refresh(account, ignore_refresh_disabled=True, access_token_override="caller-token")
+    refreshed = await updater.force_refresh(account, access_token_override="caller-token")
 
     assert refreshed is False
     assert calls == [{"access_token": "caller-token", "account_id": "workspace_override"}]
-    get_settings.cache_clear()
 
 
 @pytest.mark.asyncio
 async def test_usage_refresh_recovers_quota_exceeded_account_when_usage_is_available(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -1469,10 +1453,6 @@ async def test_usage_refresh_recovers_quota_exceeded_account_when_usage_is_avail
 
 @pytest.mark.asyncio
 async def test_usage_refresh_keeps_recent_quota_exceeded_cooldown(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -1515,11 +1495,7 @@ async def test_usage_refresh_keeps_recent_quota_exceeded_cooldown(monkeypatch) -
 
 @pytest.mark.asyncio
 async def test_usage_refresh_bypasses_freshness_after_quota_cooldown(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_INTERVAL_SECONDS", "3600")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
+    monkeypatch.setattr(usage_updater_module, "USAGE_REFRESH_INTERVAL_SECONDS", 3600)
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -1570,11 +1546,7 @@ async def test_usage_refresh_bypasses_freshness_after_quota_cooldown(monkeypatch
 
 @pytest.mark.asyncio
 async def test_usage_refresh_preserves_freshness_after_failed_quota_recovery_probe(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_INTERVAL_SECONDS", "3600")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
+    monkeypatch.setattr(usage_updater_module, "USAGE_REFRESH_INTERVAL_SECONDS", 3600)
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -1609,10 +1581,6 @@ async def test_usage_refresh_preserves_freshness_after_failed_quota_recovery_pro
 
 @pytest.mark.asyncio
 async def test_usage_refresh_does_not_overwrite_newer_status_change(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -1660,10 +1628,6 @@ async def test_usage_refresh_does_not_overwrite_newer_status_change(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_usage_refresh_syncs_blocked_at_after_compare_failure(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -1711,10 +1675,6 @@ async def test_usage_refresh_syncs_blocked_at_after_compare_failure(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_usage_refresh_does_not_recover_when_secondary_quota_is_missing(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -1756,10 +1716,6 @@ async def test_usage_refresh_does_not_recover_when_secondary_quota_is_missing(mo
 
 @pytest.mark.asyncio
 async def test_usage_refresh_does_not_recover_when_secondary_quota_is_still_exhausted(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -1801,10 +1757,6 @@ async def test_usage_refresh_does_not_recover_when_secondary_quota_is_still_exha
 
 @pytest.mark.asyncio
 async def test_usage_refresh_demotes_quota_exceeded_to_rate_limited_when_primary_is_exhausted(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -1852,10 +1804,6 @@ async def test_usage_refresh_demotes_quota_exceeded_to_rate_limited_when_primary
 
 @pytest.mark.asyncio
 async def test_usage_refresh_recovers_quota_exceeded_free_weekly_account(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -1889,10 +1837,6 @@ async def test_usage_refresh_recovers_quota_exceeded_free_weekly_account(monkeyp
 
 @pytest.mark.asyncio
 async def test_usage_refresh_stores_free_monthly_window_without_secondary_remap(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -1932,10 +1876,7 @@ async def test_usage_refresh_stores_free_monthly_window_without_secondary_remap(
 
 @pytest.mark.asyncio
 async def test_usage_refresh_uses_fresh_monthly_row_for_quota_freshness(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
 
-    get_settings.cache_clear()
     fetch_usage_mock = AsyncMock()
     monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch_usage_mock)
 
@@ -1963,10 +1904,6 @@ async def test_usage_refresh_uses_fresh_monthly_row_for_quota_freshness(monkeypa
 
 @pytest.mark.asyncio
 async def test_usage_refresh_skips_mismatched_workspace_payload(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -2010,10 +1947,6 @@ async def test_usage_refresh_skips_mismatched_workspace_payload(monkeypatch) -> 
 
 @pytest.mark.asyncio
 async def test_usage_refresh_skips_taken_workspace_slot_payload(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -2062,10 +1995,6 @@ async def test_usage_refresh_skips_taken_workspace_slot_payload(monkeypatch) -> 
 
 @pytest.mark.asyncio
 async def test_usage_refresh_skips_unknown_workspace_plan_mismatch(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -2102,10 +2031,6 @@ async def test_usage_refresh_skips_unknown_workspace_plan_mismatch(monkeypatch) 
 async def test_usage_refresh_skips_workspace_account_when_payload_omits_workspace_and_plan_conflicts(
     monkeypatch,
 ) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -2145,10 +2070,6 @@ async def test_usage_refresh_skips_workspace_account_when_payload_omits_workspac
 async def test_usage_refresh_skips_workspace_account_when_payload_omits_workspace_and_paid_plan_differs(
     monkeypatch,
 ) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -2188,10 +2109,6 @@ async def test_usage_refresh_skips_workspace_account_when_payload_omits_workspac
 async def test_usage_refresh_applies_paid_plan_upgrade_without_workspace(monkeypatch) -> None:
     """Regression for #1086: a Plus -> Pro upgrade on a workspace-less account
     must be persisted instead of being skipped as an identity mismatch."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -2227,10 +2144,6 @@ async def test_usage_refresh_applies_paid_plan_upgrade_without_workspace(monkeyp
 
 @pytest.mark.asyncio
 async def test_usage_refresh_hydrates_unknown_plan_without_workspace(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -2270,10 +2183,6 @@ async def test_usage_refresh_skips_unknown_plan_degrade_without_workspace(
     monkeypatch,
     payload_plan_type: str,
 ) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -2351,10 +2260,6 @@ async def test_usage_refresh_confirms_free_downgrade_without_workspace_on_second
     """Regression for #1456: an expired paid subscription on a workspace-less
     account must converge to ``free`` once a second consecutive refresh agrees,
     instead of being discarded forever as an identity mismatch."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     monkeypatch.setattr(
         "app.modules.usage.updater.fetch_usage",
@@ -2387,10 +2292,6 @@ async def test_usage_refresh_confirms_free_downgrade_without_workspace_on_second
 async def test_usage_refresh_paid_payload_clears_pending_free_downgrade(monkeypatch) -> None:
     """A transient ``free`` blip must not accumulate toward a downgrade once the
     account reports a recognized paid plan again."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     fetch = _free_downgrade_payload_factory(["free", "plus", "free"])
     monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch)
@@ -2425,10 +2326,6 @@ async def test_usage_refresh_paid_payload_clears_pending_free_downgrade(monkeypa
 async def test_usage_refresh_never_confirms_unrecognized_plan_without_workspace(monkeypatch) -> None:
     """Confirmation applies to ``free`` only: an unrecognized plan value stays
     rejected no matter how many times it repeats."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     monkeypatch.setattr(
         "app.modules.usage.updater.fetch_usage",
@@ -2455,10 +2352,6 @@ async def test_usage_refresh_never_confirms_unrecognized_plan_without_workspace(
 async def test_usage_refresh_free_downgrade_confirmation_is_per_account(monkeypatch) -> None:
     """One ``free`` observation on two different accounts must not combine into
     a confirmation for either of them."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     monkeypatch.setattr(
         "app.modules.usage.updater.fetch_usage",
@@ -2516,10 +2409,6 @@ async def test_free_downgrade_reset_only_clears_the_reporting_account(monkeypatc
     Two accounts each hold a pending observation; only the one that reports a
     recognized paid plan may be reset, so the other still confirms on its own
     next ``free`` observation."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     plans_by_account: dict[str, list[str]] = {
         "acc_reset_self": ["free", "plus"],
@@ -2580,10 +2469,6 @@ async def test_free_downgrade_reset_only_clears_the_reporting_account(monkeypatc
 async def test_force_refresh_confirms_free_downgrade_on_second_probe(monkeypatch) -> None:
     """Force probe shares the confirmation path: two probes reporting ``free``
     persist the downgrade without reauthentication."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     monkeypatch.setattr(
         "app.modules.usage.updater.fetch_usage",
@@ -2613,10 +2498,6 @@ async def test_force_refresh_confirms_free_downgrade_with_access_token_override(
     """The Codex usage-identity path refreshes with an explicit access token
     override. Confirmation must apply there too, otherwise that caller can never
     converge an expired account."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     monkeypatch.setattr(
         "app.modules.usage.updater.fetch_usage",
@@ -2644,10 +2525,6 @@ async def test_free_downgrade_confirms_across_an_intervening_degraded_payload(mo
     account is still paid, so it must not discard a pending downgrade. Otherwise a
     flapping upstream could block a real expiry from ever converging. Only a
     recognized paid plan resets the pending state."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     monkeypatch.setattr(
         "app.modules.usage.updater.fetch_usage",
@@ -2683,10 +2560,6 @@ async def test_free_downgrade_confirmation_normalizes_plan_casing_and_whitespace
 ) -> None:
     """Upstream casing/whitespace must not change the outcome: each variant needs
     the same two observations, and none of them may confirm on the first."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     monkeypatch.setattr(
         "app.modules.usage.updater.fetch_usage",
@@ -2714,10 +2587,6 @@ async def test_usage_refresh_never_confirms_free_downgrade_for_workspace_bound_a
     must not be demoted to free by a payload that never names its workspace,
     however many times that payload repeats: the payload cannot establish that it
     describes this account's slot."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     monkeypatch.setattr(
         "app.modules.usage.updater.fetch_usage",
@@ -2745,10 +2614,6 @@ async def test_usage_refresh_never_confirms_free_downgrade_for_workspace_bound_a
 async def test_usage_refresh_never_confirms_conflicting_workspace_identity(monkeypatch) -> None:
     """A payload reporting another workspace's slot stays rejected regardless of
     repetition; confirmation must not weaken the workspace-conflict guard."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         del access_token, account_id
@@ -2817,10 +2682,6 @@ async def test_free_downgrade_evidence_is_shared_across_replicas(monkeypatch) ->
     pending count lived in process memory, each replica stalled at one
     observation and a genuinely expired account never downgraded.
     """
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     monkeypatch.setattr(
         "app.modules.usage.updater.fetch_usage",
@@ -2857,10 +2718,6 @@ async def test_paid_payload_on_another_replica_clears_pending_downgrade(monkeypa
     state, replica A could confirm a downgrade even though replica B had already
     observed the account reporting a paid plan in between.
     """
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     usage_repo = StubUsageRepository(return_rows=True)
     accounts_repo = StubAccountsRepository()
@@ -2908,10 +2765,6 @@ async def test_token_rotation_between_observations_still_confirms_downgrade(monk
     #1456 downgrade would be postponed indefinitely. Rotation extends the same
     credential lineage; the second observation must confirm.
     """
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     monkeypatch.setattr(
         "app.modules.usage.updater.fetch_usage",
@@ -2954,10 +2807,6 @@ async def test_rebound_seat_identity_restarts_free_downgrade_confirmation(monkey
     `tests/integration/test_accounts_api_probe.py`), and account deletion drops
     the row through `ondelete="CASCADE"`.
     """
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     monkeypatch.setattr(
         "app.modules.usage.updater.fetch_usage",
@@ -3040,6 +2889,7 @@ class StubAccountsRepository:
         expected_reset_at: int | None = None,
         expected_blocked_at: int | None = None,
         expected_refresh_token_encrypted: bytes | None = None,
+        expected_usage_snapshot: tuple[datetime, tuple[int, ...]] | None = None,
     ) -> bool:
         account = self.accounts_by_id.get(account_id)
         if (
@@ -3113,43 +2963,92 @@ class StubAccountsRepository:
         return (email, chatgpt_account_id, workspace_id) in self.taken_workspace_slots
 
 
+@pytest.mark.parametrize(
+    ("status_code", "error_payload", "expected_message"),
+    [
+        (402, {"message": "Payment Required"}, "Payment Required"),
+        (404, {}, "Usage fetch failed (404)"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_usage_updater_deactivates_on_account_invalid_4xx(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.clients.usage import UsageFetchError
-    from app.core.config.settings import get_settings
+async def test_usage_updater_keeps_account_active_on_bare_402_or_404(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    status_code: int,
+    error_payload: dict[str, Any],
+    expected_message: str,
+) -> None:
 
-    get_settings.cache_clear()
+    fetch_calls = 0
 
-    async def stub_fetch_usage_402(**_: Any) -> UsagePayload:
-        raise UsageFetchError(402, "Payment Required")
+    async def stub_fetch_usage(**_: Any) -> UsagePayload:
+        nonlocal fetch_calls
+        fetch_calls += 1
+        return usage_client_module._usage_payload_or_raise(error_payload, status_code)
 
-    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", stub_fetch_usage_402)
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", stub_fetch_usage)
+    routing_unavailable_calls: list[str] = []
+    monkeypatch.setattr(
+        usage_updater_module,
+        "mark_account_routing_unavailable",
+        routing_unavailable_calls.append,
+    )
 
     usage_repo = StubUsageRepository()
     accounts_repo = StubAccountsRepository()
     updater = UsageUpdater(usage_repo, accounts_repo=accounts_repo)
 
-    acc = _make_account("acc_402", "workspace_402", email="payment@example.com")
+    acc = _make_account(
+        f"acc_{status_code}",
+        f"workspace_{status_code}",
+        email=f"status-{status_code}@example.com",
+    )
     accounts_repo.accounts_by_id[acc.id] = acc
 
-    await updater.refresh_accounts([acc], latest_usage={})
+    with caplog.at_level(logging.WARNING, logger="app.core.clients.usage"):
+        refresh_results = [
+            await updater.refresh_accounts([acc], latest_usage={}),
+            await updater.refresh_accounts([acc], latest_usage={}),
+        ]
 
-    assert len(accounts_repo.status_updates) == 1
-    update = accounts_repo.status_updates[0]
-    assert update["account_id"] == "acc_402"
-    assert update["status"] == AccountStatus.DEACTIVATED
-    assert "402" in update["deactivation_reason"]
-    assert "Payment Required" in update["deactivation_reason"]
+    assert refresh_results == [False, False]
+    assert fetch_calls == 2
+    assert acc.status == AccountStatus.ACTIVE
+    assert accounts_repo.status_updates == []
+    assert routing_unavailable_calls == []
+    assert expected_message in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_usage_updater_deactivated_workspace_excludes_only_its_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def stub_fetch_usage(**_: Any) -> UsagePayload:
+        return usage_client_module._usage_payload_or_raise(
+            {"error": {"code": "deactivated_workspace", "message": "Workspace has been deactivated"}},
+            402,
+        )
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", stub_fetch_usage)
+    routing_unavailable_calls: list[str] = []
+    monkeypatch.setattr(usage_updater_module, "mark_account_routing_unavailable", routing_unavailable_calls.append)
+    unavailable = _make_account("workspace_a", "workspace_a", email="shared@example.test")
+    healthy = _make_account("workspace_b", "workspace_b", email="shared@example.test")
+    unavailable.chatgpt_user_id = healthy.chatgpt_user_id = "shared_user"
+    accounts_repo = StubAccountsRepository()
+    accounts_repo.accounts_by_id.update({unavailable.id: unavailable, healthy.id: healthy})
+    updater = UsageUpdater(StubUsageRepository(), accounts_repo=accounts_repo)
+
+    assert await updater.refresh_accounts([unavailable], latest_usage={}) is False
+    assert unavailable.status == AccountStatus.DEACTIVATED
+    assert unavailable.deactivation_reason == "Usage API error: HTTP 402 - Workspace has been deactivated"
+    assert healthy.status == AccountStatus.ACTIVE
+    assert healthy.deactivation_reason is None
+    assert routing_unavailable_calls == [unavailable.id]
+    assert [update["account_id"] for update in accounts_repo.status_updates] == [unavailable.id]
 
 
 @pytest.mark.asyncio
 async def test_usage_updater_does_not_deactivate_on_403(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
     from app.core.clients.usage import UsageFetchError
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage_403(**_: Any) -> UsagePayload:
         raise UsageFetchError(403, "Forbidden")
@@ -3170,11 +3069,7 @@ async def test_usage_updater_does_not_deactivate_on_403(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_usage_updater_does_not_deactivate_on_transient_4xx(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
     from app.core.clients.usage import UsageFetchError
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage_429(**_: Any) -> UsagePayload:
         raise UsageFetchError(429, "Too Many Requests")
@@ -3195,11 +3090,7 @@ async def test_usage_updater_does_not_deactivate_on_transient_4xx(monkeypatch) -
 
 @pytest.mark.asyncio
 async def test_usage_updater_does_not_deactivate_on_401(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
     from app.core.clients.usage import UsageFetchError
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage_401(**_: Any) -> UsagePayload:
         raise UsageFetchError(401, "Unauthorized")
@@ -3240,11 +3131,7 @@ async def test_usage_updater_marks_session_failures_as_reauth_required(
     message: str,
     message_hint: str,
 ) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
     from app.core.clients.usage import UsageFetchError
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage_401_session_failure(**_: Any) -> UsagePayload:
         raise UsageFetchError(401, message, code=error_code)
@@ -3263,7 +3150,7 @@ async def test_usage_updater_marks_session_failures_as_reauth_required(
     assert len(accounts_repo.status_updates) == 1
     update = accounts_repo.status_updates[0]
     assert update["account_id"] == f"acc_401_{error_code}"
-    assert update["status"] == AccountStatus.REAUTH_REQUIRED
+    assert update["status"] == account_status_for_permanent_failure(error_code)
     assert "401" in update["deactivation_reason"]
     assert message_hint in update["deactivation_reason"]
     assert acc.status == AccountStatus.REAUTH_REQUIRED
@@ -3271,11 +3158,7 @@ async def test_usage_updater_marks_session_failures_as_reauth_required(
 
 @pytest.mark.asyncio
 async def test_usage_updater_deactivates_on_401_account_deactivated_code(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
     from app.core.clients.usage import UsageFetchError
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage_401_deactivated(**_: Any) -> UsagePayload:
         raise UsageFetchError(
@@ -3304,11 +3187,7 @@ async def test_usage_updater_deactivates_on_401_account_deactivated_code(monkeyp
 
 @pytest.mark.asyncio
 async def test_usage_updater_deactivates_on_401_deactivated_message_without_code(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
     from app.core.clients.usage import UsageFetchError
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage_401_deactivated_message(**_: Any) -> UsagePayload:
         raise UsageFetchError(
@@ -3317,6 +3196,12 @@ async def test_usage_updater_deactivates_on_401_deactivated_message_without_code
         )
 
     monkeypatch.setattr("app.modules.usage.updater.fetch_usage", stub_fetch_usage_401_deactivated_message)
+    routing_unavailable_calls: list[str] = []
+    monkeypatch.setattr(
+        usage_updater_module,
+        "mark_account_routing_unavailable",
+        routing_unavailable_calls.append,
+    )
 
     usage_repo = StubUsageRepository()
     accounts_repo = StubAccountsRepository()
@@ -3329,16 +3214,97 @@ async def test_usage_updater_deactivates_on_401_deactivated_message_without_code
 
     assert len(accounts_repo.status_updates) == 1
     assert accounts_repo.status_updates[0]["status"] == AccountStatus.DEACTIVATED
+    assert routing_unavailable_calls == [acc.id]
+
+
+@pytest.mark.asyncio
+async def test_usage_updater_retry_keeps_account_active_on_bare_404(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from app.core.clients.usage import UsageFetchError
+
+    fetch_calls = 0
+
+    async def stub_fetch_usage(**_: Any) -> UsagePayload:
+        nonlocal fetch_calls
+        fetch_calls += 1
+        if fetch_calls == 1:
+            raise UsageFetchError(401, "Unauthorized")
+        return usage_client_module._usage_payload_or_raise({}, 404)
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", stub_fetch_usage)
+    routing_unavailable_calls: list[str] = []
+    monkeypatch.setattr(
+        usage_updater_module,
+        "mark_account_routing_unavailable",
+        routing_unavailable_calls.append,
+    )
+
+    usage_repo = StubUsageRepository()
+    accounts_repo = StubAccountsRepository()
+    updater = UsageUpdater(usage_repo, accounts_repo=accounts_repo)
+    assert updater._auth_manager is not None
+
+    acc = _make_account("acc_retry_404", "workspace_retry_404", email="retry-404@example.com")
+    accounts_repo.accounts_by_id[acc.id] = acc
+    ensure_fresh = AsyncMock(return_value=acc)
+    monkeypatch.setattr(updater._auth_manager, "ensure_fresh", ensure_fresh)
+
+    with caplog.at_level(logging.WARNING, logger="app.core.clients.usage"):
+        refreshed = await updater.refresh_accounts([acc], latest_usage={})
+
+    assert refreshed is False
+    assert fetch_calls == 2
+    ensure_fresh.assert_awaited_once_with(acc, force=True)
+    assert acc.status == AccountStatus.ACTIVE
+    assert accounts_repo.status_updates == []
+    assert routing_unavailable_calls == []
+    assert "Usage fetch failed (404)" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("http_retries", [False, True])
+async def test_successful_401_retry_records_its_own_fetch_start(monkeypatch, http_retries) -> None:
+    from app.core.clients.usage import UsageFetchError
+
+    initial_start = datetime(2026, 11, 30, 12)
+    retry_start = initial_start + timedelta(seconds=2)
+    request_started_at = retry_start + timedelta(seconds=1) if http_retries else None
+    now = initial_start
+    account = _make_account("acc_retry_timestamp", "workspace_retry_timestamp")
+    usage_repo = StubUsageRepository(return_rows=True)
+    updater = UsageUpdater(usage_repo, accounts_repo=StubAccountsRepository())
+    assert updater._auth_manager is not None
+    first = True
+
+    async def fetch(**_kwargs):
+        nonlocal first
+        if first:
+            first = False
+            raise UsageFetchError(401, "Unauthorized")
+        return usage_client_module._usage_payload_or_raise(
+            {"rate_limit": {"primary_window": {"used_percent": 1}}}, 200, request_started_at=request_started_at
+        )
+
+    async def refresh_token(*_args, **_kwargs):
+        nonlocal now
+        now = retry_start
+        return account
+
+    persist = AsyncMock(wraps=usage_repo.add_account_snapshot)
+    monkeypatch.setattr(usage_repo, "add_account_snapshot", persist)
+    monkeypatch.setattr(updater._auth_manager, "ensure_fresh", refresh_token)
+    monkeypatch.setattr(usage_updater_module, "utcnow", lambda: now)
+    monkeypatch.setattr(usage_updater_module, "fetch_usage", fetch)
+    assert await updater.force_refresh(account)
+    assert persist.await_args is not None
+    assert persist.await_args.kwargs["recorded_at"] == (request_started_at or retry_start)
 
 
 @pytest.mark.asyncio
 async def test_usage_updater_cools_down_repeated_403_failures(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_AUTH_FAILURE_COOLDOWN_SECONDS", "300")
     from app.core.clients.usage import UsageFetchError
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     fetch_calls = 0
 
@@ -3365,12 +3331,7 @@ async def test_usage_updater_cools_down_repeated_403_failures(monkeypatch) -> No
 
 @pytest.mark.asyncio
 async def test_usage_updater_subset_refresh_does_not_clear_other_account_cooldowns(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_AUTH_FAILURE_COOLDOWN_SECONDS", "300")
     from app.core.clients.usage import UsageFetchError
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     fetch_calls = 0
 
@@ -3400,11 +3361,7 @@ async def test_usage_updater_subset_refresh_does_not_clear_other_account_cooldow
 
 
 def test_mark_usage_refresh_auth_cooldown_ignores_non_auth_status(monkeypatch) -> None:
-    monkeypatch.setattr(
-        usage_updater_module,
-        "get_settings",
-        lambda: type("Settings", (), {"usage_refresh_auth_failure_cooldown_seconds": 300.0})(),
-    )
+    monkeypatch.setattr(usage_updater_module, "_USAGE_REFRESH_AUTH_FAILURE_COOLDOWN_SECONDS", 300.0)
 
     usage_updater_module._mark_usage_refresh_auth_cooldown("acc_non_auth", 500)
 
@@ -3413,11 +3370,7 @@ def test_mark_usage_refresh_auth_cooldown_ignores_non_auth_status(monkeypatch) -
 
 @pytest.mark.asyncio
 async def test_usage_updater_does_not_deactivate_on_5xx(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
     from app.core.clients.usage import UsageFetchError
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage_500(**_: Any) -> UsagePayload:
         raise UsageFetchError(500, "Internal Server Error")
@@ -3438,10 +3391,6 @@ async def test_usage_updater_does_not_deactivate_on_5xx(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_usage_updater_persists_primary_and_secondary_usage(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         assert access_token
@@ -3501,10 +3450,6 @@ async def test_usage_updater_persists_primary_and_secondary_usage(monkeypatch) -
 
 @pytest.mark.asyncio
 async def test_forced_usage_refresh_syncs_free_to_plus_upgrade_without_workspace(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
         return UsagePayload.model_validate({"plan_type": "plus"})
@@ -3518,7 +3463,7 @@ async def test_forced_usage_refresh_syncs_free_to_plus_upgrade_without_workspace
     accounts_repo.accounts_by_id[acc.id] = acc
     acc.plan_type = "free"
 
-    usage_written = await updater.force_refresh(acc, ignore_refresh_disabled=True)
+    usage_written = await updater.force_refresh(acc)
 
     assert usage_written is False
     assert acc.plan_type == "plus"
@@ -3528,10 +3473,6 @@ async def test_forced_usage_refresh_syncs_free_to_plus_upgrade_without_workspace
 
 @pytest.mark.asyncio
 async def test_usage_updater_computes_reset_at_from_reset_after_seconds(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     monkeypatch.setattr("app.modules.usage.updater._now_epoch", lambda: 1000)
 
@@ -3564,10 +3505,6 @@ async def test_usage_updater_computes_reset_at_from_reset_after_seconds(monkeypa
 
 @pytest.mark.asyncio
 async def test_usage_updater_refresh_accounts_returns_false_when_rate_limit_missing(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
         return UsagePayload.model_validate({})
@@ -3586,11 +3523,7 @@ async def test_usage_updater_refresh_accounts_returns_false_when_rate_limit_miss
 
 @pytest.mark.asyncio
 async def test_usage_updater_refresh_accounts_returns_false_on_401_retry_failure(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
     from app.core.clients.usage import UsageFetchError
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage_401(**_: Any) -> UsagePayload:
         raise UsageFetchError(401, "Unauthorized")
@@ -3628,10 +3561,6 @@ async def test_usage_updater_refresh_accounts_returns_true_when_any_window_writt
     primary_used: float | None,
     secondary_used: float | None,
 ) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, access_token: str, account_id: str | None, **_: Any) -> UsagePayload:
         assert access_token
@@ -3665,10 +3594,6 @@ async def test_usage_updater_refresh_accounts_returns_true_when_any_window_writt
 
 @pytest.mark.asyncio
 async def test_usage_updater_refresh_accounts_returns_true_when_partial_write(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(*, account_id: str | None, **_: Any) -> UsagePayload:
         if account_id == "workspace_skip":
@@ -3700,10 +3625,6 @@ async def test_usage_updater_refresh_accounts_returns_true_when_partial_write(mo
 
 @pytest.mark.asyncio
 async def test_usage_updater_singleflights_concurrent_refreshes(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     fetch_calls = 0
     fetch_started = asyncio.Event()
@@ -3757,10 +3678,7 @@ async def test_usage_updater_singleflights_concurrent_refreshes(monkeypatch) -> 
 @pytest.mark.asyncio
 async def test_additional_rate_limits_written_to_additional_repo(monkeypatch) -> None:
     """Additional rate limits from payload are persisted via additional_usage_repo."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
 
-    get_settings.cache_clear()
     monkeypatch.setattr("app.modules.usage.updater._now_epoch", lambda: 2000)
 
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
@@ -3829,10 +3747,6 @@ async def test_additional_rate_limits_written_to_additional_repo(monkeypatch) ->
 
 @pytest.mark.asyncio
 async def test_additional_rate_limits_normalize_known_alias_to_canonical_quota_key(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
         return UsagePayload.model_validate(
@@ -3877,10 +3791,6 @@ async def test_additional_rate_limits_normalize_known_alias_to_canonical_quota_k
 
 @pytest.mark.asyncio
 async def test_additional_rate_limits_merge_aliases_before_pruning_quota(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
         return UsagePayload.model_validate(
@@ -3930,10 +3840,6 @@ async def test_additional_rate_limits_merge_aliases_before_pruning_quota(monkeyp
 
 @pytest.mark.asyncio
 async def test_additional_rate_limits_merge_windows_across_aliases(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
         return UsagePayload.model_validate(
@@ -3990,10 +3896,6 @@ async def test_additional_rate_limits_merge_windows_across_aliases(monkeypatch) 
 @pytest.mark.asyncio
 async def test_additional_rate_limits_null_writes_nothing(monkeypatch) -> None:
     """When additional_rate_limits is null, no additional entries are written."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
         return UsagePayload.model_validate(
@@ -4022,10 +3924,6 @@ async def test_additional_rate_limits_null_writes_nothing(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_additional_rate_limits_sync_even_when_main_rate_limit_missing(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
         return UsagePayload.model_validate(
@@ -4066,10 +3964,6 @@ async def test_additional_rate_limits_sync_even_when_main_rate_limit_missing(mon
 @pytest.mark.asyncio
 async def test_additional_only_account_not_repolled_within_interval(monkeypatch) -> None:
     """R6-F1: Additional-only accounts must not cause tight re-polling."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     call_count = 0
 
@@ -4112,10 +4006,6 @@ async def test_additional_only_account_not_repolled_within_interval(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_additional_rate_limits_empty_list_writes_nothing(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
         return UsagePayload.model_validate(
@@ -4146,10 +4036,6 @@ async def test_additional_rate_limits_empty_list_writes_nothing(monkeypatch) -> 
 
 @pytest.mark.asyncio
 async def test_additional_rate_limits_none_does_not_prune_existing_rows(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
         return UsagePayload.model_validate(
@@ -4179,10 +4065,7 @@ async def test_additional_rate_limits_none_does_not_prune_existing_rows(monkeypa
 @pytest.mark.asyncio
 async def test_additional_rate_limits_multiple_limits(monkeypatch) -> None:
     """Multiple additional limits produce one entry per limit per window."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
 
-    get_settings.cache_clear()
     monkeypatch.setattr("app.modules.usage.updater._now_epoch", lambda: 5000)
 
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
@@ -4247,10 +4130,6 @@ async def test_additional_rate_limits_multiple_limits(monkeypatch) -> None:
 @pytest.mark.asyncio
 async def test_additional_rate_limits_secondary_none_only_primary(monkeypatch) -> None:
     """When secondary_window is None, only primary entry is written."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
         return UsagePayload.model_validate(
@@ -4297,10 +4176,6 @@ async def test_additional_rate_limits_secondary_none_only_primary(monkeypatch) -
 
 @pytest.mark.asyncio
 async def test_additional_rate_limits_prune_stale_limit_names(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
         return UsagePayload.model_validate(
@@ -4364,10 +4239,6 @@ async def test_additional_rate_limits_prune_stale_limit_names(monkeypatch) -> No
 
 @pytest.mark.asyncio
 async def test_additional_rate_limits_prune_stale_secondary_window(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
         return UsagePayload.model_validate(
@@ -4433,10 +4304,6 @@ async def test_additional_rate_limits_prune_stale_secondary_window(monkeypatch) 
 @pytest.mark.asyncio
 async def test_additional_rate_limits_no_credits_passed(monkeypatch) -> None:
     """Credits data is NOT passed to additional limit entries (no credits_* fields)."""
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
-
-    get_settings.cache_clear()
 
     async def stub_fetch_usage(**_: Any) -> UsagePayload:
         return UsagePayload.model_validate(
@@ -4504,11 +4371,8 @@ def test_latest_usage_is_fresh_returns_false_when_reset_at_has_passed() -> None:
 
 @pytest.mark.asyncio
 async def test_refresh_accounts_fetches_when_additional_usage_ages_despite_fresh_main_rows(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
     from app.core.utils.time import utcnow
 
-    get_settings.cache_clear()
     now = utcnow()
     now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
 
@@ -4562,11 +4426,8 @@ async def test_refresh_accounts_fetches_when_additional_usage_ages_despite_fresh
 
 @pytest.mark.asyncio
 async def test_refresh_accounts_fetches_when_no_additional_rows_were_ever_synced(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
     from app.core.utils.time import utcnow
 
-    get_settings.cache_clear()
     now = utcnow()
     now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
 
@@ -4605,11 +4466,8 @@ async def test_refresh_accounts_fetches_when_no_additional_rows_were_ever_synced
 
 @pytest.mark.asyncio
 async def test_refresh_accounts_skips_fetch_when_additional_usage_is_fresh(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
     from app.core.utils.time import utcnow
 
-    get_settings.cache_clear()
     now = utcnow()
     now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
 
@@ -4654,11 +4512,8 @@ async def test_refresh_accounts_skips_fetch_when_additional_usage_is_fresh(monke
 
 @pytest.mark.asyncio
 async def test_refresh_accounts_skips_fetch_when_newer_sibling_row_supersedes_elapsed_primary(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
     from app.core.utils.time import utcnow
 
-    get_settings.cache_clear()
     now = utcnow()
     now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
 
@@ -4703,11 +4558,8 @@ async def test_refresh_accounts_skips_fetch_when_newer_sibling_row_supersedes_el
 
 @pytest.mark.asyncio
 async def test_refresh_accounts_skips_fetch_when_only_fresh_secondary_row_exists(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
     from app.core.utils.time import utcnow
 
-    get_settings.cache_clear()
     now = utcnow()
     now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
 
@@ -4742,11 +4594,8 @@ async def test_refresh_accounts_skips_fetch_when_only_fresh_secondary_row_exists
 
 @pytest.mark.asyncio
 async def test_refresh_accounts_ignores_lingering_monthly_rows_for_paid_plans(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
     from app.core.utils.time import utcnow
 
-    get_settings.cache_clear()
     now = utcnow()
     now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
 
@@ -4793,11 +4642,8 @@ async def test_refresh_accounts_ignores_lingering_monthly_rows_for_paid_plans(mo
 
 @pytest.mark.asyncio
 async def test_refresh_accounts_still_fetches_when_elapsed_primary_has_no_newer_sibling(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
     from app.core.utils.time import utcnow
 
-    get_settings.cache_clear()
     now = utcnow()
     now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
 
@@ -4842,11 +4688,8 @@ async def test_refresh_accounts_still_fetches_when_elapsed_primary_has_no_newer_
 
 @pytest.mark.asyncio
 async def test_refresh_accounts_forces_fetch_after_rate_limit_reset_despite_fresh_usage(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
     from app.core.utils.time import utcnow
 
-    get_settings.cache_clear()
     now_epoch = 1_700_000_000
     monkeypatch.setattr("app.modules.usage.updater.time.time", lambda: now_epoch)
 
@@ -4894,12 +4737,9 @@ async def test_refresh_accounts_forces_fetch_after_rate_limit_reset_despite_fres
 
 @pytest.mark.asyncio
 async def test_refresh_accounts_does_not_repeat_post_reset_rate_limit_probe(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_INTERVAL_SECONDS", "3600")
-    from app.core.config.settings import get_settings
+    monkeypatch.setattr(usage_updater_module, "USAGE_REFRESH_INTERVAL_SECONDS", 3600)
     from app.core.utils.time import utcnow
 
-    get_settings.cache_clear()
     now = utcnow()
     now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
     monkeypatch.setattr("app.modules.usage.updater.time.time", lambda: now_epoch)
@@ -4928,11 +4768,8 @@ async def test_refresh_accounts_does_not_repeat_post_reset_rate_limit_probe(monk
 
 @pytest.mark.asyncio
 async def test_refresh_accounts_forces_fetch_after_quota_reset_despite_fresh_primary_usage(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    from app.core.config.settings import get_settings
     from app.core.utils.time import utcnow
 
-    get_settings.cache_clear()
     now_epoch = 1_700_000_000
     monkeypatch.setattr("app.modules.usage.updater.time.time", lambda: now_epoch)
 
@@ -4986,12 +4823,9 @@ async def test_refresh_accounts_forces_fetch_after_quota_reset_despite_fresh_pri
 
 @pytest.mark.asyncio
 async def test_refresh_accounts_does_not_repeat_post_reset_quota_probe(monkeypatch) -> None:
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
-    monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_INTERVAL_SECONDS", "3600")
-    from app.core.config.settings import get_settings
+    monkeypatch.setattr(usage_updater_module, "USAGE_REFRESH_INTERVAL_SECONDS", 3600)
     from app.core.utils.time import utcnow
 
-    get_settings.cache_clear()
     now = utcnow()
     now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
     monkeypatch.setattr("app.modules.usage.updater.time.time", lambda: now_epoch)
@@ -5016,3 +4850,598 @@ async def test_refresh_accounts_does_not_repeat_post_reset_quota_probe(monkeypat
 
     updater = UsageUpdater(StubUsageRepository(), accounts_repo=None)
     await updater.refresh_accounts([acc], latest_usage={acc.id: latest})
+
+
+# ---------------------------------------------------------------------------
+# UsageUpdater.request_refresh: request-triggered coalesced background refresh
+# ---------------------------------------------------------------------------
+
+
+def _install_owned_session_row(
+    monkeypatch: pytest.MonkeyPatch,
+    stored_account: Account | None,
+    *,
+    lookups: list[str],
+) -> None:
+    class AccountsRepo:
+        async def get_by_id(self, account_id: str):
+            lookups.append(account_id)
+            if stored_account is not None and account_id == stored_account.id:
+                return stored_account
+            return None
+
+        async def get_by_id_fresh(self, account_id: str):
+            return await self.get_by_id(account_id)
+
+    class AdditionalUsageRepo:
+        pass
+
+    monkeypatch.setattr(usage_updater_module, "_USAGE_REFRESH_AUTH_FAILURE_COOLDOWN_SECONDS", 0.0)
+    monkeypatch.setattr(usage_updater_module, "BackgroundAccountsRepository", AccountsRepo)
+    monkeypatch.setattr(usage_updater_module, "BackgroundUsageRepository", StubUsageRepository)
+    monkeypatch.setattr(usage_updater_module, "BackgroundAdditionalUsageRepository", AdditionalUsageRepo)
+
+
+def test_request_refresh_returns_none_during_auth_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(usage_updater_module, "_USAGE_REFRESH_AUTH_FAILURE_COOLDOWN_SECONDS", 0.0)
+    usage_updater_module._usage_refresh_auth_cooldowns["acc_request_cooldown"] = time.monotonic() + 60
+
+    assert UsageUpdater.request_refresh("acc_request_cooldown") is None
+    assert "acc_request_cooldown" not in usage_updater_module._usage_request_refresh_deadlines
+
+
+def test_request_refresh_debounces_repeats_until_window_elapses(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(usage_updater_module, "_USAGE_REFRESH_AUTH_FAILURE_COOLDOWN_SECONDS", 0.0)
+    account_id = "acc_request_debounce"
+
+    first = UsageUpdater.request_refresh(account_id)
+    assert first is not None
+    first.close()
+    deadline = usage_updater_module._usage_request_refresh_deadlines[account_id]
+    assert deadline - time.monotonic() <= usage_updater_module._REQUEST_REFRESH_DEBOUNCE_SECONDS
+
+    assert UsageUpdater.request_refresh(account_id) is None
+    assert usage_updater_module._usage_request_refresh_deadlines[account_id] == deadline
+
+    # Elapsed window: the next request refreshes again and re-arms the debounce.
+    usage_updater_module._usage_request_refresh_deadlines[account_id] = time.monotonic() - 1
+    again = UsageUpdater.request_refresh(account_id)
+    assert again is not None
+    again.close()
+    assert usage_updater_module._usage_request_refresh_deadlines[account_id] > time.monotonic()
+
+    # Test isolation hook resets the debounce alongside the other refresh state.
+    usage_updater_module._clear_usage_refresh_state()
+    assert usage_updater_module._usage_request_refresh_deadlines == {}
+    reset = UsageUpdater.request_refresh(account_id)
+    assert reset is not None
+    reset.close()
+
+
+def test_request_refresh_debounce_is_per_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(usage_updater_module, "_USAGE_REFRESH_AUTH_FAILURE_COOLDOWN_SECONDS", 0.0)
+
+    first = UsageUpdater.request_refresh("acc_request_a")
+    other = UsageUpdater.request_refresh("acc_request_b")
+    assert first is not None and other is not None
+    first.close()
+    other.close()
+
+
+@pytest.mark.asyncio
+async def test_request_refresh_storm_yields_single_upstream_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """20 concurrent usage_limit_reached failures on one account fetch upstream once."""
+    stored_account = _make_account("acc_request_storm", "workspace_request_storm")
+    lookups: list[str] = []
+    _install_owned_session_row(monkeypatch, stored_account, lookups=lookups)
+    fetches = 0
+
+    async def fake_refresh_account(
+        self: UsageUpdater,
+        account: Account,
+        *,
+        usage_account_id: str | None,
+        access_token_override: str | None = None,
+    ) -> usage_updater_module.AccountRefreshResult:
+        nonlocal fetches
+        fetches += 1
+        await asyncio.sleep(0)
+        return usage_updater_module.AccountRefreshResult(usage_written=True)
+
+    monkeypatch.setattr(UsageUpdater, "_refresh_account", fake_refresh_account)
+
+    requested = [UsageUpdater.request_refresh(stored_account.id) for _ in range(20)]
+    coroutines = [item for item in requested if item is not None]
+    assert len(coroutines) == 1
+
+    await asyncio.gather(*coroutines)
+
+    assert fetches == 1
+    assert lookups == [stored_account.id]
+
+
+@pytest.mark.asyncio
+async def test_requested_refresh_coalesces_concurrent_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Concurrent refresh runs for one account join a single in-flight fetch."""
+    stored_account = _make_account("acc_request_coalesce", "workspace_request_coalesce")
+    lookups: list[str] = []
+    _install_owned_session_row(monkeypatch, stored_account, lookups=lookups)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    fetches = 0
+
+    async def fake_refresh_account(
+        self: UsageUpdater,
+        account: Account,
+        *,
+        usage_account_id: str | None,
+        access_token_override: str | None = None,
+    ) -> usage_updater_module.AccountRefreshResult:
+        nonlocal fetches
+        fetches += 1
+        started.set()
+        await release.wait()
+        return usage_updater_module.AccountRefreshResult(usage_written=True)
+
+    monkeypatch.setattr(UsageUpdater, "_refresh_account", fake_refresh_account)
+
+    runs = [asyncio.create_task(usage_updater_module._run_requested_refresh(stored_account.id)) for _ in range(20)]
+    await asyncio.wait_for(started.wait(), timeout=1)
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(*runs)
+
+    assert fetches == 1
+    assert lookups == [stored_account.id]
+    assert usage_updater_module._USAGE_REFRESH_SINGLEFLIGHT._inflight == {}
+
+
+@pytest.mark.asyncio
+async def test_requested_refresh_joins_inflight_scheduler_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A requested refresh joins the scheduler's in-flight refresh instead of fetching again.
+
+    ``UsageRefreshScheduler`` calls ``refresh_accounts([account], ...)`` with the default
+    ``own_singleflight_sessions=False``, so its singleflight key is the bare account id --
+    not the owned-session key the request lane runs on.
+    """
+    stored_account = _make_account("acc_request_join", "workspace_request_join")
+    lookups: list[str] = []
+    _install_owned_session_row(monkeypatch, stored_account, lookups=lookups)
+    monkeypatch.setattr(
+        UsageUpdater,
+        "_refresh_account",
+        lambda *args, **kwargs: pytest.fail("joined refresh must not start its own fetch"),
+    )
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def scheduler_factory() -> usage_updater_module.AccountRefreshResult:
+        started.set()
+        await release.wait()
+        return usage_updater_module.AccountRefreshResult(usage_written=True)
+
+    scheduler_key = usage_updater_module._usage_refresh_singleflight_key(stored_account.id)
+    assert scheduler_key == stored_account.id
+    scheduler_run = asyncio.create_task(
+        usage_updater_module._USAGE_REFRESH_SINGLEFLIGHT.run(scheduler_key, scheduler_factory, join_existing=True)
+    )
+    await asyncio.wait_for(started.wait(), timeout=1)
+
+    requested = asyncio.create_task(usage_updater_module._run_requested_refresh(stored_account.id))
+    await asyncio.sleep(0)
+    assert not requested.done()
+    assert list(usage_updater_module._USAGE_REFRESH_SINGLEFLIGHT._inflight) == [scheduler_key]
+
+    release.set()
+    await asyncio.gather(scheduler_run, requested)
+
+    assert lookups == []
+    assert stored_account.id in usage_updater_module._last_successful_refresh
+    assert usage_updater_module._USAGE_REFRESH_SINGLEFLIGHT._inflight == {}
+
+
+@pytest.mark.asyncio
+async def test_requested_refresh_joins_inflight_owned_session_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The rate-limit payload and fleet lanes refresh on the owned-session key; a request joins them too."""
+    stored_account = _make_account("acc_request_join_owned", "workspace_request_join_owned")
+    lookups: list[str] = []
+    _install_owned_session_row(monkeypatch, stored_account, lookups=lookups)
+    monkeypatch.setattr(
+        UsageUpdater,
+        "_refresh_account",
+        lambda *args, **kwargs: pytest.fail("joined refresh must not start its own fetch"),
+    )
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def owned_session_factory() -> usage_updater_module.AccountRefreshResult:
+        started.set()
+        await release.wait()
+        return usage_updater_module.AccountRefreshResult(usage_written=True)
+
+    owned_run = asyncio.create_task(
+        usage_updater_module._USAGE_REFRESH_SINGLEFLIGHT.run(
+            usage_updater_module._usage_refresh_singleflight_key(stored_account.id, own_singleflight_session=True),
+            owned_session_factory,
+            join_existing=True,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=1)
+
+    requested = asyncio.create_task(usage_updater_module._run_requested_refresh(stored_account.id))
+    await asyncio.sleep(0)
+    assert not requested.done()
+
+    release.set()
+    await asyncio.gather(owned_run, requested)
+
+    assert lookups == []
+    assert stored_account.id in usage_updater_module._last_successful_refresh
+
+
+@pytest.mark.asyncio
+async def test_requested_refresh_ignores_completed_scheduler_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A finished scheduler task lingering in the singleflight map is not joined; the request fetches."""
+    stored_account = _make_account("acc_request_join_done", "workspace_request_join_done")
+    lookups: list[str] = []
+    _install_owned_session_row(monkeypatch, stored_account, lookups=lookups)
+    fetches = 0
+
+    async def fake_refresh_account(
+        self: UsageUpdater,
+        account: Account,
+        *,
+        usage_account_id: str | None,
+        access_token_override: str | None = None,
+    ) -> usage_updater_module.AccountRefreshResult:
+        nonlocal fetches
+        fetches += 1
+        return usage_updater_module.AccountRefreshResult(usage_written=True)
+
+    monkeypatch.setattr(UsageUpdater, "_refresh_account", fake_refresh_account)
+
+    async def finished_factory() -> usage_updater_module.AccountRefreshResult:
+        return usage_updater_module.AccountRefreshResult(usage_written=False, fetch_succeeded=False)
+
+    done_task = asyncio.create_task(finished_factory())
+    await done_task
+    usage_updater_module._USAGE_REFRESH_SINGLEFLIGHT._inflight[stored_account.id] = done_task
+
+    await usage_updater_module._run_requested_refresh(stored_account.id)
+
+    assert fetches == 1
+    assert lookups == [stored_account.id]
+
+
+@pytest.mark.asyncio
+async def test_requested_refresh_logs_joined_scheduler_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failing scheduler refresh that the request joined is logged and swallowed, not re-fetched."""
+    stored_account = _make_account("acc_request_join_fail", "workspace_request_join_fail")
+    lookups: list[str] = []
+    _install_owned_session_row(monkeypatch, stored_account, lookups=lookups)
+    monkeypatch.setattr(
+        UsageUpdater,
+        "_refresh_account",
+        lambda *args, **kwargs: pytest.fail("joined refresh must not start its own fetch"),
+    )
+    release = asyncio.Event()
+
+    async def failing_scheduler_factory() -> usage_updater_module.AccountRefreshResult:
+        await release.wait()
+        raise RuntimeError("upstream usage fetch exploded")
+
+    scheduler_run = asyncio.create_task(
+        usage_updater_module._USAGE_REFRESH_SINGLEFLIGHT.run(
+            usage_updater_module._usage_refresh_singleflight_key(stored_account.id),
+            failing_scheduler_factory,
+            join_existing=True,
+        )
+    )
+    await asyncio.sleep(0)
+    requested = asyncio.create_task(usage_updater_module._run_requested_refresh(stored_account.id))
+    await asyncio.sleep(0)
+    release.set()
+
+    with caplog.at_level(logging.WARNING, logger=usage_updater_module.logger.name):
+        await requested
+    with pytest.raises(RuntimeError):
+        await scheduler_run
+
+    assert lookups == []
+    assert stored_account.id not in usage_updater_module._last_successful_refresh
+    assert any("Requested usage refresh failed" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("usage_written", "fetch_succeeded", "expected_invalidations"),
+    [
+        (True, True, 1),
+        (False, True, 0),
+        (False, False, 0),
+    ],
+)
+@pytest.mark.asyncio
+async def test_requested_refresh_invalidates_selection_cache_only_when_usage_written(
+    monkeypatch: pytest.MonkeyPatch,
+    usage_written: bool,
+    fetch_succeeded: bool,
+    expected_invalidations: int,
+) -> None:
+    """The written >= 100 % row must be visible to the next selection without waiting out the cache TTL."""
+    stored_account = _make_account("acc_request_cache", "workspace_request_cache")
+    lookups: list[str] = []
+    _install_owned_session_row(monkeypatch, stored_account, lookups=lookups)
+    invalidations: list[bool] = []
+
+    class SelectionCache:
+        def invalidate(self, *, propagate: bool = True) -> None:
+            invalidations.append(propagate)
+
+    monkeypatch.setattr(usage_updater_module, "get_account_selection_cache", SelectionCache)
+
+    async def fake_refresh_account(
+        self: UsageUpdater,
+        account: Account,
+        *,
+        usage_account_id: str | None,
+        access_token_override: str | None = None,
+    ) -> usage_updater_module.AccountRefreshResult:
+        return usage_updater_module.AccountRefreshResult(
+            usage_written=usage_written,
+            fetch_succeeded=fetch_succeeded,
+        )
+
+    monkeypatch.setattr(UsageUpdater, "_refresh_account", fake_refresh_account)
+
+    await usage_updater_module._run_requested_refresh(stored_account.id)
+
+    assert invalidations == [True] * expected_invalidations
+
+
+@pytest.mark.asyncio
+async def test_requested_refresh_invalidates_selection_cache_after_joined_scheduler_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The scheduler only invalidates at cycle end; a joined per-account write is surfaced immediately."""
+    stored_account = _make_account("acc_request_cache_join", "workspace_request_cache_join")
+    lookups: list[str] = []
+    _install_owned_session_row(monkeypatch, stored_account, lookups=lookups)
+    invalidations = 0
+
+    class SelectionCache:
+        def invalidate(self, *, propagate: bool = True) -> None:
+            nonlocal invalidations
+            invalidations += 1
+
+    monkeypatch.setattr(usage_updater_module, "get_account_selection_cache", SelectionCache)
+    release = asyncio.Event()
+
+    async def scheduler_factory() -> usage_updater_module.AccountRefreshResult:
+        await release.wait()
+        return usage_updater_module.AccountRefreshResult(usage_written=True)
+
+    scheduler_run = asyncio.create_task(
+        usage_updater_module._USAGE_REFRESH_SINGLEFLIGHT.run(
+            usage_updater_module._usage_refresh_singleflight_key(stored_account.id),
+            scheduler_factory,
+            join_existing=True,
+        )
+    )
+    await asyncio.sleep(0)
+    requested = asyncio.create_task(usage_updater_module._run_requested_refresh(stored_account.id))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(scheduler_run, requested)
+
+    assert lookups == []
+    assert invalidations == 1
+
+
+@pytest.mark.asyncio
+async def test_requested_refresh_uses_fresh_row_and_bypasses_freshness(monkeypatch: pytest.MonkeyPatch) -> None:
+    caller_account = _make_account("acc_request_fresh", "workspace_request_fresh")
+    stored_account = _make_account("acc_request_fresh", "workspace_request_fresh_stored")
+    stored_account.status = AccountStatus.RATE_LIMITED
+    lookups: list[str] = []
+    _install_owned_session_row(monkeypatch, stored_account, lookups=lookups)
+    refreshed: list[tuple[Account, str | None]] = []
+
+    async def fake_refresh_account(
+        self: UsageUpdater,
+        account: Account,
+        *,
+        usage_account_id: str | None,
+        access_token_override: str | None = None,
+    ) -> usage_updater_module.AccountRefreshResult:
+        refreshed.append((account, usage_account_id))
+        return usage_updater_module.AccountRefreshResult(usage_written=True)
+
+    monkeypatch.setattr(UsageUpdater, "_refresh_account", fake_refresh_account)
+    monkeypatch.setattr(
+        UsageUpdater,
+        "_refresh_account_if_stale",
+        lambda *args, **kwargs: pytest.fail("requested refresh must bypass the freshness gate"),
+    )
+    usage_updater_module._usage_refresh_auth_cooldowns[stored_account.id] = time.monotonic() + 60
+
+    await usage_updater_module._run_requested_refresh(caller_account.id)
+
+    assert lookups == [caller_account.id]
+    assert len(refreshed) == 1
+    account, usage_account_id = refreshed[0]
+    assert account is stored_account
+    assert account is not caller_account
+    assert usage_account_id == "workspace_request_fresh_stored"
+    # The caller's row is never read or written; only the fresh background row is.
+    assert caller_account.status == AccountStatus.ACTIVE
+    assert stored_account.id in usage_updater_module._last_successful_refresh
+    assert stored_account.id not in usage_updater_module._usage_refresh_auth_cooldowns
+
+
+@pytest.mark.parametrize(
+    "stored_status",
+    [None, AccountStatus.PAUSED, AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED],
+)
+@pytest.mark.asyncio
+async def test_requested_refresh_skips_missing_or_ineligible_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    stored_status: AccountStatus | None,
+) -> None:
+    stored_account = None
+    if stored_status is not None:
+        stored_account = _make_account("acc_request_ineligible", "workspace_request_ineligible")
+        stored_account.status = stored_status
+    lookups: list[str] = []
+    _install_owned_session_row(monkeypatch, stored_account, lookups=lookups)
+    monkeypatch.setattr(
+        UsageUpdater,
+        "_refresh_account",
+        lambda *args, **kwargs: pytest.fail("ineligible rows must not be fetched"),
+    )
+
+    await usage_updater_module._run_requested_refresh("acc_request_ineligible")
+
+    assert lookups == ["acc_request_ineligible"]
+    assert "acc_request_ineligible" not in usage_updater_module._last_successful_refresh
+
+
+@pytest.mark.asyncio
+async def test_requested_refresh_failed_fetch_does_not_record_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    stored_account = _make_account("acc_request_failed_fetch", "workspace_request_failed_fetch")
+    lookups: list[str] = []
+    _install_owned_session_row(monkeypatch, stored_account, lookups=lookups)
+
+    async def fake_refresh_account(
+        self: UsageUpdater,
+        account: Account,
+        *,
+        usage_account_id: str | None,
+        access_token_override: str | None = None,
+    ) -> usage_updater_module.AccountRefreshResult:
+        return usage_updater_module.AccountRefreshResult(usage_written=False, fetch_succeeded=False)
+
+    monkeypatch.setattr(UsageUpdater, "_refresh_account", fake_refresh_account)
+    usage_updater_module._usage_refresh_auth_cooldowns[stored_account.id] = time.monotonic() + 60
+
+    await usage_updater_module._run_requested_refresh(stored_account.id)
+
+    assert stored_account.id not in usage_updater_module._last_successful_refresh
+    assert stored_account.id in usage_updater_module._usage_refresh_auth_cooldowns
+
+
+@pytest.mark.asyncio
+async def test_requested_refresh_logs_refresh_exception(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stored_account = _make_account("acc_request_error", "workspace_request_error")
+    lookups: list[str] = []
+    _install_owned_session_row(monkeypatch, stored_account, lookups=lookups)
+
+    async def failing_refresh_account(
+        self: UsageUpdater,
+        account: Account,
+        *,
+        usage_account_id: str | None,
+        access_token_override: str | None = None,
+    ) -> usage_updater_module.AccountRefreshResult:
+        raise RuntimeError("usage endpoint exploded")
+
+    monkeypatch.setattr(UsageUpdater, "_refresh_account", failing_refresh_account)
+
+    with caplog.at_level(logging.WARNING, logger=usage_updater_module.logger.name):
+        await usage_updater_module._run_requested_refresh(stored_account.id)
+
+    assert any("Requested usage refresh failed" in record.getMessage() for record in caplog.records)
+    assert stored_account.id not in usage_updater_module._last_successful_refresh
+
+
+@pytest.mark.asyncio
+async def test_requested_refresh_cancellation_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancelling the tracked task raises CancelledError out of the refresh; it is never swallowed."""
+    stored_account = _make_account("acc_request_cancel", "workspace_request_cancel")
+    lookups: list[str] = []
+    _install_owned_session_row(monkeypatch, stored_account, lookups=lookups)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    factory_cancelled = asyncio.Event()
+
+    async def blocking_refresh_account(
+        self: UsageUpdater,
+        account: Account,
+        *,
+        usage_account_id: str | None,
+        access_token_override: str | None = None,
+    ) -> usage_updater_module.AccountRefreshResult:
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            factory_cancelled.set()
+            raise
+        return usage_updater_module.AccountRefreshResult(usage_written=True)
+
+    monkeypatch.setattr(UsageUpdater, "_refresh_account", blocking_refresh_account)
+
+    task = asyncio.create_task(usage_updater_module._run_requested_refresh(stored_account.id))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # The waiter is cancelled; the owned singleflight fetch keeps running to completion.
+    key = usage_updater_module._usage_refresh_singleflight_key(stored_account.id, own_singleflight_session=True)
+    inflight = usage_updater_module._USAGE_REFRESH_SINGLEFLIGHT._inflight[key]
+    assert not inflight.done()
+    assert not factory_cancelled.is_set()
+    release.set()
+    await inflight
+    assert stored_account.id not in usage_updater_module._last_successful_refresh
+
+
+@pytest.mark.asyncio
+async def test_requested_refresh_registers_owned_lane_before_first_suspension(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bare-lane check and the owned-lane registration are one synchronous step.
+
+    ``_UsageRefreshSingleflight.run`` never awaits while holding its lock, so the
+    uncontended ``asyncio.Lock`` fast path registers the factory task before the
+    request's first suspension. Nothing can run between ``inflight(bare key)``
+    returning ``None`` and the owned-session task appearing in the map, so a
+    scheduler refresh cannot slip into that window and leave the request on a
+    third lane.
+    """
+    stored_account = _make_account("acc_request_atomic", "workspace_request_atomic")
+    lookups: list[str] = []
+    _install_owned_session_row(monkeypatch, stored_account, lookups=lookups)
+    release = asyncio.Event()
+
+    async def held_refresh_account(
+        self: UsageUpdater,
+        account: Account,
+        *,
+        usage_account_id: str | None,
+        access_token_override: str | None = None,
+    ) -> usage_updater_module.AccountRefreshResult:
+        await release.wait()
+        return usage_updater_module.AccountRefreshResult(usage_written=True)
+
+    monkeypatch.setattr(UsageUpdater, "_refresh_account", held_refresh_account)
+    owned_key = usage_updater_module._usage_refresh_singleflight_key(stored_account.id, own_singleflight_session=True)
+
+    requested = asyncio.create_task(usage_updater_module._run_requested_refresh(stored_account.id))
+    assert usage_updater_module._USAGE_REFRESH_SINGLEFLIGHT.inflight(owned_key) is None
+
+    # Exactly one loop iteration: the request's first step runs to its first suspension.
+    await asyncio.sleep(0)
+    assert not requested.done()
+    assert usage_updater_module._USAGE_REFRESH_SINGLEFLIGHT.inflight(owned_key) is not None
+    assert list(usage_updater_module._USAGE_REFRESH_SINGLEFLIGHT._inflight) == [owned_key]
+
+    release.set()
+    await requested
+    assert lookups == [stored_account.id]
+    assert usage_updater_module._USAGE_REFRESH_SINGLEFLIGHT._inflight == {}

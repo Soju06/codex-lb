@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any, cast
 
@@ -476,7 +476,7 @@ async def test_postgresql_live_ingest_serializes_identity_membership_through_sna
     monkeypatch.setattr(writer_session, "execute", _writer_execute)
 
     @asynccontextmanager
-    async def _settlement_session() -> AsyncIterator[AsyncSession]:
+    async def _settlement_session() -> AsyncGenerator[AsyncSession]:
         yield settlement_session
 
     monkeypatch.setattr(live_ingest, "get_background_session", _settlement_session)
@@ -677,7 +677,7 @@ async def test_postgresql_live_ingest_recovers_when_current_identity_reconciliat
     monkeypatch.setattr(reconciliation_session, "commit", _reconciliation_commit)
 
     @asynccontextmanager
-    async def _settlement_session() -> AsyncIterator[AsyncSession]:
+    async def _settlement_session() -> AsyncGenerator[AsyncSession]:
         yield settlement_session
 
     monkeypatch.setattr(live_ingest, "get_background_session", _settlement_session)
@@ -841,24 +841,6 @@ async def test_live_ingestor_resolves_chatgpt_account_id(db_setup) -> None:
 
 
 @pytest.mark.asyncio
-async def test_live_ingestion_kill_switch_disables_publishing(monkeypatch, db_setup) -> None:
-    del db_setup
-    from app.core.config.settings import get_settings
-
-    monkeypatch.setenv("CODEX_LB_LIVE_USAGE_INGESTION_ENABLED", "false")
-    get_settings.cache_clear()
-    try:
-        assert live_ingest.start_live_usage_ingestor() is None
-        captured: list[object] = []
-        live_hub.register_live_usage_publisher(None)
-        live_hub.publish_live_usage(_snapshot(), account_id="acc-any")
-        assert captured == []
-    finally:
-        await live_ingest.stop_live_usage_ingestor()
-        get_settings.cache_clear()
-
-
-@pytest.mark.asyncio
 async def test_nested_lifespan_stop_does_not_orphan_or_kill_the_outer_ingestor(db_setup) -> None:
     del db_setup
 
@@ -905,3 +887,95 @@ async def test_nested_lifespan_stop_does_not_orphan_or_kill_the_outer_ingestor(d
     assert live_ingest._ingestor is None
     assert live_hub._publisher is None
     assert _pending_consumers() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sample_after_refresh", [False, True])
+async def test_queued_live_sample_retains_capture_order_after_reset_refresh(
+    monkeypatch: pytest.MonkeyPatch, db_setup, sample_after_refresh: bool
+) -> None:
+    from datetime import datetime, timedelta
+
+    from app.modules.usage.repository import UsageWindowWrite
+
+    del db_setup
+    account_id = "acc_live_ordering"
+    base = datetime(2026, 11, 11, 12, 0, 0)
+    sampled_at = base + timedelta(seconds=20 if sample_after_refresh else 0)
+    refreshed_at = base + timedelta(seconds=10)
+    written_at = base + timedelta(seconds=30)
+    monkeypatch.setattr(live_ingest, "utcnow", lambda: sampled_at, raising=False)
+    monkeypatch.setattr(usage_repository_module, "utcnow", lambda: written_at)
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(_make_account(account_id, "order@example.com"))
+    ingestor = live_ingest.LiveUsageIngestor(queue_size=8, write_min_interval_seconds=0.0)
+    exhausted = LiveRateLimitSnapshot(
+        primary=LiveUsageWindow(100.0, 300, int(base.timestamp()) + 3600),
+        secondary=None,
+        credits_has=None,
+        credits_unlimited=None,
+        credits_balance=None,
+    )
+    # Queue without a consumer: settlement happens only after the refresh.
+    ingestor.publish(exhausted, account_id=account_id)
+    async with SessionLocal() as session:
+        await UsageRepository(session).add_account_snapshot(
+            account_id,
+            [UsageWindowWrite(window="primary", used_percent=0.0, window_minutes=300)],
+            recorded_at=refreshed_at,
+        )
+    try:
+        await ingestor._ingest(ingestor._queue.get_nowait())
+    finally:
+        await ingestor.stop()
+    async with SessionLocal() as session:
+        latest = await UsageRepository(session).latest_entry_for_account(account_id, window="primary")
+    assert latest is not None
+    assert latest.used_percent == (100.0 if sample_after_refresh else 0.0)
+    assert latest.recorded_at == (sampled_at if sample_after_refresh else refreshed_at)
+    rows = await _usage_rows_for(account_id)
+    exhausted_row = next(row for row in rows if row.used_percent == 100.0)
+    assert exhausted_row.recorded_at == sampled_at
+
+
+@pytest.mark.parametrize("intervening_poll", [True, False])
+@pytest.mark.asyncio
+async def test_new_live_sample_survives_coalescing_after_delayed_write(monkeypatch, db_setup, intervening_poll) -> None:
+    from datetime import datetime, timedelta
+
+    from app.modules.usage.repository import UsageWindowWrite
+
+    del db_setup
+    account_id = "acc_live_coalescing_order"
+    base = datetime(2026, 11, 11, 12, 0, 0)
+    times = iter((base, base + timedelta(seconds=2)))
+    monkeypatch.setattr(live_ingest, "utcnow", lambda: next(times))
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(_make_account(account_id, "coalescing@example.com"))
+    ingestor = live_ingest.LiveUsageIngestor(queue_size=8, write_min_interval_seconds=5.0)
+    available = LiveRateLimitSnapshot(
+        primary=LiveUsageWindow(10.0, 300, int(base.timestamp()) + 3600),
+        secondary=None,
+        credits_has=None,
+        credits_unlimited=None,
+        credits_balance=None,
+    )
+    try:
+        ingestor.publish(available, account_id=account_id)
+        if intervening_poll:
+            async with SessionLocal() as session:
+                await UsageRepository(session).add_account_snapshot(
+                    account_id,
+                    [UsageWindowWrite(window="primary", used_percent=0.0, window_minutes=300)],
+                    recorded_at=base + timedelta(seconds=1),
+                )
+        await ingestor._ingest(ingestor._queue.get_nowait())
+        ingestor.publish(available, account_id=account_id)
+        if not ingestor._queue.empty():
+            await ingestor._ingest(ingestor._queue.get_nowait())
+    finally:
+        await ingestor.stop()
+    async with SessionLocal() as session:
+        latest = await UsageRepository(session).latest_entry_for_account(account_id, window="primary")
+    assert latest is not None and latest.used_percent == 10
+    assert latest.recorded_at == base + timedelta(seconds=2 if intervening_poll else 0)

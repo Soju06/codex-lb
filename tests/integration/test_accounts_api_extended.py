@@ -1282,11 +1282,11 @@ async def test_accounts_list_recovers_zero_capacity_rate_limited_status(async_cl
 
 @pytest.mark.asyncio
 async def test_accounts_list_preserves_credit_backed_rate_limited_reset_guard(async_client, db_setup):
-    future_reset = int((utcnow() + timedelta(hours=2)).timestamp())
+    future_reset = naive_utc_to_epoch(utcnow() + timedelta(hours=2))
     account = _make_account("acc_credit_rate_limited", "credit-rate-limited@example.com")
     account.status = AccountStatus.RATE_LIMITED
     account.reset_at = future_reset
-    account.blocked_at = int((utcnow() - timedelta(minutes=10)).timestamp())
+    account.blocked_at = naive_utc_to_epoch(utcnow() - timedelta(minutes=10))
 
     async with SessionLocal() as session:
         accounts_repo = AccountsRepository(session)
@@ -1618,7 +1618,7 @@ async def test_accounts_list_stale_rate_limited_status_recovers_after_background
     now = 1_700_000_000.0
     past_reset = int(now - 300)
     blocked_at = int(now - 7200)
-    monkeypatch.setattr("app.modules.proxy.load_balancer.time.time", lambda: now)
+    monkeypatch.setattr("time.time", lambda: now)
     monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
     monkeypatch.setattr(
         "app.modules.proxy.load_balancer.utcnow",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import AsyncIterator, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -9,6 +10,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.core.config.settings import get_settings
 from app.db.models import AdditionalUsageHistory, Base
 from app.modules.usage.additional_quota_keys import clear_additional_quota_registry_cache
 from app.modules.usage.repository import AdditionalUsageRepository
@@ -247,6 +249,7 @@ async def test_latest_by_account_reads_rows_under_legacy_quota_key_alias(
     registry = tmp_path / "additional_quota_registry.json"
     _write_registry(registry, quota_key="spark_enterprise", quota_key_aliases=["codex_spark"])
     monkeypatch.setenv("CODEX_LB_ADDITIONAL_QUOTA_REGISTRY_FILE", str(registry))
+    get_settings.cache_clear()
     clear_additional_quota_registry_cache()
 
     repo = AdditionalUsageRepository(async_session)
@@ -281,6 +284,7 @@ async def test_latest_by_account_merges_alias_rows_conservatively(
     registry = tmp_path / "additional_quota_registry.json"
     _write_registry(registry, quota_key="spark_enterprise", quota_key_aliases=["codex_spark"])
     monkeypatch.setenv("CODEX_LB_ADDITIONAL_QUOTA_REGISTRY_FILE", str(registry))
+    get_settings.cache_clear()
     clear_additional_quota_registry_cache()
 
     repo = AdditionalUsageRepository(async_session)
@@ -325,6 +329,7 @@ async def test_latest_by_account_sqlite_fast_path_uses_depletion_tie_breaker(
     registry = tmp_path / "additional_quota_registry.json"
     _write_registry(registry, quota_key="spark_enterprise", quota_key_aliases=["codex_spark"])
     monkeypatch.setenv("CODEX_LB_ADDITIONAL_QUOTA_REGISTRY_FILE", str(registry))
+    get_settings.cache_clear()
     clear_additional_quota_registry_cache()
 
     db_path = tmp_path / "usage.db"
@@ -378,6 +383,7 @@ async def test_latest_by_account_sqlite_fast_path_preserves_newer_raw_alias(
     registry = tmp_path / "additional_quota_registry.json"
     _write_registry(registry, quota_key="spark_enterprise", quota_key_aliases=["codex_spark"])
     monkeypatch.setenv("CODEX_LB_ADDITIONAL_QUOTA_REGISTRY_FILE", str(registry))
+    get_settings.cache_clear()
     clear_additional_quota_registry_cache()
 
     db_path = tmp_path / "usage.db"
@@ -432,6 +438,7 @@ async def test_latest_by_account_prefers_newer_alias_row_after_reset(
     registry = tmp_path / "additional_quota_registry.json"
     _write_registry(registry, quota_key="spark_enterprise", quota_key_aliases=["codex_spark"])
     monkeypatch.setenv("CODEX_LB_ADDITIONAL_QUOTA_REGISTRY_FILE", str(registry))
+    get_settings.cache_clear()
     clear_additional_quota_registry_cache()
 
     repo = AdditionalUsageRepository(async_session)
@@ -783,6 +790,7 @@ async def test_history_since_reads_rows_under_legacy_quota_key_alias(
     registry = tmp_path / "additional_quota_registry.json"
     _write_registry(registry, quota_key="spark_enterprise", quota_key_aliases=["codex_spark"])
     monkeypatch.setenv("CODEX_LB_ADDITIONAL_QUOTA_REGISTRY_FILE", str(registry))
+    get_settings.cache_clear()
     clear_additional_quota_registry_cache()
 
     repo = AdditionalUsageRepository(async_session)
@@ -964,6 +972,7 @@ async def test_delete_for_account_and_quota_key_removes_rows_under_legacy_quota_
     registry = tmp_path / "additional_quota_registry.json"
     _write_registry(registry, quota_key="spark_enterprise", quota_key_aliases=["codex_spark"])
     monkeypatch.setenv("CODEX_LB_ADDITIONAL_QUOTA_REGISTRY_FILE", str(registry))
+    get_settings.cache_clear()
     clear_additional_quota_registry_cache()
 
     repo = AdditionalUsageRepository(async_session)
@@ -1089,3 +1098,53 @@ async def test_delete_for_account_limit_window_canonicalizes_legacy_alias(async_
     assert [(entry.account_id, entry.limit_name, entry.window) for entry in entries] == [
         ("acc_delete", "codex_other", "primary"),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dirname",
+    [
+        "a b%20@#",
+        pytest.param(
+            "p:;=&()[]!%", marks=pytest.mark.skipif(sys.platform == "win32", reason="':' is invalid in Windows paths")
+        ),
+        "p;=&()[]!%",
+        "données-ü",
+        "кодекс@lb",
+        "literal%20dir",
+    ],
+)
+async def test_latest_by_account_sqlite_fast_path_resolves_special_character_paths(
+    tmp_path: Path,
+    dirname: str,
+) -> None:
+    from sqlalchemy.engine import URL
+
+    from app.modules.usage.repository import _sqlite_path_from_bind
+
+    db_dir = tmp_path / dirname
+    db_dir.mkdir()
+    db_path = db_dir / "usage.db"
+    engine = create_async_engine(URL.create("sqlite+aiosqlite", database=str(db_path)))
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    async_session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with async_session_factory() as session:
+        assert str(_sqlite_path_from_bind(session.get_bind())) == str(db_path)
+        session.add(
+            AdditionalUsageHistory(
+                account_id="acc_special_path",
+                quota_key="codex_spark",
+                limit_name="codex_other",
+                metered_feature="codex_bengalfox",
+                window="primary",
+                used_percent=10.0,
+                recorded_at=datetime.now(tz=timezone.utc),
+            )
+        )
+        await session.commit()
+        result = await AdditionalUsageRepository(session).latest_by_account(quota_key="codex_spark", window="primary")
+
+    await engine.dispose()
+    assert list(result) == ["acc_special_path"]

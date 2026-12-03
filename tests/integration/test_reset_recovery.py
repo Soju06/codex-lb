@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.core.clients.usage import ConsumeRateLimitResetCreditResponse
+from app.core.config.settings_cache import get_settings_cache
 from app.core.crypto import TokenEncryptor
 from app.core.usage.models import UsagePayload
 from app.db.models import Account, AccountStatus
@@ -15,13 +16,14 @@ from app.dependencies import _proxy_repo_context
 from app.modules.accounts.auth_manager import AuthManager
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.proxy.load_balancer import LoadBalancer, RuntimeState
-from app.modules.usage.repository import UsageRepository
+from app.modules.settings.repository import SettingsRepository
+from app.modules.usage.repository import UsageRepository, UsageWindowWrite
 from app.modules.usage.updater import UsageUpdater
 
 pytestmark = pytest.mark.integration
 
 
-async def _seed_account(*, weekly_only=False, old_baseline=False):
+async def _seed_account(*, weekly_only=False, old_baseline=False, warmup=False):
     now = int(time.time())
     encryptor = TokenEncryptor()
     async with SessionLocal() as session:
@@ -34,6 +36,7 @@ async def _seed_account(*, weekly_only=False, old_baseline=False):
             refresh_token_encrypted=encryptor.encrypt("synthetic-refresh"),
             id_token_encrypted=encryptor.encrypt("synthetic-id"),
             last_refresh=datetime.now(timezone.utc).replace(tzinfo=None),
+            limit_warmup_enabled=warmup,
             status=AccountStatus.RATE_LIMITED,
             blocked_at=now - 10,
             reset_at=now + 3600,
@@ -42,13 +45,31 @@ async def _seed_account(*, weekly_only=False, old_baseline=False):
         await session.commit()
         repo = UsageRepository(session)
         recorded_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=60 if old_baseline else 0)
-        if not weekly_only:
-            await repo.add_entry(
-                account.id, 100, window="primary", reset_at=now + 3600, window_minutes=300, recorded_at=recorded_at
+        windows = [
+            UsageWindowWrite(
+                window="secondary",
+                used_percent=100,
+                reset_at=now + 3600,
+                reset_at_is_absolute=True,
+                window_minutes=10080,
             )
-        await repo.add_entry(
-            account.id, 100, window="secondary", reset_at=now + 3600, window_minutes=10080, recorded_at=recorded_at
-        )
+        ]
+        if not weekly_only:
+            windows.append(
+                UsageWindowWrite(
+                    window="primary",
+                    used_percent=100,
+                    reset_at=now + 1800,
+                    reset_at_is_absolute=True,
+                    window_minutes=300,
+                )
+            )
+        await repo.add_account_snapshot(account.id, windows, recorded_at=recorded_at)
+        if warmup:
+            settings = await SettingsRepository(session).get_or_create()
+            settings.limit_warmup_enabled = True
+            await session.commit()
+            await get_settings_cache().invalidate(propagate=False)
     return now
 
 
@@ -162,9 +183,22 @@ async def test_dashboard_reset_wakes_stale_usage_once(async_client, monkeypatch,
     assert response.json()["accountStatusAfter"] == expected
 
 
-@pytest.mark.parametrize("reopens", [False, True])
-async def test_natural_rollover_claim_survives_repeated_refreshes(async_client, monkeypatch, reopens):
-    now = await _seed_account(weekly_only=True)
+@pytest.mark.parametrize(
+    ("reopens", "account_opt_in", "global_opt_in"),
+    [(False, True, True), (True, True, True), (False, False, True), (False, True, False)],
+)
+async def test_natural_rollover_claim_survives_repeated_refreshes(
+    async_client, monkeypatch, reopens, account_opt_in, global_opt_in
+):
+    now = await _seed_account(weekly_only=True, warmup=True)
+    async with SessionLocal() as session:
+        account = await AccountsRepository(session).get_by_id("reset-recovery")
+        assert account is not None
+        account.limit_warmup_enabled = account_opt_in
+        settings = await SettingsRepository(session).get_or_create()
+        settings.limit_warmup_enabled = global_opt_in
+        await session.commit()
+        await get_settings_cache().invalidate(propagate=False)
     reset_at = now - 60
     async with SessionLocal() as session:
         await AccountsRepository(session).update_status(
@@ -214,8 +248,12 @@ async def test_natural_rollover_claim_survives_repeated_refreshes(async_client, 
             await updater._refresh_account(
                 account, usage_account_id=account.chatgpt_account_id, allow_rollover_wake=True
             )
-    wake.assert_awaited_once()
-    assert fetch.await_count == 4
+    if account_opt_in and global_opt_in:
+        wake.assert_awaited_once()
+        assert fetch.await_count == 4
+    else:
+        wake.assert_not_awaited()
+        assert fetch.await_count == 3
     assert account.status == (AccountStatus.ACTIVE if reopens else AccountStatus.RATE_LIMITED)
 
 
@@ -324,7 +362,7 @@ async def test_rollover_claim_is_atomic_and_does_not_hide_warmup_history(async_c
     from app.modules.usage.repository import UsageWindowWrite
     from app.modules.usage.reset_recovery import claim_rollover_wake
 
-    now = await _seed_account(weekly_only=True)
+    now = await _seed_account(weekly_only=True, warmup=True)
     async with SessionLocal() as session:
         account = await AccountsRepository(session).get_by_id("reset-recovery")
         assert account is not None
@@ -336,10 +374,14 @@ async def test_rollover_claim_is_atomic_and_does_not_hide_warmup_history(async_c
             attempted_at=utcnow(),
         )
         assert ordinary is not None
-    window = UsageWindowWrite(window="secondary", used_percent=100, reset_at=now - 60, window_minutes=10080)
+    window = UsageWindowWrite(
+        window="secondary", used_percent=100, reset_at=now - 60, reset_at_is_absolute=True, window_minutes=10080
+    )
     claims = await asyncio.gather(*(claim_rollover_wake(account, [window]) for _ in range(2)))
     assert sum(claim is not None for claim in claims) == 1
-    next_window = UsageWindowWrite(window="secondary", used_percent=100, reset_at=now - 10, window_minutes=10080)
+    next_window = UsageWindowWrite(
+        window="secondary", used_percent=100, reset_at=now - 10, reset_at_is_absolute=True, window_minutes=10080
+    )
     assert await claim_rollover_wake(account, [next_window]) is not None
     async with SessionLocal() as session:
         latest = await LimitWarmupRepository(session).latest_attempt_for_account(account.id)
@@ -353,10 +395,12 @@ async def test_reset_removes_only_quota_error_backoff(async_client, monkeypatch,
     async with SessionLocal() as session:
         account = await AccountsRepository(session).get_by_id("reset-recovery")
         assert account is not None
-        if transient_count:
-            await balancer.record_errors(account, transient_count)
-        for _ in range(4):
-            await balancer.mark_rate_limit(account, {"message": "Try again in 3600s"})
+        with monkeypatch.context() as earlier:
+            earlier.setattr(time, "time", lambda: now - 2)
+            if transient_count:
+                await balancer.record_errors(account, transient_count)
+            for _ in range(4):
+                await balancer.mark_rate_limit(account, {"message": "Try again in 3600s"})
 
     async def fresh(self, account, **kwargs):
         return account

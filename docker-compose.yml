@@ -43,7 +43,7 @@ services:
     build:
       context: ./frontend
       dockerfile_inline: |
-        FROM oven/bun:1.3.14-alpine
+        FROM oven/bun:1.4.5-alpine
         WORKDIR /app
         COPY package.json bun.lock ./
         RUN bun install --frozen-lockfile
@@ -72,6 +72,11 @@ services:
       - sh
       - -ceu
       - |
+        if [ -f /var/lib/postgresql/19/docker/PG_VERSION ]; then
+          echo >&2 "Detected a PostgreSQL 19 cluster at /var/lib/postgresql/19/docker."
+          echo >&2 "Refusing to start PostgreSQL 18. See docs/database.md#postgresql-19-compose-volume-recovery."
+          exit 1
+        fi
         if [ -f /var/lib/postgresql/PG_VERSION ]; then
           echo >&2 "Detected a pre-Postgres-18 data directory at /var/lib/postgresql."
           echo >&2 "Run: docker compose --profile postgres-upgrade run --rm postgres-upgrade"
@@ -115,7 +120,7 @@ services:
     restart: unless-stopped
 
   postgres-upgrade:
-    image: pgautoupgrade/pgautoupgrade:18-alpine@sha256:5d287ede0df43f7f448b7e56f8c4f6a79197318b15d90254a9d6a85eb7686fb0
+    image: pgautoupgrade/pgautoupgrade:18-alpine@sha256:bd4b69c5a6d1758fa68e19c6c4b44e4ffd2743908cf9e9e8f9143e02802c517a
     profiles: ["postgres-upgrade"]
     environment:
       POSTGRES_USER: codex_lb

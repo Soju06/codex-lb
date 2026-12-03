@@ -159,5 +159,5 @@ async def test_probe_uses_resolved_route_and_closes_transport(monkeypatch):
     )
     assert client.request.await_args.kwargs["route"] is route
     assert client.request.await_args.kwargs["headers"]["chatgpt-account-id"] == "workspace"
-    assert client.request.await_args.kwargs["json"]["max_output_tokens"] == 1
+    assert "max_output_tokens" not in client.request.await_args.kwargs["json"]
     client.close.assert_awaited_once()

@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from datetime import timezone
 
-from app.core.clients.usage_probe import DEFAULT_PROBE_MODEL
+from app.core import usage as usage_core
+from app.core.config.settings_cache import get_settings_cache
+from app.core.openai.host_models import resolve_default_host_model
 from app.core.utils.time import naive_utc_to_epoch, utcnow
 from app.db.models import Account, AccountStatus, UsageHistory
 from app.db.session import get_background_session
 from app.modules.limit_warmup.repository import LimitWarmupRepository
 from app.modules.usage.repository import UsageWindowWrite
 
+BLOCK_RESET_MATCH_TOLERANCE_SECONDS = 5
 RECOVERABLE_STATUSES = (AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED)
 HARD_BLOCKED_STATUSES = (AccountStatus.PAUSED, AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED)
 
@@ -59,19 +63,90 @@ def reset_confirmed(
     return False
 
 
+def reset_credit_cleared_block(
+    account: Account,
+    *,
+    started_at: float,
+    baseline: Collection[UsageHistory],
+    fresh: Sequence[UsageWindowWrite],
+) -> bool:
+    """Tie early recovery to the specific 429 window and pre-consume snapshot."""
+    if account.status != AccountStatus.RATE_LIMITED or account.blocked_at is None or account.reset_at is None:
+        return False
+    if account.blocked_at >= math.floor(started_at):
+        return False
+    tolerance = BLOCK_RESET_MATCH_TOLERANCE_SECONDS
+    if any(row.recorded_at.replace(tzinfo=timezone.utc).timestamp() > started_at for row in baseline):
+        return False
+    matching = [
+        row for row in baseline if row.reset_at is not None and abs(row.reset_at - account.reset_at) <= tolerance
+    ]
+    if len(matching) != 1:
+        return False
+    previous = matching[0]
+    duration = previous.window_minutes
+    if previous.reset_at_is_absolute is not True or previous.reset_at is None or not duration:
+        return False
+    if sum(row.window_minutes == duration for row in baseline) != 1:
+        return False
+    if not any(row.window in ("primary", "monthly") for row in fresh) and (
+        len(baseline) != 1 or not usage_core.is_weekly_window_minutes(duration)
+    ):
+        return False
+    if any(not math.isfinite(row.used_percent) or not 0 <= row.used_percent < 100 for row in fresh):
+        return False
+    # Weekly observations can move between slots. Match their duration.
+    fresh_matches = [row for row in fresh if row.window_minutes == duration]
+    if len(fresh_matches) != 1:
+        return False
+    current = fresh_matches[0]
+    if any(
+        row.used_percent >= 100
+        and row.reset_at is not None
+        and row.reset_at > time.time()
+        and not any(candidate.window_minutes == row.window_minutes for candidate in fresh)
+        for row in baseline
+    ):
+        return False
+    return (
+        math.isfinite(previous.used_percent)
+        and current.used_percent < previous.used_percent
+        and current.reset_at_is_absolute is True
+        and current.reset_at is not None
+        and current.reset_at >= previous.reset_at + 60
+        and current.reset_at > time.time()
+    )
+
+
+async def rollover_wake_enabled(account: Account) -> bool:
+    # A scheduled model invocation uses the operator's warm-up opt-ins.
+    return (
+        account.status not in HARD_BLOCKED_STATUSES
+        and bool(account.chatgpt_account_id)
+        and account.limit_warmup_enabled
+        and (await get_settings_cache().get()).limit_warmup_enabled
+    )
+
+
 async def claim_rollover_wake(account: Account, windows: Sequence[UsageWindowWrite]) -> int | None:
     """Persist the attempt before I/O, including failures and worker restarts."""
-    if account.status in HARD_BLOCKED_STATUSES or not account.chatgpt_account_id:
+    if not await rollover_wake_enabled(account):
         return None
     for row in windows:
-        if row.used_percent < 100 or row.reset_at is None or row.reset_at > time.time():
+        if (
+            not math.isfinite(row.used_percent)
+            or row.used_percent < 100
+            or row.reset_at_is_absolute is not True
+            or row.reset_at is None
+            or row.reset_at > time.time()
+        ):
             continue
         async with get_background_session() as session:
             attempt = await LimitWarmupRepository(session).try_create_attempt(
                 account_id=account.id,
                 window=f"reset_recovery:{row.window}",
                 reset_at=row.reset_at,
-                model=DEFAULT_PROBE_MODEL,
+                model=resolve_default_host_model(),
                 attempted_at=utcnow(),
                 reset_at_tolerance_seconds=5,
             )

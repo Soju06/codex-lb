@@ -24873,6 +24873,60 @@ async def test_process_http_bridge_upstream_text_masks_failed_replay_usage_limit
 
 
 @pytest.mark.asyncio
+async def test_process_http_bridge_upstream_text_settles_cr_delimited_error_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Upstream sends some request errors as pretty-printed JSON. The bridge
+    must still match the error to the waiting request instead of dropping it
+    and waiting for response.created until the idle timeout."""
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    monkeypatch.setattr(service, "_write_request_log", AsyncMock())
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-multi-line-error",
+        model="gpt-5.5",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        awaiting_response_created=True,
+        event_queue=asyncio.Queue(),
+        request_text='{"type":"response.create","model":"gpt-5.5","input":"hello"}',
+        transport="http",
+    )
+    session = _make_bridge_session(
+        key_value="multi-line-error",
+        pending_requests=deque([request_state]),
+        queued_request_count=1,
+    )
+    error_text = json.dumps(
+        {
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "code": None,
+                "message": "Response input messages must contain the word 'json' in some form to use "
+                "'text.format' of type 'json_object'.",
+                "param": "input",
+            },
+            "status": 400,
+        },
+        indent=2,
+    ).replace("\n", "\r")
+
+    await service._process_http_bridge_upstream_text(session, error_text)
+
+    assert list(session.pending_requests) == []
+    assert session.queued_request_count == 0
+    event_queue = request_state.event_queue
+    assert event_queue is not None
+    terminal = await asyncio.wait_for(event_queue.get(), timeout=1.0)
+    assert terminal is not None
+    assert "must contain the word 'json'" in terminal
+    assert proxy_service.parse_sse_data_json(terminal) is not None
+
+
+@pytest.mark.asyncio
 async def test_process_http_bridge_upstream_text_preserves_raw_error_but_finalizes_metadata(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -47298,7 +47352,10 @@ async def test_process_http_bridge_upstream_text_fast_path_only_frames_text_that
     assert _relay_parity_parallel_patch_inputs(downstream_blocks[-1]) == ["C"]
     assert "response.output_text.delta" in fast_path_event_types
     assert "response.reasoning_summary_text.delta" in fast_path_event_types
-    assert "response.output_item.done" not in fast_path_event_types
+    # The original tool frame is valid at ingress. Once deduplication rewrites
+    # its arguments, the downstream block must carry the new serialization.
+    assert upstream_texts[-1] not in downstream_blocks[-1]
+    assert downstream_blocks[-1].splitlines()[0] == "event: response.output_item.done"
 
 
 @pytest.mark.asyncio

@@ -124,6 +124,71 @@ async def test_dashboard_reset_clears_confirmed_reset_during_429_cooldown(
     assert listing.json()["accounts"][0]["status"] == "active"
 
 
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        ("confirmed", AccountStatus.ACTIVE),
+        ("unchanged", AccountStatus.QUOTA_EXCEEDED),
+        ("other_window", AccountStatus.QUOTA_EXCEEDED),
+        ("sibling_exhausted", AccountStatus.QUOTA_EXCEEDED),
+        ("newer_block", AccountStatus.QUOTA_EXCEEDED),
+    ],
+)
+async def test_dashboard_reset_quota_exceeded_before_cooldown_expires(async_client, monkeypatch, outcome, expected):
+    now = await _seed_account()
+    deadline = now + (7200 if outcome == "other_window" else 3600)
+    async with SessionLocal() as session:
+        await AccountsRepository(session).update_status(
+            "reset-recovery", AccountStatus.QUOTA_EXCEEDED, None, deadline, blocked_at=now - 10
+        )
+
+    async def fresh(self, account, **kwargs):
+        return account
+
+    monkeypatch.setattr(AuthManager, "ensure_fresh", fresh)
+
+    async def consume(*args, **kwargs):
+        if outcome == "newer_block":
+            async with SessionLocal() as session:
+                await AccountsRepository(session).update_status(
+                    "reset-recovery", AccountStatus.QUOTA_EXCEEDED, None, deadline, blocked_at=int(time.time())
+                )
+        return ConsumeRateLimitResetCreditResponse(code="reset", windows_reset=1)
+
+    monkeypatch.setattr("app.modules.accounts.service.consume_rate_limit_reset_credit", consume)
+    payload = UsagePayload.model_validate(
+        {
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 100 if outcome == "sibling_exhausted" else 0,
+                    "reset_at": now + 18000,
+                    "limit_window_seconds": 18000,
+                },
+                "secondary_window": {
+                    "used_percent": 0,
+                    "reset_at": deadline if outcome == "unchanged" else now + 604800,
+                    "limit_window_seconds": 604800,
+                },
+            },
+        }
+    )
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", AsyncMock(return_value=payload))
+    monkeypatch.setattr("app.modules.usage.updater.send_usage_probe", AsyncMock(return_value=429))
+
+    response = await async_client.post("/api/accounts/reset-recovery/usage-reset-credits/consume")
+    assert response.status_code == 200, response.text
+    assert response.json()["accountStatusAfter"] == expected.value
+    async with SessionLocal() as session:
+        account = await AccountsRepository(session).get_by_id("reset-recovery")
+        assert account is not None
+        assert account.status == expected
+        if expected == AccountStatus.ACTIVE:
+            assert account.blocked_at is None and account.reset_at is None
+        else:
+            assert account.blocked_at is not None and account.reset_at == deadline
+
+
 @pytest.mark.parametrize("outcome", ["reset", "unchanged", "fetch_failure", "newer_block", "paused"])
 async def test_dashboard_reset_wakes_stale_usage_once(async_client, monkeypatch, outcome):
     now = await _seed_account(weekly_only=True, old_baseline=True)
@@ -354,7 +419,8 @@ async def test_other_consume_endpoints_recover_using_real_updater(async_client, 
         assert fetch.await_args.kwargs["access_token"] == "synthetic-caller-token"
 
 
-async def test_rollover_claim_is_atomic_and_does_not_hide_warmup_history(async_client):
+@pytest.mark.parametrize("legacy_slot", [None, "primary", "secondary"])
+async def test_rollover_claim_is_atomic_and_does_not_hide_warmup_history(async_client, legacy_slot):
     import asyncio
 
     from app.core.utils.time import utcnow
@@ -374,11 +440,29 @@ async def test_rollover_claim_is_atomic_and_does_not_hide_warmup_history(async_c
             attempted_at=utcnow(),
         )
         assert ordinary is not None
+        if legacy_slot:
+            legacy = await LimitWarmupRepository(session).try_create_attempt(
+                account_id=account.id,
+                window=f"reset_recovery:{legacy_slot}",
+                reset_at=now - 60,
+                model="synthetic",
+                attempted_at=utcnow(),
+            )
+            assert legacy is not None
     window = UsageWindowWrite(
         window="secondary", used_percent=100, reset_at=now - 60, reset_at_is_absolute=True, window_minutes=10080
     )
-    claims = await asyncio.gather(*(claim_rollover_wake(account, [window]) for _ in range(2)))
-    assert sum(claim is not None for claim in claims) == 1
+    moved = UsageWindowWrite(
+        window="primary", used_percent=100, reset_at=now - 59, reset_at_is_absolute=True, window_minutes=10080
+    )
+    claims = await asyncio.gather(claim_rollover_wake(account, [window]), claim_rollover_wake(account, [moved]))
+    assert sum(claim is not None for claim in claims) == (0 if legacy_slot else 1)
+    if legacy_slot is None:
+        separate = UsageWindowWrite(
+            window="primary", used_percent=100, reset_at=now - 60, reset_at_is_absolute=True, window_minutes=300
+        )
+        assert await claim_rollover_wake(account, [separate]) is not None
+        assert await claim_rollover_wake(account, [separate]) is None
     next_window = UsageWindowWrite(
         window="secondary", used_percent=100, reset_at=now - 10, reset_at_is_absolute=True, window_minutes=10080
     )

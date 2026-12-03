@@ -70,8 +70,8 @@ def reset_credit_cleared_block(
     baseline: Collection[UsageHistory],
     fresh: Sequence[UsageWindowWrite],
 ) -> bool:
-    """Tie early recovery to the specific 429 window and pre-consume snapshot."""
-    if account.status != AccountStatus.RATE_LIMITED or account.blocked_at is None or account.reset_at is None:
+    """Tie early recovery to the blocked window and pre-consume snapshot."""
+    if account.status not in RECOVERABLE_STATUSES or account.blocked_at is None or account.reset_at is None:
         return False
     if account.blocked_at >= math.floor(started_at):
         return False
@@ -139,16 +139,25 @@ async def claim_rollover_wake(account: Account, windows: Sequence[UsageWindowWri
             or row.reset_at_is_absolute is not True
             or row.reset_at is None
             or row.reset_at > time.time()
+            or row.window_minutes is None
+            or row.window_minutes <= 0
         ):
             continue
         async with get_background_session() as session:
             attempt = await LimitWarmupRepository(session).try_create_attempt(
                 account_id=account.id,
-                window=f"reset_recovery:{row.window}",
+                window=f"reset_recovery:{row.window_minutes}",
                 reset_at=row.reset_at,
                 model=resolve_default_host_model(),
                 attempted_at=utcnow(),
-                reset_at_tolerance_seconds=5,
+                reset_at_tolerance_seconds=BLOCK_RESET_MATCH_TOLERANCE_SECONDS,
+                # Old claims lack duration, so an overlapping deadline must
+                # count even if the latest report uses a different slot.
+                equivalent_windows=(
+                    "reset_recovery:primary",
+                    "reset_recovery:secondary",
+                    "reset_recovery:monthly",
+                ),
             )
             if attempt is not None:
                 return attempt.id

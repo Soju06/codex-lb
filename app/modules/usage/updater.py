@@ -961,7 +961,7 @@ class UsageUpdater:
             reset_credit_snapshot=(fetch_started_at, tuple(entry.id for entry in entries if entry is not None))
             if confirmed and usage_written
             else None,
-            can_override_rate_limit_cooldown=reset_credit_redemption is not None,
+            can_override_quota_cooldown=reset_credit_redemption is not None,
         )
         if allow_rollover_wake and not recovered and _block_marker(account) == original_block:
             attempt_id = await claim_rollover_wake(account, snapshot_windows)
@@ -1083,11 +1083,12 @@ class UsageUpdater:
         secondary: UsageWindow | None,
         monthly: UsageWindow | None = None,
         reset_credit_snapshot: tuple[datetime, tuple[int, ...]] | None = None,
-        can_override_rate_limit_cooldown: bool = False,
+        can_override_quota_cooldown: bool = False,
     ) -> bool:
         if not self._auth_manager:
             return False
         expected_usage_snapshot = reset_credit_snapshot
+        confirmed_redemption = reset_credit_snapshot is not None and can_override_quota_cooldown
         if account.status == AccountStatus.RATE_LIMITED:
             if account.blocked_at is not None:
                 # An account marked RATE_LIMITED by an actual 429 always
@@ -1108,9 +1109,8 @@ class UsageUpdater:
                 cooldown_deadline = plausible_rate_limit_reset_at(account.reset_at, now=now) or (
                     float(account.blocked_at) + RATE_LIMITED_MIN_COOLDOWN_SECONDS
                 )
-                if now < cooldown_deadline:
-                    if reset_credit_snapshot is None or not can_override_rate_limit_cooldown:
-                        return False
+                if now < cooldown_deadline and not confirmed_redemption:
+                    return False
             long_window = monthly or secondary
             if primary is None and monthly is None:
                 # Secondary-only evidence needs a confirmed weekly reset.
@@ -1126,7 +1126,11 @@ class UsageUpdater:
             target_reset_at = None
             expected_status = AccountStatus.RATE_LIMITED
         elif account.status == AccountStatus.QUOTA_EXCEEDED:
-            if account.blocked_at is not None and time.time() < account.blocked_at + QUOTA_EXCEEDED_COOLDOWN_SECONDS:
+            if (
+                not confirmed_redemption
+                and account.blocked_at is not None
+                and time.time() < account.blocked_at + QUOTA_EXCEEDED_COOLDOWN_SECONDS
+            ):
                 return False
             long_window = monthly or secondary
             windows = [window for window in (primary, long_window) if window is not None]

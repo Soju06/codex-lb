@@ -21,6 +21,7 @@ from typing import Any, cast
 
 import pytest
 
+from app.core.balancer.logic import RATE_LIMIT_RESET_MAX_HORIZON_SECONDS, upstream_reset_deadline
 from app.core.balancer.types import UpstreamError
 from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
 from app.modules.proxy import service as proxy_service
@@ -428,3 +429,19 @@ async def test_deferred_quota_reset_uses_frame_time(
     await service._drain_deferred_keyed_stream_health(request)
     assert applied == ([] if deadline is None else [{"resets_at": deadline}])
     assert request.deferred_keyed_stream_health == []
+
+
+@pytest.mark.parametrize("relative", [True, False])
+def test_deferred_quota_reset_at_horizon_survives_handler_validation(relative: bool) -> None:
+    observed_at = 1000.25
+    now = observed_at + 0.125
+    deadline = observed_at + RATE_LIMIT_RESET_MAX_HORIZON_SECONDS
+    metadata: UpstreamError = (
+        {"resets_in_seconds": RATE_LIMIT_RESET_MAX_HORIZON_SECONDS} if relative else {"resets_at": deadline}
+    )
+    penalty = support._DeferredKeyedStreamHealthPenalty(
+        account=cast(Any, SimpleNamespace()), error=metadata, code="usage_limit_reached", observed_at=observed_at
+    )
+    error = penalty.error_at_settlement(now)
+    assert error is not None
+    assert upstream_reset_deadline(error, now=now) == deadline

@@ -46,6 +46,23 @@ def test_preview_reports_only_mismatch_without_writing(tmp_path: Path, capsys: p
     assert json.loads(captured.err.splitlines()[-1])["phase"] == "discovery"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permits backslashes in directory names")
+def test_preview_reads_only_the_selected_codex_home(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    selected = tmp_path / r"work\codex #1"
+    neighbor = tmp_path / "work" / "codex #1"
+    for home in (selected, neighbor):
+        home.mkdir(parents=True)
+        make_home(home)
+    with sqlite3.connect(neighbor / "state_5.sqlite") as conn:
+        conn.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'split'")
+    cli.main(
+        ["codex-sessions", "metadata-mismatches", "--provider", "codex-lb", "--codex-home", str(selected), "--json"]
+    )
+    assert json.loads(capsys.readouterr().out)["mismatches"] == [
+        {"session_id": "split", "providers": ["codex-lb", "openai"]}
+    ]
+
+
 def test_confirmed_repair_preserves_other_sessions_and_backup(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

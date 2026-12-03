@@ -9,7 +9,7 @@ import stat
 import sys
 from collections.abc import Generator
 from contextlib import ExitStack, closing, contextmanager
-from pathlib import Path
+from pathlib import Path, PurePath
 from tempfile import TemporaryDirectory, gettempdir
 from urllib.parse import quote
 
@@ -22,7 +22,7 @@ _SQLITE_HEADER_PREFIX = b"SQLite format 3\0"
 def connect_sqlite(db_path: Path, *, read_only: bool = False, immutable: bool = False) -> sqlite3.Connection:
     target = str(db_path)
     if read_only:
-        quoted_path = _quote_sqlite_uri_path(str(db_path.resolve()))
+        quoted_path = _quote_sqlite_uri_path(db_path.resolve())
         immutable_flag = "&immutable=1" if immutable else ""
         target = f"file:{quoted_path}?mode=ro{immutable_flag}"
     conn = sqlite3.connect(target, timeout=5, uri=read_only)
@@ -30,8 +30,8 @@ def connect_sqlite(db_path: Path, *, read_only: bool = False, immutable: bool = 
     return conn
 
 
-def _quote_sqlite_uri_path(path_text: str) -> str:
-    return quote(path_text.replace("\\", "/"), safe="/:")
+def _quote_sqlite_uri_path(path: PurePath) -> str:
+    return quote(path.as_posix(), safe="/:")
 
 
 def _linux_mount_id(fd: int) -> str:

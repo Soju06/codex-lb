@@ -11,6 +11,7 @@ from contextlib import ExitStack, closing
 from pathlib import Path
 from tempfile import NamedTemporaryFile, mkdtemp
 
+from app import codex_session_sqlite
 from app.codex_session_metadata import (
     SUPPORTED_PROVIDERS,
     JsonlMetadata,
@@ -20,13 +21,8 @@ from app.codex_session_metadata import (
     discover_metadata,
     file_identity,
     read_metadata,
-    read_state_database,
     rewritten_metadata_header,
     validate_provider,
-)
-from app.codex_sessions_retag import (
-    _backup_sqlite_db,
-    _connect_sqlite,
 )
 
 
@@ -80,7 +76,7 @@ def _stage_state_updates(
     transactions: ExitStack, path: Path, rows: Sequence[StateMetadata], provider: str, progress: Progress
 ) -> None:
     try:
-        conn = transactions.enter_context(closing(_connect_sqlite(path)))
+        conn = transactions.enter_context(closing(codex_session_sqlite.connect_sqlite(path)))
         transactions.enter_context(conn)
         _execute_state_updates(conn, rows, provider, progress)
     except sqlite3.OperationalError as exc:
@@ -121,7 +117,7 @@ def _check_plan(plan: MetadataPlan) -> None:
     for path in sorted({item.path for item in plan.rows}):
         if path.is_symlink():
             raise ValueError(f"State database changed since discovery: {path}")
-        with read_state_database(path) as conn:
+        with codex_session_sqlite.read_state_database(path) as conn:
             for item in plan.rows:
                 if item.path == path:
                     if file_identity(path)[:2] != item.identity:
@@ -145,8 +141,9 @@ def _backup(plan: MetadataPlan, home: Path, backup: Path, progress: Progress) ->
         progress("backup", 1)
     for path in sorted({item.path for item in plan.rows}):
         try:
-            _backup_sqlite_db(path, backup / path.name)
-        except sqlite3.Error as exc:
+            with codex_session_sqlite.read_state_database(path) as source:
+                codex_session_sqlite.backup_database(source, backup / path.name)
+        except (sqlite3.Error, ValueError) as exc:
             raise ValueError(f"Cannot snapshot state database {path}: {exc}") from exc
         progress("backup", 1)
 
@@ -188,7 +185,7 @@ def _verify(plan: MetadataPlan, provider: str, headers: Mapping[Path, bytes], pr
             raise ValueError(f"Session verification failed: {item.path}")
         progress("verification", 1)
     for path in sorted({item.path for item in plan.rows}):
-        with read_state_database(path) as conn:
+        with codex_session_sqlite.read_state_database(path) as conn:
             for item in plan.rows:
                 if item.path == path:
                     rows = conn.execute(

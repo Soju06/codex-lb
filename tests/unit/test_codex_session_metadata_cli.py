@@ -349,10 +349,10 @@ def test_directory_traversal_error_fails_closed_before_mutation(
 def test_sqlite_direct_write_rejection_refuses_copy_fallback(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import app.codex_session_repair as repair
+    from app import codex_session_sqlite
 
     make_home(tmp_path)
-    real_connect = repair._connect_sqlite
+    real_connect = codex_session_sqlite.connect_sqlite
     state_path = (tmp_path / "state_5.sqlite").resolve()
 
     def reject_direct_write(path: Path, *, read_only: bool = False, immutable: bool = False) -> sqlite3.Connection:
@@ -360,7 +360,7 @@ def test_sqlite_direct_write_rejection_refuses_copy_fallback(
             raise sqlite3.OperationalError("unable to open database file")
         return real_connect(path, read_only=read_only, immutable=immutable)
 
-    monkeypatch.setattr(repair, "_connect_sqlite", reject_direct_write)
+    monkeypatch.setattr(codex_session_sqlite, "connect_sqlite", reject_direct_write)
     with sqlite3.connect(state_path) as conn:
         conn.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'split'")
         before_rows = dict(conn.execute("SELECT id, model_provider FROM threads"))
@@ -459,7 +459,7 @@ def test_repair_when_posix_chown_is_unavailable(tmp_path: Path, monkeypatch: pyt
 def test_unreadable_state_database_fails_without_partial_result(
     tmp_path: Path, command: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from app import codex_session_metadata, codex_sessions_retag
+    from app import codex_session_sqlite
 
     make_home(tmp_path)
     (tmp_path / "state_5.sqlite-journal").touch()
@@ -469,8 +469,7 @@ def test_unreadable_state_database_fails_without_partial_result(
         assert read_only and path == tmp_path / "state_5.sqlite"
         raise sqlite3.OperationalError("unable to open database file")
 
-    monkeypatch.setattr(codex_session_metadata, "_connect_sqlite", refuse_read)
-    monkeypatch.setattr(codex_sessions_retag, "_connect_sqlite", refuse_read)
+    monkeypatch.setattr(codex_session_sqlite, "connect_sqlite", refuse_read)
     args = ["codex-sessions", command, "--provider", "codex-lb", "--codex-home", str(tmp_path), "--session-id", "split"]
     if command == "repair-metadata":
         args.append("--yes")
@@ -480,10 +479,53 @@ def test_unreadable_state_database_fails_without_partial_result(
     assert snapshot(tmp_path) == before
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux SQLite rollback locking required")
+@pytest.mark.parametrize("writable", [True, False])
+def test_mounted_backup_retains_rows_before_targeted_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writable: bool
+) -> None:
+    from app import codex_session_sqlite
+
+    make_home(tmp_path)
+    database = tmp_path / "state_5.sqlite"
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'split'")
+    before = snapshot(tmp_path)
+    connect = codex_session_sqlite.connect_sqlite
+
+    def restricted_open(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
+        if path == database and (read_only or not writable):
+            raise sqlite3.OperationalError("unable to open database file")
+        return connect(path, read_only=read_only)
+
+    monkeypatch.setattr(codex_session_sqlite, "connect_sqlite", restricted_open)
+    args = repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes")
+    if writable:
+        cli.main(args)
+    else:
+        with pytest.raises(SystemExit, match="State database rejected direct write"):
+            cli.main(args)
+        assert all((tmp_path / name).read_bytes() == data for name, data in before.items())
+    backups = list((tmp_path / "backups/session-metadata-repair").glob("repair-*/state_5.sqlite"))
+    assert len(backups) == 1
+    with sqlite3.connect(backups[0]) as backup:
+        assert backup.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert backup.execute("SELECT id, model_provider FROM threads ORDER BY id").fetchall() == [
+            ("split", "openai"),
+            ("unrelated", "openai"),
+        ]
+    with sqlite3.connect(database) as current:
+        assert current.execute("SELECT id, model_provider FROM threads ORDER BY id").fetchall() == [
+            ("split", "codex-lb" if writable else "openai"),
+            ("unrelated", "openai"),
+        ]
+    assert (tmp_path / "sessions/unrelated.jsonl").read_bytes() == before["sessions/unrelated.jsonl"]
+
+
 def test_failed_sqlite_snapshot_retains_backup_without_touching_originals(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from app import codex_sessions_retag
+    from app import codex_session_sqlite
 
     make_home(tmp_path)
     db_path = tmp_path / "state_5.sqlite"
@@ -491,13 +533,12 @@ def test_failed_sqlite_snapshot_retains_backup_without_touching_originals(
         connection.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'split'")
     before = snapshot(tmp_path)
 
-    def refuse_snapshot(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
-        assert path == db_path and read_only
-        raise sqlite3.OperationalError("unable to open database file")
+    def refuse_snapshot(source: sqlite3.Connection, destination: Path) -> None:
+        assert source.execute("SELECT COUNT(*) FROM threads").fetchone() == (2,)
+        assert destination.name == db_path.name
+        raise sqlite3.OperationalError("disk I/O error")
 
-    # Discovery and preflight are readable, but the retag snapshot helper
-    # still needs a working connection to the original database.
-    monkeypatch.setattr(codex_sessions_retag, "_connect_sqlite", refuse_snapshot)
+    monkeypatch.setattr(codex_session_sqlite, "backup_database", refuse_snapshot)
     with pytest.raises(SystemExit, match=r"retained backup at .*Cannot snapshot state database .*state_5[.]sqlite"):
         cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
 
@@ -513,19 +554,19 @@ def test_preview_uses_only_clean_locked_rollback_snapshot(
 ) -> None:
     from contextlib import ExitStack, closing
 
-    from app import codex_session_metadata
+    from app import codex_session_sqlite
 
     make_home(tmp_path)
     home = tmp_path
     database = home / "state_5.sqlite"
-    connect = codex_session_metadata._connect_sqlite
+    connect = codex_session_sqlite.connect_sqlite
 
     def deny_mount(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
         if path == database:
             raise sqlite3.OperationalError("unable to open database file")
         return connect(path, read_only=read_only)
 
-    monkeypatch.setattr(codex_session_metadata, "_connect_sqlite", deny_mount)
+    monkeypatch.setattr(codex_session_sqlite, "connect_sqlite", deny_mount)
     with ExitStack() as fixtures:
         if journal == "wal":
             connection = fixtures.enter_context(closing(sqlite3.connect(database)))
@@ -537,14 +578,14 @@ def test_preview_uses_only_clean_locked_rollback_snapshot(
                 assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
             assert not database.with_name(database.name + "-wal").exists()
         elif journal == "file_mount":
-            mount_id = codex_session_metadata._linux_mount_id
+            mount_id = codex_session_sqlite._linux_mount_id
 
             def separate_mount(fd: int) -> str:
                 if os.readlink(f"/proc/self/fd/{fd}") == str(database):
                     return "simulated-file-mount"
                 return mount_id(fd)
 
-            monkeypatch.setattr(codex_session_metadata, "_linux_mount_id", separate_mount)
+            monkeypatch.setattr(codex_session_sqlite, "_linux_mount_id", separate_mount)
         elif journal == "writer":
             worker = fixtures.enter_context(
                 subprocess.Popen(

@@ -2721,8 +2721,7 @@ class _HTTPBridgeRetryCircuitMixin:
             ):
                 return False
             if len(expected_episode) > 3 and (
-                fenced_state is None
-                or fenced_state.half_open_lease_generation != cast(tuple[float, int, int, int], expected_episode)[3]
+                fenced_state is None or fenced_state.half_open_lease_generation != expected_episode[3]
             ):
                 # A completion can arrive after its 600-second lease expired
                 # and a replacement probe claimed the same hard key. The

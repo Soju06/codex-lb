@@ -18,9 +18,22 @@ Source usage parsing MUST preserve reported nonnegative integer reasoning tokens
 
 #### Scenario: Unrepresentable source token count
 
-- **GIVEN** an upstream reports a token count outside the request-log database integer range
+- **GIVEN** an upstream reports an input or output token count outside the request-log database integer range
 - **WHEN** usage is parsed
 - **THEN** that usage is treated as unavailable rather than causing request-log persistence to overflow
 - **AND** the existing fail-closed behavior for API-key limits requiring usage is preserved
+
+#### Scenario: Unrepresentable source reasoning token count
+
+- **GIVEN** an upstream reports valid input and output counts but a reasoning count outside the request-log database integer range
+- **WHEN** usage is parsed
+- **THEN** reasoning tokens remain unknown and the valid usage is retained
+
+#### Scenario: A later source event reports invalid usage
+
+- **GIVEN** a previous streamed event reports valid usage
+- **WHEN** a later event's usage object fails validation
+- **THEN** the earlier snapshot is cleared and settlement uses the existing unavailable-usage behavior unless a newer event provides valid usage
+- **AND** an event with no usage object leaves the current snapshot unchanged
 
 ## MODIFIED Requirements

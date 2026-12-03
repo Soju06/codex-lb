@@ -1389,13 +1389,14 @@ class SourceStreamUsageParser:
         if not isinstance(parsed, dict):
             return
         if self._response_shape == "responses":
-            usage = _usage_from_responses_event(parsed)
+            has_usage, usage = _usage_from_responses_event(parsed)
             timings = _timings_from_responses_event(parsed)
             self._observe_responses_event(parsed)
         else:
+            has_usage = is_json_mapping(parsed.get("usage"))
             usage = _usage_from_chat_payload(parsed)
             timings = _timings_from_payload(parsed)
-        if usage is not None:
+        if has_usage:
             self._usage_holder.usage = usage
         if timings is not None:
             self._usage_holder.timings = timings
@@ -1441,12 +1442,17 @@ class SourceStreamUsageParser:
                 holder.delta_chars += len(delta)
 
 
-def _usage_from_responses_event(payload: Mapping[str, JsonValue]) -> SourceUsage | None:
+def _usage_from_responses_event(payload: Mapping[str, JsonValue]) -> tuple[bool, SourceUsage | None]:
     response = payload.get("response")
-    usage = _usage_from_responses_payload(response) if is_json_mapping(response) else None
-    if usage is None:
-        usage = _usage_from_responses_payload(payload)
-    return usage
+    nested_usage = response.get("usage") if is_json_mapping(response) else None
+    if is_json_mapping(nested_usage):
+        usage = _usage_from_responses_mapping(nested_usage)
+        if usage is not None:
+            return True, usage
+    top_level_usage = payload.get("usage")
+    if is_json_mapping(top_level_usage):
+        return True, _usage_from_responses_mapping(top_level_usage)
+    return is_json_mapping(nested_usage), None
 
 
 def _timings_from_responses_event(payload: Mapping[str, JsonValue]) -> SourceTimings | None:

@@ -722,8 +722,8 @@ async def lifespan(app: FastAPI):
         make_asgi_app = getattr(prometheus_module, "make_asgi_app")
         metrics_app = make_asgi_app(registry=scrape_registry)
         # log_config/log_level None: uvicorn applies both process-wide, and the
-        # stock config would replace the main server's handlers (including the
-        # log file) on uvicorn.* loggers and raise uvicorn.access to WARNING.
+        # stock config would replace the main server's handlers and formatters
+        # on uvicorn.* loggers and raise uvicorn.access to WARNING.
         config = uvicorn.Config(
             metrics_app,
             host="0.0.0.0",

@@ -69,7 +69,7 @@ def test_payload_too_large_message_is_distinct_from_generic_disconnect() -> None
     payload_message = UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
     assert "1009" in payload_message
     assert "message too big" in payload_message
-    assert "reduce the request size" in payload_message
+    assert "request or response" in payload_message
     # The generic disconnect wording stays available (and unchanged) for
     # every other close shape; the classified error never reuses it.
     assert "response.completed" in close_message

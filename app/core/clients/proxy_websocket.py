@@ -264,9 +264,8 @@ def _websocket_transport_error_code(exc: BaseException, *, uses_proxy: bool) -> 
 # their existing semantics.
 UPSTREAM_WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE: Final[int] = 1009
 UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE: Final[str] = (
-    "Upstream websocket rejected the response payload: message too big "
-    f"(close_code={UPSTREAM_WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE}); "
-    "reduce the request size"
+    "Upstream websocket message too big: a request or response exceeded the message-size limit "
+    f"(close_code={UPSTREAM_WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE})"
 )
 
 

@@ -407,7 +407,9 @@ async def _seed_bulk_history_plan_fixture(session: AsyncSession) -> None:
         )
         connection = await session.connection()
         raw_connection = await connection.get_raw_connection()
-        await raw_connection.driver_connection.copy_to_table(
+        driver = raw_connection.driver_connection
+        assert driver is not None
+        await driver.copy_to_table(
             "usage_history",
             source=BytesIO(rows.getvalue().encode()),
             columns=("account_id", "used_percent", "window", "recorded_at", "window_minutes"),

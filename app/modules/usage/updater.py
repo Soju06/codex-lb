@@ -24,6 +24,7 @@ from app.core.crypto import TokenEncryptor
 from app.core.plan_types import ACCOUNT_PLAN_TYPES, coerce_account_plan_type, normalize_account_plan_type
 from app.core.upstream_proxy import ResolvedUpstreamRoute, UpstreamProxyRouteError, resolve_upstream_route
 from app.core.usage.models import AdditionalRateLimitPayload, UsagePayload, UsageWindow
+from app.core.usage.refresh_activity import note_refresh_request
 from app.core.usage.refresh_policy import USAGE_REFRESH_INTERVAL_SECONDS
 from app.core.utils.request_id import get_request_id
 from app.core.utils.shared_future import wait_on_shared_future
@@ -241,6 +242,8 @@ class _UsageRefreshSingleflight:
         task = self._inflight.get(account_id)
         if task is None or task.done():
             return None
+        # A selector joining this shared fetch also depends on upstream activity.
+        note_refresh_request()
         return task
 
     def clear(self) -> None:
@@ -459,6 +462,7 @@ class UsageUpdater:
         deadline = _usage_request_refresh_deadlines.get(account_id)
         if deadline is not None and deadline > now:
             return None
+        note_refresh_request()
         _usage_request_refresh_deadlines[account_id] = now + _REQUEST_REFRESH_DEBOUNCE_SECONDS
         return _run_requested_refresh(account_id)
 

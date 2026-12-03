@@ -49,6 +49,7 @@ from app.core.resilience.network_recovery import (
 )
 from app.core.resilience.toggles import bind_resilience_toggles, set_resilience_toggles
 from app.core.upstream_proxy import UpstreamProxyRouteError
+from app.core.usage.refresh_activity import track_refresh_requests
 from app.core.utils.request_id import ensure_request_id
 from app.core.utils.retry import backoff_seconds
 from app.core.utils.shared_future import _await_task_deferring_cancellation
@@ -111,7 +112,12 @@ from app.modules.proxy.helpers import (
 from app.modules.proxy.http_continuation import http_continuation_signal
 from app.modules.proxy.load_balancer import AccountLease, AccountSelection
 from app.modules.proxy.replay_safety import responses_payload_is_account_neutral_fresh_replay
-from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED, selection_failure_response
+from app.modules.proxy.selection_errors import (
+    USAGE_LIMIT_REACHED,
+    UnattemptedSelectorError,
+    UnattemptedSelectorEvent,
+    selection_failure_response,
+)
 
 _REQUEST_TRANSPORT_HTTP = "http"
 _REQUEST_TRANSPORT_WEBSOCKET = "websocket"
@@ -501,6 +507,8 @@ class _StreamingRetryMixin:
         max_attempts = _facade()._STREAM_MAX_ACCOUNT_ATTEMPTS
         settled = False
         any_attempt_logged = False
+        # Selecting any account retires proof before freshness work can contact upstream.
+        selector_proof_unattempted = True
         upstream_transport_metric_status: str | None = None
         upstream_transport_metric_recorded = False
         network_recovery = ProcessNetworkRecovery(transport="stream", request_id=request_id)
@@ -1418,29 +1426,30 @@ class _StreamingRetryMixin:
                         require_preferred_account or payload_replay_required_account_id is not None
                     )
                     try:
-                        selection = await proxy._select_account_with_budget_compatible(
-                            deadline,
-                            request_id=request_id,
-                            kind="stream",
-                            api_key=api_key,
-                            affinity_policy=affinity,
-                            prefer_earlier_reset_accounts=prefer_earlier_reset,
-                            prefer_earlier_reset_window=_facade()._prefer_earlier_reset_window(settings),
-                            routing_strategy=routing_strategy,
-                            model=payload.model,
-                            service_tier=payload.service_tier,
-                            exclude_account_ids=excluded_account_ids,
-                            preferred_account_id=effective_preferred_account_id,
-                            require_security_work_authorized=require_security_work_authorized,
-                            lease_kind="stream",
-                            estimated_lease_tokens=estimated_lease_tokens,
-                            # Keep stored-object and file ownership strict. The
-                            # verified-fresh replay branch below removes its
-                            # anchor before it permits cross-account movement.
-                            fallback_on_preferred_account_unavailable=not (
-                                effective_require_preferred_account or file_required_preferred_account
-                            ),
-                        )
+                        with track_refresh_requests() as refresh_activity:
+                            selection = await proxy._select_account_with_budget_compatible(
+                                deadline,
+                                request_id=request_id,
+                                kind="stream",
+                                api_key=api_key,
+                                affinity_policy=affinity,
+                                prefer_earlier_reset_accounts=prefer_earlier_reset,
+                                prefer_earlier_reset_window=_facade()._prefer_earlier_reset_window(settings),
+                                routing_strategy=routing_strategy,
+                                model=payload.model,
+                                service_tier=payload.service_tier,
+                                exclude_account_ids=excluded_account_ids,
+                                preferred_account_id=effective_preferred_account_id,
+                                require_security_work_authorized=require_security_work_authorized,
+                                lease_kind="stream",
+                                estimated_lease_tokens=estimated_lease_tokens,
+                                # Keep stored-object and file ownership strict. The
+                                # verified-fresh replay branch below removes its
+                                # anchor before it permits cross-account movement.
+                                fallback_on_preferred_account_unavailable=not (
+                                    effective_require_preferred_account or file_required_preferred_account
+                                ),
+                            )
                     except ProxyResponseError as exc:
                         await _drain_pending_post_refresh_penalty_on_terminal(settlement)
                         error = _parse_openai_error(exc.payload)
@@ -1479,6 +1488,8 @@ class _StreamingRetryMixin:
                         yield format_sse_event(event)
                         return
                     account = selection.account
+                    if account is not None or refresh_activity.requested:
+                        selector_proof_unattempted = False
                     current_account_lease = selection.lease
                     if selection.lease is not None:
                         account_leases.append(selection.lease)
@@ -1665,8 +1676,10 @@ class _StreamingRetryMixin:
                             client_ip=client_ip,
                         )
                         if propagate_http_errors:
-                            raise ProxyResponseError(status_code, error_payload)
-                        yield format_sse_event(
+                            raise (UnattemptedSelectorError if selector_proof_unattempted else ProxyResponseError)(
+                                status_code, error_payload
+                            )
+                        event = format_sse_event(
                             response_failed_event(
                                 USAGE_LIMIT_REACHED,
                                 no_accounts_msg,
@@ -1675,6 +1688,7 @@ class _StreamingRetryMixin:
                                 resets_at=selection.resets_at,
                             )
                         )
+                        yield UnattemptedSelectorEvent(event) if selector_proof_unattempted else event
                         return
                     if selection.error_code in _LOCAL_ACCOUNT_CAP_ERROR_CODES:
                         await _drain_pending_post_refresh_penalty_on_terminal(settlement)
@@ -1707,7 +1721,7 @@ class _StreamingRetryMixin:
                             client_ip=client_ip,
                         )
                         if propagate_http_errors:
-                            raise ProxyResponseError(
+                            raise (UnattemptedSelectorError if selector_proof_unattempted else ProxyResponseError)(
                                 429,
                                 openai_error(
                                     error_code,
@@ -1715,7 +1729,8 @@ class _StreamingRetryMixin:
                                     error_type="rate_limit_error",
                                 ),
                             )
-                        yield format_sse_event(event)
+                        line = format_sse_event(event)
+                        yield UnattemptedSelectorEvent(line) if selector_proof_unattempted else line
                         return
                     if (
                         require_preferred_account
@@ -1859,7 +1874,8 @@ class _StreamingRetryMixin:
                         else "server_error",
                         response_id=request_id,
                     )
-                    yield format_sse_event(event)
+                    line = format_sse_event(event)
+                    yield UnattemptedSelectorEvent(line) if selector_proof_unattempted else line
                     await proxy._write_request_log(
                         affinity_observation=affinity_observation,
                         account_id=None,

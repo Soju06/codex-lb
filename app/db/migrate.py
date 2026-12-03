@@ -957,6 +957,18 @@ def _run_upgrade_locked(
     if state_before.is_ahead:
         raise _schema_ahead_error(state_before)
 
+    # An earlier bundle build could stamp this join without applying the
+    # overflow branch. Replaying later migrations over it can partially
+    # mutate the database before failing to create the pins index.
+    if state_before.current_revision == "20260908_010000_merge_account_bundle_and_subscription_overflow_heads":
+        with _sync_connection(_required_sqlalchemy_url(config)) as connection:
+            tables = _read_table_names(connection)
+            if "model_source_pins" not in tables and "dashboard_scim_tokens" not in tables:
+                raise MigrationBootstrapError(
+                    "The account-bundle revision is recorded but both the overflow and SCIM tables are missing. "
+                    "Restore the backup taken before the incompatible bundle upgrade, then upgrade with this build."
+                )
+
     # Post-acquire re-check: a peer holding the lock first may already have
     # migrated to head. When alembic_version exists the legacy bootstrap never
     # stamps, and current == head means no legacy remap is pending, so skipping

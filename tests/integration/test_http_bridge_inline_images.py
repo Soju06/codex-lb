@@ -34,6 +34,7 @@ from app.modules.proxy import service as proxy_module
 from app.modules.proxy._service import observability
 from app.modules.proxy._service import support as proxy_support
 from app.modules.proxy.load_balancer import AccountSelection
+from tests.integration.model_source_helpers import _enable_api_key_auth
 from tests.integration.test_http_responses_bridge import (  # noqa: F401 — autouse bridge-session cleanup
     _TEST_SYNC_TIMEOUT_SECONDS,
     _assert_created_text_delta_completed,
@@ -48,6 +49,7 @@ from tests.integration.test_http_responses_bridge import (  # noqa: F401 — aut
     _PromotionUpstreamWebSocket,
     _SilentUpstreamWebSocket,
 )
+from tests.integration.test_model_source_dispatch import _reservations
 
 pytestmark = pytest.mark.integration
 
@@ -843,6 +845,48 @@ async def test_final_metadata_crossing_the_cap_fails_before_send(async_client, i
     # Settlement: the next request on the same thread proceeds normally.
     follow_up = await _collect_sse_events(async_client, "/v1/responses", json_body=_body(_text_turn("after cap")))
     _assert_created_text_delta_completed(follow_up)
+
+
+@pytest.mark.asyncio
+async def test_final_cache_identity_crosses_cap_and_releases_key_reservation(
+    async_client, inline_bridge_transport, monkeypatch
+):
+    state = inline_bridge_transport
+    settings = await proxy_module.get_settings_cache().get()
+    settings.thread_cache_identity_mode = "isolated"
+    await _enable_api_key_auth(async_client)
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "late-image-cap",
+            "limits": [{"limitType": "total_tokens", "limitWindow": "weekly", "maxValue": 100000}],
+        },
+    )
+    assert created.status_code == 200, created.text
+    key = created.json()
+    headers = {"Authorization": f"Bearer {key['key']}"}
+    body = _body(_image_turn(_SMALL_LEGAL_IMAGE_URL))
+    control = await _collect_sse_events(async_client, "/v1/responses", headers=headers, json_body=body)
+    _assert_created_text_delta_completed(control)
+    frame = state.upstreams[0].sent_text[-1]
+    frame_bytes = len(frame.encode("utf-8"))
+    scoped_key = json.loads(frame)["prompt_cache_key"]
+    assert scoped_key.startswith(_THREAD_KEY) and len(scoped_key) > len(_THREAD_KEY)
+    # Only the per-account suffix is added at the last send boundary. Even the
+    # frame with all other metadata fits until the cache identity is applied.
+    cap = frame_bytes - 1
+    assert frame_bytes - len(scoped_key.encode("utf-8")) + len(_THREAD_KEY.encode("utf-8")) <= cap
+    before = {row.id for row in await _reservations(key["id"])}
+    assert before
+    monkeypatch.setattr(http_bridge_helpers_module, "_HTTP_BRIDGE_IMAGE_REQUEST_MAX_FRAME_BYTES", cap)
+    sent_before = sum(len(ws.sent_text) for ws in state.upstreams)
+    response = await async_client.post("/v1/responses", headers=headers, json=body)
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "payload_too_large"
+    assert f"{frame_bytes} bytes >" in response.json()["error"]["message"]
+    assert sum(len(ws.sent_text) for ws in state.upstreams) == sent_before
+    reserved = [row for row in await _reservations(key["id"]) if row.id not in before]
+    assert [row.status for row in reserved] == ["released"]
 
 
 @pytest.mark.asyncio

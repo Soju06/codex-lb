@@ -48242,6 +48242,9 @@ async def test_idle_replay_preserves_a_progressed_reader(monkeypatch: pytest.Mon
         "client_anchor_idle_safe_body",
         "client_anchor_idle_upstream_rejection",
         "proxy_anchor_idle_safe_body",
+        "proxy_anchor_zero_event_safe_body",
+        "proxy_anchor_zero_event_no_body",
+        "proxy_anchor_zero_event_unverified_body",
         "detached_event_queue",
         "draining",
     ],
@@ -48266,7 +48269,11 @@ async def test_idle_or_zero_event_replay_preflights_before_durable_lookup(
         if kind.startswith(("client_anchor_", "proxy_anchor_")):
             state.fresh_upstream_request_text = '{"type":"response.create","input":"full history"}'
             state.fresh_upstream_request_is_retry_safe = True
-            state.proxy_injected_previous_response_id = kind == "proxy_anchor_idle_safe_body"
+            state.proxy_injected_previous_response_id = kind.startswith("proxy_anchor_")
+            if kind == "proxy_anchor_zero_event_no_body":
+                state.fresh_upstream_request_text = None
+            elif kind == "proxy_anchor_zero_event_unverified_body":
+                state.fresh_upstream_request_is_retry_safe = False
             if kind == "client_anchor_idle_upstream_rejection":
                 state.precreated_replay_reason = "previous_response_not_found"
     session = _make_bridge_session(pending_requests=deque([state]), queued_request_count=1)
@@ -48276,7 +48283,11 @@ async def test_idle_or_zero_event_replay_preflights_before_durable_lookup(
     monkeypatch.setattr(service, "_retry_http_bridge_precreated_request_admitted", admit)
 
     idle = "_idle_" in kind
-    eligible = kind in {"client_anchor_idle_upstream_rejection", "proxy_anchor_idle_safe_body"}
+    eligible = kind in {
+        "client_anchor_idle_upstream_rejection",
+        "proxy_anchor_idle_safe_body",
+        "proxy_anchor_zero_event_safe_body",
+    }
     assert (
         await service._retry_http_bridge_precreated_request(session, zero_event_replay=not idle, restart_reader=idle)
         is eligible

@@ -8,7 +8,7 @@ Use that existing owner to recover an eventless socket loss. Preserve direct Web
 
 ## Decisions
 
-- Pass a zero-event mode into precreated retry rather than building a second request dispatcher. Require one pending request, no events/output, no prior replay and no previous_response_id; a dead socket alone does not prove an anchor portable.
+- Pass a zero-event mode into precreated retry rather than building a second request dispatcher. Require one pending request with no events, buffered output or prior replay. A proxy-injected anchor can use the existing verified full replay body. A client-supplied anchor keeps its continuity requirement.
 - Refuse durable operations outside submitted state, and retain operation identity on the original owner. Recheck pending ownership after reconnect so cancellation cannot create a new send.
 - Prefer the original account without the older close-1011 exclusion. Retain mandatory account ownership and existing selector fallback for portable requests. When selection cannot proceed, return through the existing failure path without recovery sleeps.
 - Normalize typed receive transport exceptions into the same terminal-message path. Ordinary processing exceptions retain their failure behavior.

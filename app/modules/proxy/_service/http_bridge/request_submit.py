@@ -298,7 +298,13 @@ def _http_bridge_request_is_retryable(
         or request_state.pending_tool_call_types
         or request_state.downstream_visible
         or request_state.operation_persisted_response_id is not None
-        or request_state.previous_response_id is not None
+        or (
+            request_state.previous_response_id is not None
+            and (
+                not request_state.proxy_injected_previous_response_id
+                or _http_bridge_anchor_lacks_safe_replay_body(request_state)
+            )
+        )
     ):
         return False
     transport_only_unanchored_replay = bool(

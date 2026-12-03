@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -21,7 +22,7 @@ def make_home(home: Path) -> None:
     for session_id, provider in (("split", "openai"), ("unrelated", "openai")):
         record = {"type": "session_meta", "payload": {"id": session_id, "model_provider": provider}}
         (sessions / f"{session_id}.jsonl").write_bytes(json.dumps(record).encode() + b"\nopaque transcript\r\n")
-    with sqlite3.connect(home / "state_5.sqlite") as conn:
+    with contextlib.closing(sqlite3.connect(home / "state_5.sqlite")) as conn, conn:
         conn.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT, title TEXT)")
         conn.executemany(
             "INSERT INTO threads VALUES (?, ?, ?)", [("split", "codex-lb", "Keep"), ("unrelated", "openai", "Keep")]
@@ -401,7 +402,8 @@ def test_directory_traversal_error_fails_closed_before_mutation(
     assert snapshot(tmp_path) == before
 
 
-def test_sqlite_direct_write_rejection_refuses_copy_fallback(
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux write lease required")
+def test_sqlite_direct_write_rejection_preserves_open_database(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from app import codex_session_sqlite
@@ -416,13 +418,17 @@ def test_sqlite_direct_write_rejection_refuses_copy_fallback(
         return real_connect(path, read_only=read_only, immutable=immutable)
 
     monkeypatch.setattr(codex_session_sqlite, "connect_sqlite", reject_direct_write)
-    with sqlite3.connect(state_path) as conn:
+    with contextlib.closing(sqlite3.connect(state_path)) as conn, conn:
         conn.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'split'")
         before_rows = dict(conn.execute("SELECT id, model_provider FROM threads"))
     jsonl_path = tmp_path / "sessions/split.jsonl"
     before_jsonl = jsonl_path.read_bytes()
-    with pytest.raises(SystemExit, match="refusing copy fallback"):
-        cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
+    # Even an idle connection could start writing later. A replacement would
+    # leave that connection attached to the old inode.
+    with contextlib.closing(sqlite3.connect(state_path)) as idle:
+        idle.execute("SELECT count(*) FROM threads").fetchone()
+        with pytest.raises(SystemExit, match="exclusive access"):
+            cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
     assert jsonl_path.read_bytes() == before_jsonl
     capsys.readouterr()
     with sqlite3.connect(state_path) as conn:
@@ -543,7 +549,7 @@ def test_mounted_backup_retains_rows_before_targeted_repair(
 
     make_home(tmp_path)
     database = tmp_path / "state_5.sqlite"
-    with sqlite3.connect(database) as connection:
+    with contextlib.closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'split'")
     before = snapshot(tmp_path)
     connect = codex_session_sqlite.connect_sqlite
@@ -555,12 +561,8 @@ def test_mounted_backup_retains_rows_before_targeted_repair(
 
     monkeypatch.setattr(codex_session_sqlite, "connect_sqlite", restricted_open)
     args = repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes")
-    if writable:
-        cli.main(args)
-    else:
-        with pytest.raises(SystemExit, match="State database rejected direct write"):
-            cli.main(args)
-        assert all((tmp_path / name).read_bytes() == data for name, data in before.items())
+    cli.main(args)
+    assert (tmp_path / "sessions/split.jsonl").read_bytes().split(b"\n", 1)[1] == b"opaque transcript\r\n"
     backups = list((tmp_path / "backups/session-metadata-repair").glob("repair-*/state_5.sqlite"))
     assert len(backups) == 1
     with sqlite3.connect(backups[0]) as backup:
@@ -571,10 +573,57 @@ def test_mounted_backup_retains_rows_before_targeted_repair(
         ]
     with sqlite3.connect(database) as current:
         assert current.execute("SELECT id, model_provider FROM threads ORDER BY id").fetchall() == [
-            ("split", "codex-lb" if writable else "openai"),
+            ("split", "codex-lb"),
             ("unrelated", "openai"),
         ]
     assert (tmp_path / "sessions/unrelated.jsonl").read_bytes() == before["sessions/unrelated.jsonl"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux write lease required")
+@pytest.mark.parametrize("obstacle", ["wal", "opener", "replace"])
+def test_refused_mounted_replacement_preserves_both_originals(tmp_path: Path, monkeypatch, obstacle: str) -> None:
+    from app import codex_session_repair as repair
+    from app import codex_session_sqlite
+
+    make_home(tmp_path)
+    database = tmp_path / "state_5.sqlite"
+    with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'split'")
+        conn.commit()
+        if obstacle == "wal":
+            assert conn.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    original = snapshot(tmp_path)
+    connect = codex_session_sqlite.connect_sqlite
+    update = repair._execute_state_updates
+    replace = Path.replace
+
+    def reject_write(path: Path, *, read_only: bool = False):
+        if path == database and not read_only:
+            raise sqlite3.OperationalError("unable to open database file")
+        return connect(path, read_only=read_only)
+
+    def open_while_staged(*args):
+        update(*args)
+        # A nonblocking opener requests a lease break without waiting for the writer.
+        with pytest.raises(BlockingIOError):
+            os.close(os.open(database, os.O_RDONLY | os.O_NONBLOCK))
+
+    def reject_replacement(path: Path, target: Path):
+        if target == database:
+            raise PermissionError("mount rejected replacement")
+        return replace(path, target)
+
+    monkeypatch.setattr(codex_session_sqlite, "connect_sqlite", reject_write)
+    if obstacle == "opener":
+        monkeypatch.setattr(repair, "_execute_state_updates", open_while_staged)
+    if obstacle == "replace":
+        monkeypatch.setattr(Path, "replace", reject_replacement)
+    reason = {"wal": "SQLite sidecar -wal|rollback-journal format", "opener": "requested access", "replace": "mount rejected replacement"}
+    with pytest.raises(SystemExit, match=reason[obstacle]):
+        cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
+    assert not list(tmp_path.glob(".codex-state-*"))
+    assert all((tmp_path / name).read_bytes() == value for name, value in original.items())
+    assert list((tmp_path / "backups/session-metadata-repair").glob("repair-*/state_5.sqlite"))
 
 
 def test_failed_sqlite_snapshot_retains_backup_without_touching_originals(

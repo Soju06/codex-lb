@@ -59,7 +59,7 @@ def repair_metadata(home: Path, provider: str, session_ids: Sequence[str], progr
                 if path.is_symlink() or any(file_identity(path)[:2] != item.identity for item in rows):
                     raise ValueError(f"State database changed before update: {path}")
                 _stage_state_updates(transactions, path, rows, provider, progress)
-            # Keep the SQL updates uncommitted until all JSONL rewrites succeed.
+            # Keep direct SQLite transactions open until all JSONL rewrites succeed.
             progress("rewrite", 0)
             for item in changed.jsonl:
                 _rewrite(item, headers[item.path], progress)
@@ -76,16 +76,21 @@ def _stage_state_updates(
     transactions: ExitStack, path: Path, rows: Sequence[StateMetadata], provider: str, progress: Progress
 ) -> None:
     try:
-        conn = transactions.enter_context(closing(codex_session_sqlite.connect_sqlite(path)))
-        transactions.enter_context(conn)
-        # In rollback-journal mode a reader could otherwise block COMMIT after the JSONL replacement.
-        conn.execute("BEGIN EXCLUSIVE")
-        _execute_state_updates(conn, rows, provider, progress)
+        with ExitStack() as direct:
+            conn = direct.enter_context(closing(codex_session_sqlite.connect_sqlite(path)))
+            direct.enter_context(conn)
+            # A rollback-mode reader could block COMMIT after the JSONL replacement.
+            conn.execute("BEGIN EXCLUSIVE")
+            _execute_state_updates(conn, rows, provider, progress)
+            transactions.enter_context(direct.pop_all())
+            return
     except sqlite3.OperationalError as exc:
         if "unable to open database file" not in str(exc).casefold():
             raise
-        # A copy-and-replace would drop rows Codex writes during the window, so refuse; the backup is retained.
-        raise ValueError(f"State database rejected direct write; refusing copy fallback: {path}") from exc
+    # Close the failed direct connection before requesting exclusive filesystem access.
+    # Finish the fallible mount replacement before changing any session file.
+    with codex_session_sqlite.edit_rollback_copy(path, rows[0].identity) as conn:
+        _execute_state_updates(conn, rows, provider, progress)
 
 
 def _execute_state_updates(

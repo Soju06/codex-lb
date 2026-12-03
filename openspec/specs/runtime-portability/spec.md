@@ -103,7 +103,9 @@ The CLI SHALL provide `codex-sessions metadata-mismatches --provider PROVIDER` w
 - **THEN** preview MAY use a temporary read-only copy outside Codex home if it can hold SQLite-compatible locks on a clean rollback-mode source with its sidecars visible
 - **AND** preview MUST report the database path and fail if it cannot rule out a concurrent write or unincorporated journal state
 - **AND** confirmed repair MAY read the same verified snapshot when only the selected JSONL tags need correction
-- **AND** repair MUST stage any required SQLite updates directly on their original databases before changing session files
+- **AND** repair MUST stage required SQLite writes before changing session files
+- **AND** on a Linux directory mount that rejects a direct SQLite write, repair MAY update the selected rows on a verified rollback-mode copy and atomically replace the original while holding exclusive filesystem access
+- **AND** repair MUST refuse replacement if it cannot establish exclusive access, verify the original file identity, or rule out unincorporated journal state
 
 #### Scenario: Preview a split provider tag
 

@@ -22,7 +22,7 @@ With `--json`, stdout contains one result. Stderr contains newline-delimited pro
 
 If SQLite cannot open a state database on Linux, both commands can read a temporary copy of a clean rollback-journal database. This requires working SQLite-compatible file locks and a directory mount that exposes the database and its journals together. The command stops with the database path if it detects a concurrent writer, WAL mode, or a journal sidecar. The temporary copy is outside Codex home and is removed after the read.
 
-When the database already has the requested tag, repair can update the selected JSONL file using these read-only checks. Changing a database row requires direct SQLite access to the original database. If SQLite rejects the staged write, repair stops before rewriting JSONL and reports its retained backup. Run repair where SQLite can access the original database and its journal sidecars.
+Repair normally writes the selected rows in a SQLite transaction. If the mount rejects that write, Linux can replace a clean rollback-journal database under an exclusive file lease. Close Codex and any other program with the database open. The filesystem must support write leases and replacement within the mounted directory. Repair stops before changing session files if another process has the database open, requests it during staging, or the mount hides journal sidecars. The replacement preserves the database owner, group and file mode. The backup keeps the previous rows.
 
 ## Recover after a failed repair
 

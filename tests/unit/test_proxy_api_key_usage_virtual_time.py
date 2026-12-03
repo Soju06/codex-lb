@@ -26,6 +26,7 @@ from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
 from app.modules.proxy import service as proxy_service
 from app.modules.proxy._service import api_key_usage as api_key_usage_module
 from app.modules.proxy._service import support
+from app.modules.proxy._service.websocket.helpers import _record_or_defer_websocket_accepted_replay_health
 from tests.simulation.virtual_time import VirtualClock, VirtualScheduler
 
 pytestmark = pytest.mark.unit
@@ -388,3 +389,42 @@ async def test_deferred_keyed_stream_health_apply_task_is_scheduler_owned(monkey
     assert len(scheduler.task_names) == 1
     assert request_state.deferred_keyed_stream_health == []
     assert not scheduler.owned_tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["http", "websocket"])
+@pytest.mark.parametrize(
+    ("metadata", "elapsed", "deadline"),
+    [
+        ({"resets_in_seconds": 120}, 60, 1120),
+        ({"resets_in_seconds": 120}, 120, None),
+        ({"resets_at": 1090, "resets_in_seconds": 120}, 60, 1090),
+        ({"resets_at": 1090, "resets_in_seconds": 120}, 95, None),
+    ],
+)
+async def test_deferred_quota_reset_uses_frame_time(
+    monkeypatch: pytest.MonkeyPatch, surface: str, metadata: UpstreamError, elapsed: int, deadline: int | None
+) -> None:
+    clock = VirtualClock(epoch_value=1000)
+    service = _service(_RecordingVirtualScheduler(clock))
+    request = _request_state(clock)
+    account = cast(Any, SimpleNamespace(id="original-owner"))
+    applied: list[UpstreamError] = []
+
+    async def record(owner: Any, error: UpstreamError, code: str) -> None:
+        assert owner is account
+        assert code == "usage_limit_reached"
+        applied.append(error)
+
+    monkeypatch.setattr(service, "_handle_stream_error", record)
+    if surface == "http":
+        await service._handle_or_defer_precreated_stream_health(request, account, metadata, "usage_limit_reached")
+    else:
+        await _record_or_defer_websocket_accepted_replay_health(
+            service, request, account=account, error=metadata, error_code="usage_limit_reached"
+        )
+    assert not applied
+    clock.advance(elapsed)
+    await service._drain_deferred_keyed_stream_health(request)
+    assert applied == ([] if deadline is None else [{"resets_at": deadline}])
+    assert request.deferred_keyed_stream_health == []

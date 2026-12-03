@@ -10978,6 +10978,8 @@ ownership, and replay safety requirements MUST remain enforced.
 - **WHEN** a retryable upstream error with absolute or relative reset metadata arrives for a request with an unsettled API-key reservation
 - **THEN** the deferred health penalty retains that metadata
 - **AND** account health is written only after reservation settlement
+- **AND** a relative reset is measured from receipt of the error, with a valid absolute reset taking precedence
+- **AND** settlement at or after that deadline MUST NOT reapply the expired rate-limit or quota penalty
 
 #### Scenario: Direct WebSocket retries retain equivalent evidence
 

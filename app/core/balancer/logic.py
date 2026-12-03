@@ -1368,7 +1368,7 @@ def handle_rate_limit(state: AccountState, error: UpstreamError) -> None:
     state.last_error_at = now
     state.blocked_at = now
 
-    reset_at = _extract_reset_at(error, now=now)
+    reset_at = upstream_reset_deadline(error, now=now)
 
     message = error.get("message")
     delay = parse_retry_after(message) if message else None
@@ -1420,7 +1420,7 @@ def handle_quota_exceeded(state: AccountState, error: UpstreamError) -> None:
     state.blocked_at = now
     state.cooldown_until = now + QUOTA_EXCEEDED_COOLDOWN_SECONDS
 
-    reset_at = _extract_reset_at(error, now=now)
+    reset_at = upstream_reset_deadline(error, now=now)
     if reset_at is not None:
         state.reset_at = reset_at
     else:
@@ -1527,7 +1527,7 @@ def plausible_rate_limit_reset_at(
     return float(reset_at)
 
 
-def _extract_reset_at(error: UpstreamError, *, now: float) -> int | None:
+def upstream_reset_deadline(error: UpstreamError, *, now: float) -> int | None:
     reset_at = plausible_rate_limit_reset_at(
         error.get("resets_at"),
         now=now,

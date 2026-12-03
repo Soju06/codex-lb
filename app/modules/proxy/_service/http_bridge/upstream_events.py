@@ -2628,7 +2628,9 @@ class _HTTPBridgeUpstreamEventsMixin:
         """
         if request_state is not None and request_state.api_key_reservation is not None:
             request_state.deferred_keyed_stream_health.append(
-                _DeferredKeyedStreamHealthPenalty(account=account, error=error, code=code)
+                _DeferredKeyedStreamHealthPenalty(
+                    account=account, error=error, code=code, observed_at=clock_for(self).time()
+                )
             )
         else:
             await self._handle_stream_error(account, error, code)

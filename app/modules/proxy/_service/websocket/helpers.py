@@ -40,7 +40,7 @@ from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # 
 from app.core.clients.proxy_websocket import (
     UpstreamWebSocketMessage,
 )
-from app.core.clock import Scheduler
+from app.core.clock import Scheduler, clock_for
 from app.core.errors import (
     PREVIOUS_RESPONSE_MALFORMED_PARAM_REASON,
     PREVIOUS_RESPONSE_NOT_FOUND_CODE,
@@ -682,7 +682,9 @@ async def _record_or_defer_websocket_accepted_replay_health(
     """
     if request_state.api_key_reservation is not None:
         request_state.deferred_keyed_stream_health.append(
-            _DeferredKeyedStreamHealthPenalty(account=account, error=error, code=error_code)
+            _DeferredKeyedStreamHealthPenalty(
+                account=account, error=error, code=error_code, observed_at=clock_for(proxy).time()
+            )
         )
         return
     await proxy._handle_stream_error(account, error, error_code)

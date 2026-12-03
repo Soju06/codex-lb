@@ -44820,6 +44820,43 @@ async def test_select_account_with_budget_times_out_during_settings_fetch(monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_kwargs", "expected_quota_kwargs"),
+    [
+        ({}, {}),
+        ({"chat_quota_rejections": {}}, {"chat_quota_rejections": {}}),
+        (
+            {"chat_quota_rejections": {"excluded": 123}, "chat_quota_proof_only": True},
+            {"chat_quota_rejections": {"excluded": 123}, "chat_quota_proof_only": True},
+        ),
+    ],
+    ids=["legacy-omits", "empty-evidence-is-explicit", "proof-only"],
+)
+async def test_budget_selector_omits_unused_quota_keywords(
+    monkeypatch: pytest.MonkeyPatch,
+    request_kwargs: dict[str, Any],
+    expected_quota_kwargs: dict[str, Any],
+) -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    result = AccountSelection(account=None, error_message="test selection")
+    select_account = AsyncMock(return_value=result)
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(_make_proxy_settings()))
+    monkeypatch.setattr(service._load_balancer, "select_account", select_account)
+    monkeypatch.setattr(service, "_remaining_budget_seconds", lambda _deadline: 10.0)
+
+    assert (
+        await service._select_account_with_budget(123.0, request_id="req-quota-kwargs", kind="stream", **request_kwargs)
+        is result
+    )
+    assert select_account.await_count == 1
+    assert select_account.await_args is not None
+    quota_kwargs = {
+        key: value for key, value in select_account.await_args.kwargs.items() if key.startswith("chat_quota_")
+    }
+    assert quota_kwargs == expected_quota_kwargs
+
+
+@pytest.mark.asyncio
 async def test_select_account_with_budget_forwards_estimated_lease_tokens(monkeypatch):
     settings = _make_proxy_settings()
     request_logs = _RequestLogsRecorder()

@@ -99,6 +99,17 @@ def _configure_fixture(checker: ModuleType, root: Path, monkeypatch: pytest.Monk
     return proxy_dir
 
 
+@pytest.mark.parametrize(
+    "scope",
+    ["service.py has", "load_balancer.py has", "LoadBalancer.select_account spans"],
+    ids=["service-facade", "load-balancer-module", "selection-orchestration"],
+)
+def test_live_account_selection_ratchets(scope: str) -> None:
+    checker = _load_checker_module()
+    failures = checker._collect_failures(checker._architecture_checks())
+    assert not [failure for failure in failures if failure.startswith(scope)]
+
+
 def test_main_reports_simultaneous_violations_in_stable_order(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

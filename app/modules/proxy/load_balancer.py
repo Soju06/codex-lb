@@ -36,7 +36,7 @@ from app.core.balancer import (
 from app.core.balancer import (
     select_account as select_account,
 )
-from app.core.balancer.logic import USAGE_LIMIT_REACHED, pool_usage_exhaustion
+from app.core.balancer.logic import USAGE_LIMIT_REACHED
 from app.core.balancer.types import UpstreamError
 from app.core.clock import REAL_CLOCK, Clock
 from app.core.config.dashboard_overrides import with_dashboard_overrides
@@ -99,6 +99,20 @@ from app.modules.proxy._load_balancer.opportunistic_admission import (
     apply_lease_release,
     detached_runtime_snapshot,
     run_opportunistic_admission,
+)
+from app.modules.proxy._load_balancer.selection_scope import (
+    CONTINUITY_OWNER_POLICY_CONFLICT as CONTINUITY_OWNER_POLICY_CONFLICT,
+)
+from app.modules.proxy._load_balancer.selection_scope import (
+    CONTINUITY_OWNER_UNAVAILABLE as CONTINUITY_OWNER_UNAVAILABLE,
+)
+from app.modules.proxy._load_balancer.selection_scope import (
+    SelectionInputs as _SelectionInputs,
+)
+from app.modules.proxy._load_balancer.selection_scope import (
+    load_selection_owners,
+    prove_chat_quota_exhaustion,
+    scope_selection_inputs,
 )
 from app.modules.proxy._load_balancer.sticky_selection import (
     _STICKY_EXISTING_UNSET,
@@ -179,7 +193,7 @@ from app.modules.usage.mappers import usage_history_to_window_row
 
 if TYPE_CHECKING:
     from app.modules.accounts.repository import AccountsRepository
-    from app.modules.proxy.sticky_repository import StickyOwnerLookup, StickySessionsRepository
+    from app.modules.proxy.sticky_repository import StickySessionsRepository
 
 logger = logging.getLogger(__name__)
 
@@ -197,8 +211,6 @@ NO_ADDITIONAL_QUOTA_ELIGIBLE_ACCOUNTS = "no_additional_quota_eligible_accounts"
 _ROUTING_POLICY_NORMAL = "normal"
 _ACCOUNT_ROUTING_POLICIES = frozenset({_ROUTING_POLICY_NORMAL, ROUTING_POLICY_BURN_FIRST, ROUTING_POLICY_PRESERVE})
 _ADDITIONAL_QUOTA_ROUTING_POLICIES = _ACCOUNT_ROUTING_POLICIES | frozenset({"inherit"})
-CONTINUITY_OWNER_UNAVAILABLE = "continuity_owner_unavailable"
-CONTINUITY_OWNER_POLICY_CONFLICT = "continuity_owner_policy_conflict"
 _AMBIGUOUS_CONVERSATION_OWNER_CODE = "conversation_owner_unavailable"
 _AMBIGUOUS_CONVERSATION_OWNER_MESSAGE = "Conversation owner cannot be determined from the eligible account pool"
 
@@ -235,65 +247,6 @@ class _AdditionalLimitFilterResult:
     latest_secondary: dict[str, AdditionalUsageHistory]
     error_code: str | None = None
     error_message: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _SelectionInputs(SelectionInputsProtocol):
-    accounts: list[Account]
-    latest_primary: dict[str, UsageHistory | AdditionalUsageHistory]
-    latest_secondary: dict[str, UsageHistory | AdditionalUsageHistory]
-    latest_monthly: dict[str, UsageHistory]
-    # Resolve ownership before transient routing filters; keep that stronger
-    # candidate pool alongside the effective routing pool.
-    continuity_owner_candidates: list[Account] | None = None
-    # Sticky mutation authority precedes model/service-tier eligibility; keep
-    # it separate because a model-ineligible account can still own the raw row
-    # this authenticated request may retire.
-    sticky_mutation_authority_account_ids: frozenset[str] | None = None
-    quota_planner_settings: PlannerSettings = PlannerSettings()
-    runtime_accounts: list[Account] | None = None
-    error_message: str | None = None
-    error_code: str | None = None
-    ignore_standard_quota_account_ids: frozenset[str] = frozenset()
-    ignore_standard_quota_status: bool = False
-    persist_standard_quota_status: bool = True
-    routing_policy_override: str | None = None
-    quota_admitted_catalog_omission_account_ids: frozenset[str] = frozenset()
-    # C2-3 resilience toggles: resolved once per selection from the dashboard
-    # snapshot passed to ``select_account``; None = inherit the env alias.
-    soft_drain_enabled: bool | None = None
-
-    @property
-    def effective_continuity_owner_candidates(self) -> list[Account]:
-        if self.continuity_owner_candidates is None:
-            return self.accounts
-        return self.continuity_owner_candidates
-
-    @property
-    def effective_sticky_mutation_authority_account_ids(self) -> frozenset[str]:
-        if self.sticky_mutation_authority_account_ids is None:
-            return frozenset(account.id for account in self.effective_continuity_owner_candidates)
-        return self.sticky_mutation_authority_account_ids
-
-
-def _required_continuity_owner_failure(
-    selection_inputs: _SelectionInputs,
-    *,
-    required_account_id: str,
-) -> tuple[str, str] | None:
-    if selection_inputs.error_code is not None:
-        return None
-    eligible_ids = {account.id for account in selection_inputs.effective_continuity_owner_candidates} | {
-        account.id for account in selection_inputs.accounts
-    }
-    if required_account_id in eligible_ids:
-        return None
-    runtime_accounts = (
-        selection_inputs.accounts if selection_inputs.runtime_accounts is None else selection_inputs.runtime_accounts
-    )
-    if required_account_id not in {account.id for account in runtime_accounts}:
-        return CONTINUITY_OWNER_UNAVAILABLE, "Required continuity owner account no longer exists"
-    return CONTINUITY_OWNER_POLICY_CONFLICT, "Required continuity owner is outside the eligible account policy"
 
 
 SelectionInputs = _SelectionInputs
@@ -630,176 +583,48 @@ class LoadBalancer:
 
         quota_proof_inputs: _SelectionInputs | None = None
 
-        async def load_unresolved_selection_inputs() -> _SelectionInputs:
+        async def load_selection_inputs() -> _SelectionInputs:
             nonlocal quota_proof_inputs
-            selection_inputs = await self._load_selection_inputs(
+            inputs = await self._load_selection_inputs(
                 model=model,
                 service_tier=service_tier,
                 additional_limit_name=additional_limit_name,
                 account_ids=scoped_account_ids,
             )
-            if require_security_work_authorized:
-                # Ownership scope and routing availability are separate. Even
-                # an already-empty routing pool must have its owner candidates
-                # security-filtered before conversation ambiguity is decided.
-                security_scope_accounts = (
-                    selection_inputs.runtime_accounts
-                    if selection_inputs.runtime_accounts is not None
-                    else [
-                        *selection_inputs.effective_continuity_owner_candidates,
-                        *selection_inputs.accounts,
-                    ]
-                )
-                security_authorized_account_ids = frozenset(
-                    account.id for account in security_scope_accounts if bool(account.security_work_authorized)
-                )
-                authorized_mutation_account_ids = (
-                    selection_inputs.effective_sticky_mutation_authority_account_ids & security_authorized_account_ids
-                )
-                authorized_owner_candidates = [
-                    account
-                    for account in selection_inputs.effective_continuity_owner_candidates
-                    if bool(account.security_work_authorized)
-                ]
-                authorized_accounts = [
-                    account for account in selection_inputs.accounts if bool(account.security_work_authorized)
-                ]
-                if selection_inputs.accounts and not authorized_accounts:
-                    return _SelectionInputs(
-                        accounts=[],
-                        latest_primary={},
-                        latest_secondary={},
-                        latest_monthly=selection_inputs.latest_monthly,
-                        continuity_owner_candidates=authorized_owner_candidates,
-                        sticky_mutation_authority_account_ids=authorized_mutation_account_ids,
-                        quota_planner_settings=selection_inputs.quota_planner_settings,
-                        runtime_accounts=selection_inputs.runtime_accounts,
-                        error_message="No accounts marked as authorized for security work",
-                        error_code="no_security_work_authorized_accounts",
-                    )
-                selection_inputs = _SelectionInputs(
-                    accounts=authorized_accounts,
-                    latest_primary=selection_inputs.latest_primary,
-                    latest_secondary=selection_inputs.latest_secondary,
-                    latest_monthly=selection_inputs.latest_monthly,
-                    continuity_owner_candidates=authorized_owner_candidates,
-                    sticky_mutation_authority_account_ids=authorized_mutation_account_ids,
-                    quota_planner_settings=selection_inputs.quota_planner_settings,
-                    runtime_accounts=selection_inputs.runtime_accounts,
-                    error_message=selection_inputs.error_message,
-                    error_code=selection_inputs.error_code,
-                    ignore_standard_quota_account_ids=selection_inputs.ignore_standard_quota_account_ids,
-                    ignore_standard_quota_status=selection_inputs.ignore_standard_quota_status,
-                    persist_standard_quota_status=selection_inputs.persist_standard_quota_status,
-                    routing_policy_override=selection_inputs.routing_policy_override,
-                    quota_admitted_catalog_omission_account_ids=(
-                        selection_inputs.quota_admitted_catalog_omission_account_ids
-                    ),
-                )
-            if chat_quota_rejections is not None:
-                quota_proof_inputs = selection_inputs
-            if excluded_ids and selection_inputs.accounts:
-                filtered_accounts = [account for account in selection_inputs.accounts if account.id not in excluded_ids]
-                if require_security_work_authorized and not filtered_accounts and chat_quota_rejections is None:
-                    return _SelectionInputs(
-                        accounts=[],
-                        latest_primary={},
-                        latest_secondary={},
-                        latest_monthly=selection_inputs.latest_monthly,
-                        continuity_owner_candidates=selection_inputs.effective_continuity_owner_candidates,
-                        sticky_mutation_authority_account_ids=(
-                            selection_inputs.effective_sticky_mutation_authority_account_ids
-                        ),
-                        quota_planner_settings=selection_inputs.quota_planner_settings,
-                        runtime_accounts=selection_inputs.runtime_accounts,
-                        error_message="No accounts marked as authorized for security work",
-                        error_code="no_security_work_authorized_accounts",
-                    )
-                selection_inputs = _SelectionInputs(
-                    accounts=filtered_accounts,
-                    latest_primary=selection_inputs.latest_primary,
-                    latest_secondary=selection_inputs.latest_secondary,
-                    latest_monthly=selection_inputs.latest_monthly,
-                    continuity_owner_candidates=selection_inputs.effective_continuity_owner_candidates,
-                    sticky_mutation_authority_account_ids=(
-                        selection_inputs.effective_sticky_mutation_authority_account_ids
-                    ),
-                    quota_planner_settings=selection_inputs.quota_planner_settings,
-                    runtime_accounts=selection_inputs.runtime_accounts,
-                    error_message=selection_inputs.error_message,
-                    error_code=selection_inputs.error_code,
-                    ignore_standard_quota_account_ids=selection_inputs.ignore_standard_quota_account_ids,
-                    ignore_standard_quota_status=selection_inputs.ignore_standard_quota_status,
-                    persist_standard_quota_status=selection_inputs.persist_standard_quota_status,
-                    routing_policy_override=selection_inputs.routing_policy_override,
-                    quota_admitted_catalog_omission_account_ids=(
-                        selection_inputs.quota_admitted_catalog_omission_account_ids
-                    ),
-                )
-            if required_continuity_owner:
-                assert required_account_id is not None
-                failure = _required_continuity_owner_failure(
-                    selection_inputs,
-                    required_account_id=required_account_id,
-                )
-                if failure is not None:
-                    error_code, error_message = failure
-                    return replace(
-                        selection_inputs,
-                        accounts=[],
-                        latest_primary={},
-                        latest_secondary={},
-                        error_message=error_message,
-                        error_code=error_code,
-                    )
-            return selection_inputs
-
-        async def load_selection_inputs() -> _SelectionInputs:
-            # Applied after exclusion/security filtering and on every reload,
-            # so retries and filtered pools keep the dashboard soft-drain value.
-            return replace(await load_unresolved_selection_inputs(), soft_drain_enabled=resilience.soft_drain_enabled)
+            routing_inputs, proof_inputs = scope_selection_inputs(
+                inputs,
+                require_security_work_authorized=require_security_work_authorized,
+                excluded_ids=excluded_ids,
+                capture_quota_proof=chat_quota_rejections is not None,
+                required_continuity_owner_id=required_account_id if required_continuity_owner else None,
+            )
+            if proof_inputs is not None:
+                quota_proof_inputs = proof_inputs
+            # Retries and filtered pools retain the same dashboard toggle.
+            return replace(routing_inputs, soft_drain_enabled=resilience.soft_drain_enabled)
 
         selection_inputs = await load_selection_inputs()
         caps = concurrency_caps or effective_account_concurrency_caps()
         circuit_breaker_open = _is_upstream_circuit_breaker_open(resilience.circuit_breaker_enabled)
 
-        def prove_chat_quota_exhaustion() -> AccountSelection | None:
-            quota_result = None
-            if (
-                chat_quota_rejections is not None
-                and quota_proof_inputs is not None
-                and allow_usage_exhaustion_error
-                and not owner_restricted_selection
-                and required_account_id is None
-                and traffic_class == TRAFFIC_CLASS_FOREGROUND
-                and not circuit_breaker_open
-                and not quota_proof_inputs.ignore_standard_quota_status
-                and (sticky_kind is None or sticky_kind == StickySessionKind.PROMPT_CACHE)
-            ):
-                # This view passed the same model, tier, assignment and
-                # security gates, but retains the excluded accounts.
-                now = self._clock.time()
-                states, _ = _build_states(
-                    accounts=quota_proof_inputs.accounts,
-                    latest_primary=quota_proof_inputs.latest_primary,
-                    latest_secondary=quota_proof_inputs.latest_secondary,
-                    latest_monthly=quota_proof_inputs.latest_monthly,
-                    runtime={
-                        account.id: replace(self._runtime.get(account.id, RuntimeState()))
-                        for account in quota_proof_inputs.accounts
-                    },
-                    now=now,
-                    encryptor=self._encryptor,
-                    routing_tunables=tunables,
-                    soft_drain_enabled=resilience.soft_drain_enabled,
-                    log_weight_transitions=False,
-                )
-                quota_result = pool_usage_exhaustion(
-                    states,
-                    current=now,
-                    request_quota_rejections=chat_quota_rejections,
-                    excluded_account_ids=excluded_ids,
-                )
+        def quota_exhaustion_selection() -> AccountSelection | None:
+            quota_result = prove_chat_quota_exhaustion(
+                inputs=quota_proof_inputs,
+                rejections=chat_quota_rejections,
+                excluded_ids=excluded_ids,
+                allow_usage_exhaustion_error=allow_usage_exhaustion_error,
+                owner_restricted_selection=owner_restricted_selection,
+                required_account_id=required_account_id,
+                traffic_class=traffic_class,
+                circuit_breaker_open=circuit_breaker_open,
+                sticky_kind=sticky_kind,
+                clock=self._clock,
+                runtime=self._runtime,
+                encryptor=self._encryptor,
+                build_states=_build_states,
+                tunables=tunables,
+                soft_drain_enabled=resilience.soft_drain_enabled,
+            )
             if quota_result is None:
                 return None
             return AccountSelection(
@@ -811,7 +636,7 @@ class LoadBalancer:
 
         if chat_quota_proof_only:
             # Do not enter either selection path: no account, lease, or sticky write.
-            return prove_chat_quota_exhaustion() or AccountSelection(account=None, error_message=None)
+            return quota_exhaustion_selection() or AccountSelection(account=None, error_message=None)
         if circuit_breaker_open:
             set_degraded("upstream circuit breaker is open")
         elif (
@@ -837,86 +662,32 @@ class LoadBalancer:
         selected_lease: AccountLease | None = None
         selection_error_code: str | None = None
         selection_resets_at: int | None = None
-        legacy_existing_account_id: str | None = None
-        legacy_abandoned_account_id: str | None = None
-        sticky_seed_account_id: str | None = None
-        initial_sticky_owner_lookup: StickyOwnerLookup | None = None
-        needs_owner_lookups = (
-            legacy_sticky_key is not None
-            or (sticky_seed_key is not None and sticky_seed_kind is not None)
-            or (sticky_key is not None and sticky_kind is not None)
+        owners = await load_selection_owners(
+            self._repo_factory,
+            legacy_sticky_key=legacy_sticky_key,
+            legacy_continuity_source=legacy_continuity_source,
+            sticky_seed_key=sticky_seed_key,
+            sticky_seed_kind=sticky_seed_kind,
+            sticky_key=sticky_key,
+            sticky_kind=sticky_kind,
+            sticky_max_age_seconds=sticky_max_age_seconds,
+            sticky_source=sticky_source,
+            required_account_id=required_account_id,
         )
-        if needs_owner_lookups:
-            # One shared session serves the legacy/seed/first-sticky owner
-            # lookups. The SELECTs stay separate on purpose so the per-source
-            # predicate semantics of get_account_id_and_abandonment (tombstone
-            # visibility, max_age handling) are untouched; the saving is the
-            # 2-3 extra pool checkouts + session create/teardown lifecycles
-            # per request. Each later source still starts a fresh read
-            # transaction (release_read_snapshot): on SQLite/WAL the shared
-            # session would otherwise pin one snapshot at the first SELECT
-            # and hide a hard sticky or seed owner committed concurrently
-            # between the reads, letting selection overwrite that mapping.
-            async with self._repo_factory() as repos:
-                owner_snapshot_pinned = False
-                if legacy_sticky_key is not None:
-                    legacy_owner_lookup = await repos.sticky_sessions.get_account_id_and_abandonment(
-                        legacy_sticky_key,
-                        kind=StickySessionKind.CODEX_SESSION,
-                        # Raw rows may be historical turn-state ownership. The
-                        # bounded thread TTL must never age out that hard evidence.
-                        max_age_seconds=None,
-                        # Process-session raw text is session_header even when
-                        # request locality is thread_header. Thread-only raw keys
-                        # keep thread_header so a session_header tombstone cannot
-                        # hide a distinct thread owner.
-                        continuity_source=legacy_continuity_source or "session_header",
-                    )
-                    legacy_existing_account_id = legacy_owner_lookup.account_id
-                    abandoned_account_id = legacy_owner_lookup.abandoned_account_id
-                    if legacy_owner_lookup.continuity_abandoned is True and isinstance(abandoned_account_id, str):
-                        legacy_abandoned_account_id = abandoned_account_id
-                    if required_account_id is not None and (
-                        legacy_existing_account_id is not None and legacy_existing_account_id != required_account_id
-                    ):
-                        # The required owner came from a file/response/bridge index,
-                        # while the raw row may be legacy turn-state ownership. Neither
-                        # source can be discarded or rewritten to resolve a conflict.
-                        return AccountSelection(
-                            account=None,
-                            error_message="Account-owned continuity sources conflict; retry the logical turn",
-                            error_code="continuity_owner_conflict",
-                        )
-                    owner_snapshot_pinned = True
-                if sticky_seed_key is not None and sticky_seed_kind is not None:
-                    if owner_snapshot_pinned:
-                        await repos.sticky_sessions.release_read_snapshot()
-                    sticky_seed_account_id = await repos.sticky_sessions.get_account_id(
-                        sticky_seed_key,
-                        kind=sticky_seed_kind,
-                    )
-                    owner_snapshot_pinned = True
-                if sticky_key is not None and sticky_kind is not None:
-                    if owner_snapshot_pinned:
-                        await repos.sticky_sessions.release_read_snapshot()
-                    # First-iteration owner read for run_sticky_selection_path,
-                    # hoisted here so it shares this session. The selection
-                    # loop consumes it exactly once; every retry (including
-                    # post-reset attempts) still re-reads fresh ownership
-                    # evidence through its own repo bundle.
-                    initial_sticky_owner_lookup = await repos.sticky_sessions.get_account_id_and_abandonment(
-                        sticky_key,
-                        kind=sticky_kind,
-                        max_age_seconds=sticky_max_age_seconds,
-                        continuity_source=sticky_source,
-                    )
+        if owners is None:
+            return AccountSelection(
+                account=None,
+                error_message="Account-owned continuity sources conflict; retry the logical turn",
+                error_code="continuity_owner_conflict",
+            )
+
         # Resolve uniqueness from the model/API-key/security-scoped pool before
         # runtime health, budget, or cap filtering. Transient pressure cannot
         # prove that another candidate does not own an upstream conversation.
         if (
             require_unambiguous_account
             and sticky_key is None
-            and legacy_existing_account_id is None
+            and owners.legacy_account_id is None
             and len(selection_inputs.effective_continuity_owner_candidates) != 1
         ):
             return AccountSelection(
@@ -979,7 +750,7 @@ class LoadBalancer:
                 and selected_lease is not None
                 and sticky_seed_key is not None
                 and sticky_seed_kind is not None
-                and sticky_seed_account_id is None
+                and owners.seed_account_id is None
             ):
                 # Required-owner selection bypasses the thread row, but a
                 # first-ever process preference still has to land so later
@@ -1005,11 +776,11 @@ class LoadBalancer:
                     reallocate_sticky=reallocate_sticky,
                     sticky_source=sticky_source,
                     legacy_sticky_key=legacy_sticky_key,
-                    legacy_existing_account_id=legacy_existing_account_id,
-                    legacy_abandoned_account_id=legacy_abandoned_account_id,
+                    legacy_existing_account_id=owners.legacy_account_id,
+                    legacy_abandoned_account_id=owners.legacy_abandoned_account_id,
                     sticky_seed_key=sticky_seed_key,
                     sticky_seed_kind=sticky_seed_kind,
-                    sticky_seed_account_id=sticky_seed_account_id,
+                    sticky_seed_account_id=owners.seed_account_id,
                     spill_bare_session_on_account_cap=spill_bare_session_on_account_cap,
                     abandon_unavailable_legacy_owner=abandon_unavailable_legacy_owner,
                     require_unambiguous_account=require_unambiguous_account,
@@ -1037,7 +808,7 @@ class LoadBalancer:
                     reload_inputs=load_selection_inputs,
                     record_account_cap_rejection=_record_account_cap_rejection,
                     allow_usage_exhaustion_error=allow_usage_exhaustion_error,
-                    initial_sticky_owner_lookup=initial_sticky_owner_lookup,
+                    initial_sticky_owner_lookup=owners.initial_sticky_lookup,
                 ),
             )
             selection_inputs = sticky_outcome.selection_inputs
@@ -1066,7 +837,7 @@ class LoadBalancer:
         if selected_snapshot is None:
             owner_restricted_selection = owner_restricted_selection or selection_error_code == "hard_affinity_saturated"
             if chat_quota_rejections is not None and selection_error_code in {None, USAGE_LIMIT_REACHED}:
-                quota_proof = prove_chat_quota_exhaustion()
+                quota_proof = quota_exhaustion_selection()
                 if quota_proof is not None:
                     return quota_proof
                 if selection_error_code == USAGE_LIMIT_REACHED:

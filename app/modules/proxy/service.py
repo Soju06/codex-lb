@@ -772,6 +772,7 @@ from app.modules.proxy.ring_membership import (
     RingMembershipService,
 )
 from app.modules.proxy.selection_errors import selection_failure_response
+from app.modules.proxy.selection_policy import resolve_preferred_account_scope
 from app.modules.proxy.work_admission import (
     ADMISSION_WAIT_TIMEOUT_SECONDS,
     COMPACT_RESPONSE_CREATE_LIMIT,
@@ -1823,46 +1824,25 @@ class ProxyService(
                     preferred_account_id is not None and not fallback_on_preferred_account_unavailable
                 )
                 required_continuity = required_preferred_account and preferred_account_is_continuity_owner
-                single_account_routing_id: str | None = None
-                if _routing_strategy(settings) == "single_account" and (
+                single_account_routing = _routing_strategy(settings) == "single_account" and (
                     not required_preferred_account
                     or (required_continuity and not preferred_account_overrides_single_account_routing)
-                ):
-                    selected_account_id = (settings.single_account_id or "").strip()
-                    if not selected_account_id:
-                        return AccountSelection(
-                            account=None,
-                            error_message="Single account routing is enabled but no account is selected",
-                            error_code="single_account_not_configured",
-                        )
-                    if selected_account_id in excluded_account_ids_set:
-                        return AccountSelection(
-                            account=None,
-                            error_message="Selected single account is unavailable",
-                            error_code="single_account_unavailable",
-                        )
-                    if scoped_account_ids is not None and selected_account_id not in scoped_account_ids:
-                        return AccountSelection(
-                            account=None,
-                            error_message="Selected single account is outside the API key account scope",
-                            error_code="single_account_scope_mismatch",
-                        )
-                    single_account_routing_id = selected_account_id
-                    routing_strategy = "single_account"
-                preferred_eligible = (
-                    preferred_account_id is not None
-                    and preferred_account_id not in excluded_account_ids_set
-                    and (
-                        scoped_account_ids is None
-                        or preferred_account_id in scoped_account_ids
-                        or (required_continuity and not preferred_account_overrides_single_account_routing)
-                    )
-                    and (
-                        single_account_routing_id is None
-                        or preferred_account_id == single_account_routing_id
-                        or required_continuity
-                    )
                 )
+                scope = resolve_preferred_account_scope(
+                    single_account_routing=single_account_routing,
+                    configured_single_account_id=settings.single_account_id if single_account_routing else None,
+                    preferred_account_id=preferred_account_id,
+                    required_continuity=required_continuity,
+                    preferred_account_overrides_single_account_routing=preferred_account_overrides_single_account_routing,
+                    excluded_account_ids=excluded_account_ids_set,
+                    scoped_account_ids=scoped_account_ids,
+                )
+                if isinstance(scope, AccountSelection):
+                    return scope
+                single_account_routing_id = scope.single_account_id
+                preferred_eligible = scope.preferred_eligible
+                if single_account_routing_id is not None:
+                    routing_strategy = "single_account"
                 if preferred_account_id is not None and not preferred_eligible:
                     logger.warning(
                         "Proxy preferred account skipped request_id=%s kind=%s request_stage=%s "

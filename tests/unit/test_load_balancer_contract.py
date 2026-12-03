@@ -192,6 +192,43 @@ def _balancer(
     return balancer, accounts_repo, usage_repo, sticky_repo
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_evidence", [False, True], ids=["proven", "non-quota-exclusion"])
+async def test_chat_quota_proof_keeps_excluded_accounts_without_selecting(
+    selection_cache: AccountSelectionCache,
+    missing_evidence: bool,
+) -> None:
+    first = _account("proof-first", security_work_authorized=True)
+    second = _account("proof-second", security_work_authorized=True)
+    unauthorized = _account("proof-unauthorized")
+    balancer, accounts, usage, sticky = _balancer([first, second, unauthorized], selection_cache)
+    first_reset = 4_000_000_000
+    rejections = {first.id: first_reset}
+    if not missing_evidence:
+        rejections[second.id] = first_reset + 600
+
+    result = await balancer.select_account(
+        "quota-proof-key",
+        sticky_kind=StickySessionKind.PROMPT_CACHE,
+        exclude_account_ids={first.id, second.id},
+        chat_quota_rejections=rejections,
+        chat_quota_proof_only=True,
+        require_security_work_authorized=True,
+        lease_kind="stream",
+        concurrency_caps=_CONCURRENCY_CAPS,
+    )
+
+    assert result.account is None
+    assert result.lease is None
+    assert result.error_code == (None if missing_evidence else "usage_limit_reached")
+    assert result.resets_at == (None if missing_evidence else first_reset)
+    assert accounts.list_calls == 1
+    assert usage.calls == {"primary": 1, "secondary": 1, "monthly": 1}
+    assert sticky.get_calls == 0
+    assert sticky.account_id is None
+    assert await balancer.account_pressure_snapshot(first.id) == (0, 0, 0.0)
+
+
 async def _select_with_lease(balancer: LoadBalancer, *, sticky: bool) -> AccountSelection:
     return await balancer.select_account(
         "contract-session" if sticky else None,

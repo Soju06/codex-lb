@@ -317,8 +317,7 @@ def build_owner_forward_headers(
     # filter_inbound_headers strips Authorization, but the owner instance
     # re-validates the client API key from this header (see
     # _validate_internal_bridge_api_key) before swapping in its own upstream
-    # access token. Preserve it so api_key_auth_enabled deployments still
-    # authenticate forwarded bridge requests.
+    # access token.
     authorization = next(
         (value for key, value in headers.items() if key.lower() == "authorization"),
         None,

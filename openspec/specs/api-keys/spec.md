@@ -207,6 +207,7 @@ The dependency SHALL raise a domain exception on validation failure. The excepti
 
 - **WHEN** `api_key_auth_enabled` is false
 - **AND** the request is classified as local
+- **AND** the client omits a Codex-LB API key
 - **THEN** the dependency returns `None` and the request proceeds without authentication
 
 #### Scenario: API key auth disabled rejects non-local requests
@@ -215,6 +216,31 @@ The dependency SHALL raise a domain exception on validation failure. The excepti
 - **AND** the request is classified as non-local
 - **AND** the request socket peer IP is outside configured `proxy_unauthenticated_client_cidrs`
 - **THEN** the dependency rejects the request with 401
+
+### Requirement: Optional proxy API keys are enforced per request
+
+When global API key authentication is disabled, protected HTTP and WebSocket routes MUST still authenticate a Bearer credential with the Codex-LB key prefix `sk-clb-` and apply its policies. The existing local or explicitly allowlisted connection requirement MUST still apply. Clients that omit a Codex-LB key MUST keep their existing access. Invalid Codex-LB keys MUST be rejected. A signed internal bridge forward MUST preserve and revalidate an optional Codex-LB key.
+
+#### Scenario: A local client opts into account scope
+
+- **WHEN** global API key authentication is disabled and a local client presents a valid account-scoped Codex-LB key
+- **THEN** the proxy authenticates the key and applies its account scope
+- **AND** signed bridge forwarding preserves the same scope
+
+#### Scenario: A local client keeps its existing authentication
+
+- **WHEN** global API key authentication is disabled and a local client presents no bearer or a non-Codex-LB bearer
+- **THEN** its access and routing remain unchanged
+
+#### Scenario: A supplied proxy key is invalid
+
+- **WHEN** a local client presents a bearer with the Codex-LB key prefix and validation fails
+- **THEN** the proxy responds with 401
+
+#### Scenario: A valid optional key does not grant non-local access
+
+- **WHEN** global API key authentication is disabled and a non-local connection outside the allowlist presents a valid Codex-LB key
+- **THEN** the proxy rejects the request with 401
 
 ### Requirement: Proxy identity cannot bypass disabled API-key auth
 

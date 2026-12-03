@@ -32,6 +32,18 @@ def reset_confirmed(
     if any(not math.isfinite(row.used_percent) or not 0 <= row.used_percent < 100 for row in after):
         return False
     reported = {row.window for row in after}
+    # Match a moved weekly quota only when its old and new slots are
+    # unambiguous. Other exhausted windows still need their own evidence.
+    moved_weekly = None
+    weekly = [row for row in after if usage_core.is_weekly_window_minutes(row.window_minutes)]
+    if len(weekly) == 1 and weekly[0].window in ("primary", "secondary") and before.get(weekly[0].window) is None:
+        current = weekly[0]
+        matches = [(slot, row) for slot, row in before.items() if row and row.window_minutes == current.window_minutes]
+        if len(matches) == 1:
+            old_slot, previous = matches[0]
+            if old_slot in ("primary", "secondary") and old_slot not in reported:
+                moved_weekly = previous
+                reported.add(old_slot)
     if any(
         row is not None
         and row.used_percent >= 100
@@ -41,7 +53,7 @@ def reset_confirmed(
     ):
         return False
     for row in after:
-        previous = before.get(row.window)
+        previous = moved_weekly if moved_weekly is not None and row is weekly[0] else before.get(row.window)
         if previous is None or previous.reset_at is None or row.reset_at is None:
             continue
         if previous.window_minutes != row.window_minutes or not row.window_minutes:

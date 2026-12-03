@@ -356,9 +356,11 @@ async def test_429_recorded_during_redemption_is_not_released(async_client, monk
             available_count=1,
         )
 
-    new_block_marker = int(time.time())
+    new_block_marker: int | None = None
 
     async def _consume_with_crossing_429(*_args, **_kwargs):
+        nonlocal new_block_marker
+        new_block_marker = int(time.time())
         async with SessionLocal() as session:
             await session.execute(update(Account).where(Account.id == account_id).values(blocked_at=new_block_marker))
             await session.commit()
@@ -370,6 +372,7 @@ async def test_429_recorded_during_redemption_is_not_released(async_client, monk
     monkeypatch.setattr(reset_credits_api, "consume_reset_credit", _consume_with_crossing_429)
     response = await async_client.post(f"/api/accounts/{account_id}/rate-limit-reset-credits/consume")
     assert response.status_code == 200, response.text
+    assert new_block_marker is not None
     await _assert_rate_limited(account_id, expected_blocked_at=new_block_marker)
 
 
@@ -387,9 +390,11 @@ async def test_429_recorded_during_scheduler_auto_redeem_is_not_released(async_c
             available_count=1,
         )
 
-    new_block_marker = int(time.time())
+    new_block_marker: int | None = None
 
     async def _consume_with_crossing_429(*_args, **_kwargs):
+        nonlocal new_block_marker
+        new_block_marker = int(time.time())
         async with SessionLocal() as session:
             await session.execute(update(Account).where(Account.id == account_id).values(blocked_at=new_block_marker))
             await session.commit()
@@ -409,6 +414,7 @@ async def test_429_recorded_during_scheduler_auto_redeem_is_not_released(async_c
         auto_redeem_before_expiry=True,
         auto_redeem_window_seconds=300,
     )
+    assert new_block_marker is not None
     await _assert_rate_limited(account_id, expected_blocked_at=new_block_marker)
 
 

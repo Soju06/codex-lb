@@ -90,7 +90,10 @@ class LimitWarmupRepository:
         insert_conditions = [~duplicate_in_tolerance_window]
         if require_no_prior_attempt:
             prior_account_attempt = (
-                select(AccountLimitWarmup.id).where(AccountLimitWarmup.account_id == account_id).exists()
+                select(AccountLimitWarmup.id)
+                .where(AccountLimitWarmup.account_id == account_id)
+                .where(~AccountLimitWarmup.window.like("reset_recovery:%"))
+                .exists()
             )
             insert_conditions.append(~prior_account_attempt)
         insert_stmt = (

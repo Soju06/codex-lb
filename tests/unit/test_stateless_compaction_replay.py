@@ -86,6 +86,20 @@ def test_explicit_upstream_resources_cannot_cross_accounts(owner):
     assert quota_replay(p) is None
 
 
+@pytest.mark.parametrize(
+    ("container", "expected_reason"),
+    [
+        ("cntr_existing", "account_owned_container"),
+        ({"type": "auto", "memory_limit": "4g"}, None),
+        ({"type": "auto", "file_ids": ["file-existing"]}, "account_owned_file_ids"),
+    ],
+)
+def test_code_interpreter_container_ownership(container, expected_reason):
+    p = request()
+    p.tools = [{"type": "code_interpreter", "container": container}]
+    assert quota_replay_block_reason(p) == expected_reason
+
+
 def test_function_schema_named_file_id_is_not_a_stored_resource():
     p = request()
     p.tools = [

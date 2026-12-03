@@ -119,7 +119,7 @@ async def test_compacted_history_survives_five_quota_failovers(async_client, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["visible", "unauthorized", "invalid_ciphertext", "disabled"])
+@pytest.mark.parametrize("failure", ["visible", "unauthorized", "invalid_ciphertext", "disabled", "explicit_container"])
 async def test_compacted_replay_never_broadens_retry_conditions(async_client, monkeypatch, failure):
     await _import_account(async_client, "guard_a", "guard-a@example.com")
     await _import_account(async_client, "guard_b", "guard-b@example.com")
@@ -149,10 +149,10 @@ async def test_compacted_replay_never_broadens_retry_conditions(async_client, mo
             )
 
     monkeypatch.setattr(proxy_module, "core_stream_responses", upstream)
-    await async_client.post(
-        "/backend-api/codex/responses",
-        json={"model": "gpt-5.6-sol", "instructions": "work", "input": compacted_input(True), "stream": True},
-    )
+    body = {"model": "gpt-5.6-sol", "instructions": "work", "input": compacted_input(True), "stream": True}
+    if failure == "explicit_container":
+        body["tools"] = [{"type": "code_interpreter", "container": "cntr_existing"}]
+    await async_client.post("/backend-api/codex/responses", json=body)
     assert seen and len(set(seen)) == 1
 
 
@@ -228,7 +228,7 @@ async def test_unavailable_legacy_session_owner_can_move_before_dispatch(async_c
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("guard", ["owned_resource", "disabled"])
+@pytest.mark.parametrize("guard", ["owned_resource", "explicit_container", "disabled"])
 async def test_unavailable_legacy_owner_does_not_bypass_migration_guards(async_client, monkeypatch, guard):
     import time
 
@@ -262,6 +262,8 @@ async def test_unavailable_legacy_owner_does_not_bypass_migration_guards(async_c
     if guard == "owned_resource":
         items.append({"type": "item_reference", "id": "owned_item"})
     body = {"model": "gpt-5.6-sol", "instructions": "work", "input": items, "stream": True}
+    if guard == "explicit_container":
+        body["tools"] = [{"type": "code_interpreter", "container": "cntr_existing"}]
     response = await async_client.post(
         "/backend-api/codex/responses", json=body, headers={"session_id": "blocked-hard-session"}
     )

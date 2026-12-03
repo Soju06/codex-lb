@@ -43,6 +43,8 @@ def quota_replay_block_reason(payload: ResponsesRequest) -> str | None:
         value = pending.pop()
         if isinstance(value, Mapping):
             item_type = value.get("type")
+            if item_type == "code_interpreter" and isinstance(value.get("container"), str) and value["container"]:
+                return "account_owned_container"
             if isinstance(item_type, str) and item_type in _ACCOUNT_OWNED_ITEM_TYPES:
                 return "account_owned_" + item_type
             for field in _SINGLE_RESOURCE_FIELDS:

@@ -401,6 +401,7 @@ class StickySelectionOutcome(Generic[SelectionInputsT]):
     # owner is one of the caller's own ``exclude_account_ids``
     # (``_hard_affinity_owner_excluded_by_caller``).
     hard_affinity_owner_excluded: bool = False
+    unavailable_legacy_owner_in_scope: bool = False
 
 
 def _hard_affinity_owner_excluded_by_caller(
@@ -1417,6 +1418,11 @@ async def run_sticky_selection_path(
             error_code=selection_error_code,
             owner_account_id=sticky_existing_account_id,
             exclude_account_ids=request.exclude_account_ids,
+        ),
+        unavailable_legacy_owner_in_scope=(
+            selection_error_code == "hard_affinity_saturated"
+            and sticky_existing_is_legacy
+            and legacy_owner_in_effective_policy_scope
         ),
     )
 

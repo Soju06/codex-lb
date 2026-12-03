@@ -750,6 +750,32 @@ async def test_early_reset_reanchor_uses_sampling_interval() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("boundary,expected", [(999, False), (1015, True), (1028, True), (1031, False)])
+async def test_warmup_covers_both_request_intervals(boundary: int, expected: bool) -> None:
+    def at(epoch: int) -> datetime:
+        return datetime.fromtimestamp(epoch, timezone.utc).replace(tzinfo=None)
+
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    account = _account()
+    before = _usage(account.id, used_percent=100, reset_at=boundary, recorded_at=at(1000))
+    before.response_received_at = at(1020)
+    after = _usage(account.id, used_percent=0, reset_at=boundary + 18_000, recorded_at=at(1025))
+    after.response_received_at = at(1030)
+    await service.run_after_usage_refresh(
+        accounts=[account],
+        settings=_settings(),
+        before_primary={account.id: before},
+        before_secondary={},
+        after_primary={account.id: after},
+        after_secondary={},
+    )
+    assert len(sender.calls) == int(expected)
+    assert len(repo.rows) == int(expected)
+
+
+@pytest.mark.asyncio
 async def test_full_window_reset_warms_when_usage_was_already_zero() -> None:
     repo = FakeWarmupRepo()
     sender = FakeSender()

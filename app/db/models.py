@@ -186,6 +186,8 @@ class UsageHistory(Base):
     input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     reset_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    response_received_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reset_at_is_absolute: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     window_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     credits_has: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     credits_unlimited: Mapped[bool | None] = mapped_column(Boolean, nullable=True)

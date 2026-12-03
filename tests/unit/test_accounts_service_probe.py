@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, cast
@@ -8,7 +9,9 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from sqlalchemy.exc import OperationalError
 
+from app.core.clients import usage_probe
 from app.core.crypto import TokenEncryptor
+from app.core.upstream_proxy.types import ResolvedProxyEndpoint, ResolvedUpstreamRoute
 from app.db.models import Account, AccountStatus
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.accounts.service import AccountNotProbableError, AccountsService
@@ -331,7 +334,7 @@ async def test_send_probe_request_uses_shared_http_client(monkeypatch):
             captured["released"] = True
             return False
 
-    monkeypatch.setattr("app.modules.accounts.service.lease_http_session", lambda: _Lease())
+    monkeypatch.setattr("app.core.clients.usage_probe.lease_http_session", lambda: _Lease())
 
     status = await service._send_probe_request(
         access_token=_PROBE_TOKEN_PLAINTEXT,
@@ -352,3 +355,152 @@ async def test_send_probe_request_uses_shared_http_client(monkeypatch):
     assert captured["timeout"].total == 30.0
     assert captured["timeout"].connect is None
     assert captured["timeout"].sock_connect == 10.0
+
+
+def _probe_route() -> ResolvedUpstreamRoute:
+    return ResolvedUpstreamRoute(
+        mode="account_bound",
+        pool_id="test-pool",
+        endpoint=ResolvedProxyEndpoint(
+            id="test-endpoint", scheme="http", host="proxy.example.test", port=8080, username=None, password=None
+        ),
+    )
+
+
+async def test_routed_probe_uses_host_model_and_releases_unbuffered_response(monkeypatch):
+    route = _probe_route()
+    release_response = AsyncMock()
+    response = SimpleNamespace(status_code=204, aclose=release_response)
+    client = SimpleNamespace(request=AsyncMock(return_value=response), close=AsyncMock())
+    monkeypatch.setattr(usage_probe, "CodexClient", lambda _session: client)
+    monkeypatch.setattr(usage_probe, "create_codex_session", lambda: None)
+    monkeypatch.setattr(usage_probe, "resolve_default_host_model", lambda: "gpt-5.6-luna")
+
+    status = await usage_probe.send_usage_probe(
+        access_token=_PROBE_TOKEN_PLAINTEXT,
+        chatgpt_account_id=_CHATGPT_ACCOUNT_ID,
+        route=route,
+    )
+
+    assert status == 204
+    assert client.request.await_count == 1
+    method, url = client.request.await_args.args
+    request = client.request.await_args.kwargs
+    assert method == "POST"
+    assert url.endswith("/backend-api/codex/responses")
+    assert request["route"] is route
+    assert request["buffer_response"] is False
+    assert request["headers"]["chatgpt-account-id"] == _CHATGPT_ACCOUNT_ID
+    assert request["json"] == {
+        "model": "gpt-5.6-luna",
+        "instructions": "Respond with a single dot.",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "."}]}],
+        "stream": True,
+        "store": False,
+    }
+    release_response.assert_awaited_once()
+    client.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("cancel_during", ["request", "response_release", "client_close"])
+async def test_routed_probe_finishes_cleanup_before_propagating_cancellation(monkeypatch, cancel_during):
+    entered = asyncio.Event()
+    finish_cleanup = asyncio.Event()
+    released = []
+    closed = []
+
+    async def release_response():
+        if cancel_during == "response_release":
+            entered.set()
+            await finish_cleanup.wait()
+        released.append(True)
+
+    async def request(*args, **kwargs):  # noqa: ARG001
+        if cancel_during == "request":
+            entered.set()
+            await asyncio.Event().wait()
+        return SimpleNamespace(status=200, aclose=release_response)
+
+    async def close_client():
+        if cancel_during == "client_close":
+            entered.set()
+            await finish_cleanup.wait()
+        closed.append(True)
+
+    client = SimpleNamespace(request=request, close=close_client)
+    monkeypatch.setattr(usage_probe, "CodexClient", lambda _session: client)
+    monkeypatch.setattr(usage_probe, "create_codex_session", lambda: None)
+
+    task = asyncio.create_task(
+        usage_probe.send_usage_probe(
+            access_token=_PROBE_TOKEN_PLAINTEXT,
+            chatgpt_account_id=_CHATGPT_ACCOUNT_ID,
+            route=_probe_route(),
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        task.cancel()
+        if cancel_during != "request":
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+    finally:
+        finish_cleanup.set()
+        if not entered.is_set():
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+
+    assert closed == [True]
+    assert released == ([] if cancel_during == "request" else [True])
+
+
+@pytest.mark.parametrize("cancel_caller", [False, True])
+@pytest.mark.parametrize("stalled_cleanup", ["response_release", "client_close"])
+async def test_routed_probe_bounds_stalled_cleanup(monkeypatch, stalled_cleanup, cancel_caller):
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+    cleanup_order = []
+
+    async def cleanup(phase):
+        cleanup_order.append(phase)
+        if phase == stalled_cleanup:
+            entered.set()
+            await resume.wait()
+
+    async def release_response():
+        await cleanup("response_release")
+
+    async def close_client():
+        await cleanup("client_close")
+
+    response = SimpleNamespace(status_code=204, aclose=release_response)
+    client = SimpleNamespace(request=AsyncMock(return_value=response), close=close_client)
+    monkeypatch.setattr(usage_probe, "CodexClient", lambda _session: client)
+    monkeypatch.setattr(usage_probe, "create_codex_session", lambda: None)
+    monkeypatch.setattr(usage_probe, "_PROBE_CLEANUP_TIMEOUT_SECONDS", 0.02)
+
+    task = asyncio.create_task(
+        usage_probe.send_usage_probe(
+            access_token=_PROBE_TOKEN_PLAINTEXT,
+            chatgpt_account_id=_CHATGPT_ACCOUNT_ID,
+            route=_probe_route(),
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        if cancel_caller:
+            task.cancel("operator cancelled")
+            done, _ = await asyncio.wait({task}, timeout=0.5)
+            assert task in done
+            with pytest.raises(asyncio.CancelledError, match="operator cancelled"):
+                await task
+        else:
+            assert await asyncio.wait_for(asyncio.shield(task), timeout=0.5) == 204
+    finally:
+        resume.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert cleanup_order == ["response_release", "client_close"]

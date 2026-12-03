@@ -535,7 +535,9 @@ async def test_dashboard_usage_sqlite_fast_path_decodes_percent_encoded_bind_url
                 window_minutes integer,
                 credits_has integer,
                 credits_unlimited integer,
-                credits_balance real
+                credits_balance real,
+                response_received_at text,
+                reset_at_is_absolute integer
             )
             """
         )

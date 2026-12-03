@@ -1594,3 +1594,98 @@ async def test_interpreted_sse_rejects_invalid_metadata_without_replay(
         assert not client._streams
     finally:
         await client.aclose()
+
+
+async def test_native_response_releases_registration_when_cancel_waits_for_write_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper = tmp_path / "native-helper"
+    _write_helper(helper, _echo_helper_source())
+    client = SubprocessNativeEgressClient(helper)
+    monkeypatch.setattr(native_egress_module, "_NATIVE_CANCEL_TIMEOUT_SECONDS", 0.03)
+    try:
+        response = await client.request(
+            NativeEgressRequest(method="GET", url="https://example.test/slow", headers={"accept": "text/event-stream"})
+        )
+        process = client._process
+        task: asyncio.Task[None] | None = None
+        try:
+            async with client._write_lock:
+                task = asyncio.create_task(response.aclose())
+                await asyncio.wait_for(asyncio.shield(task), timeout=0.5)
+                assert not client._streams
+                assert client._process is process
+        finally:
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await client.aclose()
+
+
+async def test_native_request_dispatch_times_out_when_real_helper_stops_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper = tmp_path / "native-helper"
+    _write_helper(
+        helper,
+        """#!/usr/bin/env python3
+import time
+time.sleep(30)
+""",
+    )
+    client = SubprocessNativeEgressClient(helper)
+    monkeypatch.setattr(native_egress_module, "_NATIVE_CANCEL_TIMEOUT_SECONDS", 0.05)
+    process, _generation = await client._ensure_process()
+    task = asyncio.create_task(
+        client.request(
+            NativeEgressRequest(method="POST", url="https://example.test/slow", headers={}, body=b"x" * (1024 * 1024))
+        )
+    )
+    try:
+        with pytest.raises(NativeEgressTransportError, match="command dispatch timed out") as exc:
+            await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
+        assert not exc.value.retryable_same_contract
+        assert not client._streams
+        await asyncio.wait_for(process.wait(), timeout=1.0)
+    finally:
+        # Make both the broken and repaired paths reap the synthetic child.
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+        await asyncio.gather(task, return_exceptions=True)
+        await client.aclose()
+
+
+async def test_native_cancel_ack_timeout_is_not_extended_by_more_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper = tmp_path / "native-helper"
+    _write_helper(
+        helper,
+        """#!/usr/bin/env python3
+import time
+
+request = json.loads(sys.stdin.readline())
+request_id = request["request_id"]
+print(json.dumps({
+    "type": "head", "request_id": request_id, "status": 200,
+    "http_version": "HTTP/2.0", "headers": [],
+}), flush=True)
+assert json.loads(sys.stdin.readline()) == {"type": "cancel", "request_id": request_id}
+for _ in range(100):
+    print(json.dumps({"type": "chunk", "request_id": request_id, "data": "eA=="}), flush=True)
+    time.sleep(0.01)
+""",
+    )
+    client = SubprocessNativeEgressClient(helper)
+    monkeypatch.setattr(native_egress_module, "_NATIVE_CANCEL_TIMEOUT_SECONDS", 0.08)
+    try:
+        response = await client.request(NativeEgressRequest(method="GET", url="https://example.test/slow", headers={}))
+        task = asyncio.create_task(response.aclose())
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=0.6)
+            assert not client._streams
+        finally:
+            await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await client.aclose()

@@ -1580,6 +1580,25 @@
       "contributions": [
         "code"
       ]
+    },
+    {
+      "login": "ngallodev",
+      "name": "ngallodev",
+      "avatar_url": "https://avatars.githubusercontent.com/u/49315035?v=4",
+      "profile": "https://github.com/ngallodev",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
+      "login": "JanPlessow",
+      "name": "JanPlessow",
+      "avatar_url": "https://avatars.githubusercontent.com/u/202702070?v=4",
+      "profile": "https://github.com/JanPlessow",
+      "contributions": [
+        "code"
+      ]
     }
   ],
   "contributorsPerLine": 7,

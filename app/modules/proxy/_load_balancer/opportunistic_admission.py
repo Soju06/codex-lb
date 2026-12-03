@@ -103,7 +103,7 @@ class OpportunisticAdmissionOwner(Protocol):
         model: str | None = None,
     ) -> tuple[list[AccountState], dict[str, Account]]: ...
 
-    def _detached_runtime_snapshot(self, *, routing_tunables: RoutingTunables) -> dict[str, RuntimeState]: ...
+    def account_runtime_snapshot(self, *, routing_tunables: RoutingTunables) -> dict[str, RuntimeState]: ...
 
 
 def apply_lease_release(runtime: RuntimeState, lease: AccountLease) -> AccountLease | None:
@@ -226,7 +226,7 @@ def _observe_selection_states(
     stale leases already expired, so the states — and therefore the selector's
     answer — are identical to a live build.
     """
-    runtime_snapshot = owner._detached_runtime_snapshot(routing_tunables=routing_tunables)
+    runtime_snapshot = owner.account_runtime_snapshot(routing_tunables=routing_tunables)
     return build_states(
         accounts=selection_inputs.accounts,
         latest_primary=selection_inputs.latest_primary,

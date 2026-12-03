@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
+import time
+from collections.abc import Callable
 from datetime import timedelta
 from typing import cast
 from uuid import uuid4
 
-import aiohttp
 from pydantic import ValidationError
 from sqlalchemy.exc import OperationalError
 
@@ -22,14 +22,13 @@ from app.core.auth import (
 from app.core.auth.api_key_cache import get_api_key_cache
 from app.core.auth.refresh import RefreshError
 from app.core.cache.invalidation import NAMESPACE_API_KEY, get_cache_invalidation_poller
-from app.core.clients.http import lease_http_session
 from app.core.clients.usage import (
     ConsumeRateLimitResetCreditResponse,
     UsageFetchError,
     consume_rate_limit_reset_credit,
     fetch_usage,
 )
-from app.core.config.settings import get_settings
+from app.core.clients.usage_probe import send_usage_probe
 from app.core.crypto import TokenEncryptor
 from app.core.openai.host_models import resolve_default_host_model
 from app.core.plan_types import coerce_account_plan_type
@@ -70,13 +69,20 @@ from app.modules.proxy.account_cache import (
     mark_account_routing_unavailable,
     propagate_account_routing_change,
 )
+from app.modules.proxy.load_balancer import RuntimeState
 from app.modules.rate_limit_reset_credits.store import get_rate_limit_reset_credits_store
 from app.modules.usage.additional_quota_keys import (
     get_additional_display_label_for_quota_key,
     get_additional_quota_routing_policy,
 )
+from app.modules.usage.background_repository import BackgroundUsageRepository
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
-from app.modules.usage.updater import AdditionalUsageRepositoryPort, UsageUpdater
+from app.modules.usage.updater import (
+    AdditionalUsageRepositoryPort,
+    ResetCreditRedemption,
+    UsageUpdater,
+    capture_reset_credit_baseline,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +139,7 @@ class AccountsService:
         self,
         *,
         account_ids: list[str] | None = None,
+        runtime_provider: Callable[[], dict[str, RuntimeState]] | None = None,
         redact_identity: bool = False,
     ) -> list[AccountSummary]:
         accounts = (
@@ -234,6 +241,7 @@ class AccountsService:
             additional_quotas_by_account=additional_quotas_by_account,
             limit_warmups_by_account=limit_warmups_by_account,
             encryptor=self._encryptor,
+            routing_runtime=runtime_provider() if runtime_provider is not None else None,
             redact_identity=redact_identity,
         )
 
@@ -342,6 +350,15 @@ class AccountsService:
 
         primary_before, secondary_before = await self._latest_usage_percents(account_id)
         status_before = account.status.value
+        # Captured before the consume request: a 429 recorded after this point
+        # may postdate the reset, and a refresh recorded after it may already
+        # carry the post-reset deadline, so neither can count as evidence.
+        redeem_started_at = time.time()
+        reset_credit_baseline = (
+            # Own session: a failed read must not abort the request transaction
+            # (PostgreSQL), which the consume and the later reads still use.
+            await capture_reset_credit_baseline(BackgroundUsageRepository(), account_id) if self._usage_repo else ()
+        )
         upstream_response, account = await self._consume_usage_reset_credit(
             account, redeem_request_id=redeem_request_id
         )
@@ -350,7 +367,14 @@ class AccountsService:
 
         usage_written = False
         if upstream_response.code in ("reset", "already_redeemed") and self._usage_repo and self._usage_updater:
-            usage_written = await self._usage_updater.force_refresh(account)
+            usage_written = await self._usage_updater.wake_and_refresh(
+                account,
+                reset_credit_redemption=(
+                    ResetCreditRedemption(started_at=redeem_started_at, baseline_reset_at=reset_credit_baseline)
+                    if upstream_response.code == "reset" and upstream_response.windows_reset > 0
+                    else None
+                ),
+            )
             get_account_selection_cache().invalidate()
 
         refreshed = await self._repo.get_by_id(account_id) or account
@@ -708,12 +732,16 @@ class AccountsService:
         if self._auth_manager is not None:
             probe_account = await self._auth_manager.ensure_fresh(account, force=False)
 
+        if probe_account.id != account_id:
+            raise AccountNotProbableError("Probe credentials no longer identify the selected account")
+
         access_token = self._encryptor.decrypt(probe_account.access_token_encrypted)
         probe_model = model or resolve_default_host_model()
         probe_status = await self._send_probe_request(
             access_token=access_token,
             chatgpt_account_id=probe_account.chatgpt_account_id,
             model=probe_model,
+            route=await self._resolve_usage_reset_credit_route(probe_account, operation="account_probe"),
         )
 
         usage_refresh_fetch_succeeded: bool | None = None
@@ -759,48 +787,14 @@ class AccountsService:
         access_token: str,
         chatgpt_account_id: str | None,
         model: str,
+        route: ResolvedUpstreamRoute | None = None,
     ) -> int:
-        settings = get_settings()
-        base = settings.upstream_base_url.rstrip("/")
-        if "/backend-api" not in base:
-            base = f"{base}/backend-api"
-        url = f"{base}/codex/responses"
-        headers = {
-            "Authorization": f"Bearer {access_token}",
-            "Accept": "text/event-stream",
-            "Content-Type": "application/json",
-        }
-        if chatgpt_account_id and not chatgpt_account_id.startswith(("email_", "local_")):
-            headers["chatgpt-account-id"] = chatgpt_account_id
-        body = {
-            "model": model,
-            "instructions": "Respond with a single dot.",
-            "input": [
-                {
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "."}],
-                }
-            ],
-            "stream": True,
-            "store": False,
-        }
-        timeout = aiohttp.ClientTimeout(
-            total=PROBE_REQUEST_TIMEOUT_SECONDS,
-            sock_connect=PROBE_CONNECT_TIMEOUT_SECONDS,
+        return await send_usage_probe(
+            access_token=access_token,
+            chatgpt_account_id=chatgpt_account_id,
+            model=model,
+            route=route,
         )
-        try:
-            async with lease_http_session() as session:
-                async with session.post(url, headers=headers, json=body, timeout=timeout) as resp:
-                    # Initiating the request is enough to wake the upstream
-                    # rate-limiter; we do not consume the SSE body.
-                    return resp.status
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            logger.warning(
-                "Probe upstream request failed account=%s error=%s",
-                chatgpt_account_id,
-                exc,
-            )
-            return PROBE_NETWORK_FAILURE_STATUS
 
 
 def _opencode_auth_export_filename(account: Account) -> str:

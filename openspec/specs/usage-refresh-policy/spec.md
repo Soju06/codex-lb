@@ -1850,6 +1850,37 @@ Auth Guardian MUST preserve stable account identities while its candidate-query 
 - **THEN** Auth Guardian refreshes the selected account without a detached-instance failure
 - **AND** the refresh worker re-reads the account in its own session before refreshing it
 
+### Requirement: Confirmed usage reset recovery
+
+After an accepted reset-credit redemption, each managed-account path SHALL refresh usage. Only a confirmed reset with a positive reset count permits one account-pinned wake request followed by a second usage refresh when usage still shows exhaustion. The request SHALL retain the resolved per-account proxy binding and SHALL fail closed when that route is unavailable. A fresh sample already proving a reset SHALL avoid the wake request. The original successful redemption SHALL remain successful if recovery fails.
+
+The system SHALL clear a previous quota block and its cooldown only when corresponding quota samples prove that usage dropped below exhaustion and reset_at advanced by at least 60 seconds, and every applicable reported window has available quota. The write SHALL compare the previous status, reset deadline, and block marker so a newer block or hard-disabled state wins. Early release of a rate-limited or quota-exceeded account requires exactly one matching absolute deadline in the last pre-consume snapshot, an unambiguous matching duration in the fresh snapshot, and a block that predates the consume second. The recovery snapshot must still be newest when committed. Weekly-only accounts SHALL be recoverable from their secondary window. Usage still full or a timestamp unchanged SHALL NOT prove a reset.
+
+#### Scenario: Reset credit wakes a stale weekly limiter
+
+- **GIVEN** a rate-limited account with exhausted weekly quota
+- **WHEN** upstream confirms redemption with a positive `windows_reset` count but the first usage fetch remains stale
+- **THEN** one routed wake request and a second fetch are attempted
+- **AND** confirmed reopened quota clears the old block and runtime cooldown
+- **AND** the account summary and standard quota selection agree
+
+#### Scenario: Recovery cannot erase a newer failure
+
+- **GIVEN** a usage reset refresh is in progress
+- **WHEN** a newer rate limit or a pause, reauthentication requirement, or deactivation is recorded
+- **THEN** the older reset result does not clear that state
+
+### Requirement: Bounded stale rollover wake
+
+When account and global warm-up are enabled and usage synchronization observes an exhausted quota window whose absolute reset_at has elapsed, the system SHALL claim one wake attempt per account, window duration and reset boundary before dispatch, regardless of which slot reported it. Claims SHALL survive refresh ticks and concurrent workers. The wake SHALL use the same account proxy contract as explicit reset recovery. Transport failures and unchanged samples SHALL NOT trigger an unbounded retry loop. Hard-disabled accounts SHALL NOT be probed.
+
+#### Scenario: Repeated stale weekly samples
+
+- **GIVEN** upstream repeatedly returns the same exhausted, elapsed weekly window
+- **WHEN** multiple usage synchronization passes or workers observe it
+- **THEN** at most one claimed wake request is sent for that duration and boundary, even if the upstream slot changes
+- **AND** an existing slot-keyed claim without a known duration prevents another wake at that boundary
+- **AND** a later window boundary can have a new attempt
 ### Requirement: Streaming usage-limit failures request an immediate coalesced usage refresh
 
 When an upstream stream fails with the error code `usage_limit_reached`, the proxy
@@ -2239,3 +2270,14 @@ Account probes without an explicit model MUST use the same ordered registry sele
 #### Scenario: No candidate qualifies
 - **WHEN** neither candidate has plan visibility without suppression
 - **THEN** the selected host is `gpt-5.6-luna` and existing downstream error handling applies
+
+### Requirement: Routed account probe cleanup is bounded
+
+After a routed Force Probe or quota recovery wake, the shared probe transport MUST independently bound response release and client closure to five seconds each. It MUST attempt client closure even if response release times out. A cleanup deadline MUST preserve the observed upstream status and any caller cancellation.
+
+#### Scenario: Routed response release stalls
+
+- **GIVEN** the routed account probe received upstream status headers
+- **WHEN** response release exceeds its cleanup deadline
+- **THEN** the owning client is still given its own deadline for closure
+- **AND** the probe preserves the upstream status for an active caller and propagates cancellation for a cancelled caller

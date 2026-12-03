@@ -1580,6 +1580,16 @@
       "contributions": [
         "code"
       ]
+    },
+    {
+      "login": "hanmin6",
+      "name": "LI HAN",
+      "avatar_url": "https://avatars.githubusercontent.com/u/226948540?v=4",
+      "profile": "https://github.com/hanmin6",
+      "contributions": [
+        "code",
+        "doc"
+      ]
     }
   ],
   "contributorsPerLine": 7,

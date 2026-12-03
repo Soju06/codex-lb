@@ -761,15 +761,15 @@ def usage_reset_confirmed(*, before: UsageHistory | None, after: UsageHistory | 
     reset_at_jump = after.reset_at - before.reset_at
     if reset_at_jump < _RESET_CONFIRMED_MIN_JUMP_SECONDS:
         return False
-    # Polls are ordered by request start so later live events win. Upstream
-    # can reanchor a window any time before the response arrives.
-    before_observed_at = naive_utc_to_epoch(before.response_received_at or before.recorded_at)
-    observed_at = naive_utc_to_epoch(after.response_received_at or after.recorded_at)
+    # Either request can straddle the boundary. The first request start and
+    # last response receipt enclose both upstream observations.
+    interval_start = naive_utc_to_epoch(before.recorded_at)
+    interval_end = naive_utc_to_epoch(after.response_received_at or after.recorded_at)
     window_started_at = after.reset_at - _rolling_window_seconds(after)
     quota_recovered = after.used_percent < before.used_percent
-    crossed_previous_reset = before_observed_at <= before.reset_at <= observed_at < after.reset_at
+    crossed_previous_reset = interval_start <= before.reset_at <= interval_end < after.reset_at
     reanchored_between_samples = (
-        quota_recovered and before_observed_at <= window_started_at <= observed_at < after.reset_at
+        quota_recovered and interval_start <= window_started_at <= interval_end < after.reset_at
     )
     # Scheduled resets cross the previous boundary. Early resets can happen
     # when upstream restores quota and reanchors a complete window from the

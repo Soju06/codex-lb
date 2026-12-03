@@ -455,3 +455,52 @@ async def test_routed_probe_finishes_cleanup_before_propagating_cancellation(mon
 
     assert closed == [True]
     assert released == ([] if cancel_during == "request" else [True])
+
+
+@pytest.mark.parametrize("cancel_caller", [False, True])
+@pytest.mark.parametrize("stalled_cleanup", ["response_release", "client_close"])
+async def test_routed_probe_bounds_stalled_cleanup(monkeypatch, stalled_cleanup, cancel_caller):
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+    cleanup_order = []
+
+    async def cleanup(phase):
+        cleanup_order.append(phase)
+        if phase == stalled_cleanup:
+            entered.set()
+            await resume.wait()
+
+    async def release_response():
+        await cleanup("response_release")
+
+    async def close_client():
+        await cleanup("client_close")
+
+    response = SimpleNamespace(status_code=204, aclose=release_response)
+    client = SimpleNamespace(request=AsyncMock(return_value=response), close=close_client)
+    monkeypatch.setattr(usage_probe, "CodexClient", lambda _session: client)
+    monkeypatch.setattr(usage_probe, "create_codex_session", lambda: None)
+    monkeypatch.setattr(usage_probe, "_PROBE_CLEANUP_TIMEOUT_SECONDS", 0.02)
+
+    task = asyncio.create_task(
+        usage_probe.send_usage_probe(
+            access_token=_PROBE_TOKEN_PLAINTEXT,
+            chatgpt_account_id=_CHATGPT_ACCOUNT_ID,
+            route=_probe_route(),
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        if cancel_caller:
+            task.cancel("operator cancelled")
+            done, _ = await asyncio.wait({task}, timeout=0.5)
+            assert task in done
+            with pytest.raises(asyncio.CancelledError, match="operator cancelled"):
+                await task
+        else:
+            assert await asyncio.wait_for(asyncio.shield(task), timeout=0.5) == 204
+    finally:
+        resume.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert cleanup_order == ["response_release", "client_close"]

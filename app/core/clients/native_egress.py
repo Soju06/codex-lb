@@ -1079,17 +1079,29 @@ class SubprocessNativeEgressClient:
         generation: int,
         command: Mapping[str, object],
     ) -> None:
-        async with self._write_lock:
-            if process is not self._process or generation != self._generation or process.returncode is not None:
-                raise NativeEgressTransportError("native helper exited before command dispatch")
-            stdin = process.stdin
-            if stdin is None:
-                raise NativeEgressTransportError("native helper stdin is unavailable")
-            try:
-                stdin.write(json.dumps(command, separators=(",", ":")).encode("utf-8") + b"\n")
+        write_started = False
+        try:
+            async with asyncio.timeout(_NATIVE_CANCEL_TIMEOUT_SECONDS), self._write_lock:
+                if process is not self._process or generation != self._generation or process.returncode is not None:
+                    raise NativeEgressTransportError("native helper exited before command dispatch")
+                stdin = process.stdin
+                if stdin is None:
+                    raise NativeEgressTransportError("native helper stdin is unavailable")
+                encoded = json.dumps(command, separators=(",", ":")).encode("utf-8") + b"\n"
+                write_started = True
+                stdin.write(encoded)
                 await stdin.drain()
-            except (BrokenPipeError, ConnectionResetError) as exc:
-                raise NativeEgressTransportError("native helper closed during command dispatch") from exc
+        except TimeoutError as exc:
+            failure = NativeEgressTransportError("native helper command dispatch timed out")
+            if write_started:
+                # The old helper may still consume queued commands. Retire its
+                # generation without replaying any in-flight operation.
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                self._fail_generation(generation, failure)
+            raise failure from exc
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            raise NativeEgressTransportError("native helper closed during command dispatch") from exc
 
     async def _read_process(self, process: asyncio.subprocess.Process, generation: int) -> None:
         stdout = process.stdout
@@ -1161,15 +1173,16 @@ class SubprocessNativeEgressClient:
                     generation,
                     {"type": "cancel", "request_id": request_id},
                 )
-                while True:
-                    item = await asyncio.wait_for(events.get(), timeout=_NATIVE_CANCEL_TIMEOUT_SECONDS)
-                    if isinstance(item, BaseException) or item.get("type") in {
-                        "cancelled",
-                        "end",
-                        "error",
-                        "sse_event_too_large",
-                    }:
-                        break
+                async with asyncio.timeout(_NATIVE_CANCEL_TIMEOUT_SECONDS):
+                    while True:
+                        item = await events.get()
+                        if isinstance(item, BaseException) or item.get("type") in {
+                            "cancelled",
+                            "end",
+                            "error",
+                            "sse_event_too_large",
+                        }:
+                            break
             except (TimeoutError, NativeEgressError):
                 pass
         self._finish_request(request_id, generation, events)

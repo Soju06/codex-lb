@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable
 
 import aiohttp
 
@@ -11,6 +12,18 @@ from app.core.config.settings import get_settings
 from app.core.openai.host_models import resolve_default_host_model
 from app.core.upstream_proxy import ResolvedUpstreamRoute
 from app.core.utils.shared_future import _await_cleanup_deferring_cancellation
+
+_PROBE_CLEANUP_TIMEOUT_SECONDS = 5.0
+
+
+async def _bounded_cleanup(awaitable: Awaitable[object]) -> None:
+    deadline = asyncio.timeout(_PROBE_CLEANUP_TIMEOUT_SECONDS)
+    try:
+        async with deadline:
+            await awaitable
+    except TimeoutError:
+        if not deadline.expired():
+            raise
 
 
 async def send_usage_probe(
@@ -58,11 +71,13 @@ async def send_usage_probe(
             finally:
                 try:
                     if response is not None:
-                        cancellation = await _await_cleanup_deferring_cancellation(release_codex_response(response))
+                        cancellation = await _await_cleanup_deferring_cancellation(
+                            _bounded_cleanup(release_codex_response(response))
+                        )
                         if cancellation is not None:
                             raise cancellation
                 finally:
-                    cancellation = await _await_cleanup_deferring_cancellation(client.close())
+                    cancellation = await _await_cleanup_deferring_cancellation(_bounded_cleanup(client.close()))
                     if cancellation is not None:
                         raise cancellation
         async with lease_http_session() as session:

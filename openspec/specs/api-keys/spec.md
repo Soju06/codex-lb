@@ -399,6 +399,11 @@ Admission MUST reserve request-aware credit estimates. Settlement MUST price act
 - **WHEN** an admitted request fails with no reported token usage
 - **THEN** settlement charges zero credits
 
+#### Scenario: Failed streams charge only reported credit usage
+- **WHEN** a terminal failure or incomplete response reports input or output tokens
+- **THEN** settlement charges credits for those tokens and releases other reserved counters
+- **AND** new credit-rule backfill applies the same pricing to the logged usage
+
 ### Requirement: Credit admission refuses unsupported prices
 
 Credit admission MUST use Standard rates for absent, `auto` and `default` tiers, 2 for `fast`/`priority`, and 6 for supported `ultrafast` models. It MUST refuse unpriced models and tiers, including `flex`, before upstream dispatch even at zero estimated usage. Model-less metadata MUST reserve zero credits but still respect exhausted global limits.
@@ -409,8 +414,9 @@ Credit admission MUST use Standard rates for absent, `auto` and `default` tiers,
 - **AND** the transaction leaves no committed partial reservation
 
 #### Scenario: Metadata preserves zero-charge admission
-- **WHEN** a model-less metadata request is below its global credit limit
+- **WHEN** a model-less metadata request or a file registration or finalization request is below its global credit limit
 - **THEN** admission reserves zero credits
+- **AND** an exhausted global credit limit still rejects the request
 
 ### Requirement: Whole-credit API presentation
 

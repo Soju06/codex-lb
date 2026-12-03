@@ -900,6 +900,7 @@ class ApiKeysService:
         request_model: str | None,
         request_service_tier: str | None = None,
         request_usage_budget: ApiKeyRequestUsageBudget | None = None,
+        request_is_metadata: bool = False,
     ) -> ApiKeyUsageReservationData | None:
         for attempt in range(_SQLITE_BUSY_RETRY_ATTEMPTS):
             try:
@@ -908,6 +909,7 @@ class ApiKeysService:
                     request_model=request_model,
                     request_service_tier=request_service_tier,
                     request_usage_budget=request_usage_budget,
+                    request_is_metadata=request_is_metadata,
                 )
             except OperationalError as exc:
                 await self._repository.rollback()
@@ -929,6 +931,7 @@ class ApiKeysService:
         request_model: str | None,
         request_service_tier: str | None,
         request_usage_budget: ApiKeyRequestUsageBudget | None,
+        request_is_metadata: bool,
     ) -> ApiKeyUsageReservationData | None:
         now = utcnow()
         async with sqlite_writer_section():
@@ -953,12 +956,14 @@ class ApiKeysService:
                         continue
                     if limit.current_value >= limit.max_value:
                         raise _rate_limit_exceeded_error(limit)
-                    reserve_delta = _reserve_delta_for_limit(
-                        limit,
-                        request_model=request_model,
-                        request_service_tier=request_service_tier,
-                        request_usage_budget=normalized_usage_budget,
-                    )
+                    reserve_delta = 0
+                    if not request_is_metadata or limit.limit_type != LimitType.CREDITS:
+                        reserve_delta = _reserve_delta_for_limit(
+                            limit,
+                            request_model=request_model,
+                            request_service_tier=request_service_tier,
+                            request_usage_budget=normalized_usage_budget,
+                        )
                     if reserve_delta > 0:
                         result = await self._repository.try_reserve_usage(
                             limit.id,
@@ -1148,15 +1153,17 @@ class ApiKeysService:
 
             try:
                 for item in reservation.items:
-                    actual_delta = _compute_increment_for_limit_type(
-                        item.limit_type,
-                        input_tokens=effective_input_tokens,
-                        output_tokens=effective_output_tokens,
-                        cost_microdollars=cost_microdollars,
-                        model=reservation.model,
-                        cached_input_tokens=effective_cached_input_tokens,
-                        service_tier=reservation.credit_service_tier,
-                    )
+                    actual_delta = 0
+                    if status != "failed" or item.limit_type == LimitType.CREDITS:
+                        actual_delta = _compute_increment_for_limit_type(
+                            item.limit_type,
+                            input_tokens=effective_input_tokens,
+                            output_tokens=effective_output_tokens,
+                            cost_microdollars=cost_microdollars,
+                            model=reservation.model,
+                            cached_input_tokens=effective_cached_input_tokens,
+                            service_tier=reservation.credit_service_tier,
+                        )
                     delta = actual_delta - item.reserved_delta
                     if delta != 0:
                         await self._repository.adjust_reserved_usage(

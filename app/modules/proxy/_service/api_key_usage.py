@@ -552,6 +552,15 @@ class _ApiKeyUsageMixin:
                             cached_input_tokens=settlement.cached_input_tokens or 0,
                             service_tier=settlement.service_tier,
                         )
+                    elif settlement.status == "error" and (settlement.input_tokens or settlement.output_tokens):
+                        await api_keys_service.fail_usage_reservation(
+                            reservation_id,
+                            model=model_name,
+                            input_tokens=settlement.input_tokens,
+                            output_tokens=settlement.output_tokens,
+                            cached_input_tokens=settlement.cached_input_tokens,
+                            service_tier=settlement.service_tier,
+                        )
                     else:
                         await api_keys_service.release_usage_reservation(reservation_id)
                 return True

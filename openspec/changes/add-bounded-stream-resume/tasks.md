@@ -8,9 +8,9 @@ Evidence: unmodified stock rc.3 demonstrated clean same-step retry for three par
 
 ## 2. CLB typed transport terminals
 
-- [ ] 2.1 Add exact public codes `websocket_service_restart`, `websocket_no_close_frame`, and `websocket_closed_before_completed_1000`; preserve `websocket_connection_limit_reached`.
-- [ ] 2.2 Map trusted 1012 service-restart, no-close-frame, and peer close-1000-before-completed evidence to the new codes; reject local watchdog, unknown provenance, generic 502/503, substring matches, and deterministic invalid-schema/function-parameter payloads.
-- [ ] 2.3 Verify CLB retires the old socket and the replacement request opens a fresh connection without SSE concatenation.
+- [x] 2.1 Add exact public codes `websocket_service_restart`, `websocket_no_close_frame`, and `websocket_closed_before_completed_1000`; preserve `websocket_connection_limit_reached`.
+- [x] 2.2 Map trusted 1012 service-restart, no-close-frame, and peer close-1000-before-completed evidence to the new codes; reject local watchdog, unknown provenance, generic 502/503, substring matches, and deterministic invalid-schema/function-parameter payloads.
+- [x] 2.3 Verify CLB retires the old socket and the replacement request opens a fresh connection without SSE concatenation.
 
 ## 3. Trusted adapter and DSH one-shot stream-resume permit
 

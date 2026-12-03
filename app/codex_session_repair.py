@@ -78,6 +78,8 @@ def _stage_state_updates(
     try:
         conn = transactions.enter_context(closing(codex_session_sqlite.connect_sqlite(path)))
         transactions.enter_context(conn)
+        # In rollback-journal mode a reader could otherwise block COMMIT after the JSONL replacement.
+        conn.execute("BEGIN EXCLUSIVE")
         _execute_state_updates(conn, rows, provider, progress)
     except sqlite3.OperationalError as exc:
         if "unable to open database file" not in str(exc).casefold():

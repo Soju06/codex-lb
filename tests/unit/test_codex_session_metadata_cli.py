@@ -164,6 +164,44 @@ def test_copy_fallback_preserves_exact_jsonl_backup(
     assert (backup / "sessions/split.jsonl").read_bytes() == before
 
 
+@pytest.mark.parametrize("journal_mode", ["DELETE", "WAL"])
+def test_state_commit_lock_is_acquired_before_jsonl_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal_mode: str
+) -> None:
+    from app import codex_session_sqlite
+
+    make_home(tmp_path)
+    state = tmp_path / "state_5.sqlite"
+    with sqlite3.connect(state) as setup:
+        assert setup.execute(f"PRAGMA journal_mode={journal_mode}").fetchone()[0].upper() == journal_mode
+        setup.execute("UPDATE threads SET model_provider='openai' WHERE id='split'")
+
+    connect = codex_session_sqlite.connect_sqlite
+
+    def immediate_connect(path: Path, **kwargs: bool) -> sqlite3.Connection:
+        conn = connect(path, **kwargs)
+        conn.execute("PRAGMA busy_timeout=0")
+        return conn
+
+    monkeypatch.setattr(codex_session_sqlite, "connect_sqlite", immediate_connect)
+    target = tmp_path / "sessions/split.jsonl"
+    original = target.read_bytes()
+    with sqlite3.connect(state) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT model_provider FROM threads WHERE id='split'").fetchone() == ("openai",)
+        args = repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes")
+        if journal_mode == "DELETE":
+            with pytest.raises(SystemExit, match="database is locked"):
+                cli.main(args)
+            assert target.read_bytes() == original
+        else:
+            cli.main(args)
+            assert json.loads(target.read_bytes().splitlines()[0])["payload"]["model_provider"] == "codex-lb"
+    with sqlite3.connect(state) as verified:
+        expected = "openai" if journal_mode == "DELETE" else "codex-lb"
+        assert verified.execute("SELECT model_provider FROM threads WHERE id='split'").fetchone() == (expected,)
+
+
 def test_sqlite_write_failure_retains_recovery_location(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     make_home(tmp_path)
     with sqlite3.connect(tmp_path / "state_5.sqlite") as conn:

@@ -14,7 +14,7 @@ Evidence: unmodified stock rc.3 demonstrated clean same-step retry for three par
 
 ## 3. Trusted adapter and DSH one-shot stream-resume permit
 
-- [ ] 3.1 Add a plugin-owned single-route `clb` adapter that preserves exact structured terminal codes and retains header waterfall, attribution, Chat semantics, cancellation, and the host fence; reject duplicate ownership.
+- [x] 3.1 Add a plugin-owned single-route `clb` adapter that preserves exact structured terminal codes and retains header waterfall, attribution, Chat semantics, cancellation, and the host fence; reject duplicate ownership.
 - [ ] 3.2 Add plugin state keyed by agent/turn/step/signal with one controlled re-entry.
 - [ ] 3.3 Arm only for the four trusted typed terminals and confirmed absence of complete-tool delivery/handoff.
 - [ ] 3.4 Set zero-event allowance to 0 on the controlled replacement HTTP request.

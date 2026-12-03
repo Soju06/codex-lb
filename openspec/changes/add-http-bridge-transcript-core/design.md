@@ -7,6 +7,9 @@ request path.
 
 ## Decisions
 
+- Add one revision after the upstream SCIM/overflow merge. The earlier fork
+  stamps map to that common parent. Upgrading preserves existing transcript
+  data and creates only missing columns or indexes.
 - Use nullable JSON text for snapshots and non-null Boolean/integer markers
   with conservative false/zero defaults for existing operations.
 - Keep transcript fields on the operation row so a later reader can validate

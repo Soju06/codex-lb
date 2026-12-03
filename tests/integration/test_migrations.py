@@ -3336,7 +3336,7 @@ async def test_http_bridge_transcript_core_migration_upgrade_and_downgrade(tmp_p
     from app.db.migrate import _build_alembic_config
 
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'http-bridge-transcript-core.sqlite'}"
-    revision = "20260914_010000_add_http_bridge_transcript_core"
+    revision = "20261204_000000_add_http_bridge_transcript_core"
     parent_revision = ScriptDirectory.from_config(_build_alembic_config(db_url)).get_revision(revision).down_revision
     assert isinstance(parent_revision, str)
     table = "http_bridge_operations"
@@ -3424,6 +3424,21 @@ async def test_http_bridge_transcript_core_migration_upgrade_and_downgrade(tmp_p
                 )
             ).one()
         assert legacy_values == (0, None, 0, None, 0, 0)
+
+        # A fork already using the transcript columns can also carry upstream's
+        # independent merge stamp. Preserve the transcript when the ledgers converge.
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE http_bridge_operations SET transcript_version = 7"))
+            await conn.execute(
+                text("UPDATE alembic_version SET version_num = '20260914_010000_add_http_bridge_transcript_core'")
+            )
+            await conn.execute(
+                text("INSERT INTO alembic_version (version_num) VALUES (:parent)"), {"parent": parent_revision}
+            )
+        remapped = await to_thread.run_sync(lambda: run_upgrade(db_url, revision, bootstrap_legacy=False))
+        assert remapped.current_revision == revision
+        async with engine.connect() as conn:
+            assert (await conn.execute(text("SELECT transcript_version FROM http_bridge_operations"))).scalar_one() == 7
 
         await to_thread.run_sync(lambda: command.downgrade(_build_alembic_config(db_url), parent_revision))
         reverted_columns, reverted_indexes = await _schema(engine)

@@ -140,13 +140,3 @@ def deduplicate_exact_replayed_tool_items(items: Iterable[JsonValue]) -> list[Js
         drop.add(index)
 
     return [item for index, item in enumerate(materialized) if index not in drop]
-
-
-# Keep the underscore spellings used by the forthcoming capture/recovery work
-# available to focused tests without making the helpers part of any runtime
-# wiring in this release.
-_output_item_identity = output_item_identity
-_output_item_identity_is_valid = output_item_identity_is_valid
-_output_item_identities_match = output_item_identities_match
-_items_match_for_echo = items_match_for_echo
-_deduplicate_exact_replayed_tool_items = deduplicate_exact_replayed_tool_items

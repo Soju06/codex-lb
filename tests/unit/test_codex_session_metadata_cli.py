@@ -618,7 +618,11 @@ def test_refused_mounted_replacement_preserves_both_originals(tmp_path: Path, mo
         monkeypatch.setattr(repair, "_execute_state_updates", open_while_staged)
     if obstacle == "replace":
         monkeypatch.setattr(Path, "replace", reject_replacement)
-    reason = {"wal": "SQLite sidecar -wal|rollback-journal format", "opener": "requested access", "replace": "mount rejected replacement"}
+    reason = {
+        "wal": "SQLite sidecar -wal|rollback-journal format",
+        "opener": "requested access",
+        "replace": "mount rejected replacement",
+    }
     with pytest.raises(SystemExit, match=reason[obstacle]):
         cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
     assert not list(tmp_path.glob(".codex-state-*"))

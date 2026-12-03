@@ -27,6 +27,10 @@ from app.db.models import Account, AccountStatus, StickySessionKind
 from app.db.session import SessionLocal
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
+from app.modules.api_keys.service import (
+    API_KEY_USAGE_RESERVATION_DEFAULT_OUTPUT_TOKENS,
+    API_KEY_USAGE_RESERVATION_MAX_TOKEN_BUDGET,
+)
 from app.modules.proxy._load_balancer.types import RuntimeState
 from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.proxy.load_balancer import LoadBalancer
@@ -152,6 +156,28 @@ async def test_fresh_request_selects_usage_draining_burn_first_with_healthy_fall
     assert selection.account.id == "acc_bf"
     assert balancer._runtime["acc_bf"].health_tier == HEALTH_TIER_DRAINING
     assert balancer._runtime["acc_normal"].health_tier == HEALTH_TIER_HEALTHY
+
+
+@pytest.mark.asyncio
+async def test_open_lease_on_usage_draining_burn_first_does_not_block_the_exception(db_setup):
+    await _seed(("acc_bf", "burn_first", 10.0, 92.0), ("acc_normal", "normal", 5.0, 5.0))
+    balancer = LoadBalancer(_repo_factory)
+    lease = await balancer.acquire_account_lease(
+        "acc_bf",
+        kind="stream",
+        estimated_tokens=float(
+            API_KEY_USAGE_RESERVATION_MAX_TOKEN_BUDGET + API_KEY_USAGE_RESERVATION_DEFAULT_OUTPUT_TOKENS
+        ),
+    )
+    assert lease is not None
+
+    try:
+        selection = await balancer.select_account()
+    finally:
+        await balancer.release_account_lease(lease)
+
+    assert selection.account is not None
+    assert selection.account.id == "acc_bf"
 
 
 @pytest.mark.asyncio

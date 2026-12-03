@@ -71,3 +71,10 @@ For an owner-free request, meaning an unbound request or a soft-sticky key with 
 - **WHEN** a weighted routing strategy selects an account
 - **THEN** the fallback eligibility check does not consume or log a weighted winner
 - **AND** the returned account is the original state of the single weighted winner
+
+#### Scenario: Runtime lease pressure does not exclude a draining burn_first account
+
+- **GIVEN** a `burn_first` account draining solely because of persisted quota usage below 100%
+- **AND** the account holds an active lease or in-flight stream whose runtime pressure would lift its effective usage to 100% or more
+- **WHEN** an owner-free request selects an account with a selectable healthy fallback
+- **THEN** the usage-drain exception classifies the account by persisted usage and still admits it

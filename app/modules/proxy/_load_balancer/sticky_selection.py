@@ -2492,16 +2492,26 @@ def _is_usage_only_draining_burn_first(
     *,
     now: float,
 ) -> bool:
+    # Classify on persisted usage: runtime lease/in-flight pressure inflates the
+    # effective values but does not feed the health tier.
+    used_percent = state.persisted_used_percent if state.persisted_used_percent is not None else state.used_percent
+    secondary_used_percent = (
+        state.persisted_secondary_used_percent
+        if state.persisted_secondary_used_percent is not None
+        else state.secondary_used_percent
+    )
     if (
         state.status != AccountStatus.ACTIVE
         or state.routing_policy != ROUTING_POLICY_BURN_FIRST
         or state.health_tier != HEALTH_TIER_DRAINING
-        or (state.used_percent is not None and state.used_percent >= 100.0)
-        or (state.secondary_used_percent is not None and state.secondary_used_percent >= 100.0)
+        or (used_percent is not None and used_percent >= 100.0)
+        or (secondary_used_percent is not None and secondary_used_percent >= 100.0)
     ):
         return False
     usage_only_state = replace(
         state,
+        used_percent=used_percent,
+        secondary_used_percent=secondary_used_percent,
         health_tier=HEALTH_TIER_HEALTHY,
         error_count=0,
         last_error_at=None,

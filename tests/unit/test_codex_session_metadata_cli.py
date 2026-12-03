@@ -569,10 +569,19 @@ def test_preview_uses_only_clean_locked_rollback_snapshot(
             cli.main(args)
             result = json.loads(capsys.readouterr().out)
             assert result["mismatches"] == [{"session_id": "split", "providers": ["codex-lb", "openai"]}]
-            with pytest.raises(SystemExit, match="Cannot read state database"):
-                cli.main(repair_args(home, "--provider", "codex-lb", "--session-id", "split", "--yes"))
+            assert snapshot(home) == before
+            cli.main(repair_args(home, "--provider", "codex-lb", "--session-id", "split", "--yes"))
+            backup = Path(json.loads(capsys.readouterr().out)["backup_path"])
+            assert (backup / "sessions/split.jsonl").read_bytes() == before["sessions/split.jsonl"]
+            repaired = (home / "sessions/split.jsonl").read_bytes()
+            assert json.loads(repaired.splitlines()[0])["payload"]["model_provider"] == "codex-lb"
+            assert repaired.partition(b"\n")[2] == before["sessions/split.jsonl"].partition(b"\n")[2]
+            for name in before.keys() - {"sessions/split.jsonl"}:
+                assert (home / name).read_bytes() == before[name]
         else:
             with pytest.raises(SystemExit, match="Cannot snapshot"):
                 cli.main(args)
             assert capsys.readouterr().out == ""
-        assert snapshot(home) == before
+            with pytest.raises(SystemExit, match="Cannot snapshot"):
+                cli.main(repair_args(home, "--provider", "codex-lb", "--session-id", "split", "--yes"))
+            assert snapshot(home) == before

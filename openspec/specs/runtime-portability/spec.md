@@ -102,7 +102,8 @@ The CLI SHALL provide `codex-sessions metadata-mismatches --provider PROVIDER` w
 - **WHEN** a direct read reports that SQLite cannot open a state database
 - **THEN** preview MAY use a temporary read-only copy outside Codex home if it can hold SQLite-compatible locks on a clean rollback-mode source with its sidecars visible
 - **AND** preview MUST report the database path and fail if it cannot rule out a concurrent write or unincorporated journal state
-- **AND** repair MUST require direct access to the source database before changing its rows or session files
+- **AND** confirmed repair MAY read the same verified snapshot when only the selected JSONL tags need correction
+- **AND** repair MUST stage any required SQLite updates directly on their original databases before changing session files
 
 #### Scenario: Preview a split provider tag
 

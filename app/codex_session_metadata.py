@@ -195,16 +195,15 @@ def _read_rollback_snapshot(path: Path) -> Generator[sqlite3.Connection]:
 
 
 @contextmanager
-def read_state_database(path: Path, *, preview_snapshot: bool = False) -> Generator[sqlite3.Connection]:
+def read_state_database(path: Path) -> Generator[sqlite3.Connection]:
     try:
         with ExitStack() as source:
             try:
                 connection = source.enter_context(closing(_connect_sqlite(path, read_only=True)))
-                if preview_snapshot:
-                    # SQLite can defer an open failure until the first page read.
-                    connection.execute("PRAGMA schema_version").fetchone()
+                # SQLite can defer an open failure until the first page read.
+                connection.execute("PRAGMA schema_version").fetchone()
             except sqlite3.OperationalError as exc:
-                if not preview_snapshot or "unable to open database file" not in str(exc).casefold():
+                if "unable to open database file" not in str(exc).casefold():
                     raise
                 source.close()
                 connection = source.enter_context(_read_rollback_snapshot(path))
@@ -232,7 +231,7 @@ def _raise_walk_error(error: OSError) -> None:
     raise error
 
 
-def discover_metadata(home: Path, progress: Progress, *, preview_snapshot: bool = False) -> MetadataPlan:
+def discover_metadata(home: Path, progress: Progress) -> MetadataPlan:
     jsonl: list[JsonlMetadata] = []
     rows: list[StateMetadata] = []
     scanned = 0
@@ -254,7 +253,7 @@ def discover_metadata(home: Path, progress: Progress, *, preview_snapshot: bool 
         if path.is_symlink():
             raise ValueError(f"State database must not be a symlink: {path}")
         identity = file_identity(path)[:2]
-        with read_state_database(path, preview_snapshot=preview_snapshot) as conn:
+        with read_state_database(path) as conn:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(threads)")}
             if not {"id", "model_provider"} <= columns:
                 continue

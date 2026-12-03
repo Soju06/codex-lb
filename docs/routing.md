@@ -78,9 +78,11 @@ Explicit requests to `/v1/responses/compact` and
 `/backend-api/codex/responses/compact` forward to that source's compact
 endpoint using its configured credential. Native continuation and uploaded-file
 ownership still take precedence. A selected Responses source without the
-capability returns HTTP 400 `compaction_unsupported` before admission. Provider
-errors return directly without switching models or falling back to subscription
-accounts. The source receives conversation history and the tool definitions
+capability returns HTTP 400 `compaction_unsupported` before admission. If an
+opted-in source responds with HTTP 404 or 405, the client receives the same
+refusal and the request log records the provider's status. Other provider errors
+retain their status and applicable retry headers. The proxy does not retry on a
+subscription account. The source receives conversation history and the tool definitions
 allowed by the same model capabilities as regular Responses. Terminal
 `compaction_trigger` behavior is unchanged. Owning spec:
 [responses-api-compat](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/responses-api-compat).

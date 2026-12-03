@@ -10,6 +10,7 @@ from app.core.clients.usage import ConsumeRateLimitResetCreditResponse
 from app.core.config.settings_cache import get_settings_cache
 from app.core.crypto import TokenEncryptor
 from app.core.usage.models import UsagePayload
+from app.core.usage.refresh_scheduler import _resolve_reset_evidence
 from app.db.models import Account, AccountStatus
 from app.db.session import SessionLocal
 from app.dependencies import _proxy_repo_context
@@ -602,3 +603,60 @@ async def test_account_badge_and_routing_agree_on_primary_evidence(
     selected = await balancer.select_account(routing_strategy="usage_weighted")
     assert (selected.account is not None) == (expected_status == "active")
     assert summary["status"] == expected_status
+
+
+@pytest.mark.parametrize("boundary_offset", [-1, 1], ids=["during-fetch", "after-response"])
+async def test_monthly_reset_during_poll_survives_reread(async_client, monkeypatch, boundary_offset):
+    now = await _seed_account(weekly_only=True)
+    duration = 43_200 * 60
+    received = datetime.fromtimestamp(now, timezone.utc).replace(tzinfo=None)
+    started = received - timedelta(seconds=3)
+    async with SessionLocal() as session:
+        account = await AccountsRepository(session).get_by_id("reset-recovery")
+        assert account is not None
+        account.plan_type = "free"
+        account.blocked_at = now - 3600
+        account.reset_at = now + 2 * 86_400
+        usage = UsageRepository(session)
+        await usage.add_entry(
+            account.id,
+            100,
+            window="monthly",
+            reset_at=account.reset_at,
+            window_minutes=43_200,
+            recorded_at=started - timedelta(seconds=60),
+        )
+        before = await usage.latest_by_account(window="monthly")
+
+        payload = UsagePayload.model_validate(
+            {
+                "plan_type": "free",
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": 0,
+                        "reset_at": now + boundary_offset + duration,
+                        "limit_window_seconds": duration,
+                    }
+                },
+            }
+        )
+        payload._request_started_at = started
+        monkeypatch.setattr("app.modules.usage.updater.utcnow", lambda: received)
+        monkeypatch.setattr("app.modules.usage.updater.fetch_usage", AsyncMock(return_value=payload))
+        await UsageUpdater(usage)._refresh_account(account, usage_account_id=account.chatgpt_account_id)
+
+    async with SessionLocal() as session:
+        account = await AccountsRepository(session).get_by_id("reset-recovery")
+        assert account is not None
+        usage = UsageRepository(session)
+        after = await usage.latest_by_account(window="monthly")
+        assert after[account.id].recorded_at == started
+        evidence = await _resolve_reset_evidence(
+            accounts=[account], usage_repo=usage, before_monthly=before, after_monthly=after
+        )
+        assert (account.id in evidence.warmup) == (boundary_offset < 0)
+        # A restarted scheduler has no pre-fetch samples in memory.
+        restarted = await _resolve_reset_evidence(
+            accounts=[account], usage_repo=usage, before_monthly={}, after_monthly=after
+        )
+        assert (account.id in restarted.recovery) == (boundary_offset < 0)

@@ -761,8 +761,10 @@ def usage_reset_confirmed(*, before: UsageHistory | None, after: UsageHistory | 
     reset_at_jump = after.reset_at - before.reset_at
     if reset_at_jump < _RESET_CONFIRMED_MIN_JUMP_SECONDS:
         return False
-    before_observed_at = naive_utc_to_epoch(before.recorded_at)
-    observed_at = naive_utc_to_epoch(after.recorded_at)
+    # Polls are ordered by request start so later live events win. Upstream
+    # can reanchor a window any time before the response arrives.
+    before_observed_at = naive_utc_to_epoch(before.response_received_at or before.recorded_at)
+    observed_at = naive_utc_to_epoch(after.response_received_at or after.recorded_at)
     window_started_at = after.reset_at - _rolling_window_seconds(after)
     quota_recovered = after.used_percent < before.used_percent
     crossed_previous_reset = before_observed_at <= before.reset_at <= observed_at < after.reset_at

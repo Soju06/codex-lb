@@ -884,6 +884,44 @@ async def test_reset_returned_only_in_secondary_slot(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("secondary_deadline", [None, "future", "elapsed"])
+async def test_omitted_exhausted_secondary_after_credit(async_client, monkeypatch, secondary_deadline) -> None:
+    account_id = await _blocked_account(async_client, "omitted-secondary", primary_minutes=300)
+    now = int(time.time())
+    async with SessionLocal() as session:
+        primary = (await session.scalars(select(UsageHistory).where(UsageHistory.account_id == account_id))).one()
+        session.add(
+            UsageHistory(
+                account_id=account_id,
+                window="secondary",
+                used_percent=100,
+                reset_at={"future": now + 600, "elapsed": now - 600}.get(secondary_deadline),
+                window_minutes=10_080,
+                recorded_at=primary.recorded_at,
+            )
+        )
+        await session.commit()
+
+    async def fetch(**_kwargs):
+        return UsagePayload(
+            plan_type="pro",
+            rate_limit=RateLimitPayload(
+                primary_window=UsageWindow(used_percent=0, reset_at=now + 4 * 86_400, limit_window_seconds=300 * 60)
+            ),
+        )
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch)
+    await _patch_dashboard_redeem(monkeypatch, code="reset", windows_reset=1)
+    await _prime_dashboard_credit(account_id)
+    response = await async_client.post(f"/api/accounts/{account_id}/rate-limit-reset-credits/consume")
+    assert response.status_code == 200, response.text
+    if secondary_deadline == "elapsed":
+        await _assert_active(account_id)
+    else:
+        await _assert_rate_limited(account_id)
+
+
+@pytest.mark.asyncio
 async def test_newer_exhausted_live_usage_blocks_older_reset_poll(async_client, monkeypatch) -> None:
     from app.modules.usage.repository import UsageRepository, UsageWindowWrite
 

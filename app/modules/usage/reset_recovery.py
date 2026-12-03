@@ -35,8 +35,7 @@ def reset_confirmed(
     if any(
         row is not None
         and row.used_percent >= 100
-        and row.reset_at is not None
-        and row.reset_at > time.time()
+        and (row.reset_at is None or row.reset_at > time.time())
         and window not in reported
         for window, row in before.items()
     ):
@@ -102,8 +101,7 @@ def reset_credit_cleared_block(
     current = fresh_matches[0]
     if any(
         row.used_percent >= 100
-        and row.reset_at is not None
-        and row.reset_at > time.time()
+        and (row.reset_at is None or row.reset_at > time.time())
         and not any(candidate.window_minutes == row.window_minutes for candidate in fresh)
         for row in baseline
     ):

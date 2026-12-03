@@ -795,6 +795,7 @@ class UsageUpdater:
         if payload is None:
             return AccountRefreshResult(usage_written=False, fetch_succeeded=False)
 
+        received_at = utcnow()
         fetch_started_at = payload.request_started_at or fetch_started_at
         if await _payload_mismatches_account_slot(account, payload):
             logger.warning(
@@ -903,6 +904,7 @@ class UsageUpdater:
                     reset_at=_reset_at(primary.reset_at, primary.reset_after_seconds, now_epoch),
                     window_minutes=_window_minutes(primary.limit_window_seconds),
                     reset_at_is_absolute=primary.reset_at is not None,
+                    response_received_at=received_at,
                     credits_has=credits_has,
                     credits_unlimited=credits_unlimited,
                     credits_balance=credits_balance,
@@ -917,6 +919,7 @@ class UsageUpdater:
                     reset_at=_reset_at(secondary.reset_at, secondary.reset_after_seconds, now_epoch),
                     window_minutes=_window_minutes(secondary.limit_window_seconds),
                     reset_at_is_absolute=secondary.reset_at is not None,
+                    response_received_at=received_at,
                 )
             )
 
@@ -928,6 +931,7 @@ class UsageUpdater:
                     reset_at=_reset_at(monthly.reset_at, monthly.reset_after_seconds, now_epoch),
                     window_minutes=_window_minutes(monthly.limit_window_seconds),
                     reset_at_is_absolute=monthly.reset_at is not None,
+                    response_received_at=received_at,
                     credits_has=credits_has,
                     credits_unlimited=credits_unlimited,
                     credits_balance=credits_balance,

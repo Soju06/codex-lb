@@ -68,6 +68,7 @@ class UsageWindowWrite:
     credits_unlimited: bool | None = None
     credits_balance: float | None = None
     reset_at_is_absolute: bool | None = None
+    response_received_at: datetime | None = None
 
 
 class LiveSnapshotOwnerIdentityRelockError(RuntimeError):
@@ -90,6 +91,7 @@ def _account_snapshot_entries(
             window=window.window,
             reset_at=window.reset_at,
             reset_at_is_absolute=window.reset_at_is_absolute,
+            response_received_at=window.response_received_at,
             window_minutes=window.window_minutes,
             credits_has=window.credits_has,
             credits_unlimited=window.credits_unlimited,
@@ -357,6 +359,8 @@ def _usage_history_from_sqlite_row(row) -> UsageHistory:
         credits_has=bool(row[9]) if row[9] is not None else None,
         credits_unlimited=bool(row[10]) if row[10] is not None else None,
         credits_balance=float(row[11]) if row[11] is not None else None,
+        response_received_at=_parse_sqlite_datetime(row[12]) if row[12] is not None else None,
+        reset_at_is_absolute=bool(row[13]) if row[13] is not None else None,
     )
 
 
@@ -399,7 +403,7 @@ def _latest_by_account_sqlite(
     latest_sql = f"""
         select id, account_id, recorded_at, window, used_percent,
                input_tokens, output_tokens, reset_at, window_minutes,
-               credits_has, credits_unlimited, credits_balance
+               credits_has, credits_unlimited, credits_balance, response_received_at, reset_at_is_absolute
         from usage_history
         where account_id = ?
           and {window_clause}

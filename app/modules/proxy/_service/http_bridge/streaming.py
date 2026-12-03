@@ -565,10 +565,17 @@ def _chat_tool_quota_replay_proven(
         return False
 
     def matches_calls(items: list[JsonValue], count: int, *, lite_developer_index: int | None = None) -> bool:
+        # A Chat continuation can append a new user message after supplying
+        # every prior tool result. It is fresh input, not part of the call
+        # manifest. The complete, account-neutral payload is still replayed.
+        proof_items = items
+        last = items[-1]
+        if isinstance(last, dict) and last.get("role") == "user" and last.get("type") in (None, "message"):
+            proof_items = items[:-1]
         return chat_function_call_fingerprint(
-            items[count:], allow_outputs=True
+            proof_items[count:], allow_outputs=True
         ) == completed_call_fingerprint and responses_input_suffix_matches_pending_tool_calls(
-            items,
+            proof_items,
             stored_count=count,
             pending_tool_calls=pending_calls,
             canonical_lite_developer_index=lite_developer_index,

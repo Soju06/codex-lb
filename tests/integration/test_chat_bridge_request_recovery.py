@@ -59,7 +59,35 @@ class _QuotaRejected(_FakeBridgeUpstreamWebSocket):
         )
 
 
-async def _install_pool(async_client, monkeypatch, size, rejected):
+class _ToolCompletionThenQuota(_QuotaRejected):
+    async def send_text(self, text: str) -> None:
+        if self.sent_text:
+            await super().send_text(text)
+            return
+        await _FakeBridgeUpstreamWebSocket.send_text(self, text)
+        created = self._messages.get_nowait()
+        completed_text = self._messages.get_nowait().text
+        assert completed_text is not None
+        completed = json.loads(completed_text)
+        tool_call = {
+            "type": "function_call",
+            "id": "fc_fixture",
+            "call_id": "call_fixture",
+            "name": "lookup_fixture",
+            "arguments": "{}",
+            "status": "completed",
+        }
+        completed["response"]["output"] = [tool_call]
+        self._messages.put_nowait(created)
+        for event in (
+            {"type": "response.output_item.added", "output_index": 0, "item": tool_call},
+            {"type": "response.output_item.done", "output_index": 0, "item": tool_call},
+            completed,
+        ):
+            self._messages.put_nowait(_FakeUpstreamMessage("text", text=json.dumps(event)))
+
+
+async def _install_pool(async_client, monkeypatch, size, rejected, *, first_socket=None):
     await _install_bridge(async_client, monkeypatch, [])
     account_ids = list(model_registry.get_model_registry().account_ids_for_model(_MODEL) or ())
     assert len(account_ids) == 1
@@ -80,11 +108,74 @@ async def _install_pool(async_client, monkeypatch, size, rejected):
         assert account_id_header in {"acc_chat_lite_bridge", *(f"quota-{i}" for i in range(1, size))}
         index = len(attempts)
         socket = _QuotaRejected() if index < rejected else _PromotionUpstreamWebSocket()
+        if index == 0 and first_socket is not None:
+            socket = first_socket
         attempts.append((account_id_header, socket))
         return socket
 
     monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
     return attempts
+
+
+@pytest.mark.parametrize("outcome", ["alternative", "exhausted", "unsafe"])
+@pytest.mark.parametrize("preference", [None, "preserve-serial"])
+async def test_chat_quota_continuity(async_client, app_instance, monkeypatch, outcome, preference):
+    owner = _ToolCompletionThenQuota("resp_tool_owner")
+    attempts = await _install_pool(async_client, monkeypatch, 2, 2 if outcome == "exhausted" else 1, first_socket=owner)
+
+    key_id, headers = await _chat_key(async_client)
+    initial = await _post_chat(async_client, preference, stream=True, headers=headers)
+    assert initial.status_code == 200, initial.text
+    assert "call_fixture" in initial.text
+    assert "data: [DONE]" in initial.text
+    assert await _reservation_statuses(key_id) == ["finalized"]
+
+    service = get_proxy_service_for_app(app_instance)
+    handle_stream_error = service._handle_stream_error
+    health_writes = []
+    health_written = asyncio.Event()
+
+    async def observe_health(account, error, code):
+        health_writes.append((account.id, code, sorted(await _reservation_statuses(key_id))))
+        await handle_stream_error(account, error, code)
+        health_written.set()
+
+    monkeypatch.setattr(service, "_handle_stream_error", observe_health)
+    response = await _post_chat(
+        async_client, preference, stream=True, headers=headers, continuation=outcome != "unsafe"
+    )
+
+    assert len(owner.sent_text) == 2
+    if outcome == "alternative":
+        assert response.status_code == 200, response.text
+        assert not any("error" in event for event in _chat_sse_objects(response))
+        assert "data: [DONE]" in response.text
+        assert len(attempts) == 2 and attempts[0][0] != attempts[1][0]
+        (replay,) = attempts[1][1].sent_text
+        frame = json.loads(replay)
+        assert "previous_response_id" not in frame
+        assert [item["type"] for item in frame["input"] if item.get("call_id") == "call_fixture"] == [
+            "function_call",
+            "function_call_output",
+        ]
+        assert frame["input"][-1]["content"][0]["text"] == "Continue."
+        await asyncio.wait_for(health_written.wait(), timeout=3.0)
+        assert len(health_writes) == 1 and health_writes[0][1:] == (
+            "usage_limit_reached",
+            ["finalized", "finalized"],
+        )
+    elif outcome == "exhausted":
+        assert response.status_code == 429, response.text
+        error = response.json()["error"]
+        assert error["code"] == "usage_limit_reached"
+        assert "pool" in error["message"].lower()
+        assert error.get("resets_at") or response.headers.get("retry-after")
+        assert len(attempts) == 2 and attempts[0][0] != attempts[1][0]
+        assert len(attempts[1][1].sent_text) == 1
+    else:
+        assert response.status_code == 429, response.text
+        assert response.json()["error"]["code"] == "account_quota_continuity_blocked"
+        assert len(attempts) == 1
 
 
 @pytest.mark.parametrize("rejected", [2, 3])

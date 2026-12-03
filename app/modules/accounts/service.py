@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from functools import partial
 from typing import Literal, cast
 from uuid import uuid4
 
@@ -104,6 +106,17 @@ from app.modules.usage.repository import AdditionalUsageRepository, UsageReposit
 from app.modules.usage.updater import AdditionalUsageRepositoryPort, UsageUpdater, build_background_usage_updater
 
 logger = logging.getLogger(__name__)
+
+# Each scrypt call uses about 32 MiB. Keep bundle work off the request loop
+# and cap running derivations even if a waiting request is cancelled.
+_BUNDLE_CRYPTO_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="account-bundle")
+
+
+async def _decrypt_account_bundle(raw: bytes, passphrase: str, *, max_bytes: int) -> AccountBundlePayload:
+    return await asyncio.get_running_loop().run_in_executor(
+        _BUNDLE_CRYPTO_POOL, partial(decrypt_bundle, raw, passphrase, max_bytes=max_bytes)
+    )
+
 
 _SPARKLINE_DAYS = 7
 _DETAIL_BUCKET_SECONDS = 3600  # 1h → 168 points
@@ -597,7 +610,10 @@ class AccountsService:
                     ),
                 )
             )
-        return encrypt_bundle(new_payload(records), passphrase, max_bytes=max_bytes), len(records)
+        encrypted = await asyncio.get_running_loop().run_in_executor(
+            _BUNDLE_CRYPTO_POOL, partial(encrypt_bundle, new_payload(records), passphrase, max_bytes=max_bytes)
+        )
+        return encrypted, len(records)
 
     async def preflight_account_bundle(
         self,
@@ -606,7 +622,7 @@ class AccountsService:
         *,
         max_bytes: int,
     ) -> AccountBundlePreflightResponse:
-        payload = decrypt_bundle(raw, passphrase, max_bytes=max_bytes)
+        payload = await _decrypt_account_bundle(raw, passphrase, max_bytes=max_bytes)
         accounts = self._bundle_accounts_for_destination(payload)
         matches = await self._repo.account_bundle_identity_matches(accounts)
         previews = [
@@ -647,7 +663,7 @@ class AccountsService:
             raise InvalidAuthJsonError("Account bundle does not match the preflight upload")
         if conflict_mode == "replace" and not confirm_replace:
             raise InvalidAuthJsonError("Replacing matching accounts requires explicit confirmation")
-        payload = decrypt_bundle(raw, passphrase, max_bytes=max_bytes)
+        payload = await _decrypt_account_bundle(raw, passphrase, max_bytes=max_bytes)
         accounts = self._bundle_accounts_for_destination(payload)
         await self._repo.account_bundle_identity_matches(accounts)
         persisted = await self._repo.persist_account_bundle(accounts, conflict_mode=conflict_mode)

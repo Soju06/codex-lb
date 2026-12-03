@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,7 @@ from app.core.crypto import TokenEncryptor
 from app.core.exceptions import DashboardPermissionError
 from app.db.models import Account
 from app.db.session import SessionLocal
+from app.modules.accounts import account_bundle
 from app.modules.accounts import api as accounts_api_module
 
 from .test_account_auth_export import _make_auth_json
@@ -89,7 +91,15 @@ def test_account_bundle_export_rejects_single_oversized_chunk_before_retaining_i
 
 
 @pytest.mark.asyncio
-async def test_account_bundle_export_preflight_skip_and_replace(async_client) -> None:
+async def test_account_bundle_export_preflight_skip_and_replace(async_client, monkeypatch) -> None:
+    request_thread = threading.get_ident()
+    derive_key = account_bundle._derive_key
+
+    def derive_off_request_thread(passphrase: str, salt: bytes) -> bytes:
+        assert threading.get_ident() != request_thread, "bundle key derivation blocked the request thread"
+        return derive_key(passphrase, salt)
+
+    monkeypatch.setattr(account_bundle, "_derive_key", derive_off_request_thread)
     raw_account_id = "bundle-workspace"
     email = "bundle-user@example.com"
     account_id = generate_unique_account_id(raw_account_id, email)

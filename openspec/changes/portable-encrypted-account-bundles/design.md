@@ -33,3 +33,5 @@ Returning from preview or starting a new preflight clears replace mode and its c
 ## Example operator flow
 
 An operator selects two accounts, enters a passphrase twice, and downloads an opaque `.clb-account-bundle` file. On another installation, they select that file, enter the passphrase, inspect masked rows such as `a***@example.com`, choose `skip` or explicitly confirm `replace`, and receive imported/replaced/skipped/failed totals. The destination ciphertext is different because its at-rest key is used after bundle decryption.
+
+Bundle export, preflight, and commit run envelope encryption and decryption on a shared two-thread worker pool. This keeps scrypt off the proxy event loop and bounds concurrent key derivations to two per process, including when a request disconnects during a derivation.

@@ -33,6 +33,7 @@ from app.core.clients.proxy import compact_responses as core_compact_responses  
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
     UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
+    UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     UpstreamWebSocketMessage,
     UpstreamWebSocketTransportError,
     is_account_neutral_websocket_error_code,
@@ -2344,6 +2345,18 @@ class _HTTPBridgeUpstreamEventsMixin:
                 session.last_upstream_close_generation += 1
                 session.last_upstream_close_code = message.close_code
                 retried = False
+                # Close code 1009 (message too big) is terminal payload
+                # evidence, not transport evidence: the frame this request
+                # produced exceeded a websocket message-size limit, so an
+                # identical re-dispatch on another socket or account can
+                # only repeat it. Classify it as the non-retryable client
+                # error ``payload_too_large`` (HTTP 400 / SSE error
+                # envelope), with no account penalty, exclusion or rotation
+                # (allow-bounded-inline-images-on-bridge).
+                payload_too_large_close = message.kind in ("close", "error") and (
+                    _classify_upstream_close(message.close_code, response_events_seen=response_events_seen)
+                    == "payload_too_large"
+                )
                 # Account-neutral transport failures do not prove that the
                 # upstream rejected response.create. The request may still be
                 # executing, so replay could duplicate work, billing, or tool
@@ -2353,7 +2366,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # Only a terminal transport message (close or error) may replay
                 # an accepted turn: a protocol-invalid binary frame did not end
                 # the socket, so it keeps the pre-created retry semantics only.
-                if not account_neutral and (message.kind in {"close", "error"} or not accepted_response_pending):
+                if (
+                    not account_neutral
+                    and not payload_too_large_close
+                    and (message.kind in {"close", "error"} or not accepted_response_pending)
+                ):
                     retried = await self._retry_http_bridge_precreated_request(session)
                 if retried:
                     continue
@@ -2390,8 +2407,16 @@ class _HTTPBridgeUpstreamEventsMixin:
                         break
                     await self._fail_http_bridge_reader_and_maybe_retire(
                         session,
-                        error_code=message.error_code or "stream_incomplete",
-                        error_message=_upstream_websocket_disconnect_message(message),
+                        error_code=(
+                            "payload_too_large"
+                            if payload_too_large_close
+                            else message.error_code or "stream_incomplete"
+                        ),
+                        error_message=(
+                            UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
+                            if payload_too_large_close
+                            else _upstream_websocket_disconnect_message(message)
+                        ),
                         upstream_close_code=message.close_code,
                         response_events_seen=response_events_seen,
                         transport_classification=(
@@ -2401,7 +2426,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                         ),
                         retry_circuit_attempt_selection=reader_failure_retry_circuit_attempt_selection,
                         penalize_account=(
-                            not account_neutral
+                            not payload_too_large_close
+                            and not account_neutral
                             and not account_neutral_transport_drop
                             and not (message.kind == "close" and close_classification == "clean")
                         ),

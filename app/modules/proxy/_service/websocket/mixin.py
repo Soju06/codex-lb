@@ -59,10 +59,12 @@ from app.core.clients.proxy import codex_control_request as core_codex_control_r
 from app.core.clients.proxy import compact_responses as core_compact_responses  # noqa: F401
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
+    UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     UpstreamWebSocket,
     UpstreamWebSocketTransportError,
     filter_inbound_websocket_headers,
     is_account_neutral_websocket_error_code,
+    is_upstream_message_too_big_close_code,
     normalize_native_websocket_failure_phase,
 )
 from app.core.clock import Clock, Scheduler, clock_for, scheduler_for
@@ -362,6 +364,9 @@ from app.modules.proxy._service.support import (
     clear_upstream_websocket_transport_failure,
     mark_upstream_websocket_transport_failure,
     websocket_connect_transport_failure_code,
+)
+from app.modules.proxy._service.support import (
+    _call_with_supported_optional_kwargs as _supported_kwargs_call,
 )
 from app.modules.proxy._service.support import (
     _HTTPBridgeOwnerForward as _HTTPBridgeOwnerForward,
@@ -1287,11 +1292,25 @@ async def _process_upstream_websocket_transport_end(
     replay_refusal_reasons: list[str] = []
     replay_request_state = None
     message_error_code = getattr(message, "error_code", None)
+    # Close code 1009 (message too big) is terminal payload evidence, not
+    # transport evidence: the frame this request produced exceeded a
+    # websocket message-size limit, so replaying the identical frame —
+    # transparent or pre-created — can only repeat it. Classify it as the
+    # non-retryable client error ``payload_too_large`` with no account
+    # penalty, exclusion or rotation (allow-bounded-inline-images-on-bridge).
+    payload_too_large_close = is_upstream_message_too_big_close_code(message.close_code)
+    if payload_too_large_close:
+        message_error_code = "payload_too_large"
+        for state in reader_owned:
+            if state.error_code_override == _facade()._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE:
+                # This fallback describes the previous attempt, before the
+                # replacement socket explicitly rejected the message size.
+                _clear_websocket_request_error_overrides(state)
     # A classified local transport failure says nothing about whether an
     # already-sent response.create was accepted. Keep it account-neutral and
     # terminal: replay here could duplicate work, billing, or tool side effects.
     account_neutral = is_account_neutral_websocket_error_code(message_error_code)
-    if account_neutral:
+    if account_neutral or payload_too_large_close:
         if any(state.last_downstream_sequence_number is not None for state in reader_owned):
             replay_refusal_reasons.append("sequenced_downstream_frame")
     else:
@@ -1338,13 +1357,17 @@ async def _process_upstream_websocket_transport_end(
         pending_requests=reader_owned,
         pending_lock=anyio.Lock(),
         error_code=message_error_code or "stream_incomplete",
-        error_message=_upstream_websocket_disconnect_message(message),
+        error_message=(
+            UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
+            if payload_too_large_close
+            else _upstream_websocket_disconnect_message(message)
+        ),
         api_key=api_key,
         websocket=websocket,
         client_send_lock=client_send_lock,
         response_create_gate=response_create_gate,
         downstream_activity=downstream_activity,
-        penalize_account=not account_neutral,
+        penalize_account=not account_neutral and not payload_too_large_close,
         suppress_sequenced_downstream_errors=sequenced_downstream_replay_refused,
     )
     # A terminal receive can race the outer session cleanup, especially when
@@ -4686,6 +4709,7 @@ class _WebSocketMixin:
         *,
         timeout_seconds: float,
         request_state: "_WebSocketRequestState | None" = None,
+        max_message_bytes: int | None = None,
     ) -> UpstreamWebSocket:
         proxy = cast(_WebSocketServiceProtocol, self)
         clock = clock_for(proxy)
@@ -4703,11 +4727,13 @@ class _WebSocketMixin:
             connect_progress = _WebSocketConnectProgress()
             try:
                 with scheduler_for(proxy).fail_after(remaining_seconds):
-                    upstream = await proxy._open_upstream_websocket(
+                    upstream = await _supported_kwargs_call(
+                        proxy._open_upstream_websocket,
                         account,
                         headers,
                         request_state=request_state,
                         connect_progress=connect_progress,
+                        optional_kwargs={"max_message_bytes": max_message_bytes},
                     )
                 recovery.log_recovered()
                 return upstream
@@ -4762,6 +4788,7 @@ class _WebSocketMixin:
         *,
         request_state: "_WebSocketRequestState | None" = None,
         connect_progress: _WebSocketConnectProgress | None = None,
+        max_message_bytes: int | None = None,
     ) -> UpstreamWebSocket:
         proxy = cast(_WebSocketServiceProtocol, self)
         _ = proxy
@@ -4805,6 +4832,7 @@ class _WebSocketMixin:
                         if request_state is not None and request_state.model is not None
                         else None
                     ),
+                    "max_message_bytes": max_message_bytes,
                 },
             )
             if request_state is not None:
@@ -7024,6 +7052,20 @@ class _WebSocketMixin:
                 error_type=request_error_type,
                 error_param=request_error_param,
             )
+            if request_error_code == "payload_too_large":
+                # A terminal ``payload_too_large`` (the pre-send budget gates
+                # or an upstream close 1009 classification) is a client
+                # error, not a server failure: surface it as HTTP 400 with
+                # the OpenAI invalid-request shape when the response is
+                # still uncommitted, and as that same envelope inside the
+                # SSE ``response.failed`` event when events already
+                # streamed. Explicit request-state overrides win.
+                if request_state.error_http_status_override is None:
+                    request_state.error_http_status_override = 400
+                if request_state.error_type_override is None:
+                    request_error_type = "invalid_request_error"
+                if request_state.error_param_override is None:
+                    request_error_param = "input"
             if index == last_index:
                 try:
                     _facade()._maybe_dump_oversized_response_create_request(

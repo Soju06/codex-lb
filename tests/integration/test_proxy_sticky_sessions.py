@@ -107,6 +107,7 @@ def _install_proxy_settings_cache(
         upstream_stream_transport="auto",
         trace_channels=frozenset(),
         http_responses_session_bridge_enabled=False,
+        http_responses_session_bridge_inline_images_enabled=True,
         http_responses_session_bridge_instance_id="sticky-session-test",
         http_responses_session_bridge_max_sessions=128,
         http_responses_session_bridge_queue_limit=8,

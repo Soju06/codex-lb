@@ -409,13 +409,21 @@ async def _seed_bulk_history_plan_fixture(session: AsyncSession) -> None:
         raw_connection = await connection.get_raw_connection()
         driver = raw_connection.driver_connection
         assert driver is not None
-        await driver.copy_to_table(
-            "usage_history",
-            source=BytesIO(rows.getvalue().encode()),
-            columns=("account_id", "used_percent", "window", "recorded_at", "window_minutes"),
-            format="csv",
-            freeze=True,
-        )
+        if connection.dialect.driver == "psycopg":
+            async with driver.cursor() as cursor:
+                async with cursor.copy(
+                    'COPY usage_history (account_id, used_percent, "window", recorded_at, window_minutes) '
+                    "FROM STDIN WITH (FORMAT csv, FREEZE)"
+                ) as copy:
+                    await copy.write(rows.getvalue())
+        else:
+            await driver.copy_to_table(
+                "usage_history",
+                source=BytesIO(rows.getvalue().encode()),
+                columns=("account_id", "used_percent", "window", "recorded_at", "window_minutes"),
+                format="csv",
+                freeze=True,
+            )
         await session.execute(text("ANALYZE usage_history"))
         await session.commit()
     else:
@@ -472,7 +480,7 @@ async def test_bulk_history_since_primary_query_plan_is_index_only_postgresql(db
                     SELECT id, account_id, used_percent, recorded_at, reset_at, window_minutes
                     FROM usage_history
                     WHERE account_id IN ('acc1', 'acc2')
-                      AND recorded_at >= now() - interval '5 hours'
+                      AND recorded_at >= timezone('UTC', now()) - interval '5 hours'
                       AND coalesce("window", 'primary') = 'primary'
                     ORDER BY account_id, recorded_at ASC
                     """
@@ -513,8 +521,8 @@ async def test_bulk_history_since_cutoff_query_plan_is_index_only_postgresql(db_
                     EXPLAIN (FORMAT JSON)
                     SELECT id, account_id, used_percent, recorded_at, reset_at, window_minutes
                     FROM usage_history
-                    WHERE ((account_id = 'acc1' AND recorded_at >= now() - interval '5 hours')
-                        OR (account_id = 'acc2' AND recorded_at >= now() - interval '7 days'))
+                    WHERE ((account_id = 'acc1' AND recorded_at >= timezone('UTC', now()) - interval '5 hours')
+                        OR (account_id = 'acc2' AND recorded_at >= timezone('UTC', now()) - interval '7 days'))
                       AND coalesce("window", 'primary') = 'primary'
                     ORDER BY account_id, recorded_at ASC
                     """
@@ -549,7 +557,7 @@ async def test_bulk_history_since_secondary_query_plan_is_index_only_postgresql(
                     SELECT id, account_id, used_percent, recorded_at, reset_at, window_minutes
                     FROM usage_history
                     WHERE account_id IN ('acc1', 'acc2')
-                      AND recorded_at >= now() - interval '7 days'
+                      AND recorded_at >= timezone('UTC', now()) - interval '7 days'
                       AND "window" = 'secondary'
                     ORDER BY account_id, recorded_at ASC
                     """
@@ -1526,8 +1534,8 @@ async def test_bulk_history_since_capped_query_plan_is_index_only_postgresql(db_
                     """
                     EXPLAIN (ANALYZE, FORMAT JSON)
                     SELECT recent.*
-                    FROM (VALUES ('acc1', now() - interval '5 hours'),
-                                 ('acc2', now() - interval '7 days'))
+                    FROM (VALUES ('acc1', timezone('UTC', now()) - interval '5 hours'),
+                                 ('acc2', timezone('UTC', now()) - interval '7 days'))
                          AS account_cutoffs (account_id, cutoff)
                     JOIN LATERAL (
                         SELECT id, account_id, used_percent, recorded_at, reset_at, window_minutes
@@ -1564,8 +1572,8 @@ async def test_bulk_history_since_capped_floor_query_plan_is_index_only_postgres
                     """
                     EXPLAIN (ANALYZE, FORMAT JSON)
                     SELECT recent.*
-                    FROM (VALUES ('acc1', now() - interval '7 days', now() - interval '2 hours'),
-                                 ('acc2', now() - interval '7 days', now() - interval '2 hours'))
+                    FROM (VALUES ('acc1', timezone('UTC', now()) - interval '7 days', timezone('UTC', now()) - interval '2 hours'),
+                                 ('acc2', timezone('UTC', now()) - interval '7 days', timezone('UTC', now()) - interval '2 hours'))
                          AS account_cutoffs (account_id, cutoff, uncapped_floor)
                     JOIN LATERAL (
                         (SELECT id, account_id, used_percent, recorded_at, reset_at, window_minutes

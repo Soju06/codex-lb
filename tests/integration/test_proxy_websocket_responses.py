@@ -263,8 +263,10 @@ def _websocket_settings(**overrides):
 
 
 @pytest.mark.parametrize("terminal_status", ["failed", "incomplete"])
-@pytest.mark.parametrize("include_usage", [True, False])
-def test_websocket_failed_usage_matches_credit_backfill(app_instance, monkeypatch, terminal_status, include_usage):
+@pytest.mark.parametrize(("include_usage", "fail_write"), [(True, False), (False, False), (True, True)])
+def test_websocket_failed_usage_matches_credit_backfill(
+    app_instance, monkeypatch, terminal_status, include_usage, fail_write
+):
     response_id = "resp_partial_credit"
     terminal: dict[str, Any] = {"id": response_id, "status": terminal_status}
     if include_usage:
@@ -344,6 +346,18 @@ def test_websocket_failed_usage_matches_credit_backfill(app_instance, monkeypatc
             )
             return await session.scalar(select(ApiKeyLimit.current_value).where(ApiKeyLimit.api_key_id == key_id))
 
+    attempts = 0
+    original_settlement = ApiKeysRepository.settle_usage_reservation
+
+    async def settle_usage(repo, reservation_id, **kwargs):
+        nonlocal attempts
+        if kwargs["status"] == "failed":
+            attempts += 1
+            if fail_write and attempts == 1:
+                raise RuntimeError("temporary failure before settlement commit")
+        await original_settlement(repo, reservation_id, **kwargs)
+
+    monkeypatch.setattr(ApiKeysRepository, "settle_usage_reservation", settle_usage)
     monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect)
     monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", _REAL_WRITE_REQUEST_LOG)
     monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", authorize)
@@ -364,6 +378,7 @@ def test_websocket_failed_usage_matches_credit_backfill(app_instance, monkeypatc
         assert await backfill(key.id) == live_credits
 
     asyncio.run(verify())
+    assert attempts == (1 + int(fail_write) if include_usage else 0)
 
 
 def test_responses_websocket_route_drain_preserves_terminal_ownership_and_rejects_late_admission(

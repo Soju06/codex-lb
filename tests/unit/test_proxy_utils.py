@@ -30178,14 +30178,14 @@ async def test_finalize_websocket_health_waits_for_confirmed_settlement_fallback
             api_key: ApiKeyData,
             api_key_reservation: proxy_service.ApiKeyUsageReservationData,
             request_id: str,
-            release_on_failure: bool = True,
+            **settlement_options,
         ) -> None:
             original_track(
                 task,
                 api_key=api_key,
                 api_key_reservation=api_key_reservation,
                 request_id=request_id,
-                release_on_failure=release_on_failure,
+                **settlement_options,
             )
             task.cancel()
 

@@ -1339,20 +1339,24 @@ class ApiKeysService:
             return None
 
         usage = await self._repository.get_usage_summary_by_key_id(key_id)
-        limits = [
-            ApiKeySelfLimitData(
-                limit_type=limit.limit_type.value,
-                limit_window=limit.limit_window.value,
-                max_value=_public_limit_value(limit, limit.max_value),
-                current_value=_public_limit_value(limit, max(0, min(limit.current_value, limit.max_value))),
-                remaining_value=_public_limit_value(limit, limit.max_value)
-                - _public_limit_value(limit, max(0, min(limit.current_value, limit.max_value))),
-                model_filter=limit.model_filter,
-                reset_at=limit.reset_at,
-                source="api_key_limit",
+        limits = []
+        for limit in refreshed.limits:
+            max_value = _public_limit_value(limit, limit.max_value)
+            current_value = max(0, _public_limit_value(limit, limit.current_value))
+            if limit.limit_type != LimitType.CREDITS:
+                current_value = min(current_value, max_value)
+            limits.append(
+                ApiKeySelfLimitData(
+                    limit_type=limit.limit_type.value,
+                    limit_window=limit.limit_window.value,
+                    max_value=max_value,
+                    current_value=current_value,
+                    remaining_value=max(0, max_value - current_value),
+                    model_filter=limit.model_filter,
+                    reset_at=limit.reset_at,
+                    source="api_key_limit",
+                )
             )
-            for limit in refreshed.limits
-        ]
         return ApiKeySelfUsageData(
             request_count=usage.request_count,
             total_tokens=usage.total_tokens,

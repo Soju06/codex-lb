@@ -2198,13 +2198,12 @@ async def _build_account_pool_usage(
 
 
 def _to_v1_usage_limit_response(limit: ApiKeySelfLimitData) -> V1UsageLimitResponse:
-    current_value = max(0, min(limit.current_value, limit.max_value))
     return V1UsageLimitResponse(
         limit_type=limit.limit_type,
         limit_window=limit.limit_window,
         max_value=limit.max_value,
-        current_value=current_value,
-        remaining_value=max(0, limit.max_value - current_value),
+        current_value=limit.current_value,
+        remaining_value=limit.remaining_value,
         model_filter=limit.model_filter,
         reset_at=limit.reset_at.isoformat() + "Z",
         source=limit.source,

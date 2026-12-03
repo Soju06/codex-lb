@@ -562,7 +562,7 @@ async def test_v1_usage_returns_api_key_and_upstream_credit_limits_separately(as
             "limit_type": "credits",
             "limit_window": "5h",
             "max_value": 60,
-            "current_value": 60,
+            "current_value": 999,
             "remaining_value": 0,
             "model_filter": None,
             "reset_at": payload["limits"][0]["reset_at"],

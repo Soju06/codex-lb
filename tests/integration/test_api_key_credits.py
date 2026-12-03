@@ -27,7 +27,17 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.mark.asyncio
-async def test_credit_settlement_persists_fractions_and_usage_api_keeps_whole_credit_units(async_client) -> None:
+@pytest.mark.parametrize(
+    ("charges", "stored", "used", "remaining"),
+    [
+        ((5_000,), 50_000_000, 0, 1),
+        ((6_000, 6_000), 120_000_000, 1, 0),
+        ((6_000, 16_000), 220_000_000, 2, 0),
+    ],
+)
+async def test_credit_settlement_persists_fractions_and_usage_api_keeps_whole_credit_units(
+    async_client, charges, stored, used, remaining
+) -> None:
     async with SessionLocal() as session:
         service = ApiKeysService(ApiKeysRepository(session))
         created = await service.create_key(
@@ -37,7 +47,7 @@ async def test_credit_settlement_persists_fractions_and_usage_api_keeps_whole_cr
                 limits=[LimitRuleInput(limit_type="credits", limit_window="5h", max_value=1)],
             )
         )
-    for _ in range(2):
+    for input_tokens in charges:
         async with SessionLocal() as session:
             service = ApiKeysService(ApiKeysRepository(session))
             reservation = await service.enforce_limits_for_request(
@@ -49,26 +59,27 @@ async def test_credit_settlement_persists_fractions_and_usage_api_keeps_whole_cr
             await service.finalize_usage_reservation(
                 reservation.reservation_id,
                 model="gpt-5.6-sol",
-                input_tokens=6_000,
+                input_tokens=input_tokens,
                 output_tokens=0,
             )
     async with SessionLocal() as session:
         limit = (await session.scalars(select(ApiKeyLimit).where(ApiKeyLimit.api_key_id == created.id))).one()
         assert limit.max_value == 100_000_000
-        assert limit.current_value == 120_000_000
+        assert limit.current_value == stored
         actual = list(await session.scalars(select(ApiKeyUsageReservationItem.actual_delta)))
-        assert actual == [60_000_000, 60_000_000]
+        assert actual == [tokens * 10_000 for tokens in charges]
         service = ApiKeysService(ApiKeysRepository(session))
-        with pytest.raises(ApiKeyRateLimitExceededError, match="credits"):
-            await service.enforce_limits_for_request(created.id, request_model="gpt-5.6-sol")
+        if not remaining:
+            with pytest.raises(ApiKeyRateLimitExceededError, match="credits"):
+                await service.enforce_limits_for_request(created.id, request_model="gpt-5.6-sol")
     response = await async_client.get("/v1/usage", headers={"Authorization": f"Bearer {created.key}"})
     assert response.status_code == 200
     limit = response.json()["limits"][0]
     assert (limit["limit_type"], limit["max_value"], limit["current_value"], limit["remaining_value"]) == (
         "credits",
         1,
-        1,
-        0,
+        used,
+        remaining,
     )
 
 

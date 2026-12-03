@@ -404,6 +404,11 @@ Admission MUST reserve request-aware credit estimates. Settlement MUST price act
 - **THEN** settlement charges credits for those tokens and releases other reserved counters
 - **AND** new credit-rule backfill applies the same pricing to the logged usage
 
+#### Scenario: A transient write failure preserves reported usage
+- **GIVEN** a failed stream reports token usage
+- **WHEN** its settlement write fails
+- **THEN** the tracked settlement retries using the same reported usage and reservation fence
+
 ### Requirement: Credit admission refuses unsupported prices
 
 Credit admission MUST use Standard rates for absent, `auto` and `default` tiers, 2 for `fast`/`priority`, and 6 for supported `ultrafast` models. It MUST refuse unpriced models and tiers, including `flex`, before upstream dispatch even at zero estimated usage. Model-less metadata MUST reserve zero credits but still respect exhausted global limits.
@@ -430,6 +435,10 @@ Public maximum, used and remaining fields MUST retain integer whole-credit units
 #### Scenario: Exhausted usage reports no remaining credit
 - **WHEN** a one-credit rule has consumed 1.2 credits
 - **THEN** its public used and remaining fields are 1 and 0
+
+#### Scenario: Usage above the maximum remains visible
+- **WHEN** a one-credit rule has consumed 2.2 credits
+- **THEN** its public used and remaining fields are 2 and 0
 
 ### Requirement: Credit history reconstruction
 

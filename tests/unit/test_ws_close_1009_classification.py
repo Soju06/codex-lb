@@ -12,6 +12,7 @@ import pytest
 
 from app.core.clients.proxy_websocket import (
     UPSTREAM_WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE,
+    UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     UpstreamWebSocketMessage,
     is_upstream_message_too_big_close_code,
 )
@@ -21,7 +22,6 @@ from app.modules.proxy._service.streaming.helpers import (
 )
 from app.modules.proxy._service.websocket.helpers import (
     _upstream_websocket_disconnect_message,
-    _upstream_websocket_payload_too_large_message,
 )
 
 pytestmark = pytest.mark.unit
@@ -66,7 +66,7 @@ def test_payload_too_large_message_is_distinct_from_generic_disconnect() -> None
     close_message = _upstream_websocket_disconnect_message(
         UpstreamWebSocketMessage(kind="close", close_code=1009, close_reason="message too big")
     )
-    payload_message = _upstream_websocket_payload_too_large_message()
+    payload_message = UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
     assert "1009" in payload_message
     assert "message too big" in payload_message
     assert "reduce the request size" in payload_message

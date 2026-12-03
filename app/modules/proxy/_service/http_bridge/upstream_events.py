@@ -33,6 +33,7 @@ from app.core.clients.proxy import compact_responses as core_compact_responses  
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
     UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
+    UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     UpstreamWebSocketMessage,
     UpstreamWebSocketTransportError,
     is_account_neutral_websocket_error_code,
@@ -128,7 +129,6 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _service_get_settings,
     _service_tier_from_event_payload,
     _upstream_websocket_disconnect_message,
-    _upstream_websocket_payload_too_large_message,
     _websocket_auth_request_can_switch_account,
     _websocket_downstream_response_id,
     _websocket_event_error_code,
@@ -2413,7 +2413,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                             else message.error_code or "stream_incomplete"
                         ),
                         error_message=(
-                            _upstream_websocket_payload_too_large_message()
+                            UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
                             if payload_too_large_close
                             else _upstream_websocket_disconnect_message(message)
                         ),

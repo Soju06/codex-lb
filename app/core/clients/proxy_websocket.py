@@ -263,6 +263,11 @@ def _websocket_transport_error_code(exc: BaseException, *, uses_proxy: bool) -> 
 # close-code-exact: 1006/None (generic disconnect) and 1000 (clean) keep
 # their existing semantics.
 UPSTREAM_WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE: Final[int] = 1009
+UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE: Final[str] = (
+    "Upstream websocket rejected the response payload: message too big "
+    f"(close_code={UPSTREAM_WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE}); "
+    "reduce the request size"
+)
 
 
 def is_upstream_message_too_big_close_code(close_code: int | None) -> bool:

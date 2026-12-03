@@ -59,6 +59,7 @@ from app.core.clients.proxy import codex_control_request as core_codex_control_r
 from app.core.clients.proxy import compact_responses as core_compact_responses  # noqa: F401
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
+    UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     UpstreamWebSocket,
     UpstreamWebSocketTransportError,
     filter_inbound_websocket_headers,
@@ -438,7 +439,6 @@ from app.modules.proxy._service.websocket.helpers import (
     _serialize_websocket_error_event,
     _trim_websocket_previous_response_input_items,
     _upstream_websocket_disconnect_message,
-    _upstream_websocket_payload_too_large_message,
     _websocket_accepted_replay_can_switch_account,
     _websocket_accepted_replay_may_exclude_account,
     _websocket_auth_failure_requires_reauth,
@@ -1358,7 +1358,7 @@ async def _process_upstream_websocket_transport_end(
         pending_lock=anyio.Lock(),
         error_code=message_error_code or "stream_incomplete",
         error_message=(
-            _upstream_websocket_payload_too_large_message()
+            UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
             if payload_too_large_close
             else _upstream_websocket_disconnect_message(message)
         ),

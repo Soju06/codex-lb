@@ -16572,7 +16572,6 @@ async def test_v1_responses_http_bridge_stream_cancel_retires_session(
         max_sessions=128,
         queue_limit=8,
     )
-    stream = cast(AsyncGenerator[str, None], stream)
 
     first_event = await stream.__anext__()
     assert "response.created" in first_event

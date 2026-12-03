@@ -28,16 +28,16 @@ Evidence: unmodified stock rc.3 demonstrated clean same-step retry for three par
 
 ## 5. Authoritative completed-tool evidence and same-attempt veto
 
-- [ ] 5.1 Track full completed function-call items only from `response.output_item.done` and include them as `error.completed_tools` on typed stream-resume errors.
-- [ ] 5.2 Validate and materialize completed tools through the host assembler before the same-attempt typed failure; never schedule or execute them on the failed attempt.
-- [ ] 5.3 Fail closed on missing, malformed, duplicate, unsupported, or contradictory completion evidence; preserve partial-tool eligibility when no completion evidence exists.
+- [x] 5.1 Track full completed function-call items only from `response.output_item.done` and include them as `error.completed_tools` on typed stream-resume errors.
+- [x] 5.2 Validate and materialize completed tools through the host assembler before the same-attempt typed failure; never schedule or execute them on the failed attempt.
+- [x] 5.3 Fail closed on missing, malformed, duplicate, unsupported, or contradictory completion evidence; preserve partial-tool eligibility when no completion evidence exists.
 
 ## 6. Stock and CLB isolation tests
 
-- [ ] 6.1 Prove the strict same-attempt complete-tool plus eligible typed terminal veto with one POST and zero scheduling/execution.
-- [ ] 6.2 Prove partial text, reasoning, tool-call, and lifecycle-only attempts each recover through a clean second attempt for all four typed terminals.
-- [ ] 6.3 Prove observer uncertainty, cancellation, second terminal, other request, and other provider do not dispatch again.
-- [ ] 6.4 Prove the combined zero-event then stream-resume sequence has at most three physical sends and no fourth.
+- [x] 6.1 Prove the strict same-attempt complete-tool plus eligible typed terminal veto with one POST and zero scheduling/execution.
+- [x] 6.2 Prove partial text, reasoning, tool-call, and lifecycle-only attempts each recover through a clean second attempt for all four typed terminals.
+- [x] 6.3 Prove observer uncertainty, cancellation, second terminal, other request, and other provider do not dispatch again.
+- [x] 6.4 Prove the combined zero-event then stream-resume sequence has at most three physical sends and no fourth.
 - [ ] 6.5 Quota tests cover viable alternative retry, whole-pool exhaustion, and unsafe continuity.
 
 ## 7. Configuration and documentation

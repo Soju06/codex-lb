@@ -43,6 +43,12 @@ The plugin's `agent/request-error` hook may return `{kind:'retry'}` only when a 
 
 Partial chunks are not a blocking witness. A host-level complete tool-call delivery or scheduling-handoff event is the hard stop. The observer must be installed before the first attempt and remain active through completion. Missing, late, or missed observation is unknown and fails closed. A journal entry, parseable JSON, or chunk-end alone is insufficient.
 
+### 3.1 Authoritative completed-tool evidence
+
+CLB SHALL track completed tool items only from trusted `response.output_item.done` events. When emitting a typed stream-resume error, it SHALL include a structured `error.completed_tools` array containing `call_id`, `item_type`, `name`, and `arguments` for supported completed function calls. Parseable argument deltas, `finish_reason`, bare block ends, and journal records SHALL NOT create completion evidence.
+
+The trusted adapter SHALL validate each completed tool, materialize a stock-shaped complete tool block through the normal host assembler before yielding the same-attempt typed error finish, and never schedule or execute the tool on the failed attempt. Missing, malformed, duplicate, unsupported, or contradictory evidence SHALL fail closed. Ordinary successful Chat streams SHALL retain their existing behavior.
+
 ### 4. Stock isolation proof before enablement
 
 Before default-on, isolated stock rc.3 tests must prove:

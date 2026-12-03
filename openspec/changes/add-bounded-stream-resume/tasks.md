@@ -26,22 +26,29 @@ Evidence: unmodified stock rc.3 demonstrated clean same-step retry for three par
 - [ ] 4.2 Retry through the existing quota switch/rebind path when another eligible account exists and continuity can be safely re-established.
 - [ ] 4.3 Preserve the block for whole-pool exhaustion or no safe alternative; add tests for all three cases.
 
-## 5. Stock and CLB isolation tests
+## 5. Authoritative completed-tool evidence and same-attempt veto
 
-- [ ] 5.1 Partial text, reasoning, tool-call, and lifecycle-only attempts each recover through a clean second attempt for all four typed terminals.
-- [ ] 5.2 Complete tool delivery/handoff race, observer uncertainty, cancellation, second terminal, other request, and other provider do not dispatch again.
-- [ ] 5.3 Combined zero-event then stream-resume sequence without quota rejection/account switching has at most three physical sends and no fourth.
-- [ ] 5.4 Quota tests cover viable alternative retry, whole-pool exhaustion, and unsafe continuity.
+- [ ] 5.1 Track full completed function-call items only from `response.output_item.done` and include them as `error.completed_tools` on typed stream-resume errors.
+- [ ] 5.2 Validate and materialize completed tools through the host assembler before the same-attempt typed failure; never schedule or execute them on the failed attempt.
+- [ ] 5.3 Fail closed on missing, malformed, duplicate, unsupported, or contradictory completion evidence; preserve partial-tool eligibility when no completion evidence exists.
 
-## 6. Configuration and documentation
+## 6. Stock and CLB isolation tests
 
-- [ ] 6.1 Add `streamResumeRetries` (0..1, default 0 until acceptance then 1) and `streamResumeBackoffMs` (0..10000, default 500).
-- [ ] 6.2 Update the client panel and README with typed terminals, partial-output behavior, complete-tool boundary, observer fail-closed rule, quota policy, and 0-disable option.
-- [ ] 6.3 Keep zero-event headers, budget, and host fence unchanged except for the controlled replacement request.
+- [ ] 6.1 Prove the strict same-attempt complete-tool plus eligible typed terminal veto with one POST and zero scheduling/execution.
+- [ ] 6.2 Prove partial text, reasoning, tool-call, and lifecycle-only attempts each recover through a clean second attempt for all four typed terminals.
+- [ ] 6.3 Prove observer uncertainty, cancellation, second terminal, other request, and other provider do not dispatch again.
+- [ ] 6.4 Prove the combined zero-event then stream-resume sequence has at most three physical sends and no fourth.
+- [ ] 6.5 Quota tests cover viable alternative retry, whole-pool exhaustion, and unsafe continuity.
 
-## 7. Verification
+## 7. Configuration and documentation
 
-- [ ] 7.1 Run plugin unit tests and stock isolated-host tests.
-- [ ] 7.2 Run CLB typed-terminal, connection-expiration, quota, and zero-event regression suites.
-- [ ] 7.3 Validate this OpenSpec change strictly and validate all capability specs.
-- [ ] 7.4 Perform final whole-branch review and record acceptance evidence; do not deploy or restart the active service from this change alone.
+- [ ] 7.1 Add `streamResumeRetries` (0..1, default 0 until acceptance then 1) and `streamResumeBackoffMs` (0..10000, default 500).
+- [ ] 7.2 Update the client panel and README with typed terminals, completed-tool evidence, partial-output behavior, complete-tool boundary, observer fail-closed rule, quota policy, and 0-disable option.
+- [ ] 7.3 Keep zero-event headers, budget, and host fence unchanged except for the controlled replacement request.
+
+## 8. Verification
+
+- [ ] 8.1 Run plugin unit tests and stock isolated-host tests.
+- [ ] 8.2 Run CLB typed-terminal, connection-expiration, quota, and zero-event regression suites.
+- [ ] 8.3 Validate this OpenSpec change strictly and validate all capability specs.
+- [ ] 8.4 Perform final whole-branch review and record acceptance evidence; do not deploy or restart the active service from this change alone.

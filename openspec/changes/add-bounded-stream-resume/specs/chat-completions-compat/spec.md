@@ -59,6 +59,23 @@ Partial text, reasoning, and tool-call chunks SHALL NOT by themselves block retr
 - **WHEN** a complete tool call is delivered or handed off before the terminal
 - **THEN** no retry is dispatched
 
+### Requirement: Authoritative completed-tool evidence
+
+CLB SHALL create completed-tool evidence only from trusted `response.output_item.done` events for supported function-call items. On a typed stream-resume error, CLB SHALL include `error.completed_tools` entries with exact `call_id`, `item_type`, `name`, and `arguments`. Parseable deltas, finish reasons, bare block ends, and journal records SHALL NOT be treated as completion evidence.
+
+The trusted adapter SHALL validate each entry and materialize the complete tool block through the host assembler before preserving the same-attempt typed failure. It SHALL NOT schedule or execute the tool on the failed attempt. Missing, malformed, duplicate, unsupported, or contradictory evidence SHALL fail closed.
+
+#### Scenario: Complete tool precedes typed terminal
+- **WHEN** a trusted `response.output_item.done` function call precedes a typed stream-resume terminal
+- **THEN** CLB includes the completed tool in `error.completed_tools`
+- **AND** the adapter materializes it before the same-attempt typed failure
+- **AND** the observer blocks retry and no tool is scheduled or executed
+
+#### Scenario: Partial tool without completion evidence
+- **WHEN** only partial tool-call deltas exist and no `response.output_item.done` evidence exists
+- **THEN** no completed-tool evidence is emitted
+- **AND** the partial-tool stream-resume path remains eligible after clean-discard proof
+
 ### Requirement: Bounded combined recovery
 
 The controlled replacement HTTP request SHALL set zero-event allowance to 0. Without quota rejection or account switching, the original send plus zero-event and stream-resume recovery SHALL dispatch at most three physical sends.

@@ -202,7 +202,7 @@ git commit -m "feat: add one-shot stream-resume permit"
 **Interfaces:**
 - Produces: `createTrustedClbAdapter(ctx, config)` implementing the stock adapter contract for provider `clb`.
 - Consumes: existing `llm-pi-ai/request-headers` waterfall and stock attribution helpers.
-- Produces: per-response finish failure with the exact allowlisted top-level SSE `error.code`.
+- Produces: per-response finish failure with the exact allowlisted top-level SSE `error.code` and validated `error.completed_tools` materialization.
 
 - [ ] **Step 1: Write failing adapter tests**
 
@@ -220,7 +220,7 @@ Expected: FAIL because no trusted adapter exists.
 
 - [ ] **Step 3: Implement the single-route adapter**
 
-Register only provider `clb`; reject duplicate ownership. Consume the actual response SSE, accept only exact case-sensitive allowlisted top-level `error.code` values, and preserve normal Chat text/reasoning/tool chunks. Do not patch global fetch or infer codes from message text.
+Register only provider `clb`; reject duplicate ownership. Consume the actual response SSE, accept only exact case-sensitive allowlisted top-level `error.code` values, and preserve normal Chat text/reasoning/tool chunks. For typed errors, validate `error.completed_tools` and materialize only explicitly completed function calls before the same-attempt error finish. Do not patch global fetch or infer codes/completion from message text or parseable deltas.
 
 - [ ] **Step 4: Preserve header and attribution behavior**
 
@@ -290,6 +290,71 @@ Expected: PASS.
 git add src/index.mjs tests/plugin.test.mjs tests/stock-in-place.test.mjs
 git commit -m "fix: bound combined stream recovery sends"
 ```
+
+### Task 5A: Authoritative completed-tool evidence and same-attempt veto
+
+**Files:**
+- Modify: `app/core/openai/chat_responses.py`
+- Modify: `app/modules/proxy/_service/http_bridge/upstream_events.py`
+- Modify: `src/clb-adapter.mjs`
+- Test: `tests/integration/test_stock_stream_resume_joint.py`
+- Test: `tests/stock-stream-resume.test.mjs`
+
+**Interfaces:**
+- Produces: typed error envelope field `error.completed_tools: [{call_id, item_type, name, arguments}]`.
+- Consumes: trusted `response.output_item.done` function-call items only.
+- Produces: validated stock-shaped complete tool block published through the host assembler before the same-attempt typed failure.
+
+- [ ] **Step 1: Write failing CLB evidence tests**
+
+```python
+def test_typed_error_includes_only_output_item_done_tools():
+    state = build_chat_state_with_output_item_done(call_id="call_1", name="working_directory", arguments="{}")
+    payload = typed_error_payload(state, code="websocket_no_close_frame")
+    assert payload["error"]["completed_tools"] == [
+        {"call_id": "call_1", "item_type": "function_call", "name": "working_directory", "arguments": "{}"}
+    ]
+
+def test_parseable_delta_without_output_item_done_has_no_completed_tool():
+    state = build_chat_state_with_tool_delta(call_id="call_1", name="working_directory", arguments="{}")
+    payload = typed_error_payload(state, code="websocket_no_close_frame")
+    assert "completed_tools" not in payload["error"]
+```
+
+- [ ] **Step 2: Run tests and verify RED**
+
+Run: `pytest tests/integration/test_stock_stream_resume_joint.py -k completed_tools -q`
+Expected: FAIL because typed errors do not yet carry completed-tool evidence.
+
+- [ ] **Step 3: Track authoritative completed items in CLB**
+
+Extend Chat stream state to record full supported function-call items only when the upstream event is `response.output_item.done`. Reject duplicate call IDs, unsupported item types, missing names/arguments, and contradictory lifecycle state. Include the validated list as `error.completed_tools` only on typed stream-resume errors.
+
+- [ ] **Step 4: Materialize completed tools in the trusted adapter**
+
+When a typed error contains `completed_tools`, validate each entry and emit the stock-shaped complete tool-call block through the normal host assembler before yielding the exact typed error finish. Never emit a successful finish or `[DONE]` first. Never schedule or execute the tool on the failed attempt.
+
+- [ ] **Step 5: Prove the strict same-attempt veto**
+
+Run the archived stock host with one valid completed tool followed by an eligible typed terminal. Assert one POST, a contiguous failed attempt, a real post-assembly complete-tool witness, exact typed failure, zero `tool/call` / `tool/result`, zero tool middleware, and no replacement POST.
+
+- [ ] **Step 6: Prove partial and malformed controls**
+
+Assert partial tool deltas without `output_item.done` remain eligible; malformed, duplicate, unsupported, missing, or contradictory completion evidence fails closed with no retry. Assert ordinary successful Chat tool behavior is unchanged.
+
+- [ ] **Step 7: Run focused tests**
+
+Run: `pytest tests/integration/test_stock_stream_resume_joint.py -k 'completed_tools or same_attempt' -q` and `node --test tests/stock-stream-resume.test.mjs`
+Expected: PASS.
+
+- [ ] **Step 8: Commit**
+
+```bash
+git add app/core/openai/chat_responses.py app/modules/proxy/_service/http_bridge/upstream_events.py tests/integration/test_stock_stream_resume_joint.py
+git commit -m "feat: carry completed tool evidence on typed errors"
+```
+
+Commit the adapter and stock tests separately in the plugin worktree.
 
 ### Task 5: Stock partial-attempt recovery tests
 

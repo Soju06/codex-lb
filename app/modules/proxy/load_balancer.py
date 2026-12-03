@@ -597,6 +597,7 @@ class LoadBalancer:
         required_continuity_owner: bool = False,
         exclude_account_ids: Collection[str] | None = None,
         chat_quota_rejections: Mapping[str, int | float | None] | None = None,
+        chat_quota_proof_only: bool = False,
         require_security_work_authorized: bool = False,
         budget_threshold_pct: float = 95.0,
         secondary_budget_threshold_pct: float = 100.0,
@@ -761,6 +762,56 @@ class LoadBalancer:
         selection_inputs = await load_selection_inputs()
         caps = concurrency_caps or effective_account_concurrency_caps()
         circuit_breaker_open = _is_upstream_circuit_breaker_open(resilience.circuit_breaker_enabled)
+
+        def prove_chat_quota_exhaustion() -> AccountSelection | None:
+            quota_result = None
+            if (
+                chat_quota_rejections is not None
+                and quota_proof_inputs is not None
+                and allow_usage_exhaustion_error
+                and not owner_restricted_selection
+                and required_account_id is None
+                and traffic_class == TRAFFIC_CLASS_FOREGROUND
+                and not circuit_breaker_open
+                and not quota_proof_inputs.ignore_standard_quota_status
+                and (sticky_kind is None or sticky_kind == StickySessionKind.PROMPT_CACHE)
+            ):
+                # This view passed the same model, tier, assignment and
+                # security gates, but retains the excluded accounts.
+                now = self._clock.time()
+                states, _ = _build_states(
+                    accounts=quota_proof_inputs.accounts,
+                    latest_primary=quota_proof_inputs.latest_primary,
+                    latest_secondary=quota_proof_inputs.latest_secondary,
+                    latest_monthly=quota_proof_inputs.latest_monthly,
+                    runtime={
+                        account.id: replace(self._runtime.get(account.id, RuntimeState()))
+                        for account in quota_proof_inputs.accounts
+                    },
+                    now=now,
+                    encryptor=self._encryptor,
+                    routing_tunables=tunables,
+                    soft_drain_enabled=resilience.soft_drain_enabled,
+                    log_weight_transitions=False,
+                )
+                quota_result = pool_usage_exhaustion(
+                    states,
+                    current=now,
+                    request_quota_rejections=chat_quota_rejections,
+                    excluded_account_ids=excluded_ids,
+                )
+            if quota_result is None:
+                return None
+            return AccountSelection(
+                account=None,
+                error_message=quota_result.error_message,
+                error_code=USAGE_LIMIT_REACHED,
+                resets_at=quota_result.resets_at,
+            )
+
+        if chat_quota_proof_only:
+            # Do not enter either selection path: no account, lease, or sticky write.
+            return prove_chat_quota_exhaustion() or AccountSelection(account=None, error_message=None)
         if circuit_breaker_open:
             set_degraded("upstream circuit breaker is open")
         elif (
@@ -1015,48 +1066,9 @@ class LoadBalancer:
         if selected_snapshot is None:
             owner_restricted_selection = owner_restricted_selection or selection_error_code == "hard_affinity_saturated"
             if chat_quota_rejections is not None and selection_error_code in {None, USAGE_LIMIT_REACHED}:
-                quota_result = None
-                if (
-                    quota_proof_inputs is not None
-                    and allow_usage_exhaustion_error
-                    and not owner_restricted_selection
-                    and required_account_id is None
-                    and traffic_class == TRAFFIC_CLASS_FOREGROUND
-                    and not circuit_breaker_open
-                    and not quota_proof_inputs.ignore_standard_quota_status
-                    and (sticky_kind is None or sticky_kind == StickySessionKind.PROMPT_CACHE)
-                ):
-                    # This view passed the same model, tier, assignment and
-                    # security gates, but retains the excluded accounts.
-                    now = self._clock.time()
-                    states, _ = _build_states(
-                        accounts=quota_proof_inputs.accounts,
-                        latest_primary=quota_proof_inputs.latest_primary,
-                        latest_secondary=quota_proof_inputs.latest_secondary,
-                        latest_monthly=quota_proof_inputs.latest_monthly,
-                        runtime={
-                            account.id: replace(self._runtime.get(account.id, RuntimeState()))
-                            for account in quota_proof_inputs.accounts
-                        },
-                        now=now,
-                        encryptor=self._encryptor,
-                        routing_tunables=tunables,
-                        soft_drain_enabled=resilience.soft_drain_enabled,
-                        log_weight_transitions=False,
-                    )
-                    quota_result = pool_usage_exhaustion(
-                        states,
-                        current=now,
-                        request_quota_rejections=chat_quota_rejections,
-                        excluded_account_ids=excluded_ids,
-                    )
-                if quota_result is not None:
-                    return AccountSelection(
-                        account=None,
-                        error_message=quota_result.error_message,
-                        error_code=USAGE_LIMIT_REACHED,
-                        resets_at=quota_result.resets_at,
-                    )
+                quota_proof = prove_chat_quota_exhaustion()
+                if quota_proof is not None:
+                    return quota_proof
                 if selection_error_code == USAGE_LIMIT_REACHED:
                     selection_error_code = None
                     selection_resets_at = None

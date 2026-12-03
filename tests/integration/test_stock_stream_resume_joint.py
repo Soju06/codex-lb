@@ -2,14 +2,17 @@ import asyncio
 import json
 import os
 import socket
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 import pytest
 import uvicorn
+from aiohttp import web
 from websockets.asyncio.server import serve
 
 from app.dependencies import get_proxy_service_for_app
 from app.modules.proxy import api as proxy_api
+from tests.integration.model_source_helpers import _create_model_source, stub_source_upstreams
 from tests.integration.test_chat_bridge_request_recovery import _chat_key, _reservation_statuses
 from tests.integration.test_chat_lite_bridge import _install_bridge
 from tests.integration.test_chat_pre_dispatch_retry import _loopback_transport
@@ -29,6 +32,9 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
     [
         "success",
         "exhausted",
+        "lifecycle_abort",
+        "raw_source",
+        "raw_buffered",
         "completed_tools_same_attempt",
         "partial_tools_same_attempt",
         "mixed_same_attempt",
@@ -99,7 +105,45 @@ async def test_stock_bounded_stream_resume_joint(async_client, app_instance, mon
         monkeypatch, app_settings=_make_app_settings(enabled=True), dashboard_settings=_make_dashboard_settings()
     )
     monkeypatch.setattr(proxy_api, "_CHAT_COMPLETIONS_STARTUP_ERROR_PROBE_SECONDS", 0.001)
-    key_id, key_headers = await _chat_key(async_client)
+    lifecycle = outcome == "lifecycle_abort"
+    source_case = outcome.startswith("raw_")
+    fixture_case = lifecycle or source_case
+    model = "fixture-resume-source" if source_case else "gpt-5.4"
+    if outcome == "raw_source":
+        key_id, key_headers = None, {"Authorization": "Bearer synthetic-unlimited-fixture"}
+    else:
+        key_id, key_headers = await _chat_key(async_client)
+    source_requests = 0
+    raw_prefix = (
+        'data: {"id":"chatcmpl_source","object":"chat.completion.chunk","created":1,'
+        '"model":"fixture-resume-source","choices":[{"index":0,"delta":{"role":"assistant",'
+        '"content":"SOURCE_PARTIAL"},"finish_reason":null}]}\r\n\r\n'
+    )
+
+    async def source_response(request):
+        nonlocal source_requests
+        source_requests += 1
+        assert (await request.json())["model"] == model
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        await response.write(raw_prefix.encode())
+        if outcome == "raw_buffered":
+            await response.write(
+                b'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}\r\n\r\n'
+            )
+        if source_requests == 1:
+            await response.write(
+                (
+                    'data: {"error":{"type":"server_error", "code":"websocket_no_close_frame",'
+                    '"message":"synthetic source terminal"}}\r\n\r\n'
+                ).encode()
+            )
+        else:
+            # An unexpected replacement is answered; the real POST count is the failing assertion.
+            await response.write(raw_prefix.replace("SOURCE_PARTIAL", "REPLACEMENT_SOURCE").encode())
+        await response.write(b"data: [DONE]\r\n\r\n")
+        return response
+
     peer = _ZeroEventLoopbackPeer(stall_handshakes=0)
     requests, sends, handshakes, timeline = [], [], [], []
     started = [asyncio.Event(), asyncio.Event()]
@@ -419,7 +463,16 @@ async def test_stock_bounded_stream_resume_joint(async_client, app_instance, mon
             sends.append({"post": post, "id": str(ws.id), "frame": json.loads(raw)})
             timeline.append(["send", str(ws.id)])
             ordinal = len(sends)
-            if tool_case and ordinal == 1:
+            if lifecycle and ordinal == 1:
+                await asyncio.wait_for(started[0].wait(), timeout=5)
+                for kind in ("response.created", "response.in_progress"):
+                    await ws.send(json.dumps({"type": kind, "response": {"id": "resp_joint_lifecycle"}}))
+                ws.transport.abort()
+                await ws.wait_closed()
+                return
+            if lifecycle:
+                await peer.send_success(ws, raw)
+            elif tool_case and ordinal == 1:
                 await fail_after_tool(ws)
                 return  # expected TCP abort
             elif tool_case:
@@ -470,7 +523,12 @@ async def test_stock_bounded_stream_resume_joint(async_client, app_instance, mon
     output = ""
     code = None
     try:
-        async with serve(respond, "127.0.0.1", 0, process_request=handshake) as upstream:
+        async with AsyncExitStack() as stack:
+            if source_case:
+                start_source = await stack.enter_async_context(stub_source_upstreams())
+                source_url = await start_source(source_response)
+                await _create_model_source(async_client, name="joint-source", model=model, base_url=source_url)
+            upstream = await stack.enter_async_context(serve(respond, "127.0.0.1", 0, process_request=handshake))
             _loopback_transport(monkeypatch, upstream.sockets[0].getsockname()[1])
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
                 listener.bind(("127.0.0.1", 0))
@@ -484,7 +542,16 @@ async def test_stock_bounded_stream_resume_joint(async_client, app_instance, mon
                             await asyncio.sleep(0.01)
                     child = await asyncio.create_subprocess_exec(
                         "node",
-                        str(script),
+                        *(
+                            [
+                                str(Path(__file__).with_name("run_stock_resume_boundary.mjs")),
+                                str(script),
+                                model,
+                                str(tmp_path),
+                            ]
+                            if fixture_case
+                            else [str(script)]
+                        ),
                         f"http://127.0.0.1:{port}/v1",
                         outcome,
                         env={
@@ -524,6 +591,30 @@ async def test_stock_bounded_stream_resume_joint(async_client, app_instance, mon
         )
         print(f"joint wire trace: {trace}")
         print(output)
+
+    if fixture_case:
+        first, *replacement = requests
+        assert first["status"] == 200 and first["type"].startswith("text/event-stream")
+        events = [json.loads(line[6:]) for line in first["sse"].splitlines() if line.startswith("data: {")]
+        error = events[-1]["error"]
+        if lifecycle:
+            assert error["code"] == "websocket_no_close_frame", first["sse"]
+            assert all("choices" not in event for event in events)
+            assert len(replacement) == 1 and '"content":"OK"' in replacement[0]["sse"]
+            assert replacement[0]["zero"] == ["v=1; retries=0; initial-backoff-ms=37"]
+            assert [s["post"] for s in sends] == [1, 2]
+            assert len({s["id"] for s in sends}) == 2
+        else:
+            assert len(requests) == source_requests == 1, output
+            assert not sends and not handshakes
+            assert first["sse"].startswith(raw_prefix)
+            assert error == {
+                "type": "server_error",
+                "code": "stream_incomplete",
+                "message": "synthetic source terminal",
+            }
+        assert code == 0, output
+        return
 
     if tool_case:
         first, *replacement = requests

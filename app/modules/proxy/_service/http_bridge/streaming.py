@@ -52,6 +52,7 @@ from app.core.metrics.prometheus import (
     stream_keepalive_sent_total,
 )
 from app.core.openai.dispatch_recovery import (
+    CHAT_TRANSPORT_TERMINAL_CODES,
     ZERO_EVENT_RETRY_HEADER,
     ChatPreDispatchRetry,
     ChatZeroEventRetry,
@@ -199,7 +200,6 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _websocket_event_error_type,
 )
 from app.modules.proxy._service.http_bridge.upstream_events import (
-    _WEBSOCKET_CLOSED_BEFORE_COMPLETED,
     _WEBSOCKET_CONNECTION_LIMIT,
     _abandon_durable_http_bridge_continuity,
 )
@@ -317,7 +317,11 @@ from app.modules.proxy.replay_safety import (
     responses_input_suffix_retains_prior_output,
     responses_payload_is_account_neutral_fresh_replay,
 )
-from app.modules.proxy.selection_errors import ACCOUNT_QUOTA_CONTINUITY_BLOCKED, USAGE_LIMIT_REACHED
+from app.modules.proxy.selection_errors import (
+    ACCOUNT_QUOTA_CONTINUITY_BLOCKED,
+    USAGE_LIMIT_REACHED,
+    selection_failure_response,
+)
 
 logger = logging.getLogger("app.modules.proxy.service")
 T = TypeVar("T")
@@ -3872,7 +3876,7 @@ class _HTTPBridgeStreamingMixin:
             propagate_http_errors=propagate_http_errors,
             downstream_turn_state=downstream_turn_state,
             request_deadline=request_deadline,
-            **({"chat_recovery": chat_recovery} if chat_recovery and chat_recovery.zero_event_retry else {}),
+            **({"chat_recovery": chat_recovery} if chat_recovery is not None else {}),
         )
         request_state.file_required_preferred_account = file_required_preferred_account
         quota_replay_base = (
@@ -6154,12 +6158,7 @@ class _HTTPBridgeStreamingMixin:
                     public_code = None
                     if error_code == "stream_incomplete":
                         public_code = reader_code
-                    elif error_code in {
-                        _WEBSOCKET_CONNECTION_LIMIT,
-                        _WEBSOCKET_CLOSED_BEFORE_COMPLETED,
-                        "websocket_service_restart",
-                        "websocket_no_close_frame",
-                    }:
+                    elif error_code in CHAT_TRANSPORT_TERMINAL_CODES:
                         public_code = (
                             _WEBSOCKET_CONNECTION_LIMIT
                             if error_code == reader_code == _WEBSOCKET_CONNECTION_LIMIT
@@ -6188,18 +6187,43 @@ class _HTTPBridgeStreamingMixin:
                                 ),
                                 chat_transport_terminal=public_code == reader_code,
                             )
-                if request_state.chat_quota_continuity_blocked and block_event_type == "response.failed":
+                blocked_quota = request_state.chat_quota_continuity_blocked
+                if blocked_quota is not None and block_event_type == "response.failed":
                     response = block_payload.get("response") if block_payload is not None else None
                     if block_payload is not None and isinstance(response, dict):
                         # The reader classified the original terminal before
                         # settlement. Rewrite only the public copy of the error.
-                        error = _openai_error_envelope_from_response_failed_payload(block_payload)["error"]
-                        error["code"] = ACCOUNT_QUOTA_CONTINUITY_BLOCKED
-                        error["message"] = (
-                            "The upstream account reached its usage limit; "
-                            "this continuation cannot safely switch accounts."
-                        )
-                        rewritten_response: dict[str, JsonValue] = {**response, "error": dict(error)}
+                        before = chat_recovery.quota_rejections if chat_recovery is not None else {}
+                        rejected = {**before, blocked_quota.account_id: blocked_quota.resets_at}
+                        quota_proof = None
+                        if session.key.strength == "soft" and not request_state.file_required_preferred_account:
+                            try:
+                                quota_proof = await self._select_account_with_budget_for_stream(
+                                    request_deadline,
+                                    request_id=request_state.request_id,
+                                    kind="http_bridge",
+                                    api_key=request_state.api_key,
+                                    affinity_policy=session.affinity,
+                                    model=request_state.model,
+                                    service_tier=request_state.requested_service_tier,
+                                    exclude_account_ids=set(rejected),
+                                    chat_quota_rejections=rejected,
+                                    chat_quota_proof_only=True,
+                                )
+                            except ProxyResponseError:
+                                # An unavailable proof cannot authorize dispatch or change the terminal.
+                                pass
+                        if quota_proof is not None and quota_proof.error_code == USAGE_LIMIT_REACHED:
+                            _, quota_error = selection_failure_response(quota_proof)
+                            error = quota_error["error"]
+                        else:
+                            error = _openai_error_envelope_from_response_failed_payload(block_payload)["error"]
+                            error["code"] = ACCOUNT_QUOTA_CONTINUITY_BLOCKED
+                            error["message"] = (
+                                "The upstream account reached its usage limit; "
+                                "this continuation cannot safely switch accounts."
+                            )
+                        rewritten_response: dict[str, JsonValue] = {**response, "error": cast(JsonValue, dict(error))}
                         block_payload = {**block_payload, "response": rewritten_response}
                         event_block = ParsedSseBlock(
                             format_sse_event(block_payload),

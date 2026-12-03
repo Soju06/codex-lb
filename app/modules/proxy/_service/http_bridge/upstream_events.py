@@ -2536,13 +2536,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                     async with session.pending_lock:
                         for request_state in session.pending_requests:
                             # Unmatched events veto zero-event replay but cannot prove
-                            # a request's lifecycle. Trusted peer 1000 and 1012
-                            # qualify after response.created without business output.
+                            # a request's lifecycle. A reader-attested transport
+                            # close qualifies once response.created owns the attempt.
                             # Completed requests have already left pending_requests.
                             accepted_before_completion = (
-                                public_terminal in {_WEBSOCKET_CLOSED_BEFORE_COMPLETED, "websocket_service_restart"}
-                                and request_state.response_id is not None
-                                and not request_state.awaiting_response_created
+                                request_state.response_id is not None and not request_state.awaiting_response_created
                             )
                             if request_state.chat_recovery_enabled and (
                                 request_state.downstream_visible or accepted_before_completion
@@ -3273,6 +3271,13 @@ class _HTTPBridgeUpstreamEventsMixin:
             if quota_code in {"insufficient_quota", "quota_exceeded", "usage_not_included"} or (
                 is_upstream_usage_limit_rejection(error_code=quota_code, message=error_message)
             ):
+                now = clock.time()
+                error = _websocket_event_health_error(event_type, payload, error_message, now=now)
+                rejection = _ChatBridgeQuotaRejected(
+                    session.account.id,
+                    freeze_reset_deadline(error, now=now),
+                    fresh_tool_replay=terminal_request_state.chat_quota_tool_replay_anchor is not None,
+                )
                 if (
                     not terminal_request_state.chat_quota_switch_allowed
                     or terminal_request_state.chat_quota_tool_replay_anchor != session.last_completed_response_id
@@ -3287,20 +3292,15 @@ class _HTTPBridgeUpstreamEventsMixin:
                         and terminal_request_state.recovery_attempt_fingerprint is not None
                     )
                 ):
-                    terminal_request_state.chat_quota_continuity_blocked = (
-                        terminal_request_state.chat_recovery_enabled
-                        and (
-                            terminal_request_state.chat_quota_continuation
-                            or session.last_completed_response_id is not None
-                        )
-                    )
+                    if terminal_request_state.chat_recovery_enabled and (
+                        terminal_request_state.chat_quota_continuation or session.last_completed_response_id is not None
+                    ):
+                        terminal_request_state.chat_quota_continuity_blocked = rejection
                 else:
                     # Fence reuse before the gate is released. The original
                     # consumer retains the logical reservation and health queue.
                     session.upstream_control.reconnect_requested = True
                     session.upstream_control.retire_after_drain = True
-                    now = clock.time()
-                    error = _websocket_event_health_error(event_type, payload, error_message, now=now)
                     await self._handle_or_defer_precreated_stream_health(
                         terminal_request_state,
                         session.account,
@@ -3316,11 +3316,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     if queue is None:
                         await self._release_websocket_request_state_reservation(terminal_request_state)
                         return
-                    terminal_request_state.chat_quota_rejection = _ChatBridgeQuotaRejected(
-                        session.account.id,
-                        freeze_reset_deadline(error, now=now),
-                        fresh_tool_replay=terminal_request_state.chat_quota_tool_replay_anchor is not None,
-                    )
+                    terminal_request_state.chat_quota_rejection = rejection
                     lifecycle = terminal_request_state.deferred_account_backoff_lifecycle
                     if lifecycle is not None:
                         lifecycle.settlement_owned = False

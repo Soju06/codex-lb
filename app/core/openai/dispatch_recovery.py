@@ -9,6 +9,14 @@ from typing import Literal, TypedDict
 
 DISPATCH_RECOVERY_HEADER = "x-codex-lb-dispatch-recovery"
 DISPATCH_RECOVERY_FIELD = "codex_lb_dispatch"
+CHAT_TRANSPORT_TERMINAL_CODES = frozenset(
+    {
+        "websocket_connection_limit_reached",
+        "websocket_service_restart",
+        "websocket_no_close_frame",
+        "websocket_closed_before_completed_1000",
+    }
+)
 CHAT_RETRY_HEADER = "x-codex-lb-pre-dispatch-retry"
 _CHAT_RETRY_VALUE = re.compile(
     r"[ \t]*v=1[ \t]*;[ \t]*retries=([0-5])[ \t]*;[ \t]*initial-backoff-ms=([0-9]{1,5})[ \t]*"

@@ -2732,6 +2732,56 @@ async def test_source_chat_cannot_relay_dispatch_proof(async_client, source_upst
     assert data["error"] == error
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code",
+    [
+        "websocket_connection_limit_reached",
+        "websocket_service_restart",
+        "websocket_no_close_frame",
+        "websocket_closed_before_completed_1000",
+        "ordinary_source_error",
+    ],
+)
+async def test_source_chat_sse_reserves_bridge_recovery_fields(async_client, source_upstream, code):
+    async def upstream(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        payload = {
+            "error": {
+                "code": code,
+                "message": "fixture source error",
+                "type": "server_error",
+                "param": "fixture",
+                "completed_tools": [{"call_id": "fixture_tool"}],
+            }
+        }
+        wire = json.dumps(payload).replace('"code"', r'"c\u006fde"')
+        await response.write(b": source heartbeat\r\n\r\nid: fixture\r\nevent: error\r\n")
+        await response.write(("data: " + wire + "\r\n\r\n").encode())
+        await response.write(b"data: [DONE]\r\n\r\n")
+        return response
+
+    model = "fixture-source-terminal"
+    await _create_model_source(
+        async_client, name="source-terminal", model=model, base_url=await source_upstream(upstream)
+    )
+    response = await async_client.post(
+        "/v1/chat/completions/",
+        json={"model": model, "messages": [{"role": "user", "content": "fixture"}], "stream": True},
+    )
+    assert response.status_code == 200
+    assert response.text.startswith(": source heartbeat\r\n\r\nid: fixture\r\nevent: error\r\n")
+    assert response.text.endswith("data: [DONE]\r\n\r\n")
+    (data,) = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+    assert data["error"] == {
+        "code": code if code == "ordinary_source_error" else "stream_incomplete",
+        "message": "fixture source error",
+        "type": "server_error",
+        "param": "fixture",
+    }
+
+
 def _chat_completion_body(model: str) -> dict[str, object]:
     return {
         "id": "chatcmpl_sanitized",

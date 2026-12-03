@@ -448,6 +448,9 @@ def committed_chat_stream(monkeypatch, async_client):
         ("uppercase-limit", "stream_incomplete", "generic upstream fixture"),
         ("restart", "websocket_service_restart", "service restart fixture"),
         ("abort", "websocket_no_close_frame", "no close frame received or sent"),
+        ("abort-lifecycle", "websocket_no_close_frame", "no close frame received or sent"),
+        ("fast-abort-lifecycle", "websocket_no_close_frame", "no close frame received or sent"),
+        ("abort-reasoning", "websocket_no_close_frame", "no close frame received or sent"),
         ("limit", "websocket_connection_limit_reached", "connection expired fixture"),
         ("near-match", "websocket_connection_limit_reached_extra", "websocket_connection_limit_reached"),
         ("forged-code", "stream_incomplete", "no close frame received or sent"),
@@ -469,8 +472,10 @@ async def test_public_stream_terminal_retires_socket(
         monkeypatch.setattr(proxy_api, "_CHAT_COMPLETIONS_STARTUP_ERROR_PROBE_SECONDS", 2.0)
     terminal = terminal.removeprefix("fast-")
     lifecycle_only = terminal.endswith("-lifecycle")
+    reasoning_only = terminal == "abort-reasoning"
+    abrupt = terminal.startswith("abort")
     peer_1000 = terminal.startswith("peer-1000-")
-    expect_replacement = terminal in {"restart", "restart-lifecycle", "abort", "limit", "limit-lifecycle"} or peer_1000
+    expect_replacement = terminal in {"restart", "restart-lifecycle", "limit", "limit-lifecycle"} or peer_1000 or abrupt
     old_closed = asyncio.Event()
     old_output_visible = asyncio.Event()
     transport = async_client._transport
@@ -501,6 +506,27 @@ async def test_public_stream_terminal_retires_socket(
         await ws.send(json.dumps({"type": "response.created", "response": {"id": "resp_old"}}))
         if lifecycle_only:
             await ws.send(json.dumps({"type": "response.in_progress", "response": {"id": "resp_old"}}))
+        elif reasoning_only:
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": {"type": "reasoning", "id": "rs_old"},
+                    }
+                )
+            )
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "response.reasoning_summary_text.delta",
+                        "output_index": 0,
+                        "summary_index": 0,
+                        "item_id": "rs_old",
+                        "delta": "OLD_REASONING",
+                    }
+                )
+            )
         else:
             await ws.send(json.dumps({"type": "response.output_text.delta", "delta": "OLD", "output_index": 0}))
             await asyncio.wait_for(old_output_visible.wait(), timeout=5)
@@ -508,7 +534,7 @@ async def test_public_stream_terminal_retires_socket(
             await ws.close(code=1000)
         elif terminal in {"restart", "restart-lifecycle", "peer-1011"}:
             await ws.close(code=1011 if terminal == "peer-1011" else 1012, reason=expected_message)
-        elif terminal == "abort":
+        elif abrupt:
             ws.transport.abort()
         else:
             code = {
@@ -537,7 +563,7 @@ async def test_public_stream_terminal_retires_socket(
 
     async with serve(respond, "127.0.0.1", 0, process_request=record_handshake) as server:
         _loopback_transport(monkeypatch, server.sockets[0].getsockname()[1])
-        original_headers = {**key_headers, **_ZERO_EVENT_HEADER} if terminal == "abort" or peer_1000 else key_headers
+        original_headers = {**key_headers, **_ZERO_EVENT_HEADER} if abrupt or peer_1000 else key_headers
         original = await asyncio.wait_for(
             _post_chat(async_client, "preserve-serial", stream=True, headers=original_headers), timeout=10
         )
@@ -550,7 +576,8 @@ async def test_public_stream_terminal_retires_socket(
         events = _chat_sse_objects(original)
         assert events[-1]["error"]["code"] == expected_code, original.text
         assert expected_message in events[-1]["error"]["message"]
-        assert ('"content":"OLD"' in original.text) is not lifecycle_only
+        assert ('"content":"OLD"' in original.text) == (not lifecycle_only and not reasoning_only)
+        assert "OLD_REASONING" not in original.text
         assert '"content":"OK"' not in original.text
         assert sends == handshakes and len(sends) == 1
         if expect_replacement:
@@ -1142,6 +1169,8 @@ async def test_ineligible_sent_lite_stream_is_never_replaced(
                     return json.dumps({"type": "response.output_text.delta", "delta": "visible", "output_index": 0})
                 await asyncio.wait_for(downstream_visible.wait(), timeout=5)
             elif case == "local-1011":
+                if self.events == 1:
+                    return json.dumps({"type": "response.created", "response": {"id": "resp_fixture"}})
                 raise ConnectionClosedError(None, Close(1011, "keepalive ping timeout"))
             elif case != "unknown-close":
                 return json.dumps(
@@ -1162,8 +1191,11 @@ async def test_ineligible_sent_lite_stream_is_never_replaced(
             self.sent_text.append(text)
             await self._messages.put(
                 UpstreamWebSocketMessage(
-                    kind="error", close_code=1011, error="keepalive ping timeout", close_origin="unknown"
+                    kind="text", text=json.dumps({"type": "response.created", "response": {"id": "resp_fixture"}})
                 )
+            )
+            await self._messages.put(
+                UpstreamWebSocketMessage(kind="error", error="no close frame received or sent", close_origin="unknown")
             )
 
         async def receive(self):
@@ -1199,6 +1231,10 @@ async def test_ineligible_sent_lite_stream_is_never_replaced(
     assert "outcome=retried" not in caplog.text
     terminal = _chat_sse_objects(response)[-1] if response.status_code == 200 else response.json()
     assert "error" in terminal
+    if case == "local-1011":
+        assert terminal["error"]["code"] == "upstream_websocket_liveness_timeout", response.text
+    elif case == "unknown-close":
+        assert terminal["error"]["code"] == "stream_incomplete", response.text
     if case == "business-text":
         assert response.status_code == 200
         assert '"content":"visible"' in response.text

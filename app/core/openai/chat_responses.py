@@ -14,7 +14,11 @@ from app.core.errors import (
     previous_response_stream_incomplete_error,
     sanitize_public_error_detail,
 )
-from app.core.openai.dispatch_recovery import DISPATCH_RECOVERY_FIELD, chat_dispatch_detail
+from app.core.openai.dispatch_recovery import (
+    CHAT_TRANSPORT_TERMINAL_CODES,
+    DISPATCH_RECOVERY_FIELD,
+    chat_dispatch_detail,
+)
 from app.core.openai.models import OpenAIError, OpenAIErrorEnvelope, ResponseUsage
 from app.core.openai.parsing import classify_event_type
 from app.core.types import JsonValue
@@ -866,6 +870,10 @@ def iter_chat_chunks(
                     public_error = sanitize_public_error_detail(error_mapping)
                     public_error.pop(DISPATCH_RECOVERY_FIELD, None)
                     public_error.pop("completed_tools", None)
+                    attested = isinstance(line, ParsedSseBlock) and line.chat_transport_terminal
+                    code = public_error.get("code")
+                    if not attested and isinstance(code, str) and code in CHAT_TRANSPORT_TERMINAL_CODES:
+                        public_error["code"] = "stream_incomplete"
                     if (
                         isinstance(line, ParsedSseBlock)
                         and line.chat_dispatch_state is not None
@@ -874,11 +882,7 @@ def iter_chat_chunks(
                         public_error[DISPATCH_RECOVERY_FIELD] = cast(
                             JsonValue, chat_dispatch_detail(line.chat_dispatch_state)
                         )
-                    if (
-                        isinstance(line, ParsedSseBlock)
-                        and line.chat_transport_terminal
-                        and (state.completed or state.invalid_completion)
-                    ):
+                    if attested and (state.completed or state.invalid_completion):
                         error_detail = state.completed_tool_detail(payload)
                         public_error["completed_tools"] = error_detail
                     error_payload = {"error": public_error}

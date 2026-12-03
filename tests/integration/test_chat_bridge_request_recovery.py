@@ -2,17 +2,20 @@
 
 import asyncio
 import json
+import time
 from contextlib import suppress
 from dataclasses import replace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.core.openai import model_registry
-from app.db.models import ApiKeyUsageReservation
+from app.db.models import Account, AccountStatus, ApiKeyUsageReservation
 from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
+from app.modules.proxy import api as proxy_api
 from app.modules.proxy import service as proxy_module
+from app.modules.usage.repository import UsageRepository
 from tests.integration.test_chat_lite_bridge import (
     _DISPATCH_HEADER,
     _MODEL,
@@ -176,6 +179,62 @@ async def test_chat_quota_continuity(async_client, app_instance, monkeypatch, ou
         assert response.status_code == 429, response.text
         assert response.json()["error"]["code"] == "account_quota_continuity_blocked"
         assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("eligible", ["exhausted", "unknown"])
+@pytest.mark.parametrize("committed", [False, True], ids=["startup", "committed"])
+async def test_unsafe_quota_continuation_checks_pool_without_dispatch(async_client, monkeypatch, eligible, committed):
+    response_started = asyncio.Event()
+
+    class Owner(_ToolCompletionThenQuota):
+        async def send_text(self, text: str) -> None:
+            if committed and self.sent_text:
+                await asyncio.wait_for(response_started.wait(), timeout=5)
+            await super().send_text(text)
+
+    owner = Owner("resp_tool_owner")
+    attempts = await _install_pool(async_client, monkeypatch, 2, 1, first_socket=owner)
+    _, headers = await _chat_key(async_client)
+    initial = await _post_chat(async_client, "preserve-serial", stream=True, headers=headers)
+    assert initial.status_code == 200 and "call_fixture" in initial.text
+    if committed:
+        monkeypatch.setattr(proxy_api, "_CHAT_COMPLETIONS_STARTUP_ERROR_PROBE_SECONDS", 0.001)
+        transport = async_client._transport
+        app = transport.app
+
+        async def observe_start(scope, receive, send):
+            async def capture(event):
+                await send(event)
+                if event["type"] == "http.response.start" and scope["path"] == "/v1/chat/completions":
+                    response_started.set()
+
+            await app(scope, receive, capture)
+
+        monkeypatch.setattr(transport, "app", observe_start)
+    reset = int(time.time()) + 1800
+    async with SessionLocal() as session:
+        spare = await session.scalar(select(Account.id).where(Account.email == "quota-1@example.com"))
+        assert spare is not None
+        await session.execute(update(Account).where(Account.id == spare).values(status=AccountStatus.QUOTA_EXCEEDED))
+        if eligible == "exhausted":
+            await UsageRepository(session).add_entry(
+                account_id=spare, used_percent=100.0, window="primary", reset_at=reset, window_minutes=300
+            )
+        await session.commit()
+
+    response = await _post_chat(async_client, "preserve-serial", stream=True, headers=headers, continuation=False)
+
+    assert len(attempts) == 1 and len(owner.sent_text) == 2
+    assert response.status_code == (200 if committed else 429), response.text
+    if committed:
+        (error,) = [event["error"] for event in _chat_sse_objects(response) if "error" in event]
+    else:
+        error = response.json()["error"]
+    if eligible == "exhausted":
+        assert error["code"] == "usage_limit_reached", response.text
+        assert error["resets_at"] == reset
+    else:
+        assert error["code"] == "account_quota_continuity_blocked", response.text
 
 
 @pytest.mark.parametrize("rejected", [2, 3])

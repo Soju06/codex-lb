@@ -137,6 +137,7 @@ from app.core.openai.chat_responses import (
 )
 from app.core.openai.dispatch_recovery import (
     CHAT_RETRY_HEADER,
+    CHAT_TRANSPORT_TERMINAL_CODES,
     DISPATCH_RECOVERY_FIELD,
     DISPATCH_RECOVERY_HEADER,
     ZERO_EVENT_RETRY_HEADER,
@@ -5838,7 +5839,7 @@ async def _source_chat_completion_response(
             owner=owner,
         )
         return SourceStreamingResponse(
-            _strip_source_chat_dispatch_sse(body),
+            _isolate_source_chat_recovery_sse(body),
             owner=owner,
             headers={"Cache-Control": "no-cache", **rate_limit_headers},
         )
@@ -6168,7 +6169,7 @@ async def _buffered_limited_source_chat_stream_response(
             yield chunk
 
     return StreamingResponse(
-        _strip_source_chat_dispatch_sse(body()),
+        _isolate_source_chat_recovery_sse(body()),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", **rate_limit_headers},
     )
@@ -6183,7 +6184,7 @@ def _strip_chat_dispatch_error(payload: Mapping[str, JsonValue]) -> Mapping[str,
     return {**payload, "error": public_error}
 
 
-async def _strip_source_chat_dispatch_sse(stream: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+async def _isolate_source_chat_recovery_sse(stream: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
     # Source errors are otherwise passed through as bytes. Inspect complete
     # frames so chunk boundaries and JSON-escaped field names cannot hide it.
     blocks = _iter_source_sse_event_blocks(stream)
@@ -6191,6 +6192,16 @@ async def _strip_source_chat_dispatch_sse(stream: AsyncIterator[bytes]) -> Async
         async for block in blocks:
             payload = parse_sse_data_json(block)
             sanitized = _strip_chat_dispatch_error(payload) if payload is not None else None
+            error = sanitized.get("error") if sanitized is not None else None
+            if sanitized is not None and isinstance(error, dict):
+                code = error.get("code")
+                reserved_code = isinstance(code, str) and code in CHAT_TRANSPORT_TERMINAL_CODES
+                if reserved_code or "completed_tools" in error:
+                    public_error = dict(error)
+                    if reserved_code:
+                        public_error["code"] = "stream_incomplete"
+                    public_error.pop("completed_tools", None)
+                    sanitized = {**sanitized, "error": public_error}
             if sanitized is not None and sanitized is not payload:
                 rendered = json.dumps(sanitized, ensure_ascii=True, separators=(",", ":"))
                 # Replace only data fields; retain event/id/retry/comments

@@ -1067,7 +1067,7 @@ class _WebSocketRequestState:
     chat_quota_tool_replay_anchor: str | None = None
     chat_quota_tool_replay_fresh_bridge: bool = False
     chat_quota_continuation: bool = False
-    chat_quota_continuity_blocked: bool = False
+    chat_quota_continuity_blocked: _ChatBridgeQuotaRejected | None = None
     chat_quota_request_configuration: str | None = None
     chat_quota_rejection: _ChatBridgeQuotaRejected | None = None
     chat_lite_bridge_prefix: tuple[JsonValue, JsonValue] | None = None

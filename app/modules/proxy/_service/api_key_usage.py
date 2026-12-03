@@ -521,8 +521,8 @@ class _ApiKeyUsageMixin:
         service_tier = settlement.service_tier
         retry_failed_usage = settlement.status == "error" and bool(input_tokens or output_tokens)
 
-        async def _charge_failed_usage(api_keys_service: ApiKeysService) -> None:
-            await api_keys_service.fail_usage_reservation(
+        async def _charge_failed_usage(api_keys_service: ApiKeysService) -> bool:
+            settled = await api_keys_service.fail_usage_reservation(
                 reservation_id,
                 model=model_name,
                 input_tokens=input_tokens,
@@ -530,6 +530,17 @@ class _ApiKeyUsageMixin:
                 cached_input_tokens=cached_input_tokens,
                 service_tier=service_tier,
             )
+            if not settled:
+                logger.error(
+                    "Reported stream usage could not be charged: reservation unavailable "
+                    "key_id=%s request_id=%s reservation_id=%s input_tokens=%s output_tokens=%s",
+                    api_key.id,
+                    request_id,
+                    reservation_id,
+                    input_tokens,
+                    output_tokens,
+                )
+            return settled
 
         async def _retry_charge_failed_usage() -> bool:
             return await self._retry_stream_api_key_persistence(
@@ -733,8 +744,9 @@ class _ApiKeyUsageMixin:
         request_id: str,
         retry_persistence_failures: bool = False,
     ) -> bool:
-        async def release(api_keys_service: ApiKeysService) -> None:
+        async def release(api_keys_service: ApiKeysService) -> bool:
             await api_keys_service.release_usage_reservation(api_key_reservation.reservation_id)
+            return True
 
         return await self._retry_stream_api_key_persistence(
             release,
@@ -746,7 +758,7 @@ class _ApiKeyUsageMixin:
 
     async def _retry_stream_api_key_persistence(
         self,
-        operation: Callable[[ApiKeysService], Awaitable[None]],
+        operation: Callable[[ApiKeysService], Awaitable[bool]],
         *,
         action: str,
         api_key: ApiKeyData,
@@ -765,8 +777,7 @@ class _ApiKeyUsageMixin:
                 with anyio.CancelScope(shield=True):
                     async with proxy._repo_factory() as repos:
                         api_keys_service = _service_api_keys_service()(repos.api_keys)
-                        await operation(api_keys_service)
-                return True
+                        return await operation(api_keys_service)
             except Exception:
                 if not retry_persistence_failures:
                     logger.warning(

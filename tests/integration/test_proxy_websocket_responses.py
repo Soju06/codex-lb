@@ -19,7 +19,7 @@ import pytest
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from httpx import Headers
-from sqlalchemy import select
+from sqlalchemy import select, update
 from starlette.testclient import WebSocketDenialResponse
 from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import connect as websocket_connect
@@ -36,6 +36,7 @@ from app.core.config.settings_cache import get_settings_cache
 from app.core.utils.request_id import get_request_id
 from app.db.models import Account, AccountStatus, ApiKeyLimit, ApiKeyUsageReservation, LimitType, RequestLog
 from app.db.session import SessionLocal
+from app.dependencies import get_proxy_service_for_app
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import (
     ApiKeyCreateData,
@@ -379,6 +380,69 @@ def test_websocket_failed_usage_matches_credit_backfill(
 
     asyncio.run(verify())
     assert attempts == (1 + int(fail_write) if include_usage else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age", ["fresh", "stale-heartbeat", "hard-ceiling"])
+async def test_reported_usage_retry_checks_reservation_outcome(async_client, monkeypatch, caplog, age):
+    reclaim = age != "fresh"
+    async with SessionLocal() as session:
+        service = ApiKeysService(ApiKeysRepository(session))
+        key = await service.create_key(
+            ApiKeyCreateData(
+                name="aged credit reservation",
+                allowed_models=None,
+                limits=[LimitRuleInput(limit_type="credits", limit_window="5h", max_value=1)],
+            )
+        )
+        reservation = await service.enforce_limits_for_request(key.id, request_model="gpt-5.6-sol")
+        assert reservation is not None
+        reservation_id = reservation.reservation_id
+        now = proxy_module.utcnow()
+        if reclaim:
+            await session.execute(
+                update(ApiKeyUsageReservation)
+                .where(ApiKeyUsageReservation.id == reservation_id)
+                .values(
+                    created_at=now - timedelta(hours=25 if age == "hard-ceiling" else 8),
+                    updated_at=now - timedelta(hours=7 if age == "stale-heartbeat" else 0),
+                )
+            )
+            await session.commit()
+
+    attempts = 0
+    original_fail = ApiKeysService.fail_usage_reservation
+
+    async def fail(service, res_id, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            async with SessionLocal() as session:
+                reclaimed = await ApiKeysRepository(session).release_stale_usage_reservations(
+                    cutoff=now - timedelta(hours=6), max_age_cutoff=now - timedelta(hours=24)
+                )
+                assert reclaimed == int(reclaim)
+            raise RuntimeError("temporary settlement failure")
+        return await original_fail(service, res_id, **kwargs)
+
+    monkeypatch.setattr(ApiKeysService, "fail_usage_reservation", fail)
+    proxy = get_proxy_service_for_app(async_client._transport.app)
+    settlement = proxy_module._StreamSettlement(
+        status="error", model="gpt-5.6-sol", input_tokens=1_000, output_tokens=0
+    )
+    for _ in range(2):
+        settled = await proxy._settle_stream_api_key_usage(
+            key, reservation, settlement, "aged-credit-reservation", wait_for_settlement=True
+        )
+        assert settled is not reclaim
+    assert attempts == 3
+    assert any("Reported stream usage could not be charged" in record.message for record in caplog.records) == reclaim
+    async with SessionLocal() as session:
+        stored = await session.get(ApiKeyUsageReservation, reservation_id)
+        assert stored is not None
+        assert stored.status == ("released" if reclaim else "failed")
+        current = await session.scalar(select(ApiKeyLimit.current_value).where(ApiKeyLimit.api_key_id == key.id))
+        assert current == (0 if reclaim else 10_000_000)
 
 
 def test_responses_websocket_route_drain_preserves_terminal_ownership_and_rejects_late_admission(

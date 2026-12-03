@@ -1084,10 +1084,11 @@ class ApiKeysService:
         output_tokens: int | None = None,
         cached_input_tokens: int | None = None,
         service_tier: str | None = None,
-    ) -> None:
+    ) -> bool:
+        """Return whether failed usage was committed or already settled as failed."""
         for attempt in range(_SQLITE_BUSY_RETRY_ATTEMPTS):
             try:
-                await self._settle_usage_reservation(
+                return await self._settle_usage_reservation(
                     reservation_id,
                     model=model,
                     input_tokens=input_tokens,
@@ -1096,7 +1097,6 @@ class ApiKeysService:
                     service_tier=service_tier,
                     status="failed",
                 )
-                return
             except OperationalError as exc:
                 await self._repository.rollback()
                 if not await should_retry_after_sqlite_lock(
@@ -1121,11 +1121,11 @@ class ApiKeysService:
         service_tier: str | None,
         status: str,
         cost_microdollars_override: int | None = None,
-    ) -> None:
+    ) -> bool:
         async with sqlite_writer_section():
             reservation = await self._repository.get_usage_reservation(reservation_id)
             if reservation is None or reservation.status != "reserved":
-                return
+                return reservation is not None and reservation.status == status
 
             claimed = await self._repository.transition_usage_reservation_status(
                 reservation_id,
@@ -1134,7 +1134,8 @@ class ApiKeysService:
             )
             if not claimed:
                 await self._repository.rollback()
-                return
+                reservation = await self._repository.get_usage_reservation(reservation_id)
+                return reservation is not None and reservation.status == status
 
             effective_input_tokens = input_tokens or 0
             effective_output_tokens = output_tokens or 0
@@ -1195,6 +1196,7 @@ class ApiKeysService:
         # sqlite_writer_section(): during shutdown write-through the record
         # flushes immediately, and that flush takes the writer section itself.
         await self._last_used_coalescer.record(reservation.api_key_id, utcnow())
+        return True
 
     async def touch_usage_reservation(self, reservation_id: str) -> bool:
         for attempt in range(_SQLITE_BUSY_RETRY_ATTEMPTS):

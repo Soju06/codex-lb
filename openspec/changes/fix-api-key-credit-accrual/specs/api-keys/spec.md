@@ -32,6 +32,7 @@ Admission MUST reserve request-aware credit estimates. Settlement MUST price act
 - **GIVEN** a failed stream reports token usage
 - **WHEN** its settlement write fails
 - **THEN** the tracked settlement retries using the same reported usage and reservation fence
+- **AND** if stale cleanup already reclaimed the reservation, settlement reports failure and logs the uncharged usage
 
 ### Requirement: Credit admission refuses unsupported prices
 

@@ -9,7 +9,7 @@ The system SHALL clear a previous quota block and its cooldown only when corresp
 #### Scenario: Reset credit wakes a stale weekly limiter
 
 - **GIVEN** a rate-limited account with exhausted weekly quota
-- **WHEN** redemption succeeds but the first usage fetch remains stale
+- **WHEN** upstream confirms redemption with a positive `windows_reset` count but the first usage fetch remains stale
 - **THEN** one routed wake request and a second fetch are attempted
 - **AND** confirmed reopened quota clears the old block and runtime cooldown
 - **AND** the account summary and standard quota selection agree
@@ -22,11 +22,12 @@ The system SHALL clear a previous quota block and its cooldown only when corresp
 
 ### Requirement: Bounded stale rollover wake
 
-When usage synchronization observes an exhausted quota window whose reset_at has elapsed, the system SHALL claim one wake attempt per account and window boundary before dispatch. Claims SHALL survive refresh ticks and concurrent workers. The wake SHALL use the same account proxy contract as explicit reset recovery. Transport failures and unchanged samples SHALL NOT trigger an unbounded retry loop. Hard-disabled accounts SHALL NOT be probed.
+When usage synchronization observes an exhausted quota window whose reset_at has elapsed, the system SHALL claim one wake attempt per account, window duration and reset boundary before dispatch, regardless of which slot reported it. Claims SHALL survive refresh ticks and concurrent workers. The wake SHALL use the same account proxy contract as explicit reset recovery. Transport failures and unchanged samples SHALL NOT trigger an unbounded retry loop. Hard-disabled accounts SHALL NOT be probed.
 
 #### Scenario: Repeated stale weekly samples
 
 - **GIVEN** upstream repeatedly returns the same exhausted, elapsed weekly window
 - **WHEN** multiple usage synchronization passes or workers observe it
-- **THEN** at most one claimed wake request is sent for that boundary
+- **THEN** at most one claimed wake request is sent for that duration and boundary, even if the upstream slot changes
+- **AND** an existing slot-keyed claim without a known duration prevents another wake at that boundary
 - **AND** a later window boundary can have a new attempt

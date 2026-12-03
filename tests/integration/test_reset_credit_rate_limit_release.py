@@ -123,13 +123,15 @@ async def _fresh_weekly_usage(
     )
 
 
-async def _assert_rate_limited(account_id: str) -> None:
+async def _assert_rate_limited(account_id: str, *, expected_blocked_at: int | None = None) -> None:
     async with SessionLocal() as session:
         account = await session.get(Account, account_id)
         assert account is not None
         assert account.status == AccountStatus.RATE_LIMITED
         assert account.reset_at is not None
         assert account.blocked_at is not None
+        if expected_blocked_at is not None:
+            assert account.blocked_at == expected_blocked_at
 
 
 async def _assert_active(account_id: str) -> None:
@@ -238,9 +240,24 @@ async def test_v1_reset_credit_releases_only_confirmed_weekly_reset(async_client
 
 
 @pytest.mark.asyncio
-async def test_scheduler_auto_redeem_releases_weekly_primary_account(async_client, monkeypatch) -> None:
+@pytest.mark.parametrize("initially_stale", [False, True])
+async def test_scheduler_auto_redeem_releases_weekly_primary_account(
+    async_client, monkeypatch, initially_stale
+) -> None:
     account_id = await _blocked_account(async_client, "release-auto-redeem")
-    await _patch_usage_fetch(monkeypatch)
+    events: list[str] = []
+
+    async def fetch_usage(**_kwargs):
+        events.append("fetch")
+        return await _fresh_weekly_usage(used_percent=100.0 if initially_stale and len(events) == 1 else 0.0)
+
+    async def wake(*, chatgpt_account_id, **_kwargs):
+        assert chatgpt_account_id == "weekly-release-auto-redeem"
+        events.append("wake")
+        return 200
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch_usage)
+    monkeypatch.setattr("app.modules.usage.updater.send_usage_probe", wake)
     await _patch_dashboard_redeem(monkeypatch, code="reset", windows_reset=1)
     expires_at = (datetime.now(timezone.utc) + timedelta(seconds=240)).isoformat().replace("+00:00", "Z")
 
@@ -261,6 +278,7 @@ async def test_scheduler_auto_redeem_releases_weekly_primary_account(async_clien
         auto_redeem_before_expiry=True,
         auto_redeem_window_seconds=300,
     )
+    assert events == (["fetch", "wake", "fetch"] if initially_stale else ["fetch"])
     await _assert_active(account_id)
 
 
@@ -338,9 +356,11 @@ async def test_429_recorded_during_redemption_is_not_released(async_client, monk
             available_count=1,
         )
 
+    new_block_marker = int(time.time())
+
     async def _consume_with_crossing_429(*_args, **_kwargs):
         async with SessionLocal() as session:
-            await session.execute(update(Account).where(Account.id == account_id).values(blocked_at=int(time.time())))
+            await session.execute(update(Account).where(Account.id == account_id).values(blocked_at=new_block_marker))
             await session.commit()
         return ConsumeResetCreditResponse.model_validate(
             {"code": "reset", "windows_reset": 1, "credit": {"id": "credit-weekly", "status": "redeemed"}}
@@ -350,7 +370,7 @@ async def test_429_recorded_during_redemption_is_not_released(async_client, monk
     monkeypatch.setattr(reset_credits_api, "consume_reset_credit", _consume_with_crossing_429)
     response = await async_client.post(f"/api/accounts/{account_id}/rate-limit-reset-credits/consume")
     assert response.status_code == 200, response.text
-    await _assert_rate_limited(account_id)
+    await _assert_rate_limited(account_id, expected_blocked_at=new_block_marker)
 
 
 @pytest.mark.asyncio
@@ -367,9 +387,11 @@ async def test_429_recorded_during_scheduler_auto_redeem_is_not_released(async_c
             available_count=1,
         )
 
+    new_block_marker = int(time.time())
+
     async def _consume_with_crossing_429(*_args, **_kwargs):
         async with SessionLocal() as session:
-            await session.execute(update(Account).where(Account.id == account_id).values(blocked_at=int(time.time())))
+            await session.execute(update(Account).where(Account.id == account_id).values(blocked_at=new_block_marker))
             await session.commit()
         return ConsumeResetCreditResponse.model_validate(
             {"code": "reset", "windows_reset": 1, "credit": {"id": "credit-weekly", "status": "redeemed"}}
@@ -387,7 +409,7 @@ async def test_429_recorded_during_scheduler_auto_redeem_is_not_released(async_c
         auto_redeem_before_expiry=True,
         auto_redeem_window_seconds=300,
     )
-    await _assert_rate_limited(account_id)
+    await _assert_rate_limited(account_id, expected_blocked_at=new_block_marker)
 
 
 @pytest.mark.asyncio
@@ -962,7 +984,7 @@ async def test_relative_baseline_cannot_prove_reset_of_blocked_window(async_clie
         assert await UsageUpdater(BackgroundUsageRepository()).force_refresh(account)
 
     async def fetch_absolute(**_kwargs):
-        return await _fresh_weekly_usage(reset_at=deadline - 60)
+        return await _fresh_weekly_usage(reset_at=deadline + 60)
 
     monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch_absolute)
     await _patch_dashboard_redeem(monkeypatch, code="reset", windows_reset=1)

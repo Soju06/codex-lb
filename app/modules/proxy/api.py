@@ -5316,6 +5316,10 @@ async def _source_responses_response(
         return await _finish_non_stream_source_dispatch(request, owner, result, rate_limit_headers=rate_limit_headers)
     except ModelSourceForwardingError as exc:
         await owner.finish_with_forwarding_error(exc)
+        if isinstance(payload, ResponsesCompactRequest) and exc.upstream_status_code in (404, 405):
+            return _logged_error_json_response(
+                request, 400, _source_compaction_unsupported_error(payload.model), headers=rate_limit_headers
+            )
         return _logged_error_json_response(
             request,
             exc.status_code,
@@ -7147,11 +7151,7 @@ async def _compact_responses(
             return _logged_error_json_response(
                 request,
                 400,
-                openai_error(
-                    "compaction_unsupported",
-                    f"The '{payload.model}' model source does not support remote compaction.",
-                    error_type="invalid_request_error",
-                ),
+                _source_compaction_unsupported_error(payload.model),
             )
         return await _source_responses_response(
             request,
@@ -8980,6 +8980,14 @@ async def _aclose_stream(stream: object) -> None:
 
 def _reservation_requires_usage(reservation: ApiKeyUsageReservationData | None) -> bool:
     return bool(reservation and reservation.has_applicable_limits)
+
+
+def _source_compaction_unsupported_error(model: str) -> OpenAIErrorEnvelope:
+    return openai_error(
+        "compaction_unsupported",
+        f"The '{model}' model source does not support remote compaction.",
+        error_type="invalid_request_error",
+    )
 
 
 def _source_usage_settlement_failed_error() -> OpenAIErrorEnvelope:

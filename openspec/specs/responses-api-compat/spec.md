@@ -5051,8 +5051,13 @@ Source compact MUST preserve history and opaque state. Before admission it MUST 
 - **THEN** that budget remains reserved until the request settles
 - **AND** a concurrent request cannot consume the same remaining quota
 
-#### Scenario: Unsupported compact remains an explicit source failure
-- **WHEN** the selected source rejects `/responses/compact`
+#### Scenario: A source declares compact support but lacks the endpoint
+- **WHEN** the selected source returns HTTP 404 or 405 for `/responses/compact`
+- **THEN** the client receives HTTP 400 `invalid_request_error` with code `compaction_unsupported` and no `Retry-After`
+- **AND** the proxy settles the failed attempt and releases its reservation without subscription fallback
+
+#### Scenario: Other source compact errors retain their status
+- **WHEN** the selected source returns a rate limit or server error for `/responses/compact`
 - **THEN** the client receives the source error with credential redaction and applicable retry metadata
 - **AND** no subscription fallback occurs
 

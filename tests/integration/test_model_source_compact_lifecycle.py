@@ -121,8 +121,9 @@ async def test_compact_admission_counts_preserved_source_tool_definitions(async_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [404, 429, 500])
-async def test_compact_source_error_is_explicit_redacted_and_releases_usage(async_client, status):
+@pytest.mark.parametrize("path", ["/v1/responses/compact", "/backend-api/codex/responses/compact"])
+@pytest.mark.parametrize("status", [404, 405, 429, 500])
+async def test_compact_source_error_is_explicit_redacted_and_releases_usage(async_client, path, status):
     requests = 0
 
     async def compact(_request):
@@ -149,13 +150,22 @@ async def test_compact_source_error_is_explicit_redacted_and_releases_usage(asyn
         updated = await async_client.patch(f"/api/model-sources/{source_id}", json={"maxConcurrency": 1})
         assert updated.status_code == 200
         key_id, headers = await _limited_key(async_client, source_id)
-        first = await async_client.post("/v1/responses/compact", headers=headers, json=_BODY)
-        assert first.status_code == status, first.text
-        assert first.json()["error"]["code"] == "source_error"
+        first = await async_client.post(path, headers=headers, json=_BODY)
+        if status in (404, 405):
+            assert first.status_code == 400, first.text
+            assert first.json()["error"]["code"] == "compaction_unsupported"
+            assert first.json()["error"]["type"] == "invalid_request_error"
+            assert "Retry-After" not in first.headers
+        else:
+            assert first.status_code == status, first.text
+            assert first.json()["error"]["code"] == "source_error"
+            assert first.headers["Retry-After"] == "9"
         assert "token-errors" not in first.text
-        assert first.headers["Retry-After"] == "9"
+        logs = await async_client.get("/api/request-logs")
+        assert logs.status_code == 200, logs.text
+        assert [row["upstreamStatusCode"] for row in logs.json()["requests"] if row["apiKeyId"] == key_id] == [status]
         assert await _limit_value(async_client, key_id) == 0
-        second = await async_client.post("/v1/responses/compact", headers=headers, json=_BODY)
+        second = await async_client.post(path, headers=headers, json=_BODY)
         assert second.status_code == 200, second.text
         assert requests == 2
         assert await _limit_value(async_client, key_id) == 15

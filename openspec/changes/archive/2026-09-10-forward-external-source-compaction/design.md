@@ -14,7 +14,7 @@ Resolve sources before subscription admission. Preserve native file pins and res
 
 Use the existing source dispatch owner for concurrency claims, API-key reservations, disconnect detection, settlement and logging. Extend the source HTTP transport with a separate compact entry point that shares the existing non-stream request implementation. Do not duplicate settlement or retry code.
 
-Retain external compact history and opaque source state. Use the regular Responses source's wire effort resolution and capability filter for current tool definitions, including those set by source overrides. Retain API-key enforcement and strip LB telemetry. A source model opts into Compact separately from Responses. Source errors return directly.
+Retain external compact history and opaque source state. Use the regular Responses source's wire effort resolution and capability filter for current tool definitions, including those set by source overrides. Retain API-key enforcement and strip LB telemetry. A source model opts into Compact separately from Responses. A source 404 or 405 on the compact endpoint signals unsupported compaction. Rate limits and server errors retain the source status and retry metadata.
 
 ## Risks / Trade-offs
 

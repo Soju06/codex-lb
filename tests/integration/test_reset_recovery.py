@@ -550,3 +550,55 @@ async def test_account_badge_uses_same_replica_runtime_before_selection(async_cl
     assert runtime.version == original_version
     selected = await balancer.select_account(routing_strategy="usage_weighted")
     assert (selected.account is not None) == cooldown_elapsed
+
+
+@pytest.mark.parametrize(
+    ("plan_type", "primary_minutes", "weekly_age", "expected_status"),
+    [
+        pytest.param("plus", 300, 4, "rate_limited", id="expired-primary-newer-than-weekly"),
+        pytest.param("plus", 300, 1, "active", id="weekly-newer-than-expired-primary"),
+        pytest.param("free", 10080, None, "active", id="weekly-only-primary-row"),
+        pytest.param("free", 300, 4, "rate_limited", id="zero-capacity-primary-evidence"),
+    ],
+)
+async def test_account_badge_and_routing_agree_on_primary_evidence(
+    async_client, plan_type, primary_minutes, weekly_age, expected_status
+):
+    from app.dependencies import get_proxy_service_for_app
+
+    now = await _seed_account(weekly_only=True, old_baseline=True)
+    async with SessionLocal() as session:
+        account = await session.get(Account, "reset-recovery")
+        assert account is not None
+        account.plan_type = plan_type
+        await session.commit()
+        usage = UsageRepository(session)
+        await usage.add_entry(
+            account.id,
+            100 if primary_minutes == 300 else 0,
+            window="primary",
+            reset_at=now - 1 if primary_minutes == 300 else now + 604800,
+            window_minutes=primary_minutes,
+            recorded_at=datetime.fromtimestamp(now - 2, timezone.utc).replace(tzinfo=None),
+        )
+        if weekly_age is not None:
+            await usage.add_entry(
+                account.id,
+                0,
+                window="secondary",
+                reset_at=now + 604800,
+                window_minutes=10080,
+                recorded_at=datetime.fromtimestamp(now - weekly_age, timezone.utc).replace(tzinfo=None),
+            )
+
+    service = get_proxy_service_for_app(async_client._transport.app)
+    balancer = service._load_balancer
+    balancer._runtime["reset-recovery"] = RuntimeState(blocked_at=now - 10, reset_at=now + 3600, cooldown_until=now - 1)
+    listing = await async_client.get("/api/accounts")
+    assert listing.status_code == 200
+    summary = listing.json()["accounts"][0]
+    assert summary["usage"]["primaryRemainingPercent"] is None
+    assert summary["usage"]["secondaryRemainingPercent"] == 100.0
+    selected = await balancer.select_account(routing_strategy="usage_weighted")
+    assert (selected.account is not None) == (expected_status == "active")
+    assert summary["status"] == expected_status

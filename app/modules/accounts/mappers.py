@@ -248,8 +248,22 @@ def _account_to_summary(
         credits_unlimited=credits_unlimited,
         credits_balance=credits_balance,
         allow_missing_runtime_reset_recovery=allow_missing_runtime_reset_recovery,
-        routing_runtime=routing_runtime,
     )
+    if (
+        account.status == AccountStatus.RATE_LIMITED
+        and effective_status != AccountStatus.QUOTA_EXCEEDED
+        and (routing_runtime is not None or (account.reset_at is not None and account.reset_at <= now_epoch))
+    ):
+        # Routing normalizes the window values but keeps the original rows
+        # as evidence when deciding whether a cooldown can clear.
+        effective_status = standard_quota_status_from_account(
+            account,
+            primary_entry=primary_usage,
+            secondary_entry=secondary_usage,
+            monthly_entry=monthly_usage,
+            runtime=routing_runtime,
+            now=now_epoch,
+        )
     # Display-only expiry for the SHORT window: a primary sample whose reset
     # elapsed is not an active window — show it as absent instead of
     # freezing the stale sample (upstream may have stopped reporting the
@@ -364,7 +378,6 @@ def _effective_status_from_usage(
     credits_unlimited: bool | None = None,
     credits_balance: float | None = None,
     allow_missing_runtime_reset_recovery: bool = False,
-    routing_runtime: RuntimeState | None = None,
 ) -> AccountStatus:
     if now is None:
         now = datetime.now(timezone.utc).timestamp()
@@ -387,19 +400,6 @@ def _effective_status_from_usage(
         credits_unlimited=credits_unlimited,
         credits_balance=credits_balance,
     )
-    if (
-        account.status == AccountStatus.RATE_LIMITED
-        and status != AccountStatus.QUOTA_EXCEEDED
-        and (routing_runtime is not None or (account.reset_at is not None and account.reset_at <= now))
-    ):
-        return standard_quota_status_from_account(
-            account,
-            primary_entry=primary_usage,
-            secondary_entry=secondary_usage,
-            monthly_entry=monthly_usage,
-            runtime=routing_runtime,
-            now=now,
-        )
     if account.status == AccountStatus.RATE_LIMITED and status == AccountStatus.ACTIVE:
         if runtime_reset is None and allow_missing_runtime_reset_recovery:
             return status

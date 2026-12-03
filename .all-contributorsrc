@@ -1580,6 +1580,17 @@
       "contributions": [
         "code"
       ]
+    },
+    {
+      "login": "Tsury",
+      "name": "Tsury",
+      "avatar_url": "https://avatars.githubusercontent.com/u/4947581?v=4",
+      "profile": "https://github.com/Tsury",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
     }
   ],
   "contributorsPerLine": 7,

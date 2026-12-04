@@ -4349,6 +4349,32 @@ async def test_release_stale_usage_reservations_uses_sqlite_writer_section(async
 
 
 @pytest.mark.asyncio
+async def test_local_models_apply_optional_proxy_key(async_client):
+    registry = get_model_registry()
+    models = [_make_upstream_model(name, supported_in_api=True) for name in _TEST_MODELS[:2]]
+    await registry.update({"plus": models, "pro": models})
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={"name": "optional-scope", "allowedModels": [_TEST_MODELS[0]]},
+    )
+    assert created.status_code == 200
+    key = created.json()["key"]
+
+    for bearer, expected in (
+        (None, set(_TEST_MODELS[:2])),
+        ("native-fixture-token", set(_TEST_MODELS[:2])),
+        (key, {_TEST_MODELS[0]}),
+    ):
+        headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+        listed = await async_client.get("/v1/models", headers=headers)
+        assert listed.status_code == 200
+        assert {item["id"] for item in listed.json()["data"]} == expected
+
+    invalid = await async_client.get("/v1/models", headers={"Authorization": "Bearer sk-clb-invalid"})
+    assert invalid.status_code == 401
+
+
+@pytest.mark.asyncio
 async def test_allowed_but_unsupported_model_is_not_exposed(async_client):
     registry = get_model_registry()
     models = [

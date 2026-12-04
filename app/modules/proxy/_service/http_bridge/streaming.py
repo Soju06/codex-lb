@@ -2286,6 +2286,15 @@ class _HTTPBridgeStreamingMixin:
                 return False
             if durable_lookup.account_id != retiring_account_id:
                 return False
+            if (
+                durable_lookup.latest_pending_tool_calls
+                and durable_full_resend_anchor_count is not None
+                and not durable_full_resend_allows_account_neutral_replay()
+            ):
+                # Retiring the owner also resends this body on another account.
+                # For a full resend of a pending tool batch, honor the same
+                # context and account-neutral checks as explicit fresh replay.
+                return False
             owner_retirement_attempted = True
             retired = await self._durable_bridge.retire_continuity_owner_if_unavailable(
                 session_id=durable_lookup.session_id,

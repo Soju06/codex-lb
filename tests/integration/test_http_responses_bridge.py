@@ -9908,9 +9908,9 @@ async def test_http_bridge_goal_followup_after_complete_tool_batch_leaves_unavai
         rejected = await async_client.post(
             path, json={**body, "input": full_resend}, headers={"session_id": session_id}
         )
-        assert rejected.status_code in (502, 503)
         assert connected == [owner.chatgpt_account_id]
         assert not replacement_upstream.sent_text
+        assert rejected.status_code in (502, 503), rejected.text
         return
     second = await _collect_sse_events(
         async_client,

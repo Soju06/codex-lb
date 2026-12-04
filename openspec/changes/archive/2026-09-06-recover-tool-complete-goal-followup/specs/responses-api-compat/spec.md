@@ -33,6 +33,13 @@ references, or an unverified input prefix.
 - **WHEN** a resend appends user input after only part of the recorded batch
 - **THEN** context proof fails and cross-account replay remains forbidden
 
+#### Scenario: Projection does not conceal a later tool operation
+
+- **GIVEN** a verified resend settles the pending tool manifest and appends fresh user input
+- **AND** a completed tool-search call or result follows that new input
+- **WHEN** the continuity owner is unavailable before dispatch
+- **THEN** the bridge does not switch accounts for that resend, including through on-request owner retirement
+
 #### Scenario: New input does not relax developer-interleave bounds
 
 - **GIVEN** a suffix uses the existing three-item custom-call/developer/output exception

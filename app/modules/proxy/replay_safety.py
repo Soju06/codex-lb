@@ -193,7 +193,7 @@ def project_responses_input_for_account_neutral_fresh_replay(
         if index >= stored_count and isinstance(item, dict):
             if projected_item is None and item.get("type") != "reasoning" and fresh_followup_seen:
                 omitted_tool_after_followup = True
-            elif _is_fresh_followup_input(item):
+            elif isinstance(projected_item, dict) and _is_fresh_followup_input(projected_item):
                 fresh_followup_seen = True
         if projected_item is not None:
             projected_items.append(projected_item)

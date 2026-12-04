@@ -641,7 +641,11 @@ def execute_sqlite_compaction(
                 try:
                     _install_replacement_preserving_identity(temporary, source, original_source_identity)
                 finally:
-                    replacement_installed = not temporary.exists()
+                    # An interrupted exchange can leave the displaced source at
+                    # the temporary name even though the replacement is live.
+                    replacement_installed = not temporary.exists() or _path_matches_identity(
+                        source, replacement_identity
+                    )
             except BaseException:
                 if not replacement_installed:
                     _restore_sidecars(moved_sidecars)
@@ -666,8 +670,6 @@ def execute_sqlite_compaction(
         )
     finally:
         try:
-            if temporary.exists():
-                temporary.unlink()
             if (
                 not completed
                 and replacement_installed

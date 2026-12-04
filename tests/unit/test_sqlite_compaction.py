@@ -1000,7 +1000,10 @@ def test_compaction_restores_sidecars_when_installation_is_interrupted(tmp_path:
     assert not Path(f"{source}.compact.lock").exists()
 
 
-def test_compaction_restores_source_when_interrupted_after_installation(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("displaced_entry_removed", [False, True])
+def test_compaction_restores_source_when_interrupted_after_installation(
+    tmp_path: Path, monkeypatch, displaced_entry_removed: bool
+) -> None:
     source = tmp_path / "store.db"
     _create_fragmented_database(source)
     before = source.read_bytes()
@@ -1017,7 +1020,8 @@ def test_compaction_restores_source_when_interrupted_after_installation(tmp_path
     def interrupt_after_compacted_exchange(first: Path, second: Path) -> None:
         real_exchange(first, second)
         if ".compact-" in str(first) and second == source:
-            first.unlink()
+            if displaced_entry_removed:
+                first.unlink()
             raise KeyboardInterrupt
 
     monkeypatch.setattr(compact, "_exchange_paths", interrupt_after_compacted_exchange)

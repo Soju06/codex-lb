@@ -1090,7 +1090,7 @@ class AuthManager:
             if exc.code in _REFRESH_CREDENTIAL_FAILURE_CODES and latest.status == AccountStatus.REAUTH_REQUIRED:
                 peer_reason = latest.deactivation_reason
                 peer_code = _SESSION_INVALIDATION_CODE_BY_REASON.get(peer_reason) if peer_reason is not None else None
-                if peer_code is not None:
+                if peer_code is not None and peer_reason is not None:
                     raise RefreshError(peer_code, peer_reason, True) from exc
             # The FIRST status CAS always runs so a genuine permanent failure is
             # persisted best-effort. The RETRIES are additionally bounded by the

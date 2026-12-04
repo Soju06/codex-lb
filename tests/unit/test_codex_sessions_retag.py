@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import pytest
 
-from app import codex_sessions_retag
+from app import codex_session_sqlite, codex_sessions_retag
 from app.codex_sessions_retag import ProviderCount, retag_codex_sessions
 
 pytestmark = pytest.mark.unit
@@ -204,14 +204,14 @@ def test_retag_uses_copy_fallback_when_live_sqlite_cannot_open(monkeypatch: pyte
     codex_home.mkdir()
     _create_state_db(state_db, ["openai"])
 
-    original_connect = codex_sessions_retag._connect_sqlite
+    original_connect = codex_session_sqlite.connect_sqlite
 
     def flaky_connect(path: Path, *, read_only: bool = False, immutable: bool = False) -> sqlite3.Connection:
         if path == state_db and not read_only:
             raise sqlite3.OperationalError("unable to open database file")
         return original_connect(path, read_only=read_only, immutable=immutable)
 
-    monkeypatch.setattr(codex_sessions_retag, "_connect_sqlite", flaky_connect)
+    monkeypatch.setattr(codex_session_sqlite, "connect_sqlite", flaky_connect)
     monkeypatch.setattr(codex_sessions_retag, "_sqlite_count_provider_rows", lambda _path, _provider: 1)
 
     result = retag_codex_sessions(
@@ -265,7 +265,7 @@ def test_retag_skips_legacy_sqlite_without_model_provider_column(tmp_path: Path)
 
 
 def test_sqlite_uri_path_normalizes_windows_separators() -> None:
-    quoted = codex_sessions_retag._quote_sqlite_uri_path(r"C:\Users\nicef\.codex\state_5.sqlite")
+    quoted = codex_session_sqlite._quote_sqlite_uri_path(PureWindowsPath(r"C:\Users\nicef\.codex\state_5.sqlite"))
 
     assert quoted == "C:/Users/nicef/.codex/state_5.sqlite"
     assert "%5C" not in quoted

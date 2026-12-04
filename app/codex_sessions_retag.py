@@ -6,12 +6,14 @@ import re
 import shutil
 import sqlite3
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import cast
-from urllib.parse import quote
+
+from app import codex_session_sqlite
 
 JsonObject = dict[str, object]
 ProgressLogger = Callable[[str], None]
@@ -305,7 +307,7 @@ def _retag_jsonl_record_provider(record: JsonObject, source_provider: str, targe
 
 def _sqlite_count_provider_rows(db_path: Path, provider: str) -> int:
     try:
-        with _connect_sqlite(db_path, read_only=True) as conn:
+        with codex_session_sqlite.connect_sqlite(db_path, read_only=True) as conn:
             if not _sqlite_has_threads_table(conn):
                 return 0
             if not _sqlite_has_model_provider_column(conn):
@@ -331,7 +333,7 @@ def _update_sqlite_provider(db_path: Path, source_provider: str, target_provider
 
 
 def _update_sqlite_provider_in_place(db_path: Path, source_provider: str, target_provider: str) -> int:
-    with _connect_sqlite(db_path) as conn:
+    with codex_session_sqlite.connect_sqlite(db_path) as conn:
         if not _sqlite_has_threads_table(conn):
             return 0
         cursor = conn.execute(
@@ -365,30 +367,16 @@ def _copy_sqlite_to_temp(db_path: Path) -> Path:
     temp_dir = db_path.parent / ".tmp" / PROVIDER_RETAG_BACKUP_DIR
     temp_dir.mkdir(parents=True, exist_ok=True)
     temp_path = temp_dir / f"{db_path.stem}-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}.sqlite"
-    _backup_sqlite_db(db_path, temp_path)
+    with closing(codex_session_sqlite.connect_sqlite(db_path, read_only=True)) as source:
+        codex_session_sqlite.backup_database(source, temp_path)
     return temp_path
 
 
 def _replace_sqlite_db(source: Path, destination: Path) -> None:
     _consolidate_sqlite_db(source)
     shutil.copy2(source, destination)
-    for sidecar in _sqlite_sidecar_paths(destination):
+    for sidecar in codex_session_sqlite.sidecar_paths(destination):
         sidecar.unlink(missing_ok=True)
-
-
-def _connect_sqlite(db_path: Path, *, read_only: bool = False, immutable: bool = False) -> sqlite3.Connection:
-    target = str(db_path)
-    if read_only:
-        quoted_path = _quote_sqlite_uri_path(str(db_path.resolve()))
-        immutable_flag = "&immutable=1" if immutable else ""
-        target = f"file:{quoted_path}?mode=ro{immutable_flag}"
-    conn = sqlite3.connect(target, timeout=5, uri=read_only)
-    conn.execute("PRAGMA busy_timeout=5000")
-    return conn
-
-
-def _quote_sqlite_uri_path(path_text: str) -> str:
-    return quote(path_text.replace("\\", "/"), safe="/:")
 
 
 def _sqlite_has_threads_table(conn: sqlite3.Connection) -> bool:
@@ -412,7 +400,7 @@ def _provider_counts(codex_home: Path) -> tuple[ProviderCount, ...]:
                 counts[provider] = counts.get(provider, 0) + 1
     for db_path in _find_state_dbs(codex_home):
         try:
-            with _connect_sqlite(db_path, read_only=True) as conn:
+            with codex_session_sqlite.connect_sqlite(db_path, read_only=True) as conn:
                 if not _sqlite_has_threads_table(conn):
                     continue
                 if not _sqlite_has_model_provider_column(conn):
@@ -443,7 +431,8 @@ def _create_backup(codex_home: Path, jsonl_files: Sequence[Path], state_dbs: Seq
     backup_dir.mkdir(parents=True)
 
     for db_path in state_dbs:
-        _backup_sqlite_db(db_path, backup_dir / db_path.name)
+        with closing(codex_session_sqlite.connect_sqlite(db_path, read_only=True)) as source:
+            codex_session_sqlite.backup_database(source, backup_dir / db_path.name)
 
     session_index = codex_home / "session_index.jsonl"
     if session_index.is_file():
@@ -457,24 +446,10 @@ def _create_backup(codex_home: Path, jsonl_files: Sequence[Path], state_dbs: Seq
     return backup_dir
 
 
-def _backup_sqlite_db(source: Path, destination: Path) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with _connect_sqlite(source, read_only=True) as source_conn, sqlite3.connect(str(destination)) as backup_conn:
-        source_conn.backup(backup_conn)
-        backup_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        backup_conn.execute("PRAGMA journal_mode=DELETE")
-    for sidecar in _sqlite_sidecar_paths(destination):
-        sidecar.unlink(missing_ok=True)
-
-
 def _consolidate_sqlite_db(db_path: Path) -> None:
-    with _connect_sqlite(db_path) as conn:
+    with codex_session_sqlite.connect_sqlite(db_path) as conn:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         conn.execute("PRAGMA journal_mode=DELETE")
-
-
-def _sqlite_sidecar_paths(db_path: Path) -> tuple[Path, Path]:
-    return Path(f"{db_path}-wal"), Path(f"{db_path}-shm")
 
 
 def _next_backup_dir(base_dir: Path) -> Path:

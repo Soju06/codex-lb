@@ -18,6 +18,7 @@ from app.modules.limit_warmup.repository import LimitWarmupRepository
 from app.modules.limit_warmup.service import LimitWarmupSendResult
 from app.modules.settings.repository import SettingsRepository
 from app.modules.usage.repository import UsageRepository
+from app.modules.usage.updater import AccountRefreshResult
 
 pytestmark = pytest.mark.integration
 
@@ -65,9 +66,11 @@ async def test_background_accounts_repo_keeps_loaded_account_usable_after_contex
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("staggered_idle", [False, True], ids=["stagger-off", "stagger-on"])
 async def test_scheduler_repository_path_scopes_selected_account_history_and_followups(
     db_setup,
     monkeypatch: pytest.MonkeyPatch,
+    staggered_idle: bool,
 ) -> None:
     del db_setup
     now = utcnow()
@@ -84,6 +87,9 @@ async def test_scheduler_repository_path_scopes_selected_account_history_and_fol
         usage_repo = UsageRepository(session)
         await accounts_repo.upsert(selected)
         await accounts_repo.upsert(unrelated)
+        await SettingsRepository(session).update(
+            limit_warmup_enabled=True, limit_warmup_staggered_idle_enabled=staggered_idle
+        )
         for account, used_percent in ((selected, 10.0), (unrelated, 90.0)):
             await usage_repo.add_entry(
                 account.id,
@@ -133,9 +139,9 @@ async def test_scheduler_repository_path_scopes_selected_account_history_and_fol
             self,
             accounts: list[Account],
             latest_usage: dict[str, UsageHistory],
-        ) -> bool:
+        ) -> AccountRefreshResult:
             updater_calls.append(([account.id for account in accounts], set(latest_usage)))
-            return True
+            return AccountRefreshResult(usage_written=True, fetch_succeeded=True)
 
     class _WarmupService:
         def __init__(self, *_args: object, **_kwargs: object) -> None:
@@ -166,10 +172,13 @@ async def test_scheduler_repository_path_scopes_selected_account_history_and_fol
     ]
     assert len(warmup_calls) == 1
     assert [account.id for account in cast("list[Account]", warmup_calls[0]["accounts"])] == [selected.id]
-    assert {account.id for account in cast("list[Account]", warmup_calls[0]["stagger_accounts"])} == {
-        selected.id,
-        unrelated.id,
-    }
+    if staggered_idle:
+        assert {account.id for account in cast("list[Account]", warmup_calls[0]["stagger_accounts"])} == {
+            selected.id,
+            unrelated.id,
+        }
+    else:
+        assert warmup_calls[0]["stagger_accounts"] is None
     assert warmup_calls[0]["previous_plan_types"] == {selected.id: "plus"}
     for snapshot_name in ("before_primary", "before_secondary", "after_primary", "after_secondary"):
         assert set(cast("dict[str, UsageHistory]", warmup_calls[0][snapshot_name])) <= {selected.id}
@@ -238,7 +247,7 @@ async def test_scheduler_recovers_rate_limited_free_before_monthly_reset_warmup(
             self,
             accounts: list[Account],
             latest_usage: dict[str, UsageHistory],
-        ) -> bool:
+        ) -> AccountRefreshResult:
             assert [candidate.id for candidate in accounts] == [account.id]
             assert set(latest_usage) == {account.id}
             async with SessionLocal() as session:
@@ -250,7 +259,7 @@ async def test_scheduler_recovers_rate_limited_free_before_monthly_reset_warmup(
                     reset_at=after_reset_at,
                     window_minutes=43_200,
                 )
-            return True
+            return AccountRefreshResult(usage_written=True, fetch_succeeded=True)
 
     class _Sender:
         def __init__(self) -> None:
@@ -334,7 +343,7 @@ async def test_scheduler_warms_confirmed_paid_to_free_plan_transition(
             self,
             accounts: list[Account],
             latest_usage: dict[str, UsageHistory],
-        ) -> bool:
+        ) -> AccountRefreshResult:
             assert [candidate.id for candidate in accounts] == [account.id]
             assert accounts[0].plan_type == "plus"
             accounts[0].plan_type = "free"
@@ -351,7 +360,7 @@ async def test_scheduler_warms_confirmed_paid_to_free_plan_transition(
                     reset_at=monthly_reset_at,
                     window_minutes=43_200,
                 )
-            return True
+            return AccountRefreshResult(usage_written=True, fetch_succeeded=True)
 
     class _Sender:
         def __init__(self) -> None:
@@ -387,15 +396,16 @@ async def test_scheduler_warms_confirmed_paid_to_free_plan_transition(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("existing_attempt", [False, True], ids=["warmup-new", "warmup-deduped"])
 @pytest.mark.parametrize(
-    "current_pair_confirms_unanchored",
-    [False, True],
-    ids=["persisted-only", "unanchored-current"],
+    ("current_pair_confirms_unanchored", "superseded"),
+    [(False, False), (True, False), (False, True)],
+    ids=["persisted-only", "unanchored-current", "superseded-without-reset"],
 )
 async def test_scheduler_restart_uses_anchored_persisted_evidence(
     db_setup,
     monkeypatch: pytest.MonkeyPatch,
     existing_attempt: bool,
     current_pair_confirms_unanchored: bool,
+    superseded: bool,
 ) -> None:
     del db_setup
     now = int(time.time())
@@ -406,7 +416,9 @@ async def test_scheduler_restart_uses_anchored_persisted_evidence(
     current_before_recorded_at = now - 120
     current_before_reset_at = now - 90
     latest_recorded_at = now - 60
-    latest_reset_at = latest_recorded_at + 43_200 * 60
+    latest_reset_at = transition_reset_at
+    if current_pair_confirms_unanchored or superseded:
+        latest_reset_at = latest_recorded_at + 43_200 * 60
     expected_attempt_reset_at = latest_reset_at if current_pair_confirms_unanchored else transition_reset_at
     account = _account(
         "acc_free_restart",
@@ -490,7 +502,7 @@ async def test_scheduler_restart_uses_anchored_persisted_evidence(
             self,
             accounts: list[Account],
             latest_usage: dict[str, UsageHistory],
-        ) -> bool:
+        ) -> AccountRefreshResult:
             assert [candidate.id for candidate in accounts] == [account.id]
             async with SessionLocal() as session:
                 await UsageRepository(session).add_entry(
@@ -501,7 +513,7 @@ async def test_scheduler_restart_uses_anchored_persisted_evidence(
                     reset_at=latest_reset_at,
                     window_minutes=43_200,
                 )
-            return True
+            return AccountRefreshResult(usage_written=True, fetch_succeeded=True)
 
     class _Sender:
         def __init__(self) -> None:
@@ -524,17 +536,21 @@ async def test_scheduler_restart_uses_anchored_persisted_evidence(
     scheduler = refresh_scheduler_module.UsageRefreshScheduler(interval_seconds=60, enabled=True)
 
     assert await scheduler._refresh_once() == 60.0
-    assert sender.calls == ([] if existing_attempt else [account.id])
+    assert sender.calls == ([] if existing_attempt or superseded else [account.id])
     async with SessionLocal() as session:
         persisted = await AccountsRepository(session).get_by_id(account.id)
-        attempt = (await LimitWarmupRepository(session).latest_by_account([account.id]))[account.id]
+        attempt = (await LimitWarmupRepository(session).latest_by_account([account.id])).get(account.id)
     assert persisted is not None
     assert (persisted.status, persisted.reset_at, persisted.blocked_at) == (AccountStatus.ACTIVE, None, None)
-    assert (attempt.window, attempt.reset_at, attempt.status) == (
-        "monthly",
-        expected_attempt_reset_at,
-        "succeeded",
-    )
+    if superseded and not existing_attempt:
+        assert attempt is None
+    else:
+        assert attempt is not None
+        assert (attempt.window, attempt.reset_at, attempt.status) == (
+            "monthly",
+            expected_attempt_reset_at,
+            "succeeded",
+        )
 
 
 @pytest.mark.asyncio
@@ -590,7 +606,7 @@ async def test_scheduler_recovers_rate_limited_pro_after_early_weekly_reset(
             self,
             accounts: list[Account],
             latest_usage: dict[str, UsageHistory],
-        ) -> bool:
+        ) -> AccountRefreshResult:
             del latest_usage
             assert [candidate.id for candidate in accounts] == [account.id]
             async with SessionLocal() as session:
@@ -602,7 +618,7 @@ async def test_scheduler_recovers_rate_limited_pro_after_early_weekly_reset(
                     reset_at=after_reset_at,
                     window_minutes=10_080,
                 )
-            return True
+            return AccountRefreshResult(usage_written=True, fetch_succeeded=True)
 
     monkeypatch.setattr(refresh_scheduler_module, "_get_leader_election", lambda: _Leader())
     monkeypatch.setattr(refresh_scheduler_module, "build_background_usage_updater", lambda: _Updater())

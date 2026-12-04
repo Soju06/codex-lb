@@ -710,6 +710,9 @@ class AccountsService:
         if self._auth_manager is not None:
             probe_account = await self._auth_manager.ensure_fresh(account, force=False)
 
+        if probe_account.id != account_id:
+            raise AccountNotProbableError("Probe credentials no longer identify the selected account")
+
         access_token = self._encryptor.decrypt(probe_account.access_token_encrypted)
         probe_model = model or resolve_default_host_model()
         completion = None

@@ -230,6 +230,29 @@ async def test_probe_account_refreshes_token_before_sending_probe(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["wakeup", "completion"])
+async def test_probe_stops_if_refresh_returns_another_account(monkeypatch, mode):
+    refreshed = _make_account()
+    refreshed.id = "other-account"
+    service = _build_service(
+        _make_account(), auth_manager=SimpleNamespace(ensure_fresh=AsyncMock(return_value=refreshed))
+    )
+    wakeup = AsyncMock(return_value=200)
+    completion = AsyncMock()
+    usage = AsyncMock()
+    monkeypatch.setattr(service, "_send_probe_request", wakeup)
+    monkeypatch.setattr("app.modules.accounts.service.send_completion_probe", completion)
+    monkeypatch.setattr(service, "_usage_updater", SimpleNamespace(force_refresh_result=usage))
+
+    with pytest.raises(AccountNotProbableError, match="selected account"):
+        await service.probe_account(_ACCOUNT_ID, mode=mode)
+
+    wakeup.assert_not_awaited()
+    completion.assert_not_awaited()
+    usage.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_probe_account_uses_default_model_when_omitted(monkeypatch):
     account = _make_account()
     service = _build_service(account=account, primary_pct=10.0, secondary_pct=20.0)

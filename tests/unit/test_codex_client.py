@@ -269,7 +269,9 @@ async def test_stream_fallback_preserves_repeated_headers(route: ResolvedUpstrea
         buffer_response=False,
         native_sse=NativeSseOptions(3, 1024, interpret_responses=True),
     )
-    sent = CIMultiDict(session.calls[0]["headers"])
+    forwarded = session.calls[0]["headers"]
+    assert len({name for name, _ in forwarded if name.lower() == "x-tag"}) == 1
+    sent = CIMultiDict(forwarded)
     assert sent.getall("Accept-Encoding") == ["identity"]
     assert sent.getall("X-Tag") == ["first", "second"]
 

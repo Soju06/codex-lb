@@ -674,7 +674,8 @@ def _normalize_stream_response_encoding(headers: Any) -> Any:
     if (headers is not None and not isinstance(headers, Mapping)) or len({name.lower() for name in normalized}) != len(
         normalized
     ):
-        return list(normalized.items())
+        # aiohttp groups repeated fields by their spelling when adding session defaults.
+        return [(name.lower(), value) for name, value in normalized.items()]
     return normalized
 
 

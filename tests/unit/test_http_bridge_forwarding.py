@@ -1261,6 +1261,7 @@ async def test_owner_forward_streams_separate_events_before_eof(
 
     class FakeResponse:
         status = 200
+        headers = {aiohttp.hdrs.CONTENT_TYPE: "text/event-stream"}
 
         async def __aenter__(self) -> FakeResponse:
             return self

@@ -27,6 +27,13 @@ Weekly-first routing SHALL prioritize eligible accounts with the highest reporte
 - **AND** a timed-out refresh round SHALL prevent purchased fallback for the selection
 - **AND** this recovery round SHALL preserve account scope, ownership, and retry exclusions
 
+#### Scenario: A later monthly snapshot supersedes an earlier weekly observation
+
+- **GIVEN** the latest monthly-only quota observation comes from a later fetch than the last weekly observation in either storage slot
+- **WHEN** weekly-first selection would otherwise admit a purchased balance using the older weekly observation
+- **THEN** the weekly quota is unknown and goes through the bounded refresh before selection
+- **AND** another monthly-only refresh leaves purchased fallback unavailable
+
 #### Scenario: Retry excludes the funded account
 
 - **WHEN** eligible account A has used 100% of weekly quota and has purchased credits, account B has used 97%, and a retry excludes B

@@ -821,6 +821,8 @@ async def test_weekly_first_subscription_pool(db_setup, used_a, used_b, balance_
         "available",
         "exhausted",
         "missing",
+        "monthly_replaced_primary",
+        "monthly_replaced_secondary",
         "unusable",
         "error",
         "timeout",
@@ -883,6 +885,23 @@ async def test_weekly_first_refreshes_missing_evidence_and_reselects(db_setup, m
         )
         if sticky_kind is not None:
             await repos.sticky_sessions.upsert("cap-affinity", "funded", kind=sticky_kind)
+        if outcome.startswith("monthly_replaced_"):
+            await repos.usage.add_entry(
+                "unknown",
+                100,
+                window=outcome.removeprefix("monthly_replaced_"),
+                window_minutes=10080,
+                recorded_at=now - timedelta(seconds=30),
+                reset_at=expires,
+            )
+            await repos.usage.add_entry(
+                "unknown",
+                10,
+                window="monthly",
+                window_minutes=43200,
+                recorded_at=now,
+                reset_at=expires,
+            )
         if outcome in {"stale", "expired"}:
             await repos.usage.add_entry(
                 "unknown",
@@ -911,6 +930,14 @@ async def test_weekly_first_refreshes_missing_evidence_and_reselects(db_setup, m
             await release.wait()
         if outcome == "error" or (outcome in {"debounce", "after_debounce"} and account_id != "unknown-b"):
             raise UsageFetchError(503, "usage unavailable")
+        if outcome.startswith("monthly_replaced_"):
+            return UsagePayload.model_validate(
+                {
+                    "rate_limit": {
+                        "primary_window": {"used_percent": 10, "limit_window_seconds": 2592000, "reset_at": expires}
+                    }
+                }
+            )
         if outcome == "missing":
             return UsagePayload.model_validate(
                 {"rate_limit": {"primary_window": {"used_percent": 10, "limit_window_seconds": 18000}}}

@@ -18,11 +18,6 @@ from app.modules.usage.updater import UsageUpdater
 _WEEKLY_REFRESH_MAX_ACCOUNTS = 3
 _WEEKLY_REFRESH_WAIT_SECONDS = 0.75
 
-# Rows written by the same upstream fetch land within milliseconds of each
-# other; a sibling row only proves a *later* fetch (one that no longer
-# reported the stale window) when it is newer by more than this margin.
-SIBLING_FETCH_MARGIN_SECONDS = 5.0
-
 UsageWindowEntry = UsageHistory | AdditionalUsageHistory
 
 
@@ -66,6 +61,7 @@ class WeeklyQuotaDiscovery:
         accounts: list[Account],
         standard_windows: StandardQuotaWindows,
         *,
+        monthly_windows: dict[str, UsageHistory],
         excluded_ids: set[str],
         required_account_id: str | None,
         now_epoch: int,
@@ -73,7 +69,12 @@ class WeeklyQuotaDiscovery:
         # Evaluate exhaustion before retry exclusions, affinity, or local
         # capacity can shrink the pool to a paid-only singleton.
         quota = {
-            account.id: weekly_quota(account, *standard_windows.get(account.id, (None, None)), now_epoch=now_epoch)
+            account.id: weekly_quota(
+                account,
+                *standard_windows.get(account.id, (None, None)),
+                monthly=monthly_windows.get(account.id),
+                now_epoch=now_epoch,
+            )
             for account in accounts
         }
         candidates = _weekly_first_candidates(accounts, quota)
@@ -133,8 +134,16 @@ async def _refresh_missing_weekly_usage(account_ids: list[str], *, scheduler: Sc
 
 
 def weekly_quota(
-    account: Account, primary: UsageHistory | None, secondary: UsageHistory | None, *, now_epoch: int
+    account: Account,
+    primary: UsageHistory | None,
+    secondary: UsageHistory | None,
+    *,
+    monthly: UsageHistory | None = None,
+    now_epoch: int,
 ) -> WeeklyQuota:
+    # An observed monthly-only fetch supersedes earlier rows in either weekly storage slot.
+    primary = usage_core.current_usage_with_long_window(primary, monthly)
+    secondary = usage_core.current_usage_with_long_window(secondary, monthly)
     usage = normalize_usage_inputs(
         account=account, primary_entry=primary, secondary_entry=secondary, now_epoch=now_epoch
     )
@@ -228,7 +237,7 @@ def normalize_usage_inputs(
         and effective_secondary_entry is not None
         and effective_secondary_entry is not primary_entry
         and (effective_secondary_entry.recorded_at - primary_entry.recorded_at).total_seconds()
-        > SIBLING_FETCH_MARGIN_SECONDS
+        > usage_core.SIBLING_FETCH_MARGIN_SECONDS
     ):
         primary_window_minutes = None
     if secondary_used is not None and secondary_reset is not None and secondary_reset <= now_epoch:

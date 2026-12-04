@@ -100,7 +100,6 @@ from app.modules.proxy._load_balancer.opportunistic_admission import (
     run_opportunistic_admission,
 )
 from app.modules.proxy._load_balancer.quota_selection import (
-    SIBLING_FETCH_MARGIN_SECONDS,
     StandardQuotaWindows,
     UsageWindowEntry,
     WeeklyQuota,
@@ -688,6 +687,7 @@ class LoadBalancer:
                 candidates, weekly_quota = weekly_quota_discovery.evaluate(
                     selection_inputs.accounts,
                     selection_inputs.standard_windows,
+                    monthly_windows=selection_inputs.latest_monthly,
                     excluded_ids=excluded_ids,
                     required_account_id=required_account_id,
                     now_epoch=int(self._clock.time()),
@@ -2336,7 +2336,7 @@ def _state_from_account(
         and effective_secondary_entry is not None
         and effective_secondary_entry is not primary_entry
         and (effective_secondary_entry.recorded_at - primary_entry.recorded_at).total_seconds()
-        > SIBLING_FETCH_MARGIN_SECONDS
+        > usage_core.SIBLING_FETCH_MARGIN_SECONDS
     ):
         primary_window_minutes = None
     if secondary_used is not None and secondary_reset is not None and secondary_reset <= int(now):

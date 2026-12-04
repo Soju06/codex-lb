@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Collection
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -999,3 +999,23 @@ def test_weekly_quota_respects_short_window_capacity(plan: str, full: bool) -> N
 
     assert quota.used == 20
     assert quota.short_window_full is full
+
+
+@pytest.mark.parametrize("slot", ["primary", "secondary"])
+@pytest.mark.parametrize(("monthly_delay", "expected_weekly"), [(-30, 100), (5, 100), (6, None)])
+def test_weekly_evidence_survives_only_until_a_later_monthly_snapshot(slot, monthly_delay, expected_weekly):
+    account = Account(id="team", plan_type="team", status=AccountStatus.ACTIVE)
+    recorded_at = datetime.fromtimestamp(1_000, UTC)
+    weekly = UsageHistory(
+        recorded_at=recorded_at, account_id="team", window=slot, window_minutes=10080, used_percent=100
+    )
+    monthly = UsageHistory(
+        recorded_at=recorded_at + timedelta(seconds=monthly_delay),
+        account_id="team",
+        window="monthly",
+        window_minutes=43200,
+        used_percent=10,
+    )
+    primary, secondary = (weekly, None) if slot == "primary" else (None, weekly)
+    quota = weekly_quota(account, primary, secondary, monthly=monthly, now_epoch=1_030)
+    assert quota.used == expected_weekly

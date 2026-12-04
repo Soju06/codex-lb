@@ -9564,6 +9564,7 @@ async def test_backend_responses_verified_full_resend_ignores_stale_broad_owner_
         "owner-unavailable",
         "owner-connect-unavailable",
         "owner-submit-cooldown",
+        "owner-queue-full",
         "quarantined-owner-unavailable",
         "fence-unavailable",
     ],
@@ -9599,12 +9600,19 @@ async def test_http_bridge_preserves_agent_message_full_resend(
 
     monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
     monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
-    headers = {"x-codex-session-id": "agent-message-conversation"}
+    soft_key = {"prompt_cache_key": "agent-soft-key"} if replay_case == "owner-queue-full" else {}
+    headers = {} if soft_key else {"x-codex-session-id": "agent-message-conversation"}
     historical_input = [{"role": "user", "content": [{"type": "input_text", "text": "Run the check."}]}]
     first_events = await _collect_sse_events(
         async_client,
         path,
-        json_body={"model": "gpt-5.1", "instructions": "Return OK.", "input": historical_input, "stream": True},
+        json_body={
+            "model": "gpt-5.1",
+            "instructions": "Return OK.",
+            "input": historical_input,
+            "stream": True,
+            **soft_key,
+        },
         headers=headers,
     )
     previous_response_id = first_events[-1]["response"]["id"]
@@ -9657,6 +9665,21 @@ async def test_http_bridge_preserves_agent_message_full_resend(
         "store": False,
         "stream": True,
     }
+    if replay_case == "owner-queue-full":
+        request_body.update(soft_key)
+        attempts = []
+
+        async def queue_full(session, *, request_state, **kwargs):
+            attempts.append((session.key.strength, request_state.bridge_soft_capacity_reroute_allowed))
+            raise proxy_module.ProxyResponseError(429, proxy_module.openai_error("bridge_queue_full", "Queue full"))
+            yield  # Match the bridge event iterator contract.
+
+        monkeypatch.setattr(service, "_stream_http_bridge_session_events", queue_full)
+        response = await async_client.post(path, json=request_body, headers=headers)
+        assert response.status_code == 429
+        assert response.json()["error"]["code"] == "bridge_queue_full"
+        assert attempts == [("soft", False)]
+        return
     if replay_case in {"owner-connect-unavailable", "owner-submit-cooldown"}:
         raw_retry = Mock(side_effect=AssertionError("owner-bound input must stay on its bridge"))
         monkeypatch.setattr(service, "_stream_with_retry", raw_retry)

@@ -3420,6 +3420,7 @@ class _HTTPBridgeStreamingMixin:
             bridge_session_key.strength == "soft"
             and request_state.previous_response_id is None
             and not file_required_preferred_account
+            and durable_full_resend_proof is None
         )
         try:
             yielded_any = False
@@ -3684,13 +3685,10 @@ class _HTTPBridgeStreamingMixin:
                     except Exception:
                         pass
                 return
-            if (
-                _http_bridge_should_attempt_soft_affinity_reroute(
-                    exc,
-                    key=bridge_session_key,
-                    previous_response_id=effective_payload.previous_response_id,
-                )
-                and not file_required_preferred_account
+            if request_state.bridge_soft_capacity_reroute_allowed and _http_bridge_should_attempt_soft_affinity_reroute(
+                exc,
+                key=bridge_session_key,
+                previous_response_id=effective_payload.previous_response_id,
             ):
                 _log_http_bridge_event(
                     "internal_soft_affinity_reroute",

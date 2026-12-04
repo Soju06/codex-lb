@@ -43,3 +43,8 @@ replay limits, or the ban on replay after visible response output.
 - **GIVEN** the bridge verifies a full resend containing a same-owner agent message
 - **WHEN** the owner connection fails before submission or the bridge suppresses submission during cooldown
 - **THEN** the proxy returns `previous_response_owner_unavailable` without retrying the request over unbound raw HTTP
+
+#### Scenario: Owner-bound resend encounters a full bridge queue
+- **GIVEN** a verified same-owner resend uses a soft prompt-cache key
+- **WHEN** the bridge reports that the owner's queue is full
+- **THEN** the request retains its owner and returns the queue error if it cannot proceed there

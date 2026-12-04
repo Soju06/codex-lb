@@ -8262,7 +8262,7 @@ downstream websocket ingress requirement.
 
 ### Requirement: Compact owner-miss selection preserves the scoped continuity candidate
 
-On a previous-response owner lookup miss, compact MUST establish uniqueness within the API key's account scope before model and availability filtering. If exactly one continuity candidate exists, compact MUST require that account. If zero or multiple candidates exist, compact MUST settle any API-key reservation it owns before reporting `previous_response_owner_unavailable`, without selecting an account or dispatching upstream.
+On a previous-response owner lookup miss, compact MUST use a known turn-state or file owner and reject conflicting owners. Only when neither is known MUST it infer an owner before model and availability filtering. A scoped key uses its assigned accounts. A keyless request or an unscoped key uses the full account pool. Compact MUST require the sole candidate. For zero or multiple candidates it MUST settle any reservation it owns and return `previous_response_owner_unavailable` without dispatch.
 
 #### Scenario: Routing eligibility hides a possible owner
 

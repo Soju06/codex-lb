@@ -1059,7 +1059,11 @@ class _CompactMixin:
                 session_id=previous_response_lookup_session_id,
                 surface="compact",
             )
-            if previous_response_preferred_account_id is None:
+            if (
+                previous_response_preferred_account_id is None
+                and turn_state_owner_account_id is None
+                and rewritten_file_account_id is None
+            ):
                 selection_inputs = await proxy._load_balancer._load_selection_inputs(
                     model=None,
                     additional_limit_name=None,

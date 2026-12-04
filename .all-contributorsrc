@@ -11,6 +11,15 @@
   "commitConvention": "angular",
   "contributors": [
     {
+      "login": "Aminkbi",
+      "name": "Amin",
+      "avatar_url": "https://avatars.githubusercontent.com/u/130156835?v=4",
+      "profile": "https://github.com/Aminkbi",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
       "login": "ale-benassi",
       "name": "Alessandro Benassi",
       "avatar_url": "https://avatars.githubusercontent.com/u/18260178?v=4",
@@ -24,6 +33,15 @@
       "name": "Max Kaplan",
       "avatar_url": "https://avatars.githubusercontent.com/u/1482859?v=4",
       "profile": "https://github.com/CapCap",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
+      "login": "sezaienesyildizhan",
+      "name": "Sezai Enes YILDIZHAN",
+      "avatar_url": "https://avatars.githubusercontent.com/u/147488746?v=4",
+      "profile": "https://github.com/sezaienesyildizhan",
       "contributions": [
         "code"
       ]
@@ -1573,6 +1591,25 @@
       ]
     },
     {
+      "login": "Justike001",
+      "name": "Justike001",
+      "avatar_url": "https://avatars.githubusercontent.com/u/160448587?v=4",
+      "profile": "https://github.com/Justike001",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
+      "login": "justikeVoltage",
+      "name": "justikeVoltage",
+      "avatar_url": "https://avatars.githubusercontent.com/u/229881251?v=4",
+      "profile": "https://github.com/justikeVoltage",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
       "login": "alinne",
       "name": "alinne",
       "avatar_url": "https://avatars.githubusercontent.com/u/3752110?v=4",
@@ -1582,10 +1619,10 @@
       ]
     },
     {
-      "login": "Aminkbi",
-      "name": "Amin",
-      "avatar_url": "https://avatars.githubusercontent.com/u/130156835?v=4",
-      "profile": "https://github.com/Aminkbi",
+      "login": "SantaDiegoKairos",
+      "name": "SantaDiegoKairos",
+      "avatar_url": "https://avatars.githubusercontent.com/u/200135200?v=4",
+      "profile": "https://github.com/SantaDiegoKairos",
       "contributions": [
         "code"
       ]

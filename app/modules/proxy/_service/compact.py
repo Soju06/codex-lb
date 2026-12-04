@@ -910,6 +910,7 @@ class _CompactMixin:
             )
         previous_response_id = getattr(payload, "previous_response_id", None)
         previous_response_preferred_account_id: str | None = None
+        sole_candidate_id: str | None = None
         previous_response_lookup_session_id: str | None = None
         if isinstance(previous_response_id, str) and previous_response_id.strip():
             previous_response_id = previous_response_id.strip()
@@ -922,13 +923,14 @@ class _CompactMixin:
             )
             if previous_response_preferred_account_id is None:
                 selection_inputs = await proxy._load_balancer._load_selection_inputs(
-                    model=payload.model,
+                    model=None,
                     additional_limit_name=None,
                     account_ids=api_key.assigned_account_ids
                     if api_key is not None and api_key.account_assignment_scope_enabled
                     else None,
                 )
-                if len(selection_inputs.accounts) != 1:
+                owner_candidates = selection_inputs.effective_continuity_owner_candidates
+                if len(owner_candidates) != 1:
                     message = "Previous response owner account is unavailable; retry later."
                     _record_continuity_fail_closed(
                         surface="compact",
@@ -945,6 +947,7 @@ class _CompactMixin:
                             error_type="server_error",
                         ),
                     )
+                sole_candidate_id = owner_candidates[0].id
 
         # File pins are account ownership, not locality. Resolved turn-state or
         # previous-response owners above still take precedence (and conflicts
@@ -953,6 +956,7 @@ class _CompactMixin:
         preferred_account_id = resolve_required_account_id(
             ("turn state", turn_state_owner_account_id),
             ("previous response", previous_response_preferred_account_id),
+            ("sole continuity candidate", sole_candidate_id),
             ("input file", rewritten_file_account_id),
         )
         deferred_stream_health: list[tuple[Account, Any, str, int | None]] = []

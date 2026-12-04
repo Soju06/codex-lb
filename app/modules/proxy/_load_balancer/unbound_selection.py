@@ -84,6 +84,7 @@ class UnboundSelectionRequest(Generic[SelectionInputsT]):
     api_key_stream_fair_share_threshold_pct: int = 0
     # Requested model; scopes the per-model latency cohort weight of fresh draws.
     model: str | None = None
+    lease_protected_until: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,6 +346,7 @@ async def run_unbound_selection_path(
                             # consuming the quiet interval.
                             record_selection=not selected_reserved_probe,
                             api_key_id=api_key_id,
+                            protected_until=request.lease_protected_until,
                         )
                     selected_snapshot = _clone_account(selected)
                     selected_snapshot.status = result.account.status

@@ -409,8 +409,14 @@ async def _service_circuit_breaker_context(
     *,
     settings: Settings | None = None,
     account_id: str | None = None,
+    deadline: asyncio.Timeout | None = None,
 ) -> AsyncGenerator[aiohttp.ClientResponse]:
-    """Wrap an async context manager with circuit breaker protection."""
+    """Wrap an async context manager with circuit breaker protection.
+
+    ``deadline`` is an enclosing ``asyncio.timeout`` scope. It cancels this
+    block before it converts to ``TimeoutError``, so an expired scope is
+    recorded here as a timeout; any other cancellation stays neutral.
+    """
     effective_settings = settings or get_settings()
     cb = _account_circuit_breaker(account_id, effective_settings)
     is_probe = False
@@ -433,6 +439,10 @@ async def _service_circuit_breaker_context(
             else:
                 await cb._record_success()
     except CircuitBreakerOpenError:
+        raise
+    except asyncio.CancelledError:
+        if cb is not None and deadline is not None and deadline.expired():
+            await _record_account_circuit_breaker_failure(cb, asyncio.TimeoutError("Request to upstream timed out"))
         raise
     except Exception as e:
         if cb is not None:
@@ -1388,11 +1398,15 @@ def _effective_compact_connect_timeout(configured_timeout_seconds: float) -> flo
     return max(0.001, min(configured_timeout_seconds, override))
 
 
-def _effective_compact_total_timeout() -> float | None:
-    # Override-only: the dashboard ``compact_request_budget_seconds`` (pushed by
-    # the compact service as a per-request override) is the sole total cap.
+def _effective_compact_total_timeout(configured_timeout_seconds: float | None) -> float | None:
+    # The per-request compact budget bounds the main path. An explicit upstream
+    # cap remains an operator escape hatch and can only shorten that budget.
     override = _COMPACT_TOTAL_TIMEOUT_OVERRIDE.get()
-    return None if override is None else max(0.001, override)
+    if configured_timeout_seconds is None:
+        return None if override is None else max(0.001, override)
+    if override is None:
+        return configured_timeout_seconds
+    return max(0.001, min(configured_timeout_seconds, override))
 
 
 def _effective_transcribe_connect_timeout(configured_timeout_seconds: float) -> float:
@@ -4869,7 +4883,8 @@ class _CompactCommandTransport:
             replace=_replace_header_preserving_position,
         )
         pre_request_started_at = time.monotonic()
-        compact_timeout_seconds = _effective_compact_total_timeout()
+        compact_timeout_seconds = _effective_compact_total_timeout(settings.compact_request_budget_seconds)
+        compact_idle_timeout_seconds = _effective_compact_total_timeout(None) or settings.stream_idle_timeout_seconds
         effective_connect_timeout = _effective_compact_connect_timeout(settings.upstream_connect_timeout_seconds)
         payload_dict = _responses_compact_payload_for_responses_endpoint(self.payload)
         payload_dict["store"] = False
@@ -4953,7 +4968,7 @@ class _CompactCommandTransport:
             headers=upstream_headers,
         )
         sse_options = NativeSseOptions(
-            compact_timeout_seconds or settings.stream_idle_timeout_seconds,
+            compact_idle_timeout_seconds,
             MAX_SSE_EVENT_BYTES,
             content_type_aware=True,
             collect_compact=True,
@@ -4988,6 +5003,8 @@ class _CompactCommandTransport:
             ) as python_response:
                 yield python_response
 
+        compact_deadline = asyncio.timeout(compact_timeout_seconds)
+
         @asynccontextmanager
         async def _response_context() -> AsyncGenerator[
             aiohttp.ClientResponse | NativeEgressResponse | _CodexSSEResponse
@@ -4997,6 +5014,7 @@ class _CompactCommandTransport:
                     cast(AsyncContextManager[aiohttp.ClientResponse], _direct_response_context()),
                     settings=settings,
                     account_id=self.account_id,
+                    deadline=compact_deadline,
                 ) as response:
                     yield response
                 return
@@ -5037,7 +5055,8 @@ class _CompactCommandTransport:
                             raise cancellation
 
         try:
-            async with _response_context() as resp:
+            # Native-to-aiohttp and routed fallback must share the budget with response reads.
+            async with compact_deadline, _response_context() as resp:
                 status_code = resp.status
                 if resp.status >= 400:
                     if self.route is not None:
@@ -5072,7 +5091,7 @@ class _CompactCommandTransport:
                 try:
                     data = await _compact_response_payload_from_success_response(
                         resp,
-                        idle_timeout_seconds=compact_timeout_seconds or settings.stream_idle_timeout_seconds,
+                        idle_timeout_seconds=compact_idle_timeout_seconds,
                         max_event_bytes=MAX_SSE_EVENT_BYTES,
                     )
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
@@ -5232,8 +5251,11 @@ class _CompactCommandTransport:
                 include_permanent_dns=not is_proxy_endpoint_failure(exc),
             )
             error_message = message
-            retryable_same_contract = is_pre_dispatch_connection_failure(exc)
-            failure_phase = "connect" if retryable_same_contract else "request"
+            retryable_same_contract = status_code is None and is_pre_dispatch_connection_failure(exc)
+            if status_code is not None:
+                failure_phase = "body_read"
+            else:
+                failure_phase = "connect" if retryable_same_contract else "request"
             failure_detail = message
             failure_exception_type = type(exc).__name__
             raise ProxyResponseError(
@@ -5243,6 +5265,7 @@ class _CompactCommandTransport:
                 retryable_same_contract=retryable_same_contract,
                 failure_detail=failure_detail,
                 failure_exception_type=failure_exception_type,
+                upstream_status_code=status_code,
                 failed_session=_failed_shared_session_for_process_network_error(error_code, self.session),
             ) from exc
         except OSError as exc:

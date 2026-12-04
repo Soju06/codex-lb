@@ -344,6 +344,7 @@ class LoadBalancer:
         api_key_id: str | None = None,
         api_key_stream_fair_share_threshold_pct: int = 0,
         routing_tunables: RoutingTunables | None = None,
+        protected_until: float | None = None,
     ) -> AccountLease | None:
         """Acquire a lease pinned to one account, or None on a cap denial.
 
@@ -385,6 +386,7 @@ class LoadBalancer:
                 kind=kind,
                 estimated_tokens=estimated_tokens,
                 api_key_id=api_key_id,
+                protected_until=protected_until,
             )
 
     async def account_pressure_snapshot(self, account_id: str) -> tuple[int, int, float]:
@@ -402,6 +404,7 @@ class LoadBalancer:
         estimated_tokens: float,
         record_selection: bool = True,
         api_key_id: str | None = None,
+        protected_until: float | None = None,
     ) -> AccountLease:
         runtime = self._runtime.setdefault(account_id, RuntimeState())
         lease = AccountLease(
@@ -411,6 +414,7 @@ class LoadBalancer:
             acquired_at=self._clock.monotonic(),
             estimated_tokens=max(0.0, estimated_tokens),
             api_key_id=api_key_id,
+            protected_until=protected_until,
         )
         if runtime.leases is None:
             runtime.leases = {}
@@ -546,8 +550,12 @@ class LoadBalancer:
             stale = [
                 lease
                 for lease in runtime.leases.values()
-                if now - lease.acquired_at
-                >= account_lease_stale_ttl_seconds(lease.kind, settings, routing_tunables=routing_tunables)
+                if lease.is_stale(
+                    now=now,
+                    ttl_seconds=account_lease_stale_ttl_seconds(
+                        lease.kind, settings, routing_tunables=routing_tunables
+                    ),
+                )
             ]
             for lease in stale:
                 self._release_account_lease_locked(
@@ -600,6 +608,7 @@ class LoadBalancer:
         secondary_budget_threshold_pct: float = 100.0,
         routing_costs_by_account_id: RoutingCostsByAccount | None = None,
         lease_kind: AccountLeaseKind | None = None,
+        lease_protected_until: float | None = None,
         estimated_lease_tokens: float = 0.0,
         stream_reserve_slots: int = 0,
         traffic_class: TrafficClass = TRAFFIC_CLASS_FOREGROUND,
@@ -789,16 +798,8 @@ class LoadBalancer:
             or (sticky_key is not None and sticky_kind is not None)
         )
         if needs_owner_lookups:
-            # One shared session serves the legacy/seed/first-sticky owner
-            # lookups. The SELECTs stay separate on purpose so the per-source
-            # predicate semantics of get_account_id_and_abandonment (tombstone
-            # visibility, max_age handling) are untouched; the saving is the
-            # 2-3 extra pool checkouts + session create/teardown lifecycles
-            # per request. Each later source still starts a fresh read
-            # transaction (release_read_snapshot): on SQLite/WAL the shared
-            # session would otherwise pin one snapshot at the first SELECT
-            # and hide a hard sticky or seed owner committed concurrently
-            # between the reads, letting selection overwrite that mapping.
+            # Share a session to save pool checkouts, but keep separate SELECTs for tombstone and age rules.
+            # Release each read snapshot so SQLite/WAL does not hide concurrent sticky or seed writes.
             async with self._repo_factory() as repos:
                 owner_snapshot_pinned = False
                 if legacy_sticky_key is not None:
@@ -889,6 +890,7 @@ class LoadBalancer:
                     secondary_budget_threshold_pct=secondary_budget_threshold_pct,
                     routing_costs_by_account_id=routing_costs_by_account_id,
                     lease_kind=lease_kind,
+                    lease_protected_until=lease_protected_until,
                     estimated_lease_tokens=estimated_lease_tokens,
                     stream_reserve_slots=stream_reserve_slots,
                     traffic_class=traffic_class,
@@ -966,6 +968,7 @@ class LoadBalancer:
                     secondary_budget_threshold_pct=secondary_budget_threshold_pct,
                     routing_costs_by_account_id=routing_costs_by_account_id,
                     lease_kind=lease_kind,
+                    lease_protected_until=lease_protected_until,
                     estimated_lease_tokens=estimated_lease_tokens,
                     stream_reserve_slots=stream_reserve_slots,
                     traffic_class=traffic_class,

@@ -192,6 +192,7 @@ export const DashboardSettingsSchema = z
     upstreamConnectTimeoutSeconds: z.number().optional().default(8),
     proxyRequestBudgetSeconds: z.number().optional().default(600),
     compactRequestBudgetSeconds: z.number().optional().default(180),
+    compactRequestBudgetInheritedSeconds: z.number().optional(),
     transcriptionRequestBudgetSeconds: z.number().optional().default(120),
     streamIdleTimeoutSeconds: z.number().optional().default(7200),
     proxyDownstreamWebsocketIdleTimeoutSeconds: z.number().optional().default(120),

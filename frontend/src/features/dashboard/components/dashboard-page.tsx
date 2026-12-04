@@ -124,13 +124,13 @@ export function DashboardPage() {
     useState<OverviewTimeframe | null>(null);
   const projectionsQuery = useDashboardProjections(Boolean(dashboardQuery.data));
   const conversationsState = useConversations({
-    enabled: canReadConversations && dashboardView === "conversations",
+    enabled: !fullscreenAccounts && canReadConversations && dashboardView === "conversations",
   });
   const { conversationsQuery } = conversationsState;
   // Read-only sessions never see the API-key filter control, so they must not
   // query with one either (URL-carried `apiKeyId` is dropped).
   const { filters, emptyStateFiltersApplied, logsQuery, optionsQuery, updateFilters } = useRequestLogs({
-    enabled: dashboardView === "request-logs",
+    enabled: !fullscreenAccounts && dashboardView === "request-logs",
     allowApiKeyFilters: canReadApiKeys,
   });
   const { resumeMutation, limitWarmupMutation } = useAccountMutations();

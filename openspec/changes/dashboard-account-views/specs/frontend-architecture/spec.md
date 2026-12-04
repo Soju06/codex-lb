@@ -25,3 +25,9 @@ descending order.
 
 - **WHEN** the operator opens Accounts in full-screen view
 - **THEN** overflowing account rows can be scrolled inside the Accounts region
+
+#### Scenario: Full-screen Accounts suspends list polling
+
+- **WHEN** an operator opens full-screen Accounts with request logs or conversations selected
+- **THEN** the dashboard SHALL suspend queries for both hidden lists and their filters
+- **AND** exiting full screen SHALL resume the selected list subject to the operator's permissions

@@ -1452,6 +1452,7 @@ async def test_stream_rate_limit_on_last_attempt_returns_actual_error(async_clie
                     "error": {
                         "code": "rate_limit_exceeded",
                         "message": "slow down",
+                        "resets_at": 1_700_003_600,
                     },
                 },
             }
@@ -1469,6 +1470,48 @@ async def test_stream_rate_limit_on_last_attempt_returns_actual_error(async_clie
     last_event = events[-1] if events else {}
     error = last_event.get("response", {}).get("error", {})
     assert error.get("code") != "no_accounts", "Client received generic no_accounts instead of actual error"
+    assert error.get("resets_at") == 1_700_003_600
+
+
+@pytest.mark.asyncio
+async def test_stream_post_refresh_exhaustion_preserves_fractional_reset(async_client, monkeypatch):
+    await _import_account(async_client, "acc_fractional_reset", "fractional-reset@example.com")
+    refresh_forces: list[bool] = []
+    upstream_accounts: list[str | None] = []
+    resets_at = 1_700_003_600.5
+    message = "Selected model is at capacity. Please try a different model."
+
+    async def fake_ensure_fresh(self, account, *, force=False, **kwargs):
+        refresh_forces.append(force)
+        return account
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        upstream_accounts.append(account_id)
+        if len(upstream_accounts) == 1:
+            raise ProxyResponseError(401, openai_error("invalid_api_key", "expired"))
+        raise ProxyResponseError(
+            400, {"error": {"code": "invalid_request_error", "message": message, "resets_at": resets_at}}
+        )
+        yield ""  # pragma: no cover
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(proxy_module, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 1)
+    monkeypatch.setattr(proxy_module, "_MAX_TRANSIENT_SAME_ACCOUNT_RETRIES", 1)
+
+    payload = {"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as response:
+        assert response.status_code == 200
+        events = _extract_events([line async for line in response.aiter_lines() if line])
+
+    assert refresh_forces == [False, True]
+    assert upstream_accounts == ["acc_fractional_reset", "acc_fractional_reset"]
+    failed = [event for event in events if event["type"] == "response.failed"]
+    assert len(failed) == 1
+    error = failed[0]["response"]["error"]
+    assert error["code"] == "invalid_request_error"
+    assert error["message"] == message
+    assert error["resets_at"] == resets_at
 
 
 @pytest.mark.asyncio

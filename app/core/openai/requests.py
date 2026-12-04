@@ -525,11 +525,14 @@ def _normalize_tool_input_item(value: Mapping[str, JsonValue]) -> JsonValue:
         raise ValueError("tool input items must include 'tool_call_id'")
     output = value.get("output")
     output_value = output if output is not None else value.get("content")
-    return {
+    normalized: dict[str, JsonValue] = {
         "type": "function_call_output",
         "call_id": resolved_call_id,
         "output": _normalize_tool_output_value(output_value),
     }
+    if "id" in value:
+        normalized["id"] = value["id"]
+    return normalized
 
 
 def _normalize_tool_output_value(content: JsonValue) -> str:

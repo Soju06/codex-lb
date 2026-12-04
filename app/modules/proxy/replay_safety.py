@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import deque
 from collections.abc import Container, Mapping
 from dataclasses import dataclass
@@ -180,7 +182,7 @@ def project_responses_input_for_account_neutral_fresh_replay(
     projected_items: list[JsonValue] = []
     projected_stored_count = 0
     canonical_lite_developer_index: int | None = None
-    prefix_begins_with_lite_tool_bundle = stored_count >= 2 and _is_canonical_lite_tool_bundle(input_items[0])
+    raw_canonical_lite_developer_index = _canonical_lite_developer_index(input_items, stored_count=stored_count)
     for index, item in enumerate(input_items):
         projected_item = _project_account_neutral_replay_item(
             item,
@@ -192,12 +194,7 @@ def project_responses_input_for_account_neutral_fresh_replay(
             # successor. Anchoring on the original index keeps a projected-out
             # item between the bundle and a later developer message from
             # collapsing into the same slot.
-            if (
-                index == 1
-                and prefix_begins_with_lite_tool_bundle
-                and len(projected_items) == 2
-                and _is_inline_developer_message(item)
-            ):
+            if index == raw_canonical_lite_developer_index and len(projected_items) == 2:
                 canonical_lite_developer_index = 1
         if index + 1 == stored_count:
             projected_stored_count = len(projected_items)
@@ -207,6 +204,24 @@ def project_responses_input_for_account_neutral_fresh_replay(
         stored_prefix_count=projected_stored_count,
         canonical_lite_developer_index=canonical_lite_developer_index,
     )
+
+
+def _canonical_lite_developer_index(input_items: list[JsonValue], *, stored_count: int) -> int | None:
+    """Return the raw index of the canonical Responses-Lite developer message.
+
+    The canonical shape is an ``additional_tools`` bundle at index 0 whose
+    immediate successor is an inline developer message, both inside the stored
+    prefix. Raw-item readers must use this rather than a projected index,
+    because projection may drop items and shift positions.
+    """
+
+    if (
+        stored_count >= 2
+        and _is_canonical_lite_tool_bundle(input_items[0])
+        and _is_inline_developer_message(input_items[1])
+    ):
+        return 1
+    return None
 
 
 def _is_canonical_lite_tool_bundle(item: JsonValue) -> bool:
@@ -270,7 +285,7 @@ def responses_input_items_are_self_contained_fresh_replay(input_items: list[Json
         if not _input_item_has_only_known_fields(item, item_type):
             return False
         call_id_value = item.get("call_id")
-        call_id = call_id_value if isinstance(call_id_value, str) and call_id_value else None
+        call_id = cast(str, call_id_value) if _is_nonblank_string(call_id_value) else None
         if item_type in _TOOL_CALL_TYPES:
             if (
                 call_id is None
@@ -396,6 +411,52 @@ def responses_input_suffix_retains_prior_output(
     return retained_output_seen and fresh_followup_seen and not pending_suffix_calls
 
 
+def durable_tool_call_identity(item: Mapping[str, JsonValue]) -> str | None:
+    item_type = item.get("type")
+    if not isinstance(item_type, str) or item_type not in _TOOL_CALL_TYPES:
+        return None
+    if not _tool_call_is_self_contained(item_type, item):
+        return None
+    fields: dict[str, JsonValue] = {"type": item_type}
+    for key in ("name", "arguments", "input", "operation", "patch"):
+        if key in item:
+            fields[key] = item[key]
+    encoded = json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return f"v1:{item_type}:{hashlib.sha256(encoded.encode()).hexdigest()}"
+
+
+def _manifest_call_type(value: str) -> str:
+    parts = value.split(":")
+    return parts[1] if len(parts) == 3 and parts[0] == "v1" else value
+
+
+def _pending_prefix_matches_manifest(
+    prefix: list[JsonValue],
+    pending: Mapping[str, str],
+    manifest: Mapping[str, str],
+    *,
+    allow_legacy_types: bool = False,
+) -> bool:
+    if pending.keys() != manifest.keys():
+        return False
+    for item in prefix:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item_type := item.get("type"), str)
+            or item_type not in _TOOL_CALL_TYPES
+        ):
+            continue
+        call_id = item.get("call_id")
+        if not isinstance(call_id, str) or call_id not in pending:
+            continue
+        expected = manifest[call_id]
+        if allow_legacy_types and expected == pending[call_id]:
+            continue
+        if durable_tool_call_identity(item) != expected or not _caller_is_self_contained(item):
+            return False
+    return True
+
+
 def responses_input_suffix_matches_pending_tool_calls(
     input_items: list[JsonValue],
     *,
@@ -412,7 +473,15 @@ def responses_input_suffix_matches_pending_tool_calls(
         allow_historical_developer_interleave=True,
         canonical_lite_developer_index=canonical_lite_developer_index,
     )
-    if prefix_state is None or prefix_state[0] or prefix_state[1] & pending_tool_calls.keys():
+    if prefix_state is None:
+        return False
+    prefix_pending_calls, prefix_seen_call_ids = prefix_state
+    expected = {call_id: _manifest_call_type(value) for call_id, value in pending_tool_calls.items()}
+    prefix_pending = {call_id: call_type for call_type, call_id in prefix_pending_calls}
+    if prefix_pending:
+        if not _pending_prefix_matches_manifest(input_items[:stored_count], prefix_pending, pending_tool_calls):
+            return False
+    elif prefix_seen_call_ids & pending_tool_calls.keys():
         return False
     suffix = input_items[stored_count:]
     if (
@@ -429,19 +498,115 @@ def responses_input_suffix_matches_pending_tool_calls(
         for item in suffix
     ):
         return False
-    if not responses_input_items_are_self_contained_fresh_replay(suffix):
+    if not prefix_pending and not responses_input_items_are_self_contained_fresh_replay(suffix):
         return False
     suffix_calls: dict[str, str] = {}
+    suffix_output_order: list[tuple[str, str]] = []
     suffix_outputs: dict[str, str] = {}
     for item in cast(list[dict[str, JsonValue]], suffix):
         item_type = cast(str, item["type"])
-        call_id = cast(str, item["call_id"])
+        call_id = item.get("call_id")
+        if not _is_nonblank_string(call_id):
+            return False
+        call_id_str = cast(str, call_id)
         if item_type in _TOOL_CALL_TYPES:
-            suffix_calls[call_id] = item_type
+            if call_id_str in suffix_calls:
+                return False
+            suffix_calls[call_id_str] = item_type
         else:
-            suffix_outputs[call_id] = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE[item_type]
-    expected = dict(pending_tool_calls)
+            if call_id_str in suffix_outputs:
+                return False
+            if "id" in item or set(item) - _ACCOUNT_NEUTRAL_INPUT_ITEM_FIELDS[item_type]:
+                return False
+            if (
+                not _internal_chat_message_metadata_is_account_neutral(item.get(_INTERNAL_CHAT_MESSAGE_METADATA_FIELD))
+                or not _caller_is_self_contained(item)
+                or not _tool_output_is_self_contained(item_type, item)
+            ):
+                return False
+            output_call_type = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE[item_type]
+            suffix_outputs[call_id_str] = output_call_type
+            suffix_output_order.append((output_call_type, call_id_str))
+    if prefix_pending:
+        return not suffix_calls and suffix_output_order == list(prefix_pending_calls)
     return suffix_calls == expected and suffix_outputs == expected
+
+
+def responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+    input_items: list[JsonValue],
+    *,
+    stored_count: int,
+    pending_tool_calls: Mapping[str, str] | None,
+) -> bool:
+    """Return whether raw prefix-settling outputs carry response-owned IDs.
+
+    This runs on the raw client body before projection, so the canonical
+    Responses-Lite developer position is recomputed against the raw items. An
+    unparseable prefix or a conflicting recorded manifest fails closed. Pending calls count even
+    without a manifest. A recorded call can be supplied freshly in the suffix
+    only when the raw prefix has no pending calls.
+    """
+
+    if stored_count <= 0 or len(input_items) <= stored_count:
+        return False
+    prefix_state = _direct_tool_call_prefix_state(
+        input_items[:stored_count],
+        allow_historical_developer_interleave=True,
+        canonical_lite_developer_index=_canonical_lite_developer_index(input_items, stored_count=stored_count),
+    )
+    if prefix_state is None:
+        return True
+    prefix_pending_calls, _prefix_seen_call_ids = prefix_state
+    prefix_pending = {call_id: call_type for call_type, call_id in prefix_pending_calls}
+    if (
+        prefix_pending
+        and pending_tool_calls is not None
+        and not _pending_prefix_matches_manifest(
+            input_items[:stored_count], prefix_pending, pending_tool_calls, allow_legacy_types=True
+        )
+    ):
+        return True
+    if not prefix_pending and not pending_tool_calls:
+        return False
+    suffix = input_items[stored_count:]
+    if (
+        len(suffix) == 3
+        and isinstance(suffix[1], dict)
+        and _fresh_developer_message_is_transparent(suffix[1])
+        and _fresh_developer_interleave_is_bounded(suffix, index=1)
+    ):
+        suffix = [suffix[0], suffix[2]]
+    fresh_calls: set[tuple[str, str]] = set()
+    for item in suffix:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        call_type = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE.get(item_type if isinstance(item_type, str) else "")
+        call_id = item.get("call_id")
+        if (
+            isinstance(item_type, str)
+            and item_type in _TOOL_CALL_TYPES
+            and _is_nonblank_string(call_id)
+            and item.get("status") in (None, "completed")
+            and _caller_is_self_contained(item)
+            and _tool_call_is_self_contained(item_type, item)
+        ):
+            fresh_calls.add((item_type, cast(str, call_id)))
+        if (
+            call_type is not None
+            and _is_nonblank_string(call_id)
+            and (
+                prefix_pending.get(cast(str, call_id)) == call_type
+                or (
+                    pending_tool_calls is not None
+                    and _manifest_call_type(pending_tool_calls.get(cast(str, call_id), "")) == call_type
+                    and (prefix_pending or (call_type, cast(str, call_id)) not in fresh_calls)
+                )
+            )
+            and "id" in item
+        ):
+            return True
+    return False
 
 
 def _direct_tool_call_prefix_state(
@@ -490,10 +655,11 @@ def _direct_tool_call_prefix_state(
             if item.get("status") not in (None, "completed"):
                 return None
             call_id = item.get("call_id")
-            if not isinstance(call_id, str) or not call_id or call_id in seen_call_ids:
+            if not _is_nonblank_string(call_id) or call_id in seen_call_ids:
                 return None
-            seen_call_ids.add(call_id)
-            pending_calls.append((item_type, call_id))
+            call_id_str = cast(str, call_id)
+            seen_call_ids.add(call_id_str)
+            pending_calls.append((item_type, call_id_str))
             if len(pending_calls) > 1:
                 # A window that already spent its interleaved developer message must not
                 # become parallel afterwards, otherwise a batch is admitted by ordering the
@@ -507,7 +673,7 @@ def _direct_tool_call_prefix_state(
             if item.get("status") not in (None, "completed", "failed"):
                 return None
             call_id = item.get("call_id")
-            if not isinstance(call_id, str) or not pending_calls:
+            if not _is_nonblank_string(call_id) or not pending_calls:
                 return None
             if pending_calls[0] != (call_type, call_id):
                 return None
@@ -526,8 +692,8 @@ def _direct_tool_call_prefix_state(
         # surface their IDs for collision checks: a pending call that reuses
         # one of them cannot be proven fresh.
         fallthrough_call_id = item.get("call_id")
-        if isinstance(fallthrough_call_id, str) and fallthrough_call_id:
-            seen_call_ids.add(fallthrough_call_id)
+        if _is_nonblank_string(fallthrough_call_id):
+            seen_call_ids.add(cast(str, fallthrough_call_id))
     return pending_calls, seen_call_ids
 
 

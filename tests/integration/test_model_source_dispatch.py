@@ -296,14 +296,25 @@ async def test_limited_key_streams_live_and_settles_from_source_usage(async_clie
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prior_usage", "terminal_usage", "expected_output"),
+    [
+        (None, None, None),
+        ({"input_tokens": 8, "output_tokens": 0}, None, 0),
+        ({"input_tokens": 8, "output_tokens": 0}, {"input_tokens": 8, "output_tokens": 2**31}, None),
+    ],
+    ids=["missing", "absent-after-valid", "invalid-after-valid"],
+)
 async def test_limited_key_missing_usage_settles_at_the_estimate(
-    async_client, source_upstream, caplog: pytest.LogCaptureFixture
+    async_client, source_upstream, caplog: pytest.LogCaptureFixture, prior_usage, terminal_usage, expected_output
 ) -> None:
     await _enable_api_key_auth(async_client)
     state = _StubState()
-    base_url = await source_upstream(
-        _sse_handler(state, before_hold=[_created(), _ITEM_ADDED, _DELTA, _completed(None)])
-    )
+    frames = [_created(), _ITEM_ADDED, _DELTA]
+    if prior_usage is not None:
+        frames.append(_sse({"type": "response.in_progress", "response": {"usage": prior_usage}}))
+    frames.append(_completed(terminal_usage))
+    base_url = await source_upstream(_sse_handler(state, before_hold=frames))
     model = "dispatch-missing-usage"
     source_id = await _create_model_source(
         async_client, name=model, model=model, base_url=base_url, supports_responses=True
@@ -321,11 +332,16 @@ async def test_limited_key_missing_usage_settles_at_the_estimate(
     reservations = await _reservations(key_id)
     assert [reservation.status for reservation in reservations] == ["finalized"]
     assert reservations[0].input_tokens is not None and reservations[0].input_tokens > 0
-    assert reservations[0].output_tokens == 2_048
-    assert any("source_usage_missing_settled_at_estimate" in record.getMessage() for record in caplog.records)
+    estimated = expected_output is None
+    assert reservations[0].output_tokens == (2_048 if estimated else expected_output)
+    logged_estimate = any(
+        "source_usage_missing_settled_at_estimate" in record.getMessage() for record in caplog.records
+    )
+    assert logged_estimate == estimated
     rows = await _source_rows(source_id)
     assert [row.status for row in rows] == ["success"]
-    assert rows[0].input_tokens is None and rows[0].output_tokens is None
+    assert rows[0].input_tokens == (None if estimated else 8)
+    assert rows[0].output_tokens == expected_output
 
 
 @pytest.mark.asyncio

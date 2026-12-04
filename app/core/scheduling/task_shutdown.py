@@ -41,6 +41,15 @@ def _describe(task: asyncio.Task[Any]) -> str:
     return getattr(coro, "__qualname__", None) or task.get_name()
 
 
+def _finished(task: asyncio.Task[Any]) -> bool:
+    """Observe a finished task, propagating any error from its database work."""
+    if not task.done():
+        return False
+    if not task.cancelled():
+        task.result()
+    return True
+
+
 async def stop_task_after_grace(task: asyncio.Task[Any], *, await_cancellation: bool = False) -> None:
     """Let a task finish its current unit of work, cancelling it only as a fallback.
 
@@ -60,9 +69,7 @@ async def stop_task_after_grace(task: asyncio.Task[Any], *, await_cancellation: 
     # One loop turn first: a loop idling on its stop event exits here, so it is
     # neither warned about nor cancelled even when no drain time is left.
     await asyncio.sleep(0)
-    if task.done():
-        if not task.cancelled():
-            task.result()
+    if _finished(task):
         return
     # wait_on_shared_future never cancels ``task`` itself and absorbs a
     # level-cancelled caller's repeated cancels (see scripts/check_cancellation_safety.py).
@@ -71,7 +78,9 @@ async def stop_task_after_grace(task: asyncio.Task[Any], *, await_cancellation: 
         await wait_on_shared_future(task, timeout=grace)
         return
     except TimeoutError:
-        pass
+        # The shared wait also forwards a TimeoutError raised by the task.
+        if _finished(task):
+            return
     except asyncio.CancelledError:
         if task.cancelled():
             return
@@ -91,6 +100,8 @@ async def stop_task_after_grace(task: asyncio.Task[Any], *, await_cancellation: 
         # cache poller stops only after the model scheduler has finished).
         await wait_on_shared_future(task, timeout=DATABASE_TASK_STOP_GRACE_SECONDS)
     except TimeoutError:
+        if _finished(task):
+            return
         # The task is deferring cancellation (e.g. inside shielded DB cleanup).
         # Do not block shutdown on it, but keep it visible: while it runs, the
         # shutdown must not be recorded as clean (see undrained_tasks()).

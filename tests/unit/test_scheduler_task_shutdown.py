@@ -212,3 +212,30 @@ async def test_promptly_cancelled_task_is_finished_when_stop_returns_with_no_dra
 
     assert task.done()
     assert cleaned_up.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_cleanup", [False, True])
+async def test_database_timeout_propagates_from_stopping_task(
+    during_cleanup: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(task_shutdown, "DATABASE_TASK_STOP_GRACE_SECONDS", 0.05)
+    finish = asyncio.Event()
+    failure = TimeoutError("database operation timed out")
+
+    async def database_work() -> None:
+        try:
+            await finish.wait()
+        except asyncio.CancelledError:
+            if not during_cleanup:
+                raise
+        raise failure
+
+    task = asyncio.create_task(database_work())
+    if not during_cleanup:
+        asyncio.get_running_loop().call_soon(finish.set)
+    with pytest.raises(TimeoutError) as caught:
+        await task_shutdown.stop_task_after_grace(task)
+    assert caught.value is failure
+    assert not any("leaving it tracked" in record.getMessage() for record in caplog.records)
+    assert sum("still busy" in record.getMessage() for record in caplog.records) == int(during_cleanup)

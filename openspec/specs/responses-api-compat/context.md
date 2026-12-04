@@ -219,6 +219,29 @@ retry once with full local history. If the original request already contained a
 self-contained full resend, codex-lb instead reconnects and replays that body
 without the rejected anchor.
 
+## Direct external compact forwarding
+
+Explicit compact requests use the configured Responses source when native
+continuity or an uploaded file does not pin the request to subscription accounts.
+For example, `/v1/responses/compact` for an external model can succeed with no
+subscription accounts when the source implements `/responses/compact`.
+
+The source receives conversation history, opaque compaction state, and tool
+definitions that survive the regular Responses capability filter. For example,
+`supports_search_tool: true` allows the current web-search tool definition.
+A completed web-search call in history remains available for compaction
+regardless of that flag. Admission uses the filtered outgoing payload. The
+existing source dispatcher owns concurrency, disconnect handling, settlement
+and redaction. Native compact ownership and serialization stay in the native
+service.
+
+Responses capability does not guarantee provider compact support. An unsupported
+endpoint returns its source error without fallback. This feature covers explicit
+compact endpoints; terminal-trigger and overflow-pinned compaction retain their
+existing behavior. It supplies no provider history store or tool translator.
+See issue [#2318](https://github.com/Soju06/codex-lb/issues/2318) and the requirements
+in [spec.md](spec.md).
+
 ## Previous-response replay owner fencing
 
 Removing a stale continuation anchor does not make every retained body

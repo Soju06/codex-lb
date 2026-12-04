@@ -66,6 +66,27 @@ Each signal needs at least eight samples on at least three accounts (per model, 
 
 Limit warm-up sends **one small real request** (using the configured warm-up model and prompt) to an opted-in account when one of its quota windows is confirmed to have newly reset, verifying that the account responds. It consumes a small amount of quota. The optional staggered idle mode additionally pre-starts the 5h window of idle opted-in accounts before traffic arrives; the configured cooldown applies to these staggered idle probes, while ordinary reset-confirmed probes fire once per confirmed reset. Accounts opt in individually (`Enable warm-up` in account actions); the last attempt's result, model, and time are shown on the account list entry.
 
+## Direct model-source compaction
+
+For an external model served by an enabled Responses source, set the model's
+`rawMetadataJson` in the model-source management API to include
+`{"supports_compaction": true}` after confirming the provider implements
+`/responses/compact` for that model. Existing metadata keys can stay in the
+same JSON object.
+
+Explicit requests to `/v1/responses/compact` and
+`/backend-api/codex/responses/compact` forward to that source's compact
+endpoint using its configured credential. Native continuation and uploaded-file
+ownership still take precedence. A selected Responses source without the
+capability returns HTTP 400 `compaction_unsupported` before admission. If an
+opted-in source responds with HTTP 404 or 405, the client receives the same
+refusal and the request log records the provider's status. Other provider errors
+retain their status and applicable retry headers. The proxy does not retry on a
+subscription account. The source receives conversation history and the tool definitions
+allowed by the same model capabilities as regular Responses. Terminal
+`compaction_trigger` behavior is unchanged. Owning spec:
+[responses-api-compat](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/responses-api-compat).
+
 ---
 
 *Specs: [account-routing](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/account-routing) · [frontend-architecture](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/frontend-architecture) · [usage-refresh-policy](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/usage-refresh-policy)*

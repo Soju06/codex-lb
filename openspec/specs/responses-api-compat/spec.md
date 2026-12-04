@@ -8210,6 +8210,28 @@ downstream websocket ingress requirement.
 - **THEN** the server still negotiates `permessage-deflate` on the client-facing socket
 - **AND** the downstream ingress budget continues to apply to the decompressed message size
 
+### Requirement: Compact owner-miss selection preserves the scoped continuity candidate
+
+On a previous-response owner lookup miss, compact MUST establish uniqueness within the API key's account scope before model and availability filtering. If exactly one continuity candidate exists, compact MUST require that account. If zero or multiple candidates exist, compact MUST settle any API-key reservation it owns before reporting `previous_response_owner_unavailable`, without selecting an account or dispatching upstream.
+
+#### Scenario: Routing eligibility hides a possible owner
+
+- **GIVEN** two scoped continuity candidates and only one routable account
+- **WHEN** direct compact cannot resolve the previous response owner
+- **THEN** it returns HTTP 502 with error code `previous_response_owner_unavailable`
+
+#### Scenario: No possible owner on the forwarded bridge
+
+- **GIVEN** a forwarded terminal compact request with an API-key reservation and no continuity candidates
+- **WHEN** compact cannot resolve the previous response owner
+- **THEN** it releases the reservation before returning HTTP 200 with a terminal `response.failed` event whose error code is `previous_response_owner_unavailable`
+
+#### Scenario: One possible owner
+
+- **GIVEN** exactly one scoped continuity candidate
+- **WHEN** compact selects an account after the owner lookup misses
+- **THEN** it passes that candidate as the required account for the anchored request
+
 ### Requirement: Compact requests recover from quota-caused previous-response owner loss
 
 When a compact request is pinned to a previous-response owner account, that pin is the only
@@ -10955,19 +10977,3 @@ Background HTTP bridge transcript persistence MUST continue processing eligible 
 - **GIVEN** background persistence is waiting for a writer with more events queued
 - **WHEN** the batcher closes
 - **THEN** it cancels and awaits the flusher without starting another batch
-
-### Requirement: Compact owner-miss selection preserves the scoped continuity candidate
-
-On a previous-response owner lookup miss, compact MUST establish uniqueness from continuity candidates within the API key account scope before model and availability filtering. If exactly one candidate exists, selection for the anchored request MUST require that account.
-
-#### Scenario: Routing eligibility hides a possible owner
-
-- **GIVEN** two scoped continuity candidates and only one eligible account
-- **WHEN** compact cannot resolve the previous response owner
-- **THEN** it returns the existing owner-unavailable error before account selection
-
-#### Scenario: One possible owner
-
-- **GIVEN** exactly one scoped continuity candidate
-- **WHEN** compact selects an account after the owner lookup misses
-- **THEN** it passes that candidate as the required account for the anchored request

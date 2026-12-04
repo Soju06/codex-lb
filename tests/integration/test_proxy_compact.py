@@ -1838,6 +1838,86 @@ async def test_proxy_compact_forwarded_bridge_preflight_budget_exhausted_settles
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("candidate_count", [0, 2])
+async def test_forwarded_compact_owner_miss_releases_reservation(async_client, monkeypatch, candidate_count):
+    from app.core.config.settings import get_settings
+    from app.core.openai.requests import ResponsesRequest
+    from app.db.models import ApiKeyUsageReservation
+    from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
+    from app.modules.proxy.http_bridge_forwarding import HTTPBridgeForwardContext, build_owner_forward_headers
+
+    account_ids = []
+    for index in range(candidate_count):
+        account_ids.append(
+            await _import_account(
+                async_client, email=f"compact-miss-{index}@example.com", raw_account_id=f"acc_compact_miss_{index}"
+            )
+        )
+    if account_ids:
+        await _mark_account_status(account_ids[-1], AccountStatus.PAUSED)
+
+    settings = await async_client.put("/api/settings", json={"apiKeyAuthEnabled": True})
+    assert settings.status_code == 200, settings.text
+    key_data = {
+        "name": "forwarded-compact-miss",
+        "limits": [{"limitType": "total_tokens", "limitWindow": "weekly", "maxValue": 1_000_000}],
+    }
+    if account_ids:
+        key_data["assignedAccountIds"] = account_ids
+    key = await async_client.post("/api/api-keys/", json=key_data)
+    assert key.status_code == 200, key.text
+    assert key.json()["assignedAccountIds"] == account_ids
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.1",
+            "instructions": "compact",
+            "input": [{"role": "user", "content": "hello"}, {"type": "compaction_trigger"}],
+            "previous_response_id": "resp_unknown_compact_owner",
+            "stream": True,
+        }
+    )
+    async with SessionLocal() as session:
+        reservation = await ApiKeysService(ApiKeysRepository(session)).enforce_limits_for_request(
+            key.json()["id"],
+            request_model=payload.model,
+            request_service_tier=None,
+            request_usage_budget=estimate_api_key_request_usage(payload),
+        )
+        assert reservation is not None
+        row = await session.get(ApiKeyUsageReservation, reservation.reservation_id)
+        assert row is not None and row.status == "reserved"
+
+    context = HTTPBridgeForwardContext(
+        origin_instance="origin-instance",
+        target_instance=get_settings().http_responses_session_bridge_instance_id,
+        codex_session_affinity=True,
+        downstream_turn_state=None,
+        reservation=reservation,
+    )
+    headers = build_owner_forward_headers(
+        headers={"authorization": f"Bearer {key.json()['key']}"}, payload=payload, context=context
+    )
+    upstream = AsyncMock(side_effect=AssertionError("owner lookup miss must not dispatch compact"))
+    monkeypatch.setattr(proxy_module, "core_compact_responses", upstream)
+    response = await async_client.post(
+        "/internal/bridge/responses", json=payload.model_dump_for_forwarding(), headers=headers
+    )
+    upstream.assert_not_awaited()
+    async with SessionLocal() as session:
+        row = await session.get(ApiKeyUsageReservation, reservation.reservation_id)
+        assert row is not None and row.status == "released"
+        limits = await ApiKeysRepository(session).get_limits_by_key(key.json()["id"])
+        assert limits[0].current_value == 0
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/event-stream")
+    events = [
+        json.loads(line.removeprefix("data: ")) for line in response.text.splitlines() if line.startswith("data: {")
+    ]
+    assert [event["type"] for event in events] == ["response.failed"]
+    assert events[0]["response"]["error"]["code"] == "previous_response_owner_unavailable"
+
+
+@pytest.mark.asyncio
 async def test_proxy_compact_retryable_transport_failure_retries_same_contract_only(async_client, monkeypatch):
     email = "compact-safe-retry@example.com"
     raw_account_id = "acc_compact_safe_retry"

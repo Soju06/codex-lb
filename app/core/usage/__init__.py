@@ -15,7 +15,7 @@ from app.core.usage.types import (
     UsageWindowSnapshot,
     UsageWindowSummary,
 )
-from app.db.models import Account
+from app.db.models import Account, AdditionalUsageHistory, UsageHistory
 
 PLAN_CAPACITY_CREDITS_PRIMARY = {
     "free": 0.0,
@@ -193,6 +193,23 @@ def capacity_for_plan(plan_type: str | None, window: str) -> float | None:
     if window_key == "monthly":
         return PLAN_CAPACITY_CREDITS_MONTHLY.get(normalized)
     return None
+
+
+def current_usage_with_long_window[Entry: UsageHistory | AdditionalUsageHistory](
+    entry: Entry | None, long_window: UsageHistory | AdditionalUsageHistory | None
+) -> Entry | None:
+    """Ignore an older slot after a monthly-only snapshot replaces it."""
+    if (
+        entry is not None
+        and long_window is not None
+        and long_window.window == "monthly"
+        and long_window.used_percent is not None
+        and long_window.recorded_at is not None
+        and entry.recorded_at is not None
+        and (long_window.recorded_at - entry.recorded_at).total_seconds() > SIBLING_FETCH_MARGIN_SECONDS
+    ):
+        return None
+    return entry
 
 
 def default_window_minutes(window: str) -> int | None:

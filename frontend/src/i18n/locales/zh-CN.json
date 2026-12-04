@@ -1400,6 +1400,8 @@
   "settings.routing.httpDownstream.policies.pinned": "旧版固定",
   "settings.routing.strategy.label": "路由策略",
   "settings.routing.strategy.description": "选择请求如何在多个账户之间分发。",
+  "settings.routing.strategy.weeklyFirst": "优先使用每周订阅额度",
+  "settings.routing.strategy.guide.weeklyFirst": "优先选择每周额度剩余百分比最高的账户。额度相同时轮换，所有符合条件的账户均耗尽订阅额度后才使用已购点数。",
   "settings.routing.strategy.capacityWeighted": "按容量加权",
   "settings.routing.strategy.relativeAvailability": "按相对可用性",
   "settings.routing.strategy.fillFirst": "优先填满",

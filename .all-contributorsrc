@@ -1707,6 +1707,17 @@
         "code",
         "test"
       ]
+    },
+    {
+      "login": "xa-btc",
+      "name": "xa-btc",
+      "avatar_url": "https://avatars.githubusercontent.com/u/359229975?v=4",
+      "profile": "https://github.com/xa-btc",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
     }
   ],
   "contributorsPerLine": 7,

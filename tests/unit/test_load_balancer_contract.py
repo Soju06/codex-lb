@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Collection
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -14,6 +14,7 @@ import app.modules.proxy.load_balancer as load_balancer_module
 from app.db.models import Account, AccountStatus, StickySession, StickySessionKind, UsageHistory
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
+from app.modules.proxy._load_balancer.quota_selection import weekly_quota
 from app.modules.proxy.account_cache import AccountSelectionCache
 from app.modules.proxy.load_balancer import AccountConcurrencyCaps, AccountSelection, LoadBalancer
 from app.modules.proxy.repo_bundle import ProxyRepositories
@@ -981,3 +982,40 @@ async def test_non_sticky_cache_generation_change_reselects_and_releases_once(
 
     await balancer.release_account_lease(selection.lease)
     assert await balancer.account_pressure_snapshot(account.id) == (0, 0, 0.0)
+
+
+@pytest.mark.parametrize(("plan", "full"), [("free", False), ("pro", True)])
+def test_weekly_quota_respects_short_window_capacity(plan: str, full: bool) -> None:
+    account = Account(id="acct", plan_type=plan, status=AccountStatus.ACTIVE)
+    recorded_at = datetime.fromtimestamp(1_000, UTC)
+    primary = UsageHistory(
+        recorded_at=recorded_at, account_id="acct", window="primary", window_minutes=300, used_percent=100
+    )
+    weekly = UsageHistory(
+        recorded_at=recorded_at, account_id="acct", window="secondary", window_minutes=10080, used_percent=20
+    )
+
+    quota = weekly_quota(account, primary, weekly, now_epoch=1_000)
+
+    assert quota.used == 20
+    assert quota.short_window_full is full
+
+
+@pytest.mark.parametrize("slot", ["primary", "secondary"])
+@pytest.mark.parametrize(("monthly_delay", "expected_weekly"), [(-30, 100), (5, 100), (6, None)])
+def test_weekly_evidence_survives_only_until_a_later_monthly_snapshot(slot, monthly_delay, expected_weekly):
+    account = Account(id="team", plan_type="team", status=AccountStatus.ACTIVE)
+    recorded_at = datetime.fromtimestamp(1_000, UTC)
+    weekly = UsageHistory(
+        recorded_at=recorded_at, account_id="team", window=slot, window_minutes=10080, used_percent=100
+    )
+    monthly = UsageHistory(
+        recorded_at=recorded_at + timedelta(seconds=monthly_delay),
+        account_id="team",
+        window="monthly",
+        window_minutes=43200,
+        used_percent=10,
+    )
+    primary, secondary = (weekly, None) if slot == "primary" else (None, weekly)
+    quota = weekly_quota(account, primary, secondary, monthly=monthly, now_epoch=1_030)
+    assert quota.used == expected_weekly

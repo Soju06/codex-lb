@@ -1657,6 +1657,8 @@
   "settings.routing.stickyThresholds.secondaryDescription": "Account의 secondary window(weekly, monthly 전용 plan에서는 monthly) 사용량이 이 percent를 넘으면 sticky session을 다른 Account로 옮깁니다.",
   "settings.routing.stickyThresholds.secondaryLabel": "Sticky secondary threshold",
   "settings.routing.stickyThresholds.usedRemainingHint": "{{used}}% 사용 · quota 기준 남은 {{remaining}}%",
+  "settings.routing.strategy.weeklyFirst": "주간 구독 우선",
+  "settings.routing.strategy.guide.weeklyFirst": "주간 할당량의 잔여 비율이 가장 높은 계정을 사용합니다. 동률이면 순환하고 모든 적격 계정의 구독 할당량이 소진된 후 구매 크레딧을 사용합니다.",
   "settings.routing.strategy.capacityWeighted": "Capacity weighted",
   "settings.routing.strategy.description": "요청이 Accounts 사이에 분배되는 방식을 선택합니다.",
   "settings.routing.strategy.fillFirst": "Fill first",

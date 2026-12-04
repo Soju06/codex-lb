@@ -37435,10 +37435,14 @@ async def test_direct_websocket_drops_retired_socket_turn_state_before_bare_sess
 
 
 @pytest.mark.asyncio
-async def test_direct_websocket_preserves_client_turn_state_when_switching_to_resolved_owner(
+@pytest.mark.parametrize("weekly_movable", [False, True])
+async def test_direct_websocket_reselects_for_owner_change_or_weekly_first(
     monkeypatch: pytest.MonkeyPatch,
+    weekly_movable: bool,
 ) -> None:
     settings = _make_proxy_settings()
+    if weekly_movable:
+        settings.routing_strategy = "weekly_first"
     settings.stream_idle_timeout_seconds = 300.0
     settings.proxy_downstream_websocket_idle_timeout_seconds = 120.0
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
@@ -37546,7 +37550,7 @@ async def test_direct_websocket_preserves_client_turn_state_when_switching_to_re
         nonlocal prepared_count
         prepared_count += 1
         request_text = json.dumps(payload, separators=(",", ":"))
-        if prepared_count == 1:
+        if prepared_count == 1 or weekly_movable:
             affinity = proxy_service._AffinityPolicy(
                 key="initial-session",
                 kind=proxy_service.StickySessionKind.CODEX_SESSION,
@@ -37606,25 +37610,29 @@ async def test_direct_websocket_preserves_client_turn_state_when_switching_to_re
 
     await service.proxy_responses_websocket(
         cast(WebSocket, downstream),
-        {"x-codex-turn-state": client_turn_state},
+        {} if weekly_movable else {"x-codex-turn-state": client_turn_state},
         codex_session_affinity=True,
         openai_cache_affinity=False,
         api_key=None,
     )
 
     assert connect_accounts == [first_account.id, resolved_owner.id]
-    assert connect_headers[1]["x-codex-turn-state"] == client_turn_state
+    assert connect_headers[1].get("x-codex-turn-state") == (None if weekly_movable else client_turn_state)
     assert first_upstream.close_seen.is_set()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("selection_failure", [None, RuntimeError, asyncio.CancelledError])
 async def test_reused_direct_websocket_revalidates_conversation_ownership(
     monkeypatch: pytest.MonkeyPatch,
+    selection_failure: type[BaseException] | None,
 ) -> None:
     settings = _make_proxy_settings()
     settings.stream_idle_timeout_seconds = 300.0
     settings.proxy_downstream_websocket_idle_timeout_seconds = 120.0
-    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    settings.routing_strategy = "weekly_first"
+    logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(logs))
     socket_account = _make_account("acc-ws-existing-socket")
 
     def upstream_text(payload: dict[str, object]) -> SimpleNamespace:
@@ -37728,7 +37736,7 @@ async def test_reused_direct_websocket_revalidates_conversation_ownership(
     )
     downstream = _ConversationDownstream(first_request, conversation_request)
 
-    await service.proxy_responses_websocket(
+    run = service.proxy_responses_websocket(
         cast(WebSocket, downstream),
         {},
         codex_session_affinity=False,
@@ -37736,6 +37744,20 @@ async def test_reused_direct_websocket_revalidates_conversation_ownership(
         api_key=None,
     )
 
+    if selection_failure is not None:
+        ownership_check.side_effect = selection_failure()
+        release = AsyncMock(wraps=service._release_websocket_request_state_reservation)
+        monkeypatch.setattr(service, "_release_websocket_request_state_reservation", release)
+        with pytest.raises(selection_failure):
+            await run
+        ownership_check.assert_awaited_once()
+        releases = [
+            call.args[0] for call in release.await_args_list if call.args[0].affinity_policy.require_unambiguous_account
+        ]
+        assert len(releases) == 1
+        return
+
+    await run
     connect.assert_awaited_once()
     ownership_check.assert_awaited_once()
     assert ownership_check.await_args is not None
@@ -37743,6 +37765,11 @@ async def test_reused_direct_websocket_revalidates_conversation_ownership(
     assert affinity.require_unambiguous_account is True
     assert ownership_check.await_args.kwargs["preferred_account_id"] == socket_account.id
     assert len(upstream.sent_text) == 1
+    rejected = [row for row in logs.calls if row["error_code"] == "conversation_owner_unavailable"]
+    assert len(rejected) == 1
+    assert rejected[0]["account_id"] == socket_account.id
+    assert rejected[0]["status"] == "error"
+    assert rejected[0]["error_message"] == "Conversation owner account is ambiguous"
 
 
 @pytest.mark.asyncio

@@ -76,6 +76,8 @@ AccountCapRejectionCallback = Callable[[AccountLeaseKind | None], None]
 
 
 class SelectionInputsProtocol(Protocol):
+    def weekly_used(self, account_id: str) -> float | None: ...
+
     @property
     def accounts(self) -> list[Account]: ...
 
@@ -178,6 +180,8 @@ def prepare_selection_states(
         ),
         model=model,
     )
+    for state in states:
+        state.weekly_subscription_used = selection_inputs.weekly_used(state.account_id)
     if required_account_id is None:
         return states, account_map
     return (
@@ -397,6 +401,7 @@ class StickySelectionOutcome(Generic[SelectionInputsT]):
     error_code: str | None
     resets_at: int | None = None
     disposition: StickySelectionDisposition = "shared_result"
+    hard_affinity_bound: bool = False
     # Set only alongside ``hard_affinity_saturated`` when the resolved hard
     # owner is one of the caller's own ``exclude_account_ids``
     # (``_hard_affinity_owner_excluded_by_caller``).
@@ -1413,6 +1418,7 @@ async def run_sticky_selection_path(
         error_message=error_message,
         error_code=selection_error_code,
         resets_at=selection_resets_at,
+        hard_affinity_bound=hard_sticky,
         hard_affinity_owner_excluded=_hard_affinity_owner_excluded_by_caller(
             error_code=selection_error_code,
             owner_account_id=sticky_existing_account_id,
@@ -1561,7 +1567,7 @@ async def _select_with_stickiness(
             usage_exhaustion_states=usage_exhaustion_state_list,
         )
 
-    if not existing and initial_preferred_account_id is not None:
+    if routing_strategy != "weekly_first" and not existing and initial_preferred_account_id is not None:
         initial_preferred = next(
             (state for state in states if state.account_id == initial_preferred_account_id),
             None,
@@ -1606,7 +1612,7 @@ async def _select_with_stickiness(
                     persist_account_id=initial_preferred.account_id,
                 )
 
-    if existing:
+    if routing_strategy != "weekly_first" and existing:
         pinned = next((state for state in states if state.account_id == existing), None)
         if pinned is not None:
             # Retaining the pinned owner persists only to advance
@@ -2142,7 +2148,7 @@ def _probing_result_requires_recovery_reservation(
     traffic_class: TrafficClass,
     now: float,
 ) -> bool:
-    if routing_strategy in ("sequential_drain", "reset_drain", "single_account"):
+    if routing_strategy in ("sequential_drain", "reset_drain", "single_account", "weekly_first"):
         return False
     if result_account is None or result_account.health_tier != HEALTH_TIER_PROBING:
         return False
@@ -2276,6 +2282,16 @@ def _select_account_preferring_budget_safe(
     selection_seed: str | None = None,
 ) -> SelectionResult:
     state_list = list(states)
+    if routing_strategy == "weekly_first":
+        return select_account(
+            state_list,
+            routing_strategy=routing_strategy,
+            traffic_class=traffic_class,
+            ignore_standard_quota=ignore_standard_quota,
+            allow_backoff_fallback=allow_backoff_fallback,
+            allow_usage_exhaustion_error=allow_usage_exhaustion_error,
+            usage_exhaustion_states=usage_exhaustion_states,
+        )
     if selection_seed is None and routing_strategy not in ("sequential_drain", "reset_drain", "single_account"):
         # This pass must precede budget-safe and routing-policy shortcuts below;
         # otherwise a healthy preferred account can starve PROBING indefinitely.

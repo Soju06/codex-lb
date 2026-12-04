@@ -1400,6 +1400,8 @@
   "settings.routing.httpDownstream.policies.pinned": "Legacy pinned",
   "settings.routing.strategy.label": "Routing strategy",
   "settings.routing.strategy.description": "Choose how requests are distributed across accounts.",
+  "settings.routing.strategy.weeklyFirst": "Weekly subscription first",
+  "settings.routing.strategy.guide.weeklyFirst": "Use the account with the highest percentage of weekly quota remaining. Rotate ties and use purchased credits only after subscription quota runs out across the eligible pool.",
   "settings.routing.strategy.capacityWeighted": "Capacity weighted",
   "settings.routing.strategy.relativeAvailability": "Relative availability",
   "settings.routing.strategy.fillFirst": "Fill first",

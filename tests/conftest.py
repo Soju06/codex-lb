@@ -276,7 +276,7 @@ def _disable_request_path_usage_refresh(request, monkeypatch):
         return False
 
     monkeypatch.setattr(UsageUpdater, "refresh_accounts", _noop_refresh_accounts)
-    monkeypatch.setattr(UsageUpdater, "request_refresh", staticmethod(lambda account_id: None))
+    monkeypatch.setattr(UsageUpdater, "request_refresh", staticmethod(lambda account_id, *, join_inflight=False: None))
 
 
 @pytest.fixture(autouse=True)

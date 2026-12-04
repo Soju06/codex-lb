@@ -28,18 +28,17 @@ from app.core.balancer import (
 from app.core.balancer.logic import DRAIN_PRIMARY_THRESHOLD_PCT, PROBE_QUIET_SECONDS
 from app.core.usage.quota import apply_usage_quota
 from app.db.models import Account, AccountStatus, UsageHistory
+from app.modules.proxy._load_balancer.quota_selection import extract_credit_status, usage_entry_is_recent_enough
 from app.modules.proxy._load_balancer.tunables import RoutingTunables
 from app.modules.proxy.load_balancer import (
     RuntimeState,
     _additional_quota_applies_to_plan,
     _AdditionalLimitFilterResult,
     _build_states,
-    _extract_credit_status,
     _select_account_preferring_budget_safe,
     _select_long_window_entry,
     _state_above_sticky_budget_threshold,
     _state_from_account,
-    _usage_entry_is_recent_enough,
     background_recovery_state_from_account,
 )
 from tests.simulation.virtual_time import VirtualClock
@@ -1704,8 +1703,8 @@ def test_usage_recency_uses_injected_evaluation_time() -> None:
     recent = datetime.fromtimestamp(clock.time() - 179.0, tz=timezone.utc)
     stale = datetime.fromtimestamp(clock.time() - 181.0, tz=timezone.utc)
 
-    assert _usage_entry_is_recent_enough(recent, now=clock.time())
-    assert not _usage_entry_is_recent_enough(stale, now=clock.time())
+    assert usage_entry_is_recent_enough(recent, now=clock.time())
+    assert not usage_entry_is_recent_enough(stale, now=clock.time())
 
 
 def test_apply_usage_quota_secondary_exhausted_without_credits_sets_quota_exceeded():
@@ -3407,7 +3406,7 @@ def test_state_from_account_uses_freshest_credit_snapshot(monkeypatch):
     )
 
     assert state.status == AccountStatus.QUOTA_EXCEEDED
-    assert _extract_credit_status(stale_primary_with_credits, fresh_secondary_without_credits) == (
+    assert extract_credit_status(stale_primary_with_credits, fresh_secondary_without_credits) == (
         False,
         False,
         0.0,

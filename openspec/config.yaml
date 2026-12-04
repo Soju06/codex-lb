@@ -21,10 +21,6 @@ schema: spec-driven
 
 context: |
   Process: This repo uses the OpenSpec workflow. Always read AGENTS.md.
-  OpenSpec docs: spec.md is requirements-only. Put narrative context in openspec/specs/<capability>/context.md (purpose, rationale, examples, ops notes).
+  OpenSpec docs: Keep normative requirements in spec.md. Put rationale, constraints, failure modes, and at least one example in openspec/specs/<capability>/context.md and link to spec.md.
+  Follow .agents/skills/openspec-context-docs/SKILL.md when writing capability context.
   User docs: docs/ is a rendered mkdocs site for users; it links back to openspec capabilities and never becomes a second source of truth.
-
-rules:
-  context_docs:
-    - Context docs are free-form but should include purpose/scope, decisions, constraints, failure modes, and at least one example.
-    - Do not duplicate normative requirements; link to spec.md.

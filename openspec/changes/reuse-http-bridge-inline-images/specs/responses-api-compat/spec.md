@@ -1,14 +1,29 @@
-## MODIFIED Requirements
+## REMOVED Requirements
+
+### Requirement: Responses input images bypass the HTTP bridge
+
+**Reason**: The proposed eligibility rule replaces the blanket bypass and retains exclusions for unsafe image shapes.
+**Migration**: Apply the “Responses input image bridge eligibility” requirement for Responses routing. Compact routing stays unchanged.
+
+## ADDED Requirements
 
 ### Requirement: Responses input image bridge eligibility
 
-For `/v1/responses` and `/backend-api/codex/responses`, including equivalent trailing-slash routes and collected or streamed responses, an otherwise bridge-eligible request containing inline `data:` input images within the WebSocket payload budget MUST use the ordinary reusable HTTP responses bridge. Images in retained history, top-level input items, nested message content or tool output content MUST NOT alone disable bridge eligibility or change affinity. The service MUST preserve their image content on the upstream wire. Existing route eligibility MUST remain unchanged: backend `/backend-api/codex/responses` requests with `stream: false` retain their non-bridge collection path, even when image-free.
+On the public and backend Responses routes, otherwise eligible requests with inline `data:` images within the WebSocket budget MUST retain their normal bridge affinity and send the original image content. The bridge MUST settle or retire failed and cancelled image turns so later requests can complete safely.
 
-Unsupported uploaded-image references MUST still be rejected before bridge dispatch. External HTTP(S) image URLs at any input nesting depth and over-budget image requests MUST retain their non-bridge HTTP routing. Image-generation tools, explicit HTTP controls, disabled bridge, outage fallback and gateway-safe-mode constraints MUST retain their existing behavior. These request-scoped exclusions MUST NOT disable later eligible bridge requests. Compact requests MUST retain their existing transport and validation behavior.
+#### Scenario: Route variants retain their collection and streaming policy
 
-An upstream terminal image error received before `response.created` MUST settle the owning request without waiting for an acknowledgement timeout, preserve the client-facing error contract, and release its pending slot, response-create gate and API-key reservation. Cancellation MUST release local request resources and isolate ambiguous upstream work using the ordinary bridge retirement rules. A subsequent eligible request MUST be able to complete without consuming stale image-turn events or inheriting an unsettled reservation.
+- **WHEN** the client sends a collected or streamed image request to `/v1/responses` or `/backend-api/codex/responses`, with or without a trailing slash
+- **THEN** the image alone does not alter the route's ordinary eligibility
+- **AND** the backend route with explicit `stream: false` keeps its non-bridge collection path
+- **AND** compact routes retain their existing transport and validation behavior
 
-An image request that receives no response-lifecycle event MUST fail at the existing response-create acknowledgement deadline without pre-created replay of its image payload. The bridge MUST retire the ambiguous session and settle the slot, gate and API-key reservation. Silence MUST NOT be reported as a validated invalid-image error.
+#### Scenario: Existing controls and validation take precedence
+
+- **WHEN** a request refers to an unsupported uploaded image
+- **THEN** validation rejects it before bridge dispatch
+- **WHEN** an explicit HTTP control, disabled bridge, outage fallback or gateway safe mode excludes the request
+- **THEN** the existing fallback applies and a later eligible request can still use the bridge
 
 #### Scenario: Inline image retained across later text turns
 
@@ -20,7 +35,7 @@ An image request that receives no response-lifecycle event MUST fail at the exis
 #### Scenario: Nested inline image remains eligible
 
 - **GIVEN** an otherwise bridge-eligible below-budget request
-- **WHEN** an inline `data:` image is nested inside tool output content
+- **WHEN** an inline `data:` image appears in a top-level input item, nested message content or tool output content
 - **THEN** the ordinary bridge carries that image unchanged
 
 #### Scenario: Unsafe image shapes remain excluded
@@ -41,7 +56,7 @@ An image request that receives no response-lifecycle event MUST fail at the exis
 
 - **GIVEN** an inline-image request has been sent on a reusable bridge session
 - **WHEN** no response-lifecycle event arrives before the existing acknowledgement deadline
-- **THEN** the client receives an upstream timeout without resending the image
+- **THEN** the client receives an upstream timeout without resending the image or classifying the silence as an invalid-image error
 - **AND** the session is retired and its slot, gate and reservation are settled
 - **AND** a later eligible text request can complete on a fresh session
 

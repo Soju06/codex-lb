@@ -6,6 +6,6 @@
 - [x] Cover errors before acknowledgement, cancellation and reservation cleanup.
 - [x] Verify regressions fail on the original gate and pass with the fix.
 - [x] Requalify the revised candidate: focused tests, retry/lifecycle regressions, lint/types and strict OpenSpec.
-- [x] Sync the main requirement and routing documentation.
 - [x] Verify silent-upstream timeout latency, no replay and settlement.
 - [ ] Obtain captured invalid-image upstream evidence and maintainer routing-policy approval.
+- [ ] After approval, archive the agreed routing requirement and update the routing guide and capability context.

@@ -91,6 +91,8 @@ pub struct NativeWebSocketRequest {
     pub proxy_url: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub interpret_responses: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ipc_fragments: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -149,6 +151,7 @@ pub enum NativeEvent {
     WebsocketText {
         request_id: String,
         text: String,
+        #[serde(default, skip_serializing_if = "is_false")]
         more: bool,
     },
     WebsocketResponsesText {
@@ -162,6 +165,7 @@ pub enum NativeEvent {
     WebsocketBinary {
         request_id: String,
         data: String,
+        #[serde(default, skip_serializing_if = "is_false")]
         more: bool,
     },
     WebsocketSent {

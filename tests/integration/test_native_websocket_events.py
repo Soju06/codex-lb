@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import sys
@@ -24,6 +25,131 @@ from app.modules.proxy._service.http_bridge import upstream_events as bridge
 from app.modules.proxy._service.websocket import mixin
 
 FIXTURES = Path(__file__).resolve().parents[2] / "crates/codex-lb-responses/tests/fixtures/websocket-v1.json"
+_IPC_LINE_LIMIT = 24 * 1024 * 1024
+
+
+@pytest.mark.asyncio
+async def test_native_websocket_legacy_v1_receives_whole_messages() -> None:
+    binary = os.environ.get("CODEX_LB_NATIVE_EGRESS_TEST_BINARY")
+    if not binary:
+        pytest.skip("set CODEX_LB_NATIVE_EGRESS_TEST_BINARY to run the native wire probe")
+    text = "x" * (4 * 1024 * 1024)
+    data = b"b" * (17 * 1024 * 1024)
+
+    async def upstream(websocket: Any) -> None:
+        await websocket.send(text)
+        # Keep individual upstream frames below tungstenite's 16 MiB frame
+        # limit while crossing the native helper's binary IPC chunk size.
+        await websocket.send([data[: 9 * 1024 * 1024], data[9 * 1024 * 1024 :]])
+        await websocket.send("after")
+        await websocket.wait_closed()
+
+    async with serve(upstream, "127.0.0.1", 0, compression=None) as server:
+        port = server.sockets[0].getsockname()[1]
+        worker = await asyncio.create_subprocess_exec(
+            binary,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            limit=_IPC_LINE_LIMIT,
+        )
+        try:
+            assert worker.stdin is not None and worker.stdout is not None
+            worker.stdin.write(b'{"type":"client_hello","min_protocol_version":1,"max_protocol_version":1}\n')
+            await worker.stdin.drain()
+            hello = json.loads(await asyncio.wait_for(worker.stdout.readline(), 10))
+            assert hello["protocol_version"] == 1
+            worker.stdin.write(
+                json.dumps(
+                    {
+                        "type": "websocket_connect",
+                        "request_id": "legacy",
+                        "url": f"ws://127.0.0.1:{port}",
+                        "headers": [],
+                        "connect_timeout_ms": 5000,
+                        "max_message_bytes": _IPC_LINE_LIMIT,
+                    }
+                ).encode()
+                + b"\n"
+            )
+            await worker.stdin.drain()
+            opened = json.loads(await asyncio.wait_for(worker.stdout.readline(), 10))
+            assert opened["type"] == "websocket_open"
+            for kind, field, original in (
+                ("websocket_text", "text", text),
+                ("websocket_binary", "data", base64.b64encode(data).decode()),
+                ("websocket_text", "text", "after"),
+            ):
+                event = json.loads(await asyncio.wait_for(worker.stdout.readline(), 10))
+                assert event["type"] == kind
+                assert event["request_id"] == "legacy"
+                assert "more" not in event
+                assert event[field] == original
+        finally:
+            if worker.returncode is None:
+                worker.kill()
+                await worker.communicate()
+
+
+@pytest.mark.asyncio
+async def test_native_websocket_large_opaque_messages_preserve_peer_and_delivery_order() -> None:
+    binary = os.environ.get("CODEX_LB_NATIVE_EGRESS_TEST_BINARY")
+    if not binary:
+        pytest.skip("set CODEX_LB_NATIVE_EGRESS_TEST_BINARY to run the native wire probe")
+    text = "\x00" * (4 * 1024 * 1024) + "🙂"
+    frame = bytes(range(256)) * 4096
+    frames = [frame] * 19
+    assert len(json.dumps(text).encode()) > _IPC_LINE_LIMIT
+    assert 4 * ((sum(map(len, frames)) + 2) // 3) > _IPC_LINE_LIMIT
+    peer_received = asyncio.Event()
+
+    async def upstream(websocket: Any) -> None:
+        if websocket.request.path == "/peer":
+            async for message in websocket:
+                await websocket.send(message)
+        else:
+            await websocket.recv()
+            await websocket.send(text)
+            await asyncio.wait_for(peer_received.wait(), 10)
+            await websocket.send(frames)
+            await websocket.send("after")
+        await websocket.wait_closed()
+
+    client = SubprocessNativeEgressClient(Path(binary))
+    try:
+        async with serve(upstream, "127.0.0.1", 0, compression=None) as server:
+            port = server.sockets[0].getsockname()[1]
+            large, peer = [
+                await client.websocket(
+                    NativeWebSocketRequest(
+                        url=f"ws://127.0.0.1:{port}/{path}",
+                        headers={},
+                        connect_timeout_seconds=5,
+                        max_message_bytes=_IPC_LINE_LIMIT,
+                    )
+                )
+                for path in ("large", "peer")
+            ]
+            process = client._process
+            try:
+                await large.send_text("begin")
+                await peer.send_text("peer progress")
+                first = await asyncio.wait_for(large.receive(), 10)
+                assert first.kind == "text" and first.text == text
+                reply = await asyncio.wait_for(peer.receive(), 10)
+                assert reply.kind == "text" and reply.text == "peer progress"
+                peer_received.set()
+                second = await asyncio.wait_for(large.receive(), 10)
+                assert second.kind == "binary" and second.data == b"".join(frames)
+                last = await asyncio.wait_for(large.receive(), 10)
+                assert last.kind == "text" and last.text == "after"
+                await peer.send_text("peer still connected")
+                reply = await asyncio.wait_for(peer.receive(), 10)
+                assert reply.kind == "text" and reply.text == "peer still connected"
+                assert process is not None and client._process is process and process.returncode is None
+            finally:
+                await asyncio.gather(large.close(), peer.close(), return_exceptions=True)
+    finally:
+        await client.aclose()
 
 
 @pytest.mark.asyncio

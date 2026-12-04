@@ -114,6 +114,13 @@ pub(crate) async fn execute_websocket(
     let mut pong_deadline = Box::pin(tokio::time::sleep(dormant_timer));
     let mut ping_sequence = 0_u64;
     let mut awaiting_pong = None;
+    // Older protocol-v1 clients ignore capabilities they do not recognize.
+    // Only connections that opted in can receive fragments.
+    let (text_chunk_bytes, binary_chunk_bytes) = if request.ipc_fragments {
+        (IPC_TEXT_CHUNK_BYTES, IPC_BINARY_CHUNK_BYTES)
+    } else {
+        (usize::MAX, usize::MAX)
+    };
 
     loop {
         tokio::select! {
@@ -220,7 +227,7 @@ pub(crate) async fn execute_websocket(
                             )
                             .await?;
                         } else {
-                            for (chunk, more) in websocket_text_chunks(&text, IPC_TEXT_CHUNK_BYTES) {
+                            for (chunk, more) in websocket_text_chunks(&text, text_chunk_bytes) {
                                 emit(
                                     output,
                                     &NativeEvent::WebsocketText {
@@ -234,7 +241,7 @@ pub(crate) async fn execute_websocket(
                         }
                     }
                     Some(Ok(Message::Binary(data))) => {
-                        for (chunk, more) in websocket_binary_chunks(&data, IPC_BINARY_CHUNK_BYTES) {
+                        for (chunk, more) in websocket_binary_chunks(&data, binary_chunk_bytes) {
                             emit(
                                 output,
                                 &NativeEvent::WebsocketBinary {

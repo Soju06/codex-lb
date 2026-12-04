@@ -23,9 +23,22 @@ CLB SHALL emit the exact public error codes `websocket_connection_limit_reached`
 
 #### Scenario: Attributed no-close-frame survives an identity-mismatch stop
 
-- **WHEN** CLB has trusted no-close-frame evidence attributable to the original Chat attempt and zero-event recovery stops because replacement identity cannot be preserved
+- **WHEN** CLB has trusted no-close-frame evidence attributable to the original Chat attempt under the same transport, archive owner, and physical attempt checks as other zero-event reader terminals, and zero-event recovery stops because replacement identity cannot be preserved
 - **THEN** the Chat SSE terminal retains the exact code `websocket_no_close_frame`
 - **AND** CLB does not retransmit the request or promote unknown, local, or unattributed failures to that code
+
+#### Scenario: Reader-attested terminal on the last zero-event transport
+
+- **WHEN** the last failed transport for a recovery-enabled Chat stream has trusted allowlisted terminal evidence, and the same request object is both the reader's archive owner and its sole pending request at attribution
+- **AND** that request has no reader application event, downstream visibility, or upstream response ID, and no replay wins
+- **THEN** the final Chat SSE error retains that exact typed terminal without changing gateway replay admission or settlement
+- **AND** stale attempts, reused or retired transports, ambiguous ownership, and local or unknown closes do not confer typed evidence on another failure
+
+#### Scenario: Structured connection expiry
+
+- **WHEN** the reader matches the existing structured upstream connection-expiry event to the pending Chat request
+- **THEN** the existing exact `websocket_connection_limit_reached` terminal is preserved through its existing event path
+- **AND** arbitrary error messages do not create that code
 
 ### Requirement: Trusted typed-code adapter
 

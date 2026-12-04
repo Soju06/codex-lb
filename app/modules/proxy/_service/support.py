@@ -1000,6 +1000,9 @@ class _HTTPBridgeResponseCreateAttempt:
     disconnect_event_count: int = 0
     disconnect_accepted: bool = False
     disconnect_output_seen: bool = False
+    upstream: UpstreamWebSocket | None = None
+    unmatched_application_event_seen: bool = False
+    public_zero_event_terminal_code: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

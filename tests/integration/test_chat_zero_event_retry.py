@@ -686,10 +686,181 @@ class _NoCloseAfterSendConnection:
         return WebsocketsUpstreamWebSocket(cast(ClientConnection, self))
 
 
-@pytest.mark.parametrize(("replacement_succeeds", "peer_1011"), [(True, False), (False, False), (True, True)])
-async def test_lite_no_close_frame_retries_once(
-    async_client, app_instance, monkeypatch, replacement_succeeds, committed_chat_stream, peer_1011, caplog
+@pytest.mark.parametrize(
+    ("kind", "expected_code"),
+    [
+        ("peer-1012", "websocket_service_restart"),
+        ("no-frame", "websocket_no_close_frame"),
+        ("peer-1000", "websocket_closed_before_completed_1000"),
+        ("structured-limit", "websocket_connection_limit_reached"),
+        ("local-1012", "stream_incomplete"),
+        ("unknown", "stream_incomplete"),
+        ("multi-pending", "stream_incomplete"),
+        ("wrong-archive-owner", "stream_incomplete"),
+        ("late-reader-owner", "stream_incomplete"),
+        ("late-reader-owner-identity-drift", "stream_incomplete"),
+        ("unmatched-event", "stream_incomplete"),
+    ],
+)
+async def test_zero_event_reader_terminal_at_chat_route(
+    async_client, app_instance, monkeypatch, committed_chat_stream, caplog, kind, expected_code
 ):
+    from websockets.frames import Close
+
+    service = get_proxy_service_for_app(app_instance)
+    archived_owner = None
+    real_owner = None
+    bridge_session = None
+    pending_swap = None
+    retry_precreated = service._retry_http_bridge_precreated_request
+    original_relay = service._relay_http_bridge_upstream_messages
+    late_owner = kind.startswith("late-reader-owner")
+    identity_drift = kind == "late-reader-owner-identity-drift"
+    sent = asyncio.Event()
+
+    async def relay(session):
+        nonlocal bridge_session
+        bridge_session = session
+        await original_relay(session)
+
+    async def retry(session):
+        if archived_owner is not None:
+            async with session.pending_lock:
+                assert len(session.pending_requests) == 1 and session.pending_requests[0] is archived_owner
+                session.pending_requests[0] = real_owner
+        return await retry_precreated(session)
+
+    class FixtureConnection(_NoCloseAfterSendConnection):
+        unmatched_sent = False
+
+        async def send(self, text):
+            await super().send(text)
+            sent.set()
+
+        async def recv(self):
+            nonlocal archived_owner, real_owner, pending_swap
+            await sent.wait()
+            await asyncio.wait_for(committed_chat_stream.wait(), timeout=5)
+            if kind == "wrong-archive-owner" or late_owner:
+                assert bridge_session is not None
+                async with bridge_session.pending_lock:
+                    assert len(bridge_session.pending_requests) == 1
+                    real_owner = bridge_session.pending_requests[0]
+                    archived_owner = replace(real_owner)
+                    bridge_session.pending_requests[0] = archived_owner
+                if late_owner:
+                    # Restore a different sole owner after the receive child
+                    # returns but before the relay takes its archive snapshot.
+                    pending_swap = asyncio.create_task(retry(bridge_session))
+            if kind == "structured-limit":
+                return json.dumps(
+                    {
+                        "type": "error",
+                        "status": 400,
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": "websocket_connection_limit_reached",
+                            "message": "fixture connection expired",
+                        },
+                    }
+                )
+            if kind == "unmatched-event" and not self.unmatched_sent:
+                self.unmatched_sent = True
+                return json.dumps(
+                    {"type": "response.output_text.delta", "response_id": "resp_unmatched", "delta": "fixture"}
+                )
+            if late_owner or kind in {"no-frame", "multi-pending", "wrong-archive-owner", "unmatched-event"}:
+                raise ConnectionClosedError(None, None)
+            code = 1000 if kind == "peer-1000" else 1012
+            close = Close(code, "fixture close")
+            if kind == "local-1012":
+                raise ConnectionClosedError(None, close)
+            raise ConnectionClosedError(close, None)
+
+    class UnknownClose(_FakeBridgeUpstreamWebSocket):
+        async def receive(self):
+            await asyncio.wait_for(committed_chat_stream.wait(), timeout=5)
+            return await super().receive()
+
+        async def send_text(self, text):
+            self.sent_text.append(text)
+            await self._messages.put(
+                UpstreamWebSocketMessage(
+                    kind="error", close_origin="unknown", error="websocket_connection_limit_reached"
+                )
+            )
+
+    if kind == "multi-pending":
+
+        async def add_sibling(session):
+            async with session.pending_lock:
+                session.pending_requests.append(
+                    _WebSocketRequestState(
+                        request_id="fixture-sibling",
+                        model="gpt-5.4",
+                        service_tier=None,
+                        reasoning_effort=None,
+                        api_key_reservation=None,
+                        started_at=0,
+                        skip_request_log=True,
+                    )
+                )
+            return await retry_precreated(session)
+
+        monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", add_sibling)
+    elif kind == "wrong-archive-owner" or late_owner:
+        monkeypatch.setattr(service, "_relay_http_bridge_upstream_messages", relay)
+        if kind == "wrong-archive-owner":
+            monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", retry)
+    connection = FixtureConnection(asyncio.Event())
+    upstream = UnknownClose() if kind == "unknown" else connection.upstream_socket()
+    spare = _FakeBridgeUpstreamWebSocket()
+    connects = await _install_bridge(async_client, monkeypatch, [upstream, spare])
+    key_id, headers = await _chat_key(async_client)
+    if identity_drift:
+        from app.modules.proxy._service.http_bridge import zero_event_recovery
+
+        match = zero_event_recovery.zero_event_identity_matches
+
+        def drift(original, candidate):
+            assert match(original, candidate)
+            return match(original, replace(candidate, cache_identity="fixture-mismatch"))
+
+        monkeypatch.setattr(zero_event_recovery, "zero_event_identity_matches", drift)
+        headers.update(_ZERO_EVENT_HEADER)
+        caplog.set_level("INFO", logger="app.modules.proxy.service")
+    response = await asyncio.wait_for(_post_chat(async_client, "preserve-serial", stream=True, headers=headers), 10)
+
+    if pending_swap is not None:
+        await pending_swap
+    assert len(connects) == (2 if identity_drift else 1)
+    assert len(upstream.sent_text if kind == "unknown" else connection.sent_text) == 1
+    if identity_drift:
+        assert "outcome=ineligible stop_reason=identity_mismatch" in caplog.text
+    assert not spare.sent_text
+    assert await service.drain_persistence_tasks(5)
+    assert await _reservation_statuses(key_id) == ["released"]
+    async with SessionLocal() as session:
+        assert (await session.scalars(select(RequestLog.status).where(RequestLog.api_key_id == key_id))).all() == [
+            "error"
+        ]
+    if expected_code == "stream_incomplete" and response.status_code != 200:
+        assert response.json()["error"]["code"] == expected_code
+    else:
+        assert response.status_code == 200, response.text
+        events = _chat_sse_objects(response)
+        assert len(events) == 1, response.text
+        assert events[0]["error"]["code"] == expected_code, response.text
+
+
+@pytest.mark.parametrize(
+    ("replacement_terminal", "peer_1011"),
+    [(None, False), ("no-frame", False), ("peer-1012", False), ("peer-1011", False), (None, True)],
+)
+async def test_lite_no_close_frame_retries_once(
+    async_client, app_instance, monkeypatch, replacement_terminal, committed_chat_stream, peer_1011, caplog
+):
+    replacement_succeeds = replacement_terminal is None
     await _install_bridge(async_client, monkeypatch, [])
     key_id, key_headers = await _chat_key(async_client)
     from app.modules.proxy._service.http_bridge import request_submit
@@ -733,7 +904,9 @@ async def test_lite_no_close_frame_retries_once(
             await asyncio.wait_for(committed_chat_stream.wait(), timeout=5)
             # Abruptly end the real TCP connection without a close frame or
             # any application event. The production connector decodes it.
-            if peer_1011:
+            if len(tracked_frames) == 2 and replacement_terminal in {"peer-1012", "peer-1011"}:
+                await ws.close(code=int(replacement_terminal[-4:]), reason="replacement fixture")
+            elif peer_1011:
                 await ws.close(code=1011, reason="peer restarting")
             else:
                 ws.transport.abort()
@@ -776,7 +949,14 @@ async def test_lite_no_close_frame_retries_once(
         assert not any("error" in event for event in events)
         assert response.text.count("data: [DONE]") == 1
     else:
-        assert events[-1]["error"]["code"] == "stream_incomplete"
+        assert (
+            events[-1]["error"]["code"]
+            == {
+                "no-frame": "websocket_no_close_frame",
+                "peer-1012": "websocket_service_restart",
+                "peer-1011": "stream_incomplete",
+            }[replacement_terminal]
+        )
     assert await get_proxy_service_for_app(app_instance).drain_persistence_tasks(5)
     assert await _reservation_statuses(key_id) == ["finalized" if replacement_succeeds else "released"]
     async with SessionLocal() as session:
@@ -912,7 +1092,7 @@ async def test_zero_event_cleans_up_when_replacement_stops(
         headers["X-Codex-LB-Zero-Event-Retry"] = "v=1; retries=1; initial-backoff-ms=10000"
         response = await _post_chat(async_client, "preserve-serial", stream=True, headers=headers)
         assert response.status_code == 200, response.text
-        assert _chat_sse_objects(response)[-1]["error"]["code"] == "stream_incomplete"
+        assert _chat_sse_objects(response)[-1]["error"]["code"] == "websocket_no_close_frame"
     else:
         backoff_started = asyncio.Event()
         service = get_proxy_service_for_app(app_instance)
@@ -1201,7 +1381,7 @@ async def test_stock_dsh_zero_event_joint(async_client, app_instance, monkeypatc
         assert "failure_kind=no_close_frame" in caplog.text
         assert "outcome=succeeded" in caplog.text
     else:
-        assert b"stream_incomplete" in downstream
+        assert b'"code":"websocket_no_close_frame"' in downstream
     assert await get_proxy_service_for_app(app_instance).drain_persistence_tasks(5)
     async with SessionLocal() as session:
         statuses = (await session.scalars(select(RequestLog.status).where(RequestLog.api_key_id == key_id))).all()
@@ -1473,7 +1653,7 @@ async def test_zero_event_replacement_stop_paths(async_client, app_instance, mon
                 response = await asyncio.wait_for(request, timeout=3)
                 assert response.status_code == 200, response.text
                 if failure != "disconnect":
-                    assert _chat_sse_objects(response)[-1]["error"]["code"] == "stream_incomplete"
+                    assert _chat_sse_objects(response)[-1]["error"]["code"] == "websocket_no_close_frame"
         finally:
             if not request.done():
                 request.cancel()

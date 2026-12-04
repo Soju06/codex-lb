@@ -35,6 +35,7 @@ from app.core.clients.proxy import compact_responses as core_compact_responses  
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
     UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
+    UpstreamWebSocket,
     UpstreamWebSocketMessage,
     UpstreamWebSocketTransportError,
     is_account_neutral_websocket_error_code,
@@ -189,6 +190,7 @@ from app.modules.proxy._service.support import (
     _clear_websocket_request_error_overrides,
     _DeferredKeyedStreamHealthPenalty,
     _HTTPBridgeCompletedDeliveryScope,
+    _HTTPBridgeResponseCreateAttempt,
     _HTTPBridgeRetryCircuitAttemptSelection,
     _HTTPBridgeSession,
     _mark_response_create_attempt_observed,
@@ -2133,6 +2135,30 @@ class _HTTPBridgeUpstreamEventsMixin:
         clock = clock_for(self)
         runtime_settings = _service_get_settings()
         relay_upstream = session.upstream
+        receive_upstream = relay_upstream
+        terminal_owner: _WebSocketRequestState | None = None
+        terminal_attempt: _HTTPBridgeResponseCreateAttempt | None = None
+
+        async def receive(upstream: UpstreamWebSocket) -> UpstreamWebSocketMessage:
+            nonlocal terminal_owner, terminal_attempt
+            message = await upstream.receive()
+            terminal_owner = terminal_attempt = None
+            if message.kind not in {"close", "error"}:
+                return message
+            # Never wait across the receive completion boundary: a later
+            # sole owner could otherwise inherit an earlier socket failure.
+            try:
+                session.pending_lock.acquire_nowait()
+            except anyio.WouldBlock:
+                return message
+            try:
+                if len(session.pending_requests) == 1:
+                    terminal_owner = session.pending_requests[0]
+                    terminal_attempt = terminal_owner.response_create_attempt
+            finally:
+                session.pending_lock.release()
+            return message
+
         receive_task: asyncio.Task[UpstreamWebSocketMessage] | None = None
         wakeup_task: asyncio.Task[bool] | None = None
         reader_failure_retry_circuit_attempt_selection: _HTTPBridgeRetryCircuitAttemptSelection | None = None
@@ -2168,7 +2194,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                     stuck_gate_retire_after_seconds=stuck_gate_retire_after_seconds,
                 )
                 if receive_task is None:
-                    receive_task = scheduler.create_task(session.upstream.receive())
+                    receive_upstream = session.upstream
+                    receive_task = scheduler.create_task(receive(receive_upstream))
 
                 message: UpstreamWebSocketMessage | None = None
                 timed_out = False
@@ -2543,15 +2570,6 @@ class _HTTPBridgeUpstreamEventsMixin:
                             accepted_before_completion = (
                                 request_state.response_id is not None and not request_state.awaiting_response_created
                             )
-                            # Retain the pre-created terminal separately: it is only public
-                            # if the coordinator later denies this attempt on identity drift.
-                            if (
-                                public_terminal == _WEBSOCKET_NO_CLOSE_FRAME
-                                and len(session.pending_requests) == 1
-                                and request_state is archive_request_state
-                                and request_state.chat_recovery_enabled
-                            ):
-                                request_state.zero_event_no_close_frame_attempt = request_state.response_create_attempt
                             if request_state.chat_recovery_enabled and (
                                 request_state.downstream_visible or accepted_before_completion
                             ):
@@ -2583,6 +2601,37 @@ class _HTTPBridgeUpstreamEventsMixin:
                         # alone is only an admission/retirement state and must
                         # never suppress settlement of still-pending siblings.
                         break
+                    # A failed replay may have advanced the attempt or swapped the
+                    # socket even when it returns False. Publish only while the
+                    # exact receive, send and archived request still agree.
+                    if public_terminal is not None:
+                        async with session.pending_lock:
+                            if (
+                                receive_upstream is session.upstream
+                                and not session.closed
+                                and not session.upstream_close_attempted
+                                and archive_request_state is not None
+                                and terminal_owner is archive_request_state
+                                and len(session.pending_requests) == 1
+                                and session.pending_requests[0] is archive_request_state
+                                and terminal_attempt is not None
+                                and archive_request_state.response_create_attempt is terminal_attempt
+                                and terminal_attempt.upstream is receive_upstream
+                                and not terminal_attempt.disarmed
+                                and not terminal_attempt.unmatched_application_event_seen
+                                and archive_request_state.response_create_sent_at is not None
+                                and archive_request_state.chat_recovery_enabled
+                                and not archive_request_state.application_event_seen
+                                and archive_request_state.response_event_count == 0
+                                and not archive_request_state.downstream_visible
+                                and not archive_request_state.disconnect_output_yielded
+                                and archive_request_state.response_id is None
+                            ):
+                                terminal_attempt.public_zero_event_terminal_code = public_terminal
+                                # The legacy identity-mismatch projection needs
+                                # the same attribution as the direct terminal.
+                                if public_terminal == _WEBSOCKET_NO_CLOSE_FRAME:
+                                    archive_request_state.zero_event_no_close_frame_attempt = terminal_attempt
                     await self._fail_http_bridge_reader_and_maybe_retire(
                         session,
                         error_code=(
@@ -2972,8 +3021,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # response.created) may belong to an unconfirmed send. Do not
                 # deliver it speculatively, but veto zero-event replay.
                 for pending in session.pending_requests:
-                    if pending.zero_event_retry_allowed and pending.response_create_sent_at is not None:
-                        pending.application_event_seen = True
+                    if pending.response_create_sent_at is not None:
+                        if pending.zero_event_retry_allowed:
+                            pending.application_event_seen = True
+                        if pending.chat_recovery_enabled and pending.response_create_attempt is not None:
+                            pending.response_create_attempt.unmatched_application_event_seen = True
 
             _archive_http_bridge_upstream_text(session, original_text, matched_request_state)
             pending_request_count = len(session.pending_requests)

@@ -52,3 +52,9 @@ Evidence: unmodified stock rc.3 demonstrated clean same-step retry for three par
 - [x] 8.2 Run CLB typed-terminal, connection-expiration, quota, and zero-event regression suites.
 - [x] 8.3 Validate this OpenSpec change strictly and validate all capability specs.
 - [x] 8.4 Perform final whole-branch review and record acceptance evidence; do not deploy or restart the active service from this change alone.
+
+## 9. Final zero-event reader terminal
+
+- [x] 9.1 Demonstrate the missing typed final terminal at the public Chat SSE route using an isolated upstream fixture.
+- [x] 9.2 Preserve exact last-reader evidence only for strictly attributable zero-event requests without changing existing replay or settlement; cover the canonical structured connection-expiry path and rejection cases.
+- [x] 9.3 Verify related CLB regressions, architecture, strict OpenSpec, and archived stock controls in isolated scratch.

@@ -580,14 +580,17 @@ async def _send_http_bridge_request_text_with_archive_id(
     token = set_request_id(request_state.archive_request_id)
     try:
         request_state.response_create_attempt_count += 1
-        attempt = _HTTPBridgeResponseCreateAttempt(ordinal=request_state.response_create_attempt_count)
+        upstream = session.upstream
+        attempt = _HTTPBridgeResponseCreateAttempt(
+            ordinal=request_state.response_create_attempt_count, upstream=upstream
+        )
         request_state.response_create_attempt = attempt
         request_state.response_create_sent_at = clock.monotonic()
         session.upstream_reader_wakeup.set()
         try:
             if evidence is not None:
                 evidence.attempts += 1
-            await session.upstream.send_text(text_data)
+            await upstream.send_text(text_data)
             if request_state.chat_lite_bridge_selected:
                 logger.info("chat_lite_bridge_sent request_id=%s", request_state.archive_request_id)
         except BaseException:

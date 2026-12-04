@@ -4922,6 +4922,18 @@ class _HTTPBridgeStreamingMixin:
                     return _map_chat_transport_terminal(
                         terminal, payload, _event_type_from_payload(None, payload), _WEBSOCKET_NO_CLOSE_FRAME
                     )
+                attempt = original.response_create_attempt
+                if (
+                    attempt is not None
+                    and attempt.public_zero_event_terminal_code is not None
+                    and (payload := parse_sse_data_json(terminal)) is not None
+                ):
+                    return _map_chat_transport_terminal(
+                        terminal,
+                        payload,
+                        _event_type_from_payload(None, payload),
+                        attempt.public_zero_event_terminal_code,
+                    )
                 return terminal
             finally:
                 pending.original.event_queue = None
@@ -6194,8 +6206,12 @@ class _HTTPBridgeStreamingMixin:
                         error_message=PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE,
                     )
                 if request_state.chat_recovery_enabled and block_payload is not None:
+                    attempt = request_state.response_create_attempt
+                    reader_code = request_state.public_stream_terminal_code
+                    if reader_code is None and attempt is not None:
+                        reader_code = attempt.public_zero_event_terminal_code
                     event_block = _map_chat_transport_terminal(
-                        event_block, block_payload, block_event_type, request_state.public_stream_terminal_code
+                        event_block, block_payload, block_event_type, reader_code
                     )
                     if isinstance(event_block, ParsedSseBlock):
                         block_payload = event_block.payload

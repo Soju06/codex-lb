@@ -474,9 +474,9 @@ class _StreamingRetryMixin:
             sticky_threads_enabled=settings.sticky_threads_enabled,
             api_key=api_key,
         )
-        turn_state_owner_account_id: str | None = None
+        turn_state_owner_account_id = payload._codex_lb_turn_state_owner_account_id
         turn_state = _sticky_key_from_turn_state_header(headers)
-        if turn_state is not None:
+        if turn_state is not None and not payload._codex_lb_turn_state_owner_lookup_completed:
             # HTTP and WebSocket transports share the bridge turn-state index;
             # treating this as ordinary sticky input would cross replicas or
             # accounts when the token was minted by an HTTP bridge session.

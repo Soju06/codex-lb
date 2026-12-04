@@ -3,7 +3,9 @@
 ## Purpose
 
 Define capability-based routing and accounting for OpenAI-compatible model sources, including field-preserving embeddings forwarding.
+
 ## Requirements
+
 ### Requirement: Model sources declare an embeddings capability
 
 Each model source MUST carry a persisted `supports_embeddings` boolean
@@ -153,3 +155,12 @@ source-ownership selection, owner pinning, or stale-anchor matching.
 - **THEN** account health receives the original upstream code
 - **AND** source ownership and stale-anchor classification remain unchanged
 
+### Requirement: Registered turn-state ownership precedes HTTP Responses source routing
+
+HTTP Responses source routing MUST use the subscription owner registered for the request’s turn-state token, including when the request has no previous response ID. The lookup MUST respect the API key scope.
+
+#### Scenario: Registered turn state with a source model
+
+- **GIVEN** a registered turn-state owner and a source model
+- **WHEN** a Responses request supplies that token without a previous response ID
+- **THEN** the subscription owner receives the request even if the source is disabled

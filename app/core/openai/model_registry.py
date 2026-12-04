@@ -299,9 +299,17 @@ def _gpt56_raw(
     }
 
 
+_ASTRA_MODEL_MESSAGES: dict[str, JsonValue] = json.loads(
+    Path(__file__).with_name("gpt-6-astra-model-messages.json").read_text(encoding="utf-8")
+)
+_ASTRA_INSTRUCTIONS = _ASTRA_MODEL_MESSAGES["instructions_template"]
+assert isinstance(_ASTRA_INSTRUCTIONS, str)
+
+
 def _gpt6_astra_raw() -> dict[str, JsonValue]:
     """Raw fields from OpenAI Codex rust-v0.158.0 models-manager/models.json."""
     return {
+        "model_messages": _ASTRA_MODEL_MESSAGES,
         "apply_patch_tool_type": "freeform",
         "web_search_tool_type": "text_and_image",
         "supports_image_detail_original": True,
@@ -364,7 +372,7 @@ _BOOTSTRAP_STATIC_MODELS: tuple[UpstreamModel, ...] = (
         shell_type="shell_command",
         priority=1,
         available_in_plans=_BOOTSTRAP_GPT6_ASTRA_AVAILABLE_IN_PLANS,
-        base_instructions=Path(__file__).with_name("gpt-6-astra-instructions.txt").read_text(encoding="utf-8"),
+        base_instructions=_ASTRA_INSTRUCTIONS,
         raw=_gpt6_astra_raw(),
     ),
     _bootstrap_model(

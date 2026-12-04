@@ -151,6 +151,20 @@ This distinction matters for quota and cost accounting: codex-lb prices the
 request from the effective billable `serviceTier`, not from the requested tier
 when upstream reports a different actual tier.
 
+## Live HTTP bridge event delivery
+
+Each bridge request can retain live events up to twice the existing upstream
+frame limit, within the shared 256 MiB process budget. The shared reader
+publishes synchronously and continues processing sibling requests. Overflow
+revokes the affected request's queue. The consumer can drain its retained
+prefix, an explicit failure, and EOS. Durable settlement and transcript replay
+retain their existing ownership and limits.
+
+Buffered reads remove their item synchronously. Empty reads use a future in
+the consumer task so a cancelled wake cannot lose an item. Explicit detachment
+releases unread payloads after the completion claimant finishes. Bridge
+WebSockets use ordinary native transport selection.
+
 ## Include Allowlist (Reference)
 
 - `code_interpreter_call.outputs`

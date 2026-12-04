@@ -6077,6 +6077,113 @@ client-disconnect and drain behavior MUST remain unchanged.
 - **THEN** existing client-disconnect and upstream-drain behavior is preserved
 - **AND** no completed event is delivered to another request
 
+### Requirement: Live queue writes do not spawn per-event tasks
+
+The shared HTTP bridge reader MUST publish live events synchronously without
+waiting for downstream capacity or creating per-event tasks. An accepted
+payload reservation MUST be owned by its queue until consumption or discard.
+A rejected payload MUST NOT retain any byte reservation.
+
+#### Scenario: Shared reader publishes without blocking
+
+- **GIVEN** a live event fits the request and process budgets
+- **WHEN** the upstream reader publishes the event
+- **THEN** the event becomes available without spawning a task
+- **AND** dequeue releases its payload reservation exactly once
+
+### Requirement: Live queue reads do not spawn per-event tasks
+
+Buffered and waiting HTTP-bridge live event reads MUST use the consumer task
+without creating child tasks for item, terminal, revocation, or timeout signals.
+Cancellation before consumption MUST leave an arriving event in the queue.
+If a read deadline races an already-buffered event, the reader MUST return
+that event before reporting the timeout.
+
+#### Scenario: Waiting consumer receives an event
+
+- **GIVEN** a live queue is empty and its consumer awaits the next event
+- **WHEN** a producer publishes a live event or ordered terminal sequence
+- **THEN** the consumer wakes without per-event child tasks
+- **AND** cancellation before consumption leaves the payload and byte credit owned by the queue
+
+### Requirement: HTTP bridge live event delivery is bounded and deadline-aware
+
+The shared upstream reader MUST publish live HTTP bridge Responses events
+without waiting for consumer capacity. The live queue MUST enforce a
+per-request byte cap under the existing process-wide budget. If a payload
+would exceed the cap, only its request MUST be revoked. The downstream
+consumer MUST receive its retained prefix, one `upstream_unavailable`
+failure, and EOS. A healthy same-session sibling MUST continue processing.
+
+If the request's enqueue deadline expires before an event payload is accepted,
+the live queue MUST retain that delivery failure independently of producer
+revocation. The downstream consumer MUST receive the retained prefix followed
+by `response.failed` with `request_timeout` and EOS, never a later successful
+completion after dropped output. If the failure payload cannot fit the process
+byte budget, the existing fail-closed budget result MAY replace it. Terminal
+persistence and settlement MUST still complete for the upstream result.
+Expiry while adding only EOS after an accepted terminal payload MUST preserve
+that payload and append EOS without inventing a payload loss.
+
+If liveness or another terminal path revokes a queue while its live stream
+generator is still attaching or consuming, the proxy MUST retain that queue
+until the selected terminal failure and end-of-stream marker are delivered.
+Only explicit downstream detachment or another proven absence of a downstream
+owner MAY discard the queue and release unread-byte reservations.
+#### Scenario: Owner recovery closes an attached child stream
+
+- **GIVEN** owner-forward recovery is yielding an attached local child stream while completion owns its queue
+- **WHEN** the downstream caller closes the owner-recovery stream
+- **THEN** the wrapper MUST await the child stream's closure before its outer detachment
+- **AND** child cleanup MUST revoke downstream delivery without relying on asynchronous-generator garbage collection
+
+#### Scenario: Terminal flush rejects deferred output at the live byte cap
+
+- **GIVEN** an attached consumer is paused and a terminal frame flushes more deferred reasoning events than its finite queue can retain
+- **WHEN** a deferred payload exceeds the request byte cap
+- **THEN** the producer and its owned tasks finish without another downstream read
+- **AND** the consumer receives the retained prefix followed by a delivery failure and EOS, not successful completion
+- **AND** terminal persistence, settlement, and queue byte release still complete
+
+#### Scenario: Full live queue does not block a healthy same-session sibling
+
+- **GIVEN** requests A and B share an upstream session with future deadlines
+- **WHEN** A's next live event exceeds its retained-byte cap
+- **THEN** the reader continues processing B without waiting for A to read
+- **AND** B completes successfully
+- **AND** A receives its preserved prefix, explicit failure, and EOS
+- **AND** consuming or discarding A's queue releases all of its reservations
+
+#### Scenario: Delayed generator receives a liveness terminal
+
+- **GIVEN** liveness settlement revokes a request queue before its live stream
+  generator enters the consumer loop
+- **WHEN** terminal bookkeeping selects the liveness failure
+- **THEN** the delayed generator receives that exact failure event followed by
+  the end-of-stream marker
+- **AND** the queue's unread-byte reservations remain accounted until delivery
+
+#### Scenario: Explicitly abandoned queue may be discarded
+
+- **GIVEN** downstream detachment proves that no generator can consume a
+  revoked request queue
+- **WHEN** terminal bookkeeping finishes
+- **THEN** the proxy may discard the queue and release its unread-byte
+  reservations
+- **AND** no later upstream event is delivered to that queue
+
+#### Scenario: HTTP bridge bypasses native egress
+
+- **WHEN** the bridge opens a direct or routed upstream Responses WebSocket
+- **THEN** it selects the existing non-native adapter
+- **AND** native egress is not selected for that bridge socket
+
+#### Scenario: Unrelated native WebSockets retain their default
+
+- **WHEN** a non-bridge direct or routed Responses WebSocket opens without an
+  explicit transport override
+- **THEN** native egress remains eligible under its existing selection rules
+
 ### Requirement: Replayed tool-call namespace metadata is local-only on upstream input
 
 For standard and compact Responses requests, the proxy MUST omit `namespace` from every replayed `input` item whose `type` is `function_call`, `custom_tool_call`, or `apply_patch_call` before forwarding the request upstream. The proxy MUST preserve all other fields on that item, MUST retain the original namespace metadata for local call-identity and replay-deduplication processing, and MUST NOT alter client-provided top-level tool entries as part of this normalization.

@@ -10665,6 +10665,13 @@ references, or an unverified input prefix.
 - **THEN** the bridge can use its existing fresh replay path on another eligible account
 - **AND** it retains the calls, results, and goal instruction without the old response anchor
 
+#### Scenario: Turn-state takeover refreshes replay proof
+
+- **GIVEN** a prior lookup verified the resend's projection and pending-tool manifest
+- **WHEN** turn-state takeover refreshes the durable lookup after an owner forward fails
+- **THEN** the bridge MUST derive replay authorization and the projected request from the refreshed lookup
+- **AND** it MUST refuse account switching if the resend does not settle the refreshed manifest
+
 #### Scenario: Fresh input does not conceal a missing parallel result
 
 - **GIVEN** a durable manifest contains multiple calls

@@ -215,3 +215,37 @@ async def test_local_reset_keeps_first_error_when_later_cleanup_fails(
     release_probe.assert_not_awaited()
     settle_pending.assert_awaited_once()
     close_session.assert_awaited_once_with(session, release_durable_session=True)
+
+
+@pytest.mark.asyncio
+async def test_local_reset_preserves_deferred_cancellation_as_primary_errors_cause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session()
+    primary = RuntimeError("primary failure")
+    closing = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def close(*args: Any, **kwargs: Any) -> None:
+        closing.set()
+        await resume.wait()
+
+    monkeypatch.setattr(service, "_close_http_bridge_session", close)
+    reset = asyncio.create_task(
+        service._reset_http_bridge_session_after_local_terminal_error(
+            session, error_code="stream_incomplete", error_message="closed", preserve_error=primary
+        )
+    )
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=1.0)
+        reset.cancel("caller disconnected")
+        resume.set()
+        with pytest.raises(RuntimeError) as raised:
+            await asyncio.wait_for(reset, timeout=1.0)
+        assert raised.value is primary
+        assert isinstance(raised.value.__cause__, asyncio.CancelledError)
+        assert raised.value.__cause__.args == ("caller disconnected",)
+    finally:
+        resume.set()
+        await asyncio.gather(reset, return_exceptions=True)

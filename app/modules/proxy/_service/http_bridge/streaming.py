@@ -4441,7 +4441,7 @@ class _HTTPBridgeStreamingMixin:
                     "HTTP bridge local reset cleanup was cancelled; preserving primary error bridge_key=%s",
                     _hash_identifier(session.key.affinity_key),
                 )
-                raise preserve_error
+                raise preserve_error from cancellation
             raise cancellation
 
     async def _stream_http_bridge_session_events(

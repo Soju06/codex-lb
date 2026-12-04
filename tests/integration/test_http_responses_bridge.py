@@ -9562,6 +9562,8 @@ async def test_backend_responses_verified_full_resend_ignores_stale_broad_owner_
         "unknown-manifest",
         "malformed-message",
         "owner-unavailable",
+        "owner-connect-unavailable",
+        "owner-submit-cooldown",
         "quarantined-owner-unavailable",
         "fence-unavailable",
     ],
@@ -9655,6 +9657,33 @@ async def test_http_bridge_preserves_agent_message_full_resend(
         "store": False,
         "stream": True,
     }
+    if replay_case in {"owner-connect-unavailable", "owner-submit-cooldown"}:
+        raw_retry = Mock(side_effect=AssertionError("owner-bound input must stay on its bridge"))
+        monkeypatch.setattr(service, "_stream_with_retry", raw_retry)
+        if replay_case == "owner-connect-unavailable":
+
+            async def unavailable(*args, **kwargs):
+                assert kwargs["preferred_account_id"] == owner_id
+                assert kwargs["fallback_on_preferred_account_unavailable"] is False
+                raise proxy_module.ProxyResponseError(
+                    502,
+                    proxy_module.openai_error("upstream_unavailable", "WebSocket unavailable"),
+                    failure_phase="connect",
+                    failure_detail="upstream_websocket_transport_unavailable",
+                )
+
+            monkeypatch.setattr(service, "_get_or_create_http_bridge_session", unavailable)
+        else:
+            monkeypatch.setattr(service, "_http_bridge_precreated_retry_allowed", AsyncMock(return_value=False))
+            monkeypatch.setattr(
+                service, "_http_bridge_precreated_retry_block", AsyncMock(return_value=(1.0, "cooldown"))
+            )
+        response = await async_client.post(path, json=request_body, headers=headers)
+        assert response.status_code == 502
+        assert response.json()["error"]["code"] == "previous_response_owner_unavailable"
+        raw_retry.assert_not_called()
+        assert replacement_upstream.sent_text == []
+        return
     if replay_case == "malformed-message":
         full_resend[-1]["id"] = " "
     if replay_case in {"stale-anchor", "after-output", "fence-unavailable"}:

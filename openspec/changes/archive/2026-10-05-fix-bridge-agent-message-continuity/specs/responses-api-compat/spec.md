@@ -38,3 +38,8 @@ replay limits, or the ban on replay after visible response output.
 - **GIVEN** a full resend passes the same-owner proof and contains an agent message
 - **WHEN** its durable owner is unavailable
 - **THEN** no alternate account receives the request
+
+#### Scenario: Owner-bound resend cannot fall back to raw HTTP
+- **GIVEN** the bridge verifies a full resend containing a same-owner agent message
+- **WHEN** the owner connection fails before submission or the bridge suppresses submission during cooldown
+- **THEN** the proxy returns `previous_response_owner_unavailable` without retrying the request over unbound raw HTTP

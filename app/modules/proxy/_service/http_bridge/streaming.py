@@ -99,6 +99,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_payload_looks_like_full_resend,
     _http_bridge_payload_without_previous_response_id,
     _http_bridge_previous_response_error_envelope,
+    _http_bridge_previous_response_owner_unavailable_error,
     _http_bridge_request_budget_seconds,
     _http_bridge_request_needs_unanchored_handoff,
     _http_bridge_request_stage,
@@ -2102,6 +2103,15 @@ class _HTTPBridgeStreamingMixin:
         verified_stale_anchor_generation: tuple[int, float, int, float, int, float, float] | None = None
         verified_stale_anchor_quarantine_generation: int | None = None
 
+        def raw_fallback_requires_bridge_owner() -> bool:
+            # Raw HTTP retries the original payload, even when only a projection
+            # of it would be safe on another account.
+            return (
+                payload.previous_response_id is None
+                and durable_full_resend_proof is not None
+                and not _http_bridge_payload_is_account_neutral_fresh_replay(payload)
+            )
+
         def durable_full_resend_retains_required_context() -> bool:
             nonlocal durable_full_resend_retains_required_context_cache
             nonlocal durable_full_resend_context_rejection
@@ -2547,6 +2557,14 @@ class _HTTPBridgeStreamingMixin:
                 # Session creation failed before the turn was submitted
                 # upstream; record that provenance so the outer wrapper knows
                 # a raw-HTTP replay cannot dispatch the turn twice.
+                if (
+                    raw_fallback_requires_bridge_owner()
+                    and websocket_connect_transport_failure_code(
+                        exc, confirmed_pre_dispatch=is_confirmed_pre_dispatch_transport_error(exc)
+                    )
+                    is not None
+                ):
+                    raise _http_bridge_previous_response_owner_unavailable_error() from exc
                 setattr(exc, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, True)
                 # A bridge-injected anchor lives only on ``effective_payload``:
                 # the raw path recovers the owner from the turn-state header
@@ -3536,6 +3554,8 @@ class _HTTPBridgeStreamingMixin:
                     default_message="Upstream error",
                 )
                 return
+            if getattr(exc, _HTTP_BRIDGE_COOLDOWN_SUPPRESSION_ATTR, False) and raw_fallback_requires_bridge_owner():
+                raise _http_bridge_previous_response_owner_unavailable_error() from exc
             async with session.pending_lock:
                 request_was_enqueued = request_state in session.pending_requests
             if _http_bridge_can_replace_retired_gate_session(

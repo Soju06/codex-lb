@@ -6460,6 +6460,11 @@ replay limits, or the ban on replay after visible response output.
 - **WHEN** its durable owner is unavailable
 - **THEN** no alternate account receives the request
 
+#### Scenario: Owner-bound resend cannot fall back to raw HTTP
+- **GIVEN** the bridge verifies a full resend containing a same-owner agent message
+- **WHEN** the owner connection fails before submission or the bridge suppresses submission during cooldown
+- **THEN** the proxy returns `previous_response_owner_unavailable` without retrying the request over unbound raw HTTP
+
 ### Requirement: Silent HTTP bridge sessions are quarantined from re-attach and reuse
 
 When an HTTP bridge session proves silent/wedged, the proxy MUST quarantine its session key for a bounded window so later requests stop attaching to it. A session proves silent/wedged when either (a) a pending request being failed or retired carried a proxy-injected `previous_response_id`, had sent `response.create`, observed upstream response events, and never had `response.created` assigned, (b) the session key hits two consecutive eventless `missing_response_created_timeout` retires, or (c) the hard-affinity retry circuit for the key opens on an eventless poison-class failure (`stream_incomplete` or `stream_idle_timeout`), in which case the quarantine reason MUST be `retry_circuit_poisoned_anchor`. This holds for every path that fails or retires the request — partial stale-holder cleanup, the reader-failure funnel, and direct all-stale session retirement alike. The quarantine MUST be evaluated only when a request is already being failed or its session retired — never against a live owned turn — so a stream whose `response.created` was observed (including deferred-reasoning streams with long event gaps) MUST NOT be quarantined, and mere event silence during an owned live turn MUST NOT trigger quarantine by itself.

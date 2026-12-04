@@ -5666,9 +5666,20 @@ def test_backend_responses_websocket_injects_interrupted_custom_tool_output_afte
     )
 
 
+@pytest.mark.parametrize(
+    ("tool_search_output_call_id", "reverse_search_outputs"),
+    [
+        pytest.param(None, False, id="function-call"),
+        pytest.param("call_ws_tool_search", False, id="matching-tool-search-pair"),
+        pytest.param("call_other_tool_search", False, id="mismatched-tool-search-pair"),
+        pytest.param("call_ws_tool_search", True, id="misordered-search-outputs-across-prefix"),
+    ],
+)
 def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previous_response_id(
     app_instance,
     monkeypatch,
+    tool_search_output_call_id,
+    reverse_search_outputs,
 ):
     fake_upstream = _FakeUpstreamWebSocket(
         [
@@ -5729,12 +5740,8 @@ def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previou
     monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect_proxy_websocket)
     monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
 
-    request_payload = {
-        "type": "response.create",
-        "model": "gpt-5.4",
-        "instructions": "",
-        "previous_response_id": "resp_prev_tool_call",
-        "input": [
+    if tool_search_output_call_id is None:
+        request_input_items = [
             {"type": "reasoning", "summary": []},
             {
                 "type": "message",
@@ -5752,7 +5759,80 @@ def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previou
                 "call_id": "call_repeat",
                 "output": "Wed May 6 16:00:00 UTC 2026",
             },
-        ],
+        ]
+        expected_input = [request_input_items[-1]]
+    else:
+        tool_search_call = {
+            "type": "tool_search_call",
+            "id": "tsc_ws_previous",
+            "call_id": "call_ws_tool_search",
+            "arguments": {"query": "lookup a result"},
+            "execution": "client",
+            "status": "completed",
+        }
+        tool_search_output = {
+            "type": "tool_search_output",
+            "id": "tso_ws_previous",
+            "call_id": tool_search_output_call_id,
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "lookup",
+                    "description": "Look up a result.",
+                    "strict": False,
+                    "parameters": {"type": "object", "properties": {}},
+                    "defer_loading": True,
+                }
+            ],
+            "execution": "client",
+            "status": "completed",
+        }
+        following_input = {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}
+        request_input_items = [tool_search_call, tool_search_output, following_input]
+        sanitized_tool_search_call = {key: value for key, value in tool_search_call.items() if key != "id"}
+        sanitized_tool_search_output = {key: value for key, value in tool_search_output.items() if key != "id"}
+        expected_input = (
+            [sanitized_tool_search_output, following_input]
+            if tool_search_output_call_id == tool_search_call["call_id"]
+            else [sanitized_tool_search_call, sanitized_tool_search_output, following_input]
+        )
+        if reverse_search_outputs:
+            function_call = {
+                "type": "function_call",
+                "id": "fc_ws_previous",
+                "status": "completed",
+                "call_id": "call_ws_function",
+                "name": "lookup",
+                "arguments": "{}",
+            }
+            function_output = {"type": "function_call_output", "call_id": "call_ws_function", "output": "OK"}
+            second_search_call = {**tool_search_call, "id": "tsc_ws_second", "call_id": "call_ws_second"}
+            second_search_output = {**tool_search_output, "id": "tso_ws_second", "call_id": "call_ws_second"}
+            request_input_items = [
+                function_call,
+                tool_search_call,
+                function_output,
+                second_search_call,
+                second_search_output,
+                tool_search_output,
+                following_input,
+            ]
+            expected_input = [
+                function_call,
+                sanitized_tool_search_call,
+                function_output,
+                {**sanitized_tool_search_call, "call_id": "call_ws_second"},
+                {**sanitized_tool_search_output, "call_id": "call_ws_second"},
+                sanitized_tool_search_output,
+                following_input,
+            ]
+
+    request_payload = {
+        "type": "response.create",
+        "model": "gpt-5.4",
+        "instructions": "",
+        "previous_response_id": "resp_prev_tool_call",
+        "input": request_input_items,
         "stream": True,
     }
 
@@ -5766,13 +5846,7 @@ def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previou
     assert second["type"] == "response.completed"
     sent_payload = json.loads(fake_upstream.sent_text[0])
     assert sent_payload["previous_response_id"] == "resp_prev_tool_call"
-    assert sent_payload["input"] == [
-        {
-            "type": "function_call_output",
-            "call_id": "call_repeat",
-            "output": "Wed May 6 16:00:00 UTC 2026",
-        }
-    ]
+    assert sent_payload["input"] == expected_input
 
 
 def test_v1_responses_websocket_forwards_previous_response_id(app_instance, monkeypatch):
@@ -6363,6 +6437,330 @@ def test_responses_websocket_replays_client_full_resend_previous_response_miss_w
     assert "previous_response_id" not in replay_payload
     assert replay_payload["input"] == full_resend_input
     assert replay_payload["client_metadata"] == {"x-codex-installation-id": "account-installation"}
+
+
+def test_backend_responses_websocket_preserves_client_history_after_sanitized_anchor_retry(
+    app_instance,
+    monkeypatch,
+):
+    anchor_id = "resp_ws_client_search_anchor"
+    retry_id = "resp_ws_client_search_retry"
+    next_id = "resp_ws_client_search_next"
+    first_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            _websocket_response_batch(anchor_id),
+            [
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "error",
+                            "status": 400,
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "Invalid `previous_response_id`.",
+                            },
+                        }
+                    ),
+                )
+            ],
+        ],
+    )
+    retry_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[_websocket_response_batch(retry_id), _websocket_response_batch(next_id)],
+    )
+    account = SimpleNamespace(id="acct_ws_client_search_retry", codex_installation_id="account-installation")
+    connect = AsyncMock(side_effect=[(account, first_upstream), (account, retry_upstream)])
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", AsyncMock(return_value=None))
+    settings_cache = SimpleNamespace(get=AsyncMock(return_value=_websocket_settings()))
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: settings_cache)
+    monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", connect)
+
+    historical_input = {"role": "user", "content": [{"type": "input_text", "text": "find release notes"}]}
+    search_call = {
+        "type": "tool_search_call",
+        "call_id": "call_ws_client_search",
+        "arguments": {"query": "release notes"},
+        "execution": "client",
+        "status": "completed",
+    }
+    search_output = {
+        "type": "tool_search_output",
+        "call_id": "call_ws_client_search",
+        "tools": [],
+        "execution": "client",
+        "status": "completed",
+    }
+    prior_answer = {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Release notes found."}],
+    }
+    retry_input = {"role": "user", "content": [{"type": "input_text", "text": "summarize them"}]}
+    next_input = {"role": "user", "content": [{"type": "input_text", "text": "list the fixes"}]}
+    raw_history = [
+        historical_input,
+        {**search_call, "id": "tsc_ws_client_search"},
+        {**search_output, "id": "tso_ws_client_search"},
+        prior_answer,
+        retry_input,
+    ]
+    request = {"type": "response.create", "model": "gpt-5.4", "stream": True}
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect(
+            "/backend-api/codex/responses", headers={"session_id": "sid-ws-client-search-retry"}
+        ) as websocket:
+            for payload, response_id in (
+                ({**request, "input": [historical_input]}, anchor_id),
+                ({**request, "previous_response_id": anchor_id, "input": raw_history}, retry_id),
+                ({**request, "input": [*raw_history, next_input]}, next_id),
+            ):
+                websocket.send_text(json.dumps(payload))
+                for event_type in ("response.created", "response.completed"):
+                    event = json.loads(websocket.receive_text())
+                    assert event["type"] == event_type
+                    assert event["response"]["id"] == response_id
+
+    assert connect.await_count == 2
+    assert len(first_upstream.sent_text) == len(retry_upstream.sent_text) == 2
+    assert json.loads(first_upstream.sent_text[1])["previous_response_id"] == anchor_id
+    replay_payload, next_payload = map(json.loads, retry_upstream.sent_text)
+    assert "previous_response_id" not in replay_payload
+    assert replay_payload["input"] == [historical_input, search_call, search_output, prior_answer, retry_input]
+    # An unanchored resend can only become a delta if the original IDs match the stored history.
+    assert next_payload["previous_response_id"] == retry_id
+    assert next_payload["input"] == [next_input]
+
+
+def test_backend_responses_websocket_replays_tool_search_pair_to_replacement_account(
+    app_instance,
+    monkeypatch,
+):
+    owner_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            _websocket_response_batch("resp_ws_tool_search_anchor"),
+            [
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.failed",
+                            "response": {
+                                "id": "resp_ws_tool_search_owner_failed",
+                                "status": "failed",
+                                "error": {
+                                    "type": "rate_limit_error",
+                                    "code": "usage_limit_reached",
+                                    "message": "owner quota exhausted",
+                                },
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            ],
+        ],
+    )
+    replacement_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            _websocket_response_batch("resp_ws_tool_search_replay"),
+            _websocket_response_batch("resp_ws_tool_search_followup"),
+        ],
+    )
+    accounts = {
+        "owner": SimpleNamespace(id="acct_ws_tool_search_owner", codex_installation_id="owner-installation"),
+        "replacement": SimpleNamespace(
+            id="acct_ws_tool_search_replacement",
+            codex_installation_id="replacement-installation",
+        ),
+    }
+    selection_exclusions: list[set[str]] = []
+    opened_accounts: list[str] = []
+    handled_stream_errors: list[tuple[str, str]] = []
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def fake_select_websocket_connect_account(
+        self,
+        deadline,
+        *,
+        request_state,
+        exclude_account_ids,
+        **kwargs,
+    ):
+        del self, deadline, request_state, kwargs
+        excluded = set(cast(set[str], exclude_account_ids))
+        selection_exclusions.append(excluded)
+        return accounts["replacement"] if accounts["owner"].id in excluded else accounts["owner"]
+
+    async def fake_try_open_websocket_connect_attempt(self, account, headers, **kwargs):
+        del self, headers, kwargs
+        opened_accounts.append(account.id)
+        if account.id == accounts["owner"].id:
+            return account, owner_upstream
+        return account, replacement_upstream
+
+    async def fake_handle_stream_error(self, account, error, error_code, **kwargs):
+        del self, error, kwargs
+        handled_stream_errors.append((account.id, error_code))
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_select_websocket_connect_account",
+        fake_select_websocket_connect_account,
+    )
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_try_open_websocket_connect_attempt",
+        fake_try_open_websocket_connect_attempt,
+    )
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_stream_error", fake_handle_stream_error)
+
+    historical_input = {"role": "user", "content": [{"type": "input_text", "text": "find release notes"}]}
+    tool_search_call = {
+        "type": "tool_search_call",
+        "id": "tsc_owner_scoped",
+        "call_id": "call_ws_tool_search",
+        "arguments": {"query": "codex-lb tool search replay"},
+        "execution": "client",
+        "status": "completed",
+    }
+    tool_search_output = {
+        "type": "tool_search_output",
+        "id": "tso_owner_scoped",
+        "call_id": "call_ws_tool_search",
+        "tools": [
+            {
+                "type": "namespace",
+                "name": "mcp__codex_apps__calendar",
+                "description": "Plan events",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "create_event",
+                        "description": "Create a calendar event.",
+                        "strict": False,
+                        "defer_loading": True,
+                        "parameters": {"type": "object", "properties": {}},
+                    }
+                ],
+            }
+        ],
+        "execution": "client",
+        "status": "completed",
+    }
+    followup_input = {"role": "user", "content": [{"type": "input_text", "text": "continue with that result"}]}
+    next_followup_input = {"role": "user", "content": [{"type": "input_text", "text": "continue to the next step"}]}
+    expected_replay_input = [
+        historical_input,
+        {key: value for key, value in tool_search_call.items() if key != "id"},
+        {key: value for key, value in tool_search_output.items() if key != "id"},
+        followup_input,
+    ]
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect(
+            "/backend-api/codex/responses",
+            headers={"session_id": "sid-ws-tool-search-replay"},
+        ) as websocket:
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "input": [historical_input],
+                        "stream": True,
+                    }
+                )
+            )
+            first_created = json.loads(websocket.receive_text())
+            first_completed = json.loads(websocket.receive_text())
+            assert first_created["type"] == "response.created"
+            assert first_completed["type"] == "response.completed"
+
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "input": [
+                            historical_input,
+                            tool_search_call,
+                            tool_search_output,
+                            followup_input,
+                        ],
+                        "stream": True,
+                    }
+                )
+            )
+            replay_created = json.loads(websocket.receive_text())
+            replay_completed = json.loads(websocket.receive_text())
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "input": [
+                            historical_input,
+                            tool_search_call,
+                            tool_search_output,
+                            followup_input,
+                            next_followup_input,
+                        ],
+                        "stream": True,
+                    }
+                )
+            )
+            next_created = json.loads(websocket.receive_text())
+            next_completed = json.loads(websocket.receive_text())
+
+    assert replay_created["type"] == "response.created"
+    assert replay_created["response"]["id"] == "resp_ws_tool_search_replay"
+    assert replay_completed["type"] == "response.completed"
+    assert opened_accounts == [
+        accounts["owner"].id,
+        accounts["replacement"].id,
+    ]
+    assert selection_exclusions == [
+        set(),
+        {accounts["owner"].id},
+    ]
+    assert handled_stream_errors == [(accounts["owner"].id, "usage_limit_reached")]
+    owner_followup_payload = json.loads(owner_upstream.sent_text[1])
+    assert owner_followup_payload["previous_response_id"] == "resp_ws_tool_search_anchor"
+    assert owner_followup_payload["input"] == [
+        tool_search_call,
+        tool_search_output,
+        followup_input,
+    ]
+    replay_payload = json.loads(replacement_upstream.sent_text[0])
+    assert "previous_response_id" not in replay_payload
+    assert replay_payload["input"] == expected_replay_input
+    assert replay_payload["client_metadata"] == {"x-codex-installation-id": "replacement-installation"}
+    assert next_created["type"] == "response.created"
+    assert next_created["response"]["id"] == "resp_ws_tool_search_followup"
+    assert next_completed["type"] == "response.completed"
+    next_turn_payload = json.loads(replacement_upstream.sent_text[1])
+    assert next_turn_payload["previous_response_id"] == "resp_ws_tool_search_replay"
+    assert next_turn_payload["input"] == [next_followup_input]
 
 
 def test_v1_responses_websocket_masks_invalid_request_previous_response_not_found_without_retry(

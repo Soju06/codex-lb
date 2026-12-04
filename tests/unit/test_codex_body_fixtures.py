@@ -561,6 +561,53 @@ def test_the_item_and_content_key_allowlists_cover_what_production_validates() -
     assert codex_body_sanitize.ITEM_FIELDS["message"] >= _PRODUCTION_MESSAGE_FIELDS
 
 
+def test_sanitizing_tool_search_results_preserves_boolean_defer_loading() -> None:
+    body: dict[str, JsonValue] = {
+        "model": "gpt-5.6",
+        "input": [
+            {
+                "type": "tool_search_output",
+                "call_id": "call_search",
+                "execution": "client",
+                "status": "completed",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "exec",
+                        "description": "Run a command",
+                        "parameters": {"type": "object", "properties": {}},
+                        "defer_loading": True,
+                    },
+                    {
+                        "type": "namespace",
+                        "name": "functions",
+                        "description": "Functions",
+                        "tools": [
+                            {
+                                "type": "custom",
+                                "name": "shell",
+                                "description": "Run shell commands",
+                                "format": {"type": "text"},
+                                "defer_loading": False,
+                            }
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+
+    sanitized, _ = codex_body_sanitize.sanitize_body(body)
+
+    tool_search_output = cast(dict[str, JsonValue], cast(list[JsonValue], sanitized["input"])[0])
+    tools = cast(list[JsonValue], tool_search_output["tools"])
+    function = cast(dict[str, JsonValue], tools[0])
+    namespace = cast(dict[str, JsonValue], tools[1])
+    custom = cast(dict[str, JsonValue], cast(list[JsonValue], namespace["tools"])[0])
+    assert function["defer_loading"] is True
+    assert custom["defer_loading"] is False
+
+
 @pytest.mark.parametrize("name", FIXTURE_NAMES)
 def test_rebuilding_a_fixture_preserves_its_request_skeleton(name: str) -> None:
     """The inversion's price, measured: the skeleton survives, prose does not.

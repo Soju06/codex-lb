@@ -1152,6 +1152,9 @@ class _WebSocketRequestState:
     # on, and dropping the anchor there would silently turn a continuation into
     # a context-free fresh turn.
     fresh_upstream_request_is_retry_safe: bool = False
+    # The fresh body was captured from the client history represented by the
+    # request's input count and fingerprint, before upstream sanitization.
+    fresh_upstream_request_preserves_client_history: bool = False
     # Memo for the account installation-id stamp applied to ``request_text`` /
     # ``fresh_upstream_request_text`` on the HTTP bridge submit path. The stamp
     # is re-applied at several submit and retry sites; these fields remember the

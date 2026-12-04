@@ -202,6 +202,9 @@ from app.modules.proxy.helpers import (
     _parse_openai_error,
 )
 from app.modules.proxy.http_continuation import inferred_http_bridge_key
+from app.modules.proxy.replay_safety import (
+    responses_input_items_are_self_contained_fresh_replay,
+)
 from app.modules.proxy.ring_membership import (
     RING_STALE_THRESHOLD_SECONDS,
     RingMembershipService,
@@ -1122,31 +1125,113 @@ def _http_bridge_precreated_retry_failure_error(
 
 
 def _trim_http_bridge_previous_response_input_items(input_items: list[JsonValue]) -> list[JsonValue]:
+    replay_safe_input_items = [_strip_http_bridge_replayed_tool_search_id(item) for item in input_items]
     first_output_index = next(
         (
             index
             for index, item in enumerate(input_items)
             if _http_bridge_input_item_type(item)
-            in {"function_call_output", "custom_tool_call_output", "apply_patch_call_output"}
+            in {"function_call_output", "custom_tool_call_output", "apply_patch_call_output", "tool_search_output"}
         ),
         None,
     )
     if first_output_index is None or first_output_index == 0:
-        return input_items
+        return replay_safe_input_items
     prefix = input_items[:first_output_index]
     if not all(_is_http_bridge_previous_response_output_item(item) for item in prefix):
-        return input_items
-    return input_items[first_output_index:]
+        return replay_safe_input_items
+    if not _http_bridge_tool_search_pairs_are_self_contained(input_items, first_output_index):
+        return replay_safe_input_items
+    return replay_safe_input_items[first_output_index:]
+
+
+def _http_bridge_tool_search_pairs_are_self_contained(
+    input_items: list[JsonValue],
+    prefix_end: int,
+) -> bool:
+    suffix_call_ids = {
+        item.get("call_id")
+        for item in input_items[prefix_end:]
+        if isinstance(item, dict)
+        and _http_bridge_input_item_type(item) == "tool_search_call"
+        and isinstance(item.get("call_id"), str)
+    }
+    first_suffix_call_output_index = len(input_items)
+    output_by_call_id: dict[str, tuple[int, JsonValue]] = {}
+    duplicate_output_call_ids: set[str] = set()
+    for output_index in range(prefix_end, len(input_items)):
+        output = input_items[output_index]
+        if not isinstance(output, dict) or _http_bridge_input_item_type(output) != "tool_search_output":
+            continue
+        if "status" in output and not isinstance(output.get("status"), str):
+            return False
+        call_id = output.get("call_id")
+        if not isinstance(call_id, str) or not call_id.strip():
+            continue
+        if call_id in suffix_call_ids:
+            first_suffix_call_output_index = min(first_suffix_call_output_index, output_index)
+        if call_id in output_by_call_id:
+            duplicate_output_call_ids.add(call_id)
+        else:
+            output_by_call_id[call_id] = (output_index, output)
+
+    seen_call_ids: set[str] = set()
+    previous_output_index = -1
+    for call_index in range(prefix_end):
+        call = input_items[call_index]
+        if _http_bridge_input_item_type(call) != "tool_search_call":
+            continue
+        if not isinstance(call, dict):
+            return False
+        if "status" in call and not isinstance(call.get("status"), str):
+            return False
+        call_id = call.get("call_id")
+        if (
+            not isinstance(call_id, str)
+            or not call_id.strip()
+            or call_id in seen_call_ids
+            or call_id in suffix_call_ids
+        ):
+            return False
+        seen_call_ids.add(call_id)
+        indexed_output = output_by_call_id.get(call_id)
+        if indexed_output is None or call_id in duplicate_output_call_ids:
+            return False
+        output_index, output = indexed_output
+        # Every prefix call precedes every suffix call, so its output must too.
+        if not previous_output_index < output_index < first_suffix_call_output_index:
+            return False
+        previous_output_index = output_index
+        if not responses_input_items_are_self_contained_fresh_replay(
+            [
+                _strip_http_bridge_replayed_tool_search_id(call),
+                _strip_http_bridge_replayed_tool_search_id(output),
+            ]
+        ):
+            return False
+    return True
 
 
 def _is_http_bridge_previous_response_output_item(item: JsonValue) -> bool:
     item_type = _http_bridge_input_item_type(item)
-    if item_type in {"reasoning", "function_call", "custom_tool_call", "apply_patch_call"}:
+    if item_type in {"reasoning", "function_call", "custom_tool_call", "apply_patch_call", "tool_search_call"}:
         return _has_http_bridge_response_output_marker(item)
     if item_type != "message" or not isinstance(item, dict):
         return False
     role = item.get("role")
     return role == "assistant" and _has_http_bridge_response_output_marker(item)
+
+
+def _strip_http_bridge_replayed_tool_search_id(item: JsonValue) -> JsonValue:
+    if (
+        not isinstance(item, dict)
+        or _http_bridge_input_item_type(item) not in {"tool_search_call", "tool_search_output"}
+        or "id" not in item
+    ):
+        return item
+    stripped = dict(item)
+    stripped.pop("id", None)
+    return stripped
 
 
 def _has_http_bridge_response_output_marker(item: JsonValue) -> bool:
@@ -1156,7 +1241,7 @@ def _has_http_bridge_response_output_marker(item: JsonValue) -> bool:
     if isinstance(item_id, str) and item_id.strip():
         return True
     status = item.get("status")
-    return status in {"completed", "in_progress"}
+    return isinstance(status, str) and status in {"completed", "in_progress"}
 
 
 def _http_bridge_input_item_type(item: JsonValue) -> str | None:
@@ -3395,10 +3480,22 @@ def _record_http_bridge_stuck_retire(
     ).inc()
 
 
-def _http_bridge_payload_without_previous_response_id(payload: ResponsesRequest) -> ResponsesRequest:
+def _http_bridge_payload_for_recovery_journal(payload: ResponsesRequest) -> ResponsesRequest:
+    """Remove only the anchor; the journal key preserves raw client item IDs."""
     if payload.previous_response_id is None:
         return payload
     return payload.model_copy(update={"previous_response_id": None})
+
+
+def _http_bridge_payload_without_previous_response_id(payload: ResponsesRequest) -> ResponsesRequest:
+    if not isinstance(payload.input, list):
+        if payload.previous_response_id is None:
+            return payload
+        return payload.model_copy(update={"previous_response_id": None})
+    replay_safe_input_items = [_strip_http_bridge_replayed_tool_search_id(item) for item in payload.input]
+    if payload.previous_response_id is None and replay_safe_input_items == payload.input:
+        return payload
+    return payload.model_copy(update={"previous_response_id": None, "input": replay_safe_input_items})
 
 
 def _http_bridge_previous_response_error_envelope(
@@ -3934,6 +4031,7 @@ for _helper_name in (
     "_record_http_bridge_prewarm_outcome",
     "_record_http_bridge_stuck_retire",
     "_http_bridge_payload_without_previous_response_id",
+    "_http_bridge_payload_for_recovery_journal",
     "_http_bridge_previous_response_error_envelope",
     "_http_bridge_continuity_lost_error_envelope",
     "_http_bridge_owner_lookup_unavailable_error_envelope",

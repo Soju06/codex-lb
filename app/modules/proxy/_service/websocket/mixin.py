@@ -3292,6 +3292,7 @@ class _WebSocketMixin:
         client_full_resend_payload: ResponsesRequest | None = None
         client_full_resend_input_items: list[JsonValue] | None = None
         client_full_resend_retry_safe = False
+        client_previous_response_id = responses_payload.previous_response_id
         if responses_payload.previous_response_id is not None and isinstance(responses_payload.input, list):
             previous_response_input_items = cast(list[JsonValue], responses_payload.input)
             client_full_resend_input_items = previous_response_input_items
@@ -3342,6 +3343,7 @@ class _WebSocketMixin:
         goal_restart_full_resend = _request_allows_unavailable_legacy_owner_abandonment(responses_payload)
         restart_affinity_payload = responses_payload
         session_anchor = None
+        session_anchor_covers_context = False
         if not goal_restart_full_resend:
             session_anchor = _websocket_continuity_anchor_for_payload(
                 continuity_state,
@@ -3350,6 +3352,10 @@ class _WebSocketMixin:
                 api_key_id=refreshed_api_key.id if refreshed_api_key is not None else None,
             )
         if session_anchor is not None:
+            # A later completion can change the shared state during routing or reservation.
+            session_anchor_covers_context = (
+                continuity_state is not None and continuity_state.last_completed_input_covers_context
+            )
             original_input_items = cast(list[JsonValue], responses_payload.input)
             original_input_item_count = len(original_input_items)
             original_input_fingerprint = _facade()._fingerprint_input_items(original_input_items)
@@ -3436,6 +3442,12 @@ class _WebSocketMixin:
         request_state.require_security_work_authorized = capability_route.require_security_work_authorized
         request_state.durable_capability_lineage_required = capability_route.require_security_work_authorized
         original_full_resend_input: JsonValue | None = None
+        if session_anchor is not None:
+            request_state.input_covers_anchor_context = session_anchor_covers_context
+        else:
+            request_state.input_covers_anchor_context = (
+                client_previous_response_id is None or client_full_resend_retry_safe
+            )
         if session_anchor is not None:
             request_state.proxy_injected_previous_response_id = True
             request_state.input_item_count = original_input_item_count or request_state.input_item_count

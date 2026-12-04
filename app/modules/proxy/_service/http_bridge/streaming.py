@@ -471,6 +471,7 @@ class _VerifiedDurableFullResend:
             canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
         ) or (
             pending_tool_calls is not None
+            and not replay_projection.omitted_tool_after_followup
             and responses_input_suffix_matches_pending_tool_calls(
                 replay_projection.input_items,
                 stored_count=replay_projection.stored_prefix_count,
@@ -1603,6 +1604,7 @@ class _HTTPBridgeStreamingMixin:
                 canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
             ) or (
                 lookup.latest_pending_tool_calls is not None
+                and not replay_projection.omitted_tool_after_followup
                 and responses_input_suffix_matches_pending_tool_calls(
                     replay_projection.input_items,
                     stored_count=replay_projection.stored_prefix_count,

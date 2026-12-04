@@ -160,6 +160,8 @@ class AccountNeutralReplayProjection:
     developer message look canonical.
     """
 
+    omitted_tool_after_followup: bool = False
+
 
 def project_responses_input_for_account_neutral_fresh_replay(
     input_items: list[JsonValue],
@@ -180,12 +182,19 @@ def project_responses_input_for_account_neutral_fresh_replay(
     projected_items: list[JsonValue] = []
     projected_stored_count = 0
     canonical_lite_developer_index: int | None = None
+    fresh_followup_seen = False
+    omitted_tool_after_followup = False
     prefix_begins_with_lite_tool_bundle = stored_count >= 2 and _is_canonical_lite_tool_bundle(input_items[0])
     for index, item in enumerate(input_items):
         projected_item = _project_account_neutral_replay_item(
             item,
             preserve_developer_message_ids=preserve_developer_message_ids,
         )
+        if index >= stored_count and isinstance(item, dict):
+            if projected_item is None and item.get("type") != "reasoning" and fresh_followup_seen:
+                omitted_tool_after_followup = True
+            elif _is_fresh_followup_input(item):
+                fresh_followup_seen = True
         if projected_item is not None:
             projected_items.append(projected_item)
             # The canonical position is the bundle's original immediate
@@ -206,6 +215,7 @@ def project_responses_input_for_account_neutral_fresh_replay(
         input_items=projected_items,
         stored_prefix_count=projected_stored_count,
         canonical_lite_developer_index=canonical_lite_developer_index,
+        omitted_tool_after_followup=omitted_tool_after_followup,
     )
 
 

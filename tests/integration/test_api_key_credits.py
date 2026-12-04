@@ -116,6 +116,59 @@ async def test_credit_reservations_cannot_double_spend_and_release_exactly(async
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reset_window", [False, True])
+async def test_released_credit_reservation_charges_fast_once_and_respects_reset(async_client, reset_window) -> None:
+    async with SessionLocal() as session:
+        repo = ApiKeysRepository(session)
+        service = ApiKeysService(repo)
+        key = await service.create_key(
+            ApiKeyCreateData(
+                name="credit-late-usage",
+                allowed_models=None,
+                limits=[
+                    LimitRuleInput(limit_type="credits", limit_window="5h", max_value=3),
+                    LimitRuleInput(limit_type="total_tokens", limit_window="5h", max_value=1_000_000),
+                ],
+            )
+        )
+        reservation = await service.enforce_limits_for_request(
+            key.id,
+            request_model="gpt-6.1-sol",
+            request_service_tier="fast",
+            request_usage_budget=ApiKeyRequestUsageBudget(input_tokens=1_000, output_tokens=0),
+        )
+        assert reservation is not None
+        await service.release_usage_reservation(reservation.reservation_id)
+        limits = {limit.limit_type: limit for limit in await repo.get_limits_by_key(key.id)}
+        assert all(limit.current_value == 0 for limit in limits.values())
+        if reset_window:
+            credits = limits[LimitType.CREDITS]
+            assert await repo.reset_limit(
+                credits.id, expected_reset_at=credits.reset_at, new_reset_at=credits.reset_at + timedelta(hours=5)
+            )
+            await repo.commit()
+
+    async def settle() -> bool:
+        async with SessionLocal() as session:
+            return await ApiKeysService(ApiKeysRepository(session)).fail_usage_reservation(
+                reservation.reservation_id,
+                model="response-model-snapshot",
+                service_tier="response-tier-snapshot",
+                input_tokens=100_000,
+                output_tokens=0,
+                cached_input_tokens=100_000,
+            )
+
+    assert await asyncio.gather(settle(), settle()) == [True, True]
+    async with SessionLocal() as session:
+        repo = ApiKeysRepository(session)
+        limits = {limit.limit_type: limit.current_value for limit in await repo.get_limits_by_key(key.id)}
+        assert limits == {LimitType.CREDITS: 0 if reset_window else 50_000_000, LimitType.TOTAL_TOKENS: 0}
+        stored = await repo.get_usage_reservation(reservation.reservation_id)
+        assert stored is not None and stored.status == "failed"
+
+
+@pytest.mark.asyncio
 async def test_credit_pricing_basis_survives_sessions_and_response_metadata(async_client) -> None:
     async with SessionLocal() as session:
         service = ApiKeysService(ApiKeysRepository(session))

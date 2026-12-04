@@ -83,10 +83,10 @@ def _credit_migration_context(monkeypatch: pytest.MonkeyPatch):
             connection.execute(
                 text(
                     "CREATE TABLE api_key_usage_reservation_items "
-                    "(limit_type TEXT, reserved_delta BIGINT, actual_delta BIGINT)"
+                    "(limit_type TEXT, reserved_delta BIGINT, actual_delta BIGINT, reservation_id TEXT)"
                 )
             )
-            connection.execute(text("CREATE TABLE api_key_usage_reservations (id TEXT)"))
+            connection.execute(text("CREATE TABLE api_key_usage_reservations (id TEXT, status TEXT)"))
             monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(connection)))
             yield migration, connection
     finally:
@@ -96,8 +96,8 @@ def _credit_migration_context(monkeypatch: pytest.MonkeyPatch):
 def test_credit_migration_preserves_counters_and_reservations(_credit_migration_context) -> None:
     migration, connection = _credit_migration_context
     connection.execute(text("INSERT INTO api_key_limits VALUES ('credits', 60, 2), ('total_tokens', 100, 7)"))
-    connection.execute(text("INSERT INTO api_key_usage_reservation_items VALUES ('credits', 1, NULL)"))
-    connection.execute(text("INSERT INTO api_key_usage_reservations VALUES ('existing')"))
+    connection.execute(text("INSERT INTO api_key_usage_reservation_items VALUES ('credits', 1, NULL, 'existing')"))
+    connection.execute(text("INSERT INTO api_key_usage_reservations VALUES ('existing', 'released')"))
     migration.upgrade()
     migration.upgrade()  # Rewound ledger: current units must not be scaled twice.
     assert connection.execute(text("SELECT max_value, current_value FROM api_key_limits")).all() == [
@@ -119,7 +119,31 @@ def test_credit_migration_preserves_counters_and_reservations(_credit_migration_
 def test_credit_migration_checks_all_tables_before_conversion(_credit_migration_context) -> None:
     migration, connection = _credit_migration_context
     connection.execute(text("INSERT INTO api_key_limits VALUES ('credits', 1, 0)"))
-    connection.execute(text("INSERT INTO api_key_usage_reservation_items VALUES ('credits', 92233720369, NULL)"))
+    connection.execute(
+        text("INSERT INTO api_key_usage_reservation_items VALUES ('credits', 92233720369, NULL, 'existing')")
+    )
     with pytest.raises(RuntimeError, match="storage range"):
         migration.upgrade()
     assert connection.execute(text("SELECT max_value FROM api_key_limits")).scalar_one() == 1
+
+
+@pytest.mark.parametrize("status", ["reserved", "settling"])
+def test_credit_migration_requires_pending_legacy_reservations_to_drain(_credit_migration_context, status) -> None:
+    migration, connection = _credit_migration_context
+    connection.execute(text("INSERT INTO api_key_limits VALUES ('credits', 60, 2)"))
+    connection.execute(text("INSERT INTO api_key_usage_reservations VALUES ('pending', :status)"), {"status": status})
+    connection.execute(text("INSERT INTO api_key_usage_reservation_items VALUES ('credits', 1, NULL, 'pending')"))
+    with pytest.raises(RuntimeError, match="pending API-key credit reservations"):
+        migration.upgrade()
+    assert connection.execute(text("SELECT max_value FROM api_key_limits")).scalar_one() == 60
+    assert connection.execute(text("SELECT reserved_delta FROM api_key_usage_reservation_items")).scalar_one() == 1
+    assert not migration._has_credit_tier(connection)
+
+    connection.execute(text("UPDATE api_key_usage_reservations SET status = 'released' WHERE id = 'pending'"))
+    connection.execute(text("INSERT INTO api_key_usage_reservations VALUES ('non-credit', 'reserved')"))
+    connection.execute(
+        text("INSERT INTO api_key_usage_reservation_items VALUES ('total_tokens', 1, NULL, 'non-credit')")
+    )
+    migration.upgrade()
+    assert connection.execute(text("SELECT max_value FROM api_key_limits")).scalar_one() == 60 * CREDIT_SCALE
+    assert migration._has_credit_tier(connection)

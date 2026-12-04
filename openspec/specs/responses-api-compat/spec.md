@@ -1015,6 +1015,22 @@ and durable circuit state.
 - **AND** a retirement that registration was deferring runs once the session
   is unowned
 
+### Requirement: Preserve absent retry cooldowns across storage
+
+The HTTP bridge MUST represent the absence of a retry cooldown as zero when translating between process and storage clocks. A missing row or a nonpositive stored deadline MUST NOT create a half-open admission. A positive deadline MUST retain the existing cooldown and expiry behavior.
+
+#### Scenario: Reload a row without a cooldown
+
+- **GIVEN** a durable hard-affinity retry circuit with a zero or negative deadline
+- **WHEN** two ordinary requests are admitted across reloads of that row
+- **THEN** neither request claims a half-open probe and both may proceed
+
+#### Scenario: Persist a strike without a cooldown
+
+- **WHEN** a strike leaves the process-local cooldown at zero
+- **THEN** its durable write carries a zero deadline
+- **AND** adopting that returned deadline does not claim a half-open probe
+
 ### Requirement: Long Codex websocket turns tolerate extended upstream silence
 The default compact request budget MUST be at least 180 seconds, and the default upstream stream idle timeout MUST be at least 600 seconds, so long-running Codex turns can survive expensive compaction or tool execution without a local proxy watchdog ending the turn prematurely. Responses streams over both HTTP and WebSocket transports MUST use `http_responses_stream_request_budget_seconds` when it is configured; they MUST fall back to `proxy_request_budget_seconds` only when no stream-specific budget is available.
 
@@ -10909,6 +10925,19 @@ still awaiting I/O.
 - **THEN** the key is quarantined and the probe is planned without the dead anchor
 - **AND** the probe resends full history rather than the dead anchor
 
+### Requirement: Post-terminal health failures preserve stream completion
+After publishing a terminal Responses event, the proxy MUST log ordinary failures from subsequent account-error health writes without emitting another terminal event or aborting stream completion. This MUST apply to first-event, later-event, and raised upstream errors, with and without an API-key reservation. Required reservation settlement MUST precede the health write. Cancellation MUST retain its existing propagation and cleanup behavior.
+
+#### Scenario: Account health persistence fails after a terminal response
+- **WHEN** an upstream failure produces a terminal response and the subsequent account-error health write raises an ordinary exception
+- **THEN** the client receives exactly one terminal event with the original response error and the stream completes normally
+- **AND** the health-write failure is logged with exception information
+
+#### Scenario: Keyed health persistence fails after ordered settlement
+- **WHEN** a keyed continuation fails and its account-error health write raises after reservation settlement
+- **THEN** settlement completes before the health write is attempted
+- **AND** the client receives only the intended owner-unavailable terminal response
+
 ### Requirement: Eventless bridge failures terminate with a stable response id
 
 When an anchored HTTP bridge continuation fails before any downstream response
@@ -10956,18 +10985,38 @@ Background HTTP bridge transcript persistence MUST continue processing eligible 
 - **WHEN** the batcher closes
 - **THEN** it cancels and awaits the flusher without starting another batch
 
-### Requirement: Preserve absent retry cooldowns across storage
+### Requirement: Retry health preserves upstream quota reset evidence
 
-The HTTP bridge MUST represent the absence of a retry cooldown as zero when translating between process and storage clocks. A missing row or a nonpositive stored deadline MUST NOT create a half-open admission. A positive deadline MUST retain the existing cooldown and expiry behavior.
+When HTTP bridge or direct WebSocket retry handling records a rate-limit or
+quota failure, the service MUST retain valid upstream `resets_at` and
+`resets_in_seconds` evidence for account-health settlement. Deferred keyed
+health MUST retain the evidence until API-key reservation settlement completes.
+Existing reset validation, missing-metadata fallbacks, required account
+ownership, and replay safety requirements MUST remain enforced.
 
-#### Scenario: Reload a row without a cooldown
+#### Scenario: A long reset permits existing owner retirement
 
-- **GIVEN** a durable hard-affinity retry circuit with a zero or negative deadline
-- **WHEN** two ordinary requests are admitted across reloads of that row
-- **THEN** neither request claims a half-open probe and both may proceed
+- **GIVEN** a hard-affinity HTTP bridge owner receives a usage-limit rejection with a reset beyond the next request's recovery budget
+- **WHEN** retry handling records that owner's health
+- **THEN** the stored reset reflects the upstream deadline
+- **AND** a later eligible request can use existing owner retirement and continue on a healthy replacement
+- **AND** an explicit client anchor or a file pin does not authorize cross-account dispatch
 
-#### Scenario: Persist a strike without a cooldown
+#### Scenario: Keyed retry retains reset evidence until settlement
 
-- **WHEN** a strike leaves the process-local cooldown at zero
-- **THEN** its durable write carries a zero deadline
-- **AND** adopting that returned deadline does not claim a half-open probe
+- **WHEN** a retryable upstream error with absolute or relative reset metadata arrives for a request with an unsettled API-key reservation
+- **THEN** the deferred health penalty retains that metadata
+- **AND** account health is written only after reservation settlement
+- **AND** a relative reset is measured from receipt of the error, with a valid absolute reset taking precedence
+- **AND** settlement at or after that deadline MUST NOT reapply the expired rate-limit or quota penalty
+
+#### Scenario: Direct WebSocket retries retain equivalent evidence
+
+- **WHEN** a direct WebSocket pre-created retry or accepted output-free replay records upstream account health
+- **THEN** it retains the parsed reset metadata from the original error frame
+- **AND** existing file ownership and client-anchor restrictions remain enforced
+
+#### Scenario: Invalid reset metadata retains fallback behavior
+
+- **WHEN** an upstream limit error omits reset metadata or supplies invalid values, including JSON booleans
+- **THEN** existing Retry-After or fallback cooldown behavior applies without a secondary parsing failure

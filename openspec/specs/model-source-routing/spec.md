@@ -180,10 +180,14 @@ retirement evidence.
 - **WHEN** a durable turn-state lookup records retirement
 - **THEN** the bridge runs its ordinary recovery without sending the request to a model source
 
-
 #### Scenario: Latest turn state matches distinct account owners
 
 - **GIVEN** no alias row exists for the requested turn-state token
 - **AND** eligible durable sessions in the same API-key scope record the token for different accounts
 - **WHEN** HTTP Responses resolves the turn-state owner
 - **THEN** it fails closed with `continuity_owner_conflict` before dispatch
+
+#### Scenario: A retired row also records a live owner's latest turn state
+
+- **WHEN** same-scope durable rows record the token and only one has a live owner
+- **THEN** the bridge preserves the live owner even if the retired row is newer

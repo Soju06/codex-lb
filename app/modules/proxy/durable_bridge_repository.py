@@ -1022,17 +1022,16 @@ class DurableBridgeRepository:
         )
         result = await self._session.execute(statement)
         rows = result.scalars().all()
-        eligible_owners = {
-            row.account_id
+        live_rows = [
+            row
             for row in rows
-            if row.account_id is not None
-            and not _bridge_continuity_is_abandoned(row.continuity_abandoned_at, row.continuity_abandonment_scope)
-        }
-        # Recency breaks ties among rows, but cannot break ties between owners.
-        resolve_required_account_id(
-            *((f"durable latest turn state {index}", owner) for index, owner in enumerate(sorted(eligible_owners), 1))
-        )
-        return _to_snapshot(rows[0] if rows else None)
+            if not _bridge_continuity_is_abandoned(row.continuity_abandoned_at, row.continuity_abandonment_scope)
+        ]
+        eligible_owners = {row.account_id for row in live_rows if row.account_id is not None}
+        resolve_required_account_id(*(("durable latest turn state", owner) for owner in eligible_owners))
+        # A retired row carries recovery evidence only if no live row matches.
+        candidates = live_rows or rows
+        return _to_snapshot(candidates[0] if candidates else None)
 
     async def find_session_by_latest_response_id(
         self,

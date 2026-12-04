@@ -168,15 +168,13 @@ async def test_http_bridge_turn_state_recovery_precedes_model_sources(
             allow_takeover=True,
         )
         if lookup_state == "retired-pair":
-            # Keep the retired row eligible by state, but below the live owner
-            # in the existing recency order.
             async with SessionLocal() as session:
                 await session.execute(
                     update(HttpBridgeSessionRecord)
                     .where(HttpBridgeSessionRecord.id == duplicate.session_id)
                     .values(
                         continuity_abandonment_scope="request_path",
-                        last_seen_at=to_utc_naive(utcnow()) - timedelta(minutes=1),
+                        last_seen_at=to_utc_naive(utcnow()) + timedelta(minutes=1),
                     )
                 )
                 await session.commit()

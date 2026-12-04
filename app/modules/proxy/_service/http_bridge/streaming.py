@@ -471,6 +471,7 @@ class _VerifiedDurableFullResend:
             canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
         ) or (
             pending_tool_calls is not None
+            and not replay_projection.omitted_tool_after_followup
             and responses_input_suffix_matches_pending_tool_calls(
                 replay_projection.input_items,
                 stored_count=replay_projection.stored_prefix_count,
@@ -1603,6 +1604,7 @@ class _HTTPBridgeStreamingMixin:
                 canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
             ) or (
                 lookup.latest_pending_tool_calls is not None
+                and not replay_projection.omitted_tool_after_followup
                 and responses_input_suffix_matches_pending_tool_calls(
                     replay_projection.input_items,
                     stored_count=replay_projection.stored_prefix_count,
@@ -2284,6 +2286,15 @@ class _HTTPBridgeStreamingMixin:
                 return False
             if durable_lookup.account_id != retiring_account_id:
                 return False
+            if (
+                durable_lookup.latest_pending_tool_calls
+                and durable_full_resend_anchor_count is not None
+                and not durable_full_resend_allows_account_neutral_replay()
+            ):
+                # Retiring the owner also resends this body on another account.
+                # For a full resend of a pending tool batch, honor the same
+                # context and account-neutral checks as explicit fresh replay.
+                return False
             owner_retirement_attempted = True
             retired = await self._durable_bridge.retire_continuity_owner_if_unavailable(
                 session_id=durable_lookup.session_id,
@@ -2702,7 +2713,11 @@ class _HTTPBridgeStreamingMixin:
                         else:
                             if _http_bridge_durable_lookup_allows_turn_state_takeover(fresh_turn_state_lookup):
                                 durable_lookup = fresh_turn_state_lookup
+                                # The refreshed lookup can name a different required tool batch or prefix.
                                 durable_full_resend_context_rejection = None
+                                durable_full_resend_retains_required_context_cache = None
+                                durable_full_resend_fresh_payload = None
+                                durable_full_resend_is_account_neutral = None
                                 if fresh_turn_state_lookup is None:
                                     durable_full_resend_anchor_count = None
                                     durable_full_resend_anchor_fingerprint = None

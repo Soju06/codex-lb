@@ -160,6 +160,8 @@ class AccountNeutralReplayProjection:
     developer message look canonical.
     """
 
+    omitted_tool_after_followup: bool = False
+
 
 def project_responses_input_for_account_neutral_fresh_replay(
     input_items: list[JsonValue],
@@ -180,12 +182,19 @@ def project_responses_input_for_account_neutral_fresh_replay(
     projected_items: list[JsonValue] = []
     projected_stored_count = 0
     canonical_lite_developer_index: int | None = None
+    fresh_followup_seen = False
+    omitted_tool_after_followup = False
     prefix_begins_with_lite_tool_bundle = stored_count >= 2 and _is_canonical_lite_tool_bundle(input_items[0])
     for index, item in enumerate(input_items):
         projected_item = _project_account_neutral_replay_item(
             item,
             preserve_developer_message_ids=preserve_developer_message_ids,
         )
+        if index >= stored_count and isinstance(item, dict):
+            if projected_item is None and item.get("type") != "reasoning" and fresh_followup_seen:
+                omitted_tool_after_followup = True
+            elif isinstance(projected_item, dict) and _is_fresh_followup_input(projected_item):
+                fresh_followup_seen = True
         if projected_item is not None:
             projected_items.append(projected_item)
             # The canonical position is the bundle's original immediate
@@ -206,6 +215,7 @@ def project_responses_input_for_account_neutral_fresh_replay(
         input_items=projected_items,
         stored_prefix_count=projected_stored_count,
         canonical_lite_developer_index=canonical_lite_developer_index,
+        omitted_tool_after_followup=omitted_tool_after_followup,
     )
 
 
@@ -422,6 +432,16 @@ def responses_input_suffix_matches_pending_tool_calls(
         and _fresh_developer_interleave_is_bounded(suffix, index=1)
     ):
         suffix = [suffix[0], suffix[2]]
+    # A goal restart or steer can append user input after a fully settled
+    # prior-response tool batch. Prove that batch independently: new input
+    # must not stand in for a missing parallel call or interrupt its results.
+    first_followup = next(
+        (index for index, item in enumerate(suffix) if isinstance(item, dict) and _is_fresh_followup_input(item)),
+        len(suffix),
+    )
+    if not all(isinstance(item, dict) and _is_fresh_followup_input(item) for item in suffix[first_followup:]):
+        return False
+    suffix = suffix[:first_followup]
     if not all(
         isinstance(item, dict)
         and isinstance(item.get("type"), str)
@@ -612,6 +632,12 @@ def _is_retained_response_message(item: Mapping[str, JsonValue]) -> bool:
 
 def _is_fresh_followup_input(item: Mapping[str, JsonValue]) -> bool:
     item_type = item.get("type")
+    if item.get("id") not in (None, ""):
+        return False
+    if not _internal_chat_message_metadata_is_account_neutral(item.get(_INTERNAL_CHAT_MESSAGE_METADATA_FIELD)):
+        return False
+    if not _input_item_has_only_known_fields(item, item_type if isinstance(item_type, str) else None):
+        return False
     if _is_one_of(item_type, {"input_file", "input_image", "input_text"}):
         return _input_content_part_is_self_contained(item, allow_output=False)
     return (

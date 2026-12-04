@@ -9831,6 +9831,225 @@ async def test_backend_responses_http_bridge_real_selector_recovers_full_resend_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/backend-api/codex/responses", "/v1/responses"])
+@pytest.mark.parametrize("owner_status", [AccountStatus.PAUSED, AccountStatus.QUOTA_EXCEEDED])
+@pytest.mark.parametrize("replay_case", ["account-neutral", "file-pinned", "later-tool-search"])
+async def test_http_bridge_goal_followup_after_complete_tool_batch_leaves_unavailable_owner(
+    async_client, app_instance, monkeypatch, path, owner_status, replay_case
+):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(async_client, "acc_goal_tool_owner", "goal-tool-owner@example.com")
+    owner = await _get_account(owner_id)
+    owner_upstream = _ClosingInterruptedCustomToolUpstreamWebSocket()
+    replacement_upstream = _FakeBridgeUpstreamWebSocket("resp_goal_replacement")
+    connected = []
+
+    async def ensure_fresh(self, account, *, force=False, timeout_seconds):
+        return account
+
+    async def connect(headers, access_token, account_id_header, *, base_url=None, session=None):
+        connected.append(account_id_header)
+        return owner_upstream if account_id_header == owner.chatgpt_account_id else replacement_upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+    session_id = "goal-tool-followup-session"
+    history = [{"role": "user", "content": [{"type": "input_text", "text": "Inspect the workspace"}]}]
+    body = {"model": "gpt-5.1", "instructions": "Continue the diagnostic", "input": history, "stream": True}
+    first = await _collect_sse_events(async_client, path, json_body=body, headers={"session_id": session_id})
+    call = next(event["item"] for event in first if event["type"] == "response.output_item.done")
+    service = get_proxy_service_for_app(app_instance)
+    lookup = await service._durable_bridge.lookup_request_targets(
+        session_key_kind="session_header",
+        session_key_value=session_id,
+        api_key_id=None,
+        turn_state=None,
+        session_header=session_id,
+        previous_response_id=None,
+    )
+    assert lookup is not None
+    assert lookup.latest_pending_tool_calls == {call["call_id"]: "custom_tool_call"}
+
+    replacement_id = await _import_account(
+        async_client, "acc_goal_tool_replacement", "goal-tool-replacement@example.com"
+    )
+    replacement = await _get_account(replacement_id)
+    async with SessionLocal() as session:
+        await session.execute(update(Account).where(Account.id == owner_id).values(status=owner_status))
+        await session.commit()
+    full_resend = [
+        *history,
+        call,
+        {"type": "custom_tool_call_output", "call_id": call["call_id"], "output": "/workspace"},
+        {
+            "type": "message",
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": '<codex_internal_context source="goal">Continue the goal.</codex_internal_context>',
+                }
+            ],
+        },
+    ]
+    if replay_case == "file-pinned":
+        await service._pin_file_account("file_goal_owner", owner_id)
+        fresh_content = full_resend[-1]["content"]
+        assert isinstance(fresh_content, list)
+        fresh_content.append({"type": "input_file", "file_id": "file_goal_owner"})
+    if replay_case == "later-tool-search":
+        full_resend.extend(
+            [
+                {"type": "tool_search_call", "call_id": "later-search", "status": "completed"},
+                {"type": "tool_search_output", "call_id": "later-search", "status": "completed", "output": []},
+            ]
+        )
+    if replay_case != "account-neutral":
+        rejected = await async_client.post(
+            path, json={**body, "input": full_resend}, headers={"session_id": session_id}
+        )
+        assert connected == [owner.chatgpt_account_id]
+        assert not replacement_upstream.sent_text
+        assert rejected.status_code in (502, 503), rejected.text
+        return
+    second = await _collect_sse_events(
+        async_client,
+        path,
+        json_body={**body, "input": full_resend},
+        headers={"session_id": session_id},
+    )
+    assert second[-1]["response"]["id"] == "resp_goal_replacement_1"
+    assert connected == [owner.chatgpt_account_id, replacement.chatgpt_account_id]
+    assert len(owner_upstream.sent_text) == 1
+    assert len(replacement_upstream.sent_text) == 1
+    replay = json.loads(replacement_upstream.sent_text[0])
+    assert "previous_response_id" not in replay
+    assert replay["input"] == [{k: v for k, v in item.items() if k != "id"} for item in full_resend]
+    third = await _collect_sse_events(
+        async_client,
+        path,
+        json_body={
+            **body,
+            "input": [{"role": "user", "content": "Continue on the replacement"}],
+            "previous_response_id": second[-1]["response"]["id"],
+        },
+        headers={"session_id": session_id},
+    )
+    assert third[-1]["response"]["id"] == "resp_goal_replacement_2"
+    assert connected == [owner.chatgpt_account_id, replacement.chatgpt_account_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_refreshed_tool", [False, True])
+async def test_http_bridge_turn_state_takeover_rechecks_full_resend(
+    async_client, app_instance, monkeypatch, include_refreshed_tool
+):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    replacement_id = await _import_account(async_client, "acc_takeover_replay", "takeover-replay@example.com")
+    replacement = await _get_account(replacement_id)
+    service = get_proxy_service_for_app(app_instance)
+    turn_state = "http_turn_refresh_replay_proof"
+    history = [{"role": "user", "content": "Check the result"}]
+    call = {"type": "custom_tool_call", "call_id": "call-old", "name": "echo", "input": "original"}
+    new_call = {**call, "call_id": "call-new", "input": "refreshed"}
+    full_resend = [*history, call, {"type": "custom_tool_call_output", "call_id": "call-old", "output": "ok"}]
+    if include_refreshed_tool:
+        full_resend.extend([new_call, {"type": "custom_tool_call_output", "call_id": "call-new", "output": "ok"}])
+    full_resend.append({"role": "user", "content": "Continue the goal"})
+    original = proxy_module.DurableBridgeLookup(
+        session_id="durable-owner-takeover-replay",
+        canonical_kind="turn_state",
+        canonical_key=turn_state,
+        api_key_scope="__anonymous__",
+        account_id="acc_unavailable_owner",
+        owner_instance_id="remote-owner",
+        owner_epoch=1,
+        lease_expires_at=None,
+        state=HttpBridgeSessionState.ACTIVE,
+        latest_turn_state=turn_state,
+        latest_response_id="resp_owner_anchor",
+        latest_input_item_count=len(history),
+        latest_input_full_fingerprint=proxy_module._fingerprint_input_items(history),
+        latest_pending_tool_calls={
+            "call-old": "custom_tool_call",
+            **({"call-new": "custom_tool_call"} if include_refreshed_tool else {}),
+        },
+    )
+    refreshed = replace(
+        original,
+        owner_instance_id=None,
+        latest_pending_tool_calls={"call-old": "custom_tool_call", "call-new": "custom_tool_call"},
+    )
+    upstream = _FakeBridgeUpstreamWebSocket("resp_refreshed_takeover")
+    looked_up = []
+    attempted = []
+
+    async def lookup(**kwargs):
+        assert kwargs["turn_state"] == turn_state
+        looked_up.append(turn_state)
+        return original if len(looked_up) == 1 else refreshed
+
+    async def can_forward(lookup):
+        return lookup is original
+
+    get_or_create = service._get_or_create_http_bridge_session
+
+    async def create(key, **kwargs):
+        attempted.append((kwargs["durable_lookup"], kwargs["preferred_account_id"]))
+        if len(attempted) == 1:
+            return proxy_module._HTTPBridgeOwnerForward("remote-owner", "http://unused", key)
+        if len(attempted) == 2:
+            assert kwargs["allow_bootstrap_owner_rebind"] is True
+            raise proxy_module.ProxyResponseError(
+                502, proxy_module.openai_error("previous_response_owner_unavailable", "Owner unavailable")
+            )
+        return await get_or_create(key, **kwargs)
+
+    async def forward(**kwargs):
+        if kwargs["payload"].previous_response_id is not None:
+            pytest.fail("expected a full resend without an anchor")
+        raise proxy_module.ProxyResponseError(
+            502, proxy_module.openai_error("bridge_owner_unreachable", "Owner unreachable")
+        )
+        yield ""  # pragma: no cover
+
+    async def ensure_fresh(self, account, *, force=False, timeout_seconds=None):
+        return account
+
+    async def connect(headers, access_token, account_id_header, **kwargs):
+        assert account_id_header == replacement.chatgpt_account_id
+        return upstream
+
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", lookup)
+    monkeypatch.setattr(service, "_http_bridge_can_forward_to_active_owner", can_forward)
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", create)
+    monkeypatch.setattr(service, "_forward_http_bridge_request_to_owner", forward)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+
+    response = await async_client.post(
+        "/v1/responses",
+        json={"model": "gpt-5.1", "instructions": "Continue", "input": full_resend},
+        headers={"x-codex-turn-state": turn_state},
+    )
+    assert looked_up == [turn_state, turn_state]
+    assert attempted[0][0] is original
+    assert attempted[1] == (refreshed, refreshed.account_id)
+    if not include_refreshed_tool:
+        assert response.status_code == 502, response.text
+        assert response.json()["error"]["code"] == "previous_response_owner_unavailable"
+        assert len(attempted) == 2
+        assert not upstream.sent_text
+        return
+    assert response.status_code == 200, response.text
+    assert response.json()["id"] == "resp_refreshed_takeover_1"
+    assert attempted[2:] == [(None, None)]
+    replay = json.loads(upstream.sent_text[0])
+    assert "previous_response_id" not in replay
+    assert replay["input"] == full_resend
+
+
+@pytest.mark.asyncio
 async def test_backend_responses_http_bridge_declines_cross_account_anchor_and_settles(
     async_client, app_instance, monkeypatch
 ):

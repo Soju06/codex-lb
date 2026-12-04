@@ -74,6 +74,7 @@ from app.modules.proxy.helpers import (
     _normalize_error_code,
     _parse_openai_error,
     classify_upstream_failure,
+    keeps_account_in_the_walk,
 )
 from app.modules.proxy.load_balancer import (
     AccountConcurrencyCaps,
@@ -956,10 +957,19 @@ class _CompactMixin:
             ("input file", rewritten_file_account_id),
         )
         deferred_stream_health: list[tuple[Account, Any, str, int | None]] = []
-        deferred_http_500_health: list[tuple[Account, ProxyResponseError, int]] = []
+        deferred_http_500_health: list[tuple[Account, ProxyResponseError, int, bool]] = []
         deferred_proxy_health: list[tuple[Account, ProxyResponseError]] = []
         deferred_permanent_health: list[tuple[Account, str]] = []
         settlement_attempted = False
+
+        async def record_http_500_health(
+            account: Account, exc: ProxyResponseError, extra_errors: int, model_capacity: bool
+        ) -> None:
+            await proxy._handle_proxy_error(account, exc)
+            if model_capacity:
+                await proxy._load_balancer.record_model_capacity_errors(account, extra_errors)
+            else:
+                await proxy._load_balancer.record_errors(account, extra_errors)
 
         async def flush_deferred_health() -> None:
             stream_pending = list(deferred_stream_health)
@@ -985,10 +995,9 @@ class _CompactMixin:
                         request_id,
                         exc_info=True,
                     )
-            for failed_account, failed_exc, extra_error_count in http_500_pending:
+            for failed_account, failed_exc, extra_error_count, model_capacity in http_500_pending:
                 try:
-                    await proxy._handle_proxy_error(failed_account, failed_exc)
-                    await proxy._load_balancer.record_errors(failed_account, extra_error_count)
+                    await record_http_500_health(failed_account, failed_exc, extra_error_count, model_capacity)
                 except Exception:
                     logger.warning(
                         "Failed to flush deferred compact HTTP 500 health account_id=%s request_id=%s",
@@ -1918,6 +1927,11 @@ class _CompactMixin:
                                 break
                             refresh_retry_used = True
                             continue
+                        error = _parse_openai_error(exc.payload)
+                        code = _normalize_error_code(
+                            error.code if error else None,
+                            error.type if error else None,
+                        )
                         if exc.status_code == 500:
                             transient_retries += 1
                             if (
@@ -1944,22 +1958,30 @@ class _CompactMixin:
                                 account.id,
                                 transient_retries,
                             )
+                            # A 500 takes this branch instead of the failover
+                            # decision below, so the account-selection answer is
+                            # taken here: a rejection that describes the
+                            # requested model rather than the account must leave
+                            # the account in the walk, or the next selection is
+                            # pushed onto a sibling that cannot serve the model
+                            # either.
+                            classified = classify_upstream_failure(
+                                error_code=code,
+                                error=_upstream_error_from_openai(error),
+                                http_status=exc.status_code,
+                                phase="first_event",
+                            )
+                            keep_account_in_walk = keeps_account_in_the_walk(classified)
+                            health = (account, exc, transient_retries - 1, keep_account_in_walk)
                             if api_key is not None and api_key_reservation is not None:
-                                deferred_http_500_health.append((account, exc, transient_retries - 1))
+                                deferred_http_500_health.append(health)
                             else:
-                                await proxy._handle_proxy_error(account, exc)
-                                # Record remaining errors so total equals transient_retries,
-                                # meeting the load balancer backoff threshold (error_count >= 3).
-                                await proxy._load_balancer.record_errors(account, transient_retries - 1)
+                                await record_http_500_health(*health)
+                            if not keep_account_in_walk:
+                                excluded_account_ids.add(account.id)
                             last_exc = exc
-                            excluded_account_ids.add(account.id)
                             transient_exhausted = True
                             break  # break inner loop → outer loop tries different account
-                        error = _parse_openai_error(exc.payload)
-                        code = _normalize_error_code(
-                            error.code if error else None,
-                            error.type if error else None,
-                        )
                         error_message = error.message if error else None
                         network_recovery.account_id = account.id
                         recovery_decision = await network_recovery.wait(
@@ -2097,7 +2119,9 @@ class _CompactMixin:
                                 # recovery eligible for the remaining attempts.
                                 owner_quota_failover_eligible = True
                             last_exc = exc
-                            excluded_account_ids.add(account.id)
+                            keep_account_in_walk = keeps_account_in_the_walk(classified)
+                            if not keep_account_in_walk:
+                                excluded_account_ids.add(account.id)
                             await record_or_defer_stream_health(
                                 account,
                                 _upstream_error_from_openai(error),

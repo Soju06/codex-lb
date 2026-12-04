@@ -1746,22 +1746,12 @@ class LoadBalancer:
             handle_permanent_failure(state, error_code)
             self._sync_runtime_state(account, state)
             async with self._repo_factory() as repos:
-                # Guard the DB permanent-status downgrade on the refresh-token
-                # ciphertext this replica currently holds so a concurrent peer
-                # re-auth/import rotation (which changes the ciphertext) is never
-                # clobbered back to a permanent-failure status. On the refresh
-                # path AuthManager._handle_permanent_refresh_failure is the
-                # PRIMARY guarded authority: it has already CAS-written the
-                # downgrade and, in the single-caller case, mutated THIS object's
-                # status to the failure status, so the predicate inside
-                # _persist_state_if_current sees no status change and issues no
-                # redundant write (exactly one guarded downgrade total). This
-                # guarded write covers only the callers whose in-memory object
-                # did not go through that CAS -- an intra-process singleflight
-                # joiner sharing the winner's permanent error, and non-refresh
-                # permanent failures -- without reintroducing the unguarded
-                # update_status that would clobber a peer's ACTIVE/rotated repair
-                # and tear down its live sticky/bridge sessions.
+                # AuthManager._handle_permanent_refresh_failure already writes
+                # the guarded downgrade and updates the refresh caller's object,
+                # so _persist_state_if_current skips that redundant write.
+                # Singleflight joiners and callers outside refresh may still
+                # need the write. Guard it with the refresh-token ciphertext
+                # to preserve a peer's re-auth/import repair and live sessions.
                 downgraded = await self._persist_state_if_current(
                     repos.accounts,
                     account,
@@ -1775,6 +1765,15 @@ class LoadBalancer:
 
     async def record_error(self, account: Account) -> None:
         await self.record_errors(account, 1)
+
+    async def record_model_capacity_errors(self, account: Account, count: int = 1) -> None:
+        """Record failed outcomes without arming account-wide transient backoff."""
+        if count < 1:
+            return
+        lock = await self._get_account_lock(account.id)
+        async with lock:
+            runtime = self._runtime.setdefault(account.id, RuntimeState())
+            record_outcome_locked(runtime, self._clock.time(), success=False, count=count)
 
     async def record_error_backoff(self, account: Account) -> None:
         """Record one error and immediately enter the bounded transient backoff."""

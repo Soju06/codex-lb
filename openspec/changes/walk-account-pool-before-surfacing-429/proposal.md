@@ -25,8 +25,7 @@ Two message-classification gaps make this worse:
    *does this rejection justify excluding the account for the rest of the
    request?* Today nothing asks it, so once the walk is unbounded a capacity
    rejection would rotate the whole pool for a condition no account can serve.
-2. The mirror case is a live bug. A code-less 429 — or an
-   `invalid_request_error` — whose message asserts the usage limit normalizes
+2. A code-less 429 whose message asserts the usage limit normalizes
    to `upstream_error` and classifies `retryable_transient`, which makes
    `is_upstream_burst_rejection` true. The proxy then applies bounded
    same-account backoff **to an account that is actually out of quota**, waits
@@ -46,11 +45,12 @@ is exhausted.
   producing today's `failure_class` for every envelope that already carries a
   code — no existing classification is inverted — and additionally reports
   whether the walk may move off this account. Account selection reads that
-  answer; account health keeps reading `failure_class`. It is true for every
-  walkable class and false only for a model-capacity rejection, even under a
-  rate-limit code. A usage-limit message additionally raises the class from
-  `retryable_transient` to `rate_limit`, but only for the two codes that carry
-  no classification decision of their own. No second classifier is introduced.
+  answer. Rate-limit and quota
+  classifications exclude the account. A retryable transient failure excludes
+  the account unless the message describes model capacity alone. Capacity-only
+  attempts still count as failed outcomes and leave account-wide backoff untouched.
+  A non-retryable failure ends the walk. A usage-limit assertion raises
+  `upstream_error` from `retryable_transient` to `rate_limit`.
 - **The walk is bounded by the pool, not by a constant.**
   `failover_decision` takes `more_candidates_possible: bool` instead of
   `candidates_remaining: int`, and the `non_retryable` check moves ahead of the

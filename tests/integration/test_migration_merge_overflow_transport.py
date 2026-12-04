@@ -13,7 +13,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Connection, Engine
 
-from app.db.migrate import _build_alembic_config, check_schema_drift, run_upgrade
+from app.db.migrate import MigrationBootstrapError, _build_alembic_config, check_schema_drift, run_upgrade
 
 pytestmark = pytest.mark.integration
 
@@ -22,6 +22,8 @@ _OVERFLOW = "20260908_000000_add_subscription_overflow"
 _TRANSPORT = "20260908_000000_replace_upstream_stream_transport_default_sentinel"
 _PARENTS = (_OVERFLOW, _TRANSPORT)
 _MERGE = "20260908_020000_merge_overflow_transport_heads"
+_BUNDLE_MERGE = "20260908_010000_merge_account_bundle_and_subscription_overflow_heads"
+_BUNDLE_PARENT = "20260830_010000_merge_accounts_email_index_and_quota_warmup_heads"
 
 
 @dataclass
@@ -216,7 +218,8 @@ def test_populated_parent_upgrade_and_direct_downgrades_preserve_both_branches(
     # schema empty, so seed it in every starting state and the direct-downgrade
     # cases all run with retained settings and non-empty pins.
     command.downgrade(_build_alembic_config(database.url), _MERGE)
-    assert _revisions(database.engine) == (_MERGE,)
+    # The bundle lineage remains applied alongside the transport merge.
+    assert _revisions(database.engine) == tuple(sorted((_MERGE, _BUNDLE_MERGE)))
     with database.engine.begin() as connection:
         _seed_overflow(connection)
     at_merge = _state(database.engine)
@@ -226,15 +229,15 @@ def test_populated_parent_upgrade_and_direct_downgrades_preserve_both_branches(
 
     for parent in _PARENTS:
         command.downgrade(_build_alembic_config(database.url), parent)
-        # A direct downgrade to either immediate parent executes only the
-        # no-op merge downgrade. Alembic records both unmerged parent heads;
-        # it does not execute either parent's schema-removing downgrade.
-        assert _revisions(database.engine) == tuple(sorted(_PARENTS))
+        # Returning to either parent unwinds the no-op bundle join on the
+        # first pass. The independent email-index lineage remains applied.
+        expected_heads = (*_PARENTS, _BUNDLE_PARENT)
+        assert _revisions(database.engine) == tuple(sorted(expected_heads))
         assert _state(database.engine) == at_merge
         assert check_schema_drift(database.url) == merge_drift
 
         command.upgrade(_build_alembic_config(database.url), _MERGE)
-        assert _revisions(database.engine) == (_MERGE,)
+        assert _revisions(database.engine) == tuple(sorted((_MERGE, _BUNDLE_PARENT)))
         assert _state(database.engine) == at_merge
         assert check_schema_drift(database.url) == merge_drift
 
@@ -249,3 +252,53 @@ def test_populated_parent_upgrade_and_direct_downgrades_preserve_both_branches(
     assert [row["upstream_stream_transport"] for row in final["settings"]] == ["auto", "http", "websocket", "auto"]
     assert final["retry"] == before["retry"]
     assert check_schema_drift(database.url) == ()
+
+
+@pytest.mark.parametrize(
+    "historical_revision",
+    [
+        _BUNDLE_PARENT,
+        _BUNDLE_MERGE,
+        "20260912_020000_merge_account_bundle_and_dashboard_credentials_heads",
+        "20260914_010000_merge_account_bundle_and_oidc_heads",
+    ],
+)
+def test_original_bundle_stamp_upgrades_through_main_without_losing_settings(
+    tmp_path: Path, historical_revision: str
+) -> None:
+    url = f"sqlite:///{tmp_path / 'bundle.sqlite'}"
+    config = _build_alembic_config(url)
+    original = ScriptDirectory.from_config(config).get_revision(_BUNDLE_PARENT)
+    assert original is not None
+    assert original.down_revision == ("20260828_010000_add_accounts_email_lower_index", _COMMON_PARENT)
+    run_upgrade(url, historical_revision, bootstrap_legacy=False)
+    engine = create_engine(url)
+    try:
+        with engine.begin() as connection:
+            assert not inspect(connection).has_table("dashboard_scim_tokens")
+            connection.execute(text("UPDATE dashboard_settings SET sticky_threads_enabled = 0 WHERE id = 1"))
+        for _ in range(2):
+            run_upgrade(url, "head", bootstrap_legacy=False)
+            with engine.connect() as connection:
+                assert inspect(connection).has_table("dashboard_scim_tokens")
+                setting = connection.scalar(text("SELECT sticky_threads_enabled FROM dashboard_settings WHERE id = 1"))
+                assert setting == 0
+            assert check_schema_drift(url) == ()
+    finally:
+        engine.dispose()
+
+
+def test_incomplete_bundle_stamp_requires_pre_upgrade_backup(tmp_path: Path) -> None:
+    url = f"sqlite:///{tmp_path / 'mistaken-stamp.sqlite'}"
+    run_upgrade(url, _BUNDLE_PARENT, bootstrap_legacy=False)
+    engine = create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("UPDATE alembic_version SET version_num = :stamp"), {"stamp": _BUNDLE_MERGE})
+        before = check_schema_drift(url)
+        with pytest.raises(MigrationBootstrapError, match="Restore the backup"):
+            run_upgrade(url, "head", bootstrap_legacy=False)
+        assert _revisions(engine) == (_BUNDLE_MERGE,)
+        assert check_schema_drift(url) == before
+    finally:
+        engine.dispose()

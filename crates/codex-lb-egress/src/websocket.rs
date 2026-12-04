@@ -141,68 +141,8 @@ pub(crate) async fn execute_websocket(
                 return Err(NativeWebSocketFailure::LivenessTimeout);
             }
             command = commands.recv() => {
-                let Some(command) = command else {
+                if !handle_websocket_command(command, &mut websocket, output, &request_id).await? {
                     return Ok(());
-                };
-                match command {
-                    WebSocketCommand::Send { command_id, message } => {
-                        match websocket.send(message).await {
-                            Ok(()) => {
-                                emit(
-                                    output,
-                                    &NativeEvent::WebsocketSent {
-                                        request_id: request_id.clone(),
-                                        command_id,
-                                    },
-                                ).await?;
-                            }
-                            Err(error) => {
-                                emit_websocket_error(
-                                    output,
-                                    &request_id,
-                                    Some(command_id),
-                                    &NativeWebSocketFailure::WebSocket(error),
-                                ).await?;
-                                return Ok(());
-                            }
-                        }
-                    }
-                    WebSocketCommand::Close { command_id, code, reason } => {
-                        let frame = CloseFrame {
-                            code: CloseCode::from(code),
-                            reason: reason.clone().into(),
-                        };
-                        match websocket.send(Message::Close(Some(frame))).await {
-                            Ok(()) => {
-                                emit(
-                                    output,
-                                    &NativeEvent::WebsocketSent {
-                                        request_id: request_id.clone(),
-                                        command_id,
-                                    },
-                                ).await?;
-                                emit(
-                                    output,
-                                    &NativeEvent::WebsocketClose {
-                                        request_id,
-                                        code: Some(code),
-                                        reason: (!reason.is_empty()).then_some(reason),
-                                        close_frame_received: false,
-                                    },
-                                ).await?;
-                                return Ok(());
-                            }
-                            Err(error) => {
-                                emit_websocket_error(
-                                    output,
-                                    &request_id,
-                                    Some(command_id),
-                                    &NativeWebSocketFailure::WebSocket(error),
-                                ).await?;
-                                return Ok(());
-                            }
-                        }
-                    }
                 }
             }
             incoming = websocket.next() => {
@@ -237,6 +177,11 @@ pub(crate) async fn execute_websocket(
                                     },
                                 )
                                 .await?;
+                                if more && !continue_between_fragments(
+                                    &mut commands, &mut websocket, output, &request_id,
+                                ).await? {
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -250,6 +195,11 @@ pub(crate) async fn execute_websocket(
                                     more,
                                 },
                             ).await?;
+                            if more && !continue_between_fragments(
+                                &mut commands, &mut websocket, output, &request_id,
+                            ).await? {
+                                return Ok(());
+                            }
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
@@ -300,6 +250,85 @@ pub(crate) async fn execute_websocket(
             }
         }
     }
+}
+
+// Service one queued command per fragment so that sends and inbound delivery
+// both make progress. A close or a disconnected command channel ends the task.
+async fn continue_between_fragments(
+    commands: &mut mpsc::Receiver<WebSocketCommand>,
+    websocket: &mut NativeWebSocket,
+    output: &Output,
+    request_id: &str,
+) -> Result<bool, NativeWebSocketFailure> {
+    match commands.try_recv() {
+        Ok(command) => handle_websocket_command(Some(command), websocket, output, request_id).await,
+        Err(mpsc::error::TryRecvError::Empty) => Ok(true),
+        Err(mpsc::error::TryRecvError::Disconnected) => Ok(false),
+    }
+}
+
+async fn handle_websocket_command(
+    command: Option<WebSocketCommand>,
+    websocket: &mut NativeWebSocket,
+    output: &Output,
+    request_id: &str,
+) -> Result<bool, NativeWebSocketFailure> {
+    let Some(command) = command else {
+        return Ok(false);
+    };
+    let (command_id, message, close) = match command {
+        WebSocketCommand::Send {
+            command_id,
+            message,
+        } => (command_id, message, None),
+        WebSocketCommand::Close {
+            command_id,
+            code,
+            reason,
+        } => {
+            let frame = CloseFrame {
+                code: CloseCode::from(code),
+                reason: reason.clone().into(),
+            };
+            (
+                command_id,
+                Message::Close(Some(frame)),
+                Some((code, reason)),
+            )
+        }
+    };
+    if let Err(error) = websocket.send(message).await {
+        emit_websocket_error(
+            output,
+            request_id,
+            Some(command_id),
+            &NativeWebSocketFailure::WebSocket(error),
+        )
+        .await?;
+        return Ok(false);
+    }
+    emit(
+        output,
+        &NativeEvent::WebsocketSent {
+            request_id: request_id.to_owned(),
+            command_id,
+        },
+    )
+    .await?;
+    if let Some((code, reason)) = close {
+        emit(
+            output,
+            &NativeEvent::WebsocketClose {
+                request_id: request_id.to_owned(),
+                code: Some(code),
+                reason: (!reason.is_empty()).then_some(reason),
+                close_frame_received: false,
+            },
+        )
+        .await?;
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 pub(crate) async fn connect_native_websocket(

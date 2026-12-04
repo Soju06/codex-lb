@@ -91,6 +91,73 @@ async def test_native_websocket_legacy_v1_receives_whole_messages() -> None:
 
 
 @pytest.mark.asyncio
+async def test_native_websocket_acknowledges_send_before_final_fragment() -> None:
+    binary = os.environ.get("CODEX_LB_NATIVE_EGRESS_TEST_BINARY")
+    if not binary:
+        pytest.skip("set CODEX_LB_NATIVE_EGRESS_TEST_BINARY to run the native wire probe")
+    text = "x" * (12 * 1024 * 1024)
+
+    async def upstream(websocket: Any) -> None:
+        await websocket.send(text)
+        assert await websocket.recv() == "during"
+        await websocket.send("after")
+        await websocket.wait_closed()
+
+    async with serve(upstream, "127.0.0.1", 0, compression=None) as server:
+        worker = await asyncio.create_subprocess_exec(
+            binary, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=_IPC_LINE_LIMIT
+        )
+        try:
+            assert worker.stdin is not None and worker.stdout is not None
+            reader, writer = worker.stdout, worker.stdin
+
+            async def send(command: dict[str, Any]) -> None:
+                writer.write(json.dumps(command).encode() + b"\n")
+                await writer.drain()
+
+            async def receive() -> dict[str, Any]:
+                return json.loads(await asyncio.wait_for(reader.readline(), 10))
+
+            await send({"type": "client_hello", "min_protocol_version": 1, "max_protocol_version": 1})
+            assert (await receive())["protocol_version"] == 1
+            await send(
+                {
+                    "type": "websocket_connect",
+                    "request_id": "ws",
+                    "url": f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}",
+                    "headers": [],
+                    "connect_timeout_ms": 5000,
+                    "max_message_bytes": _IPC_LINE_LIMIT,
+                    "ipc_fragments": True,
+                }
+            )
+            assert (await receive())["type"] == "websocket_open"
+            first = await receive()
+            assert first["type"] == "websocket_text" and first["more"]
+            parts = [first["text"]]
+            await send({"type": "websocket_send_text", "request_id": "ws", "command_id": "mid", "text": "during"})
+            acknowledged = False
+            while True:
+                event = await receive()
+                assert event["request_id"] == "ws"
+                if event["type"] == "websocket_sent":
+                    assert event["command_id"] == "mid" and not acknowledged
+                    acknowledged = True
+                    continue
+                assert event["type"] == "websocket_text"
+                parts.append(event["text"])
+                if not event.get("more"):
+                    break
+            assert acknowledged
+            assert "".join(parts) == text
+            assert (await receive())["text"] == "after"
+        finally:
+            if worker.returncode is None:
+                worker.kill()
+                await worker.communicate()
+
+
+@pytest.mark.asyncio
 async def test_native_websocket_large_opaque_messages_preserve_peer_and_delivery_order() -> None:
     binary = os.environ.get("CODEX_LB_NATIVE_EGRESS_TEST_BINARY")
     if not binary:

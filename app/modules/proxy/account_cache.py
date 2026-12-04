@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -13,6 +14,7 @@ from app.core.cache.invalidation import (
     NAMESPACE_ACCOUNT_SELECTION,
     get_cache_invalidation_poller,
 )
+from app.core.metrics.prometheus import PROMETHEUS_AVAILABLE, accounts_total
 from app.db.models import Account, AccountStatus
 from app.db.session import SessionLocal, close_session
 
@@ -173,11 +175,25 @@ class RoutingAvailabilityCache:
             or (status := snapshot.get(account_id)) is None
             or status in _ROUTING_UNAVAILABLE_STATUSES
         }
+        _publish_account_status_counts(snapshot)
 
     def reset(self) -> None:
         """Drop all state (snapshot back to unseeded). Test isolation helper."""
         self._snapshot = None
         self._local_marks.clear()
+
+
+def _publish_account_status_counts(snapshot: Mapping[str, AccountStatus]) -> None:
+    """Set ``codex_lb_accounts_total{status}`` from a committed-status snapshot.
+
+    Every ``AccountStatus`` gets a sample, so a status that empties reports 0
+    instead of keeping its last value.
+    """
+    if not PROMETHEUS_AVAILABLE or accounts_total is None:
+        return
+    counts = Counter(snapshot.values())
+    for status in AccountStatus:
+        accounts_total.labels(status=status.value).set(counts.get(status, 0))
 
 
 _account_selection_cache = AccountSelectionCache()

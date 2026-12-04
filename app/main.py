@@ -18,10 +18,13 @@ from typing import Any, Protocol, cast
 from urllib.parse import urlparse
 
 import aiohttp
+import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from starlette.staticfiles import StaticFiles
+from starlette.types import ASGIApp
 
+from app.core import shutdown as shutdown_state
 from app.core.audit.service import drain_audit_log_tasks
 from app.core.auth.dashboard_users_cache import get_dashboard_users_cache
 from app.core.auth.guardian import build_auth_guardian_scheduler
@@ -246,6 +249,31 @@ async def _release_leader_lease_within(timeout: float) -> bool:
     return True
 
 
+def _finish_abandoned_http_client_close(task: asyncio.Task[None]) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.warning("Managed HTTP client close finished with error", exc_info=exc)
+
+
+async def _close_http_client_within(timeout: float) -> None:
+    """Bound the wait without cancelling client-owned transport teardown."""
+    close_task = asyncio.create_task(close_http_client(), name="shutdown-http-client-close")
+    shutdown_state.track_http_client_close(close_task)
+    close_task.add_done_callback(_finish_abandoned_http_client_close)
+    done, _ = await asyncio.wait({close_task}, timeout=timeout)
+    if close_task not in done:
+        logger.warning(
+            "Managed HTTP client close did not finish within %.1fs; abandoning the wait so shutdown can proceed",
+            timeout,
+        )
+        return
+    # The callback consumes any exception and releases the strong reference.
+    if close_task.cancelled():
+        logger.warning("Managed HTTP client close was cancelled during shutdown")
+
+
 async def _drain_proxy_persistence_tasks(
     proxy_service: Any,
     timeout_seconds: float,
@@ -376,6 +404,11 @@ def _resolve_static_asset_path(static_root: Path, requested_path: str) -> Path |
     return Path(full_path)
 
 
+def _metrics_server_config(app: ASGIApp, *, port: int) -> uvicorn.Config:
+    # Both options are process-wide in Uvicorn. The main server owns logging.
+    return uvicorn.Config(app, host="0.0.0.0", port=port, log_config=None, log_level=None)
+
+
 def _is_metrics_bind_conflict(exc: BaseException) -> bool:
     if isinstance(exc, SystemExit):
         return exc.code == 1
@@ -493,7 +526,6 @@ async def lifespan(app: FastAPI):
     import app.core.startup as startup_module
 
     app.state.reports_caches = ReportsCaches()
-    shutdown_state = import_module("app.core.shutdown")
     # First app code on uvicorn's loop: mask credential-bearing object reprs
     # (aiohttp ConnectionKey proxy URLs, BasicAuth) before the default handler
     # renders them into the 'asyncio' logger.
@@ -713,15 +745,13 @@ async def lifespan(app: FastAPI):
     await data_retention_scheduler.start()
     await telemetry_scheduler.start()
     if settings.metrics_enabled and PROMETHEUS_AVAILABLE:
-        import uvicorn
-
         from app.core.server import SignalNeutralServer
 
         scrape_registry = make_scrape_registry()
         prometheus_module = import_module("prometheus_client")
         make_asgi_app = getattr(prometheus_module, "make_asgi_app")
         metrics_app = make_asgi_app(registry=scrape_registry)
-        config = uvicorn.Config(metrics_app, host="0.0.0.0", port=settings.metrics_port, log_level="warning")
+        config = _metrics_server_config(metrics_app, port=settings.metrics_port)
         metrics_server = SignalNeutralServer(config)
 
         async def _serve_metrics(srv: _MetricsServer) -> None:
@@ -959,7 +989,7 @@ async def lifespan(app: FastAPI):
             try:
                 await close_discovered_native_egress_client()
             finally:
-                await close_http_client()
+                await _close_http_client_within(10)
         finally:
             try:
                 if metrics_server_task is not None:

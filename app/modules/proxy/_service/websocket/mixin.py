@@ -463,6 +463,7 @@ from app.modules.proxy._service.websocket.helpers import (
     _wrapped_websocket_error_event,
 )
 from app.modules.proxy._service.websocket.protocol import _WebSocketServiceProtocol
+from app.modules.proxy.account_cache import get_routing_availability_cache, is_account_routing_unavailable
 from app.modules.proxy.affinity import (
     _AffinityPolicy,
     _is_synthesized_turn_state,
@@ -1506,6 +1507,7 @@ class _WebSocketMixin:
             synthesized_turn_state=synthesized_turn_state,
         )
         account: Account | None = None
+        first_send_on_upstream = False
         account_lease: AccountLease | None = None
         upstream_requires_security_work_authorized: bool | None = None
         upstream_turn_state: str | None = _sticky_key_from_turn_state_header(headers)
@@ -2644,6 +2646,7 @@ class _WebSocketMixin:
                         # owner when a transparent replay reconnects.
                         upstream_turn_state = None
                     upstream_account_id = account.id
+                    first_send_on_upstream = True
                     upstream_requires_security_work_authorized = request_state.require_security_work_authorized
                     upstream_turn_state = _facade()._upstream_turn_state_from_socket(upstream) or upstream_turn_state
                     upstream_control = _WebSocketUpstreamControl()
@@ -2670,6 +2673,7 @@ class _WebSocketMixin:
                         )
                     )
 
+                unavailable_account_rejection = False
                 try:
                     if (
                         text_data is not None
@@ -2710,6 +2714,17 @@ class _WebSocketMixin:
                             request_state.fresh_upstream_request_text = fresh_upstream_request_text
                         request_state.request_text = text_data
                         _facade()._enforce_response_create_size_limit(request_state)
+                    if (
+                        first_send_on_upstream
+                        and text_data is not None
+                        and request_state is not None
+                        and payload is not None
+                        and account is not None
+                        and _is_websocket_response_create(payload)
+                    ):
+                        first_send_on_upstream = False
+                        if is_account_routing_unavailable(account.id):
+                            await get_routing_availability_cache().observe_missing_status(account.id)
                     if (
                         text_data is not None
                         and request_state is not None
@@ -2794,6 +2809,21 @@ class _WebSocketMixin:
                     if text_data is not None:
                         archive_request_id = None if request_state is None else request_state.archive_request_id
                         if request_state is not None and payload is not None and _is_websocket_response_create(payload):
+                            # Admission can wait while the socket account is paused.
+                            # Reject this unsent frame without interrupting other responses.
+                            if account is not None and is_account_routing_unavailable(account.id):
+                                unavailable_account_rejection = True
+                                raise ProxyResponseError(
+                                    503,
+                                    openai_error(
+                                        "previous_response_owner_unavailable"
+                                        if request_state.previous_response_id is not None
+                                        and not request_state.proxy_injected_previous_response_id
+                                        else "preferred_account_unavailable",
+                                        "The socket account is unavailable; retry after it is reactivated.",
+                                        error_type="server_error",
+                                    ),
+                                )
                             if account is None or not _bind_websocket_request_dispatch_owner(
                                 request_state,
                                 account_id=account.id,
@@ -2825,6 +2855,16 @@ class _WebSocketMixin:
                                 request_state,
                                 response_create_gate,
                                 scheduler=scheduler_for(proxy),
+                            )
+                        if unavailable_account_rejection:
+                            # No account accepted this frame. The socket's old
+                            # account may have been deleted before the log write.
+                            await proxy._write_websocket_connect_failure(
+                                account_id=None,
+                                api_key=request_state.api_key or api_key,
+                                request_state=request_state,
+                                error_code=error_code,
+                                error_message=error_message,
                             )
                         await proxy._emit_websocket_terminal_error(
                             websocket,

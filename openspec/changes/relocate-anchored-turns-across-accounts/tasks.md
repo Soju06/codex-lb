@@ -9,14 +9,14 @@
   without durable material must report an absent transcript and keep today's
   behaviour; a transport without the dedupe contract must not take the fenced
   lane. Add the negative tests for both.
-- [ ] New pure module `app/modules/proxy/replay_relocation.py`:
+- [x] New pure module `app/modules/proxy/replay_relocation.py`:
   `RelocationInputs` / `RelocationVerdict` / `decide_relocation`. Decline order:
   downstream-visible output, then ownership facts (`single_account`, file pin,
   turn-state owner, session identity), then evidence, then the source ladder
   (client full resend -> durable transcript -> unanchored), each ending in
   `responses_payload_is_account_neutral_fresh_replay`. Closed vocabulary for
   `decline_reason`. No lenient fallback projection.
-- [ ] `app/modules/proxy/replay_safety.py`: add the pure transcript rebuild —
+- [x] `app/modules/proxy/replay_safety.py`: add the pure transcript rebuild —
   parent-chain assembly oldest first (the order the repository returns), with each
   turn superseding or appending per the classification above. There is no
   prefix-overlap dedupe. **Delete the content-matching overlap search.** Three rounds of it
@@ -49,12 +49,12 @@
   independent checker the same breadth — it currently only ever sees plain text
   messages, so it validates nothing about the other item types the key claims to
   identify.
-- [ ] Exercise the transcript caps on the path production uses, not through the
+- [x] Exercise the transcript caps on the path production uses, not through the
   test file's own rebuild helpers.
-- [ ] Bound the item count alongside turns and bytes. Neither existing cap bounds
+- [x] Bound the item count alongside turns and bytes. Neither existing cap bounds
   items, so the worst legal input is the smallest legal item repeated until the
   byte budget is spent.
-- [ ] Compute the overlap on the PROJECTED form of both sides while dispatching
+- [x] Compute the overlap on the PROJECTED form of both sides while dispatching
   the client's verbatim items, and compute it in LINEAR time. Comparing
   projected chain items against verbatim client ones makes one allowlisted-field
   difference (an assistant message without `status`) collapse the overlap and
@@ -124,7 +124,7 @@
   `get_replayable_transcript` returns `None` after a reset.
 - [ ] `tests/unit/test_proxy_errors.py`: restore the classification cases the
   #2336 archive removed, in the new shape.
-- [ ] Guard the chain walk against a repeated `response_id`: the spec requires
+- [x] Guard the chain walk against a repeated `response_id`: the spec requires
   failing closed on a broken or cyclic parent chain, and the projection has no
   seen-id set of its own.
 - [ ] Fix the chain-order statement everywhere it is repeated: the repository

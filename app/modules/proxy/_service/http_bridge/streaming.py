@@ -91,6 +91,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_eventless_budget_seconds,
     _http_bridge_eventless_max_keepalive_count,
     _http_bridge_eventless_timeout_message,
+    _http_bridge_idle_replay_has_progress,
     _http_bridge_is_context_overflow_error,
     _http_bridge_is_explicit_previous_response_rejection,
     _http_bridge_is_previous_response_owner_unavailable,
@@ -4350,43 +4351,48 @@ class _HTTPBridgeStreamingMixin:
         )
         request_state.propagate_http_errors = propagate_http_errors
 
+        async def wait_for_reader_close_replay(*, downstream_response_id: str) -> tuple[bool, str | None]:
+            # Keep the consumer attached while the reader reconnects and resends.
+            while request_state.pending_close_replay:
+                if clock.monotonic() >= request_deadline:
+                    recovery = "clean-close" if request_state.pending_close_replay == "clean" else "transport"
+                    return (
+                        False,
+                        format_sse_event(
+                            cast(
+                                Mapping[str, JsonValue],
+                                response_failed_event(
+                                    _HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL,
+                                    f"HTTP responses session bridge {recovery} recovery exceeded the request budget",
+                                    response_id=downstream_response_id,
+                                ),
+                            )
+                        ),
+                    )
+                await scheduler.sleep(0.01)
+            return request_state.close_replay_result is True, None
+
         async def retry_precreated_for_idle_recovery(
             *,
             downstream_response_id: str,
             after_circuit_cooldown: bool = False,
         ) -> tuple[bool, str | None]:
-            # The reader may already be performing the bounded additional
-            # clean-close replay (including its jitter). Wait for that result
-            # instead of interpreting the in-progress flag as a terminal idle
-            # failure and detaching the request underneath the replay.
-            if request_state.clean_close_retry_in_progress:
-                while request_state.clean_close_retry_in_progress:
-                    if clock.monotonic() >= request_deadline:
-                        return (
-                            False,
-                            format_sse_event(
-                                cast(
-                                    Mapping[str, JsonValue],
-                                    response_failed_event(
-                                        _HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL,
-                                        "HTTP responses session bridge clean-close recovery "
-                                        "exceeded the request budget",
-                                        response_id=downstream_response_id,
-                                    ),
-                                )
-                            ),
-                        )
-                    await scheduler.sleep(0.01)
-                if request_state.clean_close_retry_result is True:
-                    return True, None
-            try:
-                return (
-                    await self._retry_http_bridge_precreated_request(
-                        session,
-                        restart_reader=True,
-                    ),
-                    None,
+            if request_state.pending_close_replay:
+                retried, terminal_event = await wait_for_reader_close_replay(
+                    downstream_response_id=downstream_response_id,
                 )
+                if retried or terminal_event is not None:
+                    return retried, terminal_event
+            close_generation = request_state.close_replay_generation
+            try:
+                retried = await self._retry_http_bridge_precreated_request(session, restart_reader=True)
+                # The durable check can yield while the reader claims this close.
+                # Do not mistake an older successful replay for a new claim.
+                if not retried and (
+                    request_state.pending_close_replay or request_state.close_replay_generation != close_generation
+                ):
+                    return await wait_for_reader_close_replay(downstream_response_id=downstream_response_id)
+                return retried, None
             except UpstreamWebSocketTransportError as exc:
                 if PROMETHEUS_AVAILABLE and stream_idle_timeout_total is not None:
                     stream_idle_timeout_total.labels(surface="http_bridge_eventless").inc()
@@ -4691,9 +4697,7 @@ class _HTTPBridgeStreamingMixin:
             and session.key.strength == "hard"
             and continuity_bound_without_safe_replay()
             and not request_state.verified_stale_anchor_replay
-            and request_state.response_id is None
-            and request_state.response_event_count == 0
-            and event_queue.empty()
+            and not _http_bridge_idle_replay_has_progress(request_state)
         ):
             if PROMETHEUS_AVAILABLE and stream_idle_timeout_total is not None:
                 stream_idle_timeout_total.labels(surface="http_bridge_eventless").inc()
@@ -4835,12 +4839,10 @@ class _HTTPBridgeStreamingMixin:
                         "stream_idle_timeout_seconds",
                         keepalive_interval * stream_keepalive_max_count,
                     )
-                    response_started = bool(
-                        request_state.response_id
-                        or request_state.replay_downstream_response_id
-                        or request_state.response_event_count > 0
-                        or request_state.latency_response_created_ms is not None
-                    )
+                    response_started = _http_bridge_idle_replay_has_progress(request_state)
+                    if response_started:
+                        circuit_keepalive_waiting = False
+                        circuit_keepalive_until = None
                     # Before response.created the downstream queue is silent by
                     # design, so stream_idle_timeout_seconds does not describe
                     # this phase. Use the named settings-derived pre-response
@@ -4917,6 +4919,9 @@ class _HTTPBridgeStreamingMixin:
                             downstream_response_id=downstream_response_id,
                             revoke_queue_if_inactive=False,
                         )
+                        if not response_started and _http_bridge_idle_replay_has_progress(request_state):
+                            keepalive_count = 0
+                            continue
                         if not completed_delivery_in_progress:
                             keepalive_count += 1
                         if not completed_delivery_in_progress and keepalive_count >= max_keepalive_count:
@@ -4951,9 +4956,15 @@ class _HTTPBridgeStreamingMixin:
                                         keepalive_sent = False
                                         yielded_any = False
                                         continue
+                                    if _http_bridge_idle_replay_has_progress(request_state):
+                                        keepalive_count = 0
+                                        continue
                                 retry_cooldown_seconds = await self._http_bridge_precreated_retry_cooldown_seconds(
                                     session
                                 )
+                                if _http_bridge_idle_replay_has_progress(request_state):
+                                    keepalive_count = 0
+                                    continue
                                 fresh_replay_is_safe = bool(
                                     request_state.fresh_upstream_request_is_retry_safe
                                     and request_state.fresh_upstream_request_text
@@ -5081,6 +5092,9 @@ class _HTTPBridgeStreamingMixin:
                                                 continue
                                             yield terminal_event
                                             break
+                                    if not retried and _http_bridge_idle_replay_has_progress(request_state):
+                                        keepalive_count = 0
+                                        continue
                                     if retried:
                                         logger.info(
                                             "HTTP bridge stream idle recovery retried after circuit cooldown "

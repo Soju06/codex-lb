@@ -1094,9 +1094,9 @@ class _WebSocketRequestState:
     # replay when the replacement upstream socket also closes cleanly before
     # producing any response event.
     clean_close_replay_count: int = 0
-    clean_close_retry_in_progress: bool = False
-    clean_close_retry_result: bool | None = None
-    clean_close_retry_close_generation: int | None = None
+    pending_close_replay: Literal["clean", "transport"] | None = None
+    close_replay_result: bool | None = None
+    close_replay_generation: int | None = None
     auth_replay_count: int = 0
     auth_replay_counts_by_account: dict[str, int] = field(default_factory=dict)
     force_refresh_account_id: str | None = None

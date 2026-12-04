@@ -1746,6 +1746,7 @@ class ProxyService(
         exclude_account_ids: Collection[str] | None = None,
         preferred_account_id: str | None = None,
         preferred_account_is_continuity_owner: bool = False,
+        preferred_account_is_lease_reuse: bool = False,
         preferred_account_overrides_single_account_routing: bool = False,
         require_security_work_authorized: bool = False,
         lease_kind: Literal["response_create", "stream"] | None = None,
@@ -1815,9 +1816,8 @@ class ProxyService(
                     settings, lease_kind=lease_kind, request_stage=request_stage
                 )
                 api_key_id = api_key.id if api_key is not None else None
-                required_preferred_account = (
-                    preferred_account_id is not None and not fallback_on_preferred_account_unavailable
-                )
+                fallback_or_reuse = fallback_on_preferred_account_unavailable or preferred_account_is_lease_reuse
+                required_preferred_account = preferred_account_id is not None and not fallback_or_reuse
                 required_continuity = required_preferred_account and preferred_account_is_continuity_owner
                 single_account_routing_id: str | None = None
                 if _routing_strategy(settings) == "single_account" and (
@@ -1894,8 +1894,7 @@ class ProxyService(
                         sticky_source=preferred_sticky_inputs[4],
                         legacy_sticky_key=preferred_sticky_inputs[5],
                         legacy_continuity_source=legacy_continuity_source,
-                        # Exact ownership chooses the account; a first-ever thread
-                        # still seeds atomically without overwriting a process default.
+                        # Exact ownership chooses the account; first-ever threads still seed atomically.
                         sticky_seed_key=sticky_seed_key,
                         sticky_seed_kind=sticky_seed_kind,
                         abandon_unavailable_legacy_owner=abandon_unavailable_legacy_owner,
@@ -1914,7 +1913,8 @@ class ProxyService(
                             else scoped_account_ids
                         ),
                         required_account_id=preferred_account_id,
-                        required_account_is_ownership_constraint=required_preferred_account,
+                        required_account_is_ownership_constraint=required_preferred_account
+                        or preferred_account_is_lease_reuse,
                         required_continuity_owner=required_continuity,
                         require_unambiguous_account=require_unambiguous_account,
                         require_security_work_authorized=require_security_work_authorized,

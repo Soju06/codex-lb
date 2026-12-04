@@ -50925,10 +50925,11 @@ async def test_retry_http_bridge_precreated_request_propagates_reader_restart(mo
         service_tier=None,
         reasoning_effort=None,
         api_key_reservation=None,
-        started_at=0.0,
+        started_at=time.monotonic(),
         awaiting_response_created=True,
         request_text='{"type":"response.create"}',
         transport="http",
+        event_queue=asyncio.Queue(),
     )
     session = proxy_service._HTTPBridgeSession(
         key=proxy_service._HTTPBridgeSessionKey("prompt_cache", "bridge-external-idle-retry", None),

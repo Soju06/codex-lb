@@ -87,6 +87,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _record_http_bridge_stuck_retire,
     _record_http_bridge_unmatched_upstream_liveness,
     _schedule_http_bridge_background_cleanup,
+    _signal_http_bridge_idle_replay_progress,
 )
 from app.modules.proxy._service.http_bridge.quarantine import (
     _clear_http_bridge_quarantine,
@@ -271,6 +272,7 @@ async def _record_http_bridge_account_timeout_signal(
     session: "_HTTPBridgeSession",
     *,
     detail: str = _HTTP_BRIDGE_MISSING_RESPONSE_CREATED_TIMEOUT_DETAIL,
+    account: Any = None,
 ) -> None:
     """Drain an account after repeated eventless upstream failures.
 
@@ -281,7 +283,8 @@ async def _record_http_bridge_account_timeout_signal(
     health probe succeeds.
     """
 
-    account_id = session.account.id
+    account = account if account is not None else session.account
+    account_id = account.id
     now = clock_for(service).monotonic()
     async with service._http_bridge_account_timeout_lock:
         failures = service._http_bridge_account_timeout_failures.setdefault(account_id, [])
@@ -301,7 +304,7 @@ async def _record_http_bridge_account_timeout_signal(
         # Health-tier draining starts at two transient errors. Apply exactly
         # that minimum penalty so one threshold event actually removes the
         # account from normal routing without over-counting the incident.
-        await service._load_balancer.record_errors(session.account, 2)
+        await service._load_balancer.record_errors(account, 2)
     except Exception:
         logger.warning(
             "Failed to record repeated HTTP bridge account timeout account_id=%s",
@@ -345,6 +348,7 @@ async def _update_http_bridge_operation_state(
         )
         if marked and response_id is not None:
             request_state.operation_persisted_response_id = response_id
+            _signal_http_bridge_idle_replay_progress(request_state)
         if not marked:
             logger.info(
                 "HTTP bridge operation outcome owner fence rejected operation_id=%s state=%s",
@@ -1706,10 +1710,13 @@ class _HTTPBridgeUpstreamEventsMixin:
 
     async def _cancel_http_bridge_previous_reader(self: Any, old_reader: asyncio.Task[Any]) -> bool:
         """Cancel and drain a replaced upstream reader before a reconnect."""
+        # The caller has committed to handoff; do not let the old reader parse another frame.
+        old_reader.cancel()
 
         return await _await_cancelled_task(
             old_reader,
             label="http bridge upstream reader",
+            cancel=False,
             cleanup_tasks=self._background_cleanup_tasks,
             scheduler=scheduler_for(self),
         )
@@ -1739,7 +1746,11 @@ class _HTTPBridgeUpstreamEventsMixin:
         transport_classification: str | None = None,
         retry_circuit_attempt_selection: _HTTPBridgeRetryCircuitAttemptSelection | None = None,
         account_neutral_transport_drop: bool = False,
+        failed_account: Any = None,
     ) -> bool:
+        # Reconnect may have swapped session.account to a replacement that never
+        # received the request; settlement and health stay with the failed socket.
+        failed_account = failed_account if failed_account is not None else session.account
         scheduler = scheduler_for(self)
         session.closed = True
         async with session.pending_lock:
@@ -1784,7 +1795,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         _log_http_bridge_event(
             "reader_failure",
             session.key,
-            account_id=session.account.id,
+            account_id=failed_account.id,
             model=session.request_model,
             pending_count=failed_pending_count,
             detail=error_code,
@@ -1850,8 +1861,8 @@ class _HTTPBridgeUpstreamEventsMixin:
             )
         try:
             reservations_settled = await self._fail_pending_websocket_requests(
-                account=session.account,
-                account_id_value=session.account.id,
+                account=failed_account,
+                account_id_value=failed_account.id,
                 pending_requests=session.pending_requests,
                 pending_lock=session.pending_lock,
                 error_code=error_code,
@@ -1880,6 +1891,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 await _record_http_bridge_account_timeout_signal(
                     self,
                     session,
+                    account=failed_account,
                     detail=(
                         "eventless_transport_drop"
                         if account_neutral_transport_drop
@@ -2064,9 +2076,22 @@ class _HTTPBridgeUpstreamEventsMixin:
         clock = clock_for(self)
         runtime_settings = _service_get_settings()
         relay_upstream = session.upstream
-        receive_task: asyncio.Task[UpstreamWebSocketMessage] | None = None
+        receive_task: asyncio.Task[tuple[UpstreamWebSocketMessage, str | None]] | None = None
         wakeup_task: asyncio.Task[bool] | None = None
         reader_failure_retry_circuit_attempt_selection: _HTTPBridgeRetryCircuitAttemptSelection | None = None
+
+        async def receive_terminal_message() -> tuple[UpstreamWebSocketMessage, str | None]:
+            try:
+                return await session.upstream.receive(), None
+            except UpstreamWebSocketTransportError as exc:
+                error_message = str(exc)
+                return (
+                    UpstreamWebSocketMessage(
+                        kind="error", error=error_message, error_code=exc.error_code, transport_ended=True
+                    ),
+                    error_message,
+                )
+
         try:
             while True:
                 reader_failure_retry_circuit_attempt_selection = None
@@ -2099,12 +2124,13 @@ class _HTTPBridgeUpstreamEventsMixin:
                     stuck_gate_retire_after_seconds=stuck_gate_retire_after_seconds,
                 )
                 if receive_task is None:
-                    receive_task = scheduler.create_task(session.upstream.receive())
+                    receive_task = scheduler.create_task(receive_terminal_message())
 
                 message: UpstreamWebSocketMessage | None = None
+                receive_error_message: str | None = None
                 timed_out = False
                 if receive_task.done():
-                    message = receive_task.result()
+                    message, receive_error_message = receive_task.result()
                     receive_task = None
                 elif receive_timeout is not None and receive_timeout.timeout_seconds <= 0:
                     timed_out = True
@@ -2124,7 +2150,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     if receive_task in done:
-                        message = receive_task.result()
+                        message, receive_error_message = receive_task.result()
                         receive_task = None
                     elif wakeup_task in done:
                         wakeup_task.result()
@@ -2262,12 +2288,14 @@ class _HTTPBridgeUpstreamEventsMixin:
                             # its retry gate would reject the request as
                             # already retired. Continuity-bound requests still
                             # fail closed in _retry_http_bridge_precreated_request.
+                            failed_socket_account = session.account
                             retried = await self._retry_http_bridge_precreated_request(session)
                             if retried:
                                 continue
                             session.closed = True
                             await self._fail_http_bridge_reader_and_maybe_retire(
                                 session,
+                                failed_account=failed_socket_account,
                                 error_code="upstream_request_timeout",
                                 error_message=receive_timeout.error_message,
                                 penalize_account=False,
@@ -2294,12 +2322,14 @@ class _HTTPBridgeUpstreamEventsMixin:
                         if not receive_cancelled:
                             raise RuntimeError("HTTP bridge upstream receive did not cancel after timeout")
                         receive_task = None
+                    failed_socket_account = session.account
                     retried = await self._retry_http_bridge_precreated_request(session)
                     if retried:
                         continue
                     async with session.lifecycle_lock:
                         await self._fail_http_bridge_reader_and_maybe_retire(
                             session,
+                            failed_account=failed_socket_account,
                             error_code=receive_timeout.error_code,
                             error_message=receive_timeout.error_message,
                             retry_circuit_attempt_selection=retry_circuit_attempt_selection,
@@ -2346,32 +2376,46 @@ class _HTTPBridgeUpstreamEventsMixin:
                 session.last_upstream_close_generation += 1
                 session.last_upstream_close_code = message.close_code
                 retried = False
-                payload_too_large_close = message.kind in ("close", "error") and (
-                    _classify_upstream_close(message.close_code, response_events_seen=response_events_seen)
-                    == "payload_too_large"
-                )
-                # Account-neutral transport failures do not prove that the
-                # upstream rejected response.create. The request may still be
-                # executing, so replay could duplicate work, billing, or tool
-                # side effects. Clean closes remain eligible for the bounded
-                # pre-created retry circuit maintained by the session.
+                # A replay reconnect can swap session.account before refusing
+                # on the deadline; attribute this socket's failure to the
+                # account that owned it.
+                failed_socket_account = session.account
                 account_neutral = is_account_neutral_websocket_error_code(message.error_code)
-                # Only a terminal transport message (close or error) may replay
-                # an accepted turn: a protocol-invalid binary frame did not end
-                # the socket, so it keeps the pre-created retry semantics only.
-                if (
-                    not account_neutral
-                    and not payload_too_large_close
-                    and (message.kind in {"close", "error"} or not accepted_response_pending)
-                ):
-                    retried = await self._retry_http_bridge_precreated_request(session)
-                if retried:
-                    continue
+                terminal_transport_loss = message.kind == "close" or (
+                    message.kind == "error" and message.transport_ended
+                )
                 close_classification = (
                     _classify_upstream_close(message.close_code, response_events_seen=response_events_seen)
                     if message.close_code is not None
                     else None
                 )
+                payload_too_large_close = (
+                    message.kind in ("close", "error") and close_classification == "payload_too_large"
+                )
+                replay_allowed = not account_neutral and not payload_too_large_close
+                failure_code = (
+                    "payload_too_large" if payload_too_large_close else message.error_code or "stream_incomplete"
+                )
+                if payload_too_large_close:
+                    receive_error_message = _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
+                # Socket loss permits one fresh connection only before any
+                # response event or buffered output. Continuity and durable
+                # acknowledgement guards remain owned by the retry path.
+                if (
+                    terminal_transport_loss
+                    and replay_allowed
+                    and archive_request_state is not None
+                    and response_events_seen == 0
+                    and not getattr(archive_request_state, "upstream_model_output_seen", False)
+                    and session.liveness_settlement_owner != "send"
+                ):
+                    if archive_request_state.replay_count > 0 and failure_code == "upstream_unavailable":
+                        failure_code = "stream_incomplete"
+                    retried = await self._retry_http_bridge_precreated_request(session, zero_event_replay=True)
+                elif not terminal_transport_loss and replay_allowed and not accepted_response_pending:
+                    retried = await self._retry_http_bridge_precreated_request(session)
+                if retried:
+                    continue
                 # A missing close frame is transport evidence, not account
                 # evidence. Response progress still blocks replay, but does not
                 # make a frame-less socket loss account-attributable. Only
@@ -2381,7 +2425,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # binary frame also carries no close code but did not end the
                 # socket, so it keeps the existing penalty semantics.
                 account_neutral_transport_drop = (
-                    (message.kind == "close" or (message.kind == "error" and message.transport_ended))
+                    terminal_transport_loss
                     and not account_neutral
                     and _is_account_neutral_transport_drop(
                         message.close_code,
@@ -2400,14 +2444,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                         break
                     await self._fail_http_bridge_reader_and_maybe_retire(
                         session,
-                        error_code=(
-                            "payload_too_large"
-                            if payload_too_large_close
-                            else message.error_code or "stream_incomplete"
-                        ),
+                        failed_account=failed_socket_account,
+                        error_code=failure_code,
                         error_message=(
-                            _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
-                            if payload_too_large_close
+                            receive_error_message
+                            if receive_error_message is not None
                             else _upstream_websocket_disconnect_message(message)
                         ),
                         upstream_close_code=message.close_code,
@@ -3299,6 +3340,10 @@ class _HTTPBridgeUpstreamEventsMixin:
             else:
                 _record_response_event(matched_request_state, event_type, now=clock.monotonic())
                 _record_response_event(terminal_request_state, event_type, now=clock.monotonic())
+
+        _signal_http_bridge_idle_replay_progress(matched_request_state)
+        if terminal_request_state is not matched_request_state:
+            _signal_http_bridge_idle_replay_progress(terminal_request_state)
 
         status_request_state = terminal_request_state or matched_request_state
         if status_request_state is None and is_previous_response_not_found_event:

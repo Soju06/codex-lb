@@ -2,18 +2,17 @@
 
 ### Requirement: A continuity owner that cannot return in time is retired for the waiting turn
 
-When a bridge turn fails because its continuity owner is unavailable, the proxy MUST decide
-whether that owner can return before the turn's own request budget expires, and retire it when
-it cannot. An owner whose reset horizon falls before the deadline MUST be waited for, preserving
-the upstream conversation state. An owner whose reset horizon falls after the deadline, or which
-carries no horizon at all, MUST be retired. The decision MUST be taken at most once per request,
-MUST be serialized against a concurrent recovery of the same account, and MUST re-check the
-owner's status inside the write so a prior observation alone can never authorize it.
+When a bridge continuity owner is unavailable, the proxy MUST wait for a reset
+before the request deadline and retire the owner if its reset is after the
+deadline or absent. It MUST decide at most once per request, serialize against
+concurrent recovery of the same account, and recheck the owner's status inside
+the retirement write.
 
 #### Scenario: Owner with no recovery horizon
 
 - **GIVEN** a bridged thread whose owner account is paused, re-authentication-blocked, or
   deactivated
+- **AND** the proxy injected the response anchor and no file owner is required
 - **WHEN** the turn fails because that owner is unavailable
 - **THEN** the owner is retired and the turn is served on a healthy account within the same
   request
@@ -45,12 +44,9 @@ owner's status inside the write so a prior observation alone can never authorize
 
 ### Requirement: Request-path retirement rebinds only an anchor the proxy injected
 
-Retiring an owner mid-request MUST re-send the turn without the response anchor, using the body
-the client supplied rather than a trimmed one. It MUST NOT be attempted when the client supplied
-its own `previous_response_id`, nor when the request is pinned to an account by an uploaded
-file: in both cases the request names account-scoped state the proxy may not silently discard,
-and the turn MUST keep failing closed. Retirement MUST remain reversible — a later successful
-claim clears it, as for any other retirement.
+To rebind a turn after request-path retirement, the proxy MUST remove its injected anchor
+and resend the untrimmed client body. This rebind MUST NOT discard a client-supplied anchor or
+bypass a required file owner. A later successful claim MUST clear the retirement marker.
 
 #### Scenario: Proxy-injected anchor
 
@@ -61,8 +57,11 @@ claim clears it, as for any other retirement.
 
 #### Scenario: Client-supplied anchor
 
-- **WHEN** the client sent its own `previous_response_id` and the owner is unavailable
-- **THEN** no retirement is attempted and the turn fails closed as before
+- **GIVEN** the client sent its own `previous_response_id`, with no safe account-neutral replay
+  or required file owner
+- **WHEN** the continuity owner cannot return within the request budget
+- **THEN** the proxy follows the terminal rejection specified in "A client anchor on an
+  unreachable owner is rejected, not deferred" in responses-api-compat
 
 #### Scenario: File-pinned request
 

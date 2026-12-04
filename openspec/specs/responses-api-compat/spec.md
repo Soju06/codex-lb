@@ -5376,10 +5376,9 @@ proxy-injected anchor requests whose captured fresh body is replay-safe. The
 client MUST receive the normal upstream stream for that fresh turn and MUST NOT
 receive a bridge-specific recovery error.
 
-When the request is bound to a client-provided anchor that cannot be safely
-replayed as a fresh turn, the proxy MUST return the same OpenAI-compatible
-`previous_response_not_found` error shape and HTTP status used by the existing
-previous-response-not-found path. The proxy MUST NOT expose a
+When that idle or cooldown recovery path cannot safely replay a client-provided
+anchor as a fresh turn, the proxy MUST return the existing OpenAI-compatible
+`previous_response_not_found` error shape and HTTP status. The proxy MUST NOT expose a
 `bridge_continuity_recovery_required` code to clients. The proxy MUST keep the
 existing retryable `stream_idle_timeout` semantics when the durable owner is
 current and the failure is ordinary transient upstream silence.
@@ -5402,9 +5401,9 @@ current and the failure is ordinary transient upstream silence.
 
 - **GIVEN** a request is bound to a client-provided durable previous-response
   anchor
-- **AND** that durable row belongs to a dead owner
+- **AND** the row's owner instance, process epoch, or lease is no longer current
 - **AND** the payload does not have a safe fresh-turn replay proof
-- **WHEN** the bridge must fail closed
+- **WHEN** the bridge must fail closed on the idle or cooldown recovery path
 - **THEN** the client receives the standard `previous_response_not_found`
   error shape for `previous_response_id`
 - **AND** HTTP error collection uses the standard previous-response-not-found

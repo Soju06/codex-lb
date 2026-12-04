@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from enum import StrEnum
-from typing import Any, AsyncIterator, Mapping, TypeVar
+from typing import Any, Mapping, TypeVar
 
 import aiohttp
 
@@ -31,6 +33,7 @@ from app.core.clients.proxy import compact_responses as core_compact_responses  
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clock import clock_for, scheduler_for
 from app.core.errors import (
+    TransportRetryExhaustedSse,
     openai_error,
     response_failed_event,
 )
@@ -155,6 +158,7 @@ from app.modules.proxy.durable_bridge_coordinator import (
 from app.modules.proxy.http_bridge_forwarding import (
     HTTPBridgeForwardContext,
     OwnerForwardRelayFailure,
+    _relay_terminal_event_type,
 )
 
 logger = logging.getLogger("app.modules.proxy.service")
@@ -191,6 +195,10 @@ class _OwnerForwardRequestError(ProxyResponseError):
 
 
 def _owner_forward_failure_allows_local_recovery(exc: ProxyResponseError) -> bool:
+    # A redirect is a rejection the origin can release from, but the owner's
+    # disposition is unknown, so it must not fall back to local recovery.
+    if exc.failure_detail == "owner_forward_redirect":
+        return False
     if not isinstance(exc, _OwnerForwardRequestError):
         return True
     return exc.outcome in {
@@ -400,7 +408,7 @@ class _HTTPBridgeOwnerForwardingMixin:
         proxy_api_authorization: str | None,
         file_owner_account_id: str | None = None,
         client_ip: str | None = None,
-    ) -> AsyncIterator[str]:
+    ) -> AsyncGenerator[str, None]:
         current_instance, _ = _normalized_http_bridge_instance_ring(_service_get_settings())
         incoming_turn_state = _sticky_key_from_turn_state_header(headers)
         recovery_forward = is_http_bridge_account_neutral_replay(
@@ -453,6 +461,8 @@ class _HTTPBridgeOwnerForwardingMixin:
 
         forward_outcome = _OwnerForwardOutcome.NOT_DISPATCHED
         forwarded_any = False
+        forwarded_terminal = False
+        forwarded_confirmed_terminal = False
         forwarded_response_id: str | None = None
 
         def owner_response_ready() -> None:
@@ -477,8 +487,22 @@ class _HTTPBridgeOwnerForwardingMixin:
             if api_key_reservation is not None:
                 _signal_propagated_responses_owner_forward_rejected()
 
+        def record_forward_success() -> None:
+            if PROMETHEUS_AVAILABLE and bridge_owner_forward_total is not None:
+                bridge_owner_forward_total.labels(outcome="success").inc()
+            _log_http_bridge_event(
+                "owner_forward_success",
+                owner_forward.key,
+                account_id=None,
+                model=payload.model,
+                detail=f"owner_instance={owner_forward.owner_instance}, current_instance={current_instance}",
+                cache_key_family=owner_forward.key.affinity_kind,
+                model_class=_extract_model_class(payload.model) if payload.model else None,
+                owner_check_applied=True,
+            )
+
         try:
-            async for event_block in self._http_bridge_owner_client.stream_responses(
+            client_stream: AsyncGenerator[str, None] = self._http_bridge_owner_client.stream_responses(
                 owner_endpoint=owner_forward.owner_endpoint,
                 payload=payload,
                 headers=forward_headers,
@@ -490,14 +514,23 @@ class _HTTPBridgeOwnerForwardingMixin:
                 on_response_ready=owner_response_ready,
                 scheduler=scheduler_for(self),
                 clock=clock,
-            ):
-                forwarded_any = True
-                event_payload = parse_sse_data_json(event_block)
-                event_type = _event_type_from_payload(None, event_payload)
-                forwarded_response_id = _websocket_response_id(None, event_payload) or forwarded_response_id
-                if event_type == "response.failed" and forwarded_response_id is None:
-                    forwarded_response_id = get_request_id()
-                yield event_block
+            )
+            async with aclosing(client_stream):
+                async for event_block in client_stream:
+                    forwarded_any = True
+                    event_payload = parse_sse_data_json(event_block)
+                    event_type = _event_type_from_payload(None, event_payload)
+                    forwarded_response_id = _websocket_response_id(None, event_payload) or forwarded_response_id
+                    if event_type == "response.failed" and forwarded_response_id is None:
+                        forwarded_response_id = get_request_id()
+                    forwarded_confirmed_terminal = isinstance(event_block, TransportRetryExhaustedSse)
+                    forwarded_terminal = forwarded_terminal or _relay_terminal_event_type(event_block) is not None
+                    yield event_block
+        except GeneratorExit:
+            # Native normalization closes the relay as soon as it has this terminal.
+            if forwarded_confirmed_terminal:
+                record_forward_success()
+            raise
         except OwnerForwardRelayFailure as exc:
             if PROMETHEUS_AVAILABLE and bridge_owner_forward_total is not None:
                 bridge_owner_forward_total.labels(outcome="fail").inc()
@@ -542,6 +575,8 @@ class _HTTPBridgeOwnerForwardingMixin:
                 model_class=_extract_model_class(payload.model) if payload.model else None,
                 owner_check_applied=True,
             )
+            if forwarded_terminal and exc.failure_detail == "relay_decode":
+                return
             if forwarded_any:
                 terminal_response_id = forwarded_response_id or get_request_id() or "unknown"
                 yield _partial_output_proxy_error_event_block(
@@ -592,18 +627,7 @@ class _HTTPBridgeOwnerForwardingMixin:
             )
             raise _OwnerForwardRequestError(error, outcome=forward_outcome) from exc
         else:
-            if PROMETHEUS_AVAILABLE and bridge_owner_forward_total is not None:
-                bridge_owner_forward_total.labels(outcome="success").inc()
-            _log_http_bridge_event(
-                "owner_forward_success",
-                owner_forward.key,
-                account_id=None,
-                model=payload.model,
-                detail=f"owner_instance={owner_forward.owner_instance}, current_instance={current_instance}",
-                cache_key_family=owner_forward.key.affinity_kind,
-                model_class=_extract_model_class(payload.model) if payload.model else None,
-                owner_check_applied=True,
-            )
+            record_forward_success()
         finally:
             if PROMETHEUS_AVAILABLE and bridge_forward_latency_seconds is not None:
                 bridge_forward_latency_seconds.observe(max(clock.monotonic() - start, 0.0))

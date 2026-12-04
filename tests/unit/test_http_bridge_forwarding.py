@@ -12,8 +12,10 @@ from aiohttp.client_reqrep import ConnectionKey
 
 from app.core.clients.proxy import ProxyResponseError
 from app.core.config.settings import get_settings
+from app.core.errors import TransportRetryExhaustedSse, response_failed_event
 from app.core.openai.requests import ResponsesRequest
-from app.core.utils.sse import parse_sse_data_json
+from app.core.types import JsonObject, JsonValue
+from app.core.utils.sse import format_sse_event, parse_sse_data_json, split_sse_lines
 from app.modules.api_keys.service import ApiKeyUsageReservationData
 from app.modules.proxy.http_bridge_forwarding import (
     HTTP_BRIDGE_AFFINITY_KEY_HEADER,
@@ -23,6 +25,7 @@ from app.modules.proxy.http_bridge_forwarding import (
     HTTP_BRIDGE_CODEX_AFFINITY_HEADER,
     HTTP_BRIDGE_FILE_OWNER_HEADER,
     HTTP_BRIDGE_FORWARDED_HEADER,
+    HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE,
     HTTP_BRIDGE_LOCAL_PRE_DISPATCH_REFUSAL_HEADER,
     HTTP_BRIDGE_ORIGIN_INSTANCE_HEADER,
     HTTP_BRIDGE_ORIGINAL_UNANCHORED_HEADER,
@@ -37,11 +40,14 @@ from app.modules.proxy.http_bridge_forwarding import (
     HTTPBridgeOwnerClient,
     _bridge_forward_signature,
     _bridge_forward_tools_bound_signature,
+    _decode_owner_relay_frame,
     _iter_sse_event_blocks,
     _owner_forward_receive_timeout,
     _owner_forward_timeout,
     _OwnerForwardStreamTimeoutError,
+    _validate_relay_retry_exhaustion,
     build_owner_forward_headers,
+    encode_owner_relay_frame,
     parse_forwarded_request,
 )
 from tests.simulation.virtual_time import VirtualClock, VirtualScheduler
@@ -1062,6 +1068,179 @@ def test_owner_forward_receive_timeout_allows_bridge_budget_beyond_proxy_budget(
     assert timeout.error_code == "stream_idle_timeout"
 
 
+@pytest.mark.parametrize(
+    ("framed", "decode_fault"),
+    [(True, None), (False, None), (True, "structure"), (True, "utf8"), (False, "utf8")],
+)
+@pytest.mark.asyncio
+async def test_owner_forward_framed_retry_carrier_and_legacy(
+    monkeypatch: pytest.MonkeyPatch, framed: bool, decode_fault: str | None
+) -> None:
+    block = "retry: 1000\n" + format_sse_event(response_failed_event("stream_incomplete", "héllo", created_at=0))
+    wire = encode_owner_relay_frame(TransportRetryExhaustedSse(block)) if framed else block
+    captured: dict[str, object] = {}
+
+    class FakeResponse:
+        status = 200
+        headers = {
+            "Content-Type": HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE + "; charset=utf-8" if framed else "text/event-stream"
+        }
+
+        async def __aenter__(self) -> "FakeResponse":
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        @property
+        def content(self) -> SimpleNamespace:
+            async def chunks(_: int) -> AsyncIterator[bytes]:
+                yield wire.encode("utf-8")
+                if decode_fault == "utf8":
+                    raise UnicodeDecodeError("utf-8", b"", 0, 0, "injected decode failure")
+
+            return SimpleNamespace(iter_chunked=chunks)
+
+    class FakeSession:
+        def __init__(self, *, timeout: aiohttp.ClientTimeout, trust_env: bool) -> None:
+            pass
+
+        async def __aenter__(self) -> "FakeSession":
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def post(self, url: str, **kwargs: object) -> FakeResponse:
+            captured.update(kwargs)
+            return FakeResponse()
+
+    monkeypatch.setattr("app.modules.proxy.http_bridge_forwarding.aiohttp.ClientSession", FakeSession)
+    if decode_fault == "structure":
+
+        def fail_decode(_: str) -> str:
+            raise ValueError("injected frame validation failure")
+
+        monkeypatch.setattr("app.modules.proxy.http_bridge_forwarding._decode_owner_relay_frame", fail_decode)
+    context = HTTPBridgeForwardContext(
+        origin_instance="instance-a",
+        target_instance="instance-b",
+        codex_session_affinity=False,
+        downstream_turn_state=None,
+    )
+    ready = False
+
+    def on_response_ready() -> None:
+        nonlocal ready
+        ready = True
+
+    stream = HTTPBridgeOwnerClient().stream_responses(
+        owner_endpoint="http://instance-b:2455",
+        payload=_payload(),
+        headers={"accept": "text/event-stream"},
+        context=context,
+        request_started_at=10.0,
+        on_response_ready=on_response_ready,
+        clock=VirtualClock(monotonic_value=10.0),
+    )
+    events = []
+    if decode_fault is None:
+        events = [event async for event in stream]
+    elif framed:
+        with pytest.raises(ProxyResponseError) as exc_info:
+            async for event in stream:
+                events.append(event)
+        assert exc_info.value.status_code == 503
+        assert exc_info.value.payload["error"]["code"] == "bridge_owner_unreachable"
+        assert exc_info.value.payload["error"]["message"] == "HTTP bridge owner request failed"
+        assert exc_info.value.failure_phase == "owner_forward"
+        assert exc_info.value.failure_detail == "relay_decode"
+    else:
+        with pytest.raises(UnicodeDecodeError):
+            async for event in stream:
+                events.append(event)
+    assert ready
+    assert cast(dict[str, str], captured["headers"])["Accept"] == HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE
+    assert captured["allow_redirects"] is False
+    if decode_fault == "structure":
+        assert events == []
+        return
+    assert events == [block]
+    assert isinstance(events[0], TransportRetryExhaustedSse) is framed
+    if framed:
+        assert wire.startswith("event: response.failed\n")
+
+
+@pytest.mark.parametrize(
+    ("event_type", "payload_type"),
+    [
+        (None, "response.failed"),
+        ("response.completed", "response.completed"),
+        ("response.failed", "response.completed"),
+        ("response.failed", None),
+    ],
+)
+def test_owner_relay_retry_exhaustion_requires_failure_metadata(
+    event_type: str | None, payload_type: str | None
+) -> None:
+    with pytest.raises(ValueError, match="Invalid owner relay frame"):
+        _validate_relay_retry_exhaustion(event_type, {"type": payload_type} if payload_type is not None else None)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        [],
+        {},
+        {"error": []},
+        {"error": {"message": "Upstream error"}},
+        {"error": {"code": [], "message": "Upstream error"}},
+        {"error": {"code": "invalid_request_error", "message": "Upstream error"}},
+        {"error": {"code": "stream_incomplete"}},
+        {"error": {"code": "stream_incomplete", "message": 42}},
+        {"error": {"code": "stream_incomplete", "message": ""}},
+    ],
+)
+def test_owner_relay_retry_exhaustion_requires_transport_error(response: JsonValue) -> None:
+    payload: JsonObject = {"type": "response.failed", "response": response}
+    with pytest.raises(ValueError, match="Invalid owner relay frame"):
+        _validate_relay_retry_exhaustion("response.failed", payload)
+
+
+@pytest.mark.parametrize("message", ["Upstream disconnected", " "])
+def test_owner_relay_retry_exhaustion_accepts_producer_message(message: str) -> None:
+    payload: JsonObject = {
+        "type": "response.failed",
+        "response": {"error": {"code": "stream_incomplete", "message": message}},
+    }
+    _validate_relay_retry_exhaustion("response.failed", payload)
+
+
+def test_owner_relay_ordinary_terminal_stays_plain() -> None:
+    block = 'event: response.failed\ndata: {"type":"response.failed"}\n\n'
+
+    decoded = _decode_owner_relay_frame(encode_owner_relay_frame(block))
+
+    assert decoded == block
+    assert type(decoded) is str
+
+
+@pytest.mark.parametrize("line_ending", ["\r", "\n", "\r\n"])
+@pytest.mark.parametrize("event_field", ["event: response.completed", "event:response.completed"])
+def test_owner_relay_terminal_accounting_uses_sse_lines(line_ending: str, event_field: str) -> None:
+    data = 'data: {"type":"response.completed","text":"héllo\u2028world\u2029again"}'
+    lines = ["retry: 1000", event_field, data, "", ""]
+    block = line_ending.join(lines)
+
+    assert split_sse_lines(block) == lines
+    assert encode_owner_relay_frame(block).startswith("event: response.completed\n")
+    # With only one final line ending there is no blank line to dispatch the event.
+    incomplete = line_ending.join(lines[:-1])
+    assert encode_owner_relay_frame(incomplete).startswith("data: ")
+    assert _decode_owner_relay_frame(encode_owner_relay_frame(incomplete)) == incomplete
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("separator", [b"\n\n", b"\r\n\r\n", b"\r\r", b"\n\r", b"\r\n\n"])
 @pytest.mark.parametrize("chunk_size", [1, 7, 65536])
@@ -1082,6 +1261,7 @@ async def test_owner_forward_streams_separate_events_before_eof(
 
     class FakeResponse:
         status = 200
+        headers = {aiohttp.hdrs.CONTENT_TYPE: "text/event-stream"}
 
         async def __aenter__(self) -> FakeResponse:
             return self
@@ -1175,6 +1355,7 @@ async def test_owner_forward_uses_direct_session_without_env_proxy(monkeypatch: 
 
     class FakeResponse:
         status = 200
+        headers: dict[str, str] = {}
 
         async def __aenter__(self) -> "FakeResponse":
             return self
@@ -1258,6 +1439,7 @@ async def test_owner_forward_allows_json_content_type_for_internal_post(
 
     class FakeResponse:
         status = 200
+        headers: dict[str, str] = {}
 
         async def __aenter__(self) -> "FakeResponse":
             return self
@@ -1525,9 +1707,11 @@ async def test_owner_forward_non_200_body_read_failure_keeps_rejected(
         ({}, False),
     ],
 )
+@pytest.mark.parametrize("owner_status", [502, 307, 308])
 @pytest.mark.asyncio
 async def test_owner_forward_non_200_carries_local_refusal_provenance(
     monkeypatch: pytest.MonkeyPatch,
+    owner_status: int,
     owner_headers: dict[str, str],
     expected_local_refusal: bool,
 ) -> None:
@@ -1541,7 +1725,7 @@ async def test_owner_forward_non_200_carries_local_refusal_provenance(
     """
 
     class FakeResponse:
-        status = 502
+        status = owner_status
         headers = owner_headers
 
         async def __aenter__(self) -> "FakeResponse":
@@ -1551,6 +1735,7 @@ async def test_owner_forward_non_200_carries_local_refusal_provenance(
             return None
 
         async def text(self) -> str:
+            assert owner_status == 502
             return (
                 '{"error":{"message":"The previous response anchor was rejected upstream; '
                 'retry the request.","type":"server_error","code":"stream_incomplete"}}'
@@ -1567,10 +1752,12 @@ async def test_owner_forward_non_200_carries_local_refusal_provenance(
             return None
 
         def post(self, url: str, **kwargs: object) -> FakeResponse:
-            del url, kwargs
+            del url
+            assert kwargs["allow_redirects"] is False
             return FakeResponse()
 
     monkeypatch.setattr("app.modules.proxy.http_bridge_forwarding.aiohttp.ClientSession", FakeSession)
+    rejected = []
 
     async def collect() -> None:
         client = HTTPBridgeOwnerClient()
@@ -1585,6 +1772,7 @@ async def test_owner_forward_non_200_carries_local_refusal_provenance(
                 downstream_turn_state=None,
             ),
             request_started_at=10.0,
+            on_response_rejected=lambda: rejected.append(True),
             clock=VirtualClock(monotonic_value=10.0),
         ):
             return
@@ -1593,8 +1781,15 @@ async def test_owner_forward_non_200_carries_local_refusal_provenance(
         await collect()
 
     assert exc_info.value.status_code == 502
-    assert exc_info.value.payload["error"]["code"] == "stream_incomplete"
-    assert exc_info.value.local_pre_dispatch_refusal is expected_local_refusal
+    assert rejected == [True]
+    assert exc_info.value.upstream_status_code == owner_status
+    if owner_status == 502:
+        assert exc_info.value.payload["error"]["code"] == "stream_incomplete"
+        assert exc_info.value.local_pre_dispatch_refusal is expected_local_refusal
+    else:
+        assert exc_info.value.payload["error"]["code"] == "bridge_owner_unreachable"
+        assert exc_info.value.failure_detail == "owner_forward_redirect"
+        assert not exc_info.value.local_pre_dispatch_refusal
 
 
 @pytest.mark.asyncio

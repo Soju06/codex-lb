@@ -36,6 +36,7 @@ from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler, clock_f
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.errors import (
     SYNTHETIC_TRANSPORT_FAILURE_CODES,
+    TransportRetryExhaustedSse,
     openai_error,
     synthetic_transport_failure_event,
 )
@@ -527,6 +528,7 @@ class _StreamingRetryMixin:
         file_preferred_account_id: str | None = rewritten_file_account_id
         require_preferred_account = False
         last_retryable_stream_error: _RetryableStreamError | None = None
+        last_retryable_error_is_transport = False
         # (account, error, code, http_status, retry_count, retry_after_seconds,
         #  burst_cooldown_recorded): a queued keyed health write. The burst
         # cooldown is replica-local runtime state with no reservation-ordering
@@ -535,6 +537,7 @@ class _StreamingRetryMixin:
         pending_post_refresh_transient_penalties: list[
             tuple[Account, UpstreamError, str, int | None, int, float | None, bool]
         ] = []
+        deferred_health_write_failed = False
         deferred_account_error_backoffs: dict[str, Account] = {}
         post_refresh_transient_replacement_selected = False
         require_security_work_authorized = False
@@ -582,6 +585,7 @@ class _StreamingRetryMixin:
             return format_sse_event(event)
 
         async def _flush_pending_post_refresh_penalties() -> None:
+            nonlocal deferred_health_write_failed
             # Consume one queued penalty at a time only after that entry's
             # health write finishes (success or logged failure). Clearing the
             # whole queue first would drop later accounts if one write raises
@@ -608,7 +612,7 @@ class _StreamingRetryMixin:
                     retry_count: int = transient_retry_count,
                     retry_after_seconds: float | None = transient_retry_after_seconds,
                     burst_cooldown_recorded: bool = transient_burst_cooldown_recorded,
-                ) -> None:
+                ) -> bool:
                     try:
                         await proxy._handle_stream_error(
                             account,
@@ -627,12 +631,15 @@ class _StreamingRetryMixin:
                             request_id,
                             exc_info=True,
                         )
+                        return False
+                    return True
 
                 apply_task = scheduler.create_task(
                     _apply_deferred_penalty(),
                     name=f"flush-deferred-keyed-stream-health-{failed_account.id}-{request_id}",
                 )
-                _, cancellation = await _await_task_deferring_cancellation(apply_task)
+                applied, cancellation = await _await_task_deferring_cancellation(apply_task)
+                deferred_health_write_failed |= not applied
                 del pending_post_refresh_transient_penalties[0]
                 if cancellation is not None:
                     raise cancellation
@@ -806,6 +813,8 @@ class _StreamingRetryMixin:
 
         async def _drain_pending_post_refresh_penalty_on_terminal(
             current_settlement: _StreamSettlement,
+            *,
+            settlement_order_required: bool = False,
         ) -> bool:
             nonlocal post_refresh_transient_replacement_selected, settled
             if pending_post_refresh_transient_penalties or deferred_account_error_backoffs:
@@ -816,6 +825,10 @@ class _StreamingRetryMixin:
                     post_refresh_transient_replacement_selected = True
                 settled = await _settle_stream_usage_before_pending_penalty(current_settlement)
                 return settled
+            if settlement_order_required and not settled:
+                return await _settle_stream_usage_before_pending_penalty(
+                    current_settlement, settlement_order_required=True
+                )
             return True
 
         async def _write_post_terminal_health(
@@ -2099,6 +2112,7 @@ class _StreamingRetryMixin:
                                     await _release_tracked_stream_lease(current_account_lease)
                                     current_account_lease = None
                                     excluded_account_ids.add(account.id)
+                                    last_retryable_error_is_transport = False
                                     last_retryable_stream_error = _RetryableStreamError(
                                         "upstream_unavailable",
                                         {
@@ -2123,10 +2137,6 @@ class _StreamingRetryMixin:
                                 await _release_tracked_stream_lease(current_account_lease)
                                 current_account_lease = None
                                 message = exc.message or "Account refresh is temporarily unavailable; retry later."
-                                last_retryable_stream_error = _RetryableStreamError(
-                                    "upstream_unavailable",
-                                    {"message": message},
-                                )
                                 await proxy._write_stream_preflight_error(
                                     affinity_observation=affinity_observation,
                                     account_id=account.id,
@@ -2190,6 +2200,7 @@ class _StreamingRetryMixin:
                             )
                             await _release_tracked_stream_lease(current_account_lease)
                             current_account_lease = None
+                            last_retryable_error_is_transport = True
                             last_retryable_stream_error = _RetryableStreamError(
                                 "upstream_unavailable",
                                 {"message": message},
@@ -2208,6 +2219,7 @@ class _StreamingRetryMixin:
                                 {"message": message},
                                 "upstream_unavailable",
                             )
+                            last_retryable_error_is_transport = True
                             last_retryable_stream_error = _RetryableStreamError(
                                 "upstream_unavailable",
                                 {"message": message},
@@ -2450,12 +2462,17 @@ class _StreamingRetryMixin:
                                 transient_upstream_http_status = (
                                     tex.status_code if isinstance(tex, ProxyResponseError) else None
                                 )
-                                if not (
+                                block = format_sse_event(event)
+                                confirmed_native_failure = (
                                     preserve_native_failure_lifecycle
                                     and error_code in SYNTHETIC_TRANSPORT_FAILURE_CODES
-                                ):
+                                    and not (isinstance(tex, ProxyResponseError) and tex.local_pre_dispatch_refusal)
+                                )
+                                if confirmed_native_failure:
+                                    block = TransportRetryExhaustedSse(block)
+                                else:
                                     try:
-                                        yield format_sse_event(event)
+                                        yield block
                                     except (asyncio.CancelledError, GeneratorExit):
                                         await _finalize_terminal_settlement_after_downstream_close(
                                             settlement,
@@ -2463,7 +2480,10 @@ class _StreamingRetryMixin:
                                             upstream_http_status=transient_upstream_http_status,
                                         )
                                         raise
-                                settled = await _settle_stream_usage_before_pending_penalty(settlement)
+                                settled = await _settle_stream_usage_before_pending_penalty(
+                                    settlement,
+                                    settlement_order_required=confirmed_native_failure,
+                                )
                                 if settled and settlement.account_health_error:
                                     await _write_post_terminal_health(
                                         account,
@@ -2475,6 +2495,8 @@ class _StreamingRetryMixin:
                                         # transients.
                                         upstream_http_status=transient_upstream_http_status,
                                     )
+                                if confirmed_native_failure and settled:
+                                    yield block
                                 return
                             if isinstance(tex, ProxyResponseError) and tex.status_code != 500:
                                 error = _parse_openai_error(tex.payload)
@@ -2834,6 +2856,7 @@ class _StreamingRetryMixin:
                             if isinstance(tex, _TransientStreamError) and (
                                 tex.preserve_on_selection_exhausted or error_code == "stream_incomplete"
                             ):
+                                last_retryable_error_is_transport = True
                                 last_retryable_stream_error = _RetryableStreamError(
                                     error_code,
                                     error_payload,
@@ -2903,6 +2926,7 @@ class _StreamingRetryMixin:
                         continue
                     await _handle_or_defer_keyed_stream_health(account, exc.error, exc.code)
                     last_retryable_stream_error = exc
+                    last_retryable_error_is_transport = True
                     if exc.exclude_account:
                         await _release_tracked_stream_lease(current_account_lease)
                         current_account_lease = None
@@ -3036,6 +3060,7 @@ class _StreamingRetryMixin:
                                         await _release_tracked_stream_lease(current_account_lease)
                                         current_account_lease = None
                                         excluded_account_ids.add(account.id)
+                                        last_retryable_error_is_transport = False
                                         last_retryable_stream_error = _RetryableStreamError(
                                             "upstream_unavailable",
                                             {
@@ -3058,10 +3083,6 @@ class _StreamingRetryMixin:
                                     message = (
                                         refresh_exc.message
                                         or "Account refresh is temporarily unavailable; retry later."
-                                    )
-                                    last_retryable_stream_error = _RetryableStreamError(
-                                        "upstream_unavailable",
-                                        {"message": message},
                                     )
                                     await proxy._write_stream_preflight_error(
                                         affinity_observation=affinity_observation,
@@ -3122,6 +3143,7 @@ class _StreamingRetryMixin:
                                     {"message": message},
                                     "upstream_unavailable",
                                 )
+                                last_retryable_error_is_transport = True
                                 last_retryable_stream_error = _RetryableStreamError(
                                     "upstream_unavailable",
                                     {"message": message},
@@ -3280,6 +3302,7 @@ class _StreamingRetryMixin:
                             if getattr(retry_exc, _POST_REFRESH_TRANSIENT_EXHAUSTED_ATTR, False):
                                 transient_error_payload = _stream_settlement_error_payload(settlement)
                                 last_transient_exc = retry_exc
+                                last_retryable_error_is_transport = True
                                 last_retryable_stream_error = _RetryableStreamError(
                                     settlement.error_code or error_code or "upstream_error",
                                     transient_error_payload,
@@ -3618,7 +3641,18 @@ class _StreamingRetryMixin:
                     )
                     yield format_sse_event(event)
                     return
-            await _drain_pending_post_refresh_penalty_on_terminal(settlement)
+            confirmed_native_exhaustion = (
+                preserve_native_failure_lifecycle
+                and last_retryable_error_is_transport
+                and last_retryable_stream_error is not None
+                and last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES
+                and last_account_model_rejection is None
+                and not (propagate_http_errors and last_transient_exc is not None)
+                and last_pre_dispatch_transport_error is None
+            )
+            settled_at_exhaustion = await _drain_pending_post_refresh_penalty_on_terminal(
+                settlement, settlement_order_required=confirmed_native_exhaustion
+            )
             # When HTTP error propagation is enabled and the last failure was
             # a transient 500, re-raise to preserve the upstream status/payload.
             if last_account_model_rejection is not None:
@@ -3644,13 +3678,15 @@ class _StreamingRetryMixin:
                     retries_exhausted_msg,
                     response_id=request_id,
                 )
+                if confirmed_native_exhaustion:
+                    saved_error = last_retryable_stream_error.error
+                    for field in ("resets_at", "resets_in_seconds"):
+                        if field in saved_error:
+                            event["response"]["error"][field] = saved_error[field]
                 if last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES:
                     event = synthetic_transport_failure_event(event)
-                if not (
-                    preserve_native_failure_lifecycle
-                    and last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES
-                ):
-                    yield format_sse_event(event)
+                # Native consumers can close at the terminal yield. Record any
+                # missing attempt log before the event leaves this generator.
                 if not any_attempt_logged:
                     await proxy._write_request_log(
                         affinity_observation=affinity_observation,
@@ -3672,6 +3708,12 @@ class _StreamingRetryMixin:
                         conversation_id=conversation_id,
                         client_ip=client_ip,
                     )
+                block = format_sse_event(event)
+                if confirmed_native_exhaustion:
+                    if not settled_at_exhaustion or deferred_health_write_failed:
+                        return
+                    block = TransportRetryExhaustedSse(block)
+                yield block
                 return
             if last_transient_exc is not None:
                 error = _parse_openai_error(last_transient_exc.payload)

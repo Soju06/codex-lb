@@ -52,7 +52,13 @@ from app.core.clients.proxy_websocket import (
 from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, RealScheduler
 from app.core.config.settings import Settings
 from app.core.crypto import TokenEncryptor
-from app.core.errors import SYNTHETIC_TRANSPORT_FAILURE_MARKER, OpenAIErrorParam, openai_error
+from app.core.errors import (
+    SYNTHETIC_TRANSPORT_FAILURE_MARKER,
+    TRANSPORT_RETRY_EXHAUSTED_MARKER,
+    OpenAIErrorParam,
+    TransportRetryExhaustedSse,
+    openai_error,
+)
 from app.core.exceptions import ProxyReasoningEffortNotAllowed
 from app.core.openai.models import CompactResponsePayload, OpenAIResponsePayload
 from app.core.openai.parsing import parse_sse_event
@@ -81,6 +87,7 @@ from app.modules.proxy._service import observability as proxy_observability_modu
 from app.modules.proxy._service import support as proxy_support
 from app.modules.proxy._service import warmup as proxy_warmup_service
 from app.modules.proxy._service.http_bridge import helpers as http_bridge_helpers_module
+from app.modules.proxy._service.http_bridge import owner_forwarding as http_bridge_owner_forwarding
 from app.modules.proxy._service.http_bridge import request_submit as proxy_http_bridge_request_submit
 from app.modules.proxy._service.http_bridge import service_stubs as proxy_http_bridge_service_stubs
 from app.modules.proxy._service.http_bridge import streaming as http_bridge_streaming_module
@@ -4810,6 +4817,65 @@ async def test_core_inline_input_image_urls_converts_top_level_input_image(monke
     inlined = await proxy_module._inline_input_image_urls(payload, cast(proxy_module.ImageFetchSession, object()), 5.0)
 
     assert inlined["input"] == [{"type": "input_image", "image_url": data_url}]
+
+
+@pytest.mark.asyncio
+async def test_bridge_failure_fallback_closes_retry_stream(monkeypatch):
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    settings = _make_proxy_settings()
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        proxy_service,
+        "_http_bridge_runtime_config",
+        lambda _dashboard_settings, _app_settings: proxy_service._HTTPBridgeRuntimeConfig(
+            enabled=True,
+            idle_ttl_seconds=30.0,
+            codex_idle_ttl_seconds=30.0,
+            max_sessions=8,
+            queue_limit=16,
+            prompt_cache_idle_ttl_seconds=30.0,
+            gateway_safe_mode=False,
+        ),
+    )
+    monkeypatch.setattr(http_bridge_streaming_module, "upstream_websocket_transport_recently_failed", lambda: False)
+    monkeypatch.setattr(service, "_resolve_file_account_for_responses", AsyncMock(return_value=None))
+    closed = False
+
+    async def failed_bridge(*args, **kwargs):
+        error = proxy_module.ProxyResponseError(502, openai_error("upstream_unavailable", "unavailable"))
+        setattr(error, http_bridge_streaming_module._HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, True)
+        setattr(error, http_bridge_streaming_module._HTTP_BRIDGE_COOLDOWN_SUPPRESSION_ATTR, True)
+        raise error
+        yield
+
+    async def retry(*args, **kwargs):
+        nonlocal closed
+        assert kwargs["upstream_stream_transport_override"] == "http"
+        try:
+            yield "data: retry\n\n"
+            yield "data: later\n\n"
+        finally:
+            closed = True
+
+    monkeypatch.setattr(service, "_stream_via_http_bridge", failed_bridge)
+    monkeypatch.setattr(service, "_stream_with_retry", retry)
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.5", "instructions": "hi", "input": "hello"})
+    stream = service._stream_http_bridge_or_retry(
+        payload,
+        {},
+        codex_session_affinity=False,
+        propagate_http_errors=False,
+        openai_cache_affinity=False,
+        api_key=None,
+        api_key_reservation=None,
+        suppress_text_done_events=False,
+    )
+    assert await anext(stream) == "data: retry\n\n"
+    assert not closed
+    assert isinstance(stream, AsyncGenerator)
+    await stream.aclose()
+    assert closed
 
 
 @pytest.mark.asyncio
@@ -9927,45 +9993,67 @@ async def test_native_codex_stream_preserves_missing_terminal_without_synthesis(
 
 
 @pytest.mark.asyncio
-async def test_native_codex_stream_suppresses_marked_synthetic_transport_terminal() -> None:
+@pytest.mark.parametrize(
+    ("event_type", "code", "message", "metadata", "expected_metadata"),
+    [
+        (
+            "response.failed",
+            "upstream_request_timeout",
+            "Proxy request budget exhausted",
+            {"plan_type": "plus", "resets_at": 1_800_000_000, "resets_in_seconds": 0.5},
+            {"plan_type": "plus", "resets_at": 1_800_000_000, "resets_in_seconds": 0.5},
+        ),
+        (
+            "response.incomplete",
+            "stream_incomplete",
+            "Upstream closed stream without completion",
+            {"plan_type": 1, "resets_at": "invalid timestamp", "resets_in_seconds": None},
+            {},
+        ),
+    ],
+)
+async def test_native_codex_stream_emits_one_marked_transport_terminal(
+    event_type: str, code: str, message: str, metadata: dict[str, JsonValue], expected_metadata: dict[str, JsonValue]
+) -> None:
     async def synthetic_failure_stream() -> AsyncIterator[str]:
-        yield (
-            'data: {"type":"response.failed","_codex_lb_synthetic_transport_failure":true,'
-            '"response":{"status":"failed","error":{"code":"upstream_request_timeout",'
-            '"message":"Proxy request budget exhausted"}}}\n\n'
+        yield 'data: {"type":"response.created","response":{"id":"resp_native"}}\n\n'
+        error_payload: dict[str, JsonValue] = {"code": code, "message": message, "param": ["invalid"], **metadata}
+        yield TransportRetryExhaustedSse(
+            proxy_api.format_sse_event(
+                {
+                    "type": event_type,
+                    "response": {
+                        "id": "resp_transport",
+                        "error": error_payload,
+                    },
+                }
+            )
         )
         yield "data: [DONE]\n\n"
 
-    with pytest.raises(proxy_module.ProxyResponseError):
-        _ = [
-            event_block
-            async for event_block in proxy_api._normalize_public_responses_stream(
-                synthetic_failure_stream(),
-                enforce_openai_sdk_contract=False,
-                preserve_native_failure_lifecycle=True,
-            )
-        ]
-
-
-@pytest.mark.asyncio
-async def test_native_codex_stream_suppresses_marked_incomplete_terminal_as_eof() -> None:
-    async def synthetic_failure_stream() -> AsyncIterator[str]:
-        yield (
-            'data: {"type":"response.failed","_codex_lb_synthetic_transport_failure":true,'
-            '"response":{"status":"failed","error":{"code":"stream_incomplete",'
-            '"message":"Upstream closed stream without completion"}}}\n\n'
+    created, block = [
+        block
+        async for block in proxy_api._normalize_public_responses_stream(
+            synthetic_failure_stream(),
+            enforce_openai_sdk_contract=False,
+            preserve_native_failure_lifecycle=True,
         )
-        yield "data: [DONE]\n\n"
-
-    with pytest.raises(proxy_module.ProxyResponseError):
-        _ = [
-            event_block
-            async for event_block in proxy_api._normalize_public_responses_stream(
-                synthetic_failure_stream(),
-                enforce_openai_sdk_contract=False,
-                preserve_native_failure_lifecycle=True,
-            )
-        ]
+    ]
+    assert parse_sse_data_json(created) == {"type": "response.created", "response": {"id": "resp_native"}}
+    assert isinstance(block, TransportRetryExhaustedSse)
+    assert not any(line.startswith("retry:") for line in block.splitlines())
+    event = cast(dict[str, Any], parse_sse_data_json(block))
+    assert event["type"] == "response.failed"
+    assert event["response"]["status"] == "failed"
+    assert "_codex_lb_synthetic_transport_failure" not in event
+    assert TRANSPORT_RETRY_EXHAUSTED_MARKER not in event
+    assert event["response"]["id"] == "resp_native"
+    assert event["response"]["error"] == {
+        "code": code,
+        "message": message,
+        "type": "server_error",
+        **expected_metadata,
+    }
 
 
 @pytest.mark.asyncio
@@ -9991,25 +10079,37 @@ async def test_non_native_stream_emits_synthetic_transport_terminal_without_inte
 
 
 @pytest.mark.asyncio
-async def test_native_codex_stream_reraises_transport_failure_without_terminal_event() -> None:
+async def test_native_codex_stream_does_not_render_unconfirmed_raised_transport_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = AsyncMock()
+    monkeypatch.setattr(proxy_api, "_release_reservation_best_effort", release)
+    parse_error_envelope = proxy_api._parse_error_envelope
+
+    def parse_after_release(payload):
+        release.assert_awaited_once()
+        return parse_error_envelope(payload)
+
+    monkeypatch.setattr(proxy_api, "_parse_error_envelope", parse_after_release)
+
     async def failed_stream() -> AsyncIterator[str]:
-        raise proxy_module.ProxyResponseError(
-            502,
-            openai_error("upstream_request_timeout", "timed out"),
-        )
-        yield ""  # pragma: no cover
+        yield 'data: {"type":"response.created","response":{"id":"resp_started"}}\n\n'
+        raise proxy_module.ProxyResponseError(502, openai_error("upstream_request_timeout", "timed out"))
 
+    stream = proxy_api._normalize_public_responses_stream(
+        proxy_api._stream_response_error_events(
+            failed_stream(),
+            owns_reservation=True,
+            reservation=None,
+            preserve_native_failure_lifecycle=True,
+        ),
+        enforce_openai_sdk_contract=False,
+        preserve_native_failure_lifecycle=True,
+    )
+    created = cast(dict[str, Any], parse_sse_data_json(await anext(stream)))
+    assert created["response"]["id"] == "resp_started"
     with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
-        _ = [
-            event
-            async for event in proxy_api._stream_response_error_events(
-                failed_stream(),
-                owns_reservation=False,
-                reservation=None,
-                preserve_native_failure_lifecycle=True,
-            )
-        ]
-
+        await anext(stream)
     assert _proxy_error_code(exc_info.value) == "upstream_request_timeout"
 
 
@@ -10052,10 +10152,8 @@ async def test_native_transport_failure_after_event_closes_the_upstream_stream(m
         opened.append(generator_id)
         try:
             yield 'data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}\n\n'
-            yield (
-                'data: {"type":"response.failed","_codex_lb_synthetic_transport_failure":true,'
-                '"response":{"status":"failed","error":{"code":"upstream_request_timeout",'
-                '"message":"Proxy request budget exhausted"}}}\n\n'
+            raise proxy_module.ProxyResponseError(
+                502, openai_error("upstream_request_timeout", "Proxy request budget exhausted")
             )
         finally:
             closed.append(generator_id)
@@ -10074,6 +10172,7 @@ async def test_native_transport_failure_after_event_closes_the_upstream_stream(m
                 api_key_reservation=None,
                 suppress_text_done_events=False,
                 http_bridge_active=False,
+                enforce_openai_sdk_contract=False,
             ),
             owns_reservation=False,
             reservation=None,
@@ -10081,39 +10180,27 @@ async def test_native_transport_failure_after_event_closes_the_upstream_stream(m
         ),
         preserve_native_failure_lifecycle=True,
     )
-    with pytest.raises(proxy_module.ProxyResponseError):
-        async for _event in chain:
-            pass
-
-    # The native give-up raises from the middle of the chain while the
-    # upstream generator is suspended at its yield. Its finally must run,
-    # and the account lease must be released.
+    events = [parse_sse_data_json(block) async for block in chain]
+    (terminal,) = [event for event in events if event is not None and event["type"] == "response.failed"]
+    response = cast(dict[str, Any], terminal["response"])
+    assert response["error"]["code"] == "upstream_request_timeout"
+    assert response["error"]["message"] == "Proxy request budget exhausted"
+    # The suspended source must still be closed when the terminal is delivered.
     assert opened
-    release_lease.assert_any_await(lease)
+    assert [call.args for call in release_lease.await_args_list].count((lease,)) == 1
     assert closed == opened
 
 
 @pytest.mark.asyncio
 async def test_native_codex_stream_surfaces_local_pre_dispatch_refusal_as_unmarked_terminal() -> None:
-    """A refusal the proxy raised before dispatch keeps its terminal event.
-
-    Regression for issue #2364: the denied-anchor fence reports the public code
-    ``stream_incomplete``, which is also how an upstream transport failure ends,
-    so without the provenance flag the native lifecycle aborted the committed
-    body and the client received nothing at all. The terminal must also stay
-    unmarked — ``_normalize_public_responses_stream`` turns a terminal marked as
-    a synthetic transport failure back into an abort for native clients.
-    """
-
-    def _refusal(*, local_pre_dispatch_refusal: bool) -> proxy_module.ProxyResponseError:
-        return proxy_module.ProxyResponseError(
-            502,
-            openai_error("stream_incomplete", "The previous response anchor was rejected upstream; retry the request."),
-            local_pre_dispatch_refusal=local_pre_dispatch_refusal,
-        )
+    """A local refusal preserves its public code and actionable message."""
 
     async def refused_stream() -> AsyncIterator[str]:
-        raise _refusal(local_pre_dispatch_refusal=True)
+        raise proxy_module.ProxyResponseError(
+            502,
+            openai_error("stream_incomplete", "The previous response anchor was rejected upstream; retry the request."),
+            local_pre_dispatch_refusal=True,
+        )
         yield ""  # pragma: no cover
 
     events = [
@@ -10137,25 +10224,6 @@ async def test_native_codex_stream_surfaces_local_pre_dispatch_refusal_as_unmark
     # client with the same dead end #2364 reported.
     assert error["message"] == "The previous response anchor was rejected upstream; retry the request."
     assert "_codex_lb_synthetic_transport_failure" not in events[0]
-
-    async def unflagged_stream() -> AsyncIterator[str]:
-        raise _refusal(local_pre_dispatch_refusal=False)
-        yield ""  # pragma: no cover
-
-    # The same error without the provenance flag still ends the native stream
-    # without a terminal: the flag is the whole of the new behaviour.
-    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
-        _ = [
-            event
-            async for event in proxy_api._stream_response_error_events(
-                unflagged_stream(),
-                owns_reservation=False,
-                reservation=None,
-                preserve_native_failure_lifecycle=True,
-            )
-        ]
-
-    assert _proxy_error_code(exc_info.value) == "stream_incomplete"
 
 
 def test_stream_startup_error_response_preserves_exact_retry_after_header() -> None:
@@ -16442,6 +16510,167 @@ async def test_stream_with_retry_surfaces_selected_replacement_failure_after_acc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True])
+async def test_stream_with_retry_refresh_contention_exhaustion_preserves_lifecycle(monkeypatch, native):
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    accounts = [_make_account("acc_claim_first"), _make_account("acc_claim_second")]
+    select_account = AsyncMock(
+        side_effect=[AccountSelection(account=account, error_message=None) for account in accounts]
+    )
+    ensure_fresh = AsyncMock(
+        side_effect=proxy_service.RefreshError("refresh_claim_timeout", "peer holds claim", False, transport_error=True)
+    )
+    stream_once = MagicMock(side_effect=AssertionError("claim contention must not reach Responses transport"))
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", len(accounts))
+    monkeypatch.setattr(streaming_retry_module.ProcessNetworkRecovery, "wait", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", ensure_fresh)
+    monkeypatch.setattr(service, "_stream_once", stream_once)
+
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True})
+    stream = proxy_api._normalize_public_responses_stream(
+        service._stream_with_retry(
+            payload,
+            {"originator": "codex_exec"} if native else {},
+            codex_session_affinity=False,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            request_transport="http",
+            upstream_stream_transport_override="http",
+            enforce_openai_sdk_contract=not native,
+        ),
+        enforce_openai_sdk_contract=not native,
+        preserve_native_failure_lifecycle=native,
+    )
+
+    if native:
+        with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+            await anext(stream)
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.payload["error"]["code"] == "stream_incomplete"
+    else:
+        events = [json.loads(chunk.split("data: ", 1)[1]) async for chunk in stream]
+        assert [event["type"] for event in events] == ["response.created", "response.failed"]
+        assert events[-1]["response"]["error"]["code"] == "upstream_unavailable"
+    assert ensure_fresh.await_count == len(accounts)
+    stream_once.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settlement_confirmed", "health_confirmed"),
+    [(True, True), (False, True), (True, False)],
+    ids=["both-committed", "settlement-failed", "health-failed"],
+)
+async def test_stream_with_retry_native_exhaustion_gates_terminal_on_settlement_and_health(
+    monkeypatch,
+    settlement_confirmed: bool,
+    health_confirmed: bool,
+):
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account = _make_account("acc_native_exhaustion_settle")
+    api_key = _make_api_key_data("key_native_exhaustion_settle")
+    reservation = proxy_service.ApiKeyUsageReservationData(
+        reservation_id="resv_native_exhaustion_settle",
+        key_id=api_key.id,
+        model="gpt-5.1",
+    )
+
+    writes: list[str] = []
+
+    async def settle_usage(
+        settled_api_key: ApiKeyData | None,
+        settled_reservation: proxy_service.ApiKeyUsageReservationData | None,
+        stream_settlement: proxy_service._StreamSettlement,
+        *_args: object,
+        **kwargs: object,
+    ) -> bool:
+        assert settled_api_key is api_key
+        assert settled_reservation is reservation
+        assert kwargs.get("wait_for_settlement") is True
+        stream_settlement.usage_settlement_transferred = True
+        writes.append("settlement")
+        return settlement_confirmed
+
+    async def write_health(*_args: object, **_kwargs: object) -> None:
+        assert writes == ["settlement"]
+        writes.append("health")
+        if not health_confirmed:
+            raise RuntimeError("account-health write failed")
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 1)
+    monkeypatch.setattr(streaming_retry_module.ProcessNetworkRecovery, "wait", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        service,
+        "_select_account_with_budget_compatible",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    monkeypatch.setattr(
+        service,
+        "_ensure_fresh_with_budget",
+        AsyncMock(side_effect=lambda selected, **_kwargs: selected),
+    )
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", settle_usage)
+    monkeypatch.setattr(service, "_handle_stream_error", write_health)
+    monkeypatch.setattr(service, "_write_request_log", AsyncMock())
+
+    async def fake_stream_once(*_args: object, **_kwargs: object):
+        raise streaming_retry_module._RetryableStreamError(
+            "upstream_unavailable",
+            UpstreamError(
+                message="Proxy request budget exhausted",
+                resets_at=1_800_000_000,
+                resets_in_seconds=12.5,
+            ),
+        )
+        yield ""  # pragma: no cover
+
+    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True})
+    blocks = [
+        block
+        async for block in service._stream_with_retry(
+            payload,
+            {"originator": "codex_exec"},
+            codex_session_affinity=False,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=api_key,
+            api_key_reservation=reservation,
+            suppress_text_done_events=False,
+            enforce_openai_sdk_contract=False,
+            request_transport="http",
+            upstream_stream_transport_override="http",
+        )
+    ]
+    assert writes == (["settlement", "health"] if settlement_confirmed else ["settlement"])
+    if not (settlement_confirmed and health_confirmed):
+        assert blocks == []
+        return
+    assert len(blocks) == 1
+    assert isinstance(blocks[0], TransportRetryExhaustedSse)
+    failed = json.loads(str(blocks[0]).split("data: ", 1)[1])
+    assert failed["type"] == "response.failed"
+    assert failed["response"]["error"] == {
+        "type": "server_error",
+        "code": "upstream_unavailable",
+        "message": "Proxy request budget exhausted",
+        "resets_at": 1_800_000_000,
+        "resets_in_seconds": 12.5,
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("propagate_http_errors", "budget_expires"),
     [(False, False), (True, False), (False, True)],
@@ -20871,13 +21100,44 @@ async def test_stream_responses_post_yield_upstream_error_emits_terminal_failure
 
 
 @pytest.mark.asyncio
-async def test_stream_with_retry_finalizes_generated_terminal_failure_before_downstream_close(monkeypatch):
+@pytest.mark.parametrize(
+    ("native", "close_after_terminal", "commit_succeeds"),
+    [(False, False, True), (False, True, True), (True, False, True), (True, True, True), (True, False, False)],
+)
+async def test_stream_with_retry_finalizes_generated_terminal_failure_before_downstream_close(
+    monkeypatch, native, close_after_terminal, commit_succeeds
+):
     settings = _make_proxy_settings()
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     account = _make_account("acc_retry_generated_terminal_close")
     record_error = AsyncMock()
     record_success = AsyncMock()
-    settle_stream_usage = AsyncMock(return_value=True)
+    settle_committed = asyncio.Event()
+    settle_calls: list[dict[str, object]] = []
+
+    async def settle_stream_usage(_api_key, _reservation, current_settlement, _request_id, **kwargs):
+        wait_for_settlement = bool(kwargs.get("wait_for_settlement"))
+        current_settlement.usage_settlement_transferred = True
+        if wait_for_settlement:
+            await asyncio.sleep(0)
+        settle_calls.append(
+            {
+                "wait_for_settlement": wait_for_settlement,
+                "record_success": current_settlement.record_success,
+                "error_code": current_settlement.error_code,
+            }
+        )
+        if wait_for_settlement and commit_succeeds:
+            settle_committed.set()
+        return not wait_for_settlement or commit_succeeds
+
+    settle_stream_usage = AsyncMock(side_effect=settle_stream_usage)
+
+    async def record_stream_error(*_args: object, **_kwargs: object) -> None:
+        settle_stream_usage.assert_awaited_once()
+
+    handle_stream_error = AsyncMock(side_effect=record_stream_error)
+    api_key = _make_api_key_data("key_retry_generated_terminal_close")
     reservation = ApiKeyUsageReservationData(
         reservation_id="resv_retry_generated_terminal_close",
         key_id="key_retry_generated_terminal_close",
@@ -20890,6 +21150,8 @@ async def test_stream_with_retry_finalizes_generated_terminal_failure_before_dow
     monkeypatch.setattr(service._load_balancer, "record_error", record_error)
     monkeypatch.setattr(service._load_balancer, "record_success", record_success)
     monkeypatch.setattr(service, "_settle_stream_api_key_usage", settle_stream_usage)
+    monkeypatch.setattr(service, "_handle_stream_error", handle_stream_error)
+    monkeypatch.setattr(proxy_service, "_should_penalize_stream_error", lambda *_args: True)
     monkeypatch.setattr(
         service,
         "_select_account_with_budget_compatible",
@@ -20915,25 +21177,53 @@ async def test_stream_with_retry_finalizes_generated_terminal_failure_before_dow
     payload = ResponsesRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True})
     stream = service._stream_with_retry(
         payload,
-        {"session_id": "sid-retry-generated-terminal-close"},
+        {"originator": "codex_exec"} if native else {"session_id": "sid-retry-generated-terminal-close"},
         codex_session_affinity=False,
         propagate_http_errors=False,
         openai_cache_affinity=False,
-        api_key=None,
+        api_key=api_key,
         api_key_reservation=reservation,
         suppress_text_done_events=False,
         request_transport="http",
-        upstream_stream_transport_override=None,
+        upstream_stream_transport_override="http" if native else None,
+        enforce_openai_sdk_contract=not native,
     )
 
     first_chunk = await anext(stream)
+    if not commit_succeeds:
+        assert [chunk async for chunk in stream] == []
+        assert not settle_committed.is_set()
+        settle_stream_usage.assert_awaited_once()
+        assert settle_calls[0]["wait_for_settlement"] is True
+        handle_stream_error.assert_not_awaited()
+        return
     terminal_chunk = await anext(stream)
     assert "response.created" in first_chunk
     assert "response.failed" in terminal_chunk
-    await cast(Any, stream).aclose()
+    if native:
+        terminal = json.loads(terminal_chunk.split("data: ", 1)[1])
+        assert isinstance(terminal_chunk, TransportRetryExhaustedSse)
+        assert TRANSPORT_RETRY_EXHAUSTED_MARKER not in terminal
+        assert terminal["response"]["error"]["code"] == "upstream_unavailable"
+        # The terminal must not be visible before the keyed usage commit.
+        assert settle_committed.is_set()
+        settle_stream_usage.assert_awaited_once()
+        assert settle_calls == [
+            {"wait_for_settlement": True, "record_success": False, "error_code": "upstream_unavailable"}
+        ]
+        handle_stream_error.assert_awaited_once()
+    else:
+        assert not settle_committed.is_set()
+        settle_stream_usage.assert_not_awaited()
+        handle_stream_error.assert_not_awaited()
+    if close_after_terminal:
+        await cast(Any, stream).aclose()
+    else:
+        assert [chunk async for chunk in stream] == []
 
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     settle_stream_usage.assert_awaited_once()
+    handle_stream_error.assert_awaited_once()
     record_success.assert_not_awaited()
 
 
@@ -46051,6 +46341,28 @@ def test_owner_forward_failure_allows_local_recovery_only_for_safe_outcomes() ->
         _OwnerForwardRequestError(base, outcome=_OwnerForwardOutcome.RECEIVER_ACKNOWLEDGED)
     )
 
+    redirect = proxy_module.ProxyResponseError(
+        502,
+        openai_error("bridge_owner_unreachable", "HTTP bridge owner returned a redirect"),
+        failure_phase="owner_forward_status",
+        failure_detail="owner_forward_redirect",
+        upstream_status_code=302,
+    )
+    assert not _owner_forward_failure_allows_local_recovery(
+        _OwnerForwardRequestError(redirect, outcome=_OwnerForwardOutcome.RECEIVER_REJECTED)
+    )
+
+    normal_502 = proxy_module.ProxyResponseError(
+        502,
+        openai_error("stream_incomplete", "owner stream incomplete"),
+        failure_phase="owner_forward_status",
+        failure_detail="owner_forward_non_200",
+        upstream_status_code=502,
+    )
+    assert _owner_forward_failure_allows_local_recovery(
+        _OwnerForwardRequestError(normal_502, outcome=_OwnerForwardOutcome.RECEIVER_REJECTED)
+    )
+
 
 @pytest.mark.asyncio
 async def test_forwarded_receiver_cleanup_handoff_timeout_returns_503() -> None:
@@ -52941,14 +53253,22 @@ async def test_submit_http_bridge_request_checks_queue_before_inlining(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch):
+@pytest.mark.parametrize(
+    ("confirmed", "trailer_terminal"),
+    [(False, None), (True, None), (False, "response.completed"), (False, "error")],
+    ids=["eof", "confirmed", "trailer-completed", "trailer-native-error"],
+)
+async def test_http_bridge_owner_forward_defers_image_inlining(
+    monkeypatch, confirmed: bool, trailer_terminal: str | None
+):
+    trailer_failed = trailer_terminal is not None
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     original_url = "https://example.com/forwarded.png"
     payload = ResponsesRequest.model_validate(
         {
             "model": "gpt-5.5",
-            "instructions": "describe the image",
-            "input": [{"content": [{"type": "input_image", "image_url": original_url}]}],
+            "instructions": "say hello" if confirmed else "describe the image",
+            "input": "hello" if confirmed else [{"content": [{"type": "input_image", "image_url": original_url}]}],
             "stream": True,
         }
     )
@@ -52959,11 +53279,37 @@ async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch):
         key=owner_key,
     )
     forwarded_payloads: list[ResponsesRequest] = []
+    completed = 'data: {"type":"response.completed","response":{"id":"resp_forward","status":"completed"}}\n\n'
+    if trailer_terminal == "response.completed":
+        completed = "event: response.completed\n" + completed
+    elif trailer_terminal == "error":
+        completed = 'event:error\ndata: {"type":"error","error":{"code":"server_error","message":"Failed"}}\n\n'
+    failed = TransportRetryExhaustedSse(
+        'data: {"type":"response.failed","response":{"id":"resp_forward",'
+        '"error":{"code":"stream_incomplete","message":"Retry budget exhausted"}}}\n\n'
+    )
+    client_closed = MagicMock()
+
+    async def relay_events() -> AsyncGenerator[str, None]:
+        try:
+            yield failed if confirmed else completed
+            if confirmed:
+                pytest.fail("owner relay was read past the confirmed terminal")
+            if trailer_failed:
+                raise proxy_service.ProxyResponseError(
+                    502, openai_error("bridge_owner_unreachable", "Owner relay ended"), failure_detail="relay_decode"
+                )
+        finally:
+            client_closed()
+
+    # Keep a reference so generator finalization cannot substitute for explicit close.
+    relay = relay_events()
 
     class OwnerClient:
-        async def stream_responses(self, **kwargs):
+        def stream_responses(self, **kwargs):
             forwarded_payloads.append(kwargs["payload"])
-            yield 'data: {"type":"response.completed","response":{"id":"resp_forward","status":"completed"}}\n\n'
+            kwargs["on_response_ready"]()
+            return relay
 
     inline = AsyncMock(side_effect=AssertionError("non-owner must not inline before forwarding"))
     monkeypatch.setattr(service, "_inline_http_bridge_image_urls", inline)
@@ -52971,8 +53317,17 @@ async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch):
     monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=None))
     monkeypatch.setattr(service, "_get_or_create_http_bridge_session", AsyncMock(return_value=owner_forward))
     monkeypatch.setattr(service, "_resolve_file_account_for_responses", AsyncMock(return_value=None))
+    outcomes = MagicMock()
+    latency = MagicMock()
+    bridge_log = MagicMock()
+    monkeypatch.setattr(http_bridge_owner_forwarding, "PROMETHEUS_AVAILABLE", True)
+    monkeypatch.setattr(http_bridge_owner_forwarding, "bridge_owner_forward_total", outcomes)
+    monkeypatch.setattr(http_bridge_owner_forwarding, "bridge_forward_latency_seconds", latency)
+    monkeypatch.setattr(http_bridge_owner_forwarding, "_log_http_bridge_event", bridge_log)
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(_make_proxy_settings()))
+    monkeypatch.setattr(http_bridge_streaming_module, "upstream_websocket_transport_recently_failed", lambda: False)
     monkeypatch.setattr(
-        proxy_service,
+        http_bridge_streaming_module,
         "_http_bridge_runtime_config",
         lambda _dashboard_settings, _app_settings: proxy_service._HTTPBridgeRuntimeConfig(
             enabled=True,
@@ -52985,11 +53340,30 @@ async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch):
         ),
     )
 
-    chunks = [
-        chunk
-        async for chunk in service._stream_via_http_bridge(
+    headers = {"x-codex-session-id": "sid-forward-inline"}
+    if confirmed:
+        stream = service.stream_http_responses(
+            payload, headers, codex_session_affinity=True, enforce_openai_sdk_contract=False
+        )
+        normalized = proxy_api._normalize_public_responses_stream(
+            stream,
+            enforce_openai_sdk_contract=False,
+            preserve_native_failure_lifecycle=True,
+        )
+        terminal = await anext(normalized)
+        assert isinstance(terminal, TransportRetryExhaustedSse)
+        terminal_payload = parse_sse_data_json(terminal)
+        assert terminal_payload is not None
+        assert terminal_payload["type"] == "response.failed"
+        client_closed.assert_called_once_with()
+        outcomes.labels.assert_called_once_with(outcome="success")
+        assert [call.args[0] for call in bridge_log.call_args_list] == ["owner_forward_start", "owner_forward_success"]
+        with pytest.raises(StopAsyncIteration):
+            await anext(normalized)
+    else:
+        stream = service._stream_via_http_bridge(
             payload,
-            {"x-codex-session-id": "sid-forward-inline"},
+            headers,
             codex_session_affinity=True,
             propagate_http_errors=False,
             openai_cache_affinity=False,
@@ -53001,13 +53375,18 @@ async def test_http_bridge_owner_forward_defers_image_inlining(monkeypatch):
             max_sessions=4,
             queue_limit=4,
         )
-    ]
+        assert [chunk async for chunk in stream] == [completed]
 
-    assert chunks == ['data: {"type":"response.completed","response":{"id":"resp_forward","status":"completed"}}\n\n']
+    client_closed.assert_called_once_with()
+    outcome = "fail" if trailer_failed else "success"
+    assert outcomes.mock_calls == [mock_call.labels(outcome=outcome), mock_call.labels().inc()]
+    assert [call.args[0] for call in bridge_log.call_args_list] == ["owner_forward_start", f"owner_forward_{outcome}"]
+    latency.observe.assert_called_once()
     inline.assert_not_awaited()
-    assert forwarded_payloads
-    forwarded = forwarded_payloads[0].model_dump(mode="json", exclude_none=True)
-    assert forwarded["input"][0]["content"][0]["image_url"] == original_url
+    assert len(forwarded_payloads) == 1
+    if not confirmed:
+        forwarded = forwarded_payloads[0].model_dump(mode="json", exclude_none=True)
+        assert forwarded["input"][0]["content"][0]["image_url"] == original_url
 
 
 def test_count_external_image_urls_handles_object_content() -> None:

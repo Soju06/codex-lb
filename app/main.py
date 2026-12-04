@@ -18,9 +18,11 @@ from typing import Any, Protocol, cast
 from urllib.parse import urlparse
 
 import aiohttp
+import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from starlette.staticfiles import StaticFiles
+from starlette.types import ASGIApp
 
 from app.core import shutdown as shutdown_state
 from app.core.audit.service import drain_audit_log_tasks
@@ -402,6 +404,11 @@ def _resolve_static_asset_path(static_root: Path, requested_path: str) -> Path |
     return Path(full_path)
 
 
+def _metrics_server_config(app: ASGIApp, *, port: int) -> uvicorn.Config:
+    # Both options are process-wide in Uvicorn. The main server owns logging.
+    return uvicorn.Config(app, host="0.0.0.0", port=port, log_config=None, log_level=None)
+
+
 def _is_metrics_bind_conflict(exc: BaseException) -> bool:
     if isinstance(exc, SystemExit):
         return exc.code == 1
@@ -738,15 +745,13 @@ async def lifespan(app: FastAPI):
     await data_retention_scheduler.start()
     await telemetry_scheduler.start()
     if settings.metrics_enabled and PROMETHEUS_AVAILABLE:
-        import uvicorn
-
         from app.core.server import SignalNeutralServer
 
         scrape_registry = make_scrape_registry()
         prometheus_module = import_module("prometheus_client")
         make_asgi_app = getattr(prometheus_module, "make_asgi_app")
         metrics_app = make_asgi_app(registry=scrape_registry)
-        config = uvicorn.Config(metrics_app, host="0.0.0.0", port=settings.metrics_port, log_level="warning")
+        config = _metrics_server_config(metrics_app, port=settings.metrics_port)
         metrics_server = SignalNeutralServer(config)
 
         async def _serve_metrics(srv: _MetricsServer) -> None:

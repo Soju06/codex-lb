@@ -6,6 +6,7 @@ from typing import Any
 
 from app.core.clock import clock_for
 from app.modules.proxy._service.http_bridge.helpers import _log_http_bridge_event
+from app.modules.proxy._service.observability import _hash_identifier
 from app.modules.proxy._service.support import (
     _REQUEST_TRANSPORT_HTTP,
     _HTTPBridgeSession,
@@ -32,6 +33,9 @@ logger = logging.getLogger("app.modules.proxy.service")
 _HTTP_BRIDGE_QUARANTINE_TTL_SECONDS = 600.0
 _HTTP_BRIDGE_QUARANTINE_EVENTLESS_TIMEOUT_THRESHOLD = 2
 _HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES = 1024
+_HTTP_BRIDGE_QUARANTINE_OVERFLOW_MAX_ENTRIES = 128
+# One maximum retry-circuit cooldown plus one half-open lease.
+_HTTP_BRIDGE_QUARANTINE_OVERFLOW_MAX_SECONDS = 1200.0
 
 _HTTP_BRIDGE_QUARANTINE_WEDGED_REATTACH_REASON = "reattach_missing_response_created"
 _HTTP_BRIDGE_QUARANTINE_REPEATED_EVENTLESS_REASON = "repeated_eventless_timeout"
@@ -65,6 +69,8 @@ class _HTTPBridgeQuarantineEntry:
     # keep serving the disproved poison arm's longer floor.
     suppressed_weaker_reason: str | None = None
     suppressed_weaker_until: float = 0.0
+    # Reserve admissions expire at the first arm's deadline even when touched again.
+    overflow_until: float | None = None
 
 
 def _http_bridge_quarantine_registry(
@@ -83,24 +89,61 @@ def _prune_http_bridge_quarantine_registry(
 ) -> None:
     expiry = now - _HTTP_BRIDGE_QUARANTINE_TTL_SECONDS
     for key, entry in list(registry.items()):
-        if entry.last_touched_monotonic <= expiry and entry.quarantined_until <= now:
-            registry.pop(key, None)
-    overflow = len(registry) - _HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES
-    if overflow > 0:
-        # An active poison quarantine is the only record that a key's anchor
-        # was proven dead, and its deadline is a required minimum: evicting
-        # it early hands the poisoned anchor back to the very probe it
-        # exists to protect. The cap therefore evicts only expired or
-        # weaker-fence entries and holds as a correctness bound, not an
-        # unconditional one, when an incident quarantines more keys than the
-        # cap at once.
-        evictable = [
-            key
-            for key, entry in registry.items()
-            if not (entry.reason == _HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON and entry.quarantined_until > now)
-        ]
-        for stale_key in sorted(evictable, key=lambda candidate: registry[candidate].last_touched_monotonic)[:overflow]:
-            registry.pop(stale_key, None)
+        if entry.overflow_until is not None:
+            if entry.overflow_until <= now:
+                registry.pop(key)
+        elif entry.last_touched_monotonic <= expiry and entry.quarantined_until <= now:
+            registry.pop(key)
+
+
+def _admit_http_bridge_quarantine_key(
+    registry: dict[_HTTPBridgeSessionKey, _HTTPBridgeQuarantineEntry],
+    key: _HTTPBridgeSessionKey,
+    now: float,
+    *,
+    overflow_until: float | None = None,
+) -> _HTTPBridgeQuarantineEntry | None:
+    """Make room for the exact key without evicting active poison evidence."""
+    _prune_http_bridge_quarantine_registry(registry, now)
+    entry = registry.get(key)
+    if entry is not None:
+        return entry
+    if len(registry) < _HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES:
+        return registry.setdefault(key, _HTTPBridgeQuarantineEntry())
+    primary_count = 0
+    oldest_evictable = None
+    for candidate, entry in registry.items():
+        if entry.overflow_until is not None:
+            continue
+        primary_count += 1
+        if entry.reason == _HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON and entry.poison_quarantined_until > now:
+            continue
+        if oldest_evictable is None or entry.last_touched_monotonic < registry[oldest_evictable].last_touched_monotonic:
+            oldest_evictable = candidate
+    if primary_count < _HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES:
+        return registry.setdefault(key, _HTTPBridgeQuarantineEntry())
+    if oldest_evictable is not None:
+        registry.pop(oldest_evictable)
+        return registry.setdefault(key, _HTTPBridgeQuarantineEntry())
+    if overflow_until is not None and len(registry) - primary_count < _HTTP_BRIDGE_QUARANTINE_OVERFLOW_MAX_ENTRIES:
+        entry = _HTTPBridgeQuarantineEntry(overflow_until=overflow_until)
+        registry[key] = entry
+        return entry
+    return None
+
+
+def _log_http_bridge_quarantine_admission_rejected(
+    session: _HTTPBridgeSession,
+    *,
+    reason: str,
+) -> None:
+    """Make a rejected hard-cap admission visible without exposing the key."""
+    logger.warning(
+        "http_bridge_quarantine event=admission_rejected bridge_kind=%s bridge_key=%s reason=%s",
+        session.key.affinity_kind,
+        _hash_identifier(session.key.affinity_key),
+        reason,
+    )
 
 
 def _revoke_http_bridge_poison_quarantine(
@@ -215,6 +258,23 @@ def _http_bridge_session_key_poison_quarantined(service: Any, key: _HTTPBridgeSe
     )
 
 
+def _http_bridge_session_key_has_unretained_poison(service: Any, key: _HTTPBridgeSessionKey) -> bool:
+    """Read poison evidence for this key when the registry refused the arm."""
+    state = getattr(service, "_http_bridge_retry_circuits", {}).get(key)
+    return bool(
+        state is not None
+        and state.poison_quarantine_unretained
+        and not state.poison_anchor_cleared
+        and state.owed_poison_detail is not None
+    )
+
+
+def _http_bridge_session_key_has_poisoned_anchor(service: Any, key: _HTTPBridgeSessionKey) -> bool:
+    return _http_bridge_session_key_poison_quarantined(service, key) or _http_bridge_session_key_has_unretained_poison(
+        service, key
+    )
+
+
 def _http_bridge_quarantine_generation(service: Any, key: _HTTPBridgeSessionKey) -> int | None:
     """Return the active quarantine generation observed for one recovery."""
     registry = _http_bridge_quarantine_registry(service)
@@ -251,7 +311,7 @@ def _quarantine_http_bridge_session(
     *,
     reason: str,
     minimum_seconds: float | None = None,
-) -> None:
+) -> bool:
     """Quarantine a bridge session that has proven silent/wedged.
 
     Session-scoped only: no account-health writes happen here, and the entry
@@ -265,7 +325,24 @@ def _quarantine_http_bridge_session(
     """
     now = clock_for(service).monotonic()
     registry = _http_bridge_quarantine_registry(service)
-    entry = registry.setdefault(session.key, _HTTPBridgeQuarantineEntry())
+    ttl_seconds = max(_HTTP_BRIDGE_QUARANTINE_TTL_SECONDS, minimum_seconds or 0.0)
+    deadline = now + ttl_seconds
+    entry = _admit_http_bridge_quarantine_key(
+        registry,
+        session.key,
+        now,
+        overflow_until=(
+            min(deadline, now + _HTTP_BRIDGE_QUARANTINE_OVERFLOW_MAX_SECONDS)
+            if reason == _HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON
+            else None
+        ),
+    )
+    session.quarantined = True
+    if entry is None:
+        _log_http_bridge_quarantine_admission_rejected(session, reason=reason)
+        return False
+    if entry.overflow_until is not None:
+        deadline = min(deadline, entry.overflow_until)
     already_quarantined = entry.quarantined_until > now
     # Captured before the deadline extension below: a poison arm upgrading
     # over an active weaker fence must stash the weaker's OWN deadline, not
@@ -274,10 +351,7 @@ def _quarantine_http_bridge_session(
     prior_reason = entry.reason
     prior_quarantined_until = entry.quarantined_until
     entry.generation += 1
-    ttl_seconds = _HTTP_BRIDGE_QUARANTINE_TTL_SECONDS
-    if minimum_seconds is not None:
-        ttl_seconds = max(ttl_seconds, minimum_seconds)
-    entry.quarantined_until = max(entry.quarantined_until, now + ttl_seconds)
+    entry.quarantined_until = max(entry.quarantined_until, deadline)
     entry.last_touched_monotonic = now
     # The registry holds one entry per key, so a wedged-reattach or
     # repeated-eventless quarantine arriving while a poison quarantine is still
@@ -310,27 +384,26 @@ def _quarantine_http_bridge_session(
         entry.reason = reason
         if reason == _HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON:
             entry.poison_generation = entry.generation
-            entry.poison_quarantined_until = max(entry.poison_quarantined_until, now + ttl_seconds)
+            entry.poison_quarantined_until = max(entry.poison_quarantined_until, deadline)
     else:
         # The weaker fence stands on its own evidence; record it, with its
         # own expiry, so a later revocation of the poison arm can downgrade
         # to it instead of evicting the entry or serving the disproved
         # arm's longer deadline.
         entry.suppressed_weaker_reason = reason
-        entry.suppressed_weaker_until = max(entry.suppressed_weaker_until, now + ttl_seconds)
-    _prune_http_bridge_quarantine_registry(registry, now)
-    session.quarantined = True
+        entry.suppressed_weaker_until = max(entry.suppressed_weaker_until, deadline)
     if already_quarantined:
-        return
+        return True
     _log_http_bridge_event(
         "session_quarantined",
         session.key,
         account_id=session.account.id,
         model=session.request_model,
-        detail=f"reason={reason}, ttl_seconds={ttl_seconds:.0f}",
+        detail=f"reason={reason}, ttl_seconds={deadline - now:.0f}",
         cache_key_family=session.key.affinity_kind,
         model_class=_extract_model_class(session.request_model) if session.request_model else None,
     )
+    return True
 
 
 def _record_http_bridge_quarantine_wedged_pending(
@@ -361,8 +434,12 @@ def _record_http_bridge_quarantine_eventless_timeout(service: Any, session: _HTT
     registry = _http_bridge_quarantine_registry(service)
     # Prune before touching the entry: a strike whose TTL already lapsed must
     # not be resurrected into a "consecutive" second strike hours later.
-    _prune_http_bridge_quarantine_registry(registry, now)
-    entry = registry.setdefault(session.key, _HTTPBridgeQuarantineEntry())
+    entry = _admit_http_bridge_quarantine_key(registry, session.key, now)
+    if entry is None:
+        _log_http_bridge_quarantine_admission_rejected(
+            session, reason=_HTTP_BRIDGE_QUARANTINE_REPEATED_EVENTLESS_REASON
+        )
+        return
     entry.consecutive_eventless_timeouts += 1
     entry.last_touched_monotonic = now
     if entry.consecutive_eventless_timeouts < _HTTP_BRIDGE_QUARANTINE_EVENTLESS_TIMEOUT_THRESHOLD:

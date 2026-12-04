@@ -129,7 +129,8 @@ from app.modules.proxy._service.http_bridge.owner_forwarding import (
 )
 from app.modules.proxy._service.http_bridge.quarantine import (
     _http_bridge_quarantine_clear_fence,
-    _http_bridge_session_key_poison_quarantined,
+    _http_bridge_session_key_has_poisoned_anchor,
+    _http_bridge_session_key_has_unretained_poison,
     _http_bridge_session_key_quarantined,
 )
 from app.modules.proxy._service.http_bridge.retry_circuit import (
@@ -1785,7 +1786,9 @@ class _HTTPBridgeStreamingMixin:
                     and tombstone_state.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
                 )
             if payload_looks_like_full_resend and (
-                _http_bridge_session_key_quarantined(self, bridge_session_key) or fresh_reattach_anchor_tombstoned
+                _http_bridge_session_key_quarantined(self, bridge_session_key)
+                or _http_bridge_session_key_has_unretained_poison(self, bridge_session_key)
+                or fresh_reattach_anchor_tombstoned
             ):
                 # The previous attach on this key proved silent/wedged
                 # (#1534). The client's own payload already carries the full
@@ -3216,10 +3219,10 @@ class _HTTPBridgeStreamingMixin:
             # new conversation and silently drop the prior context, which
             # the delta-only contract forbids. Fail closed instead so the
             # client resends its full history.
-            unanchored_delta_poisoned = _http_bridge_session_key_poison_quarantined(self, bridge_session_key)
+            unanchored_delta_poisoned = _http_bridge_session_key_has_poisoned_anchor(self, bridge_session_key)
             if not unanchored_delta_poisoned:
                 await self._load_http_bridge_retry_circuit(session)
-                unanchored_delta_poisoned = _http_bridge_session_key_poison_quarantined(self, bridge_session_key)
+                unanchored_delta_poisoned = _http_bridge_session_key_has_poisoned_anchor(self, bridge_session_key)
             if not unanchored_delta_poisoned:
                 # A settled abandonment leaves neither a quarantine nor a
                 # poison row; the tombstone detail on the zeroed circuit row
@@ -3976,7 +3979,7 @@ class _HTTPBridgeStreamingMixin:
                 )
                 if retry_injected_input is not None:
                     retry_payload = retry_payload.model_copy(update={"input": retry_injected_input})
-                if explicit_previous_response_rejection and _http_bridge_session_key_poison_quarantined(
+                if explicit_previous_response_rejection and _http_bridge_session_key_has_poisoned_anchor(
                     self, bridge_session_key
                 ):
                     # An explicit rejection alone does not prove the anchor is

@@ -256,6 +256,7 @@ logger = logging.getLogger("app.modules.proxy.service")
 
 
 _WEBSOCKET_CONNECTION_LIMIT = "websocket_connection_limit_reached"
+_WEBSOCKET_NO_CLOSE_FRAME = "websocket_no_close_frame"
 _WEBSOCKET_CLOSED_BEFORE_COMPLETED = "websocket_closed_before_completed_1000"
 
 
@@ -272,7 +273,7 @@ def classify_public_stream_terminal(
     if close_origin == "peer" and close_code == 1012:
         return "websocket_service_restart"
     if close_origin == "none" and close_code is None:
-        return "websocket_no_close_frame"
+        return _WEBSOCKET_NO_CLOSE_FRAME
     return None
 
 
@@ -2542,6 +2543,15 @@ class _HTTPBridgeUpstreamEventsMixin:
                             accepted_before_completion = (
                                 request_state.response_id is not None and not request_state.awaiting_response_created
                             )
+                            # Retain the pre-created terminal separately: it is only public
+                            # if the coordinator later denies this attempt on identity drift.
+                            if (
+                                public_terminal == _WEBSOCKET_NO_CLOSE_FRAME
+                                and len(session.pending_requests) == 1
+                                and request_state is archive_request_state
+                                and request_state.chat_recovery_enabled
+                            ):
+                                request_state.zero_event_no_close_frame_attempt = request_state.response_create_attempt
                             if request_state.chat_recovery_enabled and (
                                 request_state.downstream_visible or accepted_before_completion
                             ):

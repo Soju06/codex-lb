@@ -201,6 +201,7 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
 )
 from app.modules.proxy._service.http_bridge.upstream_events import (
     _WEBSOCKET_CONNECTION_LIMIT,
+    _WEBSOCKET_NO_CLOSE_FRAME,
     _abandon_durable_http_bridge_continuity,
 )
 from app.modules.proxy._service.http_bridge.zero_event_recovery import (
@@ -815,6 +816,38 @@ def _http_bridge_can_replace_retired_gate_session(
 
 def _is_sse_comment_block(block: str) -> bool:
     return all(not line.strip() or line.startswith(":") for line in block.splitlines())
+
+
+def _map_chat_transport_terminal(
+    block: str, payload: dict[str, JsonValue], event_type: str | None, reader_code: str | None
+) -> str:
+    # Only the reader can attest a typed code; generic lookalikes stay masked.
+    if event_type not in {"response.failed", "error"}:
+        return block
+    error_code = _websocket_event_error_code(event_type, payload)
+    if error_code == "stream_incomplete":
+        public_code = reader_code
+    elif error_code in CHAT_TRANSPORT_TERMINAL_CODES:
+        public_code = (
+            _WEBSOCKET_CONNECTION_LIMIT
+            if error_code == reader_code == _WEBSOCKET_CONNECTION_LIMIT
+            else "stream_incomplete"
+        )
+    else:
+        public_code = None
+    response = payload.get("response") if event_type == "response.failed" else payload
+    if public_code is None or not isinstance(response, dict) or not isinstance(error := response.get("error"), dict):
+        return block
+    rewritten = {**response, "error": {**error, "code": public_code}}
+    rewritten_payload = {**payload, "response": rewritten} if event_type == "response.failed" else rewritten
+    return ParsedSseBlock(
+        format_sse_event(rewritten_payload),
+        rewritten_payload,
+        is_local=isinstance(block, ParsedSseBlock) and block.is_local,
+        response_id_is_local=isinstance(block, ParsedSseBlock) and block.response_id_is_local,
+        chat_dispatch_state=block.chat_dispatch_state if isinstance(block, ParsedSseBlock) else None,
+        chat_transport_terminal=public_code == reader_code,
+    )
 
 
 async def _next_http_bridge_event(
@@ -4879,6 +4912,16 @@ class _HTTPBridgeStreamingMixin:
                 assert queue is not None
                 terminal = queue.get_nowait()
                 assert terminal is not None
+                original = pending.original
+                if (
+                    reason == "identity_mismatch"
+                    and original.zero_event_no_close_frame_attempt is not None
+                    and original.zero_event_no_close_frame_attempt is original.response_create_attempt
+                    and (payload := parse_sse_data_json(terminal)) is not None
+                ):
+                    return _map_chat_transport_terminal(
+                        terminal, payload, _event_type_from_payload(None, payload), _WEBSOCKET_NO_CLOSE_FRAME
+                    )
                 return terminal
             finally:
                 pending.original.event_queue = None
@@ -6151,42 +6194,11 @@ class _HTTPBridgeStreamingMixin:
                         error_message=PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE,
                     )
                 if request_state.chat_recovery_enabled and block_payload is not None:
-                    # Only the socket reader can attest a public transport code.
-                    # Keep the upstream message and internal settlement code intact.
-                    error_code = _websocket_event_error_code(block_event_type, block_payload)
-                    reader_code = request_state.public_stream_terminal_code
-                    public_code = None
-                    if error_code == "stream_incomplete":
-                        public_code = reader_code
-                    elif error_code in CHAT_TRANSPORT_TERMINAL_CODES:
-                        public_code = (
-                            _WEBSOCKET_CONNECTION_LIMIT
-                            if error_code == reader_code == _WEBSOCKET_CONNECTION_LIMIT
-                            else "stream_incomplete"
-                        )
-                    if public_code is not None and block_event_type in {"response.failed", "error"}:
-                        response = (
-                            block_payload.get("response") if block_event_type == "response.failed" else block_payload
-                        )
-                        if isinstance(response, dict) and isinstance(error := response.get("error"), dict):
-                            rewritten = {**response, "error": {**error, "code": public_code}}
-                            block_payload = (
-                                {**block_payload, "response": rewritten}
-                                if block_event_type == "response.failed"
-                                else rewritten
-                            )
-                            event_block = ParsedSseBlock(
-                                format_sse_event(block_payload),
-                                block_payload,
-                                is_local=isinstance(event_block, ParsedSseBlock) and event_block.is_local,
-                                response_id_is_local=(
-                                    isinstance(event_block, ParsedSseBlock) and event_block.response_id_is_local
-                                ),
-                                chat_dispatch_state=(
-                                    event_block.chat_dispatch_state if isinstance(event_block, ParsedSseBlock) else None
-                                ),
-                                chat_transport_terminal=public_code == reader_code,
-                            )
+                    event_block = _map_chat_transport_terminal(
+                        event_block, block_payload, block_event_type, request_state.public_stream_terminal_code
+                    )
+                    if isinstance(event_block, ParsedSseBlock):
+                        block_payload = event_block.payload
                 blocked_quota = request_state.chat_quota_continuity_blocked
                 if blocked_quota is not None and block_event_type == "response.failed":
                     response = block_payload.get("response") if block_payload is not None else None

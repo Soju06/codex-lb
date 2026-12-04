@@ -16,7 +16,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from websockets.asyncio.client import ClientConnection
 from websockets.asyncio.server import serve
-from websockets.exceptions import ConnectionClosedError
+from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 
 from app.core.clients.proxy_websocket import UpstreamWebSocketMessage, WebsocketsUpstreamWebSocket
 from app.core.openai.requests import ResponsesRequest
@@ -785,31 +785,116 @@ async def test_lite_no_close_frame_retries_once(
         ]
 
 
-@pytest.mark.parametrize("field", ["account_id", "lite_frame_digest", "cache_identity"])
-async def test_identity_mismatch_fails_closed(async_client, app_instance, monkeypatch, committed_chat_stream, field):
+@pytest.fixture
+def ambiguous_disconnect_owner(app_instance, monkeypatch):
+    service = get_proxy_service_for_app(app_instance)
+    retry_precreated = service._retry_http_bridge_precreated_request
+
+    async def add_unattributed_sibling(session):
+        async with session.pending_lock:
+            session.pending_requests.append(
+                _WebSocketRequestState(
+                    request_id="fixture-unattributed-sibling",
+                    model="gpt-5.4",
+                    service_tier=None,
+                    reasoning_effort=None,
+                    api_key_reservation=None,
+                    started_at=0,
+                    skip_request_log=True,
+                )
+            )
+        return await retry_precreated(session)
+
+    monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", add_unattributed_sibling)
+
+
+@pytest.mark.parametrize(
+    ("field", "commit_before_drop", "attributed"),
+    [
+        ("account_id", True, True),
+        ("lite_frame_digest", True, True),
+        ("cache_identity", True, True),
+        ("cache_identity", False, True),
+        pytest.param("cache_identity", True, False, id="unattributed"),
+    ],
+)
+async def test_identity_mismatch_fails_closed(
+    async_client,
+    app_instance,
+    monkeypatch,
+    committed_chat_stream,
+    caplog,
+    field,
+    commit_before_drop,
+    attributed,
+    request,
+):
     from app.modules.proxy._service.http_bridge import zero_event_recovery
 
-    first = _NoCloseAfterSendConnection(committed_chat_stream)
-    replacement = _FakeBridgeUpstreamWebSocket()
-    await _install_bridge(async_client, monkeypatch, [first.upstream_socket(), replacement])
-    checks = []
+    if not attributed:
+        request.getfixturevalue("ambiguous_disconnect_owner")
+
+    await _install_bridge(async_client, monkeypatch, [])
+    key_id, key_headers = await _chat_key(async_client)
+    if not commit_before_drop:
+        monkeypatch.setattr(proxy_api, "_CHAT_COMPLETIONS_STARTUP_ERROR_PROBE_SECONDS", 2.0)
+    caplog.set_level("INFO", logger="app.modules.proxy.service")
+    connection_ids = []
+    frames = []
+    peer = _ZeroEventLoopbackPeer(stall_handshakes=0)
+
+    async def handshake(ws, request):
+        connection_ids.append(ws.id)
+        await peer.process_request(ws, request)
+
+    async def disconnect(ws):
+        try:
+            frame = await asyncio.wait_for(ws.recv(), timeout=5)
+        except ConnectionClosed:
+            return
+        frames.append(frame)
+        if len(frames) != 1:
+            await peer.send_success(ws, frame)
+            return
+        if commit_before_drop:
+            await asyncio.wait_for(committed_chat_stream.wait(), timeout=5)
+        ws.transport.abort()
 
     identity_matches = zero_event_recovery.zero_event_identity_matches
 
-    def corrupt_candidate_identity(original, candidate):
+    def drift_candidate_identity(original, candidate):
         assert identity_matches(original, candidate)
-        checks.append((original, candidate))
         return identity_matches(original, replace(candidate, **{field: "fixture-mismatch"}))
 
-    monkeypatch.setattr(zero_event_recovery, "zero_event_identity_matches", corrupt_candidate_identity)
-    response = await _post_chat(async_client, "preserve-serial", stream=True, headers=_ZERO_EVENT_HEADER)
-    assert checks and checks[-1][0] is not None
-    assert len(first.sent_text) == 1 and not replacement.sent_text
-    assert response.status_code == 200, response.text
-    assert _chat_sse_objects(response)[-1]["error"]["code"] == "stream_incomplete"
+    monkeypatch.setattr(zero_event_recovery, "zero_event_identity_matches", drift_candidate_identity)
+    async with serve(disconnect, "127.0.0.1", 0, process_request=handshake) as server:
+        _loopback_transport(monkeypatch, server.sockets[0].getsockname()[1])
+        response = await asyncio.wait_for(
+            _post_chat(async_client, "preserve-serial", stream=True, headers={**key_headers, **_ZERO_EVENT_HEADER}),
+            timeout=10,
+        )
+
+    assert len(connection_ids) == 2  # Original and a prepared but unsent replacement.
+    assert len(frames) == 1
+    _assert_frame(frames[0], expect_lite=True)
+    decision_rows = [record.message for record in caplog.records if "chat_bridge_zero_event_retry" in record.message]
+    assert len(decision_rows) == 1, decision_rows
+    assert "attempt=1 failure_kind=no_close_frame close_origin=none close_code=None" in decision_rows[0]
+    assert "application_event_seen=False downstream_business_yielded=False" in decision_rows[0]
+    assert "outcome=ineligible stop_reason=identity_mismatch" in decision_rows[0]
     assert await get_proxy_service_for_app(app_instance).drain_persistence_tasks(5)
+    assert await _reservation_statuses(key_id) == ["released"]
     async with SessionLocal() as session:
-        assert (await session.scalars(select(RequestLog.status))).all() == ["error"]
+        assert (await session.scalars(select(RequestLog.status).where(RequestLog.api_key_id == key_id))).all() == [
+            "error"
+        ]
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/event-stream")
+    events = _chat_sse_objects(response)
+    assert len(events) == 1, response.text
+    expected_code = "websocket_no_close_frame" if attributed else "stream_incomplete"
+    assert events[0]["error"]["code"] == expected_code, response.text
+    assert "no close frame received or sent" in events[0]["error"]["message"]
 
 
 @pytest.mark.parametrize("stop", ["deadline", "cancelled"])

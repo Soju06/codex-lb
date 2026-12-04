@@ -21,6 +21,12 @@ CLB SHALL emit the exact public error codes `websocket_connection_limit_reached`
 - **THEN** it emits `websocket_no_close_frame`
 - **AND** the DSH plugin may arm one stream-resume permit if the complete-tool witness is absent
 
+#### Scenario: Attributed no-close-frame survives an identity-mismatch stop
+
+- **WHEN** CLB has trusted no-close-frame evidence attributable to the original Chat attempt and zero-event recovery stops because replacement identity cannot be preserved
+- **THEN** the Chat SSE terminal retains the exact code `websocket_no_close_frame`
+- **AND** CLB does not retransmit the request or promote unknown, local, or unattributed failures to that code
+
 ### Requirement: Trusted typed-code adapter
 
 The DSH plugin SHALL own a single-route trusted `clb` adapter that preserves exact structured top-level SSE terminal codes from the configured trusted endpoint. The adapter SHALL retain the existing Chat stream semantics, header waterfall, attribution, cancellation, cleanup, and host fence. Duplicate route ownership, global fetch patching, message-text classification, and cross-request code lookup SHALL be rejected.

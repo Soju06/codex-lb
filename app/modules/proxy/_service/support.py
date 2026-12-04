@@ -1059,6 +1059,7 @@ class _WebSocketRequestState:
     zero_event_settlement: asyncio.Future[ZeroEventPendingSettlement] | None = None
     zero_event_close_origin: str = "unknown"
     zero_event_close_code: int | None = None
+    zero_event_no_close_frame_attempt: _HTTPBridgeResponseCreateAttempt | None = None
     zero_event_retry_allowed: bool = False
     public_stream_terminal_code: str | None = None
     chat_dispatch: LocalChatDispatchEvidence | None = None

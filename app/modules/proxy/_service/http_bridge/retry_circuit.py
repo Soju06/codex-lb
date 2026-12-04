@@ -90,6 +90,13 @@ _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_SUPERSEDED_DETAIL = "anchor_superseded"
 _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL = "anchor_abandoned"
 
 
+def _translate_retry_cooldown(deadline: float, source_now: float, target_now: float) -> float:
+    """Preserve the no-cooldown sentinel when moving between wall and monotonic clocks."""
+    if deadline <= 0.0:
+        return 0.0
+    return target_now + max(0.0, deadline - source_now)
+
+
 def _http_bridge_anchor_poison_detail(detail: str | None) -> str | None:
     """Map an eventless retry-circuit failure class to its anchor-poison detail.
 
@@ -727,8 +734,7 @@ class _HTTPBridgeRetryCircuitMixin:
                             )
                 return True
 
-        cooldown_remaining = max(0.0, persisted.cooldown_until_epoch - now_epoch)
-        persisted_cooldown_until = now_monotonic + cooldown_remaining
+        persisted_cooldown_until = _translate_retry_cooldown(persisted.cooldown_until_epoch, now_epoch, now_monotonic)
         arm_poison_quarantine = False
         poison_cooldown_remaining = 0.0
         async with self._http_bridge_retry_circuit_lock:
@@ -956,7 +962,7 @@ class _HTTPBridgeRetryCircuitMixin:
                 session_key_value=session.key.affinity_key,
                 api_key_id=session.key.api_key_id,
                 consecutive_failures=consecutive_failures,
-                cooldown_until_epoch=now_wall + max(0.0, cooldown_until - now_monotonic),
+                cooldown_until_epoch=_translate_retry_cooldown(cooldown_until, now_monotonic, now_wall),
                 last_detail=last_detail,
                 updated_at_epoch=now_wall,
                 base_updated_at_epoch=persisted_updated_at_epoch,
@@ -988,7 +994,7 @@ class _HTTPBridgeRetryCircuitMixin:
                     session_key_value=session.key.affinity_key,
                     api_key_id=session.key.api_key_id,
                     consecutive_failures=max(0, persisted.consecutive_failures) + 1,
-                    cooldown_until_epoch=now_wall + max(0.0, cooldown_until - now_monotonic),
+                    cooldown_until_epoch=_translate_retry_cooldown(cooldown_until, now_monotonic, now_wall),
                     last_detail=last_detail,
                     updated_at_epoch=now_wall,
                     base_updated_at_epoch=persisted.updated_at_epoch,
@@ -1003,7 +1009,9 @@ class _HTTPBridgeRetryCircuitMixin:
                     ),
                 )
             if persisted is not None:
-                persisted_cooldown_until = now_monotonic + max(0.0, persisted.cooldown_until_epoch - now_wall)
+                persisted_cooldown_until = _translate_retry_cooldown(
+                    persisted.cooldown_until_epoch, now_wall, now_monotonic
+                )
                 async with self._http_bridge_retry_circuit_lock:
                     current = self._http_bridge_retry_circuits.get(session.key)
                     if current is state:
@@ -2377,8 +2385,8 @@ class _HTTPBridgeRetryCircuitMixin:
                                     state.poison_anchor_cleared = False
                                     state.owed_poison_detail = None
                                 state.consecutive_failures = max(0, surviving.consecutive_failures)
-                                state.cooldown_until = clock_for(self).monotonic() + max(
-                                    0.0, surviving.cooldown_until_epoch - clock_for(self).time()
+                                state.cooldown_until = _translate_retry_cooldown(
+                                    surviving.cooldown_until_epoch, clock_for(self).time(), clock_for(self).monotonic()
                                 )
                                 state.last_detail = surviving.last_detail
                                 if state.cooldown_until > clock_for(self).monotonic():

@@ -1964,11 +1964,6 @@ class _HTTPBridgeStreamingMixin:
             and durable_model_transition_requires_owner
         ):
             request_state.preferred_account_id = durable_model_transition_lookup.account_id
-        if payload._codex_lb_turn_state_owner_account_id is not None:
-            request_state.preferred_account_id = resolve_required_account_id(
-                ("durable bridge", request_state.preferred_account_id),
-                ("turn state", payload._codex_lb_turn_state_owner_account_id),
-            )
         local_previous_response_owner: str | None = None
         indexed_previous_response_owner: str | None = None
         if request_state.previous_response_id is not None:

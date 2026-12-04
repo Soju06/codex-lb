@@ -229,8 +229,9 @@ class DurableBridgeSessionCoordinator:
         *,
         turn_state: str,
         api_key_id: str | None,
+        include_latest: bool = False,
     ) -> DurableBridgeLookup | None:
-        """Resolve only a previously registered turn-state continuity anchor."""
+        """Resolve the scoped alias and optionally recover it from the latest turn state."""
 
         api_key_scope = durable_bridge_api_key_scope(api_key_id)
         async with self._session() as session:
@@ -240,6 +241,11 @@ class DurableBridgeSessionCoordinator:
                 alias_value=turn_state,
                 api_key_scope=api_key_scope,
             )
+            if snapshot is None and include_latest:
+                snapshot = await repository.find_session_by_latest_turn_state(
+                    turn_state=turn_state,
+                    api_key_scope=api_key_scope,
+                )
             return _to_lookup(snapshot) if snapshot is not None else None
 
     async def lookup_sessions(self, *, session_ids: Sequence[str]) -> list[DurableBridgeLookup]:

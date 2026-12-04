@@ -4,12 +4,20 @@ import json
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 import app.modules.proxy.service as proxy_module
-from app.db.models import Account
+from app.core.utils.time import to_utc_naive, utcnow
+from app.db.models import Account, HttpBridgeSessionRecord
 from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
+from app.modules.proxy.durable_bridge_runtime import http_bridge_owner_process_epoch
+from tests.integration.test_http_responses_bridge import (
+    _FakeBridgeUpstreamWebSocket,
+    _get_account,
+    _import_account,
+    _install_bridge_settings,
+)
 from tests.integration.test_model_source_routing import _create_model_source, _set_source_enabled
 from tests.integration.test_proxy_responses import _disable_http_bridge, _make_auth_json  # noqa: F401
 
@@ -111,3 +119,87 @@ async def test_registered_synthetic_turn_keeps_subscription_owner_without_previo
     assert response.status_code == 200
     assert '"response.completed"' in response.text
     assert sent_accounts == ["acc_continuity_owner"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookup_state", ["latest-only", "retired", "ownerless", "other-key"])
+async def test_http_bridge_turn_state_recovery_precedes_model_sources(
+    async_client, app_instance, monkeypatch, lookup_state
+):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    await _create_source(async_client, enabled=True)
+    owner_id = await _import_account(async_client, "acc_bridge_owner", "bridge-owner@example.com")
+    other_id = await _import_account(async_client, "acc_bridge_fresh", "bridge-fresh@example.com")
+    owner = await _get_account(owner_id)
+    other = await _get_account(other_id)
+    service = get_proxy_service_for_app(app_instance)
+    turn_state = "opaque-upstream-turn-state"
+    claim = await service._durable_bridge.claim_live_session(
+        session_key_kind="prompt_cache",
+        session_key_value="opaque-bridge-owner",
+        api_key_id="different-api-key" if lookup_state == "other-key" else None,
+        instance_id="instance-a",
+        owner_process_epoch=http_bridge_owner_process_epoch(),
+        lease_ttl_seconds=60.0,
+        account_id=owner_id,
+        model=_MODEL,
+        service_tier=None,
+        latest_turn_state=turn_state,
+        latest_response_id=None,
+        allow_takeover=True,
+    )
+    if lookup_state in {"retired", "ownerless"}:
+        await service._durable_bridge.register_turn_state(
+            session_id=claim.session_id,
+            api_key_id=None,
+            instance_id="instance-a",
+            owner_epoch=claim.owner_epoch,
+            turn_state=turn_state,
+            lease_ttl_seconds=60.0,
+        )
+        updates = (
+            {"continuity_abandoned_at": to_utc_naive(utcnow())} if lookup_state == "retired" else {"account_id": None}
+        )
+        async with SessionLocal() as session:
+            await session.execute(
+                update(HttpBridgeSessionRecord).where(HttpBridgeSessionRecord.id == claim.session_id).values(**updates)
+            )
+            await session.commit()
+    else:
+        assert await service._durable_bridge.lookup_turn_state_target(turn_state=turn_state, api_key_id=None) is None
+
+    async def select_account(self, deadline, **kwargs):
+        account = owner if kwargs.get("preferred_account_id") == owner_id else other
+        return proxy_module.AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def ensure_fresh(self, account, **kwargs):
+        return account
+
+    connected_accounts: list[str | None] = []
+    upstream = _FakeBridgeUpstreamWebSocket("resp_recovered_turn_state")
+
+    async def connect(headers, access_token, account_id_header, **kwargs):
+        connected_accounts.append(account_id_header)
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+
+    response = await async_client.post(
+        "/v1/responses",
+        headers={"x-codex-turn-state": turn_state},
+        json={"model": _MODEL, "input": "continue", "stream": True},
+    )
+
+    if lookup_state == "ownerless":
+        assert response.status_code == 502
+        assert response.json()["error"]["code"] == "previous_response_owner_unavailable"
+        assert connected_accounts == []
+    else:
+        assert response.status_code == 200, response.text
+        assert '"response.completed"' in response.text
+        assert '"resp_recovered_turn_state_1"' in response.text
+        expected = owner if lookup_state == "latest-only" else other
+        assert connected_accounts == [expected.chatgpt_account_id]
+        assert len(upstream.sent_text) == 1

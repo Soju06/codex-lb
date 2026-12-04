@@ -69,6 +69,7 @@ from app.modules.proxy.continuity import (
     resolve_required_account_id,
     without_http_bridge_session_affinity_headers,
 )
+from app.modules.proxy.durable_bridge_coordinator import DurableBridgeLookup
 from app.modules.proxy.helpers import (
     _header_account_id,
     _normalize_error_code,
@@ -685,6 +686,28 @@ class _CompactMixin:
         unregistered first-turn placeholder still allows weaker routing signals
         such as file ownership to run.
         """
+        owner, _ = await self._lookup_turn_state_owner(
+            turn_state=turn_state,
+            api_key=api_key,
+        )
+        if owner is not None or not fail_on_missing:
+            return owner
+        raise ProxyResponseError(
+            502,
+            openai_error(
+                "turn_state_owner_unavailable",
+                "Turn-state owner account is unavailable; retry the logical turn.",
+                error_type="server_error",
+            ),
+        )
+
+    async def _lookup_turn_state_owner(
+        self,
+        *,
+        turn_state: str,
+        api_key: ApiKeyData | None,
+        include_latest: bool = False,
+    ) -> tuple[str | None, DurableBridgeLookup | None]:
         proxy = cast(_CompactServiceProtocol, self)
         normalized_turn_state = turn_state.strip()
         if not normalized_turn_state:
@@ -716,6 +739,7 @@ class _CompactMixin:
             durable_lookup = await proxy._durable_bridge.lookup_turn_state_target(
                 turn_state=normalized_turn_state,
                 api_key_id=api_key_id,
+                include_latest=include_latest,
             )
         except Exception as exc:
             raise ProxyResponseError(
@@ -756,17 +780,7 @@ class _CompactMixin:
                         error_type="server_error",
                     ),
                 )
-            return resolved_owner
-        if not fail_on_missing:
-            return None
-        raise ProxyResponseError(
-            502,
-            openai_error(
-                "turn_state_owner_unavailable",
-                "Turn-state owner account is unavailable; retry the logical turn.",
-                error_type="server_error",
-            ),
-        )
+        return resolved_owner, durable_lookup
 
     async def compact_responses(
         self,

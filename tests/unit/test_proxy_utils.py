@@ -5429,8 +5429,8 @@ async def test_compact_turn_state_owner_lookup_is_api_key_scoped_and_fails_close
 
     assert _proxy_error_code(exc_info.value) == "turn_state_owner_unavailable"
     assert service._durable_bridge.lookup_turn_state_target.await_args_list == [
-        mock_call(turn_state=turn_state, api_key_id="key-owner"),
-        mock_call(turn_state=turn_state, api_key_id="key-other"),
+        mock_call(turn_state=turn_state, api_key_id="key-owner", include_latest=False),
+        mock_call(turn_state=turn_state, api_key_id="key-other", include_latest=False),
     ]
 
 

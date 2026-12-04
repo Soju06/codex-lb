@@ -2,17 +2,19 @@
 
 ### Requirement: API keys can read their own `/v1/usage`
 
-The system SHALL expose `GET /v1/usage` for self-service usage lookup by API-key clients. The route MUST require a valid API key in the `Authorization` header using the Bearer authentication scheme even when `api_key_auth_enabled` is false globally. The response MUST include only data for the authenticated key and explicitly visible aggregate upstream quota sections, and MUST return:
+The system SHALL require a valid Bearer API key for `GET /v1/usage`, including when global API-key authentication is disabled. It SHALL return the authenticated key's usage and limits and only those aggregate upstream sections visible to the key. Validation failures MUST use the existing OpenAI error envelope for `/v1/*`.
 
-- `request_count`
-- `total_tokens`
-- `cached_input_tokens`
-- `total_cost_usd`
-- `limits[]` containing limits configured on the authenticated API key, with `limit_type`, `limit_window`, `max_value`, `current_value`, `remaining_value`, `model_filter`, `reset_at`, and `source`. When no API-key limits are configured and aggregate upstream quota details are visible to the caller, `limits[]` MAY mirror those aggregate upstream credit windows for legacy client compatibility.
-- `upstream_limits[]` containing aggregate upstream Codex credit windows when available, with the same fields and `source: "aggregate"`, subject to the key's `usage_sections` containing `upstream_limits`. An account's latest sample whose `reset_at` has elapsed MUST count as a reset window (0% used, no reset time) before aggregation, so an account that stopped reporting a window cannot pin the aggregate `reset_at` or `current_value` to a past window.
-- `account_pool_usage` containing `primary` and `secondary` float remaining percentages, subject to the key's `usage_sections` containing `account_pool_usage`
+#### Scenario: Read usage totals and configured limits
 
-Validation failures MUST use the existing OpenAI error envelope used by `/v1/*` routes.
+- **WHEN** an authenticated client reads its usage
+- **THEN** it receives `request_count`, `total_tokens`, `cached_input_tokens`, `total_cost_usd` and `limits[]`
+- **AND** each limit includes `limit_type`, `limit_window`, `max_value`, `current_value`, `remaining_value`, `model_filter`, `reset_at` and `source`
+
+#### Scenario: Read optional upstream usage sections
+
+- **WHEN** the key's `usage_sections` includes `upstream_limits` and aggregate upstream windows are available
+- **THEN** `upstream_limits[]` reports those windows with the same limit fields and `source: "aggregate"`
+- **AND** when `usage_sections` includes `account_pool_usage`, the pool section reports `primary` and `secondary` remaining percentages as floats
 
 #### Scenario: Missing API key is rejected
 
@@ -59,4 +61,12 @@ Validation failures MUST use the existing OpenAI error envelope used by `/v1/*` 
 - **AND** account B stopped reporting the 5h window and its last sample reset nineteen days ago at 99% used
 - **WHEN** an API key with visible upstream limits calls `GET /v1/usage`
 - **THEN** the aggregate 5h `reset_at` is account A's reset
-- **AND** account B contributes no used credits to the aggregate 5h `current_value`
+- **AND** an elapsed sample counts as 0% used with no reset time, including for weekly and monthly windows
+
+#### Scenario: A Free account switches between monthly and weekly usage windows
+
+- **GIVEN** the latest monthly-only observation supersedes an older weekly observation for the same account, or a later weekly observation supersedes the monthly one
+- **WHEN** a client reads the aggregate upstream limits before either recorded reset has elapsed
+- **THEN** only the current observation contributes to its corresponding aggregate
+- **AND** weekly observations use the same rule in either storage slot
+- **AND** observations from the same fetch may contribute to both aggregates

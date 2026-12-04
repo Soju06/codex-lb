@@ -692,11 +692,22 @@ async def test_responses_preflight_retains_unexpired_access_after_refresh_failur
 
 @pytest.mark.asyncio
 async def test_proxy_responses_repeated_401_after_refresh_fails_over(async_client, monkeypatch):
+    refreshed_credentials: dict[str, TokenRefreshResult] = {}
     for raw_account_id, email in (
         ("acc_stream_invalidated_a", "stream-invalidated-a@example.com"),
         ("acc_stream_invalidated_b", "stream-invalidated-b@example.com"),
     ):
         auth_json = _make_auth_json(raw_account_id, email)
+        refresh_token = f"refresh-{raw_account_id}"
+        auth_json["tokens"]["refreshToken"] = refresh_token
+        refreshed_credentials[refresh_token] = TokenRefreshResult(
+            access_token=f"refreshed-{raw_account_id}",
+            refresh_token=refresh_token,
+            id_token=auth_json["tokens"]["idToken"],
+            account_id=raw_account_id,
+            plan_type="plus",
+            email=email,
+        )
         files = {"auth_json": ("auth.json", json.dumps(auth_json), "application/json")}
         response = await async_client.post("/api/accounts/import", files=files)
         assert response.status_code == 200
@@ -704,13 +715,23 @@ async def test_proxy_responses_repeated_401_after_refresh_fails_over(async_clien
     captured_account_ids: list[str | None] = []
     invalidated_account_id: str | None = None
 
+    refreshed_tokens: list[str] = []
+
+    async def refresh(refresh_token: str, **_kwargs: object) -> TokenRefreshResult:
+        refreshed_tokens.append(refresh_token)
+        return refreshed_credentials[refresh_token]
+
+    monkeypatch.setattr(auth_manager_module, "refresh_access_token", refresh)
+
     async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **kwargs):
-        del payload, headers, access_token, base_url, raise_for_status, kwargs
+        del payload, headers, base_url, raise_for_status, kwargs
         nonlocal invalidated_account_id
         if invalidated_account_id is None:
             invalidated_account_id = account_id
         captured_account_ids.append(account_id)
         if account_id == invalidated_account_id:
+            if len(captured_account_ids) == 2:
+                assert access_token == f"refreshed-{account_id}"
             raise proxy_module.ProxyResponseError(
                 401,
                 {"error": {"code": "invalid_api_key", "message": "token invalidated"}},
@@ -734,7 +755,10 @@ async def test_proxy_responses_repeated_401_after_refresh_fails_over(async_clien
     assert event["type"] == "response.completed"
     assert event["response"]["id"] == "resp_stream_failover"
     assert captured_account_ids[0] == invalidated_account_id
-    assert captured_account_ids[1] != invalidated_account_id
+    assert refreshed_tokens == [f"refresh-{invalidated_account_id}"]
+    assert captured_account_ids[:2] == [invalidated_account_id, invalidated_account_id]
+    assert len(captured_account_ids) == 3
+    assert captured_account_ids[2] != invalidated_account_id
 
 
 @pytest.mark.asyncio

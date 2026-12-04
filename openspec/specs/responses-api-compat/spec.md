@@ -784,6 +784,41 @@ The clean-close retry jitter MUST be drawn uniformly from 0 up to the fixed
 2 second maximum (`_HTTP_BRIDGE_CLEAN_CLOSE_RETRY_JITTER_MAX_SECONDS`); the
 maximum is not a runtime setting.
 
+An absent, zero, negative, or already elapsed durable `cooldown_until_epoch`
+MUST merge into the in-memory `0.0` sentinel; a positive future deadline MUST
+remain an active monotonic cooldown. A newly adopted positive deadline that
+has elapsed MUST create one local transition, from which exactly one
+process-local half-open probe may be admitted. Reloading the same durable
+snapshot MUST NOT re-arm that transition. Equal-version or newer durable
+reloads, including a reset or lower failure count, MUST retain an active local
+half-open lease and its failure fence until that probe settles; a durable reset
+may clear stale local detail only when no local probe is active.
+
+After a real cooldown expires, the local half-open lease MUST record its
+owning bridge session, owner token, deadline, and process-local generation.
+Only that owner may return the probe; a return with a mismatched session,
+token, deadline, or generation MUST be a no-op. A returned probe MUST leave
+durable failure fields unchanged and install an elapsed local marker so the
+next local admission can acquire one fresh lease. This pending transition MUST
+survive same-tick durable misses and unchanged-row reloads until a new local
+lease consumes it. Durable operations started before the return MUST NOT erase
+that newer transition, but MUST still merge any stronger future cooldown they
+observe so it suppresses admission. A fresh authoritative reset without an active owner
+MUST still clear it. A durable operation started before that reset MUST NOT
+restore the cleared episode, even on the same clock tick. An untouched zero
+clock MUST NOT create a transition.
+If the owner request remains
+pending after the default lease window, has attempted `response.create`, and
+has not entered terminal settlement, the lease MUST remain exclusive and be
+renewed through its `bridge_request_deadline` when that deadline is later than
+the default window. Completion and failure settlement MUST carry the captured
+durable episode and process-local generation. A late settlement whose generation
+no longer matches the active lease MUST NOT mutate the retry circuit, including
+its failure count, cooldown, episode, or replacement probe ownership. This fence
+MUST NOT skip the old request's terminal delivery or account settlement.
+These leases are process-local; each replica may manage
+only its own owner after a shared durable deadline elapses.
+
 The proxy MUST evict process-local circuit entries and their loaded/persisted
 markers after one hour without use, independently of durable-row cleanup, so
 one-shot hard-affinity keys cannot grow the worker's memory without bound.
@@ -1014,6 +1049,197 @@ and durable circuit state.
 - **THEN** its registration is released without disturbing other waiters
 - **AND** a retirement that registration was deferring runs once the session
   is unowned
+
+#### Scenario: A live probe outlives the default lease window
+
+- **GIVEN** a local half-open probe has attempted `response.create` and remains
+  pending
+- **AND** its request `bridge_request_deadline` is later than the default
+  half-open lease window
+- **WHEN** the default local lease window elapses
+- **THEN** the owner remains exclusive and the lease is renewed through the
+  request deadline
+- **AND** sibling admissions remain suppressed
+
+#### Scenario: A stale completion cannot clear a replacement probe
+
+- **GIVEN** a local half-open probe is replaced after its default lease expires
+- **WHEN** the old completion settles with its captured durable episode and
+  process-local generation
+- **THEN** the settlement is ignored
+- **AND** the replacement probe remains active
+
+### Requirement: Proxy continuity reset teardown is ordered and cancellation-safe
+
+A proxy-owned reset MUST hold session lifecycle ownership while detaching the
+session from routing and disarming all pending response-create attempts. It MUST
+return the probe only once both are complete, then settle pending requests and
+close the session through cancellation-shielded cleanup. This order also applies
+when in-place reconnect cannot find its required continuity owner.
+
+#### Scenario: Ordinary reconnect selection failure does not invent owner loss
+
+- **GIVEN** a pending request has no required continuity owner
+- **WHEN** reconnect exhausts selection
+- **THEN** the downstream terminal MUST retain the ordinary selection error, such as `no_accounts`
+- **AND** pending requests MUST NOT be settled as `previous_response_owner_unavailable`
+- **AND** failed handoff and reader retirement MUST still release session resources
+
+#### Scenario: A required continuity owner is unavailable during reconnect
+
+- **GIVEN** in-place reconnect requires the continuity owner
+- **WHEN** selection returns explicit `continuity_owner_unavailable`
+- **THEN** selection MUST enter terminal cleanup even if the message contains a retry hint
+- **AND** the request MUST neither wait for another attempt nor dispatch on another account
+- **AND** the detached session MUST complete cancellation-deferred transport, reader,
+  pending-request, and handoff cleanup before returning the typed error
+- **AND** account-lease release failure MUST NOT replace the typed error
+- **AND** transient `hard_affinity_saturated` and local-capacity recovery rules MUST still apply to those cases
+
+#### Scenario: Reader-origin owner loss cannot await its own caller
+
+- **GIVEN** the registered upstream reader reconnects and its required owner is unavailable
+- **WHEN** cancellation-deferred owner-loss cleanup closes the session
+- **THEN** cleanup MUST NOT cancel or await the reader that is awaiting that cleanup
+- **AND** pending requests MUST receive the typed owner-unavailable terminal and resource cleanup MUST complete
+- **AND** cleanup invoked by a different task MUST still cancel and await the foreign reader
+
+#### Scenario: Cleanup and probe expiry follow injected time
+
+- **GIVEN** a bridge service with an injected clock and scheduler
+- **WHEN** a cancelled admission returns its probe or a retained lease is retried
+- **THEN** all cleanup tasks are owned by that scheduler
+- **AND** cancelled admission handback and eligible retirement finish before
+  the caller observes its original terminal result
+- **AND** the service's clock MUST govern retry-circuit deadlines, including probe expiry and renewal
+- **AND** expiry and renewal do not wait for wall-clock time
+- **AND** injected time MUST preserve cancellation deferral and typed-error precedence
+- **AND** stale generations cannot release a replacement probe
+
+#### Scenario: Reset teardown cannot manufacture a circuit strike
+
+- **GIVEN** a proxy-owned continuity reset has an active half-open probe and
+  pending response-create attempts
+- **WHEN** the reset runs
+- **THEN** the session is detached and its attempts are disarmed before the
+  probe is returned
+- **AND** a late submit MUST NOT append an undisarmed attempt between disarm and detach
+- **AND** reader teardown classifies those attempts as settled rather than eligible
+- **AND** cancellation does not leave the session registered or the probe
+  owner unresolved
+
+#### Scenario: Retained account lease release is retried after transport close
+
+- **GIVEN** detached session cleanup closes the upstream transport successfully
+  but account-lease release fails
+- **WHEN** an explicit cleanup pass for that account runs later
+- **THEN** each failed lease handle MUST remain attached and be retried once per cleanup attempt
+- **AND** the detached session MUST remain discoverable until all retained releases succeed
+- **AND** concurrent cleanup passes for one session MUST share the same close/release task
+
+#### Scenario: Level cancellation during admission handback
+
+- **GIVEN** an undispatched submit owns an admission preregistration and a
+  half-open probe
+- **WHEN** an active cancellation scope interrupts it while the pending lock
+  is contended
+- **THEN** cancellation-deferred cleanup MUST return both registrations and
+  finish any newly eligible retirement before propagating the original result
+
+#### Scenario: A retained lease belongs to a replacement account
+
+- **GIVEN** a closed detached session for account A retains a failed lease release
+  for account B after reconnect
+- **WHEN** explicit cleanup for B runs
+- **THEN** it MUST find and retry the retained B lease
+- **AND** it MUST preserve unrelated live session resources and single-flight
+  cleanup ownership
+
+#### Scenario: A bounded sweep cannot abandon retained ownership
+
+- **GIVEN** a detached session retains a failed replacement-account lease release
+  and another task holds its pending lock beyond the per-request sweep bound
+- **WHEN** the sweep skips that session
+- **THEN** the retained lease and detached tracking MUST remain unchanged
+- **AND** after the lock is released a later sweep and concurrent account cleanup
+  MUST share one lease retry without repeating transport closure
+
+#### Scenario: Bounded retirement preserves live turn owners
+
+- **GIVEN** an otherwise drained detached session has an admission waiter or a
+  foreign unanchored handoff reservation
+- **WHEN** the per-request sweep obtains its pending lock
+- **THEN** it MUST preserve the session and its account lease until that owner
+  releases ownership
+- **AND** mandatory admission, probe-return, and close cleanup MUST retain the
+  lifecycle owner's unbounded pending-lock wait
+
+### Requirement: Retry-circuit failure accounting distinguishes proxy continuity loss
+
+Explicit proxy-owned continuity loss MUST NOT increment or persist retry
+failures, including `continuity_owner_unavailable`,
+`previous_response_owner_unavailable`, `bridge_owner_unreachable`, and
+`bridge_instance_mismatch`. Eligible upstream `stream_incomplete`,
+`stream_idle_timeout`, and `clean_close` failures MUST still be counted and
+persisted. Existing anchor replay and error-provenance rules MUST still apply.
+
+#### Scenario: A stale probe failure cannot invalidate its replacement
+
+- **GIVEN** a probe has entered terminal settlement and a replacement probe has
+  subsequently claimed a different process-local lease generation
+- **WHEN** the old probe reports a genuine upstream failure
+- **THEN** the old failure MUST NOT change the retry-circuit count, cooldown,
+  durable episode, replacement owner, or replacement lease
+- **AND** terminal delivery and account settlement for the old request MUST
+  still complete
+- **AND** the replacement's successful completion MUST remain eligible to
+  settle its captured episode and generation
+- **AND** current-generation probe failures and ordinary non-probe failures
+  MUST retain their existing eligible attempt-scoped accounting
+
+#### Scenario: Existing circuit eligibility and continuity provenance remain enforced
+
+- **GIVEN** an otherwise eligible eventless upstream attempt
+- **WHEN** its terminal carries an explicit `stream_incomplete` response error
+- **THEN** the proxy MUST record that detail through the existing attempt-scoped
+  retry-circuit failure path
+- **AND** accounting MUST require a hard-affinity bridge key, a pending request,
+  and no prior response event for that attempt
+- **AND** idle, post-response, internal prewarm, request-log-skipped,
+  safe-replay-held, disarmed, and already-recorded attempts MUST NOT add another
+  retry-circuit failure
+- **AND** proxy continuity-loss details and raw or client-supplied
+  `previous_response_not_found` or `bridge_previous_response_not_found` details
+  MUST neither increment nor persist the retry circuit
+- **AND** a rejected anchor MAY return the active local probe as continuity-
+  neutral only when the request state explicitly proves that the proxy injected
+  that anchor
+- **AND** downstream terminal payload and account-health treatment MUST remain
+  unchanged
+
+#### Scenario: Proxy continuity loss is neutral
+
+- **GIVEN** an eligible local half-open probe
+- **WHEN** the proxy loses continuity ownership and the request carries
+  explicit proxy continuity provenance
+- **THEN** the circuit count does not increase
+- **AND** the owner lease is returned when the reporting session owns it
+
+#### Scenario: Client previous-response rejection does not strike the circuit
+
+- **GIVEN** an eligible local half-open probe
+- **WHEN** the upstream rejects a raw or client-supplied
+  `previous_response_not_found` anchor without proxy continuity provenance
+- **THEN** the retry-circuit failure count is unchanged
+- **AND** no retry-circuit failure row is persisted
+- **AND** the active half-open lease remains owned by its original probe
+
+#### Scenario: Genuine upstream failure still opens the circuit
+
+- **GIVEN** two eligible eventless upstream failures for one hard key
+- **WHEN** each failure is recorded
+- **THEN** the circuit reaches its configured threshold and suppresses later
+  admissions with a real cooldown
 
 ### Requirement: Long Codex websocket turns tolerate extended upstream silence
 The default compact request budget MUST be at least 180 seconds, and the default upstream stream idle timeout MUST be at least 600 seconds, so long-running Codex turns can survive expensive compaction or tool execution without a local proxy watchdog ending the turn prematurely. Responses streams over both HTTP and WebSocket transports MUST use `http_responses_stream_request_budget_seconds` when it is configured; they MUST fall back to `proxy_request_budget_seconds` only when no stream-specific budget is available.
@@ -2347,6 +2573,13 @@ For Responses API requests, usage-based routing MUST include immediate in-proces
 
 Every account-local lease acquired for a Responses request MUST be idempotently released or settled on success, upstream error, local startup error, bridge submit failure, startup probe conversion, non-streaming collect completion, failover, downstream disconnect, cancellation, timeout, and retry. A bounded stale-lease watchdog MUST reclaim leases that survive unexpected task cancellation or exceptions, and stale reclamation MUST emit warning/metric evidence. Leases MUST NOT be persisted to the database.
 
+If a release fails during detached HTTP-bridge cleanup, the failed lease handle
+MUST remain attached to the detached session for a later explicit account
+cleanup pass. That pass MUST retry retained handles, and concurrent passes for
+the same session MUST share one in-flight retry so each handle is released at
+most once per attempt. A detached session with retained handles MUST remain
+discoverable until release succeeds.
+
 #### Scenario: Lease releases after downstream disconnect
 
 - **WHEN** a streaming `/v1/responses` client disconnects before a terminal upstream event
@@ -2375,6 +2608,16 @@ Every account-local lease acquired for a Responses request MUST be idempotently 
 - **WHEN** account lease stale reclamation runs
 - **THEN** the stream lease still counts against account-local stream pressure
 - **AND** the proxy does not admit extra streams over the account stream cap by age alone
+
+#### Scenario: Detached account-lease release is retried after close
+
+- **GIVEN** a detached bridge session's transport close succeeds but its
+  account-lease release fails
+- **WHEN** an explicit account cleanup pass runs
+- **THEN** the retained lease is retried
+- **AND** the detached session is removed only after all retained releases
+  succeed
+- **AND** concurrent cleanup passes do not duplicate the release call
 
 ### Requirement: Public Responses streaming is proxy-timeout friendly
 
@@ -3361,6 +3604,10 @@ session is retiring but still has visible in-flight requests and will release
 its durable ownership later after draining. After a detached retiring session
 finishes draining its visible requests, it MUST release its durable ownership
 and account lease instead of only closing the upstream websocket.
+If account-lease release fails, the detached session MUST retain the failed
+lease handle for an explicit account cleanup retry and MUST remain in the
+detached registry until that retry succeeds. Concurrent retries MUST share the
+session's in-flight close/release task.
 If that retirement is initiated by the upstream-reader task after processing
 the terminal upstream event, session close MUST NOT cancel or await the current
 upstream-reader task itself.

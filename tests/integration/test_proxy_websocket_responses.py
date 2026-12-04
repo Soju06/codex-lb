@@ -19,7 +19,7 @@ import pytest
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from httpx import Headers
-from sqlalchemy import select
+from sqlalchemy import select, update
 from starlette.testclient import WebSocketDenialResponse
 from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import connect as websocket_connect
@@ -34,13 +34,15 @@ from app.core.clients.proxy_websocket import (
 )
 from app.core.config.settings_cache import get_settings_cache
 from app.core.utils.request_id import get_request_id
-from app.db.models import Account, AccountStatus, ApiKeyUsageReservation, RequestLog
+from app.db.models import Account, AccountStatus, ApiKeyLimit, ApiKeyUsageReservation, LimitType, RequestLog
 from app.db.session import SessionLocal
+from app.dependencies import get_proxy_service_for_app
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import (
     ApiKeyCreateData,
     ApiKeyData,
     ApiKeysService,
+    ApiKeyUpdateData,
     ApiKeyUsageReservationData,
     LimitRuleInput,
 )
@@ -259,6 +261,187 @@ def _websocket_settings(**overrides):
     }
     values.update(overrides)
     return SimpleNamespace(**values)
+
+
+@pytest.mark.parametrize("terminal_status", ["failed", "incomplete"])
+@pytest.mark.parametrize(("include_usage", "fail_write"), [(True, False), (False, False), (True, True)])
+def test_websocket_failed_usage_matches_credit_backfill(
+    app_instance, monkeypatch, terminal_status, include_usage, fail_write
+):
+    response_id = "resp_partial_credit"
+    terminal: dict[str, Any] = {"id": response_id, "status": terminal_status}
+    if include_usage:
+        terminal["usage"] = {"input_tokens": 1_000, "output_tokens": 0, "total_tokens": 1_000}
+    upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            [
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {"type": "response.created", "response": {"id": response_id, "status": "in_progress"}}
+                    ),
+                ),
+                _FakeUpstreamMessage(
+                    "text", text=json.dumps({"type": f"response.{terminal_status}", "response": terminal})
+                ),
+            ]
+        ],
+    )
+
+    async def fake_connect(self, headers, **kwargs):
+        return SimpleNamespace(id="acct_partial_credit"), upstream
+
+    async def authorize(_authorization, *, request=None):
+        return key
+
+    async def prepare():
+        async with SessionLocal() as session:
+            session.add(
+                Account(
+                    id="acct_partial_credit",
+                    chatgpt_account_id="acct_partial_credit",
+                    email="partial-credit@example.com",
+                    plan_type="plus",
+                    access_token_encrypted=b"access",
+                    refresh_token_encrypted=b"refresh",
+                    id_token_encrypted=b"id",
+                    last_refresh=proxy_module.utcnow(),
+                    status=AccountStatus.ACTIVE,
+                )
+            )
+            await session.commit()
+            return await ApiKeysService(ApiKeysRepository(session)).create_key(
+                ApiKeyCreateData(
+                    name="partial credit",
+                    allowed_models=None,
+                    limits=[
+                        LimitRuleInput(limit_type="credits", limit_window="5h", max_value=1),
+                        LimitRuleInput(limit_type="total_tokens", limit_window="5h", max_value=10_000),
+                    ],
+                )
+            )
+
+    async def check_settlement(key_id):
+        async with SessionLocal() as session:
+            reservation = (
+                await session.scalars(select(ApiKeyUsageReservation).where(ApiKeyUsageReservation.api_key_id == key_id))
+            ).one()
+            limits = (await session.scalars(select(ApiKeyLimit).where(ApiKeyLimit.api_key_id == key_id))).all()
+            counters = {limit.limit_type: limit.current_value for limit in limits}
+            logs = (await session.scalars(select(RequestLog).where(RequestLog.api_key_id == key_id))).all()
+            assert [(log.status, log.input_tokens) for log in logs] == [("error", 1_000 if include_usage else None)]
+            assert counters == {LimitType.CREDITS: 10_000_000 if include_usage else 0, LimitType.TOTAL_TOKENS: 0}
+            assert reservation.status == ("failed" if include_usage else "released")
+            return counters[LimitType.CREDITS]
+
+    async def backfill(key_id):
+        async with SessionLocal() as session:
+            service = ApiKeysService(ApiKeysRepository(session))
+            await service.update_key(key_id, ApiKeyUpdateData(limits=[], limits_set=True))
+            await service.update_key(
+                key_id,
+                ApiKeyUpdateData(
+                    limits=[LimitRuleInput(limit_type="credits", limit_window="5h", max_value=1)], limits_set=True
+                ),
+            )
+            return await session.scalar(select(ApiKeyLimit.current_value).where(ApiKeyLimit.api_key_id == key_id))
+
+    attempts = 0
+    original_settlement = ApiKeysRepository.settle_usage_reservation
+
+    async def settle_usage(repo, reservation_id, **kwargs):
+        nonlocal attempts
+        if kwargs["status"] == "failed":
+            attempts += 1
+            if fail_write and attempts == 1:
+                raise RuntimeError("temporary failure before settlement commit")
+        await original_settlement(repo, reservation_id, **kwargs)
+
+    monkeypatch.setattr(ApiKeysRepository, "settle_usage_reservation", settle_usage)
+    monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect)
+    monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", _REAL_WRITE_REQUEST_LOG)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", authorize)
+    with TestClient(app_instance) as client:
+        assert client.portal is not None
+        key = client.portal.call(prepare)
+        with client.websocket_connect(
+            "/backend-api/codex/responses", headers={"Authorization": f"Bearer {key.key}"}
+        ) as websocket:
+            websocket.send_json(
+                {"type": "response.create", "model": "gpt-5.6-sol", "instructions": "", "input": "hi", "stream": True}
+            )
+            assert websocket.receive_json()["type"] == "response.created"
+            assert websocket.receive_json()["type"] == f"response.{terminal_status}"
+
+    async def verify():
+        live_credits = await check_settlement(key.id)
+        assert await backfill(key.id) == live_credits
+
+    asyncio.run(verify())
+    assert attempts == (1 + int(fail_write) if include_usage else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age", ["fresh", "stale-heartbeat", "hard-ceiling"])
+async def test_reported_usage_retry_charges_once_after_reclaim(async_client, monkeypatch, age):
+    reclaim = age != "fresh"
+    async with SessionLocal() as session:
+        service = ApiKeysService(ApiKeysRepository(session))
+        key = await service.create_key(
+            ApiKeyCreateData(
+                name="aged credit reservation",
+                allowed_models=None,
+                limits=[LimitRuleInput(limit_type="credits", limit_window="5h", max_value=1)],
+            )
+        )
+        reservation = await service.enforce_limits_for_request(key.id, request_model="gpt-5.6-sol")
+        assert reservation is not None
+        reservation_id = reservation.reservation_id
+        now = proxy_module.utcnow()
+        if reclaim:
+            await session.execute(
+                update(ApiKeyUsageReservation)
+                .where(ApiKeyUsageReservation.id == reservation_id)
+                .values(
+                    created_at=now - timedelta(hours=25 if age == "hard-ceiling" else 8),
+                    updated_at=now - timedelta(hours=7 if age == "stale-heartbeat" else 0),
+                )
+            )
+            await session.commit()
+
+    attempts = 0
+    original_fail = ApiKeysService.fail_usage_reservation
+
+    async def fail(service, res_id, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            async with SessionLocal() as session:
+                reclaimed = await ApiKeysRepository(session).release_stale_usage_reservations(
+                    cutoff=now - timedelta(hours=6), max_age_cutoff=now - timedelta(hours=24)
+                )
+                assert reclaimed == int(reclaim)
+            raise RuntimeError("temporary settlement failure")
+        return await original_fail(service, res_id, **kwargs)
+
+    monkeypatch.setattr(ApiKeysService, "fail_usage_reservation", fail)
+    proxy = get_proxy_service_for_app(async_client._transport.app)
+    settlement = proxy_module._StreamSettlement(
+        status="error", model="gpt-5.6-sol", input_tokens=1_000, output_tokens=0
+    )
+    for _ in range(2):
+        settled = await proxy._settle_stream_api_key_usage(
+            key, reservation, settlement, "aged-credit-reservation", wait_for_settlement=True
+        )
+        assert settled
+    assert attempts == 3
+    async with SessionLocal() as session:
+        stored = await session.get(ApiKeyUsageReservation, reservation_id)
+        assert stored is not None
+        assert stored.status == "failed"
+        current = await session.scalar(select(ApiKeyLimit.current_value).where(ApiKeyLimit.api_key_id == key.id))
+        assert current == 10_000_000
 
 
 def test_responses_websocket_route_drain_preserves_terminal_ownership_and_rejects_late_admission(

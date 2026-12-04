@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 
 import aiohttp
 from aiohttp_socks import ProxyConnector
+from multidict import CIMultiDict
 from python_socks import ProxyType
 from yarl import URL
 
@@ -666,19 +667,14 @@ def _prepare_native_request(
 
 
 def _normalize_stream_response_encoding(headers: Any) -> Any:
-    if not isinstance(headers, Mapping):
-        return headers
-    normalized: dict[Any, Any] = {}
-    replaced = False
-    for name, value in headers.items():
-        if str(name).lower() == "accept-encoding":
-            if not replaced:
-                normalized[name] = "identity"
-                replaced = True
-            continue
-        normalized[name] = value
-    if not replaced:
-        normalized["Accept-Encoding"] = "identity"
+    normalized = CIMultiDict(headers) if headers is not None else CIMultiDict()
+    normalized["Accept-Encoding"] = "identity"
+    # The native protocol represents headers as a map. Keep pair inputs on
+    # aiohttp and preserve repeated fields that a map cannot carry.
+    if (headers is not None and not isinstance(headers, Mapping)) or len({name.lower() for name in normalized}) != len(
+        normalized
+    ):
+        return list(normalized.items())
     return normalized
 
 

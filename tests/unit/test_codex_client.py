@@ -8,6 +8,7 @@ from typing import Any, cast
 import aiohttp
 import pytest
 from aiohttp.client_reqrep import ConnectionKey
+from multidict import CIMultiDict
 from python_socks import ProxyType
 
 from app.core.clients import codex as codex_module
@@ -235,6 +236,42 @@ async def test_routed_request_prefers_native_single_endpoint_attempt(
     assert request.connect_timeout_seconds == 7
     assert request.response_head_timeout_seconds == 30
     assert request.sse is native_sse
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_available", [False, True])
+async def test_stream_without_headers_requests_identity(route: ResolvedUpstreamRoute, native_available: bool) -> None:
+    session = _Session()
+    native = _NativeClient(request_results=[] if native_available else [NativeEgressUnavailable("missing helper")])
+    client = CodexClient(session, native_egress_client=cast(Any, native))
+    await client.request_with_route_metadata(
+        "POST",
+        "https://upstream.test/responses",
+        route=route,
+        buffer_response=False,
+        native_sse=NativeSseOptions(3, 1024, interpret_responses=True),
+    )
+    headers = native.request_calls[0].headers if native_available else session.calls[0]["headers"]
+    assert CIMultiDict(headers or {}).getall("Accept-Encoding", []) == ["identity"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_multidict", [False, True])
+async def test_stream_fallback_preserves_repeated_headers(route: ResolvedUpstreamRoute, as_multidict: bool) -> None:
+    session = _Session()
+    client = CodexClient(session, native_egress_client=cast(Any, _NativeClient()))
+    headers = [("X-Tag", "first"), ("accept-encoding", "gzip"), ("x-tag", "second"), ("Accept-Encoding", "br")]
+    await client.request_with_route_metadata(
+        "POST",
+        "https://upstream.test/responses",
+        route=route,
+        headers=CIMultiDict(headers) if as_multidict else headers,
+        buffer_response=False,
+        native_sse=NativeSseOptions(3, 1024, interpret_responses=True),
+    )
+    sent = CIMultiDict(session.calls[0]["headers"])
+    assert sent.getall("Accept-Encoding") == ["identity"]
+    assert sent.getall("X-Tag") == ["first", "second"]
 
 
 @pytest.mark.asyncio

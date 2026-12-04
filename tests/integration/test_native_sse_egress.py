@@ -4,7 +4,6 @@ import asyncio
 import contextlib
 import json
 import os
-import socket
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -118,6 +117,34 @@ async def _serve_http(handler: _HttpHandler) -> AsyncGenerator[str]:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@asynccontextmanager
+async def _rejecting_socks_proxy() -> AsyncGenerator[int]:
+    # Keep the port occupied for the entire test. Refusing the SOCKS greeting
+    # fails the native connector before it can submit an upstream request.
+    rejected = False
+
+    async def reject(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal rejected
+        try:
+            version, methods = await reader.readexactly(2)
+            if version != 5:
+                return
+            await reader.readexactly(methods)
+            rejected = True
+            writer.write(b"\x05\xff")  # SOCKS5: no acceptable authentication methods
+            await writer.drain()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+            with contextlib.suppress(ConnectionError):
+                await writer.wait_closed()
+
+    async with await asyncio.start_server(reject, "127.0.0.1", 0) as server:
+        yield server.sockets[0].getsockname()[1]
+        assert rejected, "native connector did not attempt the refused route"
 
 
 @pytest.fixture
@@ -639,45 +666,44 @@ async def test_routed_native_selection_stops_after_response_head(
         await _write_chunk(writer, completed)
         await _finish_chunks(writer)
 
-    async with _serve_http(selected_handler) as selected_url, _serve_http(replay_handler) as replay_url:
-        with socket.socket() as unavailable:
-            # Reserve a non-listening port: a deterministic refused connection
-            # proves pre-dispatch fallback without relying on external hosts.
-            unavailable.bind(("127.0.0.1", 0))
-            dead_port = unavailable.getsockname()[1]
-            for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-                monkeypatch.setenv(name, f"http://127.0.0.1:{dead_port}")
-            monkeypatch.setenv("NO_PROXY", "*")
-            monkeypatch.setenv("no_proxy", "*")
-            route = ResolvedUpstreamRoute(
-                mode="account_bound",
-                pool_id="fallback-pool",
-                endpoint=ResolvedProxyEndpoint("refused", "http", "127.0.0.1", dead_port),
-                fallbacks=(
-                    ResolvedProxyEndpoint("selected", "http", "127.0.0.1", urlsplit(selected_url).port or 80),
-                    ResolvedProxyEndpoint("no-replay", "http", "127.0.0.1", urlsplit(replay_url).port or 80),
+    async with (
+        _serve_http(selected_handler) as selected_url,
+        _serve_http(replay_handler) as replay_url,
+        _rejecting_socks_proxy() as refused_port,
+    ):
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            monkeypatch.setenv(name, f"socks5h://127.0.0.1:{refused_port}")
+        monkeypatch.setenv("NO_PROXY", "*")
+        monkeypatch.setenv("no_proxy", "*")
+        route = ResolvedUpstreamRoute(
+            mode="account_bound",
+            pool_id="fallback-pool",
+            endpoint=ResolvedProxyEndpoint("refused", "socks5h", "127.0.0.1", refused_port),
+            fallbacks=(
+                ResolvedProxyEndpoint("selected", "http", "127.0.0.1", urlsplit(selected_url).port or 80),
+                ResolvedProxyEndpoint("no-replay", "http", "127.0.0.1", urlsplit(replay_url).port or 80),
+            ),
+        )
+        trace = proxy_module.UpstreamProxyRouteTrace()
+        with override_stream_timeouts(idle_timeout_seconds=0.15):
+            events = await asyncio.wait_for(
+                _collect(
+                    stream_responses(
+                        _request("selected-endpoint"),
+                        {},
+                        "test-access-token",
+                        "test-account",
+                        base_url="http://upstream.invalid",
+                        route=route,
+                        route_trace=trace,
+                        session=cast(aiohttp.ClientSession, session),
+                        upstream_stream_transport_override="http",
+                        suppress_live_usage=True,
+                        native_egress_client=native_worker,
+                    )
                 ),
+                timeout=3,
             )
-            trace = proxy_module.UpstreamProxyRouteTrace()
-            with override_stream_timeouts(idle_timeout_seconds=0.15):
-                events = await asyncio.wait_for(
-                    _collect(
-                        stream_responses(
-                            _request("selected-endpoint"),
-                            {},
-                            "test-access-token",
-                            "test-account",
-                            base_url="http://upstream.invalid",
-                            route=route,
-                            route_trace=trace,
-                            session=cast(aiohttp.ClientSession, session),
-                            upstream_stream_transport_override="http",
-                            suppress_live_usage=True,
-                            native_egress_client=native_worker,
-                        )
-                    ),
-                    timeout=3,
-                )
 
     assert len(accepted_heads) == 1
     assert accepted_heads[0].startswith(b"POST http://upstream.invalid/codex/responses ")
@@ -1313,29 +1339,31 @@ async def test_native_compact_routed_fallback_keeps_metadata_and_never_replays_a
         await _write_chunk(writer, _COMPACT_EVENTS)
         await _finish_chunks(writer)
 
-    async with _serve_http(selected) as selected_url, _serve_http(replay) as replay_url:
-        with socket.socket() as refused:
-            refused.bind(("127.0.0.1", 0))  # reserved port without a listener
-            route = ResolvedUpstreamRoute(
-                mode="account_bound",
-                pool_id="compact-fallback",
-                endpoint=ResolvedProxyEndpoint("refused", "http", "127.0.0.1", refused.getsockname()[1]),
-                fallbacks=(
-                    ResolvedProxyEndpoint("selected", "http", "127.0.0.1", urlsplit(selected_url).port or 80),
-                    ResolvedProxyEndpoint("replay", "http", "127.0.0.1", urlsplit(replay_url).port or 80),
-                ),
-            )
-            trace = proxy_module.UpstreamProxyRouteTrace()
-            request = _compact(
-                selected_url, native_worker, monkeypatch, routed=True, selected_route=route, route_trace=trace
-            )
-            if outcome == "complete":
-                assert (await request).id == "resp_compact"
-            else:
-                with pytest.raises(ProxyResponseError) as caught:
-                    await request
-                assert caught.value.failure_phase == "body_read"
-                assert not caught.value.retryable_same_contract
+    async with (
+        _serve_http(selected) as selected_url,
+        _serve_http(replay) as replay_url,
+        _rejecting_socks_proxy() as refused_port,
+    ):
+        route = ResolvedUpstreamRoute(
+            mode="account_bound",
+            pool_id="compact-fallback",
+            endpoint=ResolvedProxyEndpoint("refused", "socks5h", "127.0.0.1", refused_port),
+            fallbacks=(
+                ResolvedProxyEndpoint("selected", "http", "127.0.0.1", urlsplit(selected_url).port or 80),
+                ResolvedProxyEndpoint("replay", "http", "127.0.0.1", urlsplit(replay_url).port or 80),
+            ),
+        )
+        trace = proxy_module.UpstreamProxyRouteTrace()
+        request = _compact(
+            selected_url, native_worker, monkeypatch, routed=True, selected_route=route, route_trace=trace
+        )
+        if outcome == "complete":
+            assert (await request).id == "resp_compact"
+        else:
+            with pytest.raises(ProxyResponseError) as caught:
+                await request
+            assert caught.value.failure_phase == "body_read"
+            assert not caught.value.retryable_same_contract
     assert len(accepted) == 1
     assert not replays
     assert trace == proxy_module.UpstreamProxyRouteTrace("account_bound", "compact-fallback", "selected", True)

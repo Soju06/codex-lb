@@ -236,8 +236,11 @@ class _ApiKeyUsageMixin:
         with anyio.CancelScope(shield=True):
             while penalties:
                 penalty = penalties.pop(0)
+                error = penalty.error_at_settlement(clock_for(self).time())
+                if error is None:
+                    continue
                 apply_task = scheduler_for(self).create_task(
-                    proxy._handle_stream_error(penalty.account, penalty.error, penalty.code)
+                    proxy._handle_stream_error(penalty.account, error, penalty.code)
                 )
                 while True:
                     try:

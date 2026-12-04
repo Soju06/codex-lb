@@ -2177,6 +2177,12 @@ def _normalize_stream_event_payload(payload: dict[str, JsonValue]) -> dict[str, 
     # frames (``type == "error"`` or a top-level ``error`` envelope) so delta
     # frames never reach the pydantic adapter.
     if classify_event_type(payload) == "error" or isinstance(payload.get("error"), dict):
+        response_id = payload.get("response_id")
+        response = payload.get("response")
+        if not isinstance(response_id, str) or not response_id:
+            response_id = response.get("id") if isinstance(response, dict) else None
+        if not isinstance(response_id, str) or not response_id:
+            response_id = None
         error = parse_error_payload(payload)
         if error is not None:
             detail = error.model_dump(exclude_none=True)
@@ -2184,7 +2190,7 @@ def _normalize_stream_event_payload(payload: dict[str, JsonValue]) -> dict[str, 
                 _normalize_error_code(detail.get("code"), detail.get("type")),
                 detail.get("message", "Upstream websocket error"),
                 error_type=detail.get("type") or "server_error",
-                response_id=get_request_id(),
+                response_id=response_id,
                 error_param=detail.get("param"),
             )
             _copy_quota_error_metadata(event["response"]["error"], detail)
@@ -2193,6 +2199,7 @@ def _normalize_stream_event_payload(payload: dict[str, JsonValue]) -> dict[str, 
             message = _extract_upstream_message(payload) or "Upstream websocket error"
             code = payload.get("code")
             error_type = payload.get("error_type") or payload.get("type")
+            error_param = payload.get("param")
             normalized_code = _normalize_error_code(
                 code if isinstance(code, str) else None,
                 error_type if isinstance(error_type, str) else None,
@@ -2205,18 +2212,22 @@ def _normalize_stream_event_payload(payload: dict[str, JsonValue]) -> dict[str, 
                     normalized_code,
                     message,
                     error_type=error_type if isinstance(error_type, str) and error_type != "error" else "server_error",
-                    response_id=get_request_id(),
+                    response_id=response_id,
+                    error_param=error_param if isinstance(error_param, str) else None,
                 ),
             )
     return payload
 
 
 def _format_normalized_stream_event(payload: dict[str, JsonValue], normalized: dict[str, JsonValue]) -> str:
-    block = format_sse_event(normalized)
-    # Error normalization creates a local response ID, but upstream activity occurred.
     if normalized is not payload and normalized.get("type") == "response.failed":
-        return ParsedSseBlock(block, normalized, response_id_is_local=True)
-    return block
+        # The normalizer keeps the upstream ID; only the formatter adds a local fallback.
+        response = cast(ResponseFailedEvent, normalized)["response"]
+        request_id = get_request_id() if not response.get("id") else None
+        if request_id:
+            response["id"] = request_id
+        return ParsedSseBlock(format_sse_event(normalized), normalized, response_id_is_local=bool(request_id))
+    return format_sse_event(normalized)
 
 
 def _normalize_stream_payload_for_http_block(

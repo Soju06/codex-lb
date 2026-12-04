@@ -2558,11 +2558,11 @@ class _HTTPBridgeStreamingMixin:
                 # upstream; record that provenance so the outer wrapper knows
                 # a raw-HTTP replay cannot dispatch the turn twice.
                 if (
-                    raw_fallback_requires_bridge_owner()
-                    and websocket_connect_transport_failure_code(
+                    websocket_connect_transport_failure_code(
                         exc, confirmed_pre_dispatch=is_confirmed_pre_dispatch_transport_error(exc)
                     )
                     is not None
+                    and raw_fallback_requires_bridge_owner()
                 ):
                     raise _http_bridge_previous_response_owner_unavailable_error() from exc
                 setattr(exc, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, True)

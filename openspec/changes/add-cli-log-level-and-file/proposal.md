@@ -25,13 +25,9 @@ but no such setting exists, so it silently does nothing.
   `CODEX_LB_*` settings. The settings budget is full, and log destination is a
   process concern.
 - Defaults are unchanged: without the flags, output is identical to today.
-- Fix: the in-process Prometheus metrics server no longer reconfigures logging.
-  Its `uvicorn.Config` used uvicorn's stock `log_config` with
-  `log_level="warning"`, which uvicorn applies process-wide. With
-  `CODEX_LB_METRICS_ENABLED=true`, that silently dropped all access-log lines
-  and reset the `uvicorn.*` loggers to uvicorn's stock handlers, detaching
-  codex-lb's configured handlers (including the log file). It was found while
-  verifying `--log-file` on a live instance that had no access lines at all.
+- The metrics server's logging fix that this change first carried landed
+  separately in #2529. This change keeps a scenario and test proving the
+  `--log-file` handlers survive metrics startup.
 
 ## Capabilities
 
@@ -47,8 +43,6 @@ but no such setting exists, so it silently does nothing.
 - `app/cli.py`: two flags, passed to `build_log_config()` and `uvicorn.Config`.
 - `app/core/runtime_logging.py`: `build_log_config(level, log_file)`, with
   defaults matching today.
-- `app/main.py`: the metrics server's `uvicorn.Config` passes
-  `log_config=None, log_level=None`.
 - `docker-compose.yml`: not changed upstream; operators add the flags to
   `command:`. The docs show how, using the durable data volume.
 - Docs: `docs/reference/settings.md` "Process-level" section, and

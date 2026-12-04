@@ -3,7 +3,7 @@
 - [x] 1.1 `build_log_config(level="info", log_file=None)` in `app/core/runtime_logging.py`: apply `level` to the root, `uvicorn`, `uvicorn.error`, and `uvicorn.access` loggers; when `log_file` is set, create its parent directory and attach rotating file handlers (50 MiB x 10, UTF-8, colors off) using the same formatter classes. Verify that `tests/unit/test_structured_logging.py` still passes unchanged.
 - [x] 1.2 `app/cli.py`: add `--log-level` (choices, default `info`) and `--log-file`, and pass them to `build_log_config()` and `uvicorn.Config(log_level=...)`. Verify with 2.1.
 
-- [x] 1.3 In `app/main.py`, create the metrics server's `uvicorn.Config` with `log_config=None, log_level=None` so it cannot reset process-wide logging. Verify with the metrics case in 2.1.
+- [x] 1.3 The metrics server's `log_config=None, log_level=None` fix landed separately in #2529; verify the log file survives metrics startup with the metrics case in 2.1.
 
 - [x] 1.4 Log one INFO line from `app.cli` after uvicorn applies the config: `Logging configured level=… file=… rotation=…`. Verify with the debug-and-file and defaults integration tests.
 

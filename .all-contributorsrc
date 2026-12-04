@@ -1476,6 +1476,17 @@
       ]
     },
     {
+      "login": "vitalNohj",
+      "name": "Nohj",
+      "avatar_url": "https://avatars.githubusercontent.com/u/15671154?v=4",
+      "profile": "https://github.com/vitalNohj",
+      "contributions": [
+        "code",
+        "bug",
+        "test"
+      ]
+    },
+    {
       "login": "janaki-sasidhar",
       "name": "flameboy",
       "avatar_url": "https://avatars.githubusercontent.com/u/42799643?v=4",
@@ -1579,17 +1590,6 @@
       "profile": "https://github.com/alinne",
       "contributions": [
         "code"
-      ]
-    },
-    {
-      "login": "vitalNohj",
-      "name": "Nohj",
-      "avatar_url": "https://avatars.githubusercontent.com/u/15671154?v=4",
-      "profile": "https://github.com/vitalNohj",
-      "contributions": [
-        "code",
-        "bug",
-        "test"
       ]
     }
   ],

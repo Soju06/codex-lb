@@ -15,7 +15,7 @@ from app.core.usage.types import (
     UsageWindowSnapshot,
     UsageWindowSummary,
 )
-from app.db.models import Account
+from app.db.models import Account, AdditionalUsageHistory, UsageHistory
 
 PLAN_CAPACITY_CREDITS_PRIMARY = {
     "free": 0.0,
@@ -75,14 +75,19 @@ def _normalize_window_key(window: str | None) -> str:
     return normalized
 
 
+def is_monthly_window_minutes(window_minutes: int | float | None) -> bool:
+    return window_minutes is not None and 28 * 24 * 60 <= window_minutes <= 32 * 24 * 60
+
+
 def normalize_rate_limit_windows(
     primary_window: UsageWindow | None,
     secondary_window: UsageWindow | None,
 ) -> NormalizedRateLimitWindows:
     if (
         primary_window is not None
-        and primary_window.limit_window_seconds == DEFAULT_WINDOW_MINUTES_MONTHLY * 60
-        and secondary_window is None
+        and primary_window.limit_window_seconds is not None
+        and is_monthly_window_minutes(primary_window.limit_window_seconds / 60)
+        and (secondary_window is None or secondary_window.limit_window_seconds == 0)
     ):
         return NormalizedRateLimitWindows(primary=None, secondary=None, monthly=primary_window)
     return NormalizedRateLimitWindows(primary=primary_window, secondary=secondary_window, monthly=None)
@@ -193,6 +198,48 @@ def capacity_for_plan(plan_type: str | None, window: str) -> float | None:
     if window_key == "monthly":
         return PLAN_CAPACITY_CREDITS_MONTHLY.get(normalized)
     return None
+
+
+def select_long_window_entry[Secondary: UsageHistory | AdditionalUsageHistory](
+    *,
+    account: Account,
+    monthly_entry: UsageHistory | None,
+    secondary_entry: Secondary | None,
+    primary_entry: UsageHistory | AdditionalUsageHistory | None = None,
+) -> UsageHistory | Secondary | None:
+    """Select current long-window evidence without requiring a credit estimate."""
+    if monthly_entry is None:
+        return secondary_entry
+    if capacity_for_plan(account.plan_type, "monthly") is not None:
+        return monthly_entry
+    if monthly_entry.used_percent is None:
+        return secondary_entry
+    if any(
+        row is not None
+        and row.window_minutes != 0
+        and not is_monthly_window_minutes(row.window_minutes)
+        and row.recorded_at is not None
+        and monthly_entry.recorded_at is not None
+        and (row.recorded_at - monthly_entry.recorded_at).total_seconds() > SIBLING_FETCH_MARGIN_SECONDS
+        for row in (primary_entry, secondary_entry)
+    ):
+        return secondary_entry
+    return monthly_entry
+
+
+def current_primary_usage[Primary: UsageHistory | AdditionalUsageHistory](
+    primary: Primary | None, long_window: UsageHistory | AdditionalUsageHistory | None
+) -> Primary | None:
+    """Ignore older primary usage after a monthly-only snapshot replaces it."""
+    if (
+        primary is not None
+        and long_window is not None
+        and long_window.window == "monthly"
+        and long_window.used_percent is not None
+        and (long_window.recorded_at - primary.recorded_at).total_seconds() > SIBLING_FETCH_MARGIN_SECONDS
+    ):
+        return None
+    return primary
 
 
 def default_window_minutes(window: str) -> int | None:

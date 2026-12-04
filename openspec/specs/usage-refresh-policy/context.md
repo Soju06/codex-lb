@@ -35,6 +35,17 @@ exchange with an ordinary caller. Session invalidation, unknown/elapsed expiry,
 and transient failures do not qualify. No extra probe or quota-consuming warmup
 is made; the resource endpoint still decides whether the access token is valid.
 
+The dashboard reset-credit read (`GET /api/accounts/{account_id}/usage-reset-credits`)
+and automation ping (including `POST /api/automations/{automation_id}/run-now`)
+use ordinary preflight. An in-flight operation may use the stored token for
+the same selected account while its refresh warning remains visible. If the
+dashboard usage read receives HTTP 401, it takes the existing forced-refresh
+path and reports the failure when refresh cannot proceed. Automation records
+a resource rejection through its normal failure and account-selection rules.
+When a peer commits session invalidation during refresh, its stronger warning
+stands and that account cannot dispatch the recovering request. Recovery can
+adopt a genuine peer credential rotation under the existing refresh rules.
+
 ## Upstream Usage Source
 
 codex-lb refreshes account usage by calling:

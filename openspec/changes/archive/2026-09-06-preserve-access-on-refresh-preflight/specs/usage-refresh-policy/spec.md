@@ -35,6 +35,13 @@ session/account invalidation MUST NOT qualify for this recovery.
 - **THEN** only the ordinary caller recovers
 - **AND** the forced caller still receives the permanent refresh failure
 
+#### Scenario: Dashboard and automation use ordinary freshness preflight
+
+- **WHEN** the dashboard reset-credit read or an automation ping starts with an active account whose refresh credential is rejected
+- **THEN** it may send the retained access token only to the same account's resource request under the ordinary preflight rules
+- **AND** a dashboard reset-credit read whose resource request returns HTTP 401 must surface the forced-refresh failure
+- **AND** an automation whose concurrent account update recorded session invalidation must keep that warning and skip dispatch on that account
+
 #### Scenario: No usable stored access token
 
 - **WHEN** the fresh row is absent, not `reauth_required`, or has unknown or elapsed access-token expiry

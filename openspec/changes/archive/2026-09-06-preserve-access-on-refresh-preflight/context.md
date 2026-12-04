@@ -33,6 +33,17 @@ refresh rejection, nor that any particular previously rejected credential
 remained valid. It cannot prevent reauthentication when OpenAI actually expires
 or revokes the access token.
 
+The dashboard reset-credit read (`GET /api/accounts/{account_id}/usage-reset-credits`)
+and automation ping (including `POST /api/automations/{automation_id}/run-now`)
+use ordinary preflight. An in-flight operation may use the stored token for
+the same selected account while its refresh warning remains visible. If the
+dashboard usage read receives HTTP 401, it takes the existing forced-refresh
+path and reports the failure when refresh cannot proceed. Automation records
+a resource rejection through its normal failure and account-selection rules.
+When a peer commits session invalidation during refresh, its stronger warning
+stands and that account cannot dispatch the recovering request. Recovery can
+adopt a genuine peer credential rotation under the existing refresh rules.
+
 ## Verification
 
 - The native Responses regression failed on the unmodified base with

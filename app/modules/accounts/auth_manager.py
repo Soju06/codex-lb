@@ -198,6 +198,14 @@ _REFRESH_CREDENTIAL_FAILURE_CODES = frozenset(
 )
 
 
+# Preserve the committed diagnosis when an overlapping OAuth exchange reports
+# only a refresh-credential failure. The two session-ended codes share a reason.
+_SESSION_INVALIDATION_CODE_BY_REASON = {
+    PERMANENT_FAILURE_CODES[code]: code
+    for code in ("token_invalidated", "token_expired", "app_session_terminated", "account_auth_invalidated")
+}
+
+
 _RefreshSingleflightKey: TypeAlias = tuple[str, str]
 
 
@@ -1079,6 +1087,11 @@ class AuthManager:
         reason = PERMANENT_FAILURE_CODES.get(exc.code, exc.message)
         status = account_status_for_permanent_failure(exc.code)
         for attempt in range(_TOKEN_CAS_MAX_ATTEMPTS):
+            if exc.code in _REFRESH_CREDENTIAL_FAILURE_CODES and latest.status == AccountStatus.REAUTH_REQUIRED:
+                peer_reason = latest.deactivation_reason
+                peer_code = _SESSION_INVALIDATION_CODE_BY_REASON.get(peer_reason) if peer_reason is not None else None
+                if peer_code is not None:
+                    raise RefreshError(peer_code, peer_reason, True) from exc
             # The FIRST status CAS always runs so a genuine permanent failure is
             # persisted best-effort. The RETRIES are additionally bounded by the
             # claim/caller deadline (not just the attempt count): the status

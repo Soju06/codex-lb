@@ -2019,15 +2019,21 @@ async def test_backend_codex_responses_file_pinned_payload_skips_model_source(as
 
 
 @pytest.mark.asyncio
-async def test_backend_codex_responses_recorded_previous_response_owner_skips_model_source(async_client, monkeypatch):
+@pytest.mark.parametrize("source_enabled", [True, False])
+async def test_backend_codex_responses_recorded_previous_response_owner_skips_model_source(
+    async_client, monkeypatch, source_enabled
+):
     model = "external-codex-responses-prev-id"
     previous_response_id = "resp_0ba42212936dca97016a0d52aec2588191bc2499d3088e4e3e"
-    await _create_model_source(
+    source_id = await _create_model_source(
         async_client,
         name="codex-responses-prev-id",
         model=model,
         supports_responses=True,
     )
+    if not source_enabled:
+        response = await async_client.patch(f"/api/model-sources/{source_id}", json={"isEnabled": False})
+        assert response.status_code == 200
     account_id = await _import_account(async_client, "acct-prev-owner-codex", "prev-owner-codex@example.com")
     async with SessionLocal() as session:
         await RequestLogsRepository(session).add_log(
@@ -2119,15 +2125,21 @@ async def test_v1_responses_file_pinned_payload_skips_model_source(async_client,
 
 
 @pytest.mark.asyncio
-async def test_v1_responses_recorded_previous_response_owner_skips_model_source(async_client, monkeypatch):
+@pytest.mark.parametrize("source_enabled", [True, False])
+async def test_v1_responses_recorded_previous_response_owner_skips_model_source(
+    async_client, monkeypatch, source_enabled
+):
     model = "external-v1-responses-prev-id"
     previous_response_id = "resp_03ac4d75eac7c5d1016a0a619e8a688191b5267ba7ffac3111"
-    await _create_model_source(
+    source_id = await _create_model_source(
         async_client,
         name="v1-responses-prev-id",
         model=model,
         supports_responses=True,
     )
+    if not source_enabled:
+        response = await async_client.patch(f"/api/model-sources/{source_id}", json={"isEnabled": False})
+        assert response.status_code == 200
     account_id = await _import_account(async_client, "acct-prev-owner-v1", "prev-owner-v1@example.com")
     async with SessionLocal() as session:
         await RequestLogsRepository(session).add_log(

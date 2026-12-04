@@ -203,6 +203,27 @@ sidecar WAL file.
 - **THEN** those rows are queryable from the backup database
 - **AND** the backup passes SQLite integrity checking
 
+### Requirement: Online migration revision progress
+
+Online upgrades MUST log each revision and direction before execution and its elapsed seconds on completion or failure. Progress MUST omit SQL, parameters, DSNs, revision descriptions and exception text. CLI upgrades MUST use configured text or JSON output. Completion MUST NOT claim transaction commit. Failures MUST propagate and prevent later revisions. No-op upgrades MUST omit execution events.
+
+#### Scenario: Pending revisions execute
+
+- **WHEN** an online upgrade executes pending revisions
+- **THEN** each revision has an ordered start and execution-complete event with nonnegative elapsed seconds
+- **AND** the start event is available before the revision runs
+
+#### Scenario: A revision fails
+
+- **WHEN** revision execution raises an exception
+- **THEN** a failure event identifies the revision and elapsed seconds without the exception text
+- **AND** the original failure propagates and no later revision starts
+
+#### Scenario: Database is current
+
+- **WHEN** an upgrade has no pending revisions
+- **THEN** no revision start or completion events are emitted
+
 ### Requirement: Startup migrations are mutually exclusive across processes
 
 The system SHALL serialize schema upgrades and stamps across all processes sharing a database using a backend-appropriate cross-process mutex: a PostgreSQL session-level advisory lock held on a dedicated connection for the full upgrade sequence, or an exclusive write transaction on a sentinel SQLite file adjacent to a file-backed SQLite database (no-op for in-memory SQLite). After acquiring the mutex, the upgrader MUST re-inspect migration state and MUST skip applying revisions when the target is head and the schema is already at head with no legacy bootstrap or revision remap pending, completing startup successfully. Waiting for the mutex MUST be bounded by `database_migration_lock_timeout_seconds` (default 300); on timeout the system SHALL raise an explicit error naming the migration lock and the timeout setting, honoring `database_migrations_fail_fast` on the startup path.
@@ -510,4 +531,3 @@ remain for operator recovery.
 - **WHEN** recovery is invoked in either replace or non-replace mode
 - **THEN** recovery MUST fail before deleting sidecars, writing output, or
   moving the source
-

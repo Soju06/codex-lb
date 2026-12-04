@@ -50,7 +50,9 @@ caught it.
 
 - **Rejecting a recoverable anchor.** The horizon rule is shared with the injected-anchor path:
   an owner returning inside the request budget is waited for, so a brief rate limit does not
-  cost the conversation.
+  cost the conversation. Paused accounts have no recovery horizon, so a temporary operator
+  pause can retire a client-anchored thread if it receives a turn before the account is
+  resumed. The client can recover by resending without the retired anchor.
 - **Masking.** Returning the bare `previous_response_not_found` is silently rewritten to
   `stream_incomplete` by the API layer; the test asserts the code the client actually receives,
   not the one the bridge raised, so a future refactor that reverts to the bare code fails here.

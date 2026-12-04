@@ -2,12 +2,12 @@
 
 ### Requirement: A client anchor on an unreachable owner is rejected, not deferred
 
-For a client-supplied HTTP bridge anchor, if its owner cannot return within the request
-budget, the proxy MUST retire the owner and return unmasked HTTP 404 with code
-`bridge_previous_response_not_found`. This applies only without safe account-neutral replay
-or file ownership. The error MUST advise resending the conversation or starting a new one
-and MUST NOT enter pre-submit replay. Recoverable owners and proxy-injected anchors MUST
-retain their existing handling.
+If an HTTP bridge continuity owner account cannot return within the request
+budget, the proxy MUST retire it and reject a client-supplied anchor with
+unmasked HTTP 404 `bridge_previous_response_not_found`. This applies only
+without safe account-neutral replay or a required file owner. The error MUST
+advise resending the conversation or starting a new one and MUST NOT trigger
+pre-submit replay.
 
 #### Scenario: Client anchor on a durably unavailable owner
 

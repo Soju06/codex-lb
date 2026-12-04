@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 
 import pytest
 from httpx import AsyncClient
@@ -122,7 +123,10 @@ async def test_registered_synthetic_turn_keeps_subscription_owner_without_previo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lookup_state", ["latest-only", "retired", "ownerless", "other-key"])
+@pytest.mark.parametrize(
+    "lookup_state",
+    ["latest-only", "retired", "ownerless", "other-key", "conflict", "same-owner", "scoped-pair", "retired-pair"],
+)
 async def test_http_bridge_turn_state_recovery_precedes_model_sources(
     async_client, app_instance, monkeypatch, lookup_state
 ):
@@ -148,6 +152,34 @@ async def test_http_bridge_turn_state_recovery_precedes_model_sources(
         latest_response_id=None,
         allow_takeover=True,
     )
+    if lookup_state in {"conflict", "same-owner", "scoped-pair", "retired-pair"}:
+        duplicate = await service._durable_bridge.claim_live_session(
+            session_key_kind="prompt_cache",
+            session_key_value="opaque-bridge-duplicate",
+            api_key_id="different-api-key" if lookup_state == "scoped-pair" else None,
+            instance_id="instance-a",
+            owner_process_epoch=http_bridge_owner_process_epoch(),
+            lease_ttl_seconds=60.0,
+            account_id=owner_id if lookup_state == "same-owner" else other_id,
+            model=_MODEL,
+            service_tier=None,
+            latest_turn_state=turn_state,
+            latest_response_id=None,
+            allow_takeover=True,
+        )
+        if lookup_state == "retired-pair":
+            # Keep the retired row eligible by state, but below the live owner
+            # in the existing recency order.
+            async with SessionLocal() as session:
+                await session.execute(
+                    update(HttpBridgeSessionRecord)
+                    .where(HttpBridgeSessionRecord.id == duplicate.session_id)
+                    .values(
+                        continuity_abandonment_scope="request_path",
+                        last_seen_at=to_utc_naive(utcnow()) - timedelta(minutes=1),
+                    )
+                )
+                await session.commit()
     if lookup_state in {"retired", "ownerless"}:
         await service._durable_bridge.register_turn_state(
             session_id=claim.session_id,
@@ -192,14 +224,17 @@ async def test_http_bridge_turn_state_recovery_precedes_model_sources(
         json={"model": _MODEL, "input": "continue", "stream": True},
     )
 
-    if lookup_state == "ownerless":
+    if lookup_state in {"conflict", "ownerless"}:
         assert response.status_code == 502
-        assert response.json()["error"]["code"] == "previous_response_owner_unavailable"
+        expected_error = (
+            "continuity_owner_conflict" if lookup_state == "conflict" else "previous_response_owner_unavailable"
+        )
+        assert response.json()["error"]["code"] == expected_error
         assert connected_accounts == []
     else:
         assert response.status_code == 200, response.text
         assert '"response.completed"' in response.text
         assert '"resp_recovered_turn_state_1"' in response.text
-        expected = owner if lookup_state == "latest-only" else other
+        expected = other if lookup_state in {"retired", "other-key"} else owner
         assert connected_accounts == [expected.chatgpt_account_id]
         assert len(upstream.sent_text) == 1

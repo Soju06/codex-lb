@@ -179,3 +179,11 @@ retirement evidence.
 
 - **WHEN** a durable turn-state lookup records retirement
 - **THEN** the bridge runs its ordinary recovery without sending the request to a model source
+
+
+#### Scenario: Latest turn state matches distinct account owners
+
+- **GIVEN** no alias row exists for the requested turn-state token
+- **AND** eligible durable sessions in the same API-key scope record the token for different accounts
+- **WHEN** HTTP Responses resolves the turn-state owner
+- **THEN** it fails closed with `continuity_owner_conflict` before dispatch

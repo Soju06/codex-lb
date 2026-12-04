@@ -741,6 +741,8 @@ class _CompactMixin:
                 api_key_id=api_key_id,
                 include_latest=include_latest,
             )
+        except ProxyResponseError:
+            raise
         except Exception as exc:
             raise ProxyResponseError(
                 502,

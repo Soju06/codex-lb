@@ -1124,18 +1124,28 @@ class ApiKeysService:
     ) -> bool:
         async with sqlite_writer_section():
             reservation = await self._repository.get_usage_reservation(reservation_id)
-            if reservation is None or reservation.status != "reserved":
-                return reservation is not None and reservation.status == status
-
-            claimed = await self._repository.transition_usage_reservation_status(
-                reservation_id,
-                expected_status="reserved",
-                new_status="settling",
-            )
-            if not claimed:
+            while reservation is not None:
+                source_status = reservation.status
+                if source_status == status:
+                    return True
+                if source_status != "reserved" and not (
+                    source_status == "released"
+                    and (input_tokens or output_tokens)
+                    and any(item.limit_type == LimitType.CREDITS for item in reservation.items)
+                ):
+                    return False
+                if await self._repository.transition_usage_reservation_status(
+                    reservation_id,
+                    expected_status=source_status,
+                    new_status="settling",
+                ):
+                    break
                 await self._repository.rollback()
                 reservation = await self._repository.get_usage_reservation(reservation_id)
-                return reservation is not None and reservation.status == status
+                if reservation is not None and reservation.status == source_status:
+                    return False
+            else:
+                return False
 
             effective_input_tokens = input_tokens or 0
             effective_output_tokens = output_tokens or 0
@@ -1155,7 +1165,7 @@ class ApiKeysService:
             try:
                 for item in reservation.items:
                     actual_delta = 0
-                    if status != "failed" or item.limit_type == LimitType.CREDITS:
+                    if item.limit_type == LimitType.CREDITS or (status != "failed" and source_status == "reserved"):
                         actual_delta = _compute_increment_for_limit_type(
                             item.limit_type,
                             input_tokens=effective_input_tokens,
@@ -1165,7 +1175,10 @@ class ApiKeysService:
                             cached_input_tokens=effective_cached_input_tokens,
                             service_tier=reservation.credit_service_tier,
                         )
-                    delta = actual_delta - item.reserved_delta
+                    # A release already refunded the estimate. A late terminal
+                    # event adds only its credit charge to the original window.
+                    reserved_delta = item.reserved_delta if source_status == "reserved" else 0
+                    delta = actual_delta - reserved_delta
                     if delta != 0:
                         await self._repository.adjust_reserved_usage(
                             item.limit_id,

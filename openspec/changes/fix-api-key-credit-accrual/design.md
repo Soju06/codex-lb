@@ -8,7 +8,7 @@
 
 ## Migration and rollback
 
-Pause and drain every application writer before changing counter units. The migration checks both converted tables before mutation, scales only credit rows, and writes the nullable reservation credit tier last in the DML transaction. Its presence fences conversion during bootstrap or rewound-ledger replay, so counters cannot be scaled twice. Old and new writers cannot run together. Oversized legacy values stop conversion instead of overflowing SQLite integers.
+Pause and drain every application writer before changing counter units. The migration checks both converted tables before mutation, scales only credit rows, and writes the nullable reservation credit tier last in the DML transaction. Its presence fences conversion during bootstrap or rewound-ledger replay, so counters cannot be scaled twice. Old and new writers cannot run together. A pending legacy credit reservation blocks conversion because the old ledger cannot supply the admitted tier. Finish or release it under the legacy application before retrying. Oversized legacy values stop conversion instead of overflowing SQLite integers.
 
 Downgrade also requires paused writers. It restores whole-credit units and drops the new internal tier column; fractions accrued after upgrade are discarded. Tests prove legacy-value round-trip, nullable reservation entries and refusal before partial conversion. No running deployment is part of this change.
 

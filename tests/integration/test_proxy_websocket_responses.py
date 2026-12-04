@@ -384,7 +384,7 @@ def test_websocket_failed_usage_matches_credit_backfill(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("age", ["fresh", "stale-heartbeat", "hard-ceiling"])
-async def test_reported_usage_retry_checks_reservation_outcome(async_client, monkeypatch, caplog, age):
+async def test_reported_usage_retry_charges_once_after_reclaim(async_client, monkeypatch, age):
     reclaim = age != "fresh"
     async with SessionLocal() as session:
         service = ApiKeysService(ApiKeysRepository(session))
@@ -434,15 +434,14 @@ async def test_reported_usage_retry_checks_reservation_outcome(async_client, mon
         settled = await proxy._settle_stream_api_key_usage(
             key, reservation, settlement, "aged-credit-reservation", wait_for_settlement=True
         )
-        assert settled is not reclaim
+        assert settled
     assert attempts == 3
-    assert any("Reported stream usage could not be charged" in record.message for record in caplog.records) == reclaim
     async with SessionLocal() as session:
         stored = await session.get(ApiKeyUsageReservation, reservation_id)
         assert stored is not None
-        assert stored.status == ("released" if reclaim else "failed")
+        assert stored.status == "failed"
         current = await session.scalar(select(ApiKeyLimit.current_value).where(ApiKeyLimit.api_key_id == key.id))
-        assert current == (0 if reclaim else 10_000_000)
+        assert current == 10_000_000
 
 
 def test_responses_websocket_route_drain_preserves_terminal_ownership_and_rejects_late_admission(

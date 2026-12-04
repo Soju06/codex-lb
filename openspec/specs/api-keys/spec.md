@@ -451,7 +451,13 @@ Admission MUST reserve request-aware credit estimates. Settlement MUST price act
 - **GIVEN** a failed stream reports token usage
 - **WHEN** its settlement write fails
 - **THEN** the tracked settlement retries using the same reported usage and reservation fence
-- **AND** if stale cleanup already reclaimed the reservation, settlement reports failure and logs the uncharged usage
+- **AND** if settlement cannot confirm the charge within the foreground wait budget, the tracked task continues and ordering-sensitive health writes require a confirmed settlement
+
+#### Scenario: Usage arrives after the reservation was released
+- **GIVEN** cleanup has refunded an admitted request's reservation
+- **WHEN** its terminal event supplies token usage
+- **THEN** settlement adds the credit charge once to the matching original limit window using the admitted model and tier
+- **AND** it leaves refunded non-credit counters and reset windows unchanged
 
 ### Requirement: Credit admission refuses unsupported prices
 
@@ -495,12 +501,17 @@ A new credit rule without `resetUsage` MUST reconstruct that key's current-windo
 
 ### Requirement: Credit counter migration
 
-The migration MUST scale existing credit limits and reservation-item counters, preserve other types, and add a nullable reservation credit tier. It MUST check every conversion range before mutation. Every writer MUST be paused for upgrade or downgrade; mixed old and new units are unsupported. Downgrade MUST disclose that subsequently accumulated fractions are discarded.
+The migration MUST check conversion ranges before scaling credit counters, preserve other counter types, and add a nullable reservation tier. Writers MUST pause and drain requests before either direction. Upgrade MUST reject pending legacy credit reservations whose admitted tier was never stored. Downgrade MUST disclose the loss of accumulated fractions.
 
 #### Scenario: Migration preserves safe legacy values
 - **WHEN** safe whole-credit counters are upgraded and downgraded without new usage
 - **THEN** the original counters and nullable ledger values are restored
 - **AND** non-credit limits are unchanged
+
+#### Scenario: A legacy credit reservation is still pending
+- **WHEN** a reserved or settling legacy credit reservation remains at upgrade
+- **THEN** upgrade stops before counter or schema changes
+- **AND** the operator must finish or release it under the legacy application before retrying
 
 #### Scenario: Unsafe counters stop before mutation
 - **WHEN** any converted table contains an unsafe legacy counter

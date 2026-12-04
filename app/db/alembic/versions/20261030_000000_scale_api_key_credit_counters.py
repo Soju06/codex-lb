@@ -34,6 +34,18 @@ def upgrade() -> None:
     if _has_credit_tier(connection):
         # Bootstrap/rewound-ledger replay already has the current storage units.
         return
+    pending_credit_reservation = connection.execute(
+        text(
+            "SELECT 1 FROM api_key_usage_reservations AS reservation "
+            "JOIN api_key_usage_reservation_items AS item ON item.reservation_id = reservation.id "
+            "WHERE reservation.status IN ('reserved', 'settling') AND item.limit_type = 'credits' LIMIT 1"
+        )
+    ).first()
+    if pending_credit_reservation:
+        raise RuntimeError(
+            "Finish or release pending API-key credit reservations with the legacy application before upgrading"
+        )
+
     # Check every table before any conversion; SQLite multiplication otherwise
     # promotes overflowing integers to imprecise REAL values.
     for table, columns in _COUNTERS:

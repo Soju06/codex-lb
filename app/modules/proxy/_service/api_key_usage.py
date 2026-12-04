@@ -43,6 +43,7 @@ _API_KEY_RESERVATION_HEARTBEAT_SECONDS = 300.0
 _STREAM_API_KEY_RELEASE_RETRY_BASE_SECONDS = 0.1
 _STREAM_API_KEY_RELEASE_RETRY_MAX_SECONDS = 5.0
 _STREAM_API_KEY_RELEASE_RETRY_MAX_CONCURRENCY = 4
+_STREAM_API_KEY_CHARGE_WAIT_SECONDS = 1.0
 
 
 def _service_api_keys_service() -> type[ApiKeysService]:
@@ -630,14 +631,16 @@ class _ApiKeyUsageMixin:
             retry_settlement=_retry_charge_failed_usage if retry_failed_usage else None,
         )
         if wait_for_settlement:
-            # Ordering-sensitive callers (websocket account-health paths) must
-            # commit the settlement before load-balancer health writes; they
-            # opt into waiting while everything else stays detached.
+            # Health writes still require confirmation. If charging takes
+            # longer than this wait, its tracked retry keeps ownership.
             settlement_committed = False
+            clock = clock_for(self)
+            deadline = clock.monotonic() + _STREAM_API_KEY_CHARGE_WAIT_SECONDS if retry_failed_usage else None
             with anyio.CancelScope(shield=True):
                 while True:
                     try:
-                        settlement_committed = await wait_on_shared_future(task)
+                        timeout = None if deadline is None else max(0.0, deadline - clock.monotonic())
+                        settlement_committed = await wait_on_shared_future(task, timeout=timeout, scheduler=scheduler)
                         break
                     except asyncio.CancelledError:
                         # Caller cancellation must not race fallback release
@@ -686,7 +689,7 @@ class _ApiKeyUsageMixin:
                 if retry_settlement is not None:
                     self._schedule_cancel_safe_cleanup(
                         _resume_settlement(),
-                        action="stream-api-key-settle-retry",
+                        action="stream-api-key-settle-retry-charge",
                         request_id=request_id,
                     )
                 else:

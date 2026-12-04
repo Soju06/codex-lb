@@ -9260,13 +9260,14 @@ async def test_v1_responses_http_bridge_rebinds_immediately_when_the_owner_canno
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
 @pytest.mark.parametrize("reset_field", ["resets_at", "resets_in_seconds"])
+@pytest.mark.parametrize("client_anchor", [False, True], ids=["proxy-injected", "client-supplied"])
 async def test_http_bridge_usage_limit_preserves_reset_and_retires_unavailable_owner(
-    async_client, app_instance, monkeypatch, path, reset_field
+    async_client, app_instance, monkeypatch, path, reset_field, client_anchor
 ):
     """Persist a long quota reset so an eligible follow-up can change owners.
 
-    The explicit client anchor must still fail closed before the unanchored
-    follow-up uses the existing retirement path and a healthy replacement.
+    A client-supplied anchor gets a terminal rejection before any dispatch.
+    A resend without a client anchor reaches a healthy replacement either way.
     """
     _install_bridge_settings(monkeypatch, enabled=True)
     now = 2_000_000_000.0
@@ -9332,14 +9333,15 @@ async def test_http_bridge_usage_limit_preserves_reset_and_retires_unavailable_o
     assert limited.status == AccountStatus.RATE_LIMITED
     assert limited.reset_at == reset_at
 
-    explicit = await async_client.post(
-        path,
-        json={**body, "input": "continue", "previous_response_id": "resp_reset_owner_1"},
-        headers=headers,
-    )
-    assert explicit.status_code == 502
-    assert explicit.json()["error"]["code"] == "previous_response_owner_unavailable"
-    assert replacement_upstream.sent_text == []
+    if client_anchor:
+        explicit = await async_client.post(
+            path,
+            json={**body, "input": "continue", "previous_response_id": "resp_reset_owner_1"},
+            headers=headers,
+        )
+        assert explicit.status_code == 404
+        assert explicit.json()["error"]["code"] == "bridge_previous_response_not_found"
+        assert replacement_upstream.sent_text == []
 
     resumed = await _collect_sse_events(async_client, path, json_body={**body, "input": "continue"}, headers=headers)
     assert resumed[-1]["response"]["id"] == "resp_reset_replacement_1"

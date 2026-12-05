@@ -645,6 +645,7 @@ class _ReasoningThenAbruptCloseUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
             _FakeUpstreamMessage(
                 "error",
                 error="no close frame received or sent",
+                transport_ended=True,
             )
         )
 
@@ -8962,6 +8963,104 @@ async def test_v1_responses_http_bridge_rebinds_immediately_when_the_owner_canno
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
+@pytest.mark.parametrize("reset_field", ["resets_at", "resets_in_seconds"])
+async def test_http_bridge_usage_limit_preserves_reset_and_retires_unavailable_owner(
+    async_client, app_instance, monkeypatch, path, reset_field
+):
+    """Persist a long quota reset so an eligible follow-up can change owners.
+
+    The explicit client anchor must still fail closed before the unanchored
+    follow-up uses the existing retirement path and a healthy replacement.
+    """
+    _install_bridge_settings(monkeypatch, enabled=True)
+    now = 2_000_000_000.0
+    reset_at = 2_000_432_000
+    monkeypatch.setattr("time.time", lambda: now)
+    owner_id = await _import_account(async_client, "acc_reset_owner", "reset-owner@example.com")
+    owner = await _get_account(owner_id)
+
+    class LimitedOwnerWebSocket(_FakeBridgeUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            """Complete the first turn, then reject its owner with a long reset."""
+            if not self.sent_text:
+                await super().send_text(text)
+                return
+            self.sent_text.append(text)
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "error",
+                            "status": 429,
+                            "error": {
+                                "type": "usage_limit_reached",
+                                "message": "The usage limit has been reached",
+                                reset_field: reset_at if reset_field == "resets_at" else 432_000,
+                            },
+                        }
+                    ),
+                )
+            )
+
+    owner_upstream = LimitedOwnerWebSocket("resp_reset_owner")
+    replacement_upstream = _FakeBridgeUpstreamWebSocket("resp_reset_replacement")
+    connected_accounts: list[str] = []
+
+    async def fresh_account(self, target, *, force=False, timeout_seconds):
+        """Keep fixture accounts usable without invoking an external refresh."""
+        return target
+
+    async def connect(headers, access_token, account_id_header, *, base_url=None, session=None):
+        """Record account selection and return that account's upstream socket."""
+        connected_accounts.append(account_id_header)
+        return owner_upstream if account_id_header == owner.chatgpt_account_id else replacement_upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fresh_account)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+    headers = {"session_id": "reset-session", "thread-id": "reset-thread"}
+    body = {"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": "hello", "stream": True}
+    first, first_headers = await _collect_sse_events_with_headers(async_client, path, json_body=body, headers=headers)
+    assert first[-1]["response"]["id"] == "resp_reset_owner_1"
+    headers["x-codex-turn-state"] = first_headers["x-codex-turn-state"]
+
+    replacement_id = await _import_account(async_client, "acc_reset_replacement", "reset-replacement@example.com")
+    replacement = await _get_account(replacement_id)
+    # This continuation has no verified full-resend proof. The existing
+    # retirement path must use the real reset horizon, not bypass the
+    # account-neutral full-resend proof gate.
+    failed = await async_client.post(path, json={**body, "input": "continue"}, headers=headers)
+    assert failed.status_code == 502
+    assert failed.json()["error"]["code"] == "stream_incomplete"
+    limited = await _get_account(owner_id)
+    assert limited.status == AccountStatus.RATE_LIMITED
+    assert limited.reset_at == reset_at
+
+    explicit = await async_client.post(
+        path,
+        json={**body, "input": "continue", "previous_response_id": "resp_reset_owner_1"},
+        headers=headers,
+    )
+    assert explicit.status_code == 502
+    assert explicit.json()["error"]["code"] == "previous_response_owner_unavailable"
+    assert replacement_upstream.sent_text == []
+
+    resumed = await _collect_sse_events(async_client, path, json_body={**body, "input": "continue"}, headers=headers)
+    assert resumed[-1]["response"]["id"] == "resp_reset_replacement_1"
+    assert connected_accounts[-1] == replacement.chatgpt_account_id
+    assert len(owner_upstream.sent_text) == 2
+    assert json.loads(replacement_upstream.sent_text[0])["input"] == [
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}
+    ]
+    assert "previous_response_id" not in json.loads(replacement_upstream.sent_text[0])
+    async with SessionLocal() as session:
+        rows = (await session.execute(select(HttpBridgeSessionRecord))).scalars().all()
+    assert any(row.account_id == replacement_id for row in rows)
+    assert all(row.account_id != owner_id for row in rows)
+
+
+@pytest.mark.asyncio
 async def test_backend_responses_soft_prompt_cache_follow_up_uses_durable_owner_over_stale_local_lane(
     async_client,
     app_instance,
@@ -13270,13 +13369,22 @@ async def test_v1_responses_http_bridge_prunes_idle_session_before_reuse(app_ins
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("upstream_type", "prime_reused_session", "expected_event_types", "expected_failure_sequence"),
+    (
+        "upstream_type",
+        "prime_reused_session",
+        "expected_event_types",
+        "expected_failure_sequence",
+        "expected_account_error_count",
+        "expected_upstream_send_count",
+    ),
     [
         (
             _CreatedThenCloseUpstreamWebSocket,
             False,
             ["response.created", "response.failed"],
             0,
+            1,
+            2,
         ),
         (
             _ReasoningThenAbruptCloseUpstreamWebSocket,
@@ -13289,6 +13397,8 @@ async def test_v1_responses_http_bridge_prunes_idle_session_before_reuse(app_ins
                 "response.failed",
             ],
             4,
+            0,
+            1,
         ),
         (
             _CompleteThenReasoningAbruptCloseUpstreamWebSocket,
@@ -13301,6 +13411,8 @@ async def test_v1_responses_http_bridge_prunes_idle_session_before_reuse(app_ins
                 "response.failed",
             ],
             4,
+            0,
+            2,
         ),
     ],
     ids=["created-then-close", "reasoning-then-abrupt-close", "reused-reasoning-then-abrupt-close"],
@@ -13312,6 +13424,8 @@ async def test_v1_responses_http_bridge_stream_failure_remains_valid_sse(
     prime_reused_session,
     expected_event_types,
     expected_failure_sequence,
+    expected_account_error_count,
+    expected_upstream_send_count,
 ):
     _install_bridge_settings(monkeypatch, enabled=True)
     account_id = await _import_account(
@@ -13321,6 +13435,7 @@ async def test_v1_responses_http_bridge_stream_failure_remains_valid_sse(
     )
     account = await _get_account(account_id)
     upstream = upstream_type()
+    account_error_ids: list[str] = []
 
     async def fake_select_account_with_budget(
         self,
@@ -13375,9 +13490,14 @@ async def test_v1_responses_http_bridge_stream_failure_remains_valid_sse(
         del headers, access_token, account_id_header, base_url, session
         return upstream
 
+    async def fake_record_error(self, target_account):
+        del self
+        account_error_ids.append(target_account.id)
+
     monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
     monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
     monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+    monkeypatch.setattr(proxy_module.LoadBalancer, "record_error", fake_record_error)
 
     headers = {"x-codex-turn-state": "turn-sse-failure"} if prime_reused_session else {}
     if prime_reused_session:
@@ -13413,6 +13533,8 @@ async def test_v1_responses_http_bridge_stream_failure_remains_valid_sse(
     assert events[0]["response"]["id"] == events[-1]["response"]["id"]
     assert events[-1]["sequence_number"] == expected_failure_sequence
     assert events[-1]["response"]["error"]["code"] == "stream_incomplete"
+    assert len(upstream.sent_text) == expected_upstream_send_count
+    assert account_error_ids == [account.id] * expected_account_error_count
 
 
 @pytest.mark.asyncio

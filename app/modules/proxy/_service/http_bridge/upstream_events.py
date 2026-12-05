@@ -134,6 +134,7 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _websocket_event_error_message,
     _websocket_event_error_param,
     _websocket_event_error_type,
+    _websocket_event_upstream_error,
     _websocket_owner_pinned_quota_error_code,
     _websocket_precreated_auth_error_code,
     _websocket_precreated_retry_error_code,
@@ -161,6 +162,7 @@ from app.modules.proxy._service.support import (
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
     _MODEL_OUTPUT_EVENT_TYPES,
     _PENDING_TOOL_CALL_ITEM_TYPES,
+    _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _account_capacity_wait_payload,
     _clear_websocket_deferred_reasoning_downstream_texts,
@@ -1752,6 +1754,9 @@ class _HTTPBridgeUpstreamEventsMixin:
                 default=0,
             )
             pending_request_states = list(session.pending_requests)
+        upstream_output_seen = any(
+            getattr(request_state, "upstream_model_output_seen", False) for request_state in pending_request_states
+        )
         if retry_circuit_attempt_selection is None:
             retry_circuit_attempt_selection = _http_bridge_retry_circuit_attempt_selection_for_pending_requests(
                 pending_request_states
@@ -1820,7 +1825,12 @@ class _HTTPBridgeUpstreamEventsMixin:
             # requests. Classify each operation from its own event count;
             # using the session-wide maximum would mark an eventless
             # sibling as safely retryable after another request streamed.
-            operation_state = "unknown" if getattr(request_state, "response_event_count", 0) == 0 else "acknowledged"
+            operation_state = (
+                "acknowledged"
+                if getattr(request_state, "response_event_count", 0) > 0
+                or getattr(request_state, "upstream_model_output_seen", False)
+                else "unknown"
+            )
             await _update_http_bridge_operation_state(
                 self,
                 session,
@@ -1854,6 +1864,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 failed_pending_count > 0
                 and reservations_settled is not False
                 and observed_response_events == 0
+                and not upstream_output_seen
                 and (
                     retire_detail == _HTTP_BRIDGE_MISSING_RESPONSE_CREATED_TIMEOUT_DETAIL
                     or account_neutral_transport_drop
@@ -2322,14 +2333,6 @@ class _HTTPBridgeUpstreamEventsMixin:
                         (request_state.response_event_count for request_state in session.pending_requests),
                         default=0,
                     )
-                    # Buffered reasoning preludes are suppressed from
-                    # response_event_count on purpose, but they are still
-                    # application-layer output: a drop after one is not an
-                    # eventless drop for account-health purposes.
-                    upstream_output_observed = any(
-                        getattr(request_state, "upstream_model_output_seen", False)
-                        for request_state in session.pending_requests
-                    )
                     accepted_response_pending = any(
                         request_state.response_id is not None and not request_state.awaiting_response_created
                         for request_state in session.pending_requests
@@ -2343,6 +2346,10 @@ class _HTTPBridgeUpstreamEventsMixin:
                 session.last_upstream_close_generation += 1
                 session.last_upstream_close_code = message.close_code
                 retried = False
+                payload_too_large_close = message.kind in ("close", "error") and (
+                    _classify_upstream_close(message.close_code, response_events_seen=response_events_seen)
+                    == "payload_too_large"
+                )
                 # Account-neutral transport failures do not prove that the
                 # upstream rejected response.create. The request may still be
                 # executing, so replay could duplicate work, billing, or tool
@@ -2352,7 +2359,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # Only a terminal transport message (close or error) may replay
                 # an accepted turn: a protocol-invalid binary frame did not end
                 # the socket, so it keeps the pre-created retry semantics only.
-                if not account_neutral and (message.kind in {"close", "error"} or not accepted_response_pending):
+                if (
+                    not account_neutral
+                    and not payload_too_large_close
+                    and (message.kind in {"close", "error"} or not accepted_response_pending)
+                ):
                     retried = await self._retry_http_bridge_precreated_request(session)
                 if retried:
                     continue
@@ -2361,20 +2372,20 @@ class _HTTPBridgeUpstreamEventsMixin:
                     if message.close_code is not None
                     else None
                 )
-                # An abrupt drop with no close frame and no response events is
-                # weaker account-health evidence than a graceful pre-created
-                # close, which is already exempted below. Keep the individual
-                # drop account-neutral; repeated eventless drops still feed
-                # the windowed account drain signal inside the failure path.
+                # A missing close frame is transport evidence, not account
+                # evidence. Response progress still blocks replay, but does not
+                # make a frame-less socket loss account-attributable. Only
+                # genuinely eventless drops feed the windowed account signal
+                # inside the failure path.
                 # Only terminal transport messages qualify: a protocol-invalid
                 # binary frame also carries no close code but did not end the
                 # socket, so it keeps the existing penalty semantics.
                 account_neutral_transport_drop = (
-                    message.kind in ("close", "error")
+                    (message.kind == "close" or (message.kind == "error" and message.transport_ended))
                     and not account_neutral
-                    and not upstream_output_observed
                     and _is_account_neutral_transport_drop(
-                        message.close_code, response_events_seen=response_events_seen
+                        message.close_code,
+                        close_frame_received=message.close_frame_received,
                     )
                 )
                 async with session.lifecycle_lock:
@@ -2389,8 +2400,16 @@ class _HTTPBridgeUpstreamEventsMixin:
                         break
                     await self._fail_http_bridge_reader_and_maybe_retire(
                         session,
-                        error_code=message.error_code or "stream_incomplete",
-                        error_message=_upstream_websocket_disconnect_message(message),
+                        error_code=(
+                            "payload_too_large"
+                            if payload_too_large_close
+                            else message.error_code or "stream_incomplete"
+                        ),
+                        error_message=(
+                            _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
+                            if payload_too_large_close
+                            else _upstream_websocket_disconnect_message(message)
+                        ),
                         upstream_close_code=message.close_code,
                         response_events_seen=response_events_seen,
                         transport_classification=(
@@ -2400,7 +2419,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                         ),
                         retry_circuit_attempt_selection=reader_failure_retry_circuit_attempt_selection,
                         penalize_account=(
-                            not account_neutral
+                            not payload_too_large_close
+                            and not account_neutral
                             and not account_neutral_transport_drop
                             and not (message.kind == "close" and close_classification == "clean")
                         ),
@@ -2626,7 +2646,9 @@ class _HTTPBridgeUpstreamEventsMixin:
         """
         if request_state is not None and request_state.api_key_reservation is not None:
             request_state.deferred_keyed_stream_health.append(
-                _DeferredKeyedStreamHealthPenalty(account=account, error=error, code=code)
+                _DeferredKeyedStreamHealthPenalty(
+                    account=account, error=error, code=code, observed_at=clock_for(self).time()
+                )
             )
         else:
             await self._handle_stream_error(account, error, code)
@@ -2648,6 +2670,12 @@ class _HTTPBridgeUpstreamEventsMixin:
         scheduler: Scheduler,
         clock: Clock,
     ) -> None:
+        """Dispatch a parsed upstream frame to its pending HTTP bridge request.
+
+        Match request ownership before retry or terminal handling. Retry health
+        retains the upstream error evidence, including reset fields, through
+        the existing deferred settlement path for API-key reservations.
+        """
         original_text = text
         error_message = _websocket_event_error_message(event_type, payload)
         is_typeless_error_event = (
@@ -3477,7 +3505,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             await self._handle_or_defer_precreated_stream_health(
                 status_request_state,
                 session.account,
-                {"message": retry_error_message or "Upstream error"},
+                _websocket_event_upstream_error(event_type, payload),
                 retry_error_code,
             )
             retry_consumer_attached = (
@@ -3545,7 +3573,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             await self._handle_or_defer_precreated_stream_health(
                 status_request_state,
                 session.account,
-                {"message": retry_error_message or "Upstream error"},
+                _websocket_event_upstream_error(event_type, payload),
                 owner_pinned_quota_error,
             )
             if (
@@ -3670,7 +3698,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             await self._handle_or_defer_precreated_stream_health(
                 status_request_state,
                 session.account,
-                {"message": retry_error_message or "Upstream error"},
+                _websocket_event_upstream_error(event_type, payload),
                 retry_error_code,
             )
             # Pre-created anchored requests belong to the owner-pinned branch

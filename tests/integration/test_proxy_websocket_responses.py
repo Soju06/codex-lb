@@ -2445,12 +2445,14 @@ def test_backend_responses_websocket_pinned_transient_refresh_claim_emits_retrya
         ),
     ],
 )
+@pytest.mark.parametrize("incomplete_reason", [None, "interrupted", "max_output_tokens"])
 def test_backend_responses_websocket_proxies_and_persists_conversation_id(
     app_instance,
     monkeypatch,
     output_event_type: str,
     output_event_fields: dict[str, object],
     followup_events: list[tuple[str, dict[str, object]]],
+    incomplete_reason: str | None,
 ):
     upstream_messages = [
         _FakeUpstreamMessage(
@@ -2494,11 +2496,12 @@ def test_backend_responses_websocket_proxies_and_persists_conversation_id(
             "text",
             text=json.dumps(
                 {
-                    "type": "response.completed",
+                    "type": "response.incomplete" if incomplete_reason else "response.completed",
                     "response": {
                         "id": "resp_ws_1",
                         "object": "response",
-                        "status": "completed",
+                        "status": "incomplete" if incomplete_reason else "completed",
+                        "incomplete_details": {"reason": incomplete_reason} if incomplete_reason else None,
                         "service_tier": "fast",
                         "usage": {"input_tokens": 3, "output_tokens": 5, "total_tokens": 8},
                     },
@@ -2619,7 +2622,9 @@ def test_backend_responses_websocket_proxies_and_persists_conversation_id(
         assert event["response_id"] == "resp_ws_1"
         for field, expected_value in expected_fields.items():
             assert event[field] == expected_value
-    assert events[-1]["type"] == "response.completed"
+    assert events[-1]["type"] == ("response.incomplete" if incomplete_reason else "response.completed")
+    if incomplete_reason:
+        assert events[-1]["response"]["incomplete_details"] == {"reason": incomplete_reason}
     seen_headers = cast(dict[str, str], seen["headers"])
     assert seen_headers["session_id"] == "thread-ws-1"
     assert seen_headers["openai-beta"] == "responses_websockets=2026-02-06"
@@ -2666,7 +2671,11 @@ def test_backend_responses_websocket_proxies_and_persists_conversation_id(
     assert log["model"] == "gpt-5.6-sol"
     assert log["service_tier"] == "priority"
     assert log["transport"] == "websocket"
-    assert log["status"] == "success"
+    assert log["status"] == (
+        "cancelled" if incomplete_reason == "interrupted" else "error" if incomplete_reason else "success"
+    )
+    assert log["error_code"] == incomplete_reason
+    assert log["error_message"] == incomplete_reason
     assert log["conversation_id"] == "conv-ws-response-create"
     assert log["input_tokens"] == 3
     assert log["output_tokens"] == 5
@@ -9016,7 +9025,7 @@ def test_backend_responses_websocket_emits_terminal_failure_when_upstream_send_b
 def test_backend_responses_websocket_logs_native_receive_failure_phase(
     app_instance, monkeypatch, phase, existing_phase
 ):
-    from app.core.clients.native_egress import NativeEgressTransportError
+    from app.core.clients.native_egress import NativeEgressTransportError, NativeWebSocketMessage
     from app.core.clients.proxy_websocket import NativeUpstreamWebSocket
 
     class FailingNativeSocket:
@@ -9027,22 +9036,15 @@ def test_backend_responses_websocket_logs_native_receive_failure_phase(
         async def send_text(self, text):
             self.sent.set()
 
-        async def receive(self):
+        async def receive(self) -> NativeWebSocketMessage:
             await self.sent.wait()
             if not self.received_created:
                 self.received_created = True
-                return SimpleNamespace(
+                return NativeWebSocketMessage(
                     kind="text",
                     text=json.dumps(
                         {"type": "response.created", "response": {"id": "resp_failure_phase", "status": "in_progress"}}
                     ),
-                    data=None,
-                    close_code=None,
-                    close_reason=None,
-                    responses_interpreted=False,
-                    event_type=None,
-                    payload=None,
-                    routing=None,
                 )
             raise NativeEgressTransportError("private helper detail", failure_phase=phase)
 
@@ -9550,7 +9552,8 @@ def test_backend_responses_websocket_slims_historical_inline_artifacts_and_succe
     assert "historical tool output" in json.dumps(sent_payload["input"], ensure_ascii=True)
 
 
-def test_backend_responses_websocket_keeps_downstream_open_after_clean_upstream_close(app_instance, monkeypatch):
+@pytest.mark.parametrize("path", ["/backend-api/codex/responses", "/v1/responses"])
+def test_websocket_clean_idle_close_notifies_only_codex_clients(app_instance, monkeypatch, path):
     first_upstream = _FakeUpstreamWebSocket(
         [
             _FakeUpstreamMessage(
@@ -9675,16 +9678,21 @@ def test_backend_responses_websocket_keeps_downstream_open_after_clean_upstream_
     }
 
     with TestClient(app_instance) as client:
-        with client.websocket_connect("/backend-api/codex/responses") as websocket:
+        with client.websocket_connect(path) as websocket:
             websocket.send_text(json.dumps(request_payload))
             first_events = [json.loads(websocket.receive_text()) for _ in range(2)]
 
-            websocket.send_text(json.dumps(second_request))
-            second_events = [json.loads(websocket.receive_text()) for _ in range(2)]
+            if path == "/backend-api/codex/responses":
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    websocket.receive_text()
+                assert closed.value.code == 1012
+            else:
+                websocket.send_text(json.dumps(second_request))
+                second_events = [json.loads(websocket.receive_text()) for _ in range(2)]
+                assert [event["type"] for event in second_events] == ["response.created", "response.completed"]
 
     assert [event["type"] for event in first_events] == ["response.created", "response.completed"]
-    assert [event["type"] for event in second_events] == ["response.created", "response.completed"]
-    assert connect_models == ["gpt-5.4", "gpt-5.5"]
+    assert connect_models == (["gpt-5.4"] if path == "/backend-api/codex/responses" else ["gpt-5.4", "gpt-5.5"])
 
 
 def test_backend_responses_websocket_reclaims_idle_downstream_session_and_upstream(app_instance, monkeypatch):

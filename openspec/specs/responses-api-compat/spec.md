@@ -5973,7 +5973,7 @@ current capability grant through the canonical selector.
 - **THEN** the frame receives a typed capability-routing-unavailable error
 - **AND** its reservation is settled without forwarding the frame upstream
 
-Required-to-ordinary transitions MUST obey the same idle-retirement and pending-work rules. Both directions MUST preserve explicit ownership and opaque replay constraints. Inferred response anchors MUST match the incoming conversation. When a window or thread identity is present, matching input alone MUST NOT establish continuity across different identities. Without either identity, legacy inferred continuity MUST remain scoped to the same downstream WebSocket and MUST NOT transfer between downstream sockets.
+Required-to-ordinary transitions MUST obey the same idle-retirement and pending-work rules. Both directions MUST preserve explicit ownership and opaque replay constraints. Inferred response anchors MUST match the incoming conversation. When a window or thread identity is present, matching input alone MUST NOT establish continuity across different identities. Without either identity, legacy inferred continuity MAY be restored across downstream sockets through an existing session or exact client turn-state alias within the same API-key scope. An exact client turn-state alias MUST retain its existing precedence over broader session fallback.
 
 #### Scenario: A separate ordinary conversation follows DBB work
 - **WHEN** a separate ordinary frame follows a DBB frame, even with a matching list input prefix

@@ -15982,6 +15982,9 @@ async def test_required_stream_reselects_deferred_capacity_account(monkeypatch, 
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     account = _make_account("acc_deferred_required")
     account.security_work_authorized = True
+    repositories = _RepoContext(_RequestLogsRecorder())
+    repositories._repos.accounts.get_by_id_fresh = AsyncMock(return_value=account)
+    monkeypatch.setattr(service, "_repo_factory", lambda: repositories)
     lease = AccountLease(lease_id="deferred-required", account_id=account.id, kind="stream", acquired_at=0.0)
     release_lease = AsyncMock()
     selections = []

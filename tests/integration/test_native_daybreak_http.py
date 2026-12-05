@@ -13,6 +13,7 @@ from app.core.errors import openai_error
 from app.core.openai.models import CompactResponsePayload
 from app.db.models import Account, ApiKey, ApiKeyUsageReservation
 from app.db.session import SessionLocal
+from app.modules.accounts.repository import AccountsRepository
 from app.modules.proxy.capability_lineage import CapabilityLineageAlias
 from app.modules.proxy.capability_lineage_repository import CapabilityLineageRepository
 from tests.integration.compact_test_helpers import _make_auth_json
@@ -401,3 +402,70 @@ async def test_http_mid_conversation_daybreak_switch_preserves_account_ownership
         response = await async_client.post(ROUTES[0], json=ordinary, headers=headers)
         assert response.status_code == 200, response.text
         assert [account for account, _ in calls] == ["ordinary", "blue-in", "blue-in"]
+
+
+@pytest.mark.parametrize("post_refresh", [False, True])
+@pytest.mark.parametrize("grant_state", ["valid", "revoked", "timeout", "unavailable"])
+async def test_http_daybreak_owned_capacity_retry_rechecks_current_grant(
+    async_client, monkeypatch, post_refresh, grant_state
+):
+    from app.modules.proxy._service.streaming import retry as streaming_retry
+
+    headers = await _setup(async_client, with_limit=True)
+    calls = _install_upstream(monkeypatch, unique_response_ids=True)
+    seed = await async_client.post(ROUTES[0], json=_payload("native"), headers=headers)
+    assert seed.status_code == 200, seed.text
+    original_stream_once = proxy_service.ProxyService._stream_once
+    child_attempts = []
+    waited = []
+
+    async def capacity_stream_once(self, account, payload, *args, **kwargs):
+        child_attempts.append(account.id)
+        if post_refresh and len(child_attempts) == 1:
+            raise ProxyResponseError(401, openai_error("invalid_api_key", "test credential refresh"))
+        if len(child_attempts) == (2 if post_refresh else 1):
+            raise ProxyResponseError(
+                429, openai_error("account_response_create_cap", "Account response-create concurrency limit reached")
+            )
+        async for block in original_stream_once(self, account, payload, *args, **kwargs):
+            yield block
+
+    async def capacity_wait(**kwargs):
+        waited.append(kwargs["stage"])
+        if grant_state == "revoked":
+            async with SessionLocal() as session:
+                account = (await session.scalars(select(Account).where(Account.id == kwargs["account_id"]))).one()
+                account.security_work_authorized = False
+                await session.commit()
+        elif grant_state in {"timeout", "unavailable"}:
+
+            async def fail_grant_read(self, account_id):
+                raise TimeoutError() if grant_state == "timeout" else RuntimeError("test grant lookup unavailable")
+
+            monkeypatch.setattr(AccountsRepository, "get_by_id_fresh", fail_grant_read)
+        if False:
+            yield ""
+
+    monkeypatch.setattr(proxy_service.ProxyService, "_stream_once", capacity_stream_once)
+    monkeypatch.setattr(streaming_retry, "_iter_account_capacity_recovery_wait", capacity_wait)
+    payload = {**_payload("native"), "previous_response_id": "resp_native_http_1"}
+    response = await async_client.post(ROUTES[0], json=payload, headers=headers)
+    assert waited == ["post_refresh_response_create" if post_refresh else "response_create"]
+    if grant_state != "valid":
+        expected_code = {
+            "revoked": "no_security_work_authorized_accounts",
+            "timeout": "upstream_request_timeout",
+            "unavailable": "capability_routing_unavailable",
+        }[grant_state]
+        assert expected_code in response.text, response.text
+        assert len(calls) == 1, "A failed grant check must prevent child dispatch"
+        assert len(child_attempts) == (2 if post_refresh else 1)
+    else:
+        assert response.status_code == 200 and "response.failed" not in response.text, response.text
+        assert len(calls) == 2
+    assert set(child_attempts) == {generate_unique_account_id("blue-in", "blue-in@example.com")}, (
+        "Account-owned history must never move to another account"
+    )
+    async with SessionLocal() as session:
+        reservations = (await session.scalars(select(ApiKeyUsageReservation))).all()
+        assert reservations and all(row.status != "reserved" for row in reservations)

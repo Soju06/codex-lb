@@ -336,7 +336,13 @@ def test_websocket_inferred_prefix_anchor_stays_with_its_conversation(identified
         input_full_fingerprint=proxy_service._fingerprint_input_items(prefix),
         conversation_alias=conversation,
     )
-    continuity = proxy_service._WebSocketContinuityState()
+    service = proxy_service.ProxyService(_repo_factory(SimpleNamespace()))
+    headers = {"session_id": "same-legacy-session"}
+    if identified:
+        headers["x-codex-window-id"] = "task:2"
+    continuity = service._websocket_continuity_state_for_request(
+        headers, api_key=_api_key(), codex_session_affinity=True
+    )
     proxy_service._record_websocket_continuity_completion(
         continuity, request_state=completed, response_id="resp_completed"
     )
@@ -354,11 +360,22 @@ def test_websocket_inferred_prefix_anchor_stays_with_its_conversation(identified
         )
         is None
     )
-    # Identity-less legacy continuity belongs to this downstream socket, not
-    # another socket that happens to carry the same input prefix.
+    # The real continuity cache restores matching session/key scope across
+    # downstream sockets, including the legacy identity-less fallback.
+    restored = service._websocket_continuity_state_for_request(headers, api_key=_api_key(), codex_session_affinity=True)
+    assert restored is continuity
     assert (
         proxy_service._websocket_continuity_anchor_for_payload(
-            proxy_service._WebSocketContinuityState(),
+            restored, responses_payload=payload, codex_session_affinity=True, conversation_alias=conversation
+        )
+        is not None
+    )
+    other_scope = service._websocket_continuity_state_for_request(
+        headers, api_key=replace(_api_key(), id="other-key"), codex_session_affinity=True
+    )
+    assert (
+        proxy_service._websocket_continuity_anchor_for_payload(
+            other_scope,
             responses_payload=payload,
             codex_session_affinity=True,
             conversation_alias=conversation,

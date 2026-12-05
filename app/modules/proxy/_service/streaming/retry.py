@@ -931,7 +931,32 @@ class _StreamingRetryMixin:
             )
             settled = await _settle_stream_usage_before_pending_penalty(settlement)
 
-        def _authorize_payload_dispatch(account: Account) -> bool:
+        async def _authorize_payload_dispatch(account: Account) -> bool:
+            if require_trusted_cyber:
+                try:
+                    with scheduler.fail_after(proxy._remaining_budget_seconds(deadline)):
+                        async with proxy._repo_factory() as repositories:
+                            current_account = await repositories.accounts.get_by_id_fresh(account.id)
+                            eligible = current_account is not None and current_account.security_work_authorized
+                except TimeoutError as exc:
+                    raise ProxyResponseError(
+                        502, openai_error("upstream_request_timeout", "Proxy request budget exhausted")
+                    ) from exc
+                except Exception as exc:
+                    raise ProxyResponseError(
+                        503,
+                        openai_error(
+                            "capability_routing_unavailable", "Required capability routing is unavailable; retry later."
+                        ),
+                    ) from exc
+                if not eligible:
+                    raise ProxyResponseError(
+                        503,
+                        openai_error(
+                            _facade()._NO_SECURITY_WORK_AUTHORIZED_ACCOUNTS_CODE,
+                            _facade()._SECURITY_WORK_NO_AUTHORIZED_ACCOUNTS_MESSAGE,
+                        ),
+                    )
             required_account_id = payload_replay_required_account_id
             if required_account_id is not None and required_account_id != account.id:
                 raise ProxyResponseError(
@@ -988,6 +1013,7 @@ class _StreamingRetryMixin:
             transient_retries = 0
 
             async def _iter_stream_once() -> AsyncGenerator[str, None]:
+                await _authorize_payload_dispatch(account)
                 inner_stream = proxy._stream_once(
                     account,
                     payload,
@@ -2304,7 +2330,7 @@ class _StreamingRetryMixin:
                         )
                         try:
                             settlement = _StreamSettlement()
-                            register_payload_owner = _authorize_payload_dispatch(account)
+                            register_payload_owner = await _authorize_payload_dispatch(account)
                             inner_stream = proxy._stream_once(
                                 account,
                                 payload,

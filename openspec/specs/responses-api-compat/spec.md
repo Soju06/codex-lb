@@ -2402,6 +2402,20 @@ When serving the Codex-native `/backend-api/codex/responses` WebSocket route, th
 - **AND** the downstream payload does not contain the raw upstream error envelope
 - **AND** the downstream payload does not expose the missing previous response id
 
+### Requirement: Compact local budget refusals do not penalize accounts
+
+When a compact request exhausts its budget before upstream dispatch, the proxy
+MUST return the existing `upstream_request_timeout` error, settle any API-key
+reservation, and MUST NOT update account health for that local refusal.
+This requirement applies to ordinary and Daybreak requests, including terminal
+HTTP compaction.
+
+#### Scenario: Local waits exhaust the compact budget
+- **WHEN** admission or a successful Trusted Cyber grant read exhausts the budget before compact dispatch
+- **THEN** no compact upstream request is sent
+- **AND** the selected account receives no error or unhealthy mark
+- **AND** the API-key reservation is settled
+
 ### Requirement: Equal idle and request-budget stream deadlines preserve idle classification
 When the configured upstream stream idle timeout is equal to the proxy request budget, and an already-started streaming Responses body has had no upstream activity for the full shared window, the system MUST classify the timeout as `stream_idle_timeout` even if scheduler jitter observes the deadline after it has elapsed. When the request budget is strictly shorter than the stream idle timeout, when the generic total timeout fires before an upstream response has started, when the remaining request budget for the next read is shorter than a fresh idle window, or when a generic total timeout follows recent upstream body activity, the system MUST continue to classify the timeout as `upstream_request_timeout`.
 
@@ -5972,6 +5986,13 @@ current capability grant through the canonical selector.
 - **WHEN** canonical account revalidation cannot complete for a REQUIRED socket
 - **THEN** the frame receives a typed capability-routing-unavailable error
 - **AND** its reservation is settled without forwarding the frame upstream
+
+Required-to-ordinary transitions MUST obey the same idle-retirement and pending-work rules. Both directions MUST preserve explicit ownership and opaque replay constraints. Inferred response anchors MUST match the incoming conversation. When a window or thread identity is present, matching input alone MUST NOT establish continuity across different identities. Without either identity, legacy inferred continuity MAY be restored across downstream sockets through an existing session or exact client turn-state alias within the same API-key scope. An exact client turn-state alias MUST retain its existing precedence over broader session fallback.
+
+#### Scenario: A separate ordinary conversation follows DBB work
+- **WHEN** a separate ordinary frame follows a DBB frame, even with a matching list input prefix
+- **THEN** an idle upstream is retired before normal selection, without transferring synthesized turn state or an inferred DBB response anchor
+- **AND** pending work instead causes the new frame to fail without changing the active socket
 
 ### Requirement: Proof-gated recovery attempts are durably fenced
 
@@ -11069,3 +11090,31 @@ ownership, and replay safety requirements MUST remain enforced.
 
 - **WHEN** an upstream limit error omits reset metadata or supplies invalid values, including JSON booleans
 - **THEN** existing Retry-After or fallback cooldown behavior applies without a secondary parsing failure
+
+### Requirement: Automatic Daybreak request recognition
+Enabled keys MUST recognize legacy/enforced `gpt-daybreak-blue-latest` and native `access_programs.cyber = "daybreak_blue"` across Responses WebSocket, HTTP Responses and compact, including aliases/slashes. Requests/retries MUST preserve native fields, scope, ownership and lineage. Required HTTP traffic MUST use direct subscriptions without external-source/bridge fallback. Disabled keys and unrelated WebSocket control frames MUST keep existing behavior.
+
+#### Scenario: One key serves ordinary and Daybreak work
+- **WHEN** an enabled key sends a legacy, enforced-model or native Blue request
+- **THEN** selection and retries require Trusted Cyber eligibility and forward native fields unchanged
+- **AND** ordinary requests without an inherited restriction retain normal routing
+
+#### Scenario: Invalid selectors fail before dispatch
+- **WHEN** an enabled key sends malformed, duplicate, conflicting or unsupported selectors
+- **THEN** the proxy rejects the request before dispatch
+- **AND** explicit standard conflicts with legacy or custom required intent; Red does not imply Blue
+
+#### Scenario: Safe replay remains constrained
+- **WHEN** a request contains a supported selector and otherwise account-neutral data
+- **THEN** it can retry another eligible account
+- **AND** account-owned continuation data still prevents cross-account replay
+
+#### Scenario: Terminal compaction preserves conversation identity
+- **WHEN** a Responses request identifies its conversation only in `client_metadata` and ends with `compaction_trigger`
+- **THEN** the local compact request MUST preserve that metadata for affinity classification
+- **AND** a shared process preference MUST NOT be seeded by the DBB child
+
+#### Scenario: A DBB child does not restrict its ordinary parent
+- **WHEN** a DBB child cites an ordinary response as `previous_response_id`
+- **THEN** the parent ID MUST be used only to look up an existing restriction
+- **AND** the child MUST NOT mark that parent as restricted or restrict its ordinary sibling continuations

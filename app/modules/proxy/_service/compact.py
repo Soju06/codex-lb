@@ -30,6 +30,7 @@ from app.core.clients.thread_cache_identity import (
 from app.core.clients.thread_cache_identity import (
     effective_thread_cache_identity_mode as _effective_thread_cache_identity_mode,
 )
+from app.core.clock import scheduler_for
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import get_settings
 from app.core.config.settings_cache import get_settings_cache
@@ -65,6 +66,7 @@ from app.modules.proxy.affinity import (
 )
 from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
+from app.modules.proxy.capability_routing import capability_conversation_alias, require_current_trusted_cyber_grant
 from app.modules.proxy.continuity import (
     resolve_required_account_id,
     without_http_bridge_session_affinity_headers,
@@ -282,7 +284,11 @@ def _compact_upstream_budget_seconds(remaining_budget: float) -> float:
 
 
 def _raise_proxy_budget_exhausted() -> NoReturn:
-    cast(Callable[[], NoReturn], _service_global("_raise_proxy_budget_exhausted"))()
+    raise ProxyResponseError(
+        502,
+        openai_error("upstream_request_timeout", "Proxy request budget exhausted"),
+        local_pre_dispatch_refusal=True,
+    )
 
 
 def _raise_proxy_unavailable(message: str) -> NoReturn:
@@ -447,6 +453,7 @@ def _sticky_key_for_compact_request(
     openai_cache_affinity_max_age_seconds: int,
     sticky_threads_enabled: bool,
     api_key: ApiKeyData | None = None,
+    require_trusted_cyber: bool = False,
 ) -> _AffinityPolicy:
     # A compact body is already trimmed, so it rarely extends the ordinary
     # turns' transcript and will usually mint a new anchor. That is the same
@@ -460,6 +467,11 @@ def _sticky_key_for_compact_request(
     )
     cache_key = resolution.sticky_key
     cache_key_source = resolution.source
+    capability_conversation = (
+        capability_conversation_alias(headers, client_metadata=(payload.model_extra or {}).get("client_metadata"))
+        if require_trusted_cyber
+        else None
+    )
     turn_state_key = _sticky_key_from_turn_state_header(headers)
     if turn_state_key:
         policy = _AffinityPolicy(
@@ -470,8 +482,15 @@ def _sticky_key_for_compact_request(
     elif (
         thread_affinity := _thread_codex_session_affinity(
             headers,
-            enabled=codex_session_affinity,
+            enabled=codex_session_affinity
+            or (
+                capability_conversation is not None
+                and cache_key is not None
+                and (openai_cache_affinity or sticky_threads_enabled)
+            ),
             max_age_seconds=openai_cache_affinity_max_age_seconds,
+            thread_id=capability_conversation.value if capability_conversation is not None else None,
+            seed_process_preference=not require_trusted_cyber,
         )
     ) is not None:
         policy = thread_affinity
@@ -780,6 +799,7 @@ class _CompactMixin:
         client_ip: str | None = None,
         forwarded_request: bool = False,
         forwarded_file_owner_account_id: str | None = None,
+        require_trusted_cyber: bool = False,
     ) -> CompactResponsePayload:
         proxy = cast(_CompactServiceProtocol, self)
         _maybe_log_proxy_request_payload("compact", payload, headers)
@@ -886,6 +906,7 @@ class _CompactMixin:
             openai_cache_affinity_max_age_seconds=settings.openai_cache_affinity_max_age_seconds,
             sticky_threads_enabled=settings.sticky_threads_enabled,
             api_key=api_key,
+            require_trusted_cyber=require_trusted_cyber,
         )
         affinity_observation = AffinityObservation.from_policy(affinity)
         _maybe_log_proxy_request_shape(
@@ -1156,6 +1177,13 @@ class _CompactMixin:
                         )
                     create_lease = await proxy._get_work_admission().acquire_response_create(compact=True)
                     route = await proxy._resolve_upstream_route_for_account(target, operation="compact")
+                    if require_trusted_cyber:
+                        await require_current_trusted_cyber_grant(
+                            target.id,
+                            proxy._repo_factory,
+                            scheduler=scheduler_for(proxy),
+                            timeout_seconds=_remaining_budget_seconds(deadline),
+                        )
                     remaining_budget = _remaining_budget_seconds(deadline)
                     if remaining_budget <= 0:
                         logger.warning(
@@ -1292,7 +1320,7 @@ class _CompactMixin:
             # owner-bound handling instead of moving the history to another
             # account.
             owner_quota_failover_eligible = False
-            require_security_work_authorized = False
+            require_security_work_authorized = require_trusted_cyber
             estimated_lease_tokens = _estimated_lease_tokens_from_request_usage_budget(
                 estimate_api_key_request_usage(payload)
             )
@@ -1319,6 +1347,7 @@ class _CompactMixin:
                 if not account:
                     if (
                         require_security_work_authorized
+                        and not require_trusted_cyber
                         and selection.error_code == _no_security_work_authorized_accounts_code()
                         and last_exc is not None
                     ):
@@ -1717,6 +1746,14 @@ class _CompactMixin:
                         return response
                     except ProxyResponseError as exc:
                         if exc.failure_phase == "usage_settlement":
+                            raise
+                        if exc.local_pre_dispatch_refusal:
+                            await settle_compact_usage(
+                                api_key=api_key,
+                                api_key_reservation=api_key_reservation,
+                                response=None,
+                                request_service_tier=request_service_tier,
+                            )
                             raise
                         compact_continuity_error = _compact_previous_response_not_found_error(exc)
                         if compact_continuity_error is not None:

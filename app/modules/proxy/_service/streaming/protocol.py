@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
+from app.modules.proxy.repo_bundle import ProxyRepoFactory
+
 
 class _StreamingServiceProtocol(Protocol):
     _acquire_account_response_create_lease_or_overload: Any
@@ -15,6 +17,7 @@ class _StreamingServiceProtocol(Protocol):
     _maybe_touch_api_key_reservation: Any
     _raise_for_unsupported_input_image_references: Any
     _release_unsettled_stream_api_key_usage: Any
+    _repo_factory: ProxyRepoFactory
     _remaining_budget_seconds: Any
     _remember_websocket_previous_response_owner: Any
     _resolve_file_account_for_responses: Any

@@ -55,15 +55,9 @@ from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
 from app.modules.proxy._service.api_key_usage import (
     _API_KEY_RESERVATION_HEARTBEAT_SECONDS as _API_KEY_RESERVATION_HEARTBEAT_SECONDS,
 )
-from app.modules.proxy._service.compact import (
-    _service_tier_from_compact_payload as _service_tier_from_compact_payload,
-)
-from app.modules.proxy._service.compact import (
-    _sticky_key_for_compact_request as _sticky_key_for_compact_request,
-)
-from app.modules.proxy._service.compact import (
-    _sticky_key_from_compact_payload as _sticky_key_from_compact_payload,
-)
+from app.modules.proxy._service.compact import _service_tier_from_compact_payload as _service_tier_from_compact_payload
+from app.modules.proxy._service.compact import _sticky_key_for_compact_request as _sticky_key_for_compact_request
+from app.modules.proxy._service.compact import _sticky_key_from_compact_payload as _sticky_key_from_compact_payload
 from app.modules.proxy._service.http_bridge.helpers import (
     _active_http_bridge_instance_ring as _active_http_bridge_instance_ring,
 )
@@ -109,9 +103,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
 from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_has_durable_recovery_anchor as _http_bridge_has_durable_recovery_anchor,
 )
-from app.modules.proxy._service.http_bridge.helpers import (
-    _http_bridge_input_item_type as _http_bridge_input_item_type,
-)
+from app.modules.proxy._service.http_bridge.helpers import _http_bridge_input_item_type as _http_bridge_input_item_type
 from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_is_context_overflow_error as _http_bridge_is_context_overflow_error,
 )
@@ -229,39 +221,23 @@ from app.modules.proxy._service.http_bridge.helpers import (
 from app.modules.proxy._service.http_bridge.helpers import (
     _trim_http_bridge_previous_response_input_items as _trim_http_bridge_previous_response_input_items,
 )
-from app.modules.proxy._service.observability import (
-    _hash_identifier as _hash_identifier,
-)
-from app.modules.proxy._service.observability import (
-    _hash_identifier_or_none as _hash_identifier_or_none,
-)
-from app.modules.proxy._service.observability import (
-    _interesting_header_keys as _interesting_header_keys,
-)
+from app.modules.proxy._service.observability import _hash_identifier as _hash_identifier
+from app.modules.proxy._service.observability import _hash_identifier_or_none as _hash_identifier_or_none
+from app.modules.proxy._service.observability import _interesting_header_keys as _interesting_header_keys
 from app.modules.proxy._service.observability import (
     _maybe_log_proxy_request_payload as _maybe_log_proxy_request_payload,
 )
-from app.modules.proxy._service.observability import (
-    _maybe_log_proxy_request_shape as _maybe_log_proxy_request_shape,
-)
+from app.modules.proxy._service.observability import _maybe_log_proxy_request_shape as _maybe_log_proxy_request_shape
 from app.modules.proxy._service.observability import (
     _maybe_log_proxy_service_tier_trace as _maybe_log_proxy_service_tier_trace,
 )
-from app.modules.proxy._service.observability import (
-    _record_continuity_fail_closed as _record_continuity_fail_closed,
-)
+from app.modules.proxy._service.observability import _record_continuity_fail_closed as _record_continuity_fail_closed
 from app.modules.proxy._service.observability import (
     _record_continuity_owner_resolution as _record_continuity_owner_resolution,
 )
-from app.modules.proxy._service.observability import (
-    _summarize_input as _summarize_input,
-)
-from app.modules.proxy._service.observability import (
-    _tools_hash as _tools_hash,
-)
-from app.modules.proxy._service.observability import (
-    _truncate_identifier as _truncate_identifier,
-)
+from app.modules.proxy._service.observability import _summarize_input as _summarize_input
+from app.modules.proxy._service.observability import _tools_hash as _tools_hash
+from app.modules.proxy._service.observability import _truncate_identifier as _truncate_identifier
 from app.modules.proxy._service.streaming.helpers import (
     _classify_terminal_stream_error_frame,
     _mark_downstream_stream_cancelled,
@@ -289,6 +265,7 @@ from app.modules.proxy._service.streaming.protocol import _StreamingServiceProto
 from app.modules.proxy._service.streaming.retry import _StreamingRetryMixin
 from app.modules.proxy._service.support import (
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
+    _REQUEST_TRANSPORT_HTTP,
     _REQUEST_TRANSPORT_WEBSOCKET,  # noqa: F401
     _WEBSOCKET_FULL_REPLAY_WAIT_MIN_ITEMS,  # noqa: F401
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
@@ -397,6 +374,7 @@ from app.modules.proxy.affinity import (
     _sticky_key_from_session_header,  # noqa: F401
 )
 from app.modules.proxy.affinity_observation import AffinityObservation
+from app.modules.proxy.capability_routing import require_current_trusted_cyber_grant
 from app.modules.proxy.durable_bridge_coordinator import (
     DurableBridgeLookup as DurableBridgeLookup,
 )
@@ -427,9 +405,6 @@ def _facade() -> Any:
     return sys.modules["app.modules.proxy.service"]
 
 
-_REQUEST_TRANSPORT_HTTP = "http"
-
-
 class _StreamingMixin(_StreamingRetryMixin):
     _handle_stream_error = _handle_stream_error_helper
     _resolve_upstream_route_for_account = _resolve_upstream_route_for_account_helper
@@ -449,6 +424,7 @@ class _StreamingMixin(_StreamingRetryMixin):
         request_transport: str = _REQUEST_TRANSPORT_HTTP,
         client_ip: str | None = None,
         enforce_openai_sdk_contract: bool = True,
+        require_trusted_cyber: bool = False,
     ) -> AsyncIterator[str]:
         proxy = cast(_StreamingServiceProtocol, self)
         _maybe_log_proxy_request_payload("stream", payload, headers)
@@ -465,6 +441,7 @@ class _StreamingMixin(_StreamingRetryMixin):
             request_transport=request_transport,
             client_ip=client_ip,
             enforce_openai_sdk_contract=enforce_openai_sdk_contract,
+            **({"require_trusted_cyber": True} if require_trusted_cyber else {}),
         )
 
     async def _stream_once(
@@ -493,6 +470,7 @@ class _StreamingMixin(_StreamingRetryMixin):
         tool_call_dedupe: _WebSocketUpstreamControl | None = None,
         enforce_openai_sdk_contract: bool = True,
         thread_cache_identity: ThreadCacheIdentity | None = None,
+        trusted_cyber_deadline: float | None = None,
     ) -> AsyncIterator[str]:
         proxy = cast(_StreamingServiceProtocol, self)
         clock = clock_for(proxy)
@@ -524,6 +502,7 @@ class _StreamingMixin(_StreamingRetryMixin):
             tool_call_dedupe = _WebSocketUpstreamControl()
         response_create_lease = AdmissionLease(None, stage="response_create", request_id=request_id)
         account_response_create_lease: AccountLease | None = None
+        grant_timeout_overrides = None
         api_key_reservation_touch_state = _ApiKeyReservationTouchState(last_touch_at=start)
 
         async def _touch_api_key_reservation() -> None:
@@ -567,6 +546,21 @@ class _StreamingMixin(_StreamingRetryMixin):
                 concurrency_caps=concurrency_caps or _facade().effective_account_concurrency_caps(),
             )
             response_create_lease = await proxy._get_work_admission().acquire_response_create()
+            if trusted_cyber_deadline is not None:
+                await require_current_trusted_cyber_grant(
+                    account.id,
+                    proxy._repo_factory,
+                    scheduler=scheduler_for(proxy),
+                    timeout_seconds=proxy._remaining_budget_seconds(trusted_cyber_deadline),
+                )
+                remaining_budget = proxy._remaining_budget_seconds(trusted_cyber_deadline)
+                if remaining_budget <= 0:
+                    raise ProxyResponseError(
+                        502,
+                        _facade().openai_error("upstream_request_timeout", "Proxy request budget exhausted"),
+                        local_pre_dispatch_refusal=True,
+                    )
+                grant_timeout_overrides = _facade()._push_stream_attempt_timeout_overrides(remaining_budget)
             attempt_started_at = clock.monotonic()
             latency_queue_ms = max(0, int((attempt_started_at - request_started_at) * 1000))
             stream_optional_kwargs: dict[str, object] = {
@@ -985,7 +979,10 @@ class _StreamingMixin(_StreamingRetryMixin):
             )
             error_message = error.message if error else None
             settlement.record_success = False
-            settlement.account_health_error = _facade()._should_penalize_stream_error(error_code, error_message)
+            settlement.account_health_error = (
+                not exc.local_pre_dispatch_refusal
+                and _facade()._should_penalize_stream_error(error_code, error_message)
+            )
             raise
         except UpstreamProxyRouteError as exc:
             route_fail_closed_reason = exc.reason
@@ -1021,6 +1018,8 @@ class _StreamingMixin(_StreamingRetryMixin):
                 return
             raise
         finally:
+            if grant_timeout_overrides is not None:
+                pop_stream_timeout_overrides(grant_timeout_overrides)
             api_key_reservation_heartbeat_stop.set()
             if api_key_reservation_heartbeat_task is not None:
                 proxy._cancel_api_key_reservation_heartbeat_task(api_key_reservation_heartbeat_task)

@@ -383,3 +383,15 @@ Finalization may issue several upstream polls within one downstream call. A refu
 ## Ready transcript backlog
 
 The background spooler continues bounded passes while eligible events remain, giving each operation one batch per pass. For example, 320 events queued before the first pass at batch size 32 require ten writes, without nine extra flush-interval waits. This changes backlog scheduling; paced-event coalescing and terminal persistence retain their existing behavior. See the [backlog regression coverage](../../changes/archive/2026-09-10-drain-ready-http-bridge-spool/verification.md#regression-proof).
+
+## Automatic Daybreak routing
+
+The per-key toggle defaults off and reuses account Trusted Cyber eligibility; it does not grant upstream entitlement. The legacy `gpt-daybreak-blue-latest` model and the native Blue selector use the same constrained pool on WebSocket, HTTP Responses and compact. Required HTTP requests bypass external sources and the session bridge. Native-field delivery by custom Codex providers remains a separate client concern (#2580).
+
+A DBB child previously constrained ordinary parents and siblings through shared task aliases, process affinity and inferred response anchors. Restrictions now follow the exact conversation and direct response continuations. For example, `task:2` stays restricted while `task:1` and `task:3` retain normal routing, including burn_first. Per-frame window metadata takes precedence over window headers, then thread identity; clients without either retain the legacy session/turn fallback.
+
+DBB selection reuses thread affinity without reading or updating ordinary process preferences. Inferred WebSocket anchors require matching window/thread identities when supplied. Clients without either identity retain the existing session/turn-state fallback within the API-key scope. For example, after identity-less socket A completes a response, socket B with the same session ID and API key can restore that response anchor when its input prefix matches. An exact echoed client turn state takes precedence over the broader fallback. Independent conversations need explicit identities or distinct fallback sessions. This clarifies existing cross-socket restoration rather than adding an isolation guarantee. Ordinary selection, key scope, disabled-affinity controls, retries and reservation settlement remain unchanged. A mid-session switch can move account-neutral work; incompatible account-owned history fails closed.
+
+An inbound `previous_response_id` is read-only restriction evidence. A DBB child records restrictions on its own conversation and produced responses, not its ordinary parent. Terminal HTTP compaction also keeps client conversation metadata during local affinity classification, then strips it from the compact wire payload.
+
+Existing opaque markers are retained. Fresh identified conversations ignore broad legacy markers, while previously restricted conversations remain restricted. If the eligible pool is empty, DBB work fails without ordinary fallback.

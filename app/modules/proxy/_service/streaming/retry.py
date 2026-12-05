@@ -345,6 +345,7 @@ class _StreamingRetryMixin:
         upstream_stream_transport_override: str | None = None,
         client_ip: str | None = None,
         enforce_openai_sdk_contract: bool = True,
+        require_trusted_cyber: bool = False,
     ) -> AsyncIterator[str]:
         proxy = cast(_StreamingServiceProtocol, self)
         scheduler = scheduler_for(proxy)
@@ -473,6 +474,7 @@ class _StreamingRetryMixin:
             openai_cache_affinity_max_age_seconds=settings.openai_cache_affinity_max_age_seconds,
             sticky_threads_enabled=settings.sticky_threads_enabled,
             api_key=api_key,
+            require_trusted_cyber=require_trusted_cyber,
         )
         turn_state_owner_account_id: str | None = None
         turn_state = _sticky_key_from_turn_state_header(headers)
@@ -537,7 +539,7 @@ class _StreamingRetryMixin:
         ] = []
         deferred_account_error_backoffs: dict[str, Account] = {}
         post_refresh_transient_replacement_selected = False
-        require_security_work_authorized = False
+        require_security_work_authorized = require_trusted_cyber
         account_leases: list[AccountLease] = []
         estimated_lease_tokens = _facade()._estimated_lease_tokens_from_request_usage_budget(
             estimate_api_key_request_usage(payload)
@@ -986,6 +988,7 @@ class _StreamingRetryMixin:
             transient_retries = 0
 
             async def _iter_stream_once() -> AsyncGenerator[str, None]:
+                _authorize_payload_dispatch(account)
                 inner_stream = proxy._stream_once(
                     account,
                     payload,
@@ -1009,6 +1012,7 @@ class _StreamingRetryMixin:
                     tool_call_dedupe=tool_call_dedupe,
                     enforce_openai_sdk_contract=enforce_openai_sdk_contract,
                     thread_cache_identity=ThreadCacheIdentity(thread_cache_identity_mode, account.id),
+                    **({"trusted_cyber_deadline": deadline} if require_trusted_cyber else {}),
                 )
                 try:
                     try:
@@ -1508,6 +1512,7 @@ class _StreamingRetryMixin:
                     if (
                         not account
                         and require_security_work_authorized
+                        and not require_trusted_cyber
                         and selection.error_code == _facade()._NO_SECURITY_WORK_AUTHORIZED_ACCOUNTS_CODE
                     ):
                         _facade().logger.info(
@@ -1576,6 +1581,14 @@ class _StreamingRetryMixin:
                                 )
                                 yield format_sse_event(event)
                                 return
+                            if require_security_work_authorized:
+                                # Capacity recovery does not renew eligibility.
+                                # Releasing the retained lease forces canonical
+                                # constrained selection to observe revoked grants.
+                                await _release_tracked_stream_lease(deferred_capacity_lease)
+                                deferred_capacity_account = None
+                                deferred_capacity_lease = None
+                                continue
                             account = capacity_account
                             current_account_lease = deferred_capacity_lease
                             deferred_capacity_account = None
@@ -2335,6 +2348,7 @@ class _StreamingRetryMixin:
                                 tool_call_dedupe=tool_call_dedupe,
                                 enforce_openai_sdk_contract=enforce_openai_sdk_contract,
                                 thread_cache_identity=ThreadCacheIdentity(thread_cache_identity_mode, account.id),
+                                **({"trusted_cyber_deadline": deadline} if require_trusted_cyber else {}),
                             )
                             try:
                                 try:
@@ -2583,7 +2597,7 @@ class _StreamingRetryMixin:
                                     continue
                                 if recovery_decision == "exhausted":
                                     _facade()._raise_proxy_budget_exhausted()
-                                if _facade()._is_account_neutral_error_code(code):
+                                if tex.local_pre_dispatch_refusal or _facade()._is_account_neutral_error_code(code):
                                     raise
                                 if is_confirmed_pre_dispatch_transport_error(tex):
                                     # The transport proved the request never
@@ -2929,6 +2943,9 @@ class _StreamingRetryMixin:
                             )
                     return
                 except ProxyResponseError as exc:
+                    if exc.local_pre_dispatch_refusal:
+                        await _settle_stream_usage_before_pending_penalty(settlement)
+                        raise
                     if _must_abort_native_transport_failure(
                         exc,
                         downstream_visible=settlement.downstream_visible,
@@ -3221,6 +3238,9 @@ class _StreamingRetryMixin:
                                 if close_cancellation is not None:
                                     raise close_cancellation
                         except ProxyResponseError as retry_exc:
+                            if retry_exc.local_pre_dispatch_refusal:
+                                await _settle_stream_usage_before_pending_penalty(settlement)
+                                raise
                             if _must_abort_native_transport_failure(
                                 retry_exc,
                                 downstream_visible=settlement.downstream_visible,

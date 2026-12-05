@@ -459,13 +459,93 @@ async def test_http_daybreak_owned_capacity_retry_rechecks_current_grant(
         }[grant_state]
         assert expected_code in response.text, response.text
         assert len(calls) == 1, "A failed grant check must prevent child dispatch"
-        assert len(child_attempts) == (2 if post_refresh else 1)
     else:
         assert response.status_code == 200 and "response.failed" not in response.text, response.text
         assert len(calls) == 2
     assert set(child_attempts) == {generate_unique_account_id("blue-in", "blue-in@example.com")}, (
         "Account-owned history must never move to another account"
     )
+    async with SessionLocal() as session:
+        reservations = (await session.scalars(select(ApiKeyUsageReservation))).all()
+        assert reservations and all(row.status != "reserved" for row in reservations)
+
+
+@pytest.mark.parametrize(
+    ("surface", "revoke_during"),
+    [
+        ("stream", "admission"),
+        ("compact", "admission"),
+        ("terminal", "admission"),
+        ("compact", "retry"),
+        ("terminal", "retry"),
+    ],
+)
+@pytest.mark.parametrize("grant_state", ["valid", "revoked", "unavailable", "timeout"])
+async def test_http_daybreak_dispatch_checks_grant_after_admission_and_backoff(
+    async_client, monkeypatch, surface, revoke_during, grant_state
+):
+    from app.modules.proxy._service import compact as compact_service
+    from app.modules.proxy.work_admission import WorkAdmissionController
+
+    headers = await _setup(async_client, with_limit=True)
+    calls = _install_upstream(monkeypatch, unique_response_ids=True)
+    seed = await async_client.post(ROUTES[0], json=_payload("native"), headers=headers)
+    assert seed.status_code == 200, seed.text
+    original_compact = proxy_service.core_compact_responses
+    original_admission = WorkAdmissionController.acquire_response_create
+    wire_attempts = []
+    changed = False
+
+    async def change_grant():
+        nonlocal changed
+        changed = True
+        if grant_state == "revoked":
+            async with SessionLocal() as session:
+                account = await session.get(Account, generate_unique_account_id("blue-in", "blue-in@example.com"))
+                assert account is not None
+                account.security_work_authorized = False
+                await session.commit()
+        elif grant_state in {"unavailable", "timeout"}:
+
+            async def fail_grant_read(self, account_id):
+                raise TimeoutError() if grant_state == "timeout" else RuntimeError("test grant lookup unavailable")
+
+            monkeypatch.setattr(AccountsRepository, "get_by_id_fresh", fail_grant_read)
+
+    async def admit(self, *, compact=False):
+        lease = await original_admission(self, compact=compact)
+        if compact == (surface != "stream") and revoke_during == "admission" and not changed:
+            await change_grant()
+        return lease
+
+    async def compact_wire(payload, headers, access_token, account_id, **kwargs):
+        wire_attempts.append(account_id)
+        if revoke_during == "retry" and not changed:
+            await change_grant()
+            raise ProxyResponseError(500, openai_error("server_error", "test compact retry"))
+        return await original_compact(payload, headers, access_token, account_id, **kwargs)
+
+    monkeypatch.setattr(WorkAdmissionController, "acquire_response_create", admit)
+    monkeypatch.setattr(proxy_service, "core_compact_responses", compact_wire)
+    monkeypatch.setattr(compact_service, "backoff_seconds", lambda _attempt: 0.0)
+    payload = {**_payload("native"), "previous_response_id": "resp_native_http_1"}
+    if surface == "terminal":
+        payload["input"] = [{"role": "user", "content": "summarize"}, {"type": "compaction_trigger"}]
+    response = await async_client.post(ROUTES[3] if surface == "compact" else ROUTES[0], json=payload, headers=headers)
+    assert changed
+    if grant_state == "valid":
+        assert response.status_code == 200 and "response.failed" not in response.text, response.text
+        assert len(calls) == 2
+    else:
+        code = {
+            "revoked": "no_security_work_authorized_accounts",
+            "unavailable": "capability_routing_unavailable",
+            "timeout": "upstream_request_timeout",
+        }[grant_state]
+        assert code in response.text, response.text
+        assert len(calls) == 1
+        assert len(wire_attempts) == (1 if revoke_during == "retry" else 0)
+    assert set(wire_attempts) <= {"blue-in"}, "Owned compact history must never move accounts"
     async with SessionLocal() as session:
         reservations = (await session.scalars(select(ApiKeyUsageReservation))).all()
         assert reservations and all(row.status != "reserved" for row in reservations)

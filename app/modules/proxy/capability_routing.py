@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from app.core.clients.proxy import CODEX_LB_REQUIRED_CAPABILITY_HEADER, ProxyResponseError
+from app.core.clock import Scheduler
 from app.core.errors import openai_error
 from app.core.types import JsonValue
 from app.core.utils.json_guards import is_json_mapping
@@ -23,6 +24,37 @@ UNSUPPORTED_REQUIRED_CAPABILITY_CODE = "unsupported_required_capability"
 CAPABILITY_LINEAGE_UNAVAILABLE_CODE = "capability_lineage_unavailable"
 CAPABILITY_ROUTING_UNAVAILABLE_CODE = "capability_routing_unavailable"
 CAPABILITY_ROUTING_UNAVAILABLE_MESSAGE = "Required capability routing is unavailable; retry later."
+
+
+async def require_current_trusted_cyber_grant(
+    account_id: str,
+    repo_factory: ProxyRepoFactory,
+    *,
+    scheduler: Scheduler,
+    timeout_seconds: float,
+) -> None:
+    """Validate mandatory eligibility after admission, immediately before dispatch."""
+    try:
+        with scheduler.fail_after(timeout_seconds):
+            async with repo_factory() as repositories:
+                account = await repositories.accounts.get_by_id_fresh(account_id)
+                eligible = account is not None and account.security_work_authorized
+    except TimeoutError as exc:
+        raise ProxyResponseError(
+            502, openai_error("upstream_request_timeout", "Proxy request budget exhausted")
+        ) from exc
+    except Exception as exc:
+        raise ProxyResponseError(
+            503, openai_error(CAPABILITY_ROUTING_UNAVAILABLE_CODE, CAPABILITY_ROUTING_UNAVAILABLE_MESSAGE)
+        ) from exc
+    if not eligible:
+        raise ProxyResponseError(
+            503,
+            openai_error(
+                "no_security_work_authorized_accounts",
+                "Selected account is unavailable for required Trusted Cyber work; request was not dispatched.",
+            ),
+        )
 
 
 class RoutingCapability(StrEnum):

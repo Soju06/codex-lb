@@ -30,6 +30,7 @@ from app.core.clients.thread_cache_identity import (
 from app.core.clients.thread_cache_identity import (
     effective_thread_cache_identity_mode as _effective_thread_cache_identity_mode,
 )
+from app.core.clock import scheduler_for
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import get_settings
 from app.core.config.settings_cache import get_settings_cache
@@ -65,7 +66,7 @@ from app.modules.proxy.affinity import (
 )
 from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
-from app.modules.proxy.capability_routing import capability_conversation_alias
+from app.modules.proxy.capability_routing import capability_conversation_alias, require_current_trusted_cyber_grant
 from app.modules.proxy.continuity import (
     resolve_required_account_id,
     without_http_bridge_session_affinity_headers,
@@ -1172,6 +1173,13 @@ class _CompactMixin:
                         )
                     create_lease = await proxy._get_work_admission().acquire_response_create(compact=True)
                     route = await proxy._resolve_upstream_route_for_account(target, operation="compact")
+                    if require_trusted_cyber:
+                        await require_current_trusted_cyber_grant(
+                            target.id,
+                            proxy._repo_factory,
+                            scheduler=scheduler_for(proxy),
+                            timeout_seconds=_remaining_budget_seconds(deadline),
+                        )
                     remaining_budget = _remaining_budget_seconds(deadline)
                     if remaining_budget <= 0:
                         logger.warning(

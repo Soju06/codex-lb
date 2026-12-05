@@ -1,5 +1,19 @@
 ## ADDED Requirements
 
+### Requirement: Compact local budget refusals do not penalize accounts
+
+When a compact request exhausts its budget before upstream dispatch, the proxy
+MUST return the existing `upstream_request_timeout` error, settle any API-key
+reservation, and MUST NOT update account health for that local refusal.
+This requirement applies to ordinary and Daybreak requests, including terminal
+HTTP compaction.
+
+#### Scenario: Local waits exhaust the compact budget
+- **WHEN** admission or a successful Trusted Cyber grant read exhausts the budget before compact dispatch
+- **THEN** no compact upstream request is sent
+- **AND** the selected account receives no error or unhealthy mark
+- **AND** the API-key reservation is settled
+
 ### Requirement: Automatic Daybreak request recognition
 Enabled keys MUST recognize legacy/enforced `gpt-daybreak-blue-latest` and native `access_programs.cyber = "daybreak_blue"` across Responses WebSocket, HTTP Responses and compact, including aliases/slashes. Requests/retries MUST preserve native fields, scope, ownership and lineage. Required HTTP traffic MUST use direct subscriptions without external-source/bridge fallback. Disabled keys and unrelated WebSocket control frames MUST keep existing behavior.
 

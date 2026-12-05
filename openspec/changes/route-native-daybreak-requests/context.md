@@ -1,5 +1,16 @@
 # Automatic Daybreak routing
 
+Compact budget exhaustion after local waits already reached upstream health
+handling before this feature. The new grant read adds another such wait.
+Compact budget refusals now use the existing local pre-dispatch flag, preserving
+the downstream timeout while preventing an account-health penalty. For example,
+a valid grant read that consumes the final request budget sends no upstream
+request and settles the key reservation without marking the account unhealthy.
+
+Publication validation passed 187 HTTP/compact tests. The full local CI run was
+interrupted during the broader backend unit suite; it is not a passing full-CI
+result. Current-head cloud CI and review remain required before merge.
+
 Rationale, conversation boundaries and upgrade behavior are recorded in the
 [canonical routing context](../../specs/responses-api-compat/context.md#automatic-daybreak-routing).
 

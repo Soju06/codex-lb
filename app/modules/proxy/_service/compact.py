@@ -284,7 +284,11 @@ def _compact_upstream_budget_seconds(remaining_budget: float) -> float:
 
 
 def _raise_proxy_budget_exhausted() -> NoReturn:
-    cast(Callable[[], NoReturn], _service_global("_raise_proxy_budget_exhausted"))()
+    raise ProxyResponseError(
+        502,
+        openai_error("upstream_request_timeout", "Proxy request budget exhausted"),
+        local_pre_dispatch_refusal=True,
+    )
 
 
 def _raise_proxy_unavailable(message: str) -> NoReturn:

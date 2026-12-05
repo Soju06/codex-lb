@@ -572,6 +572,66 @@ async def test_http_daybreak_dispatch_checks_grant_after_admission_and_backoff(
             assert reservations
 
 
+@pytest.mark.parametrize("surface", ["compact", "terminal"])
+@pytest.mark.parametrize(("enabled", "expire_during"), [(False, "admission"), (True, "admission"), (True, "grant")])
+async def test_compact_local_budget_exhaustion_does_not_penalize_account(
+    async_client, monkeypatch, surface, enabled, expire_during
+):
+    from app.modules.proxy._service import compact as compact_service
+    from app.modules.proxy.load_balancer import LoadBalancer
+    from app.modules.proxy.work_admission import WorkAdmissionController
+
+    headers = await _setup(async_client, enabled=enabled, with_limit=True)
+    calls = _install_upstream(monkeypatch, forbid_sources=enabled)
+    original_admission = WorkAdmissionController.acquire_response_create
+    original_read = AccountsRepository.get_by_id_fresh
+    expired = False
+    health_writes = []
+
+    async def record_health_write(self, *args, **kwargs):
+        health_writes.append(True)
+
+    for method in (
+        "record_error",
+        "record_errors",
+        "record_error_backoff",
+        "mark_rate_limit",
+        "mark_quota_exceeded",
+        "mark_permanent_failure",
+    ):
+        monkeypatch.setattr(LoadBalancer, method, record_health_write)
+
+    async def admit(self, *, compact=False):
+        nonlocal expired
+        lease = await original_admission(self, compact=compact)
+        if compact and expire_during == "admission":
+            expired = True
+        return lease
+
+    async def read_grant(self, account_id):
+        nonlocal expired
+        account = await original_read(self, account_id)
+        if expire_during == "grant":
+            expired = True
+        return account
+
+    monkeypatch.setattr(WorkAdmissionController, "acquire_response_create", admit)
+    monkeypatch.setattr(AccountsRepository, "get_by_id_fresh", read_grant)
+    monkeypatch.setattr(compact_service, "_remaining_budget_seconds", lambda _deadline: 0.0 if expired else 10.0)
+    payload = _payload("native" if enabled else None)
+    if surface == "terminal":
+        payload["input"] = [{"role": "user", "content": "summarize"}, {"type": "compaction_trigger"}]
+    response = await async_client.post(ROUTES[3] if surface == "compact" else ROUTES[0], json=payload, headers=headers)
+
+    assert expired
+    assert "upstream_request_timeout" in response.text, response.text
+    assert calls == []
+    assert health_writes == [], "A local budget refusal must not penalize an account that received no request"
+    async with SessionLocal() as session:
+        reservations = (await session.scalars(select(ApiKeyUsageReservation))).all()
+        assert reservations and all(row.status != "reserved" for row in reservations)
+
+
 @pytest.mark.parametrize("remaining_after_grant", [2.0, 0.0])
 @pytest.mark.parametrize("native_client", [False, True])
 async def test_http_daybreak_upstream_timeout_counts_grant_read_time(

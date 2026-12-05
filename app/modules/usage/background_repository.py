@@ -9,6 +9,12 @@ from app.modules.usage.repository import AdditionalUsageRepository, UsageReposit
 
 
 class BackgroundUsageRepository:
+    async def latest_account_snapshot(self, account_id: str) -> list[UsageHistory]:
+        async with get_background_session() as session:
+            entries = await UsageRepository(session).latest_account_snapshot(account_id)
+            detach_session_objects(session)
+            return entries
+
     async def latest_entry_for_account(
         self,
         account_id: str,

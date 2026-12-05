@@ -1214,6 +1214,7 @@ async def test_force_refresh_bypasses_fresh_usage_cache(monkeypatch: pytest.Monk
         account,
         usage_account_id=account.chatgpt_account_id,
         access_token_override=None,
+        reset_credit_redemption=None,
     )
     sync_account.assert_awaited_once_with(account)
 
@@ -1264,6 +1265,7 @@ async def test_force_refresh_does_not_join_stale_refresh_singleflight(monkeypatc
         account,
         usage_account_id=account.chatgpt_account_id,
         access_token_override=None,
+        reset_credit_redemption=None,
     )
     assert sync_account.await_count == 2
     sync_account.assert_awaited_with(account)
@@ -1334,6 +1336,7 @@ async def test_force_refresh_bypasses_auth_failure_cooldown(monkeypatch: pytest.
         account,
         usage_account_id=account.chatgpt_account_id,
         access_token_override=None,
+        reset_credit_redemption=None,
     )
     sync_account.assert_awaited_once_with(account)
     assert usage_updater_module._is_usage_refresh_in_cooldown(account.id) is False
@@ -2886,6 +2889,7 @@ class StubAccountsRepository:
         expected_reset_at: int | None = None,
         expected_blocked_at: int | None = None,
         expected_refresh_token_encrypted: bytes | None = None,
+        expected_usage_snapshot: tuple[datetime, tuple[int, ...]] | None = None,
     ) -> bool:
         account = self.accounts_by_id.get(account_id)
         if (
@@ -3257,6 +3261,45 @@ async def test_usage_updater_retry_keeps_account_active_on_bare_404(
     assert accounts_repo.status_updates == []
     assert routing_unavailable_calls == []
     assert "Usage fetch failed (404)" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("http_retries", [False, True])
+async def test_successful_401_retry_records_its_own_fetch_start(monkeypatch, http_retries) -> None:
+    from app.core.clients.usage import UsageFetchError
+
+    initial_start = datetime(2026, 11, 30, 12)
+    retry_start = initial_start + timedelta(seconds=2)
+    request_started_at = retry_start + timedelta(seconds=1) if http_retries else None
+    now = initial_start
+    account = _make_account("acc_retry_timestamp", "workspace_retry_timestamp")
+    usage_repo = StubUsageRepository(return_rows=True)
+    updater = UsageUpdater(usage_repo, accounts_repo=StubAccountsRepository())
+    assert updater._auth_manager is not None
+    first = True
+
+    async def fetch(**_kwargs):
+        nonlocal first
+        if first:
+            first = False
+            raise UsageFetchError(401, "Unauthorized")
+        return usage_client_module._usage_payload_or_raise(
+            {"rate_limit": {"primary_window": {"used_percent": 1}}}, 200, request_started_at=request_started_at
+        )
+
+    async def refresh_token(*_args, **_kwargs):
+        nonlocal now
+        now = retry_start
+        return account
+
+    persist = AsyncMock(wraps=usage_repo.add_account_snapshot)
+    monkeypatch.setattr(usage_repo, "add_account_snapshot", persist)
+    monkeypatch.setattr(updater._auth_manager, "ensure_fresh", refresh_token)
+    monkeypatch.setattr(usage_updater_module, "utcnow", lambda: now)
+    monkeypatch.setattr(usage_updater_module, "fetch_usage", fetch)
+    assert await updater.force_refresh(account)
+    assert persist.await_args is not None
+    assert persist.await_args.kwargs["recorded_at"] == (request_started_at or retry_start)
 
 
 @pytest.mark.asyncio

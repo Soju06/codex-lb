@@ -368,9 +368,10 @@ from app.modules.rate_limit_reset_credits.api import serialize_reset_credit_rede
 from app.modules.rate_limit_reset_credits.redeem_coordination import RedeemClaimTimeoutError
 from app.modules.rate_limit_reset_credits.store import get_rate_limit_reset_credits_store
 from app.modules.request_logs.repository import RequestLogsRepository
+from app.modules.usage.background_repository import BackgroundUsageRepository
 from app.modules.usage.mappers import usage_history_to_window_row
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
-from app.modules.usage.updater import UsageUpdater
+from app.modules.usage.updater import ResetCreditRedemption, UsageUpdater, capture_reset_credit_baseline
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -1954,6 +1955,7 @@ async def v1_redeem_reset_credit(
     request: Request,
     payload: V1ResetCreditRedeemRequest,
     api_key: ApiKeyData = Security(validate_usage_api_key),
+    context: ProxyContext = Depends(get_proxy_context),
 ) -> V1ResetCreditRedeemResponse | JSONResponse:
     capability_transport_denial = await _required_capability_http_transport_denial(request, api_key)
     if capability_transport_denial is not None:
@@ -1996,6 +1998,8 @@ async def v1_redeem_reset_credit(
             )
             if credit is None:
                 raise HTTPException(status_code=409, detail="Requested reset credit is unavailable")
+            redeem_started_at = clock_for(context.service).time()
+            baseline = await capture_reset_credit_baseline(BackgroundUsageRepository(), account_id)
             try:
                 result = await consume_reset_credit(
                     access_token,
@@ -2012,7 +2016,12 @@ async def v1_redeem_reset_credit(
             await get_rate_limit_reset_credits_store().invalidate(account_id)
             await bump_cache_invalidation_local(NAMESPACE_RESET_CREDITS)
             try:
-                await _refresh_usage_after_v1_reset_credit_redeem(account_id)
+                redemption = (
+                    ResetCreditRedemption(started_at=redeem_started_at, baseline_reset_at=baseline)
+                    if result.code == "reset" and result.windows_reset > 0
+                    else None
+                )
+                await _refresh_usage_after_v1_reset_credit_redeem(account_id, redemption)
             except Exception:
                 logger.warning(
                     "V1 reset credit consume succeeded but usage refresh failed account_id=%s",
@@ -2036,7 +2045,9 @@ async def _resolve_reset_credit_route(session: AsyncSession, account_id: str) ->
     )
 
 
-async def _refresh_usage_after_v1_reset_credit_redeem(account_id: str) -> None:
+async def _refresh_usage_after_v1_reset_credit_redeem(
+    account_id: str, redemption: ResetCreditRedemption | None
+) -> None:
     async with get_background_session() as session:
         account = await AccountsRepository(session).get_by_id(account_id)
         if account is None:
@@ -2050,7 +2061,7 @@ async def _refresh_usage_after_v1_reset_credit_redeem(account_id: str) -> None:
             AccountsRepository(session),
             AdditionalUsageRepository(session),
         )
-        refreshed = await usage_updater.force_refresh(account)
+        refreshed = await usage_updater.force_refresh(account, reset_credit_redemption=redemption)
     if refreshed:
         get_account_selection_cache().invalidate()
         return

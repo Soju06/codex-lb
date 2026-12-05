@@ -2987,7 +2987,7 @@ async def test_browser_callback_transport_failure_finalizes_error_page(monkeypat
     async def fake_callback_server_start(self) -> None:
         return None
 
-    async def fake_oauth_route():
+    async def fake_oauth_route(*, account_id=None):
         return None
 
     monkeypatch.setattr(oauth_module.OAuthCallbackServer, "start", fake_callback_server_start)
@@ -3050,7 +3050,7 @@ async def test_browser_callback_transport_failure_does_not_leak_secrets(monkeypa
     async def fake_callback_server_start(self) -> None:
         return None
 
-    async def fake_oauth_route():
+    async def fake_oauth_route(*, account_id=None):
         return None
 
     monkeypatch.setattr(oauth_module.OAuthCallbackServer, "start", fake_callback_server_start)
@@ -3104,7 +3104,7 @@ async def test_oauth_start_device_transport_failure_returns_dashboard_error(asyn
     auth server, not the generic 500 handler.
     """
 
-    async def fake_oauth_route():
+    async def fake_oauth_route(*, account_id=None):
         return None
 
     monkeypatch.setattr(oauth_module, "_oauth_route", fake_oauth_route)
@@ -3133,7 +3133,7 @@ async def test_device_poll_transport_failure_finalizes_error_status(async_client
 
     caplog.set_level(logging.WARNING)
 
-    async def fake_oauth_route():
+    async def fake_oauth_route(*, account_id=None):
         return None
 
     def respond(url: str) -> Any:

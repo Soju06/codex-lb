@@ -384,7 +384,6 @@ Finalization may issue several upstream polls within one downstream call. A refu
 
 The background spooler continues bounded passes while eligible events remain, giving each operation one batch per pass. For example, 320 events queued before the first pass at batch size 32 require ten writes, without nine extra flush-interval waits. This changes backlog scheduling; paced-event coalescing and terminal persistence retain their existing behavior. See the [backlog regression coverage](../../changes/archive/2026-09-10-drain-ready-http-bridge-spool/verification.md#regression-proof).
 
-
 ## Automatic Daybreak routing
 
 The per-key toggle defaults off and reuses account Trusted Cyber eligibility; it does not grant upstream entitlement. Legacy Blue models and the native Blue selector use the same constrained pool on WebSocket, HTTP Responses and compact. Required HTTP requests bypass external sources and the session bridge. Native-field delivery by custom Codex providers remains a separate client concern (#2580).

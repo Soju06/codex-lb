@@ -2404,7 +2404,7 @@ async def test_responses_disconnect_releases_probed_source(
 
     source = stream_source()
     service = SimpleNamespace(stream_responses=lambda *_args, **_kwargs: source)
-    request = SimpleNamespace(headers={}, client=None)
+    request = SimpleNamespace(headers={}, client=None, state=SimpleNamespace())
     monkeypatch.setattr(proxy_api_module, "_wait_for_first_stream_probe", wait_for_probe)
     monkeypatch.setattr(proxy_api_module, "_opportunistic_admission_denial", AsyncMock(return_value=None))
 

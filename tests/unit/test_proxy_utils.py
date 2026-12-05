@@ -26227,6 +26227,42 @@ async def test_connect_proxy_websocket_releases_stream_lease_when_failure_emit_r
 
 
 @pytest.mark.asyncio
+async def test_emit_websocket_connect_failure_tolerates_client_already_gone(monkeypatch):
+    # An upstream connect that fails slowly (DNS outage) can outlast the client;
+    # the failure must still be recorded and the emit must not raise.
+    from starlette.websockets import WebSocketDisconnect
+
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="ws_req_client_gone",
+        model="gpt-5.1",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+    )
+    write_failure = AsyncMock()
+    monkeypatch.setattr(service, "_release_websocket_request_state_reservation", AsyncMock())
+    monkeypatch.setattr(service, "_write_websocket_connect_failure", write_failure)
+    websocket = SimpleNamespace(send_text=AsyncMock(side_effect=WebSocketDisconnect(code=1006)))
+
+    await service._emit_websocket_connect_failure(
+        cast(WebSocket, websocket),
+        client_send_lock=anyio.Lock(),
+        account_id="acc_client_gone",
+        api_key=None,
+        request_state=request_state,
+        status_code=502,
+        payload=openai_error("upstream_unavailable", "connect failed"),
+        error_code="upstream_unavailable",
+        error_message="connect failed",
+    )
+
+    websocket.send_text.assert_awaited_once()
+    write_failure.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_connect_proxy_websocket_maps_handshake_budget_exhaustion_to_timeout_error(monkeypatch):
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))

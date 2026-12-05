@@ -2597,7 +2597,7 @@ class _StreamingRetryMixin:
                                     continue
                                 if recovery_decision == "exhausted":
                                     _facade()._raise_proxy_budget_exhausted()
-                                if _facade()._is_account_neutral_error_code(code):
+                                if tex.local_pre_dispatch_refusal or _facade()._is_account_neutral_error_code(code):
                                     raise
                                 if is_confirmed_pre_dispatch_transport_error(tex):
                                     # The transport proved the request never
@@ -2943,6 +2943,9 @@ class _StreamingRetryMixin:
                             )
                     return
                 except ProxyResponseError as exc:
+                    if exc.local_pre_dispatch_refusal:
+                        await _settle_stream_usage_before_pending_penalty(settlement)
+                        raise
                     if _must_abort_native_transport_failure(
                         exc,
                         downstream_visible=settlement.downstream_visible,
@@ -3235,6 +3238,9 @@ class _StreamingRetryMixin:
                                 if close_cancellation is not None:
                                     raise close_cancellation
                         except ProxyResponseError as retry_exc:
+                            if retry_exc.local_pre_dispatch_refusal:
+                                await _settle_stream_usage_before_pending_penalty(settlement)
+                                raise
                             if _must_abort_native_transport_failure(
                                 retry_exc,
                                 downstream_visible=settlement.downstream_visible,

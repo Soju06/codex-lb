@@ -41,11 +41,15 @@ async def require_current_trusted_cyber_grant(
                 eligible = account is not None and account.security_work_authorized
     except TimeoutError as exc:
         raise ProxyResponseError(
-            502, openai_error("upstream_request_timeout", "Proxy request budget exhausted")
+            502,
+            openai_error("upstream_request_timeout", "Proxy request budget exhausted"),
+            local_pre_dispatch_refusal=True,
         ) from exc
     except Exception as exc:
         raise ProxyResponseError(
-            503, openai_error(CAPABILITY_ROUTING_UNAVAILABLE_CODE, CAPABILITY_ROUTING_UNAVAILABLE_MESSAGE)
+            503,
+            openai_error(CAPABILITY_ROUTING_UNAVAILABLE_CODE, CAPABILITY_ROUTING_UNAVAILABLE_MESSAGE),
+            local_pre_dispatch_refusal=True,
         ) from exc
     if not eligible:
         raise ProxyResponseError(
@@ -54,6 +58,7 @@ async def require_current_trusted_cyber_grant(
                 "no_security_work_authorized_accounts",
                 "Selected account is unavailable for required Trusted Cyber work; request was not dispatched.",
             ),
+            local_pre_dispatch_refusal=True,
         )
 
 

@@ -471,23 +471,25 @@ async def test_http_daybreak_owned_capacity_retry_rechecks_current_grant(
 
 
 @pytest.mark.parametrize(
-    ("surface", "revoke_during"),
+    ("surface", "revoke_during", "with_limit"),
     [
-        ("stream", "admission"),
-        ("compact", "admission"),
-        ("terminal", "admission"),
-        ("compact", "retry"),
-        ("terminal", "retry"),
+        ("stream", "admission", False),
+        ("stream", "admission", True),
+        ("compact", "admission", True),
+        ("terminal", "admission", True),
+        ("compact", "retry", True),
+        ("terminal", "retry", True),
     ],
 )
 @pytest.mark.parametrize("grant_state", ["valid", "revoked", "unavailable", "timeout"])
 async def test_http_daybreak_dispatch_checks_grant_after_admission_and_backoff(
-    async_client, monkeypatch, surface, revoke_during, grant_state
+    async_client, monkeypatch, surface, revoke_during, with_limit, grant_state
 ):
     from app.modules.proxy._service import compact as compact_service
+    from app.modules.proxy.load_balancer import LoadBalancer
     from app.modules.proxy.work_admission import WorkAdmissionController
 
-    headers = await _setup(async_client, with_limit=True)
+    headers = await _setup(async_client, with_limit=with_limit)
     calls = _install_upstream(monkeypatch, unique_response_ids=True)
     seed = await async_client.post(ROUTES[0], json=_payload("native"), headers=headers)
     assert seed.status_code == 200, seed.text
@@ -495,6 +497,21 @@ async def test_http_daybreak_dispatch_checks_grant_after_admission_and_backoff(
     original_admission = WorkAdmissionController.acquire_response_create
     wire_attempts = []
     changed = False
+    health_writes = []
+    if revoke_during == "admission" and grant_state != "valid":
+
+        async def record_health_write(self, *args, **kwargs):
+            health_writes.append(True)
+
+        for method in (
+            "record_error",
+            "record_errors",
+            "record_error_backoff",
+            "mark_rate_limit",
+            "mark_quota_exceeded",
+            "mark_permanent_failure",
+        ):
+            monkeypatch.setattr(LoadBalancer, method, record_health_write)
 
     async def change_grant():
         nonlocal changed
@@ -545,7 +562,56 @@ async def test_http_daybreak_dispatch_checks_grant_after_admission_and_backoff(
         assert code in response.text, response.text
         assert len(calls) == 1
         assert len(wire_attempts) == (1 if revoke_during == "retry" else 0)
+        if revoke_during == "admission":
+            assert health_writes == [], "A local grant-check failure must not penalize the selected account"
     assert set(wire_attempts) <= {"blue-in"}, "Owned compact history must never move accounts"
     async with SessionLocal() as session:
         reservations = (await session.scalars(select(ApiKeyUsageReservation))).all()
-        assert reservations and all(row.status != "reserved" for row in reservations)
+        assert all(row.status != "reserved" for row in reservations)
+        if with_limit:
+            assert reservations
+
+
+@pytest.mark.parametrize("remaining_after_grant", [2.0, 0.0])
+@pytest.mark.parametrize("native_client", [False, True])
+async def test_http_daybreak_upstream_timeout_counts_grant_read_time(
+    async_client, monkeypatch, remaining_after_grant, native_client
+):
+    from app.core.clients import proxy as upstream_client
+
+    headers = await _setup(async_client)
+    if native_client:
+        headers["User-Agent"] = "codex_cli_rs/0.138.0"
+    calls = _install_upstream(monkeypatch)
+    original_stream = proxy_service.core_stream_responses
+    original_read = AccountsRepository.get_by_id_fresh
+    grant_read = False
+    timeouts = []
+
+    async def read_grant(self, account_id):
+        nonlocal grant_read
+        account = await original_read(self, account_id)
+        grant_read = True
+        return account
+
+    def remaining(self, deadline):
+        return remaining_after_grant if grant_read else 10.0
+
+    async def stream_with_budget(*args, **kwargs):
+        timeouts.append(
+            [upstream_client._effective_stream_timeout(60.0, kind) for kind in ("connect", "idle", "total")]
+        )
+        async for block in original_stream(*args, **kwargs):
+            yield block
+
+    monkeypatch.setattr(AccountsRepository, "get_by_id_fresh", read_grant)
+    monkeypatch.setattr(proxy_service.ProxyService, "_remaining_budget_seconds", remaining)
+    monkeypatch.setattr(proxy_service, "core_stream_responses", stream_with_budget)
+    response = await async_client.post(ROUTES[0], json=_payload("native"), headers=headers)
+    assert grant_read
+    if remaining_after_grant == 0:
+        assert "upstream_request_timeout" in response.text, response.text
+        assert calls == [] and timeouts == []
+    else:
+        assert response.status_code == 200, response.text
+        assert timeouts == [[remaining_after_grant] * 3]

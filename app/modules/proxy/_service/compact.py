@@ -1743,6 +1743,14 @@ class _CompactMixin:
                     except ProxyResponseError as exc:
                         if exc.failure_phase == "usage_settlement":
                             raise
+                        if exc.local_pre_dispatch_refusal:
+                            await settle_compact_usage(
+                                api_key=api_key,
+                                api_key_reservation=api_key_reservation,
+                                response=None,
+                                request_service_tier=request_service_tier,
+                            )
+                            raise
                         compact_continuity_error = _compact_previous_response_not_found_error(exc)
                         if compact_continuity_error is not None:
                             await settle_compact_usage(

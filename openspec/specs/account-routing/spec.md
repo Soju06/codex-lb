@@ -1248,6 +1248,7 @@ Automatic Daybreak routing MUST pass the existing security-work-authorized requi
 - **WHEN** a mandatory DBB streaming or compact attempt waits for admission or retries the same account
 - **THEN** the proxy MUST re-read that account's Trusted Cyber grant after the wait and before upstream dispatch, within the remaining request budget
 - **AND** a revoked, missing or unreadable grant MUST stop dispatch without moving account-owned history or leaving reservations and leases held
+- **AND** local grant refusals MUST NOT update account health, and the upstream timeout MUST exclude time already spent validating the grant
 
 ### Requirement: DBB affinity does not rewrite ordinary process locality
 Required routing MUST use conversation affinity without reading or seeding the ordinary process preference. It MUST preserve ordinary selection, key scope, ownership, retry and settlement rules, and MUST NOT enable disabled affinity controls.

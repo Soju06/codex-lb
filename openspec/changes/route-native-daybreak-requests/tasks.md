@@ -31,9 +31,10 @@ Deployment and fork-PR publication are tracked separately in the operator workfl
 - [x] Avoid continuity waits across different identified WebSocket conversations and prove required-socket reuse.
 - [x] Correct the identity-less continuity contract to include existing session/turn-state cache restoration within the API-key scope.
 - [x] Revalidate constrained selection after deferred response-create capacity recovery.
-- [x] Re-run affected local checks: 270 affected tests, lint/format/typing, architecture/cancellation/timing/settings/migration checks, main-spec validation, strict change validation and strict documentation build passed.
+- [x] Re-run affected local checks: 278 affected tests, lint/format/typing, architecture/cancellation/timing/settings/migration checks, main-spec validation, strict change validation and strict documentation build passed.
 
 Current-head cloud CI and review remain operator-workflow merge gates, tracked separately from these implementation tasks.
 
 - [x] Recheck the current grant at the shared mandatory HTTP dispatch boundary, including retained-account and post-refresh retries, bounded reads, unavailable grants and reservation settlement.
 - [x] Move the shared grant check after admission in streaming and compact; regress direct compact and terminal compaction admission/backoff races.
+- [x] Keep local grant refusals out of account health and refresh the upstream timeout after grant validation.

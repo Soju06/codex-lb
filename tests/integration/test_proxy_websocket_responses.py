@@ -12375,6 +12375,12 @@ def test_backend_responses_websocket_trusted_capability_routes_before_first_acco
             assigned_account_ids=["acct_ws_capability_revoked", "acct_ws_capability_cyber"],
         )
     _stub_capability_websocket_policy(monkeypatch, api_key, "Bearer capability-upfront")
+    if capability_carrier == "enforced_legacy_model":
+
+        async def keep_capable_socket(self, account, **_kwargs):
+            return account, None, None
+
+        monkeypatch.setattr(proxy_module.ProxyService, "_revalidate_open_websocket_account", keep_capable_socket)
     if refreshed_scope:
         current_key = dataclasses.replace(
             api_key, automatic_daybreak_routing=True, assigned_account_ids=["acct_ws_capability_cyber"]
@@ -12483,11 +12489,10 @@ def test_backend_responses_websocket_trusted_capability_routes_before_first_acco
     assert created["response"]["id"] == "resp_ws_capability_upfront"
     assert completed["type"] == "response.completed"
     required = capability_carrier not in {"native_standard", "native_disabled", "enforced_legacy_disabled", "ordinary"}
-    expected_requests = 2 if capability_carrier == "enforced_legacy_model" else 1
     expected_account_kind = "cyber" if required else "ordinary"
-    assert selection_requirements == [required] * expected_requests
-    assert opened_account_ids == [f"acct_ws_capability_{expected_account_kind}"] * expected_requests
-    assert forwarded_capability_headers == [False] * expected_requests
+    assert selection_requirements == [required]
+    assert opened_account_ids == [f"acct_ws_capability_{expected_account_kind}"]
+    assert forwarded_capability_headers == [False]
     forwarded_payload = json.loads(cyber_upstream.sent_text[0])
     assert REQUIRED_CAPABILITY_HEADER not in {key.lower() for key in forwarded_payload.get("client_metadata", {})}
     if capability_carrier in {"native_program", "native_disabled"}:
@@ -12792,7 +12797,7 @@ def test_backend_responses_websocket_capability_response_lineage_write_failure_f
         assert current_api_key == api_key
         return None
 
-    async def fail_response_lineage_write(self, intent, *, api_key_id, aliases):
+    async def fail_response_lineage_write(self, intent, *, api_key_id, aliases, previous_response_id=None):
         if any(alias.kind == "previous_response" for alias in aliases):
             raise _capability_lineage_unavailable_error()
         return await original_route(
@@ -12800,6 +12805,7 @@ def test_backend_responses_websocket_capability_response_lineage_write_failure_f
             intent,
             api_key_id=api_key_id,
             aliases=aliases,
+            previous_response_id=previous_response_id,
         )
 
     async def fake_select_websocket_connect_account(
@@ -13869,6 +13875,8 @@ def test_backend_responses_websocket_capability_pending_conflict_keeps_active_so
 ):
     api_key = _capability_test_api_key("key_ws_capability_pending_conflict")
     _stub_capability_websocket_policy(monkeypatch, api_key, "Bearer capability-pending-conflict")
+    continuity_wait = AsyncMock(side_effect=AssertionError("different conversations must not wait for continuity"))
+    monkeypatch.setattr(websocket_mixin_module, "_wait_for_websocket_continuity_gap", continuity_wait)
     active_upstream = _SequencedUpstreamWebSocket(
         [],
         deferred_message_batches=[
@@ -13929,6 +13937,10 @@ def test_backend_responses_websocket_capability_pending_conflict_keeps_active_so
             active_websocket.send_text(json.dumps(initial_request))
             pending_created = json.loads(active_websocket.receive_text())
             conflicting_request = _websocket_response_create("must not cross accounts")
+            conflicting_request["input"] = [
+                {"role": "user", "content": "fresh conversation"}
+                for _ in range(proxy_module._WEBSOCKET_FULL_REPLAY_WAIT_MIN_ITEMS)
+            ]
             conflicting_request["client_metadata"] = {"x-codex-window-id": "different-conversation:2"}
             if not required_first:
                 conflicting_request["client_metadata"][REQUIRED_CAPABILITY_HEADER] = "trusted_cyber"
@@ -13939,6 +13951,7 @@ def test_backend_responses_websocket_capability_pending_conflict_keeps_active_so
             assert active_upstream.closed is False
             assert len(active_upstream.sent_text) == 1
             assert selection_requirements == [required_first]
+            continuity_wait.assert_not_awaited()
 
     assert pending_created["response"]["id"] == "resp_ws_capability_pending"
     account_kind = "cyber" if required_first else "ordinary"

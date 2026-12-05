@@ -1956,7 +1956,7 @@ async def _websocket_full_replay_should_wait_for_continuity(
     ):
         return False
     async with pending_lock:
-        return bool(pending_requests)
+        return any(pending.conversation_alias == request_state.conversation_alias for pending in pending_requests)
 
 
 def _is_account_neutral_error_code(code: str | None) -> bool:

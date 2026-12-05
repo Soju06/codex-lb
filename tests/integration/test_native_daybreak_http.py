@@ -185,16 +185,28 @@ async def test_http_daybreak_non_streaming_collection(async_client, monkeypatch,
     assert [account for account, _ in calls] == ["blue-in"]
 
 
-async def test_http_daybreak_terminal_compaction_preserves_native_selection(async_client, monkeypatch):
+@pytest.mark.parametrize("metadata_identity", [False, True])
+async def test_http_daybreak_terminal_compaction_preserves_native_selection(
+    async_client, monkeypatch, metadata_identity
+):
     headers = await _setup(async_client)
-    calls = _install_upstream(monkeypatch)
+    calls = _install_upstream(monkeypatch, forbid_sources=False, unique_response_ids=True)
     payload = _payload("native")
+    if metadata_identity:
+        headers["session_id"] = "shared-terminal-compaction-process"
+        payload["client_metadata"] = {"x-codex-window-id": "compact-child"}
     payload["input"] = [{"role": "user", "content": "summarize"}, {"type": "compaction_trigger"}]
     response = await async_client.post(ROUTES[0], json=payload, headers=headers)
     assert response.status_code == 200, response.text
     assert "compaction" in response.text
     assert [account for account, _ in calls] == ["blue-in"]
     assert calls[0][1]["access_programs"] == payload["access_programs"]
+    assert "client_metadata" not in calls[0][1]
+    if metadata_identity:
+        ordinary = {**_payload("ordinary"), "client_metadata": {"x-codex-window-id": "ordinary-sibling"}}
+        response = await async_client.post(ROUTES[0], json=ordinary, headers=headers)
+        assert response.status_code == 200, response.text
+        assert [account for account, _ in calls] == ["blue-in", "ordinary"]
 
 
 @pytest.mark.parametrize("path", [ROUTES[0], ROUTES[3]])
@@ -378,6 +390,12 @@ async def test_http_mid_conversation_daybreak_switch_preserves_account_ownership
     if with_owner_anchor:
         assert response.status_code >= 400 or "response.failed" in response.text, response.text
         assert [account for account, _ in calls] == ["ordinary"]
+        sibling = {**ordinary, "previous_response_id": "resp_native_http_1"}
+        response = await async_client.post(
+            ROUTES[0], json=sibling, headers={**headers, "x-codex-window-id": "ordinary-sibling"}
+        )
+        assert response.status_code == 200 and "response.failed" not in response.text, response.text
+        assert [account for account, _ in calls] == ["ordinary", "ordinary"]
     else:
         assert response.status_code == 200, response.text
         response = await async_client.post(ROUTES[0], json=ordinary, headers=headers)

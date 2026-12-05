@@ -211,6 +211,32 @@ async def test_capability_router_restores_inherited_requirement_and_fails_closed
     assert _error_code(exc_info.value) == CAPABILITY_LINEAGE_UNAVAILABLE_CODE
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("identified", [False, True])
+async def test_capability_router_reads_parent_without_marking_it_required(explicit, identified):
+    repository = SimpleNamespace(is_required=AsyncMock(return_value=True), require=AsyncMock(return_value=("hash",)))
+    router = CapabilityRouter(_repo_factory(repository))
+    conversation = (CapabilityLineageAlias(kind="codex_window", value="child"),) if identified else ()
+    parent = CapabilityLineageAlias(kind="previous_response", value="parent")
+    route = await router.route(
+        RoutingIntent.requiring(RoutingCapability.TRUSTED_CYBER) if explicit else RoutingIntent.empty(),
+        api_key_id="api-key-a",
+        aliases=conversation,
+        previous_response_id="parent",
+    )
+    assert route.require_security_work_authorized
+    assert set(route.aliases) == {*conversation, parent}
+    if not explicit:
+        assert parent in repository.is_required.await_args.kwargs["aliases"]
+    if identified:
+        repository.require.assert_awaited_once_with(
+            capability="trusted_cyber", api_key_scope="api-key-a", aliases=conversation
+        )
+    else:
+        repository.require.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "payload,required",
     [
@@ -292,11 +318,12 @@ def test_enforced_model_does_not_create_control_frame_intent() -> None:
     )
 
 
-def test_websocket_inferred_prefix_anchor_stays_with_its_conversation():
+@pytest.mark.parametrize("identified", [False, True])
+def test_websocket_inferred_prefix_anchor_stays_with_its_conversation(identified):
     from app.core.openai.requests import ResponsesRequest
     from app.modules.proxy import service as proxy_service
 
-    conversation = CapabilityLineageAlias(kind="codex_window", value="task:2")
+    conversation = CapabilityLineageAlias(kind="codex_window", value="task:2") if identified else None
     prefix = [{"role": "user", "content": "shared prefix"}]
     completed = proxy_service._WebSocketRequestState(
         request_id="completed",
@@ -324,6 +351,17 @@ def test_websocket_inferred_prefix_anchor_stays_with_its_conversation():
             responses_payload=payload,
             codex_session_affinity=True,
             conversation_alias=CapabilityLineageAlias(kind="codex_window", value="task:1"),
+        )
+        is None
+    )
+    # Identity-less legacy continuity belongs to this downstream socket, not
+    # another socket that happens to carry the same input prefix.
+    assert (
+        proxy_service._websocket_continuity_anchor_for_payload(
+            proxy_service._WebSocketContinuityState(),
+            responses_payload=payload,
+            codex_session_affinity=True,
+            conversation_alias=conversation,
         )
         is None
     )

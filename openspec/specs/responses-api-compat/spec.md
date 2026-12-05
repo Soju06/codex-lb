@@ -5973,7 +5973,7 @@ current capability grant through the canonical selector.
 - **THEN** the frame receives a typed capability-routing-unavailable error
 - **AND** its reservation is settled without forwarding the frame upstream
 
-Required-to-ordinary transitions MUST obey the same idle-retirement and pending-work rules. Both directions MUST preserve explicit ownership and opaque replay constraints. Inferred response anchors MUST match the incoming conversation; matching input alone MUST NOT establish continuity.
+Required-to-ordinary transitions MUST obey the same idle-retirement and pending-work rules. Both directions MUST preserve explicit ownership and opaque replay constraints. Inferred response anchors MUST match the incoming conversation. When a window or thread identity is present, matching input alone MUST NOT establish continuity across different identities. Without either identity, legacy inferred continuity MUST remain scoped to the same downstream WebSocket and MUST NOT transfer between downstream sockets.
 
 #### Scenario: A separate ordinary conversation follows DBB work
 - **WHEN** a separate ordinary frame follows a DBB frame, even with a matching list input prefix
@@ -11094,3 +11094,13 @@ Enabled keys MUST recognize legacy/enforced `gpt-daybreak-blue-latest` and nativ
 - **WHEN** a request contains a supported selector and otherwise account-neutral data
 - **THEN** it can retry another eligible account
 - **AND** account-owned continuation data still prevents cross-account replay
+
+#### Scenario: Terminal compaction preserves conversation identity
+- **WHEN** a Responses request identifies its conversation only in `client_metadata` and ends with `compaction_trigger`
+- **THEN** the local compact request MUST preserve that metadata for affinity classification
+- **AND** a shared process preference MUST NOT be seeded by the DBB child
+
+#### Scenario: A DBB child does not restrict its ordinary parent
+- **WHEN** a DBB child cites an ordinary response as `previous_response_id`
+- **THEN** the parent ID MUST be used only to look up an existing restriction
+- **AND** the child MUST NOT mark that parent as restricted or restrict its ordinary sibling continuations

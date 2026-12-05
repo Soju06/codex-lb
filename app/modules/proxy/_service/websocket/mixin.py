@@ -3410,9 +3410,9 @@ class _WebSocketMixin:
                 headers,
                 session_id=_sticky_key_from_session_header(headers),
                 turn_state=_sticky_key_from_turn_state_header(headers) or synthesized_turn_state,
-                previous_response_ids=(responses_payload.previous_response_id,),
                 client_metadata=client_metadata,
             ),
+            previous_response_id=responses_payload.previous_response_id,
         )
         source_route_excluded = source_route_excluded or capability_route.require_security_work_authorized
         reservation = await proxy._reserve_websocket_api_key_usage(

@@ -62,13 +62,19 @@ class CapabilityRouter:
         *,
         api_key_id: str | None,
         aliases: Collection[CapabilityLineageAlias],
+        previous_response_id: str | None = None,
     ) -> CapabilityRoute:
         normalized_aliases = normalize_capability_lineage_aliases(aliases)
+        # An incoming parent can supply a restriction, but a child must never
+        # write a new restriction onto that parent or its sibling branches.
+        lookup_aliases = normalize_capability_lineage_aliases(
+            (*normalized_aliases, *capability_lineage_aliases({}, previous_response_ids=(previous_response_id,)))
+        )
         explicitly_required = intent.requires_trusted_cyber
-        if api_key_id is None or not normalized_aliases:
+        if api_key_id is None or not lookup_aliases:
             return CapabilityRoute(
                 require_security_work_authorized=explicitly_required,
-                aliases=normalized_aliases,
+                aliases=lookup_aliases,
             )
 
         try:
@@ -81,10 +87,10 @@ class CapabilityRouter:
                     inherited_requirement = await repository.is_required(
                         capability=RoutingCapability.TRUSTED_CYBER.value,
                         api_key_scope=api_key_id,
-                        aliases=normalized_aliases,
+                        aliases=lookup_aliases,
                     )
                 required = explicitly_required or inherited_requirement
-                if required:
+                if required and normalized_aliases:
                     marker_hashes = await repository.require(
                         capability=RoutingCapability.TRUSTED_CYBER.value,
                         api_key_scope=api_key_id,
@@ -97,7 +103,7 @@ class CapabilityRouter:
 
         return CapabilityRoute(
             require_security_work_authorized=required,
-            aliases=normalized_aliases,
+            aliases=lookup_aliases,
         )
 
 

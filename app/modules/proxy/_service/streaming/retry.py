@@ -1579,6 +1579,14 @@ class _StreamingRetryMixin:
                                 )
                                 yield format_sse_event(event)
                                 return
+                            if require_security_work_authorized:
+                                # Capacity recovery does not renew eligibility.
+                                # Releasing the retained lease forces canonical
+                                # constrained selection to observe revoked grants.
+                                await _release_tracked_stream_lease(deferred_capacity_lease)
+                                deferred_capacity_account = None
+                                deferred_capacity_lease = None
+                                continue
                             account = capacity_account
                             current_account_lease = deferred_capacity_lease
                             deferred_capacity_account = None

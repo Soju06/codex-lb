@@ -24,3 +24,13 @@ Deployment and fork-PR publication are tracked separately in the operator workfl
 - [x] Regress and fix new WebSocket connections using the handshake key's stale account scope.
 - [x] Avoid serializing typed payloads for native routing when the key is absent or opted out.
 - [x] Validate focused tests and document the contributor-attribution and compact-alias scope dispositions.
+
+## Rebased review follow-up
+- [x] Preserve metadata-only conversation identity during terminal HTTP compaction.
+- [x] Keep inbound parent response IDs as lookup-only restriction evidence.
+- [x] Avoid continuity waits across different identified WebSocket conversations and prove required-socket reuse.
+- [x] Resolve the identity-less WebSocket continuity contract without silently changing legacy clients: retain downstream-socket scope and document it explicitly.
+- [x] Revalidate constrained selection after deferred response-create capacity recovery.
+- [x] Re-run affected local checks: 242 affected tests, lint/format/typing, architecture/cancellation/timing/settings/migration checks, main-spec validation, strict change validation and strict documentation build passed.
+
+Current-head cloud CI and review remain operator-workflow merge gates, tracked separately from these implementation tasks.

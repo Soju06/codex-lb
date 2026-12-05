@@ -15976,6 +15976,93 @@ async def test_stream_with_retry_prefers_other_account_before_response_create_ca
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("revoked", [False, True])
+async def test_required_stream_reselects_deferred_capacity_account(monkeypatch, revoked):
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account = _make_account("acc_deferred_required")
+    account.security_work_authorized = True
+    lease = AccountLease(lease_id="deferred-required", account_id=account.id, kind="stream", acquired_at=0.0)
+    release_lease = AsyncMock()
+    selections = []
+    attempts = []
+    waited = False
+
+    async def select_account(_deadline, **kwargs):
+        selections.append(kwargs)
+        assert kwargs["require_security_work_authorized"] is True
+        if len(selections) == 1:
+            return AccountSelection(account=account, error_message=None, lease=lease)
+        if account.id in kwargs["exclude_account_ids"]:
+            return AccountSelection(
+                account=None, error_message="No eligible account", error_code="no_security_work_authorized_accounts"
+            )
+        assert waited
+        release_lease.assert_awaited_once_with(lease)
+        return AccountSelection(
+            account=None if revoked else account,
+            error_message="No eligible account" if revoked else None,
+            error_code="no_security_work_authorized_accounts" if revoked else None,
+        )
+
+    async def wait_for_capacity(**_kwargs):
+        nonlocal waited
+        waited = True
+        if revoked:
+            account.security_work_authorized = False
+        if False:
+            yield ""
+
+    async def stream_once(selected, *_args, **_kwargs):
+        attempts.append(selected.id)
+        if len(attempts) == 1:
+            raise proxy_module.ProxyResponseError(
+                429,
+                proxy_module.openai_error(
+                    "account_response_create_cap", "Account response-create concurrency limit reached"
+                ),
+            )
+        yield 'data: {"type":"response.completed","response":{"id":"resp_deferred_required"}}\n\n'
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(
+        service, "_ensure_fresh_with_budget", AsyncMock(side_effect=lambda selected, **_kwargs: selected)
+    )
+    monkeypatch.setattr(service, "_stream_once", stream_once)
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", release_lease)
+    monkeypatch.setattr(streaming_retry_module, "_iter_account_capacity_recovery_wait", wait_for_capacity)
+    monkeypatch.setattr(
+        streaming_retry_module,
+        "_account_selection_recovery_sleep_seconds",
+        lambda selection: 0.001 if selection.error_code == "account_response_create_cap" else None,
+    )
+    payload = ResponsesRequest(model="gpt-5.1", instructions="", input="fresh")
+    chunks = [
+        chunk
+        async for chunk in service._stream_with_retry(
+            payload,
+            {},
+            codex_session_affinity=False,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            request_transport="http",
+            upstream_stream_transport_override="http",
+            require_trusted_cyber=True,
+        )
+    ]
+    terminal = json.loads(chunks[-1].split("data: ", 1)[1])
+    assert len(selections) == 3
+    assert attempts == [account.id] * (1 if revoked else 2)
+    assert terminal["type"] == ("response.failed" if revoked else "response.completed")
+    release_lease.assert_awaited_once_with(lease)
+
+
+@pytest.mark.asyncio
 async def test_stream_with_retry_budget_exhaustion_emits_one_terminal_event(monkeypatch):
     settings = _make_proxy_settings()
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))

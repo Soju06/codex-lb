@@ -6386,6 +6386,7 @@ async def _stream_responses(
                         "service_tier",
                         "prompt_cache_key",
                         "access_programs",
+                        "client_metadata",
                     },
                     exclude_none=True,
                 )
@@ -8613,11 +8614,9 @@ async def _required_capability_http_transport_denial(
                         request.headers,
                         session_id=proxy_affinity_module._sticky_key_from_session_header(request.headers),
                         turn_state=proxy_affinity_module._sticky_key_from_turn_state_header(request.headers),
-                        previous_response_ids=(
-                            previous_response_id if isinstance(previous_response_id, str) else None,
-                        ),
                         client_metadata=native_payload.get("client_metadata"),
                     ),
+                    previous_response_id=previous_response_id if isinstance(previous_response_id, str) else None,
                 )
                 return None
     except ProxyResponseError as exc:

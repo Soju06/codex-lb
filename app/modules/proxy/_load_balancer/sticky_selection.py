@@ -2339,7 +2339,9 @@ def _select_account_preferring_budget_safe(
                 allow_usage_exhaustion_error=allow_usage_exhaustion_error,
                 usage_exhaustion_states=usage_exhaustion_states,
             )
-            if fallback.account is not None:
+            if fallback.account is None:
+                _log_usage_drain_outcome("no_fallback", None, usage_draining_burn_first, healthy_fallbacks)
+            else:
                 selection_state_by_id = {
                     state.account_id: state for state in (*usage_draining_burn_first, *healthy_fallbacks)
                 }
@@ -2366,10 +2368,18 @@ def _select_account_preferring_budget_safe(
                     usage_exhaustion_states=usage_exhaustion_states,
                     selection_seed=selection_seed,
                 )
-                if burn_first.account is not None:
-                    selected_state = selection_state_by_id.get(burn_first.account.account_id)
-                    if selected_state is not None:
-                        return SelectionResult(selected_state, burn_first.error_message)
+                selected_state = (
+                    selection_state_by_id.get(burn_first.account.account_id) if burn_first.account is not None else None
+                )
+                if selected_state is None:
+                    outcome = "no_selection"
+                elif any(state.account_id == selected_state.account_id for state in usage_draining_burn_first):
+                    outcome = "selected_burn_first"
+                else:
+                    outcome = "selected_healthy"
+                _log_usage_drain_outcome(outcome, selected_state, usage_draining_burn_first, healthy_fallbacks)
+                if selected_state is not None:
+                    return SelectionResult(selected_state, burn_first.error_message)
     state_budget_threshold = (
         (
             lambda state: _state_above_sticky_budget_threshold(
@@ -2484,6 +2494,30 @@ def _select_account_preferring_budget_safe(
         allow_usage_exhaustion_error=allow_usage_exhaustion_error,
         usage_exhaustion_states=usage_exhaustion_states,
         selection_seed=selection_seed,
+    )
+
+
+def _log_usage_drain_outcome(
+    outcome: str,
+    selected: AccountState | None,
+    candidates: list[AccountState],
+    healthy_fallbacks: list[AccountState],
+) -> None:
+    reported = selected if selected is not None else candidates[0]
+    primary = reported.persisted_used_percent if reported.persisted_used_percent is not None else reported.used_percent
+    secondary = (
+        reported.persisted_secondary_used_percent
+        if reported.persisted_secondary_used_percent is not None
+        else reported.secondary_used_percent
+    )
+    logger.info(
+        "Usage-draining burn_first outcome=%s selected=%s candidates=%s fallbacks=%d primary=%s secondary=%s",
+        outcome,
+        selected.account_id if selected is not None else "-",
+        ",".join(state.account_id for state in candidates),
+        len(healthy_fallbacks),
+        f"{primary:.1f}" if primary is not None else "-",
+        f"{secondary:.1f}" if secondary is not None else "-",
     )
 
 

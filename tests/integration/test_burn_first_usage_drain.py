@@ -42,6 +42,12 @@ from app.modules.usage.repository import AdditionalUsageRepository, UsageReposit
 pytestmark = pytest.mark.integration
 
 _WINNER_LOG_PREFIX = "Relative availability winner"
+_DRAIN_LOG_PREFIX = "Usage-draining burn_first outcome="
+_LOGGER_NAME = "app.modules.proxy.load_balancer"
+
+
+def _drain_log_lines(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith(_DRAIN_LOG_PREFIX)]
 
 
 @asynccontextmanager
@@ -775,3 +781,43 @@ async def _proxy_selected_raw_account(async_client, monkeypatch) -> str:
 @pytest.mark.asyncio
 async def test_proxy_route_spends_usage_draining_burn_first_account(async_client, monkeypatch):
     assert await _proxy_selected_raw_account(async_client, monkeypatch) == "raw_bf_drain"
+
+
+@pytest.mark.asyncio
+async def test_selected_burn_first_outcome_is_logged(db_setup, caplog):
+    await _seed(("acc_bf", "burn_first", 10.0, 92.0), ("acc_normal", "normal", 5.0, 5.0))
+    balancer = LoadBalancer(_repo_factory)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+        selection = await balancer.select_account()
+
+    assert selection.account is not None and selection.account.id == "acc_bf"
+    assert _drain_log_lines(caplog) == [
+        "Usage-draining burn_first outcome=selected_burn_first selected=acc_bf candidates=acc_bf "
+        "fallbacks=1 primary=10.0 secondary=92.0"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_no_fallback_outcome_is_logged(db_setup, caplog):
+    await _seed(("acc_bf", "burn_first", 10.0, 92.0))
+    balancer = LoadBalancer(_repo_factory)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+        await balancer.select_account()
+
+    assert _drain_log_lines(caplog) == [
+        "Usage-draining burn_first outcome=no_fallback selected=- candidates=acc_bf "
+        "fallbacks=0 primary=10.0 secondary=92.0"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_no_usage_draining_burn_first_logs_no_outcome(db_setup, caplog):
+    await _seed(("acc_bf", "burn_first", 10.0, 10.0), ("acc_normal", "normal", 5.0, 5.0))
+    balancer = LoadBalancer(_repo_factory)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+        await balancer.select_account()
+
+    assert _drain_log_lines(caplog) == []

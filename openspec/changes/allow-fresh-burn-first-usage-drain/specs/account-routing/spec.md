@@ -78,3 +78,10 @@ For an owner-free request, meaning an unbound request or a soft-sticky key with 
 - **AND** the account holds an active lease or in-flight stream whose runtime pressure would lift its effective usage to 100% or more
 - **WHEN** an owner-free request selects an account with a selectable healthy fallback
 - **THEN** the usage-drain exception classifies the account by persisted usage and still admits it
+
+#### Scenario: Usage-drain outcome is logged once per evaluation
+
+- **GIVEN** at least one usage-draining `burn_first` candidate is evaluated for an owner-free request
+- **WHEN** the selection completes
+- **THEN** the service logs exactly one INFO record with the prefix `Usage-draining burn_first outcome=` naming the outcome (`no_fallback`, `selected_burn_first`, `selected_healthy`, or `no_selection`), the selected account (or `-`), the candidate account ids, the healthy fallback count, and the persisted primary and secondary usage percentages
+- **AND** no such record is logged when no usage-draining `burn_first` candidate exists

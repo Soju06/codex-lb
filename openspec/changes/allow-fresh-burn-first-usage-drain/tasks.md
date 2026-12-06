@@ -18,6 +18,7 @@
 - [x] 2.2 Default-off `allow_usage_draining_burn_first` on `_select_account_preferring_budget_safe`, evaluated after recovery-probe admission and before best-health-tier narrowing; fallback probe gated on a qualifying candidate.
 - [x] 2.3 Enable it from `run_unbound_selection_path` (no required account, no unresolved ownership) and from `_select_with_stickiness` (no existing mapping, no unresolved ownership).
 - [x] 2.4 Single authoritative selection; return the original state for the winner.
+- [x] 2.5 Log one INFO `Usage-draining burn_first outcome=...` record per evaluation with a usage-draining candidate (none otherwise), so the exception is verifiable on live traffic.
 
 ## 3. Verification
 

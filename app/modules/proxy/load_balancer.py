@@ -885,7 +885,6 @@ class LoadBalancer:
                     relative_availability_power=relative_availability_power,
                     relative_availability_top_k=relative_availability_top_k,
                     required_account_id=required_account_id,
-                    # Unresolved owner-bearing continuity is not fresh routing.
                     require_unambiguous_account=require_unambiguous_account,
                     budget_threshold_pct=budget_threshold_pct,
                     secondary_budget_threshold_pct=secondary_budget_threshold_pct,

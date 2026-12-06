@@ -36,7 +36,7 @@ Alternative: change `evaluate_health_tier` for `burn_first` accounts. Rejected: 
 
 ### Placement
 
-Evaluate the exception after recovery-probe admission (so probing accounts are not starved) and before best-health-tier narrowing. Skip it for `sequential_drain`, `reset_drain`, and `single_account`, which bypass health-tier pool ordering by design.
+Evaluate the exception after recovery-probe admission (so probing accounts are not starved) and before best-health-tier narrowing. Classify the candidates before the recovery-probe pass, because that pass clears an account's error count once its error backoff (30 s at three errors) expires, while the health tier counts those errors as drain evidence for 60 s. Skip it for `sequential_drain`, `reset_drain`, and `single_account`, which bypass health-tier pool ordering by design.
 
 ### Usage-only classification reuses `evaluate_health_tier`
 

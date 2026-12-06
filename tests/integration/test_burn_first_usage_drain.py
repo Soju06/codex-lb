@@ -4,7 +4,7 @@ import json
 import logging
 import random
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import timezone
 
@@ -51,7 +51,7 @@ def _drain_log_lines(caplog) -> list[str]:
 
 
 @asynccontextmanager
-async def _repo_factory() -> AsyncIterator[ProxyRepositories]:
+async def _repo_factory() -> AsyncGenerator[ProxyRepositories]:
     async with SessionLocal() as session:
         yield ProxyRepositories(
             accounts=AccountsRepository(session),

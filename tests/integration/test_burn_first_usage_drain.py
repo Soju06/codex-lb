@@ -663,6 +663,35 @@ def test_usage_drain_classification_uses_the_callers_clock(error_age_seconds, qu
     assert result.account.account_id == ("acc_bf" if qualifies else "acc_normal")
 
 
+def test_usage_drain_classification_survives_the_recovery_prepass_clearing_expired_errors():
+    # Three errors aged 45 s are past the 30 s error backoff, so the recovery
+    # prepass resets the counters, but they are still inside the 60 s drain
+    # window and make the account error-draining rather than usage-only.
+    now = time.time()
+    error_draining = AccountState(
+        "acc_bf",
+        AccountStatus.ACTIVE,
+        used_percent=10.0,
+        secondary_used_percent=92.0,
+        health_tier=HEALTH_TIER_DRAINING,
+        error_count=3,
+        last_error_at=now - 45.0,
+        routing_policy="burn_first",
+    )
+
+    result = sticky_selection_module._select_account_preferring_budget_safe(
+        [error_draining, _healthy_normal_state()],
+        prefer_earlier_reset=False,
+        routing_strategy="capacity_weighted",
+        budget_threshold_pct=95.0,
+        allow_usage_draining_burn_first=True,
+        now=now,
+    )
+
+    assert result.account is not None
+    assert result.account.account_id == "acc_normal"
+
+
 def test_usage_drain_exception_is_skipped_without_a_clock_reading():
     result = sticky_selection_module._select_account_preferring_budget_safe(
         [_usage_draining_burn_first_state(), _healthy_normal_state()],

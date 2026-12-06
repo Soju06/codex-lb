@@ -2288,6 +2288,19 @@ def _select_account_preferring_budget_safe(
     now: float | None = None,
 ) -> SelectionResult:
     state_list = list(states)
+    # Classify before the recovery prepass: select_account resets error_count and
+    # last_error_at on the shared states once the error backoff expires, which
+    # would erase the error evidence evaluate_health_tier still counts as drain.
+    # ``now`` is the caller's clock reading; the exception is skipped without it.
+    usage_draining_burn_first: list[AccountState] = []
+    if (
+        allow_usage_draining_burn_first
+        and now is not None
+        and routing_strategy not in ("sequential_drain", "reset_drain", "single_account")
+    ):
+        usage_draining_burn_first = [
+            state for state in state_list if _is_usage_only_draining_burn_first(state, now=now)
+        ]
     if selection_seed is None and routing_strategy not in ("sequential_drain", "reset_drain", "single_account"):
         # This pass must precede budget-safe and routing-policy shortcuts below;
         # otherwise a healthy preferred account can starve PROBING indefinitely.
@@ -2316,70 +2329,61 @@ def _select_account_preferring_budget_safe(
         )
         if recovery_probe.account is not None:
             return recovery_probe
-    # ``now`` is the caller's clock reading; the exception is skipped without it.
-    if (
-        allow_usage_draining_burn_first
-        and now is not None
-        and routing_strategy not in ("sequential_drain", "reset_drain", "single_account")
-    ):
-        usage_draining_burn_first = [
-            state for state in state_list if _is_usage_only_draining_burn_first(state, now=now)
-        ]
-        if usage_draining_burn_first:
-            healthy_fallbacks = [state for state in state_list if state.health_tier == HEALTH_TIER_HEALTHY]
-            # Deterministic proof that a healthy fallback is selectable; it
-            # runs on clones and must not consume or log a weighted winner.
-            fallback = select_account(
-                (replace(state) for state in healthy_fallbacks),
+    if usage_draining_burn_first:
+        healthy_fallbacks = [state for state in state_list if state.health_tier == HEALTH_TIER_HEALTHY]
+        # Deterministic proof that a healthy fallback is selectable; it
+        # runs on clones and must not consume or log a weighted winner.
+        fallback = select_account(
+            (replace(state) for state in healthy_fallbacks),
+            now=now,
+            routing_strategy="single_account",
+            allow_backoff_fallback=False,
+            traffic_class=traffic_class,
+            ignore_standard_quota=ignore_standard_quota,
+            allow_usage_exhaustion_error=allow_usage_exhaustion_error,
+            usage_exhaustion_states=usage_exhaustion_states,
+        )
+        if fallback.account is None:
+            _log_usage_drain_outcome("no_fallback", None, usage_draining_burn_first, healthy_fallbacks)
+        else:
+            selection_state_by_id = {
+                state.account_id: state for state in (*usage_draining_burn_first, *healthy_fallbacks)
+            }
+            # Tier is normalized only inside this comparison pool; the
+            # original state of the single winner is what gets returned.
+            selection_context = [
+                *(replace(state, health_tier=HEALTH_TIER_HEALTHY) for state in usage_draining_burn_first),
+                *(replace(state) for state in healthy_fallbacks),
+            ]
+            burn_first = select_account(
+                selection_context,
                 now=now,
-                routing_strategy="single_account",
+                prefer_earlier_reset=prefer_earlier_reset,
+                prefer_earlier_reset_window=prefer_earlier_reset_window,
+                routing_strategy=routing_strategy,
                 allow_backoff_fallback=False,
+                deterministic_probe=deterministic_probe,
+                relative_availability_power=relative_availability_power,
+                relative_availability_top_k=relative_availability_top_k,
                 traffic_class=traffic_class,
                 ignore_standard_quota=ignore_standard_quota,
+                routing_costs=routing_costs_by_account_id,
                 allow_usage_exhaustion_error=allow_usage_exhaustion_error,
                 usage_exhaustion_states=usage_exhaustion_states,
+                selection_seed=selection_seed,
             )
-            if fallback.account is None:
-                _log_usage_drain_outcome("no_fallback", None, usage_draining_burn_first, healthy_fallbacks)
+            selected_state = (
+                selection_state_by_id.get(burn_first.account.account_id) if burn_first.account is not None else None
+            )
+            if selected_state is None:
+                outcome = "no_selection"
+            elif any(state.account_id == selected_state.account_id for state in usage_draining_burn_first):
+                outcome = "selected_burn_first"
             else:
-                selection_state_by_id = {
-                    state.account_id: state for state in (*usage_draining_burn_first, *healthy_fallbacks)
-                }
-                # Tier is normalized only inside this comparison pool; the
-                # original state of the single winner is what gets returned.
-                selection_context = [
-                    *(replace(state, health_tier=HEALTH_TIER_HEALTHY) for state in usage_draining_burn_first),
-                    *(replace(state) for state in healthy_fallbacks),
-                ]
-                burn_first = select_account(
-                    selection_context,
-                    now=now,
-                    prefer_earlier_reset=prefer_earlier_reset,
-                    prefer_earlier_reset_window=prefer_earlier_reset_window,
-                    routing_strategy=routing_strategy,
-                    allow_backoff_fallback=False,
-                    deterministic_probe=deterministic_probe,
-                    relative_availability_power=relative_availability_power,
-                    relative_availability_top_k=relative_availability_top_k,
-                    traffic_class=traffic_class,
-                    ignore_standard_quota=ignore_standard_quota,
-                    routing_costs=routing_costs_by_account_id,
-                    allow_usage_exhaustion_error=allow_usage_exhaustion_error,
-                    usage_exhaustion_states=usage_exhaustion_states,
-                    selection_seed=selection_seed,
-                )
-                selected_state = (
-                    selection_state_by_id.get(burn_first.account.account_id) if burn_first.account is not None else None
-                )
-                if selected_state is None:
-                    outcome = "no_selection"
-                elif any(state.account_id == selected_state.account_id for state in usage_draining_burn_first):
-                    outcome = "selected_burn_first"
-                else:
-                    outcome = "selected_healthy"
-                _log_usage_drain_outcome(outcome, selected_state, usage_draining_burn_first, healthy_fallbacks)
-                if selected_state is not None:
-                    return SelectionResult(selected_state, burn_first.error_message)
+                outcome = "selected_healthy"
+            _log_usage_drain_outcome(outcome, selected_state, usage_draining_burn_first, healthy_fallbacks)
+            if selected_state is not None:
+                return SelectionResult(selected_state, burn_first.error_message)
     state_budget_threshold = (
         (
             lambda state: _state_above_sticky_budget_threshold(

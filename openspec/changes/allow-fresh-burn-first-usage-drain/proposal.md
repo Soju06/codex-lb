@@ -2,7 +2,7 @@
 
 Runtime health synchronization marks an account `DRAINING` once its primary usage reaches 85% or its secondary usage reaches 90% (`DRAIN_PRIMARY_THRESHOLD_PCT` / `DRAIN_SECONDARY_THRESHOLD_PCT`). Fresh selection then narrows candidates to the best health tier before applying the `burn_first` preference (`_select_account_preferring_budget_safe` via `_best_health_tier_states`). A `burn_first` account that has crossed a drain threshold is therefore never selected for fresh traffic while any healthy account exists, and the last 10-15% of the quota an operator marked as expendable goes unused.
 
-The maintainer recorded the policy for this case in #578 on 2026-08-06: a usage-draining `burn_first` account joins fresh selection only when a separately selectable healthy fallback exists, so a mid-turn rejection near the limit always has somewhere to fail over to. Without a fallback, behavior must equal today's. #1603 implemented that decision and was closed unmerged by its author; this change carries the same decision forward onto current `main`.
+The maintainer recorded the policy for this case in #578 on 2026-08-06: a usage-draining `burn_first` account joins fresh selection only when a separately selectable healthy fallback exists, so a mid-turn rejection near the limit always has somewhere to fail over to. Without a fallback, behavior must equal today's. #1603 by [jaekwonhong](https://github.com/jaekwonhong) implemented that decision and was closed unmerged by its author; this change ports that logic onto current `main` and carries the same decision forward. The commit that ports it lists jaekwonhong as co-author.
 
 ## What Changes
 

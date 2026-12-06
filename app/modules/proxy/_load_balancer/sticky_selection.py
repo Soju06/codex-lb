@@ -1470,6 +1470,7 @@ async def _select_with_stickiness(
                 routing_costs_by_account_id=routing_costs_by_account_id,
                 allow_usage_draining_burn_first=not require_unambiguous_account,
                 now=clock.time(),
+                redact_sensitive_details=redact_sensitive_details,
                 allow_usage_exhaustion_error=allow_usage_exhaustion_error,
                 usage_exhaustion_states=usage_exhaustion_states,
             )
@@ -1567,6 +1568,7 @@ async def _select_with_stickiness(
             # (pinned, isolated, or off-pool) must not be rebound by this.
             allow_usage_draining_burn_first=(not existing and not require_unambiguous_account),
             now=clock.time(),
+            redact_sensitive_details=redact_sensitive_details,
             allow_usage_exhaustion_error=allow_usage_exhaustion_error,
             usage_exhaustion_states=usage_exhaustion_state_list,
         )
@@ -2286,6 +2288,7 @@ def _select_account_preferring_budget_safe(
     selection_seed: str | None = None,
     allow_usage_draining_burn_first: bool = False,
     now: float | None = None,
+    redact_sensitive_details: bool = False,
 ) -> SelectionResult:
     state_list = list(states)
     # Classify before the recovery prepass: select_account resets error_count and
@@ -2344,7 +2347,13 @@ def _select_account_preferring_budget_safe(
             usage_exhaustion_states=usage_exhaustion_states,
         )
         if fallback.account is None:
-            _log_usage_drain_outcome("no_fallback", None, usage_draining_burn_first, healthy_fallbacks)
+            _log_usage_drain_outcome(
+                "no_fallback",
+                None,
+                usage_draining_burn_first,
+                healthy_fallbacks,
+                redact_sensitive_details=redact_sensitive_details,
+            )
         else:
             selection_state_by_id = {
                 state.account_id: state for state in (*usage_draining_burn_first, *healthy_fallbacks)
@@ -2381,7 +2390,13 @@ def _select_account_preferring_budget_safe(
                 outcome = "selected_burn_first"
             else:
                 outcome = "selected_healthy"
-            _log_usage_drain_outcome(outcome, selected_state, usage_draining_burn_first, healthy_fallbacks)
+            _log_usage_drain_outcome(
+                outcome,
+                selected_state,
+                usage_draining_burn_first,
+                healthy_fallbacks,
+                redact_sensitive_details=redact_sensitive_details,
+            )
             if selected_state is not None:
                 return SelectionResult(selected_state, burn_first.error_message)
     state_budget_threshold = (
@@ -2506,6 +2521,8 @@ def _log_usage_drain_outcome(
     selected: AccountState | None,
     candidates: list[AccountState],
     healthy_fallbacks: list[AccountState],
+    *,
+    redact_sensitive_details: bool = False,
 ) -> None:
     reported = selected if selected is not None else candidates[0]
     primary = reported.persisted_used_percent if reported.persisted_used_percent is not None else reported.used_percent
@@ -2517,8 +2534,8 @@ def _log_usage_drain_outcome(
     logger.info(
         "Usage-draining burn_first outcome=%s selected=%s candidates=%s fallbacks=%d primary=%s secondary=%s",
         outcome,
-        selected.account_id if selected is not None else "-",
-        ",".join(state.account_id for state in candidates),
+        ("<redacted>" if redact_sensitive_details else selected.account_id) if selected is not None else "-",
+        "<redacted>" if redact_sensitive_details else ",".join(state.account_id for state in candidates),
         len(healthy_fallbacks),
         f"{primary:.1f}" if primary is not None else "-",
         f"{secondary:.1f}" if secondary is not None else "-",

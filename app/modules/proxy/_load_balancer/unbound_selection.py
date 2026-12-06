@@ -233,6 +233,7 @@ async def run_unbound_selection_path(
                             required_account_id is None and not require_unambiguous_account
                         ),
                         now=selection_now,
+                        redact_sensitive_details=redact_sensitive_details,
                         allow_usage_exhaustion_error=allow_usage_exhaustion_error,
                         usage_exhaustion_states=states,
                     )

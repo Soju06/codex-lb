@@ -828,6 +828,26 @@ async def test_selected_burn_first_outcome_is_logged(db_setup, caplog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sticky_key", [None, "fresh-key"])
+async def test_outcome_log_honours_request_redaction(db_setup, caplog, sticky_key):
+    await _seed(("acc_bf", "burn_first", 10.0, 92.0), ("acc_normal", "normal", 5.0, 5.0))
+    balancer = LoadBalancer(_repo_factory)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+        selection = await balancer.select_account(
+            sticky_key=sticky_key,
+            sticky_kind=StickySessionKind.PROMPT_CACHE if sticky_key else None,
+            redact_sensitive_details=True,
+        )
+
+    assert selection.account is not None and selection.account.id == "acc_bf"
+    assert _drain_log_lines(caplog) == [
+        "Usage-draining burn_first outcome=selected_burn_first selected=<redacted> candidates=<redacted> "
+        "fallbacks=1 primary=10.0 secondary=92.0"
+    ]
+
+
+@pytest.mark.asyncio
 async def test_no_fallback_outcome_is_logged(db_setup, caplog):
     await _seed(("acc_bf", "burn_first", 10.0, 92.0))
     balancer = LoadBalancer(_repo_factory)

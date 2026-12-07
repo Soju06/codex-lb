@@ -66,3 +66,21 @@
   `contextlib.aclosing`, so closing the outer stream closes the inner
   generator — and frees its byte reservation — synchronously; regression
   test closes the stream mid-flight and asserts the budget is 0 on return.
+
+## 5. CodeRabbit review follow-up, round 3 (PR #2792, 2026-12-07)
+
+- [x] 5.1 The estimator traverses unsafe spans by index instead of slicing
+  them, so a large non-ASCII prefix is never copied before admission;
+  exactness test extended with a long astral prefix.
+- [x] 5.2 The upstream-payload trace runs inside the `try` that releases
+  the byte lease, so a trace failure releases synchronously instead of
+  holding the reservation until garbage collection; regression test
+  captures the lease and asserts it is released.
+- [x] 5.3 The spec states the budget applies only when the selected
+  upstream transport is websocket; under auto transport an oversized
+  request selects HTTP and never enters the budgeted path (covered by
+  `test_resolve_stream_transport_uses_http_for_large_auto_payload`).
+- [x] 5.4 The websocket `send_json` path uses the same compact
+  serialization the budget measures (`dumps=_compact_json_dumps`), so
+  the ledger no longer undercounts the bytes actually sent; regression
+  test asserts the recorded wire text equals the compact dump.

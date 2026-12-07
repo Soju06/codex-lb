@@ -2516,6 +2516,19 @@ def _select_account_preferring_budget_safe(
     )
 
 
+def _persisted_usage_percents(state: AccountState) -> tuple[float | None, float | None]:
+    # Usage before runtime lease/in-flight pressure, which inflates the
+    # effective values but does not feed the health tier.
+    return (
+        state.persisted_used_percent if state.persisted_used_percent is not None else state.used_percent,
+        (
+            state.persisted_secondary_used_percent
+            if state.persisted_secondary_used_percent is not None
+            else state.secondary_used_percent
+        ),
+    )
+
+
 def _log_usage_drain_outcome(
     outcome: str,
     selected: AccountState | None,
@@ -2524,13 +2537,7 @@ def _log_usage_drain_outcome(
     *,
     redact_sensitive_details: bool = False,
 ) -> None:
-    reported = selected if selected is not None else candidates[0]
-    primary = reported.persisted_used_percent if reported.persisted_used_percent is not None else reported.used_percent
-    secondary = (
-        reported.persisted_secondary_used_percent
-        if reported.persisted_secondary_used_percent is not None
-        else reported.secondary_used_percent
-    )
+    primary, secondary = _persisted_usage_percents(selected if selected is not None else candidates[0])
     logger.info(
         "Usage-draining burn_first outcome=%s selected=%s candidates=%s fallbacks=%d primary=%s secondary=%s",
         outcome,
@@ -2547,14 +2554,7 @@ def _is_usage_only_draining_burn_first(
     *,
     now: float,
 ) -> bool:
-    # Classify on persisted usage: runtime lease/in-flight pressure inflates the
-    # effective values but does not feed the health tier.
-    used_percent = state.persisted_used_percent if state.persisted_used_percent is not None else state.used_percent
-    secondary_used_percent = (
-        state.persisted_secondary_used_percent
-        if state.persisted_secondary_used_percent is not None
-        else state.secondary_used_percent
-    )
+    used_percent, secondary_used_percent = _persisted_usage_percents(state)
     if (
         state.status != AccountStatus.ACTIVE
         or state.routing_policy != ROUTING_POLICY_BURN_FIRST

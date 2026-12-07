@@ -105,6 +105,10 @@ from app.core.resilience.network_recovery import (
     is_proxy_endpoint_failure,
     process_network_error_code,
 )
+from app.core.resilience.overload import (
+    LOCAL_OVERLOAD_RETRY_AFTER_SECONDS,
+    local_overload_error,
+)
 from app.core.resilience.toggles import current_resilience_toggles
 from app.core.types import JsonObject, JsonValue
 from app.core.upstream_proxy import ResolvedUpstreamRoute
@@ -238,6 +242,175 @@ UPSTREAM_RESPONSE_CREATE_MAX_BYTES: Final[int] = MAX_SSE_EVENT_BYTES - 1 * 1024 
 _BLOCKED_LITERAL_HOSTS = {"localhost", "localhost.localdomain"}
 _UPSTREAM_RESPONSE_CREATE_MAX_BYTES = UPSTREAM_RESPONSE_CREATE_MAX_BYTES
 _UPSTREAM_RESPONSE_CREATE_WARN_BYTES = int(_UPSTREAM_RESPONSE_CREATE_MAX_BYTES * 0.8)
+# Aggregate cap on serialized ``response.create`` bytes held in flight across
+# concurrent upstream websocket streams (issue #2688). The per-request cap
+# above bounds one request at 15 MiB, but with ``backpressure`` off the proxy
+# admits any number of them, so memory still grows as request size x
+# concurrent requests x retries. Four max-size requests (60 MiB) leaves room
+# for the transient copies one prepare makes while keeping one
+# screenshot-heavy client from OOM-killing the proxy.
+RESPONSE_CREATE_IN_FLIGHT_MAX_BYTES: Final[int] = 4 * UPSTREAM_RESPONSE_CREATE_MAX_BYTES
+RESPONSE_CREATE_IN_FLIGHT_BUDGET_CODE = "response_create_bytes_budget_exceeded"
+
+
+class _ResponseCreateInFlightBudget:
+    """Process-wide ledger of serialized ``response.create`` bytes in flight.
+
+    Methods are synchronous and contain no awaits, so check-and-update is
+    atomic on the event loop without a lock. A lease is held from before the
+    payload copies are made until the upstream stream ends, so the aggregate
+    stays bounded even while many large requests overlap.
+    """
+
+    def __init__(self, max_bytes: int) -> None:
+        self._max_bytes = max_bytes
+        self._in_flight_bytes = 0
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
+    @property
+    def in_flight_bytes(self) -> int:
+        return self._in_flight_bytes
+
+    def try_acquire(self, nbytes: int) -> bool:
+        if nbytes < 0:
+            raise ValueError("nbytes must be non-negative")
+        if self._in_flight_bytes + nbytes > self._max_bytes:
+            return False
+        self._in_flight_bytes += nbytes
+        return True
+
+    def adjust(self, old_bytes: int, new_bytes: int) -> bool:
+        """Move a held reservation from ``old_bytes`` to ``new_bytes``.
+
+        Shrinking always succeeds; growing fails (without changing the held
+        amount) when the growth would exceed the budget.
+        """
+        if new_bytes <= old_bytes:
+            self._in_flight_bytes -= old_bytes - new_bytes
+            return True
+        return self.try_acquire(new_bytes - old_bytes)
+
+    def release(self, nbytes: int) -> None:
+        self._in_flight_bytes = max(0, self._in_flight_bytes - nbytes)
+
+
+_RESPONSE_CREATE_IN_FLIGHT_BUDGET = _ResponseCreateInFlightBudget(RESPONSE_CREATE_IN_FLIGHT_MAX_BYTES)
+
+
+class _ResponseCreateInFlightLease:
+    """Holds ``nbytes`` of the in-flight budget until released.
+
+    Mirrors ``AdmissionLease``: release is idempotent, and a lease dropped
+    without release frees its bytes (with a warning) instead of leaking the
+    budget for the life of the process.
+    """
+
+    __slots__ = ("_bytes", "_released")
+
+    def __init__(self, nbytes: int) -> None:
+        self._bytes = nbytes
+        self._released = False
+
+    @property
+    def held_bytes(self) -> int:
+        return self._bytes
+
+    def adjust(self, nbytes: int) -> bool:
+        if self._released:
+            return False
+        if _RESPONSE_CREATE_IN_FLIGHT_BUDGET.adjust(self._bytes, nbytes):
+            self._bytes = nbytes
+            return True
+        return False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        _RESPONSE_CREATE_IN_FLIGHT_BUDGET.release(self._bytes)
+
+    def __del__(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        _RESPONSE_CREATE_IN_FLIGHT_BUDGET.release(self._bytes)
+        logger.warning(
+            "ResponseCreateInFlightLease was garbage-collected without release() — "
+            "this indicates a bug in the caller request_id=%s held_bytes=%s",
+            get_request_id(),
+            self._bytes,
+        )
+
+
+def _estimate_response_create_bytes(payload: JsonValue) -> int:
+    """Estimate serialized JSON bytes without building the string.
+
+    Exact for printable-ASCII payloads (base64 image data dominates large
+    requests); non-ASCII text and control characters underestimate slightly,
+    which the exact size measured by ``_prepare_websocket_response_create_payload``
+    corrects right after.
+    """
+    if isinstance(payload, str):
+        return len(payload) + 2  # surrounding quotes
+    if isinstance(payload, Mapping):
+        total = 2  # braces
+        for key, value in payload.items():
+            total += len(key) + 3 + _estimate_response_create_bytes(value)
+        if payload:
+            total += len(payload) - 1  # commas between members
+        return total
+    if isinstance(payload, (list, tuple)):
+        total = 2  # brackets
+        for value in payload:
+            total += _estimate_response_create_bytes(value)
+        if payload:
+            total += len(payload) - 1  # commas between items
+        return total
+    if payload is None:
+        return 4
+    if payload is True:
+        return 4
+    if payload is False:
+        return 5
+    if isinstance(payload, (int, float)):
+        return len(str(payload))
+    return len(str(payload))
+
+
+def _acquire_response_create_in_flight_bytes(estimated_bytes: int) -> _ResponseCreateInFlightLease:
+    if _RESPONSE_CREATE_IN_FLIGHT_BUDGET.try_acquire(estimated_bytes):
+        return _ResponseCreateInFlightLease(estimated_bytes)
+    raise _response_create_in_flight_budget_error(estimated_bytes)
+
+
+def _response_create_in_flight_budget_error(requested_bytes: int) -> ProxyResponseError:
+    budget = _RESPONSE_CREATE_IN_FLIGHT_BUDGET
+    message = (
+        "codex-lb is temporarily overloaded: too many response.create bytes in flight "
+        f"(request ~{requested_bytes} bytes, {budget.in_flight_bytes} bytes in flight, "
+        f"limit {budget.max_bytes} bytes). Retry later or reduce concurrent large requests."
+    )
+    logger.warning(
+        "proxy_admission_rejected request_id=%s stage=response_create_bytes_budget status=429 "
+        "requested_bytes=%s in_flight_bytes=%s limit_bytes=%s",
+        get_request_id(),
+        requested_bytes,
+        budget.in_flight_bytes,
+        budget.max_bytes,
+    )
+    return ProxyResponseError(
+        429,
+        local_overload_error(message, code=RESPONSE_CREATE_IN_FLIGHT_BUDGET_CODE),
+        failure_phase="validation",
+        failure_detail="response_create_in_flight_bytes_budget",
+        retry_after_seconds=int(LOCAL_OVERLOAD_RETRY_AFTER_SECONDS),
+        local_pre_dispatch_refusal=True,
+    )
+
+
 _RESPONSE_CREATE_TOOL_OUTPUT_OMISSION_NOTICE = (
     "[codex-lb omitted historical tool output ({bytes} bytes) to fit upstream websocket budget]"
 )
@@ -2884,10 +3057,22 @@ async def _stream_responses_via_websocket(
     """Yield ``(sse_block, event_type)`` pairs from the upstream websocket."""
     websocket_url = _to_websocket_upstream_url(url)
     request_started_at = time.monotonic()
-    request_payload = _prepare_websocket_response_create_payload(
-        payload_dict,
-        protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
-    )
+    # Bound aggregate in-flight bytes before the payload copies are made
+    # (issue #2688): the per-request cap alone still lets N concurrent large
+    # requests OOM the proxy. The lease is released by the connect-failure
+    # handlers below and by the stream cleanup ``finally``; a lease dropped
+    # without release frees its bytes on garbage collection instead.
+    bytes_lease = _acquire_response_create_in_flight_bytes(_estimate_response_create_bytes(payload_dict))
+    try:
+        request_payload, payload_size = _prepare_websocket_response_create_payload(
+            payload_dict,
+            protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
+        )
+        if not bytes_lease.adjust(payload_size):
+            raise _response_create_in_flight_budget_error(payload_size)
+    except Exception:
+        bytes_lease.release()
+        raise
     websocket_cm: AsyncContextManager[aiohttp.ClientWebSocketResponse] | None = None
     websocket: aiohttp.ClientWebSocketResponse | None = None
     circuit_breaker = None
@@ -2953,6 +3138,7 @@ async def _stream_responses_via_websocket(
                 if not hasattr(websocket_context, "__aenter__"):
                     websocket_context = None
         except Exception as exc:
+            bytes_lease.release()
             await _record_lifecycle_failure(exc)
             if owns_codex_client:
                 await active_codex_client.close()
@@ -2987,6 +3173,7 @@ async def _stream_responses_via_websocket(
                 hold_half_open_probe=True,
             )
         except Exception as exc:
+            bytes_lease.release()
             error_code = process_network_error_code(
                 exc,
                 fallback="upstream_unavailable",
@@ -3098,6 +3285,7 @@ async def _stream_responses_via_websocket(
             if owns_codex_client and active_codex_client is not None:
                 await active_codex_client.close()
             await _release_bound_half_open_probe(websocket)
+            bytes_lease.release()
 
 
 def _build_websocket_response_create_payload(payload_dict: JsonObject) -> JsonObject:
@@ -3112,7 +3300,12 @@ def _prepare_websocket_response_create_payload(
     payload_dict: JsonObject,
     *,
     protected_agent_control_output_occurrences: Mapping[tuple[str, str], tuple[bool, ...]] | None = None,
-) -> JsonObject:
+) -> tuple[JsonObject, int]:
+    """Build the upstream payload and return it with its exact serialized size.
+
+    The size is measured here so callers do not re-serialize the payload to
+    account its bytes.
+    """
     request_payload = _build_websocket_response_create_payload(payload_dict)
     payload_text = json.dumps(request_payload, ensure_ascii=True, separators=(",", ":"))
     payload_size = len(payload_text.encode("utf-8"))
@@ -3148,7 +3341,7 @@ def _prepare_websocket_response_create_payload(
             previous_response_id if isinstance(previous_response_id, str) else None,
         )
     if payload_size <= _UPSTREAM_RESPONSE_CREATE_MAX_BYTES:
-        return request_payload
+        return request_payload, payload_size
     # 400, not 413: the Codex client surfaces 400 immediately as a non-retryable
     # invalid request, while 413 burns five full-payload retries and then pins the
     # session to HTTP transport.

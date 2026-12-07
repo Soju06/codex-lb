@@ -345,20 +345,55 @@ class _ResponseCreateInFlightLease:
         )
 
 
+def _estimate_json_string_bytes(value: str) -> int:
+    """Escaped byte length of ``value`` under ``json.dumps(..., ensure_ascii=True)``.
+
+    Counts what the encoder emits per character, without building the
+    string: printable ASCII passes through (1 byte); ``"``, ``\\`` and the
+    short escapes (``\\b \\t \\n \\f \\r``) take 2 bytes; every other
+    character outside the printable-ASCII range becomes ``\\uXXXX``
+    (6 bytes), except astral characters, which become a 12-byte surrogate
+    pair. A flat per-character bound would over-reserve ordinary ASCII
+    image payloads ~12x, so the count follows the actual escaping rules.
+    """
+    total = 0
+    for char in value:
+        code = ord(char)
+        if code == 0x22 or code == 0x5C:  # " \
+            total += 2
+        elif code in (0x08, 0x09, 0x0A, 0x0C, 0x0D):  # \b \t \n \f \r
+            total += 2
+        elif 0x20 <= code <= 0x7E:
+            total += 1
+        elif code <= 0xFFFF:
+            total += 6
+        else:
+            total += 12
+    return total
+
+
 def _estimate_response_create_bytes(payload: JsonValue) -> int:
     """Estimate serialized JSON bytes without building the string.
 
-    Exact for printable-ASCII payloads (base64 image data dominates large
-    requests); non-ASCII text and control characters underestimate slightly,
-    which the exact size measured by ``_prepare_websocket_response_create_payload``
-    corrects right after.
+    Exact for JSON-shaped payloads: string values and dict keys count the
+    bytes ``json.dumps(..., ensure_ascii=True)`` produces, including
+    escaping of non-ASCII characters, quotes, backslashes, control
+    characters, and DEL. Transport selection
+    (``_stream_responses_with_session``) relies on this exactness when it
+    sizes the websocket payload instead of serializing it, and the exact
+    size measured by ``_prepare_websocket_response_create_payload`` still
+    corrects the reservation right after.
     """
     if isinstance(payload, str):
-        return len(payload) + 2  # surrounding quotes
+        return _estimate_json_string_bytes(payload) + 2  # surrounding quotes
     if isinstance(payload, Mapping):
         total = 2  # braces
         for key, value in payload.items():
-            total += len(key) + 3 + _estimate_response_create_bytes(value)
+            if isinstance(key, str):
+                key_bytes = _estimate_json_string_bytes(key) + 2  # surrounding quotes
+            else:  # json quotes non-string keys after rendering the scalar
+                key_bytes = len(json.dumps(key, ensure_ascii=True)) + 2
+            total += key_bytes + 1 + _estimate_response_create_bytes(value)  # colon
         if payload:
             total += len(payload) - 1  # commas between members
         return total
@@ -376,7 +411,9 @@ def _estimate_response_create_bytes(payload: JsonValue) -> int:
     if payload is False:
         return 5
     if isinstance(payload, (int, float)):
-        return len(str(payload))
+        # json renders each number on its own (Infinity/NaN included), so
+        # measure it the same way instead of str(), which differs for those.
+        return len(json.dumps(payload))
     return len(str(payload))
 
 
@@ -388,10 +425,21 @@ def _acquire_response_create_in_flight_bytes(estimated_bytes: int) -> _ResponseC
 
 def _response_create_in_flight_budget_error(requested_bytes: int) -> ProxyResponseError:
     budget = _RESPONSE_CREATE_IN_FLIGHT_BUDGET
+    if requested_bytes > budget.max_bytes:
+        # A retry of the same request cannot succeed: the budget is
+        # evaluated on the unslimmed estimate, so tell the client to shrink
+        # the request instead of retrying it unchanged.
+        guidance = (
+            " This single request exceeds the total in-flight budget; reduce the "
+            "request (compact the thread or drop historical images) instead of "
+            "retrying it unchanged."
+        )
+    else:
+        guidance = " Retry later or reduce concurrent large requests."
     message = (
         "codex-lb is temporarily overloaded: too many response.create bytes in flight "
         f"(request ~{requested_bytes} bytes, {budget.in_flight_bytes} bytes in flight, "
-        f"limit {budget.max_bytes} bytes). Retry later or reduce concurrent large requests."
+        f"limit {budget.max_bytes} bytes).{guidance}"
     )
     logger.warning(
         "proxy_admission_rejected request_id=%s stage=response_create_bytes_budget status=429 "
@@ -3059,9 +3107,11 @@ async def _stream_responses_via_websocket(
     request_started_at = time.monotonic()
     # Bound aggregate in-flight bytes before the payload copies are made
     # (issue #2688): the per-request cap alone still lets N concurrent large
-    # requests OOM the proxy. The lease is released by the connect-failure
-    # handlers below and by the stream cleanup ``finally``; a lease dropped
-    # without release frees its bytes on garbage collection instead.
+    # requests OOM the proxy. The lease is released synchronously on every
+    # exit: the prepare/connect handlers below (including cancellation,
+    # which is not an Exception) and the stream cleanup ``finally``, which
+    # releases before any awaited cleanup runs. A lease dropped without
+    # release frees its bytes on garbage collection instead.
     bytes_lease = _acquire_response_create_in_flight_bytes(_estimate_response_create_bytes(payload_dict))
     try:
         request_payload, payload_size = _prepare_websocket_response_create_payload(
@@ -3161,6 +3211,11 @@ async def _stream_responses_via_websocket(
                     retryable_same_contract=True,
                 ) from exc
             raise
+        except BaseException:
+            # CancelledError is not an Exception: without this the lease
+            # would stay held until the lease is garbage-collected.
+            bytes_lease.release()
+            raise
     else:
         try:
             websocket_cm, websocket = await _open_upstream_websocket(
@@ -3185,6 +3240,11 @@ async def _stream_responses_via_websocket(
                     error_code=error_code,
                     retryable_same_contract=True,
                 ) from exc
+            raise
+        except BaseException:
+            # CancelledError is not an Exception: without this the lease
+            # would stay held until the lease is garbage-collected.
+            bytes_lease.release()
             raise
 
     try:
@@ -3274,6 +3334,10 @@ async def _stream_responses_via_websocket(
         await _record_lifecycle_failure(exc)
         raise
     finally:
+        # Release synchronously first: the bytes are no longer held once
+        # the stream is over, and the awaited socket/client cleanup below
+        # can raise or be cancelled without stranding the reservation.
+        bytes_lease.release()
         try:
             if websocket_context is not None:
                 await websocket_context.__aexit__(None, None, None)
@@ -3285,7 +3349,6 @@ async def _stream_responses_via_websocket(
             if owns_codex_client and active_codex_client is not None:
                 await active_codex_client.close()
             await _release_bound_half_open_probe(websocket)
-            bytes_lease.release()
 
 
 def _build_websocket_response_create_payload(payload_dict: JsonObject) -> JsonObject:
@@ -3984,9 +4047,12 @@ async def _stream_responses_with_session(
     has_image_generation_tool = _payload_uses_image_generation_tool(payload_dict)
     payload_size_estimate_bytes = None
     if transport_mode != "http" and not (transport_mode == "auto" and has_image_generation_tool):
-        payload_size_estimate_bytes = len(
-            json.dumps(websocket_payload_dict, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
-        )
+        # Size the websocket payload with the estimator instead of
+        # serializing it: the estimator is exact for JSON payloads (see
+        # _estimate_response_create_bytes), so transport selection is
+        # unchanged, and a request the in-flight byte budget later refuses
+        # never pays for a full serialized copy here.
+        payload_size_estimate_bytes = _estimate_response_create_bytes(websocket_payload_dict)
     transport = (
         "http"
         if non_streaming_http

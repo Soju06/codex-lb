@@ -40,7 +40,7 @@ This requirement covers the non-bridge upstream websocket stream path
 for this change: bridge sends hold one `response.create` at a time per
 session behind the per-session response-create gate and the per-account
 lease. Payloads over the websocket transport budget bypass the bridge
-only when their selected upstream transport is websocket: under auto
+before upstream transport selection. Under auto
 transport an oversized request selects HTTP (`_resolve_stream_transport`
 returns `"http"` above the websocket transport budget) and never enters
 this budgeted path. A process-wide byte lease for bridge sends needs a

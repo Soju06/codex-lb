@@ -383,16 +383,19 @@ def _estimate_json_string_bytes(value: str) -> int:
     estimator twice per request (transport selection, then admission), and
     the loop held the event loop for ~3 s per pass. Only the characters
     between the safe runs still go through the per-character count.
+    Unsafe spans are traversed by index, never sliced, so a large
+    non-ASCII prefix is never copied into a second string before
+    admission decides the request.
     """
     total = 0
     cursor = 0
     for match in _JSON_SAFE_ASCII_RUN.finditer(value):
         total += match.end() - match.start()
-        for char in value[cursor : match.start()]:
-            total += _estimate_json_escaped_char_bytes(char)
+        for i in range(cursor, match.start()):
+            total += _estimate_json_escaped_char_bytes(value[i])
         cursor = match.end()
-    for char in value[cursor:]:
-        total += _estimate_json_escaped_char_bytes(char)
+    for i in range(cursor, len(value)):
+        total += _estimate_json_escaped_char_bytes(value[i])
     return total
 
 
@@ -3130,6 +3133,17 @@ async def _close_unmanaged_websocket(websocket: Any | None) -> None:
         await result
 
 
+def _compact_json_dumps(obj: JsonValue) -> str:
+    """Serialize exactly what the in-flight byte budget measures.
+
+    The estimator and ``_prepare_websocket_response_create_payload`` both
+    measure compact JSON (``ensure_ascii=True``, no separator spaces); the
+    send path must use the same representation or the ledger undercounts
+    the bytes actually sent.
+    """
+    return json.dumps(obj, ensure_ascii=True, separators=(",", ":"))
+
+
 async def _stream_responses_via_websocket(
     *,
     payload_dict: JsonObject,
@@ -3161,17 +3175,18 @@ async def _stream_responses_via_websocket(
     # releases before any awaited cleanup runs. A lease dropped without
     # release frees its bytes on garbage collection instead.
     bytes_lease = _acquire_response_create_in_flight_bytes(_estimate_response_create_bytes(payload_dict))
-    if log_upstream_payload:
-        # The trace copy is made only once the request is admitted, so a
-        # refused request never pays for a full serialization here: the
-        # outer function no longer serializes the websocket payload
-        # upfront for tracing.
-        _maybe_log_upstream_request_payload(
-            kind="responses",
-            url=url,
-            payload_json=json.dumps(payload_dict, ensure_ascii=True, separators=(",", ":")),
-        )
     try:
+        if log_upstream_payload:
+            # The trace copy is made only once the request is admitted, so a
+            # refused request never pays for a full serialization here: the
+            # outer function no longer serializes the websocket payload
+            # upfront for tracing. A failure here releases the lease in the
+            # handler below instead of holding it until garbage collection.
+            _maybe_log_upstream_request_payload(
+                kind="responses",
+                url=url,
+                payload_json=json.dumps(payload_dict, ensure_ascii=True, separators=(",", ":")),
+            )
         request_payload, payload_size = _prepare_websocket_response_create_payload(
             payload_dict,
             protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
@@ -3324,8 +3339,11 @@ async def _stream_responses_via_websocket(
             extra={"frame_type": "text"},
         )
         if callable(send_json):
+            # Send exactly the compact serialization the budget measures:
+            # aiohttp's default json.dumps adds separator spaces, so the
+            # ledger would undercount the bytes actually sent.
             await asyncio.wait_for(
-                cast(Callable[[JsonObject], Awaitable[None]], send_json)(request_payload),
+                cast(Callable[..., Awaitable[None]], send_json)(request_payload, dumps=_compact_json_dumps),
                 timeout=remaining_total_timeout,
             )
         elif route is not None:

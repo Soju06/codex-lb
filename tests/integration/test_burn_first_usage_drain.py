@@ -25,6 +25,7 @@ from app.core.crypto import TokenEncryptor
 from app.core.utils.time import utcnow
 from app.db.models import Account, AccountStatus, StickySessionKind
 from app.db.session import SessionLocal
+from app.dependencies import get_proxy_service_for_app
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import (
@@ -747,7 +748,9 @@ def _import_payload(raw_account_id: str, email: str) -> dict[str, str]:
     return {"auth_json": json.dumps(auth)}
 
 
-async def _proxy_selected_raw_account(async_client, monkeypatch) -> str:
+async def _proxy_selected_raw_account(
+    async_client, monkeypatch, *, route_balancer: LoadBalancer | None = None, error_age_seconds: float = 0.0
+) -> str:
     for raw_id in ("raw_bf_drain", "raw_normal_ok"):
         files = {
             "auth_json": (
@@ -781,6 +784,14 @@ async def _proxy_selected_raw_account(async_client, monkeypatch) -> str:
                     window_minutes=minutes,
                     recorded_at=now,
                 )
+        if route_balancer is not None:
+            # Record three errors on the route's own balancer through the real
+            # producer at a controlled clock reading, so the last one is
+            # error_age_seconds old.
+            error_at = time.time() - error_age_seconds
+            with monkeypatch.context() as clock_patch:
+                clock_patch.setattr(time, "time", lambda: error_at)
+                await route_balancer.record_errors(burn_first, 3)
     get_account_selection_cache().invalidate()
 
     seen: list[str] = []
@@ -810,6 +821,20 @@ async def _proxy_selected_raw_account(async_client, monkeypatch) -> str:
 @pytest.mark.asyncio
 async def test_proxy_route_spends_usage_draining_burn_first_account(async_client, monkeypatch):
     assert await _proxy_selected_raw_account(async_client, monkeypatch) == "raw_bf_drain"
+
+
+@pytest.mark.asyncio
+async def test_proxy_route_skips_error_draining_burn_first_after_expired_backoff(
+    async_client, app_instance, monkeypatch
+):
+    # Three errors, the last 45 s old: past the 30 s backoff (so the recovery
+    # prepass clears them) but inside the 60 s drain window, so the account is
+    # error-draining and must not take the usage-drain exception.
+    balancer = get_proxy_service_for_app(app_instance)._load_balancer
+    selected = await _proxy_selected_raw_account(
+        async_client, monkeypatch, route_balancer=balancer, error_age_seconds=45.0
+    )
+    assert selected == "raw_normal_ok"
 
 
 @pytest.mark.asyncio

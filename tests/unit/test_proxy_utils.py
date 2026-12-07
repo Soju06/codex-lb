@@ -10880,6 +10880,32 @@ def test_estimate_response_create_bytes_matches_serialized_size_for_ascii_payloa
     assert proxy_module._estimate_response_create_bytes(payload) == expected
 
 
+def test_estimate_response_create_bytes_matches_serialized_size_for_escaped_payload():
+    # CodeRabbit on PR #2792: the estimate must count the bytes
+    # json.dumps(..., ensure_ascii=True) produces for every string value
+    # and key — non-ASCII escapes, quotes, backslashes, control characters,
+    # and DEL — or a payload of astral text reserves ~1/12th of its real
+    # size and passes admission. A flat 12-byte/char bound would over-reserve
+    # ordinary ASCII image payloads, so the count follows the escaping rules.
+    probes: list[dict[str, object]] = [
+        {"input": "😀" * 100},
+        {"instructions": "café ☕ naïve — ünïcode"},
+        {"input": 'say "hi" \\ path'},
+        {"input": "a\nb\tc\rd\x00e\x1bf\x07g"},
+        {"input": "a\x7fb"},
+        {"clé🔑": 'välue "x"', "plain": 1},
+        {"a": 1.5, "b": 1e20, "c": -0.001, "d": True, "e": None, "f": [1, 2.5]},
+        {"a": "", "b": {}, "c": []},
+        {"a": (1, "x😀")},
+    ]
+    for payload in probes:
+        # Tuples serialize as JSON arrays; the estimator handles them, but
+        # they are not JsonValue, hence the cast.
+        value = cast(JsonValue, payload)
+        expected = len(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+        assert proxy_module._estimate_response_create_bytes(value) == expected
+
+
 def test_response_create_in_flight_budget_acquire_adjust_release():
     budget = proxy_module._ResponseCreateInFlightBudget(100)
     assert budget.max_bytes == 100
@@ -10925,6 +10951,25 @@ async def test_stream_responses_via_websocket_rejects_when_in_flight_bytes_budge
 
     monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
 
+    # The budget must refuse before the payload copies are made: spy on the
+    # prepare step (same monkeypatch pattern as _open_upstream_websocket
+    # above) and require that a rejected request never calls it.
+    prepared_calls: list[JsonObject] = []
+    real_prepare = proxy_module._prepare_websocket_response_create_payload
+
+    def spy_prepare(
+        payload_dict: JsonObject,
+        *,
+        protected_agent_control_output_occurrences=None,
+    ) -> tuple[JsonObject, int]:
+        prepared_calls.append(payload_dict)
+        return real_prepare(
+            payload_dict,
+            protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
+        )
+
+    monkeypatch.setattr(proxy_module, "_prepare_websocket_response_create_payload", spy_prepare)
+
     payload: JsonObject = {
         "model": "gpt-5.1",
         "input": [{"role": "user", "content": "hello world, this is a large-ish request for the test"}],
@@ -10953,6 +10998,7 @@ async def test_stream_responses_via_websocket_rejects_when_in_flight_bytes_budge
     assert exc.local_pre_dispatch_refusal is True
     assert exc.retry_after_seconds == 5
     assert opened == []
+    assert prepared_calls == []
     assert budget.in_flight_bytes == 0
 
 
@@ -10991,16 +11037,39 @@ async def test_stream_responses_via_websocket_releases_in_flight_bytes_after_str
     monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
     monkeypatch.setattr(proxy_module, "_stream_websocket_events", fake_stream_websocket_events)
 
-    # Non-ASCII instructions make the estimate smaller than the exact size,
-    # so the lease must adjust up to the exact serialized bytes after prepare.
+    # Admitted requests still prepare their payload: spy on the prepare step
+    # (same monkeypatch pattern as _open_upstream_websocket above) and
+    # require exactly one call for this stream.
+    prepared_calls: list[JsonObject] = []
+    real_prepare = proxy_module._prepare_websocket_response_create_payload
+
+    def spy_prepare(
+        payload_dict: JsonObject,
+        *,
+        protected_agent_control_output_occurrences=None,
+    ) -> tuple[JsonObject, int]:
+        prepared_calls.append(payload_dict)
+        return real_prepare(
+            payload_dict,
+            protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
+        )
+
+    monkeypatch.setattr(proxy_module, "_prepare_websocket_response_create_payload", spy_prepare)
+
+    # Non-ASCII instructions are escaped by json.dumps(ensure_ascii=True),
+    # so the estimate must already count the escapes and equal the exact
+    # size of the payload as given; prepare adds the "type" key, so the
+    # lease adjusts up by exactly that key's bytes.
     payload: JsonObject = {
         "model": "gpt-5.1",
         "instructions": "café ☕",
         "input": [{"role": "user", "content": "hello"}],
     }
+    assert proxy_module._estimate_response_create_bytes(payload) == len(
+        json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    )
     prepared = dict(payload, type="response.create")
     exact_bytes = len(json.dumps(prepared, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
-    assert proxy_module._estimate_response_create_bytes(payload) < exact_bytes
 
     events = [
         event
@@ -11020,6 +11089,7 @@ async def test_stream_responses_via_websocket_releases_in_flight_bytes_after_str
     assert len(events) == 1
     assert events[0][1] == "response.completed"
     assert observed == [exact_bytes]
+    assert len(prepared_calls) == 1
     assert budget.in_flight_bytes == 0
 
 
@@ -11141,6 +11211,117 @@ async def test_stream_responses_via_websocket_second_request_rejected_while_firs
     assert len(events) == 1
     assert events[0][1] == "response.completed"
     assert budget.in_flight_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_via_websocket_releases_in_flight_bytes_on_connect_cancel(monkeypatch, caplog):
+    # CodeRabbit on PR #2792: CancelledError is not an Exception, so the
+    # connect-failure handlers skipped the release and the reservation stayed
+    # held until the lease was garbage-collected.
+    budget = proxy_module._ResponseCreateInFlightBudget(10_000)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+    started = asyncio.Event()
+
+    async def slow_open_upstream_websocket(
+        *,
+        session,
+        url: str,
+        headers,
+        connect_timeout_seconds: float,
+        max_msg_size: int,
+        account_id: str | None = None,
+        hold_half_open_probe: bool = False,
+    ):
+        del session, url, headers, connect_timeout_seconds, max_msg_size, account_id, hold_half_open_probe
+        started.set()
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(proxy_module, "_open_upstream_websocket", slow_open_upstream_websocket)
+
+    async def collect(stream):
+        return [event async for event in stream]
+
+    task = asyncio.create_task(
+        collect(
+            proxy_module._stream_responses_via_websocket(
+                payload_dict={"model": "gpt-5.1", "input": [{"role": "user", "content": "hello"}]},
+                url="https://chatgpt.com/backend-api/codex/responses",
+                headers={"originator": "codex_cli_rs"},
+                client_session=cast(proxy_module.aiohttp.ClientSession, SimpleNamespace()),
+                effective_total_timeout=5.0,
+                effective_connect_timeout=8.0,
+                effective_idle_timeout=45.0,
+                max_event_bytes=1024,
+                raise_for_status=True,
+            )
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    assert budget.in_flight_bytes > 0
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert budget.in_flight_bytes == 0
+    assert "garbage-collected without release()" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_via_websocket_releases_in_flight_bytes_when_cleanup_raises(monkeypatch, caplog):
+    # CodeRabbit on PR #2792: the release sat after the awaited cleanup in
+    # the stream finally, so a raise there skipped the explicit release and
+    # the bytes came back only via the lease __del__ safety net.
+    budget = proxy_module._ResponseCreateInFlightBudget(10_000)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+    websocket = _WsResponse([])
+
+    async def fake_open_upstream_websocket(
+        *,
+        session,
+        url: str,
+        headers,
+        connect_timeout_seconds: float,
+        max_msg_size: int,
+        account_id: str | None = None,
+        hold_half_open_probe: bool = False,
+    ):
+        del session, url, headers, connect_timeout_seconds, max_msg_size, account_id, hold_half_open_probe
+        return websocket, websocket
+
+    async def fake_stream_websocket_events(
+        websocket_obj,
+        *,
+        idle_timeout_seconds: float,
+        total_timeout_seconds: float | None,
+        max_event_bytes: int,
+        enforce_openai_sdk_contract: bool = True,
+    ):
+        del websocket_obj, idle_timeout_seconds, total_timeout_seconds, max_event_bytes, enforce_openai_sdk_contract
+        yield ('data: {"type": "response.completed", "response": {"id": "resp_1"}}\n\n', "response.completed")
+
+    async def failing_release_probe(ws):
+        del ws
+        raise RuntimeError("probe release boom")
+
+    monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
+    monkeypatch.setattr(proxy_module, "_stream_websocket_events", fake_stream_websocket_events)
+    monkeypatch.setattr(proxy_module, "_release_bound_half_open_probe", failing_release_probe)
+
+    with pytest.raises(RuntimeError, match="probe release boom"):
+        async for _ in proxy_module._stream_responses_via_websocket(
+            payload_dict={"model": "gpt-5.1", "input": [{"role": "user", "content": "hello"}]},
+            url="https://chatgpt.com/backend-api/codex/responses",
+            headers={"originator": "codex_cli_rs"},
+            client_session=cast(proxy_module.aiohttp.ClientSession, SimpleNamespace()),
+            effective_total_timeout=5.0,
+            effective_connect_timeout=8.0,
+            effective_idle_timeout=45.0,
+            max_event_bytes=1024,
+            raise_for_status=True,
+        ):
+            pass
+
+    assert budget.in_flight_bytes == 0
+    assert "garbage-collected without release()" not in caplog.text
 
 
 @pytest.mark.asyncio

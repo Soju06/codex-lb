@@ -345,6 +345,28 @@ class _ResponseCreateInFlightLease:
         )
 
 
+# Runs of characters ``json.dumps(..., ensure_ascii=True)`` emits verbatim
+# (1 byte each): printable ASCII except the two characters that must be
+# escaped (``"`` and ``\\``). Scanning them with the C regex engine keeps
+# the estimator allocation-free without a per-character Python loop over
+# large ASCII payloads.
+_JSON_SAFE_ASCII_RUN = re.compile(r"[\x20-\x21\x23-\x5b\x5d-\x7e]+")
+
+
+def _estimate_json_escaped_char_bytes(char: str) -> int:
+    """Escaped byte length of one character under ``ensure_ascii=True``."""
+    code = ord(char)
+    if code == 0x22 or code == 0x5C:  # " \
+        return 2
+    if code in (0x08, 0x09, 0x0A, 0x0C, 0x0D):  # \b \t \n \f \r
+        return 2
+    if 0x20 <= code <= 0x7E:
+        return 1
+    if code <= 0xFFFF:
+        return 6
+    return 12
+
+
 def _estimate_json_string_bytes(value: str) -> int:
     """Escaped byte length of ``value`` under ``json.dumps(..., ensure_ascii=True)``.
 
@@ -355,20 +377,22 @@ def _estimate_json_string_bytes(value: str) -> int:
     (6 bytes), except astral characters, which become a 12-byte surrogate
     pair. A flat per-character bound would over-reserve ordinary ASCII
     image payloads ~12x, so the count follows the actual escaping rules.
+
+    Ordinary ASCII runs are scanned with the C regex engine instead of a
+    per-character Python loop: a 13 MiB base64 image passes through this
+    estimator twice per request (transport selection, then admission), and
+    the loop held the event loop for ~3 s per pass. Only the characters
+    between the safe runs still go through the per-character count.
     """
     total = 0
-    for char in value:
-        code = ord(char)
-        if code == 0x22 or code == 0x5C:  # " \
-            total += 2
-        elif code in (0x08, 0x09, 0x0A, 0x0C, 0x0D):  # \b \t \n \f \r
-            total += 2
-        elif 0x20 <= code <= 0x7E:
-            total += 1
-        elif code <= 0xFFFF:
-            total += 6
-        else:
-            total += 12
+    cursor = 0
+    for match in _JSON_SAFE_ASCII_RUN.finditer(value):
+        total += match.end() - match.start()
+        for char in value[cursor : match.start()]:
+            total += _estimate_json_escaped_char_bytes(char)
+        cursor = match.end()
+    for char in value[cursor:]:
+        total += _estimate_json_escaped_char_bytes(char)
     return total
 
 
@@ -1511,13 +1535,36 @@ def _maybe_log_upstream_request_start(
             payload_summary,
         )
     if "upstream_payload" in trace_channels and payload_json is not None:
-        logger.info(
-            "upstream_request_payload request_id=%s kind=%s target=%s payload=%s",
-            request_id,
-            kind,
-            target,
-            payload_json,
+        _maybe_log_upstream_request_payload(
+            kind=kind,
+            url=url,
+            payload_json=payload_json,
+            privacy_policy=privacy_policy,
         )
+
+
+def _maybe_log_upstream_request_payload(
+    *,
+    kind: str,
+    url: str,
+    payload_json: str | None,
+    privacy_policy: CodexControlRequestPrivacyPolicy = CodexControlRequestPrivacyPolicy.STANDARD,
+) -> None:
+    """Log the full upstream request payload line.
+
+    Callers decide whether the payload may be serialized yet: the
+    websocket path calls this only after the in-flight byte budget admits
+    the request, so a refused request never pays for the serialization.
+    """
+    if payload_json is None or privacy_policy.redacts_sensitive_details:
+        return
+    logger.info(
+        "upstream_request_payload request_id=%s kind=%s target=%s payload=%s",
+        get_request_id(),
+        kind,
+        _summarize_upstream_target(url),
+        payload_json,
+    )
 
 
 def _maybe_log_upstream_request_complete(
@@ -3101,7 +3148,8 @@ async def _stream_responses_via_websocket(
     route_trace: UpstreamProxyRouteTrace | None = None,
     allow_direct_egress: bool = True,
     enforce_openai_sdk_contract: bool = True,
-) -> AsyncIterator[tuple[str, str | None]]:
+    log_upstream_payload: bool = False,
+) -> AsyncGenerator[tuple[str, str | None], None]:
     """Yield ``(sse_block, event_type)`` pairs from the upstream websocket."""
     websocket_url = _to_websocket_upstream_url(url)
     request_started_at = time.monotonic()
@@ -3113,6 +3161,16 @@ async def _stream_responses_via_websocket(
     # releases before any awaited cleanup runs. A lease dropped without
     # release frees its bytes on garbage collection instead.
     bytes_lease = _acquire_response_create_in_flight_bytes(_estimate_response_create_bytes(payload_dict))
+    if log_upstream_payload:
+        # The trace copy is made only once the request is admitted, so a
+        # refused request never pays for a full serialization here: the
+        # outer function no longer serializes the websocket payload
+        # upfront for tracing.
+        _maybe_log_upstream_request_payload(
+            kind="responses",
+            url=url,
+            payload_json=json.dumps(payload_dict, ensure_ascii=True, separators=(",", ":")),
+        )
     try:
         request_payload, payload_size = _prepare_websocket_response_create_payload(
             payload_dict,
@@ -3902,7 +3960,7 @@ async def stream_responses(
     native_egress_client: NativeEgressClient | None = None,
     synthesize_routing_hint: bool = False,
     thread_cache_identity: ThreadCacheIdentity | None = None,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str, None]:
     effective_allow_direct_egress = allow_direct_egress or (route is None and session is not None)
     # aclosing() at every hop lets a consumer's aclose() reach the upstream
     # response teardown synchronously instead of via the asyncgen finalizer.
@@ -4071,7 +4129,8 @@ async def _stream_responses_with_session(
     )
     payload_json = (
         json.dumps(payload_dict, ensure_ascii=True, separators=(",", ":"))
-        if active_native_egress_client is not None or "upstream_payload" in settings.trace_channels
+        if active_native_egress_client is not None
+        or ("upstream_payload" in settings.trace_channels and transport != "websocket")
         else None
     )
     if transport == "websocket":
@@ -4556,31 +4615,35 @@ async def _stream_responses_with_session(
     try:
         if transport == "websocket":
             try:
-                async for event_block, event_type in _stream_responses_via_websocket(
-                    payload_dict=payload_dict,
-                    protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
-                    url=url,
-                    headers=upstream_headers,
-                    client_session=client_session,
-                    effective_total_timeout=(remaining_request_timeout or settings.proxy_request_budget_seconds),
-                    effective_connect_timeout=effective_connect_timeout,
-                    effective_idle_timeout=effective_idle_timeout,
-                    max_event_bytes=MAX_SSE_EVENT_BYTES,
-                    raise_for_status=raise_for_status,
-                    account_id=account_id,
-                    route=route,
-                    codex_client=codex_client,
-                    route_trace=route_trace,
-                    enforce_openai_sdk_contract=enforce_openai_sdk_contract,
-                ):
-                    if status_code is None:
-                        status_code = 101
-                    if event_type is not None and _is_response_stream_terminal_event_type(
-                        event_type,
+                async with contextlib.aclosing(
+                    _stream_responses_via_websocket(
+                        payload_dict=payload_dict,
+                        protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
+                        url=url,
+                        headers=upstream_headers,
+                        client_session=client_session,
+                        effective_total_timeout=(remaining_request_timeout or settings.proxy_request_budget_seconds),
+                        effective_connect_timeout=effective_connect_timeout,
+                        effective_idle_timeout=effective_idle_timeout,
+                        max_event_bytes=MAX_SSE_EVENT_BYTES,
+                        raise_for_status=raise_for_status,
+                        account_id=account_id,
+                        route=route,
+                        codex_client=codex_client,
+                        route_trace=route_trace,
                         enforce_openai_sdk_contract=enforce_openai_sdk_contract,
-                    ):
-                        seen_terminal = True
-                    yield event_block
+                        log_upstream_payload="upstream_payload" in settings.trace_channels,
+                    )
+                ) as ws_events:
+                    async for event_block, event_type in ws_events:
+                        if status_code is None:
+                            status_code = 101
+                        if event_type is not None and _is_response_stream_terminal_event_type(
+                            event_type,
+                            enforce_openai_sdk_contract=enforce_openai_sdk_contract,
+                        ):
+                            seen_terminal = True
+                        yield event_block
             except aiohttp.WSServerHandshakeError as exc:
                 if not _should_fallback_to_http_after_websocket_handshake_error(transport_mode, exc):
                     error_payload = _error_payload_from_websocket_handshake_error(exc)

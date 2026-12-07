@@ -13,7 +13,18 @@ The cap MUST be four times the per-request serialized cap
 serialized bytes before the payload copies are made, MUST adjust the
 reservation to the exact serialized size once the payload is prepared, and
 MUST release the reservation when the stream ends, whether it ends by
-completion, failure, connect failure, or generator close.
+completion, failure, connect failure, cancellation, or generator close.
+The release MUST happen synchronously before any awaited stream cleanup
+runs, so a failing or cancelled cleanup cannot strand the reservation.
+The estimate MUST count the bytes `json.dumps(..., ensure_ascii=True)`
+produces for every string value and dict key, including escaping of
+non-ASCII characters, quotes, backslashes, control characters, and DEL.
+Admission is evaluated on the estimated unslimmed payload: a request whose
+estimated bytes exceed the total budget is rejected even if slimming would
+reduce it below the per-request cap — this is intentional, so admission
+never requires building the payload copies. When a single request alone
+exceeds the total budget, the 429 MUST tell the client to reduce the
+request instead of retrying it unchanged.
 
 #### Scenario: Concurrent large requests are rejected before the copies are made
 
@@ -41,3 +52,30 @@ completion, failure, connect failure, or generator close.
 - **WHEN** the upstream websocket connect fails
 - **THEN** its bytes are released
 - **AND** a later request of the same size is admitted
+
+#### Scenario: A cancelled connect frees its bytes
+
+- **GIVEN** a `response.create` request acquired budget bytes
+- **WHEN** the request is cancelled while the upstream websocket connect is in flight
+- **THEN** its bytes are released synchronously, not only when the lease is garbage-collected
+- **AND** a later request of the same size is admitted
+
+#### Scenario: A failing stream cleanup frees its bytes
+
+- **GIVEN** a `response.create` stream held bytes from the budget
+- **WHEN** the stream ends and its awaited cleanup raises
+- **THEN** its bytes are released before the cleanup runs
+- **AND** a later request of the same size is admitted
+
+#### Scenario: Non-ASCII payloads reserve their escaped size
+
+- **GIVEN** a `response.create` request carrying non-ASCII text
+- **WHEN** it is admitted
+- **THEN** the reserved bytes equal the exact serialized size, counting the `\uXXXX` escapes `ensure_ascii` produces
+
+#### Scenario: A request that would slim under the cap is still refused when its unslimmed estimate exceeds the total budget
+
+- **GIVEN** the in-flight budget is empty
+- **WHEN** a `response.create` request arrives whose estimated unslimmed bytes exceed the total budget, even though slimming its historical images would bring it under the per-request cap
+- **THEN** it is rejected with `429` and code `response_create_bytes_budget_exceeded`
+- **AND** the error tells the client the single request exceeds the total budget and to reduce the request instead of retrying it unchanged

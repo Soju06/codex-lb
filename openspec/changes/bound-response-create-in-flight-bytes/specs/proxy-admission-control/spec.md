@@ -39,8 +39,11 @@ This requirement covers the non-bridge upstream websocket stream path
 (`app/modules/proxy/_service/http_bridge/`) is explicitly out of scope
 for this change: bridge sends hold one `response.create` at a time per
 session behind the per-session response-create gate and the per-account
-lease, and payloads over the websocket transport budget bypass the bridge
-to this budgeted path. A process-wide byte lease for bridge sends needs a
+lease. Payloads over the websocket transport budget bypass the bridge
+only when their selected upstream transport is websocket: under auto
+transport an oversized request selects HTTP (`_resolve_stream_transport`
+returns `"http"` above the websocket transport budget) and never enters
+this budgeted path. A process-wide byte lease for bridge sends needs a
 lease-lifetime design across durable replay, retry, and session handoff,
 which is follow-up work, not this change.
 
@@ -56,6 +59,14 @@ which is follow-up work, not this change.
 - **AND** the error payload identifies the failure as local proxy overload
   with code `response_create_bytes_budget_exceeded`
 - **AND** no upstream connection is opened for the rejected request
+
+#### Scenario: An oversized auto-transport request selects HTTP, not the budgeted websocket path
+
+- **GIVEN** auto transport is configured and a `response.create` request
+  estimates above the websocket transport budget
+- **WHEN** the upstream transport is resolved
+- **THEN** `"http"` is selected
+- **AND** no in-flight byte budget is held for the request
 
 #### Scenario: A completed stream frees its bytes for the next request
 

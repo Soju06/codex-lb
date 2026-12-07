@@ -27,3 +27,22 @@
   cancellation-safety / timing-seam / settings-tier guards.
 - [ ] 2.3 Strict OpenSpec validation (`openspec validate --specs`) — could not
   run locally: the CLI is not installed in this environment; CI runs it.
+
+## 3. CodeRabbit review follow-up (PR #2792, 2026-12-07)
+
+- [x] 3.1 Estimator counts `ensure_ascii` escaping exactly (non-ASCII,
+  quotes, backslashes, control characters, DEL) for string values and dict
+  keys; exactness test extended with escaping probes.
+- [x] 3.2 Lease released synchronously on every exit: `except BaseException`
+  on both connect branches (cancellation) and release-first in the stream
+  cleanup `finally`; regression tests for cancel-during-connect and
+  cleanup-raises.
+- [x] 3.3 Transport sizing in `_stream_responses_with_session` uses the exact
+  estimator instead of serializing the full payload, so refused requests pay
+  no pre-admission copy; transport selection unchanged.
+- [x] 3.4 Pre-slimming rejection declared intentional in the spec; the 429
+  for a single request over the total budget tells the client to reduce the
+  request instead of retrying it unchanged.
+- [x] 3.5 Rejection test spies on `_prepare_websocket_response_create_payload`
+  and asserts a refused request never prepares; admitted-stream test asserts
+  preparation still happens.

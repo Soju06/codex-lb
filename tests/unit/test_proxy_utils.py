@@ -7933,6 +7933,7 @@ class _WsConnection:
     def __init__(self, messages: Sequence[object]) -> None:
         self._messages = list(messages)
         self.sent_json: list[dict[str, object]] = []
+        self.sent_text: list[str] = []
         self.closed = False
 
     async def __aenter__(self) -> Self:
@@ -7942,8 +7943,12 @@ class _WsConnection:
         self.closed = True
         return False
 
-    async def send_json(self, payload: dict[str, object]) -> None:
+    async def send_json(self, payload: dict[str, object], dumps: Callable[[object], str] | None = None) -> None:
         self.sent_json.append(payload)
+        # Mirror aiohttp's send_json(dumps=...) so tests can assert which
+        # serialization the production code actually sends.
+        if dumps is not None:
+            self.sent_text.append(dumps(payload))
 
     async def receive(self):
         if self._messages:
@@ -7988,8 +7993,12 @@ class _WsResponse:
         self._index += 1
         return message
 
-    async def send_json(self, payload: dict[str, object]) -> None:
+    async def send_json(self, payload: dict[str, object], dumps: Callable[[object], str] | None = None) -> None:
         self.sent_json.append(payload)
+        # Mirror aiohttp's send_json(dumps=...) so tests can assert which
+        # serialization the production code actually sends.
+        if dumps is not None:
+            self.sent.append(dumps(payload))
 
     async def send_str(self, data: str) -> None:
         self.sent.append(data)
@@ -10929,6 +10938,21 @@ def test_estimate_response_create_bytes_matches_serialized_size_for_large_ascii_
     assert proxy_module._estimate_response_create_bytes(payload) == expected
 
 
+def test_estimate_response_create_bytes_matches_serialized_size_for_astral_prefix():
+    # CodeRabbit on PR #2792 (round 3): the estimator sliced each unsafe
+    # span into a second string before admission, so a large non-ASCII
+    # prefix was copied (6 MiB of astral text -> ~24 MiB) before the
+    # request could be refused. Unsafe spans are now traversed by index;
+    # the count must stay exact for a long astral prefix followed by a
+    # long ASCII run.
+    payload: JsonObject = {
+        "model": "gpt-5.1",
+        "input": "😀" * 100_000 + "QUJD" * 100_000,
+    }
+    expected = len(json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+    assert proxy_module._estimate_response_create_bytes(payload) == expected
+
+
 def test_response_create_in_flight_budget_acquire_adjust_release():
     budget = proxy_module._ResponseCreateInFlightBudget(100)
     assert budget.max_bytes == 100
@@ -11117,6 +11141,121 @@ async def test_stream_responses_via_websocket_releases_in_flight_bytes_after_str
 
 
 @pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_stream_responses_via_websocket_trace_failure_releases_in_flight_bytes(monkeypatch):
+    # CodeRabbit on PR #2792 (round 3): the upstream-payload trace ran
+    # after admission but outside the try that releases the lease, so a
+    # trace failure held the reservation until garbage collection. The
+    # trace now runs inside that try, so the lease is released
+    # synchronously by the failure handler. The captured lease is kept
+    # alive by the test, so __del__ cannot release it first: _released
+    # is True here only if the handler released it.
+    budget = proxy_module._ResponseCreateInFlightBudget(10_000)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+
+    leases: list[proxy_module._ResponseCreateInFlightLease] = []
+    real_acquire = proxy_module._acquire_response_create_in_flight_bytes
+
+    def spy_acquire(nbytes: int) -> proxy_module._ResponseCreateInFlightLease:
+        lease = real_acquire(nbytes)
+        leases.append(lease)
+        return lease
+
+    monkeypatch.setattr(proxy_module, "_acquire_response_create_in_flight_bytes", spy_acquire)
+
+    def raising_trace(**kwargs: object) -> None:
+        del kwargs
+        raise RuntimeError("trace handler boom")
+
+    monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_payload", raising_trace)
+
+    stream = proxy_module._stream_responses_via_websocket(
+        payload_dict={"model": "gpt-5.1", "input": [{"role": "user", "content": "hello"}]},
+        url="https://chatgpt.com/backend-api/codex/responses",
+        headers={"originator": "codex_cli_rs"},
+        client_session=cast(proxy_module.aiohttp.ClientSession, SimpleNamespace()),
+        effective_total_timeout=5.0,
+        effective_connect_timeout=8.0,
+        effective_idle_timeout=45.0,
+        max_event_bytes=1024,
+        raise_for_status=True,
+        log_upstream_payload=True,
+    )
+    with pytest.raises(RuntimeError, match="trace handler boom"):
+        async for _ in stream:
+            pass
+
+    assert len(leases) == 1
+    assert leases[0]._released is True
+    assert budget.in_flight_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_via_websocket_sends_compact_json(monkeypatch):
+    # CodeRabbit on PR #2792 (round 3): preparation measures compact JSON
+    # but the send path used aiohttp's default json.dumps, which adds
+    # separator spaces — the ledger undercounted the bytes actually sent
+    # (15,728,639 compact vs 23,592,901 default for a large numeric list).
+    # The send now uses the same compact serialization the budget
+    # measures; the recorded wire text must equal the compact dump of the
+    # payload that was sent.
+    budget = proxy_module._ResponseCreateInFlightBudget(10_000)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+    websocket = _WsResponse([])
+
+    async def fake_open_upstream_websocket(
+        *,
+        session,
+        url: str,
+        headers,
+        connect_timeout_seconds: float,
+        max_msg_size: int,
+        account_id: str | None = None,
+        hold_half_open_probe: bool = False,
+    ):
+        del session, url, headers, connect_timeout_seconds, max_msg_size, account_id, hold_half_open_probe
+        return websocket, websocket
+
+    async def fake_stream_websocket_events(
+        websocket_obj,
+        *,
+        idle_timeout_seconds: float,
+        total_timeout_seconds: float | None,
+        max_event_bytes: int,
+        enforce_openai_sdk_contract: bool = True,
+    ):
+        del websocket_obj, idle_timeout_seconds, total_timeout_seconds, max_event_bytes, enforce_openai_sdk_contract
+        yield ('data: {"type": "response.completed", "response": {"id": "resp_1"}}\n\n', "response.completed")
+
+    monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
+    monkeypatch.setattr(proxy_module, "_stream_websocket_events", fake_stream_websocket_events)
+
+    payload: JsonObject = {
+        "model": "gpt-5.1",
+        "input": [{"role": "user", "content": "hello"}],
+        "metadata": {"values": list(range(50)), "n": 1},
+    }
+    events = [
+        event
+        async for event in proxy_module._stream_responses_via_websocket(
+            payload_dict=payload,
+            url="https://chatgpt.com/backend-api/codex/responses",
+            headers={"originator": "codex_cli_rs"},
+            client_session=cast(proxy_module.aiohttp.ClientSession, SimpleNamespace()),
+            effective_total_timeout=5.0,
+            effective_connect_timeout=8.0,
+            effective_idle_timeout=45.0,
+            max_event_bytes=1024,
+            raise_for_status=True,
+        )
+    ]
+
+    assert len(events) == 1
+    assert len(websocket.sent_json) == 1
+    assert len(websocket.sent) == 1
+    assert websocket.sent[0] == json.dumps(websocket.sent_json[0], ensure_ascii=True, separators=(",", ":"))
+
+
 async def test_stream_responses_via_websocket_releases_in_flight_bytes_on_connect_failure(monkeypatch):
     budget = proxy_module._ResponseCreateInFlightBudget(10_000)
     monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
@@ -11685,7 +11824,8 @@ async def test_stream_responses_websocket_broken_pipe_is_not_replayable_upstream
     logged_completions: list[dict[str, object]] = []
 
     class _BrokenPipeWsResponse(_WsResponse):
-        async def send_json(self, payload: dict[str, object]) -> None:
+        async def send_json(self, payload: dict[str, object], dumps: Callable[[object], str] | None = None) -> None:
+            del dumps
             self.sent_json.append(payload)
             raise BrokenPipeError(32, "Broken pipe")
 

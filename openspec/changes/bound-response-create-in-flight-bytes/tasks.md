@@ -46,3 +46,23 @@
 - [x] 3.5 Rejection test spies on `_prepare_websocket_response_create_payload`
   and asserts a refused request never prepares; admitted-stream test asserts
   preparation still happens.
+
+## 4. CodeRabbit review follow-up, round 2 (PR #2792, 2026-12-07)
+
+- [x] 4.1 Estimator counts ordinary ASCII runs with C-level scanning
+  (`_JSON_SAFE_ASCII_RUN`) instead of a per-character Python loop; exactness
+  test extended with a ~1 MiB base64 payload.
+- [x] 4.2 HTTP bridge path explicitly excluded from this budget in the spec:
+  bridge sends are bounded per session/per account and bypass the bridge
+  over the transport budget; a process-wide bridge byte lease needs a
+  lease-lifetime design across durable replay, retry, and session handoff
+  (follow-up work, not this change).
+- [x] 4.3 Upstream-payload trace serialization for the websocket path moved
+  inside the reservation scope: the outer function no longer serializes
+  the websocket payload upfront for tracing; the websocket generator logs
+  the payload after admission. Regression tests at the `stream_responses`
+  level for refused (no payload trace) and admitted (payload traced).
+- [x] 4.4 The websocket loop wraps `_stream_responses_via_websocket` in
+  `contextlib.aclosing`, so closing the outer stream closes the inner
+  generator — and frees its byte reservation — synchronously; regression
+  test closes the stream mid-flight and asserts the budget is 0 on return.

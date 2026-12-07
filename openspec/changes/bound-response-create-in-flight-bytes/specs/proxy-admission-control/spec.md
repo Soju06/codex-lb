@@ -19,12 +19,30 @@ runs, so a failing or cancelled cleanup cannot strand the reservation.
 The estimate MUST count the bytes `json.dumps(..., ensure_ascii=True)`
 produces for every string value and dict key, including escaping of
 non-ASCII characters, quotes, backslashes, control characters, and DEL.
+The estimate MUST NOT scan large ASCII payloads with a per-character
+Python loop: ordinary ASCII runs MUST be counted with C-level scanning,
+so sizing a 13 MiB base64 payload does not block the event loop.
 Admission is evaluated on the estimated unslimmed payload: a request whose
 estimated bytes exceed the total budget is rejected even if slimming would
 reduce it below the per-request cap — this is intentional, so admission
 never requires building the payload copies. When a single request alone
 exceeds the total budget, the 429 MUST tell the client to reduce the
-request instead of retrying it unchanged.
+request instead of retrying it unchanged. A request that is refused MUST
+not pay for a full payload serialization first: the upstream-payload trace
+serialization for the websocket path MUST happen only after the budget
+admits the request. Closing the outer stream MUST close the inner
+websocket stream synchronously, so the reservation is freed by the close
+itself and not by the event loop's async-generator finalizer.
+
+This requirement covers the non-bridge upstream websocket stream path
+(`_stream_responses_via_websocket`). The HTTP bridge path
+(`app/modules/proxy/_service/http_bridge/`) is explicitly out of scope
+for this change: bridge sends hold one `response.create` at a time per
+session behind the per-session response-create gate and the per-account
+lease, and payloads over the websocket transport budget bypass the bridge
+to this budgeted path. A process-wide byte lease for bridge sends needs a
+lease-lifetime design across durable replay, retry, and session handoff,
+which is follow-up work, not this change.
 
 #### Scenario: Concurrent large requests are rejected before the copies are made
 
@@ -79,3 +97,30 @@ request instead of retrying it unchanged.
 - **WHEN** a `response.create` request arrives whose estimated unslimmed bytes exceed the total budget, even though slimming its historical images would bring it under the per-request cap
 - **THEN** it is rejected with `429` and code `response_create_bytes_budget_exceeded`
 - **AND** the error tells the client the single request exceeds the total budget and to reduce the request instead of retrying it unchanged
+
+#### Scenario: A refused request is not serialized for tracing first
+
+- **GIVEN** upstream-payload tracing is enabled
+- **WHEN** a `response.create` request arrives whose estimated bytes exceed the remaining budget
+- **THEN** it is rejected with `429` and code `response_create_bytes_budget_exceeded`
+- **AND** no upstream-payload trace entry is logged for the refused request
+
+#### Scenario: An admitted request still logs its upstream payload
+
+- **GIVEN** upstream-payload tracing is enabled
+- **WHEN** a `response.create` request is admitted by the budget
+- **THEN** its upstream payload is logged once the reservation is held
+
+#### Scenario: Closing the stream frees its bytes synchronously
+
+- **GIVEN** a `response.create` stream held bytes from the budget
+- **WHEN** the consumer closes the stream after receiving an event
+- **THEN** its bytes are released before the close returns
+- **AND** a later request of the same size is admitted without waiting for the async-generator finalizer
+
+#### Scenario: The HTTP bridge path is out of scope for this budget
+
+- **GIVEN** a `response.create` request is routed through the HTTP bridge
+- **WHEN** it is sent upstream
+- **THEN** it is not charged against this in-flight byte budget
+- **AND** it is still bounded by the per-session response-create gate, the per-account lease, and the per-request websocket transport budget that bypasses the bridge for oversized payloads

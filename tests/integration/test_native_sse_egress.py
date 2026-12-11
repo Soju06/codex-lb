@@ -251,6 +251,8 @@ def _local_h2_tls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ssl.SSLCon
 async def test_native_h2_keepalive_on_quiet_stream(
     native_worker: SubprocessNativeEgressClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
+    monkeypatch.setenv("no_proxy", "localhost,127.0.0.1")
     finished = asyncio.get_running_loop().create_future()
 
     async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

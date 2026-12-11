@@ -387,7 +387,7 @@ def test_http_bridge_full_resend_shape_preserves_validated_raw_string_boundary(
     )
 
     assert http_bridge_helpers_module._http_bridge_payload_looks_like_full_resend(payload) is expected
-    revalidated = ResponsesRequest.model_validate(payload)
+    revalidated = ResponsesRequest.model_validate(payload.model_dump_for_http_bridge_owner_forwarding())
     assert http_bridge_helpers_module._http_bridge_payload_looks_like_full_resend(revalidated) is expected
 
 

@@ -1059,44 +1059,43 @@ class _HTTPBridgeMixin(
                                             key=key,
                                             owner_process_epoch=_owner_process_epoch(durable_lookup, owner_instance),
                                         )
+                            elif _http_bridge_has_durable_recovery_anchor(
+                                previous_response_id=previous_response_id,
+                                durable_lookup=durable_lookup,
+                            ):
+                                if PROMETHEUS_AVAILABLE and bridge_durable_recover_total is not None:
+                                    bridge_durable_recover_total.labels(path="owner_missing").inc()
+                                _log_http_bridge_event(
+                                    "owner_mismatch_local_recover",
+                                    key,
+                                    account_id=None,
+                                    model=request_model,
+                                    detail=(
+                                        "expected_instance="
+                                        f"{owner_instance}, current_instance={current_instance}, "
+                                        "outcome=local_recover"
+                                    ),
+                                    cache_key_family=key.affinity_kind,
+                                    model_class=_extract_model_class(request_model) if request_model else None,
+                                    owner_check_applied=True,
+                                )
+                                force_durable_takeover = True
                             else:
-                                if _http_bridge_has_durable_recovery_anchor(
-                                    previous_response_id=previous_response_id,
-                                    durable_lookup=durable_lookup,
-                                ):
-                                    if PROMETHEUS_AVAILABLE and bridge_durable_recover_total is not None:
-                                        bridge_durable_recover_total.labels(path="owner_missing").inc()
-                                    _log_http_bridge_event(
-                                        "owner_mismatch_local_recover",
-                                        key,
-                                        account_id=None,
-                                        model=request_model,
-                                        detail=(
-                                            "expected_instance="
-                                            f"{owner_instance}, current_instance={current_instance}, "
-                                            "outcome=local_recover"
-                                        ),
-                                        cache_key_family=key.affinity_kind,
-                                        model_class=_extract_model_class(request_model) if request_model else None,
-                                        owner_check_applied=True,
-                                    )
-                                    force_durable_takeover = True
-                                else:
-                                    _log_http_bridge_event(
-                                        "owner_mismatch_local_recover",
-                                        key,
-                                        account_id=None,
-                                        model=request_model,
-                                        detail=(
-                                            "expected_instance="
-                                            f"{owner_instance}, current_instance={current_instance}, "
-                                            "outcome=local_recover_no_forward"
-                                        ),
-                                        cache_key_family=key.affinity_kind,
-                                        model_class=_extract_model_class(request_model) if request_model else None,
-                                        owner_check_applied=True,
-                                    )
-                                    force_durable_takeover = True
+                                _log_http_bridge_event(
+                                    "owner_mismatch_local_recover",
+                                    key,
+                                    account_id=None,
+                                    model=request_model,
+                                    detail=(
+                                        "expected_instance="
+                                        f"{owner_instance}, current_instance={current_instance}, "
+                                        "outcome=local_recover_no_forward"
+                                    ),
+                                    cache_key_family=key.affinity_kind,
+                                    model_class=_extract_model_class(request_model) if request_model else None,
+                                    owner_check_applied=True,
+                                )
+                                force_durable_takeover = True
                         else:
                             _log_http_bridge_event(
                                 "prompt_cache_locality_miss",

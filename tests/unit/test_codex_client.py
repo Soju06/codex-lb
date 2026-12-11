@@ -1144,3 +1144,37 @@ async def test_request_via_socks_proxy_unbuffered_transfers_session_ownership(
 
     assert isinstance(response, codex_module._SessionOwnedResponse)
     assert close_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_exhausted_fallback_transport_error_carries_last_attempted_route(
+    route: ResolvedUpstreamRoute,
+) -> None:
+    client = CodexClient(_ProxyConnectFailureSession(fail_all=True))
+
+    with pytest.raises(CodexTransportError) as exc_info:
+        await client.request_with_route_metadata(
+            "POST",
+            "https://upstream.test",
+            route=route,
+            buffer_response=False,
+            json={"x": 1},
+        )
+
+    assert exc_info.value.route is not None
+    assert exc_info.value.route.endpoint_id == "ep_2"
+    assert exc_info.value.fallback_used is True
+
+
+@pytest.mark.asyncio
+async def test_exhausted_websocket_fallback_transport_error_carries_last_attempted_route(
+    route: ResolvedUpstreamRoute,
+) -> None:
+    client = CodexClient(_WsFailSession())
+
+    with pytest.raises(CodexTransportError) as exc_info:
+        await client.open_ws_with_route_metadata("wss://upstream.test", route=route)
+
+    assert exc_info.value.route is not None
+    assert exc_info.value.route.endpoint_id == "ep_2"
+    assert exc_info.value.fallback_used is True

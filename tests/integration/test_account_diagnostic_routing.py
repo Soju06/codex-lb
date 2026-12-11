@@ -4,9 +4,13 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import aiohttp
 import pytest
+from aiohttp.client_reqrep import ConnectionKey
 from sqlalchemy import select
 
+from app.core.clients import codex as codex_module
+from app.core.clients import proxy as proxy_module
 from app.core.clients.codex import CodexTransportError
 from app.core.crypto import TokenEncryptor
 from app.core.utils.time import utcnow
@@ -263,3 +267,62 @@ async def test_quota_warmup_failure_is_routed_and_recorded(db_setup, transports,
             assert row.upstream_proxy_pool_id == "bound-pool"
             assert row.upstream_proxy_endpoint_id is None
             assert row.upstream_proxy_fail_closed_reason == expected
+
+
+async def test_quota_warmup_fallback_failure_logs_fallback_endpoint(db_setup, transports, monkeypatch):
+    await _seed()
+    async with SessionLocal() as session:
+        fallback_endpoint = ProxyEndpoint(
+            id="bound-endpoint-fallback",
+            name="Bound fallback endpoint",
+            scheme="http",
+            host="fallback-proxy.example.test",
+            port=8081,
+            is_active=True,
+        )
+        session.add(fallback_endpoint)
+        session.add(
+            ProxyPoolMember(
+                id="member-fallback",
+                pool_id="bound-pool",
+                endpoint_id="bound-endpoint-fallback",
+                sort_order=1,
+            )
+        )
+        await session.commit()
+
+    attempted_proxies: list[str | None] = []
+
+    class _FailingSession:
+        async def request(self, method: str, url: str, **kwargs):
+            attempted_proxies.append(kwargs.get("proxy"))
+            key = ConnectionKey("proxy.example.test", 8080, False, False, None, None, None)
+            raise aiohttp.ClientProxyConnectionError(key, OSError("connect refused"))
+
+        async def close(self) -> None:
+            return None
+
+    @asynccontextmanager
+    async def lease_session(session=None):
+        yield object()
+
+    monkeypatch.setattr(proxy_module, "lease_http_session", lease_session)
+    monkeypatch.setattr(proxy_module, "_DEFAULT_UPSTREAM_STREAM_TRANSPORT", "http")
+    monkeypatch.setattr(proxy_module, "create_codex_session", lambda: _FailingSession())
+    monkeypatch.setattr(codex_module, "discover_native_egress_client", lambda: None)
+
+    async with SessionLocal() as session:
+        result = await warmup.QuotaWarmupService(session).warm_now(
+            account_id="bound-seat", model="gpt-5.4-mini", force_probe=True
+        )
+
+    assert result.status == "failed", result
+    assert len(attempted_proxies) == 2
+    async with SessionLocal() as session:
+        row = await session.scalar(select(RequestLog).where(RequestLog.request_id == result.request_id))
+        assert row is not None
+        assert row.status == "error"
+        assert row.upstream_proxy_route_mode == "account_bound"
+        assert row.upstream_proxy_pool_id == "bound-pool"
+        assert row.upstream_proxy_endpoint_id == "bound-endpoint-fallback"
+        assert row.upstream_proxy_fallback_used is True

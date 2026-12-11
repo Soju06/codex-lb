@@ -1707,6 +1707,16 @@
         "code",
         "test"
       ]
+    },
+    {
+      "login": "mgoulart",
+      "name": "Micah Goulart",
+      "avatar_url": "https://avatars.githubusercontent.com/u/1581297?v=4",
+      "profile": "https://github.com/mgoulart",
+      "contributions": [
+        "code",
+        "test"
+      ]
     }
   ],
   "contributorsPerLine": 7,

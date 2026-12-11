@@ -93,6 +93,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_eventless_max_keepalive_count,
     _http_bridge_eventless_timeout_message,
     _http_bridge_is_context_overflow_error,
+    _http_bridge_is_continuity_owner_policy_conflict,
     _http_bridge_is_explicit_previous_response_rejection,
     _http_bridge_is_previous_response_owner_unavailable,
     _http_bridge_models_compatible,
@@ -276,6 +277,10 @@ from app.modules.proxy.replay_safety import (
     responses_input_suffix_matches_pending_tool_calls,
     responses_input_suffix_retains_prior_output,
     responses_payload_is_account_neutral_fresh_replay,
+)
+from app.modules.proxy.request_policy import (
+    client_reasoning_effort_for_log,
+    retain_configuration_update_effort,
 )
 from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED
 
@@ -1209,7 +1214,7 @@ class _HTTPBridgeStreamingMixin:
                             start=bridge_attempt_started_at,
                             error_code=bridge_error_code,
                             error_message=bridge_error_message or "Continuity owner account is unavailable",
-                            reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                            reasoning_effort=client_reasoning_effort_for_log(payload),
                             service_tier=payload.service_tier,
                             useragent=useragent,
                             useragent_group=useragent_group,
@@ -1321,6 +1326,7 @@ class _HTTPBridgeStreamingMixin:
         dead_owner_anchor = False
         dead_owner_process_epoch_mismatch = False
         request_id = _denied_anchor_request_id or ensure_request_id()
+        retain_configuration_update_effort(payload)
         dashboard_settings = await _service_get_settings_cache().get()
         runtime_config = _http_bridge_runtime_config(dashboard_settings, _service_get_settings())
         if deferred_account_backoff_tracker is None:
@@ -2272,12 +2278,19 @@ class _HTTPBridgeStreamingMixin:
             nonlocal effective_payload
             nonlocal owner_retirement_attempted
             nonlocal preferred_account_has_continuity_provenance
+            nonlocal proxy_injected_previous_response_id
             nonlocal request_state
             nonlocal text_data
 
             if owner_retirement_attempted:
                 return False
-            if not _http_bridge_is_previous_response_owner_unavailable(exc):
+            # A policy-excluded owner is retired on the same terms: the
+            # repository only writes when the owner itself is unavailable and
+            # cannot return in time, so a healthy excluded owner stays put.
+            if not (
+                _http_bridge_is_previous_response_owner_unavailable(exc)
+                or _http_bridge_is_continuity_owner_policy_conflict(exc)
+            ):
                 return False
             if payload.previous_response_id is not None or rewritten_file_account_id is not None:
                 return False
@@ -2292,6 +2305,11 @@ class _HTTPBridgeStreamingMixin:
                 return False
             if durable_lookup.account_id != retiring_account_id:
                 return False
+            # Releasing the owner also releases its conversation anchor. Only a
+            # context-preserving client resend can stand alone on its replacement.
+            if not durable_full_resend_allows_account_neutral_replay():
+                return False
+            assert durable_full_resend_fresh_payload is not None
             owner_retirement_attempted = True
             retired = await self._durable_bridge.retire_continuity_owner_if_unavailable(
                 session_id=durable_lookup.session_id,
@@ -2315,10 +2333,8 @@ class _HTTPBridgeStreamingMixin:
                 model_class=_extract_model_class(payload.model) if payload.model else None,
                 owner_check_applied=True,
             )
-            # Send the body the client actually sent, minus the anchor only the
-            # retired owner could resolve. ``untrimmed_effective_payload`` is
-            # the pre-trim copy the other anchor-free retries already use.
-            effective_payload = _http_bridge_payload_without_previous_response_id(untrimmed_effective_payload)
+            effective_payload = durable_full_resend_fresh_payload
+            proxy_injected_previous_response_id = False
             request_state, text_data = prepare_bridge_request(effective_payload)
             request_state.enforce_openai_sdk_contract = enforce_openai_sdk_contract
             request_state.affinity_policy = affinity

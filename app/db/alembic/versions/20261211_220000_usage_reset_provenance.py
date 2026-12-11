@@ -3,8 +3,8 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = "20261130_000000_usage_reset_provenance"
-down_revision = "20260918_000000_merge_scim_and_overflow_heads"
+revision = "20261211_220000_usage_reset_provenance"
+down_revision = "20261211_000000_merge_cache_write_and_model_source_heads"
 branch_labels = None
 depends_on = None
 

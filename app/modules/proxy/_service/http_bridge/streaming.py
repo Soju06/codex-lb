@@ -1964,9 +1964,12 @@ class _HTTPBridgeStreamingMixin:
             )
             else request_state.preferred_account_id
         )
+        durable_full_resend_requires_bridge_owner = (
+            durable_full_resend_proof is not None and durable_full_resend_is_account_neutral is not True
+        )
         request_state.preferred_account_id = (
             durable_lookup.account_id
-            if durable_lookup is not None and durable_full_resend_proof is not None
+            if durable_lookup is not None and durable_full_resend_requires_bridge_owner
             else continuity_preferred_account_id
         )
         if (
@@ -2305,7 +2308,7 @@ class _HTTPBridgeStreamingMixin:
                 return False
             if payload.previous_response_id is not None or rewritten_file_account_id is not None:
                 return False
-            if durable_full_resend_proof is not None:
+            if durable_full_resend_requires_bridge_owner:
                 # This unanchored body is authorized only for its durable
                 # owner. Account-neutral recovery has its own projection
                 # and eligibility check; retirement cannot bypass them.
@@ -2562,7 +2565,7 @@ class _HTTPBridgeStreamingMixin:
                     preferred_account_id=request_state.preferred_account_id,
                     preferred_account_has_continuity_provenance=preferred_account_has_continuity_provenance,
                     fallback_on_preferred_account_unavailable=not (
-                        file_required_preferred_account or durable_full_resend_proof is not None
+                        file_required_preferred_account or durable_full_resend_requires_bridge_owner
                     ),
                     request_usage_budget=request_state.request_usage_budget,
                     request_deadline=request_deadline,
@@ -3439,7 +3442,7 @@ class _HTTPBridgeStreamingMixin:
             bridge_session_key.strength == "soft"
             and request_state.previous_response_id is None
             and not file_required_preferred_account
-            and durable_full_resend_proof is None
+            and not durable_full_resend_requires_bridge_owner
         )
         try:
             yielded_any = False

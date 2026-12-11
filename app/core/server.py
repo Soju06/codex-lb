@@ -74,6 +74,12 @@ class GracefulDrainServer(uvicorn.Server):
         shutdown_state.commit_shutdown(timeout_seconds=self._drain_timeout_seconds)
         super().handle_exit(sig, frame)
 
+    async def _shutdown_and_wait_for_http_close(self, sockets: list[socket.socket] | None) -> None:
+        await super().shutdown(sockets=sockets)
+        pending = shutdown_state.pending_http_client_closes()
+        if pending:
+            await asyncio.wait(pending)
+
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
         shutdown_state.set_post_drain_cleanup_timeout_seconds(self._post_drain_cleanup_timeout_seconds)
         shutdown_state.commit_shutdown(timeout_seconds=self._drain_timeout_seconds)
@@ -96,7 +102,7 @@ class GracefulDrainServer(uvicorn.Server):
         setattr(self.config, "timeout_graceful_shutdown", bounded_timeout)
         shutdown_wait_timeout = remaining + self._post_drain_cleanup_timeout_seconds
         shutdown_task = asyncio.create_task(
-            super().shutdown(sockets=sockets),
+            self._shutdown_and_wait_for_http_close(sockets),
             name="uvicorn-post-drain-shutdown",
         )
         restore_timeout_on_return = True

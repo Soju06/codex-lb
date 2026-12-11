@@ -6,7 +6,7 @@ import os
 import shutil
 import sqlite3
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, closing
 from pathlib import Path
 from tempfile import NamedTemporaryFile, mkdtemp
@@ -51,15 +51,18 @@ def repair_metadata(home: Path, provider: str, session_ids: Sequence[str], progr
     backup = Path(mkdtemp(prefix="repair-", dir=backup_root))
     try:
         _backup(changed, home, backup, progress)
-        _check_plan(plan)
         with ExitStack() as transactions:
+            guarded_paths = {item.path for item in plan.rows} - {item.path for item in changed.rows}
+            guards = _check_plan(plan, transactions=transactions, guarded_paths=guarded_paths)
             progress("sqlite", 0)
             for path in sorted({item.path for item in changed.rows}):
                 rows = [item for item in changed.rows if item.path == path]
                 if path.is_symlink() or any(file_identity(path)[:2] != item.identity for item in rows):
                     raise ValueError(f"State database changed before update: {path}")
                 _stage_state_updates(transactions, path, rows, provider, progress)
-            # Keep direct SQLite transactions open until all JSONL rewrites succeed.
+            for verify_guard in guards:
+                verify_guard()
+            # Keep direct SQLite transactions and mounted guards open until all JSONL rewrites succeed.
             progress("rewrite", 0)
             for item in changed.jsonl:
                 _rewrite(item, headers[item.path], progress)
@@ -117,23 +120,37 @@ def _preserve_owner(temp: Path, target: Path) -> None:
         raise ValueError(f"Cannot preserve session file owner; refusing cross-owner replacement: {target}") from exc
 
 
-def _check_plan(plan: MetadataPlan) -> None:
+def _check_plan(
+    plan: MetadataPlan,
+    *,
+    transactions: ExitStack | None = None,
+    guarded_paths: set[Path] | None = None,
+) -> list[Callable[[], None]]:
+    guards: list[Callable[[], None]] = []
     for item in plan.jsonl:
         if item.path.is_symlink() or file_identity(item.path) != item.identity:
             raise ValueError(f"Session changed since discovery: {item.path}")
     for path in sorted({item.path for item in plan.rows}):
         if path.is_symlink():
             raise ValueError(f"State database changed since discovery: {path}")
-        with codex_session_sqlite.read_state_database(path) as conn:
-            for item in plan.rows:
-                if item.path == path:
-                    if file_identity(path)[:2] != item.identity:
-                        raise ValueError(f"State database changed since discovery: {path}")
-                    rows = conn.execute(
-                        "SELECT model_provider FROM threads WHERE id = ?", (item.session_id,)
-                    ).fetchall()
-                    if rows != [(item.provider,)]:
-                        raise ValueError(f"Session changed since discovery: {item.session_id}")
+        if transactions is not None and guarded_paths is not None and path in guarded_paths:
+            conn, verify_guard = transactions.enter_context(codex_session_sqlite.guard_state_database(path))
+            guards.append(verify_guard)
+            _verify_plan_rows_in_conn(path, conn, plan.rows)
+        else:
+            with codex_session_sqlite.read_state_database(path) as conn:
+                _verify_plan_rows_in_conn(path, conn, plan.rows)
+    return guards
+
+
+def _verify_plan_rows_in_conn(path: Path, conn: sqlite3.Connection, plan_rows: Sequence[StateMetadata]) -> None:
+    for item in plan_rows:
+        if item.path == path:
+            if file_identity(path)[:2] != item.identity:
+                raise ValueError(f"State database changed since discovery: {path}")
+            rows = conn.execute("SELECT model_provider FROM threads WHERE id = ?", (item.session_id,)).fetchall()
+            if rows != [(item.provider,)]:
+                raise ValueError(f"Session changed since discovery: {item.session_id}")
 
 
 def _backup(plan: MetadataPlan, home: Path, backup: Path, progress: Progress) -> None:
@@ -150,7 +167,7 @@ def _backup(plan: MetadataPlan, home: Path, backup: Path, progress: Progress) ->
         try:
             with codex_session_sqlite.read_state_database(path) as source:
                 codex_session_sqlite.backup_database(source, backup / path.name)
-        except (sqlite3.Error, ValueError) as exc:
+        except (sqlite3.Error, ValueError, TimeoutError) as exc:
             raise ValueError(f"Cannot snapshot state database {path}: {exc}") from exc
         progress("backup", 1)
 

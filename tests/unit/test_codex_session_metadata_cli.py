@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import sqlite3
@@ -32,6 +33,32 @@ def make_home(home: Path) -> None:
 
 def snapshot(home: Path) -> dict[str, bytes]:
     return {str(path.relative_to(home)): path.read_bytes() for path in home.rglob("*") if path.is_file()}
+
+
+def _require_linux_write_lease(tmp_path: Path, *, lease_type: int | None = None) -> None:
+    if sys.platform != "linux":
+        pytest.skip("Linux write lease required")
+    import fcntl
+
+    probe = tmp_path / ".lease-probe"
+    probe.write_bytes(b"probe")
+    if lease_type is None:
+        lease_type = fcntl.F_WRLCK
+    mode = os.O_RDWR if lease_type == fcntl.F_WRLCK else os.O_RDONLY
+    try:
+        fd = os.open(probe, mode)
+    finally:
+        probe.unlink(missing_ok=True)
+    try:
+        fcntl.fcntl(fd, fcntl.F_SETLEASE, lease_type)
+    except OSError as exc:
+        if exc.errno in {errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EACCES, errno.EPERM}:
+            pytest.skip(f"Filesystem does not support Linux leases on {tmp_path}: {exc}")
+        raise
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+        os.close(fd)
 
 
 def test_preview_reports_only_mismatch_without_writing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -540,12 +567,14 @@ def test_unreadable_state_database_fails_without_partial_result(
     assert snapshot(tmp_path) == before
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux SQLite rollback locking required")
 @pytest.mark.parametrize("writable", [True, False])
 def test_mounted_backup_retains_rows_before_targeted_repair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writable: bool
 ) -> None:
     from app import codex_session_sqlite
+
+    if not writable:
+        _require_linux_write_lease(tmp_path)
 
     make_home(tmp_path)
     database = tmp_path / "state_5.sqlite"
@@ -579,12 +608,12 @@ def test_mounted_backup_retains_rows_before_targeted_repair(
     assert (tmp_path / "sessions/unrelated.jsonl").read_bytes() == before["sessions/unrelated.jsonl"]
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux write lease required")
 @pytest.mark.parametrize("obstacle", ["wal", "opener", "replace"])
 def test_refused_mounted_replacement_preserves_both_originals(tmp_path: Path, monkeypatch, obstacle: str) -> None:
     from app import codex_session_repair as repair
     from app import codex_session_sqlite
 
+    _require_linux_write_lease(tmp_path)
     make_home(tmp_path)
     database = tmp_path / "state_5.sqlite"
     with contextlib.closing(sqlite3.connect(database)) as conn, conn:
@@ -595,7 +624,6 @@ def test_refused_mounted_replacement_preserves_both_originals(tmp_path: Path, mo
     original = snapshot(tmp_path)
     connect = codex_session_sqlite.connect_sqlite
     update = repair._execute_state_updates
-    replace = Path.replace
 
     def reject_write(path: Path, *, read_only: bool = False):
         if path == database and not read_only:
@@ -608,16 +636,16 @@ def test_refused_mounted_replacement_preserves_both_originals(tmp_path: Path, mo
         with pytest.raises(BlockingIOError):
             os.close(os.open(database, os.O_RDONLY | os.O_NONBLOCK))
 
-    def reject_replacement(path: Path, target: Path):
+    def reject_replacement(replacement: Path, target: Path):
         if target == database:
             raise PermissionError("mount rejected replacement")
-        return replace(path, target)
+        return codex_session_sqlite._exchange_files(replacement, target)
 
     monkeypatch.setattr(codex_session_sqlite, "connect_sqlite", reject_write)
     if obstacle == "opener":
         monkeypatch.setattr(repair, "_execute_state_updates", open_while_staged)
     if obstacle == "replace":
-        monkeypatch.setattr(Path, "replace", reject_replacement)
+        monkeypatch.setattr(codex_session_sqlite, "_exchange_files", reject_replacement)
     reason = {
         "wal": "SQLite sidecar -wal|rollback-journal format",
         "opener": "requested access",
@@ -715,6 +743,9 @@ def test_preview_uses_only_clean_locked_rollback_snapshot(
         before = snapshot(home)
         args = ["codex-sessions", "metadata-mismatches", "--provider", "codex-lb", "--codex-home", str(home), "--json"]
         if journal == "delete":
+            import fcntl
+
+            _require_linux_write_lease(tmp_path, lease_type=fcntl.F_RDLCK)
             cli.main(args)
             result = json.loads(capsys.readouterr().out)
             assert result["mismatches"] == [{"session_id": "split", "providers": ["codex-lb", "openai"]}]
@@ -734,3 +765,120 @@ def test_preview_uses_only_clean_locked_rollback_snapshot(
             with pytest.raises(SystemExit, match="Cannot snapshot"):
                 cli.main(repair_args(home, "--provider", "codex-lb", "--session-id", "split", "--yes"))
             assert snapshot(home) == before
+
+
+def test_mounted_replacement_rolls_back_if_destination_path_was_swapped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import codex_session_sqlite
+
+    _require_linux_write_lease(tmp_path)
+    make_home(tmp_path)
+    database = tmp_path / "state_5.sqlite"
+    with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'split'")
+        conn.commit()
+    newer_db = tmp_path / "newer.sqlite"
+    newer_db.write_bytes(database.read_bytes())
+    with contextlib.closing(sqlite3.connect(newer_db)) as conn, conn:
+        conn.execute("UPDATE threads SET title = 'Restored Newer' WHERE id = 'unrelated'")
+        conn.commit()
+    newer_bytes = newer_db.read_bytes()
+
+    connect = codex_session_sqlite.connect_sqlite
+    exchange = codex_session_sqlite._exchange_files
+    swapped_in = False
+
+    def reject_write(path: Path, *, read_only: bool = False):
+        if path == database and not read_only:
+            raise sqlite3.OperationalError("unable to open database file")
+        return connect(path, read_only=read_only)
+
+    def swap_newer_db_before_publish(replacement: Path, target: Path) -> None:
+        nonlocal swapped_in
+        if target == database and not swapped_in:
+            swapped_in = True
+            newer_db.replace(database)
+        exchange(replacement, target)
+
+    monkeypatch.setattr(codex_session_sqlite, "connect_sqlite", reject_write)
+    monkeypatch.setattr(codex_session_sqlite, "_exchange_files", swap_newer_db_before_publish)
+    with pytest.raises(SystemExit, match="Database changed during replacement"):
+        cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
+    assert swapped_in
+    assert database.read_bytes() == newer_bytes
+
+
+def test_mounted_jsonl_only_repair_guards_source_before_jsonl_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+
+    from app import codex_session_sqlite
+
+    _require_linux_write_lease(tmp_path, lease_type=fcntl.F_RDLCK)
+    make_home(tmp_path)
+    database = tmp_path / "state_5.sqlite"
+    before_jsonl = (tmp_path / "sessions/split.jsonl").read_bytes()
+    connect = codex_session_sqlite.connect_sqlite
+
+    def deny_mount(path: Path, *, read_only: bool = False):
+        if path == database:
+            raise sqlite3.OperationalError("unable to open database file")
+        return connect(path, read_only=read_only)
+
+    monkeypatch.setattr(codex_session_sqlite, "connect_sqlite", deny_mount)
+    # Hold the database open for write so the mounted read lease cannot be established.
+    with database.open("r+b"):
+        with pytest.raises(SystemExit, match="Cannot obtain read lease"):
+            cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
+    assert (tmp_path / "sessions/split.jsonl").read_bytes() == before_jsonl
+
+
+def test_clean_wal_preview_leaves_no_sidecars_and_reads_active_wal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_home(tmp_path)
+    database = tmp_path / "state_5.sqlite"
+    with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    assert not (tmp_path / "state_5.sqlite-wal").exists()
+    assert not (tmp_path / "state_5.sqlite-shm").exists()
+
+    cli.main(
+        ["codex-sessions", "metadata-mismatches", "--provider", "codex-lb", "--codex-home", str(tmp_path), "--json"]
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert result["mismatches"] == [{"session_id": "split", "providers": ["codex-lb", "openai"]}]
+    assert not (tmp_path / "state_5.sqlite-wal").exists()
+    assert not (tmp_path / "state_5.sqlite-shm").exists()
+
+    # Committed WAL data in an active -wal sidecar is still read.
+    with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'split'")
+        conn.commit()
+        cli.main(
+            ["codex-sessions", "metadata-mismatches", "--provider", "codex-lb", "--codex-home", str(tmp_path), "--json"]
+        )
+    result_wal = json.loads(capsys.readouterr().out)
+    assert result_wal["mismatches"] == []
+
+
+def test_backup_database_times_out_promptly_on_competing_lock(tmp_path: Path) -> None:
+    from app import codex_session_sqlite
+
+    db_path = tmp_path / "locked.sqlite"
+    with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("CREATE TABLE threads (id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO threads VALUES ('s1')")
+
+    locker = sqlite3.connect(db_path)
+    locker.execute("BEGIN EXCLUSIVE")
+    try:
+        with contextlib.closing(sqlite3.connect(db_path)) as source:
+            with pytest.raises(TimeoutError, match="Timed out backing up"):
+                codex_session_sqlite.backup_database(source, tmp_path / "backup.sqlite", timeout_seconds=0.2)
+    finally:
+        locker.rollback()
+        locker.close()

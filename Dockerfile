@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
-FROM ghcr.io/astral-sh/uv:0.13.10 AS uv-bin
+FROM ghcr.io/astral-sh/uv:0.13.12 AS uv-bin
 
-FROM rust:1.99.1-slim-trixie AS native-egress-build
+FROM rust:1.100.0-slim-trixie AS native-egress-build
 
 WORKDIR /src
 
@@ -23,7 +23,7 @@ RUN --mount=type=cache,target=/root/.bun/install/cache \
 COPY frontend ./
 RUN bun run build
 
-FROM python:3.14-slim-trixie AS python-build
+FROM python:3.15-slim-trixie AS python-build
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -38,10 +38,15 @@ RUN python -m venv --without-pip /opt/venv
 ENV PATH="/opt/venv/bin:/usr/local/bin:$PATH"
 
 COPY pyproject.toml uv.lock ./
+# zstandard must build from source until it publishes CPython 3.15 wheels.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-install-project --extra metrics --extra tracing
+    apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev \
+    && uv sync --frozen --no-dev --no-install-project --extra metrics --extra tracing \
+    && apt-get purge -y --auto-remove gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
 
-FROM python:3.14-slim-trixie AS runtime
+FROM python:3.15-slim-trixie AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

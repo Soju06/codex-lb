@@ -551,10 +551,13 @@ def _create_backup(
         for index, path in enumerate(jsonl_files, len(state_dbs) + 1):
             destination = backup_dir / path.relative_to(codex_home)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                os.link(path, destination)
-            except OSError:
+            if path.is_symlink():
                 shutil.copy2(path, destination)
+            else:
+                try:
+                    os.link(path, destination)
+                except OSError:
+                    shutil.copy2(path, destination)
             _progress(progress_callback, "backup", index, total)
 
     except Exception as exc:

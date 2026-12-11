@@ -385,3 +385,42 @@ def test_container_cgroup_detection_is_scoped_to_retag_module(tmp_path: Path) ->
     cgroup.write_text("0::/docker/container-id\n", encoding="utf-8")
 
     assert codex_sessions_retag._cgroup_mentions_container(cgroup) is True
+
+
+def test_retag_copies_symlinked_jsonl_backup_and_preserves_target(tmp_path: Path) -> None:
+    codex_home = tmp_path / ".codex"
+    target_file = codex_home / "rollout.data"
+    session_file = codex_home / "sessions" / "2026" / "link.jsonl"
+    regular_file = codex_home / "sessions" / "2026" / "regular.jsonl"
+    _write_jsonl(target_file, [{"model_provider": "openai", "id": "sym"}])
+    _write_jsonl(regular_file, [{"model_provider": "openai", "id": "reg"}])
+    session_file.parent.mkdir(parents=True, exist_ok=True)
+    session_file.symlink_to("../../rollout.data")
+
+    original_regular_ino = regular_file.stat().st_ino
+    original_target_ino = target_file.stat().st_ino
+
+    result = retag_codex_sessions(
+        codex_home=codex_home,
+        source_provider="openai",
+        target_provider="codex-lb",
+    )
+
+    assert result.jsonl_files_updated == 2
+    assert result.backup_path is not None
+
+    backup_symlink_copy = result.backup_path / "sessions" / "2026" / "link.jsonl"
+    assert backup_symlink_copy.is_file()
+    assert not backup_symlink_copy.is_symlink()
+    assert backup_symlink_copy.stat().st_ino != original_target_ino
+    assert json.loads(backup_symlink_copy.read_text(encoding="utf-8").splitlines()[0])["model_provider"] == "openai"
+
+    backup_regular = result.backup_path / "sessions" / "2026" / "regular.jsonl"
+    assert backup_regular.is_file()
+    assert not backup_regular.is_symlink()
+    assert backup_regular.stat().st_ino == original_regular_ino
+    assert json.loads(backup_regular.read_text(encoding="utf-8").splitlines()[0])["model_provider"] == "openai"
+
+    assert not session_file.is_symlink()
+    assert json.loads(session_file.read_text(encoding="utf-8").splitlines()[0])["model_provider"] == "codex-lb"
+    assert json.loads(target_file.read_text(encoding="utf-8").splitlines()[0])["model_provider"] == "openai"

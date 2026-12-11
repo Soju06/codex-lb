@@ -57,6 +57,24 @@ Compose volume. If that guard fires, run the `postgres-upgrade` profile above be
 It also refuses nested `/var/lib/postgresql/data` directories that still report a pre-18 major version, because those
 layouts need an explicit pg_upgrade before the Postgres 18 container can safely open them.
 
+## Recovering an image rollback with an unknown revision
+
+If startup reports a revision unknown to the image, first deploy a matching or newer image. An older image cannot infer compatibility from the revision label.
+
+Stamping changes migration metadata only. It does not undo schema changes, restore data or cancel database transactions. Even additive changes can break old readers or writes through new constraints and defaults.
+
+Use a metadata-only stamp for an image rollback only after these checks:
+
+1. Stop application writers and migration jobs. Confirm their database transactions have ended, including server-side queries from an interrupted deployment. Stopping a container alone is not proof.
+2. Preserve a consistent, recoverable backup of the current database, its encryption key and required data files. Record the current image, database target and recorded revisions. Do not replace newer writes with an old backup.
+3. On a disposable copy, verify that the rollback image can read and write the existing schema and data. Review every intervening schema and data migration, including incomplete backfills. If compatibility is unknown or incompatible, keep the matching image or plan a reviewed downgrade using the required migration scripts.
+4. Select the exact revision expected by the rollback image. Use a build containing both the recorded and target revisions. The old build cannot stamp an unknown current revision; do not delete or purge migration metadata to bypass that error.
+5. Only after those checks, run `python -m app.db.migrate stamp <revision>` in that migration-capable build, replacing `<revision>` with the verified target. Keep the same explicit database configuration. Do not use the newer build's `head`, which can name a different revision.
+6. Keep traffic stopped. Run `python -m app.db.migrate current` and `python -m app.db.migrate check` from the rollback image against the same database. Confirm the recorded revision. If the physical schema retains newer objects, `check` exits nonzero with `schema_drift_detected`. Compare every diff with the rehearsal. Stop if any diff is unexpected or if compatibility remains uncertain.
+7. If every difference is expected and was accepted during rehearsal, set `CODEX_LB_DATABASE_MIGRATIONS_FAIL_FAST=false` only on the rollback image and record the temporary override. It relaxes the startup guard for migration failures as well as drift. Verify that startup and the rehearsed reads and writes succeed before resuming traffic. Restore the default when a matching image is redeployed after verifying schema alignment. Use a reviewed physical downgrade if retaining the drift is unacceptable.
+
+For example, a newer image may add a nullable column that the rollback image ignores. The column appears in the drift output even when reads and writes pass. A removed column or an unfinished backfill required by the older release rules out a metadata-only rollback.
+
 ---
 
 ## Advisory migration measurements

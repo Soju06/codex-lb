@@ -113,7 +113,7 @@ from app.modules.request_logs.repository import PreviousResponseOwnerRecord, Req
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
 from app.modules.usage.updater import UsageUpdater
 from tests.simulation.virtual_time import VirtualClock
-from tests.unit._proxy_test_helpers import runtime_basic_auth_url
+from tests.unit._proxy_test_helpers import WindowsOSError, runtime_basic_auth_url
 from tests.unit.hypothesis_strategies import json_objects, json_values
 
 pytestmark = pytest.mark.unit
@@ -2963,6 +2963,27 @@ def test_normalize_unsupported_reasoning_effort_rewrites_minimal_to_low(caplog):
     assert payload.reasoning is not None
     assert payload.reasoning.effort == "low"
     assert any("reasoning_effort_normalized" in record.message for record in caplog.records)
+
+
+def test_log_effort_reports_the_normalized_request_level_fallback():
+    """A normalized request-level effort is what reaches upstream, so log that."""
+    from app.core.openai.requests import ResponsesReasoning
+
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.5",
+            "instructions": "hello",
+            "input": [],
+        }
+    )
+    payload.reasoning = ResponsesReasoning(effort="minimal")
+    registry = _build_registry_with_model("gpt-5.5", ["medium", "high"])
+
+    proxy_request_policy.apply_api_key_enforcement(payload, None, registry=registry)
+
+    assert payload.reasoning is not None
+    assert payload.reasoning.effort == "medium"
+    assert proxy_request_policy.client_reasoning_effort_for_log(payload) == "medium"
 
 
 def test_normalize_unsupported_reasoning_effort_rewrites_a_model_absent_from_the_snapshot():
@@ -9201,7 +9222,8 @@ async def test_stream_responses_maps_typed_dns_failure_with_failed_session_prove
 
 
 @pytest.mark.asyncio
-async def test_stream_responses_raw_route_oserror_is_neutral_but_not_replayed(monkeypatch):
+@pytest.mark.parametrize("winerror", [None, 1231, 1232])
+async def test_stream_responses_raw_route_oserror_is_neutral_but_not_replayed(monkeypatch, winerror):
     class Settings:
         upstream_base_url = "https://chatgpt.com/backend-api"
         upstream_connect_timeout_seconds = 8.0
@@ -9213,12 +9235,25 @@ async def test_stream_responses_raw_route_oserror_is_neutral_but_not_replayed(mo
     class _AmbiguousRouteFailureSession:
         def post(self, url: str, **kwargs: object):
             del url, kwargs
-            raise OSError(errno.ENETUNREACH, "Network is unreachable")
+            if winerror is None:
+                raise OSError(errno.ENETUNREACH, "Network is unreachable")
+            raise WindowsOSError(winerror)
+
+    failures: list[Exception] = []
+
+    class _CircuitBreakerStub:
+        async def pre_call_check(self) -> bool:
+            return False
+
+        async def _record_failure(self, exc: Exception) -> None:
+            failures.append(exc)
 
     session = _AmbiguousRouteFailureSession()
     monkeypatch.setattr(proxy_module, "get_settings", lambda: Settings())
     monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_start", lambda **kwargs: None)
     monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_complete", lambda **kwargs: None)
+    monkeypatch.setattr(proxy_module, "get_circuit_breaker_for_account", lambda _aid: _CircuitBreakerStub())
+    bind_resilience_toggles(SimpleNamespace(circuit_breaker_enabled=True))
     payload = ResponsesRequest.model_validate(
         {"model": "gpt-5.1", "instructions": "hi", "input": [{"role": "user", "content": "hi"}]}
     )
@@ -9239,6 +9274,61 @@ async def test_stream_responses_raw_route_oserror_is_neutral_but_not_replayed(mo
     assert _proxy_error_code(exc_info.value) == "proxy_network_unavailable"
     assert exc_info.value.retryable_same_contract is False
     assert exc_info.value.failed_session is session
+    assert failures == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("winerror", [64, 121])
+async def test_stream_responses_windows_reset_and_timeout_stay_account_attributed(monkeypatch, winerror):
+    class Settings:
+        upstream_base_url = "https://chatgpt.com/backend-api"
+        upstream_connect_timeout_seconds = 8.0
+        stream_idle_timeout_seconds = 45.0
+        log_upstream_request_payload = False
+        proxy_request_budget_seconds = 5.0
+        trace_channels = frozenset()
+
+    class _EndpointFailureSession:
+        def post(self, url: str, **kwargs: object):
+            del url, kwargs
+            raise WindowsOSError(winerror)
+
+    failures: list[Exception] = []
+
+    class _CircuitBreakerStub:
+        async def pre_call_check(self) -> bool:
+            return False
+
+        async def _record_failure(self, exc: Exception) -> None:
+            failures.append(exc)
+
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: Settings())
+    monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_start", lambda **kwargs: None)
+    monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_complete", lambda **kwargs: None)
+    monkeypatch.setattr(proxy_module, "get_circuit_breaker_for_account", lambda _aid: _CircuitBreakerStub())
+    bind_resilience_toggles(SimpleNamespace(circuit_breaker_enabled=True))
+    payload = ResponsesRequest.model_validate(
+        {"model": "gpt-5.1", "instructions": "hi", "input": [{"role": "user", "content": "hi"}]}
+    )
+
+    events = [
+        event
+        async for event in proxy_module.stream_responses(
+            payload,
+            headers={},
+            access_token="token",
+            account_id="acc_1",
+            session=cast(proxy_module.aiohttp.ClientSession, _EndpointFailureSession()),
+            upstream_stream_transport_override="http",
+        )
+    ]
+
+    assert len(events) == 1
+    failed = cast(dict[str, object], parse_sse_data_json(events[0]))
+    response = cast(dict[str, object], failed["response"])
+    error = cast(dict[str, object], response["error"])
+    assert error["code"] == "upstream_unavailable"
+    assert [getattr(failure, "winerror", None) for failure in failures] == [winerror]
 
 
 @pytest.mark.asyncio
@@ -15725,6 +15815,118 @@ async def test_stream_responses_preserves_usage_limit_reset_hint(monkeypatch):
     assert request_logs.calls[0]["error_code"] == "usage_limit_reached"
 
 
+@pytest.mark.parametrize("resets_at", [1_700_003_600, 1_700_003_600.5])
+def test_response_failed_event_from_upstream_error_preserves_reset_metadata(resets_at):
+    event = streaming_retry_module._response_failed_event_from_upstream_error(
+        "rate_limit_exceeded",
+        {"message": "quota exhausted", "resets_at": resets_at, "resets_in_seconds": 3600},
+        response_id="resp-rate-limit",
+    )
+
+    assert event["response"]["error"] == {
+        "message": "quota exhausted",
+        "type": "server_error",
+        "code": "rate_limit_exceeded",
+        "resets_at": resets_at,
+    }
+
+
+@pytest.mark.parametrize("resets_at", [float("inf"), float("-inf"), float("nan")])
+def test_response_failed_event_from_upstream_error_omits_nonfinite_reset_metadata(resets_at):
+    event = streaming_retry_module._response_failed_event_from_upstream_error(
+        "rate_limit_exceeded",
+        {"message": "quota exhausted", "resets_at": resets_at},
+        response_id="resp-rate-limit",
+    )
+
+    assert event["response"]["error"] == {
+        "message": "quota exhausted",
+        "type": "server_error",
+        "code": "rate_limit_exceeded",
+    }
+
+
+@pytest.mark.asyncio
+async def test_stream_post_refresh_transient_terminal_preserves_reset_metadata(monkeypatch):
+    """The post-refresh transient terminal must keep the upstream reset timestamp.
+
+    The last-account branch of ``_stream_post_refresh_with_capacity_recovery``
+    surfaces the exhausted retryable error directly, so it has to build that
+    ``response.failed`` through the reset-preserving helper. A wrapper that
+    carries ``resets_at`` but loses it here leaves the client guessing when the
+    quota window reopens.
+    """
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account = _make_account("acc_post_refresh_reset_metadata")
+    stream_once_calls = 0
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    # The single outer attempt makes ``can_try_other_account`` False, which is
+    # the only path that renders the terminal instead of re-raising 502.
+    monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 1)
+    monkeypatch.setattr(proxy_service, "_MAX_TRANSIENT_SAME_ACCOUNT_RETRIES", 1)
+    monkeypatch.setattr(streaming_retry_module.ProcessNetworkRecovery, "wait", AsyncMock(return_value=None))
+    monkeypatch.setattr(streaming_retry_module.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(
+        service,
+        "_select_account_with_budget_compatible",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(side_effect=[account, account]))
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+    monkeypatch.setattr(service._load_balancer, "record_errors", AsyncMock())
+    monkeypatch.setattr(service, "_write_request_log", AsyncMock())
+
+    async def fake_stream_once(*_args: object, **_kwargs: object):
+        nonlocal stream_once_calls
+        stream_once_calls += 1
+        if stream_once_calls == 1:
+            raise proxy_module.ProxyResponseError(
+                401,
+                proxy_module.openai_error("invalid_api_key", "expired", error_type="invalid_request_error"),
+            )
+        raise proxy_service._TransientStreamError(
+            "usage_limit_reached",
+            cast(
+                UpstreamError,
+                {
+                    "message": "The usage limit has been reached",
+                    "resets_at": 1_700_003_600.5,
+                    "resets_in_seconds": 3600,
+                },
+            ),
+        )
+        yield ""  # pragma: no cover
+
+    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True})
+
+    chunks = [
+        chunk
+        async for chunk in service._stream_with_retry(
+            payload,
+            {"session_id": "sid-post-refresh-reset-metadata"},
+            codex_session_affinity=False,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            request_transport="http",
+            upstream_stream_transport_override="http",
+        )
+    ]
+
+    assert stream_once_calls == 2
+    terminal = json.loads(chunks[-1].split("data: ", 1)[1])
+    assert terminal["type"] == "response.failed"
+    assert terminal["response"]["error"]["code"] == "usage_limit_reached"
+    assert terminal["response"]["error"]["resets_at"] == 1_700_003_600.5
+
+
 @pytest.mark.asyncio
 async def test_stream_with_retry_keeps_sse_alive_while_account_capacity_recovers(monkeypatch):
     settings = _make_proxy_settings()
@@ -18474,6 +18676,132 @@ async def test_stream_responses_route_keyed_owner_rewrite_settles_before_origina
     assert request_logs.calls[-1]["error_code"] == "previous_response_owner_unavailable"
     assert order == ["settle", "health:usage_limit_reached"]
     service._load_balancer.record_success.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("keyed", "upstream_path"),
+    [(True, "first_event"), (True, "later_event"), (True, "proxy_response_error"), (False, "proxy_response_error")],
+)
+async def test_stream_responses_route_health_failure_keeps_one_terminal(
+    monkeypatch,
+    caplog,
+    upstream_path: str,
+    keyed: bool,
+):
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account(f"acc_keyed_owner_rewrite_{upstream_path}")
+    api_key = _make_api_key_data(f"key_keyed_owner_rewrite_{upstream_path}")
+    reservation = proxy_service.ApiKeyUsageReservationData(
+        reservation_id=f"resv_keyed_owner_rewrite_{upstream_path}",
+        key_id=api_key.id,
+        model="gpt-5.1",
+    )
+    order: list[str] = []
+
+    async def skip_limits(*_args: object, **_kwargs: object) -> proxy_service.ApiKeyUsageReservationData | None:
+        return reservation if keyed else None
+
+    async def no_rate_limit_headers(*_args: object, **_kwargs: object) -> dict[str, str]:
+        return {}
+
+    async def settle_usage(
+        settled_api_key: ApiKeyData | None,
+        settled_reservation: proxy_service.ApiKeyUsageReservationData | None,
+        settlement: proxy_service._StreamSettlement,
+        *_args: object,
+        **kwargs: object,
+    ) -> bool:
+        assert settled_api_key is (api_key if keyed else None)
+        assert settled_reservation is (reservation if keyed else None)
+        if keyed:
+            assert kwargs.get("wait_for_settlement") is True
+        settlement.usage_settlement_transferred = True
+        if keyed:
+            order.append("settle")
+        return True
+
+    async def handle_stream_error(
+        failed_account: Account,
+        error: UpstreamError,
+        code: str,
+        http_status: int | None = None,
+        *,
+        upstream_http_status: int | None = None,
+    ) -> object:
+        del error, http_status
+        assert failed_account is account
+        if not keyed:
+            assert upstream_http_status == 429
+        order.append(f"health:{code}")
+        raise RuntimeError("injected post-terminal health write failure")
+
+    async def core_stream(*_args: object, **_kwargs: object):
+        if not keyed:
+            yield 'data: {"type":"response.created","response":{"id":"resp_owner_rewrite"}}\n\n'
+            yield 'data: {"type":"response.output_text.delta","delta":"hi"}\n\n'
+        if upstream_path == "proxy_response_error":
+            raise proxy_module.ProxyResponseError(
+                429,
+                proxy_module.openai_error("usage_limit_reached", "owner quota exhausted"),
+            )
+        if keyed and upstream_path == "later_event":
+            yield 'data: {"type":"response.created","response":{"id":"resp_owner_rewrite"}}\n\n'
+        yield (
+            'data: {"type":"response.failed","response":{"id":"resp_owner_rewrite","status":"failed",'
+            '"error":{"code":"usage_limit_reached","message":"owner quota exhausted"}}}\n\n'
+        )
+
+    monkeypatch.setattr(proxy_api, "_enforce_request_limits", skip_limits)
+    monkeypatch.setattr(proxy_api, "_rate_limit_headers_for_request", no_rate_limit_headers)
+    monkeypatch.setattr(proxy_service, "core_stream_responses", core_stream)
+    monkeypatch.setattr(
+        service,
+        "_select_account_with_budget_compatible",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    monkeypatch.setattr(
+        service,
+        "_resolve_websocket_previous_response_owner",
+        AsyncMock(return_value=account.id),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=account))
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", settle_usage)
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock(side_effect=handle_stream_error))
+    monkeypatch.setattr(service._load_balancer, "record_success", AsyncMock())
+
+    request = Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": []})
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.1",
+            "instructions": "hi",
+            "input": "continue",
+            "previous_response_id": "resp_owner_anchor" if keyed else None,
+            "stream": True,
+        }
+    )
+    response = await proxy_api._stream_responses(
+        request,
+        payload,
+        context=cast(proxy_api.ProxyContext, SimpleNamespace(service=service)),
+        api_key=api_key if keyed else None,
+    )
+
+    assert isinstance(response, StreamingResponse)
+    chunks = [chunk async for chunk in response.body_iterator]
+    body = "".join(chunk.decode() if isinstance(chunk, bytes) else str(chunk) for chunk in chunks)
+    expected_code = "previous_response_owner_unavailable" if keyed else "usage_limit_reached"
+    assert f'"code":"{expected_code}"' in body
+    assert request_logs.calls[-1]["error_code"] == expected_code
+    assert body.count('"type":"response.failed"') == 1
+    assert order == (["settle"] if keyed else []) + ["health:usage_limit_reached"]
+    service._load_balancer.record_success.assert_not_awaited()
+    health_logs = [
+        record for record in caplog.records if "Failed to write post-terminal stream health" in record.message
+    ]
+    assert len(health_logs) == 1
+    assert health_logs[0].exc_info is not None
 
 
 @pytest.mark.asyncio
@@ -26101,6 +26429,354 @@ async def test_connect_proxy_websocket_releases_stream_lease_when_failure_emit_r
 
 
 @pytest.mark.asyncio
+async def test_emit_websocket_connect_failure_tolerates_client_already_gone(monkeypatch):
+    # An upstream connect that fails slowly (DNS outage) can outlast the client;
+    # the failure must still be recorded and the emit must not raise.
+    from starlette.websockets import WebSocketDisconnect
+
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="ws_req_client_gone",
+        model="gpt-5.1",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+    )
+    write_failure = AsyncMock()
+    monkeypatch.setattr(service, "_release_websocket_request_state_reservation", AsyncMock())
+    monkeypatch.setattr(service, "_write_websocket_connect_failure", write_failure)
+    websocket = SimpleNamespace(send_text=AsyncMock(side_effect=WebSocketDisconnect(code=1006)))
+
+    await service._emit_websocket_connect_failure(
+        cast(WebSocket, websocket),
+        client_send_lock=anyio.Lock(),
+        account_id="acc_client_gone",
+        api_key=None,
+        request_state=request_state,
+        status_code=502,
+        payload=openai_error("upstream_unavailable", "connect failed"),
+        error_code="upstream_unavailable",
+        error_message="connect failed",
+    )
+
+    websocket.send_text.assert_awaited_once()
+    write_failure.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_proxy_responses_websocket_stops_queued_request_after_connect_failure_client_gone(monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+
+    from app.modules.proxy._service.websocket import mixin as ws_mixin
+
+    settings = _make_proxy_settings()
+    settings.stream_idle_timeout_seconds = 300.0
+    settings.proxy_downstream_websocket_idle_timeout_seconds = 120.0
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account("acc_ws_client_gone_queue")
+    upstream = SimpleNamespace(send_text=AsyncMock(), send_bytes=AsyncMock(), close=AsyncMock())
+    finalized_pending: list[tuple[str, str, int]] = []
+    real_fail_pending = service._fail_pending_websocket_requests
+
+    async def spy_fail_pending(*args, **kwargs):
+        pending_requests = kwargs["pending_requests"]
+        finalized_pending.append((kwargs["error_code"], kwargs["status"], len(pending_requests)))
+        return await real_fail_pending(*args, **kwargs)
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(ws_mixin, "responses_model_is_source_owned", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        service._load_balancer,
+        "select_account",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(return_value=account))
+    open_upstream = AsyncMock(
+        side_effect=[
+            proxy_module.ProxyResponseError(502, openai_error("upstream_unavailable", "connect failed")),
+            upstream,
+        ]
+    )
+    monkeypatch.setattr(service, "_open_upstream_websocket", open_upstream)
+    monkeypatch.setattr(service, "_decide_websocket_failover_action", AsyncMock(return_value="surface"))
+    monkeypatch.setattr(service, "_relay_upstream_websocket_messages", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_fail_pending_websocket_requests", spy_fail_pending)
+
+    req_a = json.dumps(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "instructions": "",
+            "input": [{"role": "user", "content": "first"}],
+            "stream": True,
+        },
+        separators=(",", ":"),
+    )
+    req_b = json.dumps(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "instructions": "",
+            "input": [{"role": "user", "content": "queued second"}],
+            "stream": True,
+        },
+        separators=(",", ":"),
+    )
+
+    class _ClientGoneDownstream(_ScriptedDownstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            del text
+            raise WebSocketDisconnect(code=1006)
+
+    downstream = _ClientGoneDownstream(req_a, req_b)
+
+    await service.proxy_responses_websocket(
+        cast(WebSocket, downstream),
+        {},
+        codex_session_affinity=False,
+        openai_cache_affinity=False,
+        api_key=None,
+    )
+    assert await service.drain_persistence_tasks(timeout_seconds=1)
+
+    open_upstream.assert_awaited_once()
+    upstream.send_text.assert_not_awaited()
+    assert [(call["error_code"], call["status"]) for call in request_logs.calls] == [
+        ("upstream_unavailable", "error"),
+    ]
+    assert finalized_pending == [("client_disconnected", "cancelled", 0)]
+    assert len(downstream._messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_proxy_responses_websocket_exits_on_disconnect_after_connect_failure_client_gone(monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+
+    from app.modules.proxy._service.websocket import mixin as ws_mixin
+
+    settings = _make_proxy_settings()
+    settings.stream_idle_timeout_seconds = 300.0
+    settings.proxy_downstream_websocket_idle_timeout_seconds = 120.0
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account("acc_ws_client_gone_disconnect")
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(ws_mixin, "responses_model_is_source_owned", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        service._load_balancer,
+        "select_account",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(return_value=account))
+    monkeypatch.setattr(
+        service,
+        "_open_upstream_websocket",
+        AsyncMock(
+            side_effect=proxy_module.ProxyResponseError(
+                502,
+                openai_error("upstream_unavailable", "connect failed"),
+            )
+        ),
+    )
+    monkeypatch.setattr(service, "_decide_websocket_failover_action", AsyncMock(return_value="surface"))
+
+    req_a = json.dumps(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "instructions": "",
+            "input": [{"role": "user", "content": "first"}],
+            "stream": True,
+        },
+        separators=(",", ":"),
+    )
+
+    class _CountingClientGoneDownstream(_ScriptedDownstreamWebSocket):
+        def __init__(self, *request_texts: str) -> None:
+            super().__init__(*request_texts)
+            self.receive_calls = 0
+
+        async def receive(self) -> dict[str, object]:
+            self.receive_calls += 1
+            return await super().receive()
+
+        async def send_text(self, text: str) -> None:
+            del text
+            raise WebSocketDisconnect(code=1006)
+
+    downstream = _CountingClientGoneDownstream(req_a)
+
+    await service.proxy_responses_websocket(
+        cast(WebSocket, downstream),
+        {},
+        codex_session_affinity=False,
+        openai_cache_affinity=False,
+        api_key=None,
+    )
+    assert await service.drain_persistence_tasks(timeout_seconds=1)
+
+    assert downstream.receive_calls == 1
+    assert [(call["error_code"], call["status"]) for call in request_logs.calls] == [
+        ("upstream_unavailable", "error"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_proxy_responses_websocket_connect_failure_client_gone_skips_queued_invalid_frame(monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+
+    from app.modules.proxy._service.websocket import mixin as ws_mixin
+
+    settings = _make_proxy_settings()
+    settings.stream_idle_timeout_seconds = 300.0
+    settings.proxy_downstream_websocket_idle_timeout_seconds = 120.0
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account("acc_ws_client_gone_invalid_frame")
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(ws_mixin, "responses_model_is_source_owned", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        service._load_balancer,
+        "select_account",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(return_value=account))
+    monkeypatch.setattr(
+        service,
+        "_open_upstream_websocket",
+        AsyncMock(
+            side_effect=proxy_module.ProxyResponseError(
+                502,
+                openai_error("upstream_unavailable", "connect failed"),
+            )
+        ),
+    )
+    monkeypatch.setattr(service, "_decide_websocket_failover_action", AsyncMock(return_value="surface"))
+
+    req_a = json.dumps(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "instructions": "",
+            "input": [{"role": "user", "content": "first"}],
+            "stream": True,
+        },
+        separators=(",", ":"),
+    )
+
+    class _CountingClientGoneDownstream(_ScriptedDownstreamWebSocket):
+        def __init__(self, *request_texts: str) -> None:
+            super().__init__(*request_texts)
+            self.receive_calls = 0
+            self.send_calls = 0
+
+        async def receive(self) -> dict[str, object]:
+            self.receive_calls += 1
+            return await super().receive()
+
+        async def send_text(self, text: str) -> None:
+            del text
+            self.send_calls += 1
+            raise WebSocketDisconnect(code=1006)
+
+    downstream = _CountingClientGoneDownstream(req_a, "not-json")
+
+    await service.proxy_responses_websocket(
+        cast(WebSocket, downstream),
+        {},
+        codex_session_affinity=False,
+        openai_cache_affinity=False,
+        api_key=None,
+    )
+    assert await service.drain_persistence_tasks(timeout_seconds=1)
+
+    assert downstream.receive_calls == 1
+    assert downstream.send_calls == 1
+    assert [(call["error_code"], call["status"]) for call in request_logs.calls] == [
+        ("upstream_unavailable", "error"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_proxy_responses_websocket_connect_failure_send_success_continues_loop(monkeypatch):
+    from app.modules.proxy._service.websocket import mixin as ws_mixin
+
+    settings = _make_proxy_settings()
+    settings.stream_idle_timeout_seconds = 300.0
+    settings.proxy_downstream_websocket_idle_timeout_seconds = 120.0
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account("acc_ws_connect_fail_continues")
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(ws_mixin, "responses_model_is_source_owned", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        service._load_balancer,
+        "select_account",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(return_value=account))
+    monkeypatch.setattr(
+        service,
+        "_open_upstream_websocket",
+        AsyncMock(
+            side_effect=proxy_module.ProxyResponseError(
+                502,
+                openai_error("upstream_unavailable", "connect failed"),
+            )
+        ),
+    )
+    monkeypatch.setattr(service, "_decide_websocket_failover_action", AsyncMock(return_value="surface"))
+
+    req_a = json.dumps(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "instructions": "",
+            "input": [{"role": "user", "content": "first"}],
+            "stream": True,
+        },
+        separators=(",", ":"),
+    )
+
+    class _CountingDownstream(_ScriptedDownstreamWebSocket):
+        def __init__(self, *request_texts: str) -> None:
+            super().__init__(*request_texts)
+            self.receive_calls = 0
+
+        async def receive(self) -> dict[str, object]:
+            self.receive_calls += 1
+            return await super().receive()
+
+    downstream = _CountingDownstream(req_a, "not-json")
+
+    await service.proxy_responses_websocket(
+        cast(WebSocket, downstream),
+        {},
+        codex_session_affinity=False,
+        openai_cache_affinity=False,
+        api_key=None,
+    )
+    assert await service.drain_persistence_tasks(timeout_seconds=1)
+
+    assert downstream.receive_calls == 3
+    assert len(downstream.sent_text) == 2
+    assert json.loads(downstream.sent_text[0])["error"]["code"] == "upstream_unavailable"
+    assert json.loads(downstream.sent_text[1])["status"] == 400
+    assert [(call["error_code"], call["status"]) for call in request_logs.calls] == [
+        ("upstream_unavailable", "error"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_connect_proxy_websocket_maps_handshake_budget_exhaustion_to_timeout_error(monkeypatch):
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
@@ -26696,15 +27372,10 @@ async def test_websocket_lite_fresh_replay_strips_trusted_marker(monkeypatch):
     trusted_payload = json.loads(trusted.text_data)
     assert trusted_payload["client_metadata"][marker] == "true"
     assert trusted_payload["reasoning"] == {"context": "all_turns", "effort": "high"}
-    assert trusted.request_state.fresh_upstream_request_is_retry_safe
-    assert trusted.request_state.fresh_upstream_request_text is not None
-    replay_payload = json.loads(trusted.request_state.fresh_upstream_request_text)
-    assert "previous_response_id" not in replay_payload
-    assert replay_payload["input"] == trusted_payload["input"]
-    assert replay_payload["client_metadata"] == {"keep": "yes"}
-    assert replay_payload["reasoning"] == {"context": "last_turn", "effort": "high"}
-    # The marker-stripped fresh body is non-Lite, so swapping to it for a
-    # transparent replay must also clear the Lite acceptance flag.
+    # The user-only delta after an accepted prewarm does not restate
+    # the prewarm's context, so it must never be replayed without its anchor.
+    assert trusted.request_state.fresh_upstream_request_is_retry_safe is False
+    assert trusted.request_state.fresh_upstream_request_text is None
     assert trusted.request_state.responses_lite_model == "gpt-5.6-sol"
     assert trusted.request_state.fresh_upstream_request_responses_lite_model is None
 
@@ -26741,16 +27412,10 @@ async def test_websocket_lite_fresh_replay_strips_trusted_marker(monkeypatch):
         "summary": "auto",
         "vendor_hint": 9,
     }
-    assert body_lite.request_state.fresh_upstream_request_text is not None
-    body_lite_replay = json.loads(body_lite.request_state.fresh_upstream_request_text)
-    assert "previous_response_id" not in body_lite_replay
-    assert body_lite_replay["client_metadata"][marker] == "true"
-    assert body_lite_replay["reasoning"] == {
-        "context": "all_turns",
-        "summary": "auto",
-        "vendor_hint": 9,
-    }
-    assert body_lite.request_state.fresh_upstream_request_responses_lite_model == "gpt-5.6-sol"
+    # An anchor this connection never completed is not replayed
+    # anchorless, even when the body carries the Lite tool bundle.
+    assert body_lite.request_state.fresh_upstream_request_is_retry_safe is False
+    assert body_lite.request_state.fresh_upstream_request_text is None
 
 
 @pytest.mark.asyncio
@@ -27111,6 +27776,7 @@ async def test_prepare_websocket_response_create_request_captures_client_full_re
         last_completed_input_count=1,
         last_completed_response_id="resp_client_anchor",
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(full_resend_input[:1]),
+        last_completed_input_covers_context=True,
     )
 
     monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
@@ -27206,6 +27872,7 @@ def test_websocket_client_previous_response_full_resend_retry_requires_matching_
         last_completed_input_count=1,
         last_completed_response_id="resp_client_anchor",
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(stored_prefix),
+        last_completed_input_covers_context=True,
     )
     mismatched_full_resend: list[JsonValue] = [
         {"role": "user", "content": [{"type": "input_text", "text": "different question"}]},
@@ -27262,15 +27929,378 @@ def test_websocket_client_previous_response_full_resend_retry_allows_self_contai
         {"type": "function_call_output", "call_id": "call_ok", "output": "ok"},
         {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
     ]
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_input_count=1,
+        last_completed_response_id="resp_client_anchor",
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(self_contained_tool_history[:1]),
+        last_completed_input_covers_context=True,
+    )
 
     assert (
         proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
             previous_response_id="resp_client_anchor",
             input_value=self_contained_tool_history,
-            continuity_state=None,
+            continuity_state=continuity_state,
         )
         is True
     )
+
+
+# Codex sends ``previous_response_id`` with only the
+# incremental delta. When the proxy does not know that anchor (it follows an
+# interrupted response, a prewarm, or a new downstream connection), it cannot
+# tell a delta from a full history, so an anchorless replay of that input would
+# silently drop the thread's earlier context. Such input must not be replayed.
+@pytest.mark.parametrize("continuity_known_anchor", [None, "resp_older_completed"])
+def test_websocket_client_previous_response_full_resend_retry_rejects_unknown_anchor_delta(
+    continuity_known_anchor: str | None,
+) -> None:
+    codex_delta_after_interrupt: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "steer: do it differently"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "and keep the tests"}]},
+    ]
+    continuity_state = (
+        None
+        if continuity_known_anchor is None
+        else proxy_service._WebSocketContinuityState(
+            last_completed_input_count=3,
+            last_completed_response_id=continuity_known_anchor,
+            last_completed_input_prefix_fingerprint="fingerprint-of-earlier-history",
+        )
+    )
+
+    assert (
+        proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
+            previous_response_id="resp_interrupted_unknown_to_proxy",
+            input_value=codex_delta_after_interrupt,
+            continuity_state=continuity_state,
+        )
+        is False
+    )
+
+
+def test_websocket_client_previous_response_full_resend_retry_rejects_prefix_recorded_from_anchored_delta() -> None:
+    # R1 holds the thread history. R2 was anchored on R1 with only a delta and
+    # completed, so the stored prefix describes that delta, not R2's context.
+    # R3 anchors on R2 and restates the delta plus a new message: the prefix
+    # matches, but an anchorless replay would still omit R1's history.
+    delta: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "first steer"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "second steer"}]},
+    ]
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_input_count=len(delta),
+        last_completed_response_id="resp_r2",
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(delta),
+        last_completed_input_covers_context=False,
+    )
+    restated: list[JsonValue] = [
+        *delta,
+        {"role": "user", "content": [{"type": "input_text", "text": "new message"}]},
+    ]
+
+    assert (
+        proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
+            previous_response_id="resp_r2",
+            input_value=restated,
+            continuity_state=continuity_state,
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    ("covers_context", "expected"),
+    [(True, True), (False, False)],
+)
+def test_record_websocket_continuity_completion_keeps_input_context_coverage(
+    covers_context: bool, expected: bool
+) -> None:
+    continuity_state = proxy_service._WebSocketContinuityState()
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="ws_cover",
+        model="gpt-5.1",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+    )
+    request_state.input_item_count = 1
+    request_state.input_full_fingerprint = "fp"
+    request_state.input_covers_anchor_context = covers_context
+
+    proxy_service._record_websocket_continuity_completion(
+        continuity_state,
+        request_state=request_state,
+        response_id="resp_cover",
+    )
+
+    assert continuity_state.last_completed_input_covers_context is expected
+    proxy_service._record_websocket_continuity_completion(
+        continuity_state,
+        request_state=request_state,
+        response_id=None,
+    )
+    assert continuity_state.last_completed_input_covers_context is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_covers_context", [False, True])
+async def test_prepare_websocket_response_create_request_injected_anchor_inherits_context_coverage(
+    monkeypatch, stored_covers_context: bool
+):
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    api_key = ApiKeyData(
+        id="key_ws_injected_coverage",
+        name="ws-injected-coverage",
+        key_prefix="sk-ws-injected",
+        allowed_models=["gpt-5.1"],
+        enforced_model=None,
+        enforced_reasoning_effort=None,
+        enforced_service_tier=None,
+        expires_at=None,
+        is_active=True,
+        created_at=utcnow(),
+        last_used_at=None,
+    )
+
+    class Settings:
+        trace_channels = frozenset()
+
+    stored_input: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "first steer"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "second steer"}]},
+    ]
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_input_count=len(stored_input),
+        last_completed_response_id="resp_r2",
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(stored_input),
+        last_completed_input_covers_context=stored_covers_context,
+    )
+    unanchored_input: list[JsonValue] = [
+        *stored_input,
+        {"role": "user", "content": [{"type": "input_text", "text": "new message"}]},
+    ]
+
+    async def reserve_after_other_completion(*args, **kwargs):
+        continuity_state.last_completed_response_id = "resp_other_connection"
+        continuity_state.last_completed_input_covers_context = not stored_covers_context
+
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
+    monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", reserve_after_other_completion)
+    monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
+
+    prepared = await service._prepare_websocket_response_create_request(
+        {"type": "response.create", "model": "gpt-5.1", "input": unanchored_input},
+        headers={"session_id": "turn_ws_injected_coverage"},
+        codex_session_affinity=True,
+        openai_cache_affinity=True,
+        sticky_threads_enabled=False,
+        openai_cache_affinity_max_age_seconds=300,
+        api_key=api_key,
+        continuity_state=continuity_state,
+    )
+
+    assert prepared.request_state.proxy_injected_previous_response_id is True
+    assert json.loads(prepared.text_data)["previous_response_id"] == "resp_r2"
+    assert prepared.request_state.input_covers_anchor_context is stored_covers_context
+
+
+@pytest.mark.asyncio
+async def test_prepare_websocket_response_create_request_conversation_does_not_cover_anchor_context(monkeypatch):
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    api_key = ApiKeyData(
+        id="key_ws_conv_coverage",
+        name="ws-conv-coverage",
+        key_prefix="sk-ws-conv-cov",
+        allowed_models=["gpt-5.1"],
+        enforced_model=None,
+        enforced_reasoning_effort=None,
+        enforced_service_tier=None,
+        expires_at=None,
+        is_active=True,
+        created_at=utcnow(),
+        last_used_at=None,
+    )
+
+    class Settings:
+        trace_channels = frozenset()
+
+    conv_input: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "conversation turn"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "more text"}]},
+    ]
+    follow_up: JsonValue = {"role": "user", "content": [{"type": "input_text", "text": "next turn"}]}
+
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
+    monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
+
+    prepared = await service._prepare_websocket_response_create_request(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "conversation": "conv_123",
+            "input": conv_input,
+        },
+        headers={},
+        codex_session_affinity=False,
+        openai_cache_affinity=True,
+        sticky_threads_enabled=False,
+        openai_cache_affinity_max_age_seconds=300,
+        api_key=api_key,
+    )
+
+    assert prepared.request_state.previous_response_id is None
+    assert prepared.request_state.input_covers_anchor_context is False
+
+    continuity_state = proxy_service._WebSocketContinuityState()
+    proxy_service._record_websocket_continuity_completion(
+        continuity_state,
+        request_state=prepared.request_state,
+        response_id="resp_conv_1",
+    )
+    assert continuity_state.last_completed_input_covers_context is False
+    assert (
+        proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
+            previous_response_id="resp_conv_1",
+            input_value=[*conv_input, follow_up],
+            continuity_state=continuity_state,
+        )
+        is False
+    )
+
+
+def test_install_fresh_replay_body_updates_input_covers_anchor_context() -> None:
+    from app.modules.proxy._service.websocket.helpers import _install_fresh_replay_body
+
+    full_input: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "first turn"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "second turn"}]},
+    ]
+    next_item: JsonValue = {"role": "user", "content": [{"type": "input_text", "text": "third turn"}]}
+
+    fresh_full_text = json.dumps({"type": "response.create", "model": "gpt-5.1", "input": full_input})
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="ws_fresh_cover",
+        model="gpt-5.1",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+    )
+    request_state.previous_response_id = "resp_injected"
+    request_state.proxy_injected_previous_response_id = True
+    request_state.input_covers_anchor_context = False
+    request_state.fresh_upstream_request_is_retry_safe = True
+    request_state.fresh_upstream_request_text = fresh_full_text
+
+    _install_fresh_replay_body(request_state, fresh_full_text, account_neutral=True)
+
+    assert request_state.input_covers_anchor_context is True
+    assert request_state.previous_response_id is None
+    assert request_state.proxy_injected_previous_response_id is False
+
+    continuity_state = proxy_service._WebSocketContinuityState()
+    proxy_service._record_websocket_continuity_completion(
+        continuity_state,
+        request_state=request_state,
+        response_id="resp_replayed",
+    )
+    assert continuity_state.last_completed_input_covers_context is True
+    assert (
+        proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
+            previous_response_id="resp_replayed",
+            input_value=[*full_input, next_item],
+            continuity_state=continuity_state,
+        )
+        is True
+    )
+
+    conv_fresh_text = json.dumps(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "conversation": "conv_123",
+            "input": full_input,
+        }
+    )
+    conv_state = proxy_service._WebSocketRequestState(
+        request_id="ws_fresh_conv",
+        model="gpt-5.1",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+    )
+    conv_state.input_covers_anchor_context = False
+    conv_state.fresh_upstream_request_is_retry_safe = True
+    conv_state.fresh_upstream_request_text = conv_fresh_text
+
+    _install_fresh_replay_body(conv_state, conv_fresh_text, account_neutral=True)
+
+    assert conv_state.input_covers_anchor_context is False
+
+
+@pytest.mark.asyncio
+async def test_prepare_websocket_response_create_request_does_not_fresh_retry_unknown_anchor_delta(monkeypatch):
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    reserve_usage = AsyncMock(return_value=None)
+    api_key = ApiKeyData(
+        id="key_ws_unknown_anchor_delta",
+        name="ws-unknown-anchor-delta",
+        key_prefix="sk-ws-unknown-anchor",
+        allowed_models=["gpt-5.1"],
+        enforced_model=None,
+        enforced_reasoning_effort=None,
+        enforced_service_tier=None,
+        expires_at=None,
+        is_active=True,
+        created_at=utcnow(),
+        last_used_at=None,
+    )
+
+    class Settings:
+        trace_channels = frozenset()
+
+    codex_delta: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "steer: do it differently"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "and keep the tests"}]},
+    ]
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_input_count=3,
+        last_completed_response_id="resp_older_completed",
+        last_completed_input_prefix_fingerprint="fingerprint-of-earlier-history",
+    )
+
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
+    monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", reserve_usage)
+    monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
+
+    prepared = await service._prepare_websocket_response_create_request(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "previous_response_id": "resp_interrupted_unknown_to_proxy",
+            "input": codex_delta,
+        },
+        headers={"session_id": "turn_ws_unknown_anchor_delta"},
+        codex_session_affinity=True,
+        openai_cache_affinity=True,
+        sticky_threads_enabled=False,
+        openai_cache_affinity_max_age_seconds=300,
+        api_key=api_key,
+        continuity_state=continuity_state,
+    )
+
+    upstream_payload = json.loads(prepared.text_data)
+    assert upstream_payload["previous_response_id"] == "resp_interrupted_unknown_to_proxy"
+    assert upstream_payload["input"] == codex_delta
+    assert prepared.request_state.fresh_upstream_request_is_retry_safe is False
+    assert prepared.request_state.fresh_upstream_request_text is None
 
 
 @pytest.mark.asyncio
@@ -31923,10 +32953,45 @@ async def test_process_upstream_websocket_text_preserves_first_turn_missing_tool
     assert list(pending_requests) == [first_turn_request]
 
 
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        pytest.param(None, {"message": "Upstream error"}, id="missing-error"),
+        pytest.param(
+            {"type": "error", "error": {"message": "limit reached", "resets_at": True, "resets_in_seconds": False}},
+            {"message": "limit reached"},
+            id="boolean-reset-metadata-is-not-numeric",
+        ),
+        pytest.param(
+            {"type": "error", "code": "usage_limit_reached", "message": "  ", "resets_in_seconds": 14_555.5},
+            {"message": "Upstream error", "resets_in_seconds": 14_555.5},
+            id="flattened-error-without-message",
+        ),
+        pytest.param(
+            {
+                "type": "error",
+                "error": {"message": " limit reached ", "param": ["input"], "resets_at": 1_778_790_595},
+            },
+            {"message": "limit reached", "resets_at": 1_778_790_595},
+            id="malformed-param-keeps-valid-reset",
+        ),
+    ],
+)
+def test_websocket_event_upstream_error_preserves_metadata_across_error_shapes(
+    payload: dict[str, JsonValue] | None,
+    expected: UpstreamError,
+) -> None:
+    """Keep valid reset fields while tolerating absent or malformed error data."""
+    from app.modules.proxy._service.websocket.helpers import _websocket_event_upstream_error
+
+    assert _websocket_event_upstream_error("error", payload) == expected
+
+
 @pytest.mark.asyncio
 async def test_process_upstream_websocket_text_transparently_retries_precreated_usage_limit_failure(
     monkeypatch,
 ):
+    """Preserve reset evidence when a response.failed frame stages a retry."""
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
     finalize_request_state = AsyncMock()
@@ -31962,7 +33027,12 @@ async def test_process_upstream_websocket_text_transparently_retries_precreated_
         "response": {
             "id": "resp_ws_precreated_fail",
             "status": "failed",
-            "error": {"code": "usage_limit_reached", "message": "usage limit reached"},
+            "error": {
+                "code": "usage_limit_reached",
+                "message": "usage limit reached",
+                "resets_at": 1_778_790_595,
+                "resets_in_seconds": 14_555,
+            },
             "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
         },
     }
@@ -31985,6 +33055,11 @@ async def test_process_upstream_websocket_text_transparently_retries_precreated_
     handle_call = handle_stream_error.await_args
     assert handle_call is not None
     assert handle_call.args[0] == account
+    assert handle_call.args[1] == {
+        "message": "usage limit reached",
+        "resets_at": 1_778_790_595,
+        "resets_in_seconds": 14_555,
+    }
     assert handle_call.args[2] == "usage_limit_reached"
     assert upstream_control.reconnect_requested is True
     assert upstream_control.suppress_downstream_event is True
@@ -32313,6 +33388,7 @@ async def test_process_upstream_websocket_text_does_not_retry_after_exposed_sequ
 async def test_process_upstream_websocket_text_transparently_retries_precreated_usage_limit_error_event(
     monkeypatch,
 ):
+    """Preserve reset evidence when an error frame stages a pre-created retry."""
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
     finalize_request_state = AsyncMock()
@@ -32350,6 +33426,7 @@ async def test_process_upstream_websocket_text_transparently_retries_precreated_
             "type": "invalid_request_error",
             "code": "usage_limit_reached",
             "message": "The usage limit has been reached",
+            "resets_in_seconds": 14_555,
         },
     }
     upstream_text = json.dumps(upstream_payload, separators=(",", ":"))
@@ -32371,6 +33448,10 @@ async def test_process_upstream_websocket_text_transparently_retries_precreated_
     handle_call = handle_stream_error.await_args
     assert handle_call is not None
     assert handle_call.args[0] == account
+    assert handle_call.args[1] == {
+        "message": "The usage limit has been reached",
+        "resets_in_seconds": 14_555,
+    }
     assert handle_call.args[2] == "usage_limit_reached"
     assert upstream_control.reconnect_requested is True
     assert upstream_control.suppress_downstream_event is True
@@ -32563,6 +33644,7 @@ async def test_process_upstream_websocket_text_does_not_fresh_retry_injected_too
 async def test_process_upstream_websocket_text_maps_previous_response_usage_limit_to_upstream_unavailable(
     monkeypatch,
 ):
+    """Keep a client anchor owner-bound while recording the owner's real reset."""
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
     finalize_request_state = AsyncMock()
@@ -32600,6 +33682,7 @@ async def test_process_upstream_websocket_text_maps_previous_response_usage_limi
             "type": "invalid_request_error",
             "code": "usage_limit_reached",
             "message": "The usage limit has been reached",
+            "resets_at": 1_778_790_595,
         },
     }
     upstream_text = json.dumps(upstream_payload, separators=(",", ":"))
@@ -32620,6 +33703,10 @@ async def test_process_upstream_websocket_text_maps_previous_response_usage_limi
     handle_call = handle_stream_error.await_args
     assert handle_call is not None
     assert handle_call.args[0] == account
+    assert handle_call.args[1] == {
+        "message": "The usage limit has been reached",
+        "resets_at": 1_778_790_595,
+    }
     assert handle_call.args[2] == "usage_limit_reached"
     finalize_request_state.assert_awaited_once()
     finalize_call = finalize_request_state.await_args
@@ -33325,6 +34412,7 @@ async def test_retry_http_bridge_precreated_request_refuses_explicit_retry_with_
 async def test_process_upstream_websocket_text_keeps_file_backed_verified_anchor_owner_bound(
     monkeypatch,
 ):
+    """A verified replay must retain its file owner and the quota reset evidence."""
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     finalize_request_state = AsyncMock()
     handle_stream_error = AsyncMock()
@@ -33372,6 +34460,7 @@ async def test_process_upstream_websocket_text_keeps_file_backed_verified_anchor
             "type": "invalid_request_error",
             "code": "usage_limit_reached",
             "message": "The usage limit has been reached",
+            "resets_in_seconds": 14_555,
         },
     }
 
@@ -33388,7 +34477,11 @@ async def test_process_upstream_websocket_text_keeps_file_backed_verified_anchor
 
     assert '"code":"upstream_unavailable"' in downstream_text
     assert "usage_limit_reached" not in downstream_text
-    handle_stream_error.assert_awaited_once()
+    handle_stream_error.assert_awaited_once_with(
+        account,
+        {"message": "The usage limit has been reached", "resets_in_seconds": 14_555},
+        "usage_limit_reached",
+    )
     finalize_request_state.assert_awaited_once()
     assert upstream_control.reconnect_requested is False
     assert upstream_control.suppress_downstream_event is False
@@ -34820,12 +35913,12 @@ async def test_stream_api_key_settlement_detaches_and_closes_repo(monkeypatch):
     assert service._background_cleanup_tasks
 
     await started.wait()
+    cleanup_done = asyncio.Event()
+    (cleanup_task,) = service._background_cleanup_tasks
+    cleanup_task.add_done_callback(lambda _: cleanup_done.set())
     release.set()
     await asyncio.wait_for(closed.wait(), timeout=1.0)
-    for _ in range(20):
-        if not service._background_cleanup_tasks:
-            break
-        await asyncio.sleep(0)
+    await asyncio.wait_for(cleanup_done.wait(), timeout=1.0)
 
     assert service._background_cleanup_tasks == set()
     assert finalized == [
@@ -34835,6 +35928,7 @@ async def test_stream_api_key_settlement_detaches_and_closes_repo(monkeypatch):
             "input_tokens": 12,
             "output_tokens": 34,
             "cached_input_tokens": 5,
+            "cache_write_input_tokens": 0,
             "service_tier": "default",
         }
     ]
@@ -36436,6 +37530,8 @@ async def _run_websocket_clean_close_during_send_failure(
         upstream_control: proxy_service._WebSocketUpstreamControl,
         response_create_gate: asyncio.Semaphore,
         downstream_activity: proxy_service._DownstreamWebSocketActivity,
+        continuity_state: proxy_service._WebSocketContinuityState | None = None,
+        codex_session_affinity: bool = False,
     ) -> bool:
         result = await original_transport_end(
             proxy,
@@ -36451,6 +37547,8 @@ async def _run_websocket_clean_close_during_send_failure(
             upstream_control=upstream_control,
             response_create_gate=response_create_gate,
             downstream_activity=downstream_activity,
+            continuity_state=continuity_state,
+            codex_session_affinity=codex_session_affinity,
         )
         assert upstream_control.replay_request_state is not None
         reader_published_replay.set()
@@ -42018,6 +43116,7 @@ async def test_compact_usage_settlement_surfaces_when_fail_safe_release_fails(mo
         input_tokens=7,
         output_tokens=3,
         cached_input_tokens=0,
+        cache_write_input_tokens=0,
         service_tier=None,
     )
     primary_service.release_usage_reservation.assert_not_awaited()
@@ -48578,6 +49677,50 @@ def test_suppressed_catalog_model_remains_an_account_selection_blocker(monkeypat
     account = _make_account("acc_suppressed_catalog")
     account.plan_type = "plus"
     assert _filter_accounts_for_model([account], "private-alpha") == []
+
+
+@pytest.mark.asyncio
+async def test_filter_accounts_for_model_routes_business_prolite_via_bootstrap_without_pro_inheritance(monkeypatch):
+    from app.core.openai.model_registry import ModelRegistry, ReasoningLevel, UpstreamModel
+
+    def make_model(slug: str) -> UpstreamModel:
+        return UpstreamModel(
+            slug=slug,
+            display_name=slug,
+            description="",
+            context_window=128000,
+            input_modalities=("text",),
+            supported_reasoning_levels=(ReasoningLevel(effort="medium", description=""),),
+            default_reasoning_level="medium",
+            supports_reasoning_summaries=False,
+            support_verbosity=False,
+            default_verbosity=None,
+            prefer_websockets=True,
+            supports_parallel_tool_calls=True,
+            supported_in_api=True,
+            minimal_client_version=None,
+            priority=0,
+            available_in_plans=frozenset(),
+        )
+
+    registry = ModelRegistry(ttl_seconds=60.0)
+    monkeypatch.setattr("app.modules.proxy.load_balancer.get_model_registry", lambda: registry)
+
+    account = _make_account("acc_business_prolite")
+    account.plan_type = "self_serve_business_prolite"
+
+    # Without a catalog snapshot, bootstrap entitlements admit gpt-5.4 directly.
+    assert _filter_accounts_for_model([account], "gpt-5.4") == [account]
+
+    # Once a snapshot is loaded, pro/prolite entitlements do not leak to self_serve_business_prolite.
+    await registry.update(
+        {
+            "pro": [make_model("pro-only-model")],
+            "prolite": [make_model("prolite-only-model")],
+        }
+    )
+    assert _filter_accounts_for_model([account], "pro-only-model") == []
+    assert _filter_accounts_for_model([account], "prolite-only-model") == []
 
 
 def test_http_bridge_session_rejects_account_without_requested_model(monkeypatch):
@@ -55149,16 +56292,19 @@ async def test_process_upstream_websocket_text_defers_accepted_replay_health_unt
     ``_handle_or_defer_precreated_stream_health``)."""
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     calls: list[str] = []
+    health_errors: list[UpstreamError] = []
 
     async def settle_usage(*_args: object, **_kwargs: object) -> bool:
         calls.append("settle")
         return True
 
     async def handle_stream_error(
-        account: Account, _error: object, code: str, http_status: int | None = None, **_kwargs
+        account: Account, error: UpstreamError, code: str, http_status: int | None = None, **_kwargs
     ) -> None:
+        """Capture reset evidence and health-write order relative to settlement."""
         del http_status
         calls.append(f"health:{account.id}:{code}")
+        health_errors.append(error)
 
     monkeypatch.setattr(service, "_settle_stream_api_key_usage", settle_usage)
     monkeypatch.setattr(service, "_handle_stream_error", handle_stream_error)
@@ -55199,7 +56345,11 @@ async def test_process_upstream_websocket_text_defers_accepted_replay_health_unt
     await process(
         failing_account, {"type": "response.in_progress", "response": {"id": "resp_x", "status": "in_progress"}}
     )
-    await process(failing_account, _accepted_capacity_error_payload())
+    capacity_error = _accepted_capacity_error_payload()
+    cast(dict[str, JsonValue], capacity_error["error"]).update(
+        {"resets_at": 1_778_790_595, "resets_in_seconds": 14_555}
+    )
+    await process(failing_account, capacity_error)
 
     assert upstream_control.replay_request_state is request_state
     assert request_state.excluded_account_ids == {failing_account.id}
@@ -55237,6 +56387,13 @@ async def test_process_upstream_websocket_text_defers_accepted_replay_health_unt
     assert json.loads(completed_text)["response"]["id"] == "resp_x"
     assert pending_requests == deque()
     assert calls == ["settle", f"health:{failing_account.id}:server_is_overloaded"]
+    assert health_errors == [
+        {
+            "message": "Our servers are currently overloaded. Please try again later.",
+            "resets_at": 1_778_790_595,
+            "resets_in_seconds": 14_555,
+        }
+    ]
     assert request_state.deferred_keyed_stream_health == []
     assert request_state.api_key_reservation is None
 

@@ -159,8 +159,33 @@ def test_invalid_ultrafast_mode_context_tiers_are_rejected(tiers):
         }
     }
 
-    with pytest.raises(ValueError):
-        catalog.parse_models_dev(data)
+    price = catalog.parse_models_dev(data)["gpt-test"]
+    assert price == ModelPrice(
+        10,
+        50,
+        long_context_threshold_tokens=272000,
+        long_context_input_per_1m=20,
+        long_context_output_per_1m=75,
+    )
+
+
+def test_invalid_ultrafast_context_tier_without_base_tiers_keeps_standard_prices():
+    data = models_dev({"input": 10, "output": 50, "cache_read": 1})
+    data["openai"]["models"]["gpt-test"]["experimental"] = {
+        "modes": {
+            "ultrafast": {
+                "provider": {"body": {"service_tier": "ultrafast"}},
+                "cost": {
+                    "input": 60,
+                    "output": 300,
+                    "tiers": [{"tier": {"type": "context", "size": 272000}, "input": 120, "output": 450}],
+                },
+            }
+        }
+    }
+
+    price = catalog.parse_models_dev(data)["gpt-test"]
+    assert price == ModelPrice(10, 50, 1)
 
 
 def test_models_dev_units_context_threshold_and_priority():

@@ -99,21 +99,38 @@ def parse_models_dev(payload: JsonValue) -> dict[str, ModelPrice]:
                 tier_name = _object(_object(mode.get("provider")).get("body")).get("service_tier")
                 if tier_name in ("priority", "flex", "ultrafast"):
                     mode_cost = _object(mode.get("cost"))
-                    values.update(_rates(mode_cost, {k: f"{tier_name}_{v}" for k, v in names.items()}))
+                    mode_values = _rates(mode_cost, {k: f"{tier_name}_{v}" for k, v in names.items()})
                     if tier_name == "ultrafast":
                         mode_tiers = mode_cost.get("tiers", [])
-                        if not isinstance(mode_tiers, list) or len(mode_tiers) > 1:
-                            raise ValueError("Unsupported mode context tiers")
-                        if mode_tiers:
-                            mode_tier = _object(mode_tiers[0])
-                            descriptor = _object(mode_tier.get("tier"))
-                            if descriptor.get("type") != "context" or descriptor.get("size") != values.get(
-                                "long_context_threshold_tokens"
-                            ):
-                                raise ValueError("Mode context threshold differs from base")
-                            values.update(
-                                _rates(mode_tier, {k: f"{tier_name}_long_context_{v}" for k, v in names.items()})
-                            )
+                        if mode_tiers or not isinstance(mode_tiers, list):
+                            try:
+                                if not isinstance(mode_tiers, list) or len(mode_tiers) > 1:
+                                    raise ValueError("Unsupported mode context tiers")
+                                mode_tier = _object(mode_tiers[0])
+                                descriptor = _object(mode_tier.get("tier"))
+                                threshold = values.get("long_context_threshold_tokens")
+                                if (
+                                    descriptor.get("type") != "context"
+                                    or threshold is None
+                                    or threshold <= 0
+                                    or descriptor.get("size") != threshold
+                                ):
+                                    raise ValueError("Mode context threshold differs from base")
+                                tier_values = _rates(
+                                    mode_tier, {k: f"{tier_name}_long_context_{v}" for k, v in names.items()}
+                                )
+                                required = {
+                                    f"{tier_name}_long_context_input_per_1m",
+                                    f"{tier_name}_long_context_output_per_1m",
+                                }
+                                if not required <= tier_values.keys():
+                                    raise ValueError("Incomplete mode context tier prices")
+                                _price({**values, **mode_values, **tier_values})
+                                mode_values.update(tier_values)
+                            except (ValueError, OverflowError):
+                                logger.debug("Ignoring unsupported ultrafast context tiers for %s", model)
+                                continue
+                    values.update(mode_values)
             result[model.lower()] = _price(values)
         except (ValueError, OverflowError):
             logger.debug("Ignoring unsupported models.dev price for %s", model)

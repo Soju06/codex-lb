@@ -24,13 +24,14 @@ bytes for maximum header-list size.
 ### Requirement: Native HTTP client keepalive during quiet streams
 
 Every pooled native HTTP client MUST use TCP keepalive with a 15-second idle
-time. Active HTTP/2 streams MUST send keepalive PINGs at 20-second intervals
-with a 20-second acknowledgement timeout. HTTP/2 keepalive MUST be disabled
-while the connection is idle.
+time. On HTTP/2 connections with active streams, it MUST arm a 20-second
+connection-level inactivity keepalive interval (scheduled from the last read,
+matching `hyper` 1.8.1) with a 20-second acknowledgement timeout. HTTP/2
+keepalive MUST be disabled while the connection is idle.
 
 #### Scenario: Native HTTP client pool configures TCP and HTTP/2 keepalive probes
 
 - **GIVEN** the packaged native egress helper is building an HTTP client
 - **WHEN** `ClientPool::get` creates a `reqwest::Client`
-- **THEN** TCP keepalive is enabled on upstream sockets
-- **AND** HTTP/2 keepalive intervals and acknowledgement timeouts are enabled on the client builder for active streams while disabled on idle connections
+- **THEN** TCP keepalive is enabled on upstream sockets with a 15-second idle time
+- **AND** HTTP/2 keepalive is configured with a 20-second connection-level inactivity interval (reset on connection reads) and a 20-second acknowledgement timeout while streams are active, and disabled on idle connections

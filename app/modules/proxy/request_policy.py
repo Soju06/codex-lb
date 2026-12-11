@@ -212,6 +212,18 @@ def _client_reasoning_effort_from_provider_aliases(
     return None
 
 
+def retain_configuration_update_effort(payload: ResponsesRequest | ResponsesCompactRequest) -> str | None:
+    """Cache the last explicit configuration update effort on ``payload`` before input trimming."""
+    update_effort = payload._codex_lb_configuration_update_effort
+    if update_effort is None:
+        # Owner-forwarded requests are reparsed without private policy state.
+        update_efforts = _client_configuration_update_efforts(payload.input)
+        if update_efforts:
+            update_effort = update_efforts[-1]
+            payload._codex_lb_configuration_update_effort = update_effort
+    return update_effort
+
+
 def client_reasoning_effort_for_log(payload: ResponsesRequest | ResponsesCompactRequest) -> str | None:
     """Return the effective client effort for observability consumers.
 
@@ -223,13 +235,9 @@ def client_reasoning_effort_for_log(payload: ResponsesRequest | ResponsesCompact
     sent upstream (alias materialization, enforcement and the
     unsupported-effort fallback all land there).
     """
-    update_effort = payload._codex_lb_configuration_update_effort
+    update_effort = retain_configuration_update_effort(payload)
     if update_effort is None:
-        # Owner-forwarded requests are reparsed without private policy state.
-        update_efforts = _client_configuration_update_efforts(payload.input)
-        if not update_efforts:
-            return payload.reasoning.effort if payload.reasoning else None
-        update_effort = update_efforts[-1]
+        return payload.reasoning.effort if payload.reasoning else None
     normalized_effort = update_effort.strip().lower()
     wire_effort = resolve_wire_reasoning_effort(normalized_effort)
     if wire_effort != normalized_effort:
@@ -328,9 +336,9 @@ def apply_api_key_enforcement(
     """
     update_efforts = _client_configuration_update_efforts(payload.input)
     update_effort = update_efforts[-1] if update_efforts else None
-    client_reasoning_effort = (
-        payload._codex_lb_client_reasoning_effort or update_effort or _client_reasoning_effort(payload)
-    )
+    request_reasoning_effort = payload._codex_lb_request_reasoning_effort or _client_reasoning_effort(payload)
+    client_reasoning_effort = payload._codex_lb_client_reasoning_effort or update_effort or request_reasoning_effort
+    payload._codex_lb_request_reasoning_effort = request_reasoning_effort
     payload._codex_lb_client_reasoning_effort = client_reasoning_effort
     payload._codex_lb_configuration_update_effort = update_effort
     provider_reasoning_effort = _client_reasoning_effort_from_provider_aliases(payload)
@@ -355,8 +363,11 @@ def apply_api_key_enforcement(
             )
         payload.model = api_key.enforced_model
         if enforced_model_reasoning_effort is not None:
-            client_reasoning_effort = enforced_model_reasoning_effort
-            payload._codex_lb_client_reasoning_effort = client_reasoning_effort
+            request_reasoning_effort = enforced_model_reasoning_effort
+            payload._codex_lb_request_reasoning_effort = request_reasoning_effort
+            if not update_efforts:
+                client_reasoning_effort = enforced_model_reasoning_effort
+                payload._codex_lb_client_reasoning_effort = client_reasoning_effort
         normalize_upstream_model_alias(payload)
         if (
             responses_input_uses_lite_tools(payload.input)
@@ -395,6 +406,8 @@ def apply_api_key_enforcement(
             payload.reasoning = ResponsesReasoning(effort=api_key.enforced_reasoning_effort)
         else:
             payload.reasoning.effort = api_key.enforced_reasoning_effort
+        request_reasoning_effort = api_key.enforced_reasoning_effort
+        payload._codex_lb_request_reasoning_effort = request_reasoning_effort
         client_reasoning_effort = api_key.enforced_reasoning_effort
         payload._codex_lb_client_reasoning_effort = client_reasoning_effort
         if requested_effort != api_key.enforced_reasoning_effort:

@@ -10,13 +10,16 @@ from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.model_registry import ModelRegistry
 from app.core.openai.requests import ResponsesCompactRequest, ResponsesRequest
 from app.core.types import JsonValue
+from app.db.models import ModelSource
 from app.modules.api_keys.service import ApiKeyData
+from app.modules.proxy.api import _shape_source_responses_payload
 from app.modules.proxy.request_policy import (
     apply_api_key_enforcement,
     apply_api_key_enforcement_to_chat_payload,
     client_reasoning_effort_for_log,
     normalize_source_reasoning_aliases,
     responses_source_route_excluded,
+    retain_configuration_update_effort,
     validate_model_access,
 )
 
@@ -1203,4 +1206,103 @@ def test_log_effort_falls_back_to_request_level_effort_without_updates() -> None
 
     apply_api_key_enforcement(request, None)
 
+    assert client_reasoning_effort_for_log(request) == "low"
+
+
+def test_retain_configuration_update_effort_survives_prefix_trim_on_forwarded_request() -> None:
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "reasoning": {"effort": "low"},
+            "input": [
+                _configuration_update_item("high"),
+                {"role": "user", "content": [{"type": "input_text", "text": "next"}]},
+            ],
+        }
+    )
+    forwarded = ResponsesRequest.model_validate_json(request.model_dump_json())
+
+    assert retain_configuration_update_effort(forwarded) == "high"
+    assert isinstance(forwarded.input, list)
+    trimmed = forwarded.model_copy(update={"input": forwarded.input[1:]})
+
+    assert client_reasoning_effort_for_log(trimmed) == "high"
+
+
+@pytest.mark.parametrize(
+    ("request_reasoning", "allowed_efforts"),
+    [
+        ({"effort": "low"}, None),
+        ({"effort": "low"}, ["low", "high"]),
+        (None, None),
+        (None, ["low", "high"]),
+    ],
+)
+def test_shape_source_responses_payload_preserves_request_level_effort_with_configuration_update(
+    request_reasoning: dict[str, str] | None,
+    allowed_efforts: list[str] | None,
+) -> None:
+    payload_data: dict[str, object] = {
+        "model": "gpt-5.6-sol",
+        "instructions": "",
+        "input": [
+            _configuration_update_item("high"),
+            {"role": "user", "content": [{"type": "input_text", "text": "next"}]},
+        ],
+    }
+    if request_reasoning is not None:
+        payload_data["reasoning"] = request_reasoning
+    request = ResponsesRequest.model_validate(payload_data)
+    api_key = (
+        None
+        if allowed_efforts is None
+        else cast(
+            ApiKeyData,
+            SimpleNamespace(
+                id="key-source-update",
+                enforced_model=None,
+                enforced_reasoning_effort=None,
+                allowed_reasoning_efforts=allowed_efforts,
+                enforced_service_tier=None,
+            ),
+        )
+    )
+    source = ModelSource(
+        id="src_update",
+        name="Source Update",
+        kind="openai_compatible",
+        base_url="http://127.0.0.1:8000/v1",
+        is_enabled=True,
+        supports_chat_completions=True,
+        supports_responses=True,
+        models=[],
+    )
+
+    apply_api_key_enforcement(request, api_key)
+    shaped = _shape_source_responses_payload(request, source, api_key=api_key)
+
+    if request_reasoning is not None:
+        assert shaped.get("reasoning") == request_reasoning
+    else:
+        assert "reasoning" not in shaped
+    assert shaped["input"] == payload_data["input"]
+
+
+def test_enforced_model_alias_keeps_allowed_configuration_update_effort() -> None:
+    request = _responses_request_with_input([_configuration_update_item("low")], model="gpt-5.1")
+    api_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-enforced-alias-with-update",
+            enforced_model="gpt-5.6-sol-xhigh",
+            enforced_reasoning_effort=None,
+            allowed_reasoning_efforts=["low"],
+            enforced_service_tier=None,
+        ),
+    )
+
+    apply_api_key_enforcement(request, api_key)
+
+    assert request.model == "gpt-5.6-sol"
     assert client_reasoning_effort_for_log(request) == "low"

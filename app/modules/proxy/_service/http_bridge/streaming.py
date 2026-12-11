@@ -92,6 +92,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_eventless_max_keepalive_count,
     _http_bridge_eventless_timeout_message,
     _http_bridge_is_context_overflow_error,
+    _http_bridge_is_continuity_owner_policy_conflict,
     _http_bridge_is_explicit_previous_response_rejection,
     _http_bridge_is_previous_response_owner_unavailable,
     _http_bridge_models_compatible,
@@ -1947,7 +1948,7 @@ class _HTTPBridgeStreamingMixin:
             payload=effective_payload,
             durable_lookup=durable_lookup,
         )
-        request_state.preferred_account_id = (
+        continuity_preferred_account_id = (
             durable_lookup.account_id
             if (
                 durable_lookup is not None
@@ -1963,12 +1964,19 @@ class _HTTPBridgeStreamingMixin:
             )
             else request_state.preferred_account_id
         )
+        request_state.preferred_account_id = (
+            durable_lookup.account_id
+            if durable_lookup is not None and durable_full_resend_proof is not None
+            else continuity_preferred_account_id
+        )
         if (
             request_state.preferred_account_id is None
             and durable_model_transition_lookup is not None
             and durable_model_transition_requires_owner
         ):
-            request_state.preferred_account_id = durable_model_transition_lookup.account_id
+            continuity_preferred_account_id = request_state.preferred_account_id = (
+                durable_model_transition_lookup.account_id
+            )
         local_previous_response_owner: str | None = None
         indexed_previous_response_owner: str | None = None
         if request_state.previous_response_id is not None:
@@ -2011,6 +2019,7 @@ class _HTTPBridgeStreamingMixin:
                     ("live bridge", local_previous_response_owner),
                     ("previous-response index", indexed_previous_response_owner),
                 )
+            continuity_preferred_account_id = request_state.preferred_account_id
         durable_lookup_requires_owner = durable_lookup is not None and (
             request_state.previous_response_id is not None
             or bridge_session_key.strength == "hard"
@@ -2044,7 +2053,6 @@ class _HTTPBridgeStreamingMixin:
             or durable_owner_missing
             or model_transition_owner_missing
         )
-        continuity_preferred_account_id = request_state.preferred_account_id
         # Existing bridge/response ownership and file ownership are equally
         # hard. Merge them before transport creation; source ordering must not
         # turn a conflict into an implicit account switch.
@@ -2281,12 +2289,19 @@ class _HTTPBridgeStreamingMixin:
             nonlocal effective_payload
             nonlocal owner_retirement_attempted
             nonlocal preferred_account_has_continuity_provenance
+            nonlocal proxy_injected_previous_response_id
             nonlocal request_state
             nonlocal text_data
 
             if owner_retirement_attempted:
                 return False
-            if not _http_bridge_is_previous_response_owner_unavailable(exc):
+            # A policy-excluded owner is retired on the same terms: the
+            # repository only writes when the owner itself is unavailable and
+            # cannot return in time, so a healthy excluded owner stays put.
+            if not (
+                _http_bridge_is_previous_response_owner_unavailable(exc)
+                or _http_bridge_is_continuity_owner_policy_conflict(exc)
+            ):
                 return False
             if payload.previous_response_id is not None or rewritten_file_account_id is not None:
                 return False
@@ -2303,6 +2318,11 @@ class _HTTPBridgeStreamingMixin:
                 return False
             if durable_lookup.account_id != retiring_account_id:
                 return False
+            # Releasing the owner also releases its conversation anchor. Only a
+            # context-preserving client resend can stand alone on its replacement.
+            if not durable_full_resend_allows_account_neutral_replay():
+                return False
+            assert durable_full_resend_fresh_payload is not None
             owner_retirement_attempted = True
             retired = await self._durable_bridge.retire_continuity_owner_if_unavailable(
                 session_id=durable_lookup.session_id,
@@ -2326,10 +2346,8 @@ class _HTTPBridgeStreamingMixin:
                 model_class=_extract_model_class(payload.model) if payload.model else None,
                 owner_check_applied=True,
             )
-            # Send the body the client actually sent, minus the anchor only the
-            # retired owner could resolve. ``untrimmed_effective_payload`` is
-            # the pre-trim copy the other anchor-free retries already use.
-            effective_payload = _http_bridge_payload_without_previous_response_id(untrimmed_effective_payload)
+            effective_payload = durable_full_resend_fresh_payload
+            proxy_injected_previous_response_id = False
             request_state, text_data = prepare_bridge_request(effective_payload)
             request_state.enforce_openai_sdk_contract = enforce_openai_sdk_contract
             request_state.affinity_policy = affinity
@@ -2564,6 +2582,7 @@ class _HTTPBridgeStreamingMixin:
                     is not None
                     and raw_fallback_requires_bridge_owner()
                 ):
+                    mark_upstream_websocket_transport_failure()
                     raise _http_bridge_previous_response_owner_unavailable_error() from exc
                 setattr(exc, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, True)
                 # A bridge-injected anchor lives only on ``effective_payload``:

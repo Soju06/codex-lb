@@ -7986,6 +7986,40 @@ protocol forwarding and error behavior MUST remain unchanged.
 - **WHEN** each invokes thread-goal get, set, or clear
 - **THEN** each operation uses its own bounded thread locality
 
+### Requirement: Scheduled retry cleanup preserves changes after selection
+
+Scheduled retry cleanup MUST delete a selected key only if its observation timestamp, admission generation, failure count and detail (including null) still match. A changed row MUST survive even if still eligible. If any conditional delete misses, cleanup MUST finish that batch and stop without reselecting the changed row. Existing retention grace, tombstone retention and live-continuity protection MUST remain in force.
+
+#### Scenario: Replay claims after stale selection
+- **GIVEN** cleanup selected an eligible stale retry-circuit row
+- **WHEN** a replay claims a newer admission generation before deletion without advancing the observation timestamp
+- **THEN** cleanup MUST preserve the claimed row and MUST NOT recapture it in that pass
+
+#### Scenario: Lagging-clock failure follows stale selection
+- **GIVEN** cleanup selected an eligible stale retry-circuit row or abandoned-anchor tombstone
+- **WHEN** a failure increases the consecutive-failure count while its observation timestamp remains unchanged
+- **THEN** cleanup MUST preserve the updated row and MUST NOT recapture it in that pass
+
+#### Scenario: Observation advances within the retention window
+- **GIVEN** cleanup selected an eligible stale retry-circuit row
+- **WHEN** its observation timestamp changes but remains old enough for retention cleanup
+- **THEN** cleanup MUST preserve the updated observation in that pass
+
+#### Scenario: Anchor settlement changes only the selected detail
+- **GIVEN** cleanup selected an eligible stale row, including one with a null detail
+- **WHEN** settlement changes only its detail to an abandoned-anchor tombstone while anchor registration is unresolved
+- **THEN** cleanup MUST preserve the tombstone even if its unchanged timestamp satisfies tombstone retention and no registered continuity yet protects it
+- **AND** cleanup MUST NOT recapture that row in the same pass
+
+#### Scenario: Mixed batch with unchanged stale rows
+- **GIVEN** cleanup selected both an unchanged eligible row and a row subsequently changed by a replay or failure
+- **WHEN** cleanup deletes that selected batch
+- **THEN** it MUST delete and count the unchanged row, preserve the changed row, and stop that pass
+
+#### Scenario: Unchanged rows retain existing cleanup eligibility
+- **WHEN** selected rows do not change
+- **THEN** cleanup MUST preserve the existing retention grace and tombstone/live-continuity protections and MUST continue deleting eligible rows across batches
+
 ### Requirement: HTTP bridge retry circuits count each upstream send attempt at most once
 
 For an HTTP Responses bridge request, multiple local failure observers that
@@ -11118,3 +11152,17 @@ ownership, and replay safety requirements MUST remain enforced.
 
 - **WHEN** an upstream limit error omits reset metadata or supplies invalid values, including JSON booleans
 - **THEN** existing Retry-After or fallback cooldown behavior applies without a secondary parsing failure
+
+### Requirement: Responses accept encrypted output inclusion
+
+The service MUST accept `output.encrypted_content` in the Responses `include` array and preserve it in the forwarded payload. Existing supported selectors and rejection of unknown selectors MUST remain unchanged.
+
+#### Scenario: Encrypted output requested
+
+- **WHEN** a native or OpenAI-compatible Responses request includes `output.encrypted_content`, alone or alongside `reasoning.encrypted_content`
+- **THEN** validation succeeds and the requested selectors are preserved
+
+#### Scenario: Unknown selector remains invalid
+
+- **WHEN** a request includes an unsupported selector alongside `output.encrypted_content`
+- **THEN** validation rejects the request

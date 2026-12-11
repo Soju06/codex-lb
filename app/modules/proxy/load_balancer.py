@@ -2442,18 +2442,14 @@ def _state_from_account(
 
     # Post-block evidence clears resets after debounce. Quota recovery uses persisted
     # markers; early rate-limit recovery requires this replica's runtime block evidence.
-    if account.status == AccountStatus.QUOTA_EXCEEDED:
-        cooldown_ready = (
-            effective_blocked_at is not None and now >= effective_blocked_at + QUOTA_EXCEEDED_COOLDOWN_SECONDS
-        )
-    else:
-        cooldown_ready = (
-            runtime_cooldown_until is not None
-            and runtime_cooldown_until <= now
-            and runtime_blocked_at is not None
-            and effective_blocked_at is not None
-            and runtime_blocked_at >= effective_blocked_at
-        )
+    cooldown_ready = quota_recovery.is_cooldown_ready(
+        account.status,
+        effective_blocked_at=effective_blocked_at,
+        runtime_blocked_at=runtime_blocked_at,
+        runtime_cooldown_until=runtime_cooldown_until,
+        now=now,
+        quota_exceeded_cooldown_seconds=QUOTA_EXCEEDED_COOLDOWN_SECONDS,
+    )
 
     if cooldown_ready and effective_blocked_at is not None:
         if account.status == AccountStatus.QUOTA_EXCEEDED:

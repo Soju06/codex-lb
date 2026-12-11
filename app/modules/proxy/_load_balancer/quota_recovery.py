@@ -129,3 +129,23 @@ def standard_quota_status_from_account(
     ):
         return AccountStatus.RATE_LIMITED
     return state.status
+
+
+def is_cooldown_ready(
+    account_status: AccountStatus,
+    *,
+    effective_blocked_at: float | None,
+    runtime_blocked_at: float | None,
+    runtime_cooldown_until: float | None,
+    now: float,
+    quota_exceeded_cooldown_seconds: float,
+) -> bool:
+    if account_status == AccountStatus.QUOTA_EXCEEDED:
+        return effective_blocked_at is not None and now >= effective_blocked_at + quota_exceeded_cooldown_seconds
+    return (
+        runtime_cooldown_until is not None
+        and runtime_cooldown_until <= now
+        and runtime_blocked_at is not None
+        and effective_blocked_at is not None
+        and runtime_blocked_at >= effective_blocked_at
+    )

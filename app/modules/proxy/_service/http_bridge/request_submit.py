@@ -115,7 +115,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _release_http_bridge_unanchored_handoff,
 )
 from app.modules.proxy._service.http_bridge.quarantine import (
-    _http_bridge_session_key_poison_quarantined,
+    _http_bridge_session_key_has_poisoned_anchor,
     _record_http_bridge_quarantine_wedged_pending,
 )
 from app.modules.proxy._service.http_bridge.retry_circuit import (
@@ -1136,7 +1136,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 setattr(cooldown_error, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, True)
                 setattr(cooldown_error, _HTTP_BRIDGE_COOLDOWN_SUPPRESSION_ATTR, True)
             raise cooldown_error
-        submit_time_anchor_quarantined = _http_bridge_session_key_poison_quarantined(self, session.key)
+        submit_time_anchor_quarantined = _http_bridge_session_key_has_poisoned_anchor(self, session.key)
         submit_time_anchor_tombstoned = False
         if request_state.proxy_injected_previous_response_id and not submit_time_anchor_quarantined:
             # A remotely written abandonment tombstone arms no quarantine by

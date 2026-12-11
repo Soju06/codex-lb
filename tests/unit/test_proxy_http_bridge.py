@@ -36482,6 +36482,48 @@ def test_http_bridge_quarantine_registry_is_size_bounded() -> None:
     assert len(http_bridge_quarantine_module._http_bridge_quarantine_registry(service)) <= max_entries
 
 
+def test_http_bridge_quarantine_poison_overflow_has_a_fixed_key_scoped_bound(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    quarantine = http_bridge_quarantine_module
+    monkeypatch.setattr(quarantine, "_HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES", 1)
+    monkeypatch.setattr(quarantine, "_HTTP_BRIDGE_QUARANTINE_OVERFLOW_MAX_ENTRIES", 1, raising=False)
+    now = 1000.0
+    service = SimpleNamespace(_clock=SimpleNamespace(monotonic=lambda: now))
+    primary = _make_bridge_session(key_value="primary")
+    overflow = _make_bridge_session(key_value="overflow")
+    other_scope = _make_bridge_session(
+        key=proxy_service._HTTPBridgeSessionKey("session_header", "overflow", "other-api-key")
+    )
+    poison = quarantine._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON
+
+    quarantine._quarantine_http_bridge_session(service, primary, reason=poison, minimum_seconds=900.0)
+    quarantine._quarantine_http_bridge_session(service, overflow, reason=poison)
+    assert quarantine._http_bridge_session_key_poison_quarantined(service, overflow.key)
+    assert not quarantine._http_bridge_session_key_poison_quarantined(service, other_scope.key)
+
+    now = 1599.0
+    quarantine._quarantine_http_bridge_session(service, overflow, reason=poison, minimum_seconds=900.0)
+    for index in range(8):
+        rejected = _make_bridge_session(key_value=f"quarantine-test-{index}")
+        quarantine._quarantine_http_bridge_session(service, rejected, reason=poison)
+        assert not quarantine._http_bridge_session_key_poison_quarantined(service, rejected.key)
+    assert "event=admission_rejected" in caplog.text
+    assert "quarantine-test-" not in caplog.text
+    assert len(quarantine._http_bridge_quarantine_registry(service)) == 2
+
+    now = 1600.0
+    assert not quarantine._http_bridge_session_key_poison_quarantined(service, overflow.key)
+    assert quarantine._http_bridge_session_key_poison_quarantined(service, primary.key)
+    quarantine._quarantine_http_bridge_session(service, other_scope, reason=poison, minimum_seconds=10_000.0)
+    assert quarantine._http_bridge_session_key_poison_quarantined(service, other_scope.key)
+
+    now = 2799.0
+    assert quarantine._http_bridge_session_key_poison_quarantined(service, other_scope.key)
+    now = 2800.0
+    assert not quarantine._http_bridge_session_key_poison_quarantined(service, other_scope.key)
+
+
 def test_http_bridge_quarantine_eventless_strikes_require_threshold(caplog: pytest.LogCaptureFixture) -> None:
     service = SimpleNamespace()
     session = _make_bridge_session(key_value="quarantine-strikes")
@@ -40525,33 +40567,26 @@ async def test_waiterless_retirement_defers_relay_cancellation(
     )
 
 
-def test_the_cap_does_not_evict_an_active_poison_quarantine() -> None:
-    # During a mass incident the registry cap used to evict the least
-    # recently touched entries blind. An active poison quarantine's deadline
-    # is a required minimum (cooldown plus half-open lease): evicting it
-    # early hands the poisoned anchor back to the very probe it protects.
-    registry: dict[Any, Any] = {}
-    now = time.monotonic()
-    poison_key = proxy_service._HTTPBridgeSessionKey("session_header", "poison-oldest", None)
-    poison_entry = http_bridge_quarantine_module._HTTPBridgeQuarantineEntry()
-    poison_entry.reason = http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON
-    poison_entry.quarantined_until = now + 600.0
-    poison_entry.last_touched_monotonic = now - 10_000.0
-    registry[poison_key] = poison_entry
-    for index in range(http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES):
-        weaker_key = proxy_service._HTTPBridgeSessionKey("session_header", f"weaker-{index}", None)
-        weaker_entry = http_bridge_quarantine_module._HTTPBridgeQuarantineEntry()
-        weaker_entry.reason = "wedged_reattach"
-        weaker_entry.quarantined_until = now + 60.0
-        weaker_entry.last_touched_monotonic = now - float(index)
-        registry[weaker_key] = weaker_entry
-
-    http_bridge_quarantine_module._prune_http_bridge_quarantine_registry(registry, now)
-
-    assert poison_key in registry, (
-        "the size cap must not evict an active poison quarantine before its required deadline"
+def test_the_cap_does_not_evict_an_active_poison_quarantine(monkeypatch: pytest.MonkeyPatch) -> None:
+    quarantine = http_bridge_quarantine_module
+    monkeypatch.setattr(quarantine, "_HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES", 2)
+    now = 1000.0
+    service = SimpleNamespace(_clock=SimpleNamespace(monotonic=lambda: now))
+    poison = _make_bridge_session(key_value="poison-oldest")
+    quarantine._quarantine_http_bridge_session(
+        service, poison, reason=quarantine._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON
     )
-    assert len(registry) == http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES
+    now += 1.0
+    first_weaker = _make_bridge_session(key_value="weaker-old")
+    last_weaker = _make_bridge_session(key_value="weaker-new")
+    for session in (first_weaker, last_weaker):
+        quarantine._quarantine_http_bridge_session(
+            service, session, reason=quarantine._HTTP_BRIDGE_QUARANTINE_WEDGED_REATTACH_REASON
+        )
+    assert quarantine._http_bridge_session_key_poison_quarantined(service, poison.key)
+    assert not quarantine._http_bridge_session_key_quarantined(service, first_weaker.key)
+    assert quarantine._http_bridge_session_key_quarantined(service, last_weaker.key)
+    assert len(quarantine._http_bridge_quarantine_registry(service)) == 2
 
 
 @pytest.mark.asyncio
@@ -42097,8 +42132,10 @@ async def test_the_stream_finalizer_holds_retirement_for_the_idle_settlement(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("capacity", ["free", "reserve", "exhausted"])
 async def test_canonicalized_continuity_loads_the_canonical_circuit_before_injection(
     monkeypatch: pytest.MonkeyPatch,
+    capacity: str,
 ) -> None:
     # Continuity can resolve through a session alias whose canonical key
     # differs from the incoming one. The pre-planning circuit load ran for
@@ -42107,6 +42144,18 @@ async def test_canonicalized_continuity_loads_the_canonical_circuit_before_injec
     # the poisoned durable anchor it exists to suppress.
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     session = _make_bridge_session(key_value="sid-canonical")
+    now = time.monotonic()
+    monkeypatch.setattr(service, "_clock", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    if capacity != "free":
+        quarantine = http_bridge_quarantine_module
+        monkeypatch.setattr(quarantine, "_HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES", 1)
+        monkeypatch.setattr(quarantine, "_HTTP_BRIDGE_QUARANTINE_OVERFLOW_MAX_ENTRIES", 1, raising=False)
+        for key in range(2 if capacity == "exhausted" else 1):
+            quarantine._quarantine_http_bridge_session(
+                service,
+                _make_bridge_session(key_value=f"existing-evidence-{key}"),
+                reason=quarantine._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+            )
     stored_prefix: list[Any] = [
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
     ]
@@ -42114,13 +42163,15 @@ async def test_canonicalized_continuity_loads_the_canonical_circuit_before_injec
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "continue"}]},
     ]
 
+    durable_epoch = time.time()
+
     async def lookup_retry_circuit(**kwargs: Any) -> Any:
         if kwargs.get("session_key_value") == "sid-canonical":
             return SimpleNamespace(
                 consecutive_failures=2,
-                cooldown_until_epoch=time.time() - 5.0,
+                cooldown_until_epoch=durable_epoch - 5.0,
                 last_detail="stream_incomplete",
-                updated_at_epoch=time.time(),
+                updated_at_epoch=durable_epoch,
             )
         return None
 
@@ -42210,13 +42261,35 @@ async def test_canonicalized_continuity_loads_the_canonical_circuit_before_injec
         pass
 
     canonical_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-canonical", None)
-    assert http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, canonical_key) is True, (
-        "the canonical key's poison row must arm the quarantine before anchor planning"
+    assert http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, canonical_key) is (
+        capacity != "exhausted"
     )
     assert submitted_texts, "the full resend must still dispatch after the suppression"
     assert "resp_poisoned_anchor" not in submitted_texts[0], (
         "an aliased full resend must not be reanchored to the canonical key's poisoned durable anchor"
     )
+    if capacity == "exhausted":
+        quarantine = http_bridge_quarantine_module
+        assert quarantine._http_bridge_session_key_has_unretained_poison(service, canonical_key)
+        now += quarantine._HTTP_BRIDGE_QUARANTINE_TTL_SECONDS
+
+        # The same durable snapshot must still install a fence once a slot
+        # opens, even though planning already knows the key's anchor is dead.
+        assert await service._load_http_bridge_retry_circuit(session)
+        assert quarantine._http_bridge_session_key_poison_quarantined(service, canonical_key)
+        assert not quarantine._http_bridge_session_key_has_unretained_poison(service, canonical_key)
+    if capacity == "reserve":
+        quarantine = http_bridge_quarantine_module
+        now += quarantine._HTTP_BRIDGE_QUARANTINE_TTL_SECONDS - 1.0
+        assert await service._load_http_bridge_retry_circuit(session)
+        # The existing planning cache is fresh, but its retained poison
+        # evidence expires before the next request. Planning must recheck.
+        now += 1.0
+        assert not quarantine._http_bridge_session_key_poison_quarantined(service, canonical_key)
+        await service._ensure_http_bridge_retry_circuit_loaded_for_key(
+            canonical_key, request_model=session.request_model
+        )
+        assert quarantine._http_bridge_session_key_poison_quarantined(service, canonical_key)
 
 
 @pytest.mark.asyncio

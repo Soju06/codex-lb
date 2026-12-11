@@ -29,15 +29,36 @@ model = "gpt-5.6-sol"
 model_reasoning_effort = "xhigh"
 model_provider = "codex-lb"
 
+[features]
+api_key_model_discovery = true
+
 [model_providers.codex-lb]
 name = "openai"  # required — enables remote /responses/compact. Lowercase since Codex 2026-05-23; older "OpenAI" stops resolving gpt-5.5
 base_url = "http://127.0.0.1:2455/backend-api/codex"
+model_catalog_url = "http://127.0.0.1:2455/backend-api/codex/models"
 wire_api = "responses"
 supports_websockets = true
 supports_standalone_web_search = true # requires codex-lb >= 1.22.0
 requires_openai_auth = true # required for codex app
 ```
 
+### Model discovery in the Codex app
+
+For a custom provider using API-key authentication through `env_key`, set an
+explicit `model_catalog_url` in that provider's table. Keep
+`features.api_key_model_discovery` enabled. Codex 0.166.0 enables it by default,
+and the example also sets it explicitly for clients such as 0.159.0.
+An API key alone leaves discovery on the bundled catalog, which can omit models
+codex-lb already advertises. Selecting a model with `model = "..."` does not
+refresh the picker. See the
+[Codex gateway documentation](https://learn.chatgpt.com/docs/enterprise/roll-out-a-gateway#implement-the-catalog-endpoint).
+
+The examples use loopback HTTP. For a remote installation, use HTTPS for
+both URLs and keep them on the same origin (scheme, host, and port). Merge
+these keys into existing `[features]` and provider
+tables rather than duplicating the tables, then fully quit and reopen the
+Codex app. See the [model discovery context](https://github.com/Soju06/codex-lb/blob/main/openspec/specs/model-catalog-compat/context.md#codex-client-discovery)
+for the client-side conditions and verification scope.
 ### Native web search
 
 `supports_standalone_web_search = true` declares that the custom provider supports
@@ -89,6 +110,7 @@ First add this opt-in provider to the same machine-local
 [model_providers.codex-lb-daybreak-blue]
 name = "openai"
 base_url = "http://127.0.0.1:2455/backend-api/codex"
+model_catalog_url = "http://127.0.0.1:2455/backend-api/codex/models"
 wire_api = "responses"
 env_key = "CODEX_LB_API_KEY"
 supports_websockets = true
@@ -187,9 +209,13 @@ environment proxies and connect directly.
 When [API key auth](api-keys.md) is enabled:
 
 ```toml
+[features]
+api_key_model_discovery = true
+
 [model_providers.codex-lb]
 name = "openai"
 base_url = "http://127.0.0.1:2455/backend-api/codex"
+model_catalog_url = "http://127.0.0.1:2455/backend-api/codex/models"
 wire_api = "responses"
 env_key = "CODEX_LB_API_KEY"
 supports_websockets = true

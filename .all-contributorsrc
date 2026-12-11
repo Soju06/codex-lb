@@ -76,6 +76,16 @@
       ]
     },
     {
+      "login": "loz100loz",
+      "name": "Ninjie",
+      "avatar_url": "https://avatars.githubusercontent.com/u/25230273?v=4",
+      "profile": "https://github.com/loz100loz",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
       "login": "Soju06",
       "name": "Soju06",
       "avatar_url": "https://avatars.githubusercontent.com/u/34199905?v=4",
@@ -237,6 +247,15 @@
       "contributions": [
         "code",
         "test"
+      ]
+    },
+    {
+      "login": "aacarcrash",
+      "name": "aacarcrash",
+      "avatar_url": "https://avatars.githubusercontent.com/u/29751759?v=4",
+      "profile": "https://github.com/aacarcrash",
+      "contributions": [
+        "code"
       ]
     },
     {
@@ -814,6 +833,16 @@
       ]
     },
     {
+      "login": "DeanOuY",
+      "name": "Dean",
+      "avatar_url": "https://avatars.githubusercontent.com/u/22442060?v=4",
+      "profile": "https://github.com/DeanOuY",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
       "login": "geoHeil",
       "name": "geoHeil",
       "avatar_url": "https://avatars.githubusercontent.com/u/1694964?v=4",
@@ -1126,6 +1155,17 @@
       "profile": "https://github.com/yshishenya",
       "contributions": [
         "code"
+      ]
+    },
+    {
+      "login": "matthematics1137",
+      "name": "matthematics1137",
+      "avatar_url": "https://avatars.githubusercontent.com/u/113807100?v=4",
+      "profile": "https://github.com/matthematics1137",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
       ]
     },
     {
@@ -1620,6 +1660,16 @@
       ]
     },
     {
+      "login": "crudfifth",
+      "name": "CRUD5th-髙橋綱弥-",
+      "avatar_url": "https://avatars.githubusercontent.com/u/162397476?v=4",
+      "profile": "https://github.com/crudfifth",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
       "login": "drakeo338",
       "name": "Younes Beriane",
       "avatar_url": "https://avatars.githubusercontent.com/u/328244157?v=4",
@@ -1716,6 +1766,17 @@
         "doc",
         "code",
         "test"
+      ]
+    },
+    {
+      "login": "husan42",
+      "name": "husan42",
+      "avatar_url": "https://avatars.githubusercontent.com/u/9379637?v=4",
+      "profile": "https://github.com/husan42",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
       ]
     }
   ],

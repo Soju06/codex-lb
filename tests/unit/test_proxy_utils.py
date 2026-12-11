@@ -113,7 +113,7 @@ from app.modules.request_logs.repository import PreviousResponseOwnerRecord, Req
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
 from app.modules.usage.updater import UsageUpdater
 from tests.simulation.virtual_time import VirtualClock
-from tests.unit._proxy_test_helpers import runtime_basic_auth_url
+from tests.unit._proxy_test_helpers import WindowsOSError, runtime_basic_auth_url
 from tests.unit.hypothesis_strategies import json_objects, json_values
 
 pytestmark = pytest.mark.unit
@@ -9201,7 +9201,8 @@ async def test_stream_responses_maps_typed_dns_failure_with_failed_session_prove
 
 
 @pytest.mark.asyncio
-async def test_stream_responses_raw_route_oserror_is_neutral_but_not_replayed(monkeypatch):
+@pytest.mark.parametrize("winerror", [None, 1231, 1232])
+async def test_stream_responses_raw_route_oserror_is_neutral_but_not_replayed(monkeypatch, winerror):
     class Settings:
         upstream_base_url = "https://chatgpt.com/backend-api"
         upstream_connect_timeout_seconds = 8.0
@@ -9213,12 +9214,25 @@ async def test_stream_responses_raw_route_oserror_is_neutral_but_not_replayed(mo
     class _AmbiguousRouteFailureSession:
         def post(self, url: str, **kwargs: object):
             del url, kwargs
-            raise OSError(errno.ENETUNREACH, "Network is unreachable")
+            if winerror is None:
+                raise OSError(errno.ENETUNREACH, "Network is unreachable")
+            raise WindowsOSError(winerror)
+
+    failures: list[Exception] = []
+
+    class _CircuitBreakerStub:
+        async def pre_call_check(self) -> bool:
+            return False
+
+        async def _record_failure(self, exc: Exception) -> None:
+            failures.append(exc)
 
     session = _AmbiguousRouteFailureSession()
     monkeypatch.setattr(proxy_module, "get_settings", lambda: Settings())
     monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_start", lambda **kwargs: None)
     monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_complete", lambda **kwargs: None)
+    monkeypatch.setattr(proxy_module, "get_circuit_breaker_for_account", lambda _aid: _CircuitBreakerStub())
+    bind_resilience_toggles(SimpleNamespace(circuit_breaker_enabled=True))
     payload = ResponsesRequest.model_validate(
         {"model": "gpt-5.1", "instructions": "hi", "input": [{"role": "user", "content": "hi"}]}
     )
@@ -9239,6 +9253,61 @@ async def test_stream_responses_raw_route_oserror_is_neutral_but_not_replayed(mo
     assert _proxy_error_code(exc_info.value) == "proxy_network_unavailable"
     assert exc_info.value.retryable_same_contract is False
     assert exc_info.value.failed_session is session
+    assert failures == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("winerror", [64, 121])
+async def test_stream_responses_windows_reset_and_timeout_stay_account_attributed(monkeypatch, winerror):
+    class Settings:
+        upstream_base_url = "https://chatgpt.com/backend-api"
+        upstream_connect_timeout_seconds = 8.0
+        stream_idle_timeout_seconds = 45.0
+        log_upstream_request_payload = False
+        proxy_request_budget_seconds = 5.0
+        trace_channels = frozenset()
+
+    class _EndpointFailureSession:
+        def post(self, url: str, **kwargs: object):
+            del url, kwargs
+            raise WindowsOSError(winerror)
+
+    failures: list[Exception] = []
+
+    class _CircuitBreakerStub:
+        async def pre_call_check(self) -> bool:
+            return False
+
+        async def _record_failure(self, exc: Exception) -> None:
+            failures.append(exc)
+
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: Settings())
+    monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_start", lambda **kwargs: None)
+    monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_complete", lambda **kwargs: None)
+    monkeypatch.setattr(proxy_module, "get_circuit_breaker_for_account", lambda _aid: _CircuitBreakerStub())
+    bind_resilience_toggles(SimpleNamespace(circuit_breaker_enabled=True))
+    payload = ResponsesRequest.model_validate(
+        {"model": "gpt-5.1", "instructions": "hi", "input": [{"role": "user", "content": "hi"}]}
+    )
+
+    events = [
+        event
+        async for event in proxy_module.stream_responses(
+            payload,
+            headers={},
+            access_token="token",
+            account_id="acc_1",
+            session=cast(proxy_module.aiohttp.ClientSession, _EndpointFailureSession()),
+            upstream_stream_transport_override="http",
+        )
+    ]
+
+    assert len(events) == 1
+    failed = cast(dict[str, object], parse_sse_data_json(events[0]))
+    response = cast(dict[str, object], failed["response"])
+    error = cast(dict[str, object], response["error"])
+    assert error["code"] == "upstream_unavailable"
+    assert [getattr(failure, "winerror", None) for failure in failures] == [winerror]
 
 
 @pytest.mark.asyncio
@@ -15723,6 +15792,118 @@ async def test_stream_responses_preserves_usage_limit_reset_hint(monkeypatch):
     assert event["response"]["error"]["resets_at"] == 1_700_003_600
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert request_logs.calls[0]["error_code"] == "usage_limit_reached"
+
+
+@pytest.mark.parametrize("resets_at", [1_700_003_600, 1_700_003_600.5])
+def test_response_failed_event_from_upstream_error_preserves_reset_metadata(resets_at):
+    event = streaming_retry_module._response_failed_event_from_upstream_error(
+        "rate_limit_exceeded",
+        {"message": "quota exhausted", "resets_at": resets_at, "resets_in_seconds": 3600},
+        response_id="resp-rate-limit",
+    )
+
+    assert event["response"]["error"] == {
+        "message": "quota exhausted",
+        "type": "server_error",
+        "code": "rate_limit_exceeded",
+        "resets_at": resets_at,
+    }
+
+
+@pytest.mark.parametrize("resets_at", [float("inf"), float("-inf"), float("nan")])
+def test_response_failed_event_from_upstream_error_omits_nonfinite_reset_metadata(resets_at):
+    event = streaming_retry_module._response_failed_event_from_upstream_error(
+        "rate_limit_exceeded",
+        {"message": "quota exhausted", "resets_at": resets_at},
+        response_id="resp-rate-limit",
+    )
+
+    assert event["response"]["error"] == {
+        "message": "quota exhausted",
+        "type": "server_error",
+        "code": "rate_limit_exceeded",
+    }
+
+
+@pytest.mark.asyncio
+async def test_stream_post_refresh_transient_terminal_preserves_reset_metadata(monkeypatch):
+    """The post-refresh transient terminal must keep the upstream reset timestamp.
+
+    The last-account branch of ``_stream_post_refresh_with_capacity_recovery``
+    surfaces the exhausted retryable error directly, so it has to build that
+    ``response.failed`` through the reset-preserving helper. A wrapper that
+    carries ``resets_at`` but loses it here leaves the client guessing when the
+    quota window reopens.
+    """
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account = _make_account("acc_post_refresh_reset_metadata")
+    stream_once_calls = 0
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    # The single outer attempt makes ``can_try_other_account`` False, which is
+    # the only path that renders the terminal instead of re-raising 502.
+    monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 1)
+    monkeypatch.setattr(proxy_service, "_MAX_TRANSIENT_SAME_ACCOUNT_RETRIES", 1)
+    monkeypatch.setattr(streaming_retry_module.ProcessNetworkRecovery, "wait", AsyncMock(return_value=None))
+    monkeypatch.setattr(streaming_retry_module.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(
+        service,
+        "_select_account_with_budget_compatible",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(side_effect=[account, account]))
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+    monkeypatch.setattr(service._load_balancer, "record_errors", AsyncMock())
+    monkeypatch.setattr(service, "_write_request_log", AsyncMock())
+
+    async def fake_stream_once(*_args: object, **_kwargs: object):
+        nonlocal stream_once_calls
+        stream_once_calls += 1
+        if stream_once_calls == 1:
+            raise proxy_module.ProxyResponseError(
+                401,
+                proxy_module.openai_error("invalid_api_key", "expired", error_type="invalid_request_error"),
+            )
+        raise proxy_service._TransientStreamError(
+            "usage_limit_reached",
+            cast(
+                UpstreamError,
+                {
+                    "message": "The usage limit has been reached",
+                    "resets_at": 1_700_003_600.5,
+                    "resets_in_seconds": 3600,
+                },
+            ),
+        )
+        yield ""  # pragma: no cover
+
+    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True})
+
+    chunks = [
+        chunk
+        async for chunk in service._stream_with_retry(
+            payload,
+            {"session_id": "sid-post-refresh-reset-metadata"},
+            codex_session_affinity=False,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            request_transport="http",
+            upstream_stream_transport_override="http",
+        )
+    ]
+
+    assert stream_once_calls == 2
+    terminal = json.loads(chunks[-1].split("data: ", 1)[1])
+    assert terminal["type"] == "response.failed"
+    assert terminal["response"]["error"]["code"] == "usage_limit_reached"
+    assert terminal["response"]["error"]["resets_at"] == 1_700_003_600.5
 
 
 @pytest.mark.asyncio
@@ -35357,12 +35538,12 @@ async def test_stream_api_key_settlement_detaches_and_closes_repo(monkeypatch):
     assert service._background_cleanup_tasks
 
     await started.wait()
+    cleanup_done = asyncio.Event()
+    (cleanup_task,) = service._background_cleanup_tasks
+    cleanup_task.add_done_callback(lambda _: cleanup_done.set())
     release.set()
     await asyncio.wait_for(closed.wait(), timeout=1.0)
-    for _ in range(20):
-        if not service._background_cleanup_tasks:
-            break
-        await asyncio.sleep(0)
+    await asyncio.wait_for(cleanup_done.wait(), timeout=1.0)
 
     assert service._background_cleanup_tasks == set()
     assert finalized == [
@@ -35372,6 +35553,7 @@ async def test_stream_api_key_settlement_detaches_and_closes_repo(monkeypatch):
             "input_tokens": 12,
             "output_tokens": 34,
             "cached_input_tokens": 5,
+            "cache_write_input_tokens": 0,
             "service_tier": "default",
         }
     ]
@@ -42559,6 +42741,7 @@ async def test_compact_usage_settlement_surfaces_when_fail_safe_release_fails(mo
         input_tokens=7,
         output_tokens=3,
         cached_input_tokens=0,
+        cache_write_input_tokens=0,
         service_tier=None,
     )
     primary_service.release_usage_reservation.assert_not_awaited()

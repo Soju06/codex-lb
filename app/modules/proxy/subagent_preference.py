@@ -3,11 +3,13 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Collection
 from typing import Any, cast
 
+import anyio
+
 from app.core.config.settings_cache import get_settings_cache
 from app.db.models import StickySessionKind
 from app.modules.proxy._service.support import _call_with_supported_optional_kwargs
 from app.modules.proxy.affinity import _AffinityPolicy
-from app.modules.proxy.load_balancer import AccountSelection
+from app.modules.proxy.load_balancer import AccountLease, AccountSelection
 from app.modules.proxy.repo_bundle import ProxyRepoFactory
 
 _PREFERENCE_MODES = frozenset({"parent_bound_only", "always"})
@@ -19,6 +21,8 @@ async def select_account_with_subagent_preference(
     repo_factory: ProxyRepoFactory,
     affinity_policy: _AffinityPolicy | None,
     kwargs: dict[str, object],
+    *,
+    release_lease: Callable[[AccountLease | None], Awaitable[None]] | None = None,
 ) -> AccountSelection:
     """Run one budgeted account selection, steering a fresh subagent off its parent's account.
 
@@ -66,8 +70,16 @@ async def select_account_with_subagent_preference(
         and marker_key is not None
         and kwargs.get("preferred_account_is_continuity_owner") is True
     ):
-        async with repo_factory() as repos:
-            await repos.sticky_sessions.upsert(marker_key, selection.account.id, kind=StickySessionKind.CODEX_SESSION)
+        try:
+            async with repo_factory() as repos:
+                await repos.sticky_sessions.upsert(
+                    marker_key, selection.account.id, kind=StickySessionKind.CODEX_SESSION
+                )
+        except BaseException:
+            if selection.lease is not None and release_lease is not None:
+                with anyio.CancelScope(shield=True):
+                    await release_lease(selection.lease)
+            raise
     return selection
 
 

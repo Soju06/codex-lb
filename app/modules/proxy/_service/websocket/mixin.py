@@ -3991,6 +3991,16 @@ class _WebSocketMixin:
     ) -> Account | None:
         proxy = cast(_WebSocketServiceProtocol, self)
         _ = proxy
+        affinity_overrides: dict[str, Any] = {
+            "kind": sticky_kind,
+            "reallocate_sticky": reallocate_sticky,
+            "max_age_seconds": sticky_max_age_seconds,
+        }
+        if sticky_key != request_state.affinity_policy.selection_key:
+            affinity_overrides["key"] = sticky_key
+            if request_state.affinity_policy.codex_session_source == "session_header":
+                affinity_overrides["codex_session_source"] = None
+        effective_affinity_policy = replace(request_state.affinity_policy, **affinity_overrides)
         while True:
             try:
                 selection = await proxy._select_account_with_budget_compatible(
@@ -3998,18 +4008,7 @@ class _WebSocketMixin:
                     request_id=request_state.request_log_id or request_state.request_id,
                     kind="websocket",
                     api_key=api_key,
-                    sticky_key=sticky_key,
-                    sticky_kind=sticky_kind,
-                    reallocate_sticky=reallocate_sticky,
-                    sticky_source=request_state.affinity_policy.codex_session_source,
-                    legacy_sticky_key=request_state.affinity_policy.legacy_selection_key,
-                    legacy_continuity_source=request_state.affinity_policy.legacy_continuity_source,
-                    sticky_seed_key=request_state.affinity_policy.seed_selection_key,
-                    sticky_seed_kind=request_state.affinity_policy.seed_selection_kind,
-                    spill_bare_session_on_account_cap=request_state.affinity_policy.spill_on_account_cap,
-                    abandon_unavailable_legacy_owner=(request_state.affinity_policy.abandon_unavailable_legacy_owner),
-                    require_unambiguous_account=request_state.affinity_policy.require_unambiguous_account,
-                    sticky_max_age_seconds=sticky_max_age_seconds,
+                    affinity_policy=effective_affinity_policy,
                     prefer_earlier_reset_accounts=prefer_earlier_reset,
                     prefer_earlier_reset_window=prefer_earlier_reset_window,
                     routing_strategy=routing_strategy,

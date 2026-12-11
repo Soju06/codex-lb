@@ -1448,8 +1448,14 @@ class ProxyService(
             kwargs.update(affinity_policy.selection_kwargs())
         else:
             affinity_policy = None
+        release_lease = getattr(getattr(self, "_load_balancer", None), "release_account_lease", None)
         return await select_account_with_subagent_preference(
-            self._select_account_with_budget, deadline, self._repo_factory, affinity_policy, kwargs
+            self._select_account_with_budget,
+            deadline,
+            self._repo_factory,
+            affinity_policy,
+            kwargs,
+            release_lease=release_lease,
         )
 
     @asynccontextmanager

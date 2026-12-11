@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
+import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator, cast
+from unittest.mock import AsyncMock
 
+import anyio
 import pytest
+from fastapi import WebSocket
 
 from app.core.openai.requests import ResponsesRequest
 from app.db.models import StickySessionKind
@@ -249,3 +254,215 @@ async def test_always_mode_avoids_the_response_bound_parent_owner_first(
         request_stage="first_turn",
     )
     assert calls == [expected_excluded]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_cls", [RuntimeError, asyncio.CancelledError])
+async def test_marker_write_failure_releases_stream_lease(
+    monkeypatch: pytest.MonkeyPatch,
+    error_cls: type[BaseException],
+) -> None:
+    parent = _policy(
+        {"model": "gpt-5.6-sol", "input": "continue", "previous_response_id": "resp_owner"},
+        thread_id="parent",
+    )
+    assert parent.response_bound_thread_marker_key is not None
+    lease = SimpleNamespace(lease_id="lease-1")
+    released: list[Any] = []
+
+    class _FailingSticky(_StickyRepository):
+        async def upsert(self, key: str, account_id: str, *, kind: StickySessionKind) -> None:
+            raise error_cls("marker write interrupted")
+
+    async def selector(_deadline: float, **kwargs: object) -> AccountSelection:
+        del kwargs
+        return AccountSelection(
+            account=cast(Any, SimpleNamespace(id="account-parent")),
+            error_message=None,
+            lease=cast(Any, lease),
+        )
+
+    async def release_lease(target_lease: Any) -> None:
+        released.append(target_lease)
+
+    @asynccontextmanager
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
+        yield SimpleNamespace(sticky_sessions=_FailingSticky({}))
+
+    svc = cast(
+        proxy_service.ProxyService,
+        SimpleNamespace(
+            _repo_factory=repo_factory,
+            _select_account_with_budget=selector,
+            _load_balancer=SimpleNamespace(release_account_lease=release_lease),
+        ),
+    )
+    monkeypatch.setattr(subagent_preference, "get_settings_cache", lambda: _SettingsCache("parent_bound_only"))
+
+    with pytest.raises(error_cls):
+        await proxy_service.ProxyService._select_account_with_budget_compatible(
+            svc,
+            10.0,
+            affinity_policy=parent,
+            request_stage="follow_up",
+            preferred_account_id="account-parent",
+            preferred_account_is_continuity_owner=True,
+        )
+
+    assert released == [lease]
+
+
+@pytest.mark.asyncio
+async def test_direct_websocket_connect_forwards_subagent_policy_and_retry_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    child = _policy({"model": "gpt-5.6-sol", "input": "work"})
+    assert child.subagent_parent_response_marker_key is not None
+    sticky = _StickyRepository(
+        {(child.subagent_parent_response_marker_key, StickySessionKind.CODEX_SESSION): "account-parent"}
+    )
+    calls: list[tuple[set[str], bool, str | None]] = []
+
+    async def selector(_deadline: float, **kwargs: object) -> AccountSelection:
+        excluded = set(cast(set[str], kwargs.get("exclude_account_ids") or set()))
+        reallocate = bool(kwargs.get("reallocate_sticky"))
+        sticky_key = cast(str | None, kwargs.get("sticky_key"))
+        calls.append((excluded, reallocate, sticky_key))
+        return AccountSelection(account=cast(Any, SimpleNamespace(id="account-child")), error_message=None)
+
+    @asynccontextmanager
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
+        yield SimpleNamespace(sticky_sessions=sticky)
+
+    service = proxy_service.ProxyService(cast(Any, repo_factory))
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="ws_subagent_child",
+        model="gpt-5.6-sol",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+        request_stage="first_turn",
+        affinity_policy=child,
+    )
+    monkeypatch.setattr(subagent_preference, "get_settings_cache", lambda: _SettingsCache("parent_bound_only"))
+    monkeypatch.setattr(service, "_select_account_with_budget", selector)
+
+    account = await service._select_websocket_connect_account(
+        time.monotonic() + 10.0,
+        sticky_key=child.selection_key,
+        sticky_kind=child.kind,
+        prefer_earlier_reset=False,
+        prefer_earlier_reset_window="secondary",
+        routing_strategy="usage_weighted",
+        model="gpt-5.6-sol",
+        request_state=request_state,
+        api_key=None,
+        client_send_lock=anyio.Lock(),
+        websocket=cast(WebSocket, SimpleNamespace()),
+        reallocate_sticky=True,
+        sticky_max_age_seconds=child.max_age_seconds,
+        exclude_account_ids=set(),
+        preferred_account_id=None,
+    )
+
+    assert account is not None and account.id == "account-child"
+    assert calls == [({"account-parent"}, True, child.selection_key)]
+
+
+@pytest.mark.asyncio
+async def test_streaming_retry_records_response_bound_marker_only_for_resolved_previous_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sticky = _StickyRepository({})
+
+    @asynccontextmanager
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
+        yield SimpleNamespace(sticky_sessions=sticky, request_logs=SimpleNamespace(add_log=AsyncMock()))
+
+    service = proxy_service.ProxyService(cast(Any, repo_factory))
+    from app.core.config.settings import get_settings
+
+    settings = SimpleNamespace(
+        sticky_threads_enabled=False,
+        prefer_earlier_reset_accounts=False,
+        prefer_earlier_reset_window="secondary",
+        routing_strategy="usage_weighted",
+        subagent_account_preference="parent_bound_only",
+        openai_cache_affinity_max_age_seconds=300,
+        circuit_breaker_enabled=False,
+        transient_retry_enabled=True,
+        deterministic_failover_enabled=True,
+        upstream_max_attempts=2,
+        responses_compact_timeout_seconds=30.0,
+        stream_idle_timeout_seconds=30.0,
+    )
+    proxy_settings = get_settings().model_copy(
+        update={
+            "codex_session_affinity": True,
+            "openai_cache_affinity": True,
+            "openai_cache_affinity_max_age_seconds": 300,
+            "sticky_threads_enabled": False,
+            "proxy_request_budget_seconds": 30.0,
+            "upstream_stream_transport": "http",
+        }
+    )
+    parent = _policy(
+        {"model": "gpt-5.6-sol", "input": "continue", "previous_response_id": "resp_owner"},
+        thread_id="parent",
+    )
+    assert parent.response_bound_thread_marker_key is not None
+
+    monkeypatch.setattr(
+        proxy_service, "get_settings_cache", lambda: SimpleNamespace(get=AsyncMock(return_value=settings))
+    )
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: proxy_settings)
+    monkeypatch.setattr(subagent_preference, "get_settings_cache", lambda: _SettingsCache("parent_bound_only"))
+    monkeypatch.setattr(
+        service,
+        "_resolve_websocket_previous_response_owner",
+        AsyncMock(return_value="account-parent"),
+    )
+    monkeypatch.setattr(
+        service,
+        "_resolve_file_account_for_responses",
+        AsyncMock(return_value=None),
+    )
+    account = SimpleNamespace(
+        id="account-parent",
+        email="parent@example.com",
+        plan_type="plus",
+        chatgpt_account_id="acct-parent",
+        access_token_encrypted=b"enc",
+        status=proxy_service.AccountStatus.ACTIVE,
+        deactivation_reason=None,
+    )
+    monkeypatch.setattr(
+        service,
+        "_select_account_with_budget",
+        AsyncMock(return_value=AccountSelection(account=cast(Any, account), error_message=None)),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=account))
+    monkeypatch.setattr(service._encryptor, "decrypt", lambda value: "token")
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        del payload, headers, access_token, account_id, base_url, raise_for_status
+        yield (
+            'data: {"type":"response.completed","response":{"id":"resp_done",'
+            '"usage":{"input_tokens":1,"output_tokens":1}}}\n\n'
+        )
+
+    monkeypatch.setattr(proxy_service, "core_stream_responses", fake_stream)
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "test",
+            "input": "continue",
+            "previous_response_id": "resp_owner",
+            "stream": True,
+        }
+    )
+    headers = {"session-id": "process", "thread-id": "parent"}
+    chunks = [chunk async for chunk in service.stream_responses(payload, headers)]
+    assert chunks
+    assert sticky.rows[(parent.response_bound_thread_marker_key, StickySessionKind.CODEX_SESSION)] == "account-parent"

@@ -409,10 +409,11 @@ def test_repair_interrupted_after_head_stamp_cleans_marker_on_retry(migration_ur
         engine.dispose()
 
 
-@pytest.mark.parametrize("stamp", [_SCALAR, _OVERRIDE, _MERGE_ONE, _MERGE_TWO])
+@pytest.mark.parametrize("stamp", [_SCALAR, _OVERRIDE, _MERGE_ONE, _MERGE_TWO, "head"])
 def test_canonical_index_drift_remains_reportable_without_blocking_upgrade(
     migration_url: str, stamp: str, monkeypatch
 ) -> None:
+    is_head = stamp == "head"
     migrate.run_upgrade(migration_url, stamp, bootstrap_legacy=False)
     engine = create_engine(to_sync_database_url(migration_url))
     missing_index = repr(("missing_index", "request_logs", "idx_logs_missing_cost"))
@@ -423,7 +424,7 @@ def test_canonical_index_drift_remains_reportable_without_blocking_upgrade(
         before = migrate.check_schema_drift(migration_url)
         assert missing_index in before
         with monkeypatch.context() as patch:
-            if stamp == _MERGE_TWO:
+            if is_head:
 
                 def unexpected_upgrade(*args, **kwargs):
                     pytest.fail("canonical head must retain the existing upgrade skip")
@@ -433,7 +434,7 @@ def test_canonical_index_drift_remains_reportable_without_blocking_upgrade(
         assert result.current_revision == migrate.inspect_migration_state(migration_url).head_revision
         after = migrate.check_schema_drift(migration_url)
         assert missing_index in after
-        if stamp == _MERGE_TWO:
+        if is_head:
             assert after == before
         with engine.connect() as connection:
             assert (

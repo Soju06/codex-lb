@@ -68,6 +68,8 @@ class UnboundSelectionRequest(Generic[SelectionInputsT]):
     relative_availability_power: float
     relative_availability_top_k: int
     required_account_id: str | None
+    owner_restricted_selection: bool
+    require_unambiguous_account: bool
     budget_threshold_pct: float
     secondary_budget_threshold_pct: float
     routing_costs_by_account_id: RoutingCostsByAccount | None
@@ -115,6 +117,7 @@ async def run_unbound_selection_path(
     relative_availability_power = request.relative_availability_power
     relative_availability_top_k = request.relative_availability_top_k
     required_account_id = request.required_account_id
+    require_unambiguous_account = request.require_unambiguous_account
     budget_threshold_pct = request.budget_threshold_pct
     secondary_budget_threshold_pct = request.secondary_budget_threshold_pct
     routing_costs_by_account_id = request.routing_costs_by_account_id
@@ -232,6 +235,7 @@ async def run_unbound_selection_path(
                 def _select_from(candidates: list[AccountState]) -> SelectionResult:
                     return _select_account_preferring_budget_safe(
                         candidates,
+                        hard_owner_pool=request.owner_restricted_selection,
                         prefer_earlier_reset=prefer_earlier_reset_accounts,
                         prefer_earlier_reset_window=prefer_earlier_reset_window,
                         routing_strategy=routing_strategy,
@@ -242,6 +246,11 @@ async def run_unbound_selection_path(
                         traffic_class=traffic_class,
                         ignore_standard_quota=False,
                         routing_costs_by_account_id=effective_routing_costs,
+                        allow_usage_draining_burn_first=(
+                            required_account_id is None and not require_unambiguous_account
+                        ),
+                        now=selection_now,
+                        redact_sensitive_details=redact_sensitive_details,
                         allow_usage_exhaustion_error=allow_usage_exhaustion_error,
                         usage_exhaustion_states=states,
                     )

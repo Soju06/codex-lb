@@ -1079,12 +1079,21 @@ async def test_accounts_list_maps_weekly_only_primary_to_secondary(async_client,
 
 
 @pytest.mark.asyncio
-async def test_accounts_list_exposes_monthly_only_free_quota(async_client, db_setup):
+@pytest.mark.parametrize("plan_type", ["free", "team"])
+@pytest.mark.parametrize("older_window", [None, "primary", "secondary"])
+async def test_accounts_list_exposes_monthly_only_quota(async_client, db_setup, plan_type, older_window):
     async with SessionLocal() as session:
         accounts_repo = AccountsRepository(session)
         usage_repo = UsageRepository(session)
 
-        await accounts_repo.upsert(_make_account("acc_free_monthly", "free-monthly@example.com", plan_type="free"))
+        await accounts_repo.upsert(_make_account("acc_free_monthly", "free-monthly@example.com", plan_type=plan_type))
+        if older_window is not None:
+            await usage_repo.add_entry(
+                "acc_free_monthly",
+                10.0,
+                window=older_window,
+                window_minutes=300 if older_window == "primary" else 10080,
+            )
         await usage_repo.add_entry(
             "acc_free_monthly",
             24.0,
@@ -1214,6 +1223,7 @@ async def test_accounts_list_missing_primary_row_is_not_optimistic(async_client,
 
 @pytest.mark.asyncio
 async def test_accounts_list_ignores_stale_monthly_quota_after_upgrade(async_client, db_setup):
+    now = utcnow()
     async with SessionLocal() as session:
         accounts_repo = AccountsRepository(session)
         usage_repo = UsageRepository(session)
@@ -1226,18 +1236,21 @@ async def test_accounts_list_ignores_stale_monthly_quota_after_upgrade(async_cli
             100.0,
             window="monthly",
             window_minutes=43200,
+            recorded_at=now - timedelta(minutes=2),
         )
         await usage_repo.add_entry(
             "acc_upgraded_monthly",
             10.0,
             window="primary",
             window_minutes=300,
+            recorded_at=now,
         )
         await usage_repo.add_entry(
             "acc_upgraded_monthly",
             20.0,
             window="secondary",
             window_minutes=10080,
+            recorded_at=now,
         )
 
     response = await async_client.get("/api/accounts")

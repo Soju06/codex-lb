@@ -139,7 +139,16 @@ def _account_to_summary(
         limit_weekly_percent=account.usage_limit_weekly_percent,
     )
 
-    if monthly_usage is not None and usage_core.capacity_for_plan(plan_type, "monthly") is None:
+    if (
+        monthly_usage is not None
+        and usage_core.select_long_window_entry(
+            account=account,
+            monthly_entry=monthly_usage,
+            secondary_entry=secondary_usage,
+            primary_entry=primary_usage,
+        )
+        is not monthly_usage
+    ):
         monthly_usage = None
     # Match policy evaluation when a weekly-only plan replaces its monthly window.
     if (

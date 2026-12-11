@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.core.clients.proxy import UpstreamProxyRouteTrace
+from app.core.openai.models import ResponseUsage
 from app.core.upstream_proxy import ResolvedProxyEndpoint, ResolvedUpstreamRoute, UpstreamProxyRouteError
 from app.core.usage.types import UsageWindowRow
 from app.core.utils.time import utcnow
@@ -213,6 +214,7 @@ class FakeRequestLogsRepo:
         error_message: str | None = None,
         requested_at: datetime | None = None,
         cached_input_tokens: int | None = None,
+        cache_write_input_tokens: int | None = None,
         reasoning_tokens: int | None = None,
         reasoning_effort: str | None = None,
         service_tier: str | None = None,
@@ -254,6 +256,7 @@ class FakeRequestLogsRepo:
                 "error_message": error_message,
                 "requested_at": requested_at,
                 "cached_input_tokens": cached_input_tokens,
+                "cache_write_input_tokens": cache_write_input_tokens,
                 "reasoning_tokens": reasoning_tokens,
                 "reasoning_effort": reasoning_effort,
                 "service_tier": service_tier,
@@ -315,6 +318,7 @@ async def test_fake_request_logs_repo_accepts_request_log_metadata_fields() -> N
             "error_message": None,
             "requested_at": None,
             "cached_input_tokens": None,
+            "cache_write_input_tokens": None,
             "reasoning_tokens": None,
             "reasoning_effort": None,
             "service_tier": None,
@@ -1043,6 +1047,30 @@ async def test_warmup_request_log_persists_route_metadata() -> None:
     assert logs.logs[0]["upstream_proxy_pool_id"] == "pool_1"
     assert logs.logs[0]["upstream_proxy_endpoint_id"] == "ep_1"
     assert logs.logs[0]["upstream_proxy_fallback_used"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write_tokens", [37_000, None])
+async def test_warmup_request_log_preserves_cache_write_usage(write_tokens: int | None) -> None:
+    logs = FakeRequestLogsRepo()
+    service = LimitWarmupService(FakeWarmupRepo(), logs, sender=FakeSender())
+    await service._record_request_log(
+        account=_account(),
+        model="gpt-6-astra",
+        result=LimitWarmupSendResult(
+            request_id="warmup-writes",
+            success=True,
+            latency_ms=12,
+            usage=ResponseUsage.model_validate(
+                {
+                    "input_tokens": 100_000,
+                    "output_tokens": 0,
+                    "input_tokens_details": {"cached_tokens": 20_000, "cache_write_tokens": write_tokens},
+                }
+            ),
+        ),
+    )
+    assert logs.logs[0]["cache_write_input_tokens"] == write_tokens
 
 
 @pytest.mark.asyncio

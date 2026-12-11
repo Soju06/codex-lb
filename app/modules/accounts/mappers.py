@@ -259,10 +259,16 @@ def _account_to_summary(
         allow_missing_runtime_reset_recovery=allow_missing_runtime_reset_recovery,
     )
     if (
-        account.status == AccountStatus.RATE_LIMITED
-        and effective_status != AccountStatus.QUOTA_EXCEEDED
-        and (routing_runtime is not None or (account.reset_at is not None and account.reset_at <= now_epoch))
-    ):
+        (
+            account.status == AccountStatus.RATE_LIMITED
+            and (routing_runtime is not None or (account.reset_at is not None and account.reset_at <= now_epoch))
+        )
+        or (
+            account.status == AccountStatus.ACTIVE
+            and routing_runtime is not None
+            and routing_runtime.blocked_at is not None
+        )
+    ) and effective_status != AccountStatus.QUOTA_EXCEEDED:
         # Routing normalizes the window values but keeps the original rows
         # as evidence when deciding whether a cooldown can clear.
         effective_status = standard_quota_status_from_account(

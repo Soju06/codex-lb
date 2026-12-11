@@ -350,15 +350,15 @@ class AccountsService:
 
         primary_before, secondary_before = await self._latest_usage_percents(account_id)
         status_before = account.status.value
-        # Captured before the consume request: a 429 recorded after this point
-        # may postdate the reset, and a refresh recorded after it may already
-        # carry the post-reset deadline, so neither can count as evidence.
-        redeem_started_at = time.time()
         reset_credit_baseline = (
             # Own session: a failed read must not abort the request transaction
             # (PostgreSQL), which the consume and the later reads still use.
             await capture_reset_credit_baseline(BackgroundUsageRepository(), account_id) if self._usage_repo else ()
         )
+        # Captured before the consume request: a 429 recorded after this point
+        # may postdate the reset, and a refresh recorded after it may already
+        # carry the post-reset deadline, so neither can count as evidence.
+        redeem_started_at = time.time()
         upstream_response, account = await self._consume_usage_reset_credit(
             account, redeem_request_id=redeem_request_id
         )

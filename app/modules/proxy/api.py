@@ -2005,8 +2005,8 @@ async def v1_redeem_reset_credit(
             )
             if credit is None:
                 raise HTTPException(status_code=409, detail="Requested reset credit is unavailable")
-            redeem_started_at = clock_for(context.service).time()
             baseline = await capture_reset_credit_baseline(BackgroundUsageRepository(), account_id)
+            redeem_started_at = clock_for(context.service).time()
             try:
                 result = await consume_reset_credit(
                     access_token,
@@ -7513,8 +7513,8 @@ async def codex_consume_rate_limit_reset_credit(
         )
 
     account_id = _request_state_str(request, "codex_usage_identity_account_id")
-    started_at = clock_for(context.service).time()
     baseline = await capture_reset_credit_baseline(BackgroundUsageRepository(), account_id) if account_id else ()
+    started_at = clock_for(context.service).time()
     upstream_response = await _consume_rate_limit_reset_credit_for_request(
         request,
         redeem_request_id=redeem_request_id,

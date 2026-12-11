@@ -1645,6 +1645,7 @@ time.sleep(30)
         with pytest.raises(NativeEgressTransportError, match="command dispatch timed out") as exc:
             await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
         assert not exc.value.retryable_same_contract
+        assert exc.value.is_dispatch_timeout is True
         assert not client._streams
         await asyncio.wait_for(process.wait(), timeout=1.0)
     finally:
@@ -1687,5 +1688,39 @@ for _ in range(100):
             assert not client._streams
         finally:
             await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await client.aclose()
+
+
+async def test_native_cancel_request_releases_registration_when_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper = tmp_path / "native-helper"
+    _write_helper(
+        helper,
+        """#!/usr/bin/env python3
+import time
+
+request = json.loads(sys.stdin.readline())
+request_id = request["request_id"]
+print(json.dumps({
+    "type": "head", "request_id": request_id, "status": 200,
+    "http_version": "HTTP/2.0", "headers": [],
+}), flush=True)
+assert json.loads(sys.stdin.readline()) == {"type": "cancel", "request_id": request_id}
+time.sleep(30)
+""",
+    )
+    client = SubprocessNativeEgressClient(helper)
+    monkeypatch.setattr(native_egress_module, "_NATIVE_CANCEL_TIMEOUT_SECONDS", 1.0)
+    try:
+        response = await client.request(NativeEgressRequest(method="GET", url="https://example.test/slow", headers={}))
+        assert client._streams
+        task = asyncio.create_task(response.aclose())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not client._streams
     finally:
         await client.aclose()

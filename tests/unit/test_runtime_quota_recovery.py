@@ -120,3 +120,64 @@ def test_runtime_recovery_retains_weekly_primary_remap():
         recorded_at=datetime.fromtimestamp(now - 1, timezone.utc).replace(tzinfo=None),
     )
     assert quota_recovery.recovered_runtime_holds(account, runtime, weekly, None, weekly, now=now) == (None, None, None)
+
+
+def test_account_summary_projects_active_account_runtime_cooldown(monkeypatch) -> None:
+    import time
+
+    from app.core.crypto import TokenEncryptor
+    from app.modules.accounts import mappers as accounts_mappers
+
+    now = time.time()
+    monkeypatch.setattr(accounts_mappers, "_usage_entry_is_recent_enough", lambda *_a, **_kw: True)
+    encryptor = TokenEncryptor()
+    account = Account(
+        id="persisted-active-runtime-held",
+        email="runtime-held@example.com",
+        plan_type="plus",
+        access_token_encrypted=encryptor.encrypt("access"),
+        refresh_token_encrypted=encryptor.encrypt("refresh"),
+        id_token_encrypted=encryptor.encrypt("id"),
+        last_refresh=datetime.fromtimestamp(now - 60, timezone.utc).replace(tzinfo=None),
+        status=AccountStatus.ACTIVE,
+        blocked_at=None,
+    )
+    runtime = RuntimeState(
+        blocked_at=now - 20,
+        reset_at=now + 300,
+        cooldown_until=now + 120,
+        last_error_at=now - 5,
+    )
+    older_usage = UsageHistory(
+        account_id=account.id,
+        window="primary",
+        window_minutes=300,
+        used_percent=10.0,
+        reset_at=int(now + 3600),
+        recorded_at=datetime.fromtimestamp(now - 10, timezone.utc).replace(tzinfo=None),
+    )
+    held_summary = accounts_mappers.build_account_summaries(
+        accounts=[account],
+        primary_usage={account.id: older_usage},
+        secondary_usage={},
+        encryptor=encryptor,
+        routing_runtime={account.id: runtime},
+    )[0]
+    assert held_summary.status == "rate_limited"
+
+    newer_usage = UsageHistory(
+        account_id=account.id,
+        window="primary",
+        window_minutes=300,
+        used_percent=10.0,
+        reset_at=int(now + 3600),
+        recorded_at=datetime.fromtimestamp(now - 1, timezone.utc).replace(tzinfo=None),
+    )
+    released_summary = accounts_mappers.build_account_summaries(
+        accounts=[account],
+        primary_usage={account.id: newer_usage},
+        secondary_usage={},
+        encryptor=encryptor,
+        routing_runtime={account.id: runtime},
+    )[0]
+    assert released_summary.status == "active"

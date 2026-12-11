@@ -52,6 +52,7 @@ class CodexTransportError(RuntimeError):
         retryable_same_contract: bool = False,
         failure_phase: str | None = None,
         is_tls_verification_failure: bool = False,
+        is_dispatch_timeout: bool = False,
         handshake_headers: Mapping[str, str] | None = None,
         handshake_message: str | None = None,
     ) -> None:
@@ -61,6 +62,7 @@ class CodexTransportError(RuntimeError):
         self.retryable_same_contract = retryable_same_contract
         self.failure_phase = failure_phase
         self.is_tls_verification_failure = is_tls_verification_failure
+        self.is_dispatch_timeout = is_dispatch_timeout
         # Handshake response metadata preserved across the sanitizing
         # boundary so callers can classify edge-level rejections (for
         # example Cloudflare browser challenges) that the sanitized message
@@ -328,8 +330,10 @@ class CodexClient:
                 # TLS verification failures are stable endpoint configuration
                 # errors rather than transient connect losses; they keep the
                 # idempotent-only rule.
-                if index == len(endpoints) - 1 or not (
-                    allow_fallback or (exc.retryable_same_contract and not exc.is_tls_verification_failure)
+                if (
+                    index == len(endpoints) - 1
+                    or exc.is_dispatch_timeout
+                    or not (allow_fallback or (exc.retryable_same_contract and not exc.is_tls_verification_failure))
                 ):
                     raise
             except Exception as exc:
@@ -421,7 +425,7 @@ class CodexClient:
             except CodexTransportError as exc:
                 if entered_context is not None and hasattr(entered_context, "__aexit__"):
                     await entered_context.__aexit__(None, None, None)
-                if exc.is_tls_verification_failure:
+                if exc.is_tls_verification_failure or exc.is_dispatch_timeout:
                     raise
                 if exc.status_code is not None and not retry_handshake_status:
                     raise _without_same_contract_retry(exc) from None
@@ -953,6 +957,7 @@ def _native_transport_error(
             retryable_same_contract=(exc.retryable_same_contract and not exc.is_tls_verification_failure),
             failure_phase=exc.failure_phase,
             is_tls_verification_failure=exc.is_tls_verification_failure,
+            is_dispatch_timeout=exc.is_dispatch_timeout,
             handshake_headers=dict(exc.headers) if exc.headers else None,
             handshake_message=(exc.body.decode("utf-8", errors="replace") if exc.body else None),
         )
@@ -971,6 +976,7 @@ def _without_same_contract_retry(exc: CodexTransportError) -> CodexTransportErro
         retryable_same_contract=False,
         failure_phase=exc.failure_phase,
         is_tls_verification_failure=exc.is_tls_verification_failure,
+        is_dispatch_timeout=exc.is_dispatch_timeout,
         handshake_headers=exc.handshake_headers,
         handshake_message=exc.handshake_message,
     )

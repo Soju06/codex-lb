@@ -30,6 +30,15 @@ def test_self_serve_business_prolite_is_a_distinct_paid_plan():
     assert not account_plan_matches_allowed(upstream_plan, frozenset({"pro", "prolite"}))
 
 
+def test_promax_is_a_recognized_account_plan():
+    assert normalize_account_plan_type(" ProMax ") == "promax"
+
+
+def test_promax_matches_pro_model_plan_entitlement():
+    assert account_plan_matches_allowed("promax", frozenset({"pro"})) is True
+    assert account_plan_matches_allowed("promax", frozenset({"plus"})) is False
+
+
 def test_unknown_plan_passes_when_explicitly_allowed():
     assert account_plan_matches_allowed("future_plan", frozenset({"future_plan", "plus"})) is True
 

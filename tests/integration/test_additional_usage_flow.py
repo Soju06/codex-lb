@@ -11,13 +11,16 @@ from pathlib import Path
 
 import pytest
 
+from app.core.clients import usage as usage_client_module
 from app.core.crypto import TokenEncryptor
 from app.core.usage.models import UsagePayload
 from app.core.utils.time import utcnow
 from app.db.models import Account, AccountStatus
 from app.db.session import SessionLocal
 from app.modules.accounts.repository import AccountsRepository
+from app.modules.usage import updater as usage_updater_module
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
+from app.modules.usage.updater import UsageUpdater
 
 pytestmark = pytest.mark.integration
 
@@ -229,3 +232,35 @@ async def test_dashboard_overview_omits_aggregated_additional_quotas_even_when_p
 
     data = response.json()
     assert "additionalQuotas" not in data
+
+
+@pytest.mark.asyncio
+async def test_additional_usage_rows_stamped_with_fetch_start_time(db_setup, monkeypatch) -> None:
+    account_id = "acc_additional_fetch_start"
+    fetch_started_at = utcnow().replace(microsecond=0) - timedelta(minutes=7)
+    raw = json.loads(FIXTURE_PATH.read_text())
+    payload = usage_client_module._usage_payload_or_raise(raw, 200, request_started_at=fetch_started_at)
+
+    async def fake_fetch_usage(**_kwargs) -> UsagePayload:
+        return payload
+
+    monkeypatch.setattr(usage_updater_module, "fetch_usage", fake_fetch_usage)
+
+    async with SessionLocal() as session:
+        accounts_repo = AccountsRepository(session)
+        usage_repo = UsageRepository(session)
+        additional_repo = AdditionalUsageRepository(session)
+
+        account = _make_account(account_id, "additional_fetch_start@example.com")
+        await accounts_repo.upsert(account)
+
+        updater = UsageUpdater(
+            usage_repo,
+            accounts_repo=accounts_repo,
+            additional_usage_repo=additional_repo,
+        )
+        assert await updater.force_refresh(account)
+
+        latest = await additional_repo.latest_by_account("codex_spark", "primary")
+        assert account_id in latest
+        assert latest[account_id].recorded_at == fetch_started_at

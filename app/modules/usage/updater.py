@@ -727,6 +727,7 @@ class UsageUpdater:
                             used_percent=merged_window.used_percent,
                             reset_at=merged_window.reset_at,
                             window_minutes=merged_window.window_minutes,
+                            recorded_at=fetch_started_at,
                         )
                 current_quota_keys = {name for name, _ in current_entries}
                 existing_quota_keys = await _list_additional_usage_quota_keys(
@@ -1360,6 +1361,7 @@ async def _add_additional_usage_entry(
     used_percent: float,
     reset_at: int | None,
     window_minutes: int | None,
+    recorded_at: datetime | None = None,
 ) -> None:
     await repo.add_entry(
         account_id=account_id,
@@ -1370,6 +1372,7 @@ async def _add_additional_usage_entry(
         used_percent=used_percent,
         reset_at=reset_at,
         window_minutes=window_minutes,
+        recorded_at=recorded_at,
     )
 
 

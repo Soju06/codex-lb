@@ -284,6 +284,9 @@ Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/e
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/knightcn1983"><img src="https://avatars.githubusercontent.com/u/66906018?v=4?s=100" width="100px;" alt="knightcn1983"/><br /><sub><b>knightcn1983</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=knightcn1983" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=knightcn1983" title="Tests">⚠️</a></td>
     </tr>
     <tr>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/PatrickMade"><img src="https://avatars.githubusercontent.com/u/71358278?v=4&amp;size=100" width="100px" height="100px" alt="Ten Typ od AI"/><br /><sub><b>Ten Typ od AI</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=PatrickMade" title="Code">💻</a></td>
+    </tr>
+    <tr>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/kvz"><img src="https://avatars.githubusercontent.com/u/26752?v=4?s=100" width="100px;" alt="Kevin van Zonneveld"/><br /><sub><b>Kevin van Zonneveld</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=kvz" title="Code">💻</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/leventov"><img src="https://avatars.githubusercontent.com/u/609240?v=4?s=100" width="100px;" alt="Roman Leventov"/><br /><sub><b>Roman Leventov</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=leventov" title="Code">💻</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://t.me/Tofighi_Times"><img src="https://avatars.githubusercontent.com/u/3256261?v=4?s=100" width="100px;" alt="AliReza Tofighi"/><br /><sub><b>AliReza Tofighi</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=ATofighi" title="Documentation">📖</a></td>

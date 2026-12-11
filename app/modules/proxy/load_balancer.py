@@ -33,9 +33,7 @@ from app.core.balancer import (
     handle_rate_limit,
     plausible_rate_limit_reset_at,
 )
-from app.core.balancer import (
-    select_account as select_account,
-)
+from app.core.balancer import select_account as select_account
 from app.core.balancer.types import UpstreamError
 from app.core.clock import REAL_CLOCK, Clock
 from app.core.config.dashboard_overrides import with_dashboard_overrides

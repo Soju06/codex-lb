@@ -218,6 +218,7 @@ from app.modules.proxy._service.warmup import (
 from app.modules.proxy.affinity import (
     _extract_model_class,
 )
+from app.modules.proxy.context_dispatch import record_context_dispatch
 from app.modules.proxy.continuity import is_http_bridge_account_neutral_replay
 from app.modules.proxy.helpers import (
     _normalize_error_code,
@@ -2752,6 +2753,19 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # that attempt transition before any later recovery await can
                 # classify the send as eventless.
                 _mark_response_create_attempt_observed(matched_request_state, event_type)
+                # Record context participation only after a parsed upstream
+                # event with a classified type confirms the request; the
+                # pre-send dispatch was an ownership fence only, and prewarm
+                # states never record participation.
+                if (
+                    event_type is not None
+                    and matched_request_state.record_context_participation
+                    and not matched_request_state.context_participation_recorded
+                ):
+                    matched_request_state.context_participation_recorded = True
+                    await record_context_dispatch(
+                        matched_request_state.context_dispatch, session.api_key, session.account.id
+                    )
                 session.last_upstream_event_generation += 1
                 now = clock.monotonic()
                 if matched_request_state.latency_first_upstream_event_ms is None:

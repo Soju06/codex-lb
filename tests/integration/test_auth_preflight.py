@@ -354,3 +354,222 @@ async def test_automation_run_now_preflight_respects_committed_account_state(asy
                 peer_reason if peer_state == "invalidated" else PERMANENT_FAILURE_CODES[code]
             )
             assert current.access_token_encrypted == account.access_token_encrypted
+
+
+@pytest.mark.asyncio
+async def test_dashboard_reset_credit_preflight_preserves_refresh_error_on_overflow_exp(async_client, monkeypatch):
+    header = base64.urlsafe_b64encode(b'{"alg":"none"}').rstrip(b"=").decode()
+    body = base64.urlsafe_b64encode(b'{"exp":1e309}').rstrip(b"=").decode()
+    overflow_access_token = f"{header}.{body}.sig"
+    account = await _create_stale_account(access_token=overflow_access_token)
+    usage_calls = []
+
+    async def reject_refresh(_token: str, **_kwargs: object) -> TokenRefreshResult:
+        raise RefreshError("refresh_token_invalidated", "Refresh token revoked", True)
+
+    async def fetch_usage(**kwargs: object) -> UsagePayload:
+        usage_calls.append(kwargs)
+        return UsagePayload.model_validate({"rate_limit_reset_credits": {"available_count": 3}})
+
+    monkeypatch.setattr(auth_manager_module, "refresh_access_token", reject_refresh)
+    monkeypatch.setattr("app.modules.accounts.service.fetch_usage", fetch_usage)
+
+    response = await async_client.get(f"/api/accounts/{account.id}/usage-reset-credits")
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "account_usage_reset_credits_unavailable"
+    assert usage_calls == []
+    async with _repo_scope() as repo:
+        current = await repo.get_by_id(account.id)
+        assert current is not None
+        assert current.status == AccountStatus.REAUTH_REQUIRED
+        assert current.deactivation_reason == PERMANENT_FAILURE_CODES["refresh_token_invalidated"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_factory", [OverflowError, ValueError])
+async def test_preflight_preserves_refresh_error_when_expiry_lookup_raises(db_setup, monkeypatch, error_factory):
+    snapshot = await _create_stale_account()
+    failure = RefreshError("refresh_token_invalidated", "Refresh token revoked", True)
+
+    async def reject_refresh(_token: str, **_kwargs: object) -> TokenRefreshResult:
+        raise failure
+
+    def fail_expiry(_account: Account, _encryptor: TokenEncryptor) -> float | None:
+        raise error_factory("bad numeric expiry")
+
+    monkeypatch.setattr(auth_manager_module, "refresh_access_token", reject_refresh)
+    monkeypatch.setattr(auth_manager_module, "account_access_token_expires_at", fail_expiry)
+
+    async with _repo_scope() as repo:
+        with pytest.raises(RefreshError) as raised:
+            await AuthManager(repo, refresh_repo_factory=_repo_scope).ensure_fresh(snapshot)
+        assert raised.value is failure
+
+
+@pytest.mark.asyncio
+async def test_paused_account_during_refresh_is_not_downgraded_or_dispatched(async_client, monkeypatch):
+    account = await _create_stale_account()
+    compact_calls = []
+
+    async def reject_refresh(_token: str, **_kwargs: object) -> TokenRefreshResult:
+        async with _repo_scope() as peer:
+            assert await peer.update_status(account.id, AccountStatus.PAUSED, None)
+        raise RefreshError("refresh_token_invalidated", "Refresh token revoked", True)
+
+    async def compact(_request, *, access_token: str, account_id: str | None, **_kwargs: object):
+        compact_calls.append((access_token, account_id))
+        return SimpleNamespace(id="resp-should-not-dispatch")
+
+    monkeypatch.setattr(auth_manager_module, "refresh_access_token", reject_refresh)
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", compact)
+
+    created = await async_client.post(
+        "/api/automations",
+        json={
+            "name": "Paused preflight guard",
+            "enabled": False,
+            "schedule": {"type": "daily", "time": "05:00", "timezone": "UTC", "days": ["mon"]},
+            "model": "gpt-5.3-codex",
+            "prompt": "ping",
+            "accountIds": [account.id],
+        },
+    )
+    assert created.status_code == 200, created.text
+    response = await async_client.post(f"/api/automations/{created.json()['id']}/run-now")
+    assert response.status_code == 202, response.text
+    run = response.json()
+    assert run["status"] == "failed"
+    assert run["errorCode"] == "refresh_token_invalidated"
+    assert compact_calls == []
+
+    async with _repo_scope() as repo:
+        current = await repo.get_by_id(account.id)
+        assert current is not None
+        assert current.status == AccountStatus.PAUSED
+        assert current.deactivation_reason is None
+
+
+@pytest.mark.asyncio
+async def test_paused_account_during_cas_retry_is_not_downgraded(db_setup, monkeypatch):
+    snapshot = await _create_stale_account()
+    failure = RefreshError("refresh_token_invalidated", "Refresh token revoked", True)
+    cas_attempts: list[AccountStatus] = []
+    original_update = AccountsRepository.update_status_if_current
+
+    async def pause_on_first_cas(
+        self: AccountsRepository,
+        account_id: str,
+        status: AccountStatus,
+        deactivation_reason: str | None = None,
+        reset_at: int | None = None,
+        *,
+        blocked_at: int | None = None,
+        expected_status: AccountStatus,
+        expected_deactivation_reason: str | None = None,
+        expected_reset_at: int | None = None,
+        expected_blocked_at: int | None = None,
+        expected_refresh_token_encrypted: bytes | None = None,
+    ) -> bool:
+        cas_attempts.append(expected_status)
+        if len(cas_attempts) == 1:
+            async with _repo_scope() as peer:
+                assert await peer.update_status(account_id, AccountStatus.PAUSED, None)
+        return await original_update(
+            self,
+            account_id,
+            status,
+            deactivation_reason,
+            reset_at,
+            blocked_at=blocked_at,
+            expected_status=expected_status,
+            expected_deactivation_reason=expected_deactivation_reason,
+            expected_reset_at=expected_reset_at,
+            expected_blocked_at=expected_blocked_at,
+            expected_refresh_token_encrypted=expected_refresh_token_encrypted,
+        )
+
+    async def reject_refresh(_token: str, **_kwargs: object) -> TokenRefreshResult:
+        raise failure
+
+    monkeypatch.setattr(AccountsRepository, "update_status_if_current", pause_on_first_cas)
+    monkeypatch.setattr(auth_manager_module, "refresh_access_token", reject_refresh)
+
+    async with _repo_scope() as repo:
+        with pytest.raises(RefreshError) as raised:
+            await AuthManager(repo, refresh_repo_factory=_repo_scope).ensure_fresh(snapshot)
+        assert raised.value is failure
+        current = await repo.get_by_id_fresh(snapshot.id)
+        assert current is not None
+        assert current.status == AccountStatus.PAUSED
+        assert current.deactivation_reason is None
+    assert cas_attempts == [AccountStatus.ACTIVE]
+
+
+@pytest.mark.asyncio
+async def test_ordinary_preflight_rejects_paused_peer_rotation(db_setup, monkeypatch):
+    snapshot = await _create_stale_account()
+    rotated = TokenEncryptor().encrypt("refresh-from-peer")
+
+    async def reject_with_paused_rotation(_token: str, **_kwargs: object) -> TokenRefreshResult:
+        async with _repo_scope() as peer:
+            row = await peer.get_by_id(snapshot.id)
+            assert row is not None
+            row.status = AccountStatus.PAUSED
+            row.refresh_token_encrypted = rotated
+            await peer.session.commit()
+        raise RefreshError("refresh_token_invalidated", "Refresh token revoked", True)
+
+    monkeypatch.setattr(auth_manager_module, "refresh_access_token", reject_with_paused_rotation)
+
+    async with _repo_scope() as repo:
+        with pytest.raises(RefreshError):
+            await AuthManager(repo, refresh_repo_factory=_repo_scope).ensure_fresh(snapshot)
+        current = await repo.get_by_id_fresh(snapshot.id)
+        assert current is not None
+        assert current.status == AccountStatus.PAUSED
+        assert current.refresh_token_encrypted == rotated
+
+
+@pytest.mark.asyncio
+async def test_ordinary_preflight_rejects_pre_exchange_paused_peer_adoption(db_setup, monkeypatch):
+    snapshot = await _create_stale_account()
+    rotated = TokenEncryptor().encrypt("refresh-from-peer")
+    async with _repo_scope() as peer:
+        row = await peer.get_by_id(snapshot.id)
+        assert row is not None
+        row.status = AccountStatus.PAUSED
+        row.refresh_token_encrypted = rotated
+        await peer.session.commit()
+
+    async def unexpected_refresh(_token: str, **_kwargs: object) -> TokenRefreshResult:
+        raise AssertionError("upstream refresh should not run when peer already rotated")
+
+    monkeypatch.setattr(auth_manager_module, "refresh_access_token", unexpected_refresh)
+
+    async with _repo_scope() as repo:
+        with pytest.raises(RefreshError) as raised:
+            await AuthManager(repo, refresh_repo_factory=_repo_scope).ensure_fresh(snapshot)
+        assert raised.value.code == "account_paused"
+        assert not raised.value.is_permanent
+
+
+@pytest.mark.asyncio
+async def test_forced_paused_refresh_failure_preserves_paused_status(db_setup, monkeypatch):
+    snapshot = await _create_stale_account()
+    async with _repo_scope() as peer:
+        assert await peer.update_status(snapshot.id, AccountStatus.PAUSED, None)
+    snapshot.status = AccountStatus.PAUSED
+
+    async def reject_refresh(_token: str, **_kwargs: object) -> TokenRefreshResult:
+        raise RefreshError("refresh_token_invalidated", "Refresh token revoked", True)
+
+    monkeypatch.setattr(auth_manager_module, "refresh_access_token", reject_refresh)
+
+    async with _repo_scope() as repo:
+        with pytest.raises(RefreshError):
+            await AuthManager(repo, refresh_repo_factory=_repo_scope).ensure_fresh(snapshot, force=True)
+        current = await repo.get_by_id_fresh(snapshot.id)
+        assert current is not None
+        assert current.status == AccountStatus.PAUSED
+        assert current.deactivation_reason is None

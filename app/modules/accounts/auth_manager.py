@@ -335,6 +335,8 @@ class AuthManager:
                     _refresh_singleflight_key(self._encryptor, account),
                     lambda: self._run_refresh(account),
                 )
+                if ordinary_active_preflight and account.status == AccountStatus.PAUSED:
+                    raise RefreshError("account_paused", f"Account {account.id} is paused", False)
             except RefreshError as exc:
                 if (
                     not ordinary_active_preflight
@@ -353,7 +355,10 @@ class AuthManager:
                     or latest.deactivation_reason != PERMANENT_FAILURE_CODES[exc.code]
                 ):
                     raise
-                expires_at = account_access_token_expires_at(latest, self._encryptor)
+                try:
+                    expires_at = account_access_token_expires_at(latest, self._encryptor)
+                except (OverflowError, ValueError):
+                    expires_at = None
                 if expires_at is None or expires_at <= time.time():
                     raise
                 account = _adopt_account_row(account, latest)
@@ -1076,8 +1081,8 @@ class AuthManager:
         adopted as a peer rotation.
         """
         latest = await self._repo.get_by_id_fresh(account.id)
-        if latest is None:
-            # Account row is gone; nothing to downgrade.
+        if latest is None or latest.status == AccountStatus.PAUSED:
+            # Account row is gone or paused; never downgrade a paused account.
             return None
         if (
             _refresh_token_material_fingerprint(self._encryptor, latest.refresh_token_encrypted)
@@ -1087,6 +1092,8 @@ class AuthManager:
         reason = PERMANENT_FAILURE_CODES.get(exc.code, exc.message)
         status = account_status_for_permanent_failure(exc.code)
         for attempt in range(_TOKEN_CAS_MAX_ATTEMPTS):
+            if latest.status == AccountStatus.PAUSED:
+                return None
             if exc.code in _REFRESH_CREDENTIAL_FAILURE_CODES and latest.status == AccountStatus.REAUTH_REQUIRED:
                 peer_reason = latest.deactivation_reason
                 peer_code = _SESSION_INVALIDATION_CODE_BY_REASON.get(peer_reason) if peer_reason is not None else None
@@ -1138,7 +1145,7 @@ class AuthManager:
             # CAS missed: the freshly observed account state changed between the
             # re-read and the write. Re-read to decide why.
             latest = await self._repo.get_by_id_fresh(account.id)
-            if latest is None:
+            if latest is None or latest.status == AccountStatus.PAUSED:
                 return None
             if (
                 _refresh_token_material_fingerprint(self._encryptor, latest.refresh_token_encrypted)

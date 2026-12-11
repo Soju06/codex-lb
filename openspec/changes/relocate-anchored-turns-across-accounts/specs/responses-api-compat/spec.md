@@ -6,11 +6,13 @@
 
 The decision whether an anchored request may be dispatched to a different account, and which request body that dispatch carries, MUST be produced by one shared, transport-independent evaluation. Every transport — direct HTTP streaming, downstream WebSocket, and the HTTP session bridge — MUST obtain its verdict from that evaluation rather than computing its own eligibility. Given equal inputs, all transports MUST reach the same verdict.
 
-The evaluation MUST be pure with respect to the request: loading the durable transcript is the only I/O, it MUST happen in one place, and a failure to load it MUST be treated as "no transcript" rather than as an error that fails the request.
+#### Scenario: Load and evaluate relocation inputs
 
-Every verdict MUST record a closed-vocabulary decline reason, and a declined relocation MUST leave the request on exactly the behaviour it has today.
-
-The verdict MUST decline, before consulting any evidence, when downstream-visible output has already been emitted, or when the request is bound to its account by the `single_account` routing strategy, an input-file pin, turn-state ownership, or a session-identity binding. These are ownership facts that no request body can neutralize.
+- **WHEN** a transport evaluates an anchored request
+- **THEN** a single loader performs the only I/O and treats a transcript load failure as an absent transcript
+- **AND** the evaluation itself is pure and uses a closed-vocabulary reason for each decline
+- **AND** downstream-visible output, single-account routing, an input-file pin, turn-state ownership or a session-identity binding each causes a decline before any evidence is consulted
+- **AND** a decline preserves the transport's existing behaviour
 
 #### Scenario: Transports agree
 
@@ -36,29 +38,37 @@ The verdict MUST decline, before consulting any evidence, when downstream-visibl
 
 When an anchored continuation cannot be served by its owner account and the evidence is definitive — an upstream quota or usage-limit rejection, or a confirmed pre-dispatch transport failure, in both cases with no response event emitted and no downstream-visible output — the proxy MUST attempt to rebuild the turn's full conversation from the durable operation spool and dispatch it to another account without the anchor.
 
-The rebuild MUST walk the `parent_response_id` chain from the anchor and assemble the turns oldest first, matching the order the durable repository returns them in, and for each turn MUST combine the stored request body with the stored terminal response output. A rebuild that assembles the chain in any other order MUST be rejected: a chronologically reversed conversation satisfies every structural predicate and fails silently. It MUST be bounded by a maximum turn count, by a maximum byte size measured across the whole transcript rather than per turn, and by a maximum **item** count. Turns and bytes do not bound items — the smallest legal item repeated until the byte budget is spent yields six figures of them — and the item count is what every per-item cost in the rebuild scales with.
+#### Scenario: Walk the durable chain in order within the resource limits
 
-A turn counts as settled, and so as material for the rebuild, only when its spool carries a terminal event that reports an answer. A terminal event that reports a failure MUST NOT make a failed turn read as an answered one in the rebuilt conversation. The rebuilt input MUST then be joined to the client's current turn. The join MUST NOT delete, reorder or alter any item the client sent. A rebuild that drops a client item because its content coincides with an item already in the chain is a worse failure than refusing to rebuild at all: the user's message is gone, the result still satisfies every structural predicate, and nothing downstream can detect it.
+- **GIVEN** a client request naming a prior response
+- **WHEN** the proxy follows the anchor's `parent_response_id` chain
+- **THEN** it assembles turns oldest first in repository order, combining each stored request with the terminal output that records its answer
+- **AND** it rejects an absent, incomplete, unusable or out-of-order chain and never treats a terminal failure as an answered turn
+- **AND** it enforces the turn limit, a byte limit across the whole stored transcript and an item limit across the rebuild
 
-**The client's items are inviolable; the chain's are not.** That asymmetry decides the join, and it is the only thing that needs to.
+#### Scenario: Join the client's items to the accumulated chain
 
-The chain is the proxy's own reconstruction of turns the client is not currently sending. The client's input is what the client is sending right now. When the two overlap, the client's copy is authoritative — so the proxy MUST drop the overlapping portion **from the chain** and MUST keep every item the client sent. Dropping a chain turn the client has just re-supplied loses nothing; dropping a client item loses something no downstream check can detect.
+- **WHEN** the projection of a prefix of the client's input matches the projected tail of the accumulated chain
+- **THEN** the proxy discards only the overlapping chain tail and appends every client item verbatim, in order
+- **AND** a match elsewhere in the chain leaves the chain intact
+- **AND** the proxy applies the same join to each stored request as it accumulates the chain
+- **AND** overlap computation takes linear time in the number of items
 
-The join is therefore: walk the chain oldest first; where the client's input matches the **tail** of what the walk has accumulated, discard that tail; append the client's input verbatim and last. The overlap MUST be anchored at the accumulated tail — a match anywhere else is a coincidence, not a restatement, and MUST NOT shorten anything.
+#### Scenario: Compare item identities across wire representations
 
-**The comparison MUST be made on the projected form of both sides, and the dispatched items MUST be the client's verbatim ones.** The key the comparison uses MUST be built from a **positive enumeration of the fields that identify an item** — a message's role and content, a tool call's identity and arguments, a tool output's call and result — and MUST NOT be built by subtracting a list of fields that do not identify one. A subtractive list is open-ended: every field the wire may carry and the recording may drop has to be remembered, and the two rounds that tried it were each defeated by a field nobody had listed yet. A positive list is bounded by what a turn *is*, and a field nobody thought of is ignored by default instead of doubling the conversation.
+- **WHEN** the proxy builds keys to compare the two projected sequences
+- **THEN** it positively enumerates identity fields recursively for each supported item kind, including message role and content, tool call identity and arguments, and tool output call and result
+- **AND** it checks coverage against the item kinds admitted by the strict predicate
+- **AND** fields outside the enumeration never contribute to identity, including recording metadata and tool descriptions
+- **AND** a structure whose identity cannot be enumerated is unidentifiable and cannot establish an overlap
+- **AND** normalization for comparison leaves the dispatched client items intact
 
-**The enumeration MUST go all the way down.** It applies to every nested structure the key reaches — a content part, a tool declaration, a tool call's arguments — and not only to an item's top level. Serializing a nested value whole makes every field inside it identity-bearing, which is the subtractive failure again one level lower: a client that rewords a tool's description between turns then reads as a different turn and has its conversation dispatched twice. A structure the enumeration does not reach MUST make the item unidentifiable rather than compared on its raw form, so the rebuild fails closed instead of guessing.
+#### Scenario: Decide which history the client is owed
 
-The enumeration MUST also be checked against the set of item kinds the strict predicate admits, so a kind added later is identified rather than silently compared by accident. The chain's items have been through the account-neutral projection and the client's have not, so comparing them as they stand makes the overlap depend on fields the projection normalizes away: one legal difference — an assistant message that omits `status`, which the wire allows — collapses the overlap to zero and doubles the whole conversation. Normalize for the comparison only. Never let normalization reach the body that is dispatched.
-
-**The overlap computation MUST be linear in the number of items.** The transcript caps bound turns and bytes, not items, so a chain that is legal under both can still carry six figures of them; a nested scan over that is minutes of blocking work on a single-worker event loop, inside a failover path whose whole purpose is to be faster than losing the conversation. Apply the same rule to each chain turn's stored request as the walk accumulates it, so a parent turn that restated the conversation replaces what it restates instead of repeating it.
-
-The proxy MUST NOT attempt to classify the client's intent. Whether the input is a full resend, a continuation delta, a rolling window of recent turns, or a coincidence is not knowable from the request: a client that re-sends its last exchange plus a new turn is byte-identical to one whose conversation genuinely began at that exchange. Any rule that decides between them — from `previous_response_id`, from the presence of model-authored items, from structural self-containment — will be wrong for one of them. The tail-overlap rule needs no such decision, because both readings produce the same correct conversation.
-
-**A request that names a prior response is owed material.** When it names one and the chain is absent, incomplete or unusable, the proxy MUST fail closed; it MUST NOT dispatch the client's own input as though it were the whole conversation, because the original dispatch would have carried prior state the relocated one would not. A request naming no prior response is owed nothing, and its own body is the conversation. This is the one place the anchor is read, and it decides whether material is owed — never what the input contains.
-
-`responses_input_items_are_self_contained_fresh_replay` MUST NOT be read as "this input carries the whole conversation". It answers a different question — whether the input references state the proxy does not hold — and using it as a completeness test inverts the outcome for the shapes Codex actually sends.
+- **WHEN** the proxy joins a full resend, continuation delta or rolling window
+- **THEN** it applies the tail-overlap rule without guessing the client's intent from the anchor, model-authored content or structural self-containment
+- **AND** a named prior response requires a usable chain even if the client input passes `responses_input_items_are_self_contained_fresh_replay`
+- **AND** for a request naming no prior response the client's own input supplies the conversation
 
 #### Scenario: A delta continuation survives its exhausted owner
 
@@ -167,14 +177,22 @@ The proxy MUST NOT attempt to classify the client's intent. Whether the input is
 
 When a dispatch left for upstream and the transport then failed ambiguously — `stream_incomplete`, `stream_idle_timeout`, or `upstream_request_timeout` — the proxy MAY relocate the turn to another account exactly once, and MUST do so only through the atomic one-shot claim defined by "Fenced one-shot recovery dispatch".
 
-Beyond that claim, the proxy MUST require all of the following before relocating, and MUST fail closed when any is absent:
+#### Scenario: Check eligibility for the one-shot dispatch
 
-- no downstream-visible output, no recorded response id, and zero spooled events for the operation — a single spooled event is proof that upstream executed the turn, which makes the outcome known rather than ambiguous;
-- the elapsed time since dispatch is within a bounded ambiguity window, so a turn that may be mid-execution and about to write its first event is not duplicated;
-- the relocated dispatch carries the origin operation's side-effect replay-dedupe identity, so a tool call the original dispatch may already have produced is suppressed on the new account rather than executed a second time. A transport that does not implement that dedupe contract MUST NOT take the fenced lane at all: without it the duplicate this lane knowingly risks is unbounded in kind, not just in tokens. Today only the HTTP session bridge implements it;
-- the rebuilt body satisfies the same strict account-neutral predicate required by "Anchored turns relocate on a rebuilt durable transcript".
+- **WHEN** a transport considers moving an ambiguously failed operation
+- **THEN** eligibility requires no downstream-visible output, no recorded response ID and zero spooled events
+- **AND** elapsed time since dispatch must fall within the ambiguity window
+- **AND** the transport must implement side-effect replay deduplication and the relocated dispatch must carry the original operation's deduplication identity
+- **AND** the rebuilt body must satisfy the same strict account-neutral predicate as a definitive rejection
+- **AND** the proxy declines if any condition fails. Currently only the HTTP session bridge implements the deduplication contract
 
-The one-shot budget MUST be at most one dispatch per operation for the whole of that operation's retention, across every replica and every reconnect. When the claim is refused, the request MUST terminate through the fail-closed outcome its transport already produces today and MUST NOT invent a second dispatch: on the HTTP session bridge that is the `upstream_operation_status_unknown` rejection with its cooldown retry hint; on the direct streaming and WebSocket paths it is the terminal transport failure the client receives today. A refused claim MUST NOT be reported as a pool-exhaustion or usage-limit outcome.
+#### Scenario: The claim has already been spent
+
+- **GIVEN** a replica has claimed the operation's single recovery dispatch
+- **WHEN** any replica or reconnect attempts another claim during the operation's retention period
+- **THEN** no further dispatch occurs
+- **AND** the HTTP bridge returns `upstream_operation_status_unknown` with its cooldown retry hint. Direct HTTP and WebSocket return their existing terminal transport failure
+- **AND** the claim refusal preserves that classification instead of becoming a pool-exhaustion or usage-limit result
 
 #### Scenario: One ambiguous failure buys one relocation
 

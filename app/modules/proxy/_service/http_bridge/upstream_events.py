@@ -136,6 +136,7 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _websocket_event_error_message,
     _websocket_event_error_param,
     _websocket_event_error_type,
+    _websocket_event_upstream_error,
     _websocket_owner_pinned_quota_error_code,
     _websocket_precreated_auth_error_code,
     _websocket_precreated_retry_error_code,
@@ -163,6 +164,7 @@ from app.modules.proxy._service.support import (
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
     _MODEL_OUTPUT_EVENT_TYPES,
     _PENDING_TOOL_CALL_ITEM_TYPES,
+    _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _account_capacity_wait_payload,
     _clear_websocket_deferred_reasoning_downstream_texts,
@@ -2346,6 +2348,10 @@ class _HTTPBridgeUpstreamEventsMixin:
                 session.last_upstream_close_generation += 1
                 session.last_upstream_close_code = message.close_code
                 retried = False
+                payload_too_large_close = message.kind in ("close", "error") and (
+                    _classify_upstream_close(message.close_code, response_events_seen=response_events_seen)
+                    == "payload_too_large"
+                )
                 # Account-neutral transport failures do not prove that the
                 # upstream rejected response.create. The request may still be
                 # executing, so replay could duplicate work, billing, or tool
@@ -2355,7 +2361,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # Only a terminal transport message (close or error) may replay
                 # an accepted turn: a protocol-invalid binary frame did not end
                 # the socket, so it keeps the pre-created retry semantics only.
-                if not account_neutral and (message.kind in {"close", "error"} or not accepted_response_pending):
+                if (
+                    not account_neutral
+                    and not payload_too_large_close
+                    and (message.kind in {"close", "error"} or not accepted_response_pending)
+                ):
                     retried = await self._retry_http_bridge_precreated_request(session)
                 if retried:
                     continue
@@ -2392,8 +2402,16 @@ class _HTTPBridgeUpstreamEventsMixin:
                         break
                     await self._fail_http_bridge_reader_and_maybe_retire(
                         session,
-                        error_code=message.error_code or "stream_incomplete",
-                        error_message=_upstream_websocket_disconnect_message(message),
+                        error_code=(
+                            "payload_too_large"
+                            if payload_too_large_close
+                            else message.error_code or "stream_incomplete"
+                        ),
+                        error_message=(
+                            _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
+                            if payload_too_large_close
+                            else _upstream_websocket_disconnect_message(message)
+                        ),
                         upstream_close_code=message.close_code,
                         response_events_seen=response_events_seen,
                         transport_classification=(
@@ -2403,7 +2421,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                         ),
                         retry_circuit_attempt_selection=reader_failure_retry_circuit_attempt_selection,
                         penalize_account=(
-                            not account_neutral
+                            not payload_too_large_close
+                            and not account_neutral
                             and not account_neutral_transport_drop
                             and not (message.kind == "close" and close_classification == "clean")
                         ),
@@ -2629,7 +2648,9 @@ class _HTTPBridgeUpstreamEventsMixin:
         """
         if request_state is not None and request_state.api_key_reservation is not None:
             request_state.deferred_keyed_stream_health.append(
-                _DeferredKeyedStreamHealthPenalty(account=account, error=error, code=code)
+                _DeferredKeyedStreamHealthPenalty(
+                    account=account, error=error, code=code, observed_at=clock_for(self).time()
+                )
             )
         else:
             await self._handle_stream_error(account, error, code)
@@ -2651,6 +2672,12 @@ class _HTTPBridgeUpstreamEventsMixin:
         scheduler: Scheduler,
         clock: Clock,
     ) -> None:
+        """Dispatch a parsed upstream frame to its pending HTTP bridge request.
+
+        Match request ownership before retry or terminal handling. Retry health
+        retains the upstream error evidence, including reset fields, through
+        the existing deferred settlement path for API-key reservations.
+        """
         original_text = text
         error_message = _websocket_event_error_message(event_type, payload)
         is_model_not_found = _websocket_event_error_code(event_type, payload) == "model_not_found"
@@ -3495,7 +3522,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             await self._handle_or_defer_precreated_stream_health(
                 status_request_state,
                 session.account,
-                {"message": retry_error_message or "Upstream error"},
+                _websocket_event_upstream_error(event_type, payload),
                 retry_error_code,
             )
             retry_consumer_attached = (
@@ -3563,7 +3590,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             await self._handle_or_defer_precreated_stream_health(
                 status_request_state,
                 session.account,
-                {"message": retry_error_message or "Upstream error"},
+                _websocket_event_upstream_error(event_type, payload),
                 owner_pinned_quota_error,
             )
             if (
@@ -3694,7 +3721,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             await self._handle_or_defer_precreated_stream_health(
                 status_request_state,
                 session.account,
-                {"message": retry_error_message or "Upstream error"},
+                _websocket_event_upstream_error(event_type, payload),
                 retry_error_code,
             )
             # Pre-created anchored requests belong to the owner-pinned branch

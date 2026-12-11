@@ -26,23 +26,10 @@ description: "OpenSpec context documentation policy: keep requirements in spec.m
 - Change-level notes (working context):
   - `openspec/changes/<change>/context.md` or `notes.md`
 
-## Detail prompts (add depth without forcing a template)
-
-Include at least 4 of these in context docs:
-- Purpose / scope / non-goals
-- Decision rationale + alternatives considered
-- Constraints (security, performance, policy)
-- Failure modes / edge cases
-- Example request/response, data shape, or user flow
-- Operational notes (rollout, monitoring, runbooks)
-- Links to related specs/contracts
+When drafting capability context, choose at least four of the suggested details in the [context-writing cue](../../../openspec/context-docs-cue.md).
 
 ## Sync rule
 
 - After implementation/verification, promote stable context from change notes into the main context docs.
 - Do not duplicate normative requirements in context docs; link back to `spec.md`.
-- Never create or update a `docs/` directory; keep everything under `openspec/`.
-
-## Prompt snippet
-
-"Keep `spec.md` strictly for requirements. Add/update `context.md` with purpose, decisions, constraints, failure modes, and at least one concrete example."
+- Publish user-facing guides under `docs/`. Link each spec-governed page to its owning `openspec/specs/<capability>/` entry so readers can find the normative requirements.

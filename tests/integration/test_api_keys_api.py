@@ -6,14 +6,14 @@ import contextlib
 import json
 import re
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 from fastapi.responses import JSONResponse
 from sqlalchemy import exc as sqlalchemy_exc
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
 import app.core.clients.proxy as core_proxy_module
 import app.modules.api_keys.repository as api_keys_repository_module
@@ -3433,6 +3433,99 @@ async def test_v1_responses_ultrafast_cost_logs_and_settlement(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("ultrafast", [False, True], ids=["standard", "ultrafast-rates"])
+async def test_v1_responses_cache_writes_charge_logs_and_cost_limit(async_client, monkeypatch, stream, ultrafast):
+    from app.core.usage import pricing
+
+    expected_microdollars = 576 if ultrafast else 1_250_000
+    expected_input_usd = 0.00027 if ultrafast else 1.25
+    input_tokens = 5 if ultrafast else 100_000
+    write_tokens = 2 if ultrafast else input_tokens
+    read_tokens = 1 if ultrafast else 0
+    output_tokens = 1 if ultrafast else 0
+    if ultrafast:
+        # Supply #2547's short-context rates and the 30-minute write rate at
+        # the pricing boundary without activating a new tier in this PR.
+        effective_rates = pricing._effective_rates
+
+        def rates(usage, price, *, service_tier):
+            if service_tier == "ultrafast":
+                return 60.0, 6.0, 300.0, 75.0
+            return effective_rates(usage, price, service_tier=service_tier)
+
+        monkeypatch.setattr(pricing, "_effective_rates", rates)
+
+    enabled = await async_client.put("/api/settings", json={"apiKeyAuthEnabled": True})
+    assert enabled.status_code == 200
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "cache-write-cost",
+            "limits": [{"limitType": "cost_usd", "limitWindow": "weekly", "maxValue": 1_100_000}],
+        },
+    )
+    assert created.status_code == 200
+    key = created.json()
+    await _import_account(async_client, "acc_cache_write", "cache-write@example.com")
+
+    async def fake_stream(_payload, _headers, _access_token, _account_id, base_url=None, raise_for_status=False):
+        event = {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_cache_write_cost",
+                "model": "gpt-6-astra",
+                "status": "completed",
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "input_tokens_details": {"cached_tokens": read_tokens, "cache_write_tokens": write_tokens},
+                },
+            },
+        }
+        if ultrafast:
+            event["response"]["service_tier"] = "ultrafast"
+        yield f"data: {json.dumps(event)}\n\n"
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    headers = {"Authorization": f"Bearer {key['key']}"}
+    body = {"model": "gpt-6-astra", "input": "hi", "stream": stream}
+    response = await async_client.post("/v1/responses", headers=headers, json=body)
+    assert response.status_code == 200
+
+    async with SessionLocal() as session:
+        log = (await session.scalars(select(RequestLog))).one()
+        assert log.cost_usd == pytest.approx(expected_microdollars / 1_000_000)
+        assert log.cache_write_input_tokens == write_tokens
+        reservation = (await session.scalars(select(ApiKeyUsageReservation))).one()
+        assert reservation.status == "finalized"
+        assert reservation.cache_write_input_tokens == write_tokens
+        assert reservation.cost_microdollars == expected_microdollars
+        service = ApiKeysService(ApiKeysRepository(session))
+        await service.finalize_usage_reservation(
+            reservation.id,
+            model="gpt-6-astra",
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_input_tokens=read_tokens,
+            service_tier="ultrafast" if ultrafast else None,
+            cache_write_input_tokens=write_tokens,
+        )
+        limits = await ApiKeysRepository(session).get_limits_by_key(key["id"])
+        assert limits[0].current_value == expected_microdollars
+
+    logs = await async_client.get("/api/request-logs?limit=1")
+    assert logs.status_code == 200
+    assert logs.json()["requests"][0]["costUsd"] == pytest.approx(expected_microdollars / 1_000_000)
+    assert logs.json()["requests"][0]["costBreakdown"]["inputUsd"] == pytest.approx(expected_input_usd)
+    assert logs.json()["requests"][0]["costBreakdown"]["totalUsd"] == pytest.approx(expected_microdollars / 1_000_000)
+    if not ultrafast:
+        blocked = await async_client.post("/v1/responses", headers=headers, json=body)
+        assert blocked.status_code == 429
+        assert blocked.json()["error"]["code"] == "rate_limit_exceeded"
+
+
+@pytest.mark.asyncio
 async def test_v1_responses_non_stream_finalizes_cost_limit(async_client, monkeypatch):
     enable = await async_client.put(
         "/api/settings",
@@ -4191,6 +4284,78 @@ async def test_reset_expired_limits_background_fallback_processes_batches(async_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("batch_size", [1, 2])
+async def test_reset_expired_limits_skips_legacy_sqlite_timestamps(async_client, monkeypatch, batch_size):
+    monkeypatch.setattr(api_keys_repository_module, "_EXPIRED_LIMIT_RESET_BATCH_SIZE", batch_size)
+
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "legacy-timestamp-reset",
+            "allowedModels": [],
+            "limits": [
+                {"limitType": limit_type, "limitWindow": "daily", "maxValue": 1000}
+                for limit_type in ("total_tokens", "input_tokens", "output_tokens", "cost_usd", "credits")
+            ],
+        },
+    )
+    assert created.status_code == 200
+    key_id = created.json()["id"]
+    now = datetime(2026, 10, 19)
+    expired_at = datetime(2026, 9, 19, 10, 30, 18)
+    future_reset_at = now + timedelta(days=1)
+
+    async with SessionLocal() as session:
+        if session.get_bind().dialect.name != "sqlite":
+            pytest.skip("Second-precision DateTime text comparison is SQLite-specific")
+        repo = ApiKeysRepository(session)
+        limits = sorted(await repo.get_limits_by_key(key_id), key=lambda limit: limit.id)
+        assert len(limits) == 5
+        skipped_ids = [limit.id for limit in limits[:2]]
+        resettable_ids = [limit.id for limit in limits[2:4]]
+        future_id = limits[4].id
+        for limit in limits:
+            limit.current_value = 42
+            limit.reset_at = future_reset_at if limit.id == future_id else expired_at
+        await session.commit()
+        # Bypass SQLAlchemy's datetime binder to reproduce legacy SQLite text.
+        for limit_id in skipped_ids:
+            await session.execute(
+                text("UPDATE api_key_limits SET reset_at = :reset_at WHERE id = :id"),
+                {"reset_at": "2026-09-19 10:30:18", "id": limit_id},
+            )
+        await session.commit()
+
+    async with SessionLocal() as session:
+        select_count = 0
+        expected_selects = 4 // batch_size + 1
+        execute = session.execute
+
+        async def bounded_execute(statement, *args, **kwargs):
+            nonlocal select_count
+            if statement.is_select:
+                select_count += 1
+                assert select_count <= expected_selects, "Expired-limit sweep reselected guarded misses"
+            return await execute(statement, *args, **kwargs)
+
+        monkeypatch.setattr(session, "execute", bounded_execute)
+        reset_count = await ApiKeysRepository(session).reset_expired_limits(now=now)
+        assert reset_count == 2
+        assert select_count == expected_selects
+
+    async with SessionLocal() as session:
+        limits = {limit.id: limit for limit in await ApiKeysRepository(session).get_limits_by_key(key_id)}
+        for limit_id in skipped_ids:
+            assert limits[limit_id].current_value == 42
+            assert limits[limit_id].reset_at == expired_at
+        for limit_id in resettable_ids:
+            assert limits[limit_id].current_value == 0
+            assert limits[limit_id].reset_at == datetime(2026, 10, 19, 10, 30, 18)
+        assert limits[future_id].current_value == 42
+        assert limits[future_id].reset_at == future_reset_at
+
+
+@pytest.mark.asyncio
 async def test_release_stale_usage_reservations_restores_reserved_usage(async_client, monkeypatch):
     del async_client
     now = utcnow()
@@ -4481,6 +4646,32 @@ async def test_release_stale_usage_reservations_uses_sqlite_writer_section(async
 
     assert released_count == 0
     assert entered is True
+
+
+@pytest.mark.asyncio
+async def test_local_models_apply_optional_proxy_key(async_client):
+    registry = get_model_registry()
+    models = [_make_upstream_model(name, supported_in_api=True) for name in _TEST_MODELS[:2]]
+    await registry.update({"plus": models, "pro": models})
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={"name": "optional-scope", "allowedModels": [_TEST_MODELS[0]]},
+    )
+    assert created.status_code == 200
+    key = created.json()["key"]
+
+    for bearer, expected in (
+        (None, set(_TEST_MODELS[:2])),
+        ("native-fixture-token", set(_TEST_MODELS[:2])),
+        (key, {_TEST_MODELS[0]}),
+    ):
+        headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+        listed = await async_client.get("/v1/models", headers=headers)
+        assert listed.status_code == 200
+        assert {item["id"] for item in listed.json()["data"]} == expected
+
+    invalid = await async_client.get("/v1/models", headers={"Authorization": "Bearer sk-clb-invalid"})
+    assert invalid.status_code == 401
 
 
 @pytest.mark.asyncio

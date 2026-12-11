@@ -10,7 +10,13 @@ import pytest
 from app.core.clients.codex_version import CodexVersionCache
 from app.core.usage import metadata_scheduler as module
 from app.core.usage import pricing_catalog as catalog
-from app.core.usage.pricing import ModelPrice, UsageTokens, calculate_cost_from_usage, get_pricing_for_model
+from app.core.usage.pricing import (
+    ModelPrice,
+    UsageTokens,
+    calculate_cost_from_usage,
+    calculate_cost_microdollars_from_usage,
+    get_pricing_for_model,
+)
 
 
 @pytest.fixture
@@ -74,6 +80,35 @@ async def test_newer_bundle_beats_old_disk_cache(setup, monkeypatch):
     assert (
         calculate_cost_from_usage(UsageTokens(100000, 10000), bundled["gpt-6-astra"], service_tier="ultrafast") == 9.0
     )
+    await scheduler.stop()
+
+
+async def test_offline_upgrade_bundle_overrides_post_oct16_pre_correction_cache(setup, monkeypatch):
+    # Pre-correction cache written after the previous Oct 16 bundle timestamp with old float artifacts.
+    pre_correction = json.loads(
+        catalog.encode_snapshot(
+            {
+                "gpt-5.4-nano-2026-03-17": ModelPrice(0.19999999999999998, 1.25, 0.02),
+                "gpt-fractional-only": ModelPrice(0.009999999999999999, 0.0),
+            }
+        )
+    )
+    pre_correction["updated_at"] = "2026-10-20T00:00:00+00:00"
+    (setup / "pricing-cache.json").write_text(json.dumps(pre_correction))
+
+    scheduler = module.MetadataRefreshScheduler()
+    monkeypatch.setattr(scheduler, "_run_loop", AsyncMock())
+    await scheduler.start()
+
+    nano = get_pricing_for_model("gpt-5.4-nano-2026-03-17")
+    assert nano is not None
+    assert nano[1].input_per_1m == 0.2
+    assert calculate_cost_microdollars_from_usage(UsageTokens(100, 0), nano[1]) == 20
+
+    # Genuinely fractional rates must keep truncating without general rounding.
+    fractional = get_pricing_for_model("gpt-fractional-only")
+    assert fractional is not None
+    assert calculate_cost_microdollars_from_usage(UsageTokens(100, 0), fractional[1]) == 0
     await scheduler.stop()
 
 

@@ -207,6 +207,7 @@ The dependency SHALL raise a domain exception on validation failure. The excepti
 
 - **WHEN** `api_key_auth_enabled` is false
 - **AND** the request is classified as local
+- **AND** the client omits a Codex-LB API key
 - **THEN** the dependency returns `None` and the request proceeds without authentication
 
 #### Scenario: API key auth disabled rejects non-local requests
@@ -215,6 +216,31 @@ The dependency SHALL raise a domain exception on validation failure. The excepti
 - **AND** the request is classified as non-local
 - **AND** the request socket peer IP is outside configured `proxy_unauthenticated_client_cidrs`
 - **THEN** the dependency rejects the request with 401
+
+### Requirement: Optional proxy API keys are enforced per request
+
+When global API key authentication is disabled, protected HTTP and WebSocket routes MUST still authenticate a Bearer credential with the Codex-LB key prefix `sk-clb-` and apply its policies. The existing local or explicitly allowlisted connection requirement MUST still apply. Clients that omit a Codex-LB key MUST keep their existing access. Invalid Codex-LB keys MUST be rejected. A signed internal bridge forward MUST preserve and revalidate an optional Codex-LB key.
+
+#### Scenario: A local client opts into account scope
+
+- **WHEN** global API key authentication is disabled and a local client presents a valid account-scoped Codex-LB key
+- **THEN** the proxy authenticates the key and applies its account scope
+- **AND** signed bridge forwarding preserves the same scope
+
+#### Scenario: A local client keeps its existing authentication
+
+- **WHEN** global API key authentication is disabled and a local client presents no bearer or a non-Codex-LB bearer
+- **THEN** its access and routing remain unchanged
+
+#### Scenario: A supplied proxy key is invalid
+
+- **WHEN** a local client presents a bearer with the Codex-LB key prefix and validation fails
+- **THEN** the proxy responds with 401
+
+#### Scenario: A valid optional key does not grant non-local access
+
+- **WHEN** global API key authentication is disabled and a non-local connection outside the allowlist presents a valid Codex-LB key
+- **THEN** the proxy rejects the request with 401
 
 ### Requirement: Proxy identity cannot bypass disabled API-key auth
 
@@ -290,6 +316,23 @@ The system SHALL keep the existing lazy on-read reset strategy for API key usage
 
 - **WHEN** an API key usage limit is expired and no validation request occurs
 - **THEN** the hourly background fallback resets `current_value` to 0 and advances `reset_at` into the future
+
+### Requirement: Background limit reset sweep makes forward progress
+
+The background expired-limit sweep MUST attempt each selected limit at most once per invocation, including when the guarded reset update matches no row. For a finite set of limits, it MUST finish without repeatedly selecting skipped rows and MUST continue to later expired limits in bounded batches. It MUST preserve the exact `reset_at` compare-and-set guard, commit each processed batch, and count only successful resets. Limits with `reset_at >= now` MUST remain unchanged.
+
+#### Scenario: An expired row cannot match the timestamp guard
+
+- **GIVEN** an expired SQLite limit has a second-precision `reset_at` that does not equal the bound timestamp representation
+- **WHEN** the background sweep runs
+- **THEN** the sweep attempts that limit once and terminates without counting or modifying the guarded miss
+
+#### Scenario: A batch of guarded misses precedes resettable limits
+
+- **GIVEN** an entire batch of expired limits fails its guarded updates and later expired limits are resettable
+- **WHEN** the background sweep runs
+- **THEN** it proceeds beyond the skipped batch and resets the later limits
+- **AND** it returns only the number of successful resets and leaves unexpired limits unchanged
 
 ### Requirement: RequestLog API key reference
 
@@ -1460,6 +1503,27 @@ Batch rates and cache-write rates MUST NOT be used without corresponding proxy r
 - **WHEN** the requested model is `gpt-5.6-luna-2026-07-13`
 - **THEN** cost accounting resolves it to the `gpt-5.6-luna` price entry
 
+### Requirement: GPT-6.2 Astra and Sol have bundled usage prices
+
+API-key usage, request-log, reservation, and aggregate costs MUST use the bundled rates below when no catalog entry takes precedence. `fast` and `priority` MUST use Fast rates, and `flex` MUST use Standard rates. When input exceeds 272,000 tokens, long-context rates MUST apply to the whole request. Otherwise short-context rates MUST apply. Versioned and snapshot aliases MUST use the canonical entry when no exact price exists.
+
+#### Scenario: Bundled rate matrix
+
+- **GIVEN** no catalog entry takes precedence
+- **WHEN** a usage calculation prices GPT-6.2 Astra or Sol
+- **THEN** it uses the applicable input / cached input / output rate in USD per million tokens
+
+| Model | Standard short | Standard long | Fast short | Fast long |
+| --- | --- | --- | --- | --- |
+| `gpt-6.2-astra` | 8 / 0.40 / 40 | 16 / 0.80 / 60 | 16 / 0.80 / 80 | 32 / 1.60 / 120 |
+| `gpt-6.2-sol` | 2 / 0.10 / 10 | 4 / 0.20 / 15 | 4 / 0.20 / 20 | 8 / 0.40 / 30 |
+
+#### Scenario: A dated Astra snapshot uses Fast long-context rates
+
+- **GIVEN** the bundled fallback is active
+- **WHEN** `gpt-6.2-astra-2026-11-21` is requested with `fast`, 272,001 input tokens including 100,000 cached tokens, and 100,000 output tokens
+- **THEN** its token cost is `$17.664032`
+
 ### Requirement: API key last-used tracking is write-behind and coalesced
 
 The system SHALL track `api_keys.last_used_at` through a process-local write-behind coalescer instead of writing the column inside each reservation-settlement transaction. Settlement paths MUST record the key's used-at timestamp in memory (keyed by API key id, keeping the per-key maximum), and a replica-local periodic flusher (constant 30-second interval, not leader-gated) MUST fold all pending touches into the database in a single transaction per flush. Every flushed write MUST apply monotonic greatest-wins semantics — the stored `last_used_at` is only advanced, never regressed, even when multiple replicas flush out of order (`GREATEST(coalesce(last_used_at, epoch), :new)` semantics; the dialect-portable guarded UPDATE `WHERE last_used_at IS NULL OR last_used_at < :new` is an acceptable implementation on both PostgreSQL and SQLite). Graceful shutdown MUST flush every recorded touch: the flusher's stop sequence MUST switch the coalescer to shutdown write-through mode before performing the final flush, so a touch recorded after (or concurrently with) the final flush — for example by a settlement task that outlived the shutdown drain of persistence tasks — is flushed immediately by the recording path itself instead of being parked in a pending map that no longer has a flusher. Shutdown-path flushes (the final flush and write-through flushes after it) MUST retry transient failures a bounded number of times (3 attempts with a short constant backoff); if every attempt fails, the pending touches (API key ids and their timestamps) MUST be logged at WARNING so operators can reconstruct the lost values, and the failure MUST NOT propagate to the caller. On process crash, losing at most one flush interval (~30 seconds) of `last_used_at` freshness is accepted: the column's only consumer is the dashboard API response field (`lastUsedAt`), which no routing, ordering, or enforcement logic reads, so observed staleness of up to the flush interval is a display-only effect. A failed periodic flush MUST retain the pending touches for a later flush rather than dropping them.
@@ -1971,4 +2035,25 @@ integral microdollar to binary floating-point representation error.
 - **THEN** settlement records 4020 microdollars
 - **AND** 40 input tokens including 3 cached tokens and 3 output tokens settle 3138 microdollars
 - **AND** genuinely fractional microdollar costs are truncated, not rounded up
+
+### Requirement: Cache-write costs settle API-key limits
+
+API-key cost accounting MUST include known cache-write usage at the applicable
+write price with the same input partition and service-tier/context selection as
+request costs. Existing reservation finalization, idempotency and cancellation
+rules MUST remain unchanged.
+
+#### Scenario: Mixed input settles once
+
+- **GIVEN** a keyed response contains ordinary input, cached reads and cache writes
+- **WHEN** its reservation is finalized
+- **THEN** the cost limit receives the independently calculated total microdollars
+- **AND** repeated finalization does not charge it twice
+- **AND** no reservation remains pending
+
+#### Scenario: Legacy usage omits writes
+
+- **GIVEN** a keyed request has no cache-write usage field
+- **WHEN** usage is finalized
+- **THEN** its recorded cost and cost-limit settlement match the previous behavior
 

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
-FROM ghcr.io/astral-sh/uv:0.13.10 AS uv-bin
+FROM ghcr.io/astral-sh/uv:0.13.12 AS uv-bin
 
-FROM rust:1.99.1-slim-trixie AS native-egress-build
+FROM rust:1.100.0-slim-trixie AS native-egress-build
 
 WORKDIR /src
 

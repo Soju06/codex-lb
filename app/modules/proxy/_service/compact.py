@@ -908,53 +908,6 @@ class _CompactMixin:
                 api_key=api_key,
                 fail_on_missing=not _is_synthesized_turn_state(turn_state),
             )
-        previous_response_id = getattr(payload, "previous_response_id", None)
-        previous_response_preferred_account_id: str | None = None
-        previous_response_lookup_session_id: str | None = None
-        if isinstance(previous_response_id, str) and previous_response_id.strip():
-            previous_response_id = previous_response_id.strip()
-            previous_response_lookup_session_id = _owner_lookup_session_id_from_headers(headers)
-            previous_response_preferred_account_id = await proxy._resolve_websocket_previous_response_owner(
-                previous_response_id=previous_response_id,
-                api_key=api_key,
-                session_id=previous_response_lookup_session_id,
-                surface="compact",
-            )
-            if previous_response_preferred_account_id is None:
-                selection_inputs = await proxy._load_balancer._load_selection_inputs(
-                    model=payload.model,
-                    additional_limit_name=None,
-                    account_ids=api_key.assigned_account_ids
-                    if api_key is not None and api_key.account_assignment_scope_enabled
-                    else None,
-                )
-                if len(selection_inputs.accounts) != 1:
-                    message = "Previous response owner account is unavailable; retry later."
-                    _record_continuity_fail_closed(
-                        surface="compact",
-                        reason="owner_account_unavailable",
-                        previous_response_id=previous_response_id,
-                        session_id=previous_response_lookup_session_id,
-                        upstream_error_code="owner_lookup_miss",
-                    )
-                    raise ProxyResponseError(
-                        502,
-                        openai_error(
-                            "previous_response_owner_unavailable",
-                            message,
-                            error_type="server_error",
-                        ),
-                    )
-
-        # File pins are account ownership, not locality. Resolved turn-state or
-        # previous-response owners above still take precedence (and conflicts
-        # fail closed), while process-session/prompt-cache hints never hide a
-        # known file owner.
-        preferred_account_id = resolve_required_account_id(
-            ("turn state", turn_state_owner_account_id),
-            ("previous response", previous_response_preferred_account_id),
-            ("input file", rewritten_file_account_id),
-        )
         deferred_stream_health: list[tuple[Account, Any, str, int | None]] = []
         deferred_http_500_health: list[tuple[Account, ProxyResponseError, int]] = []
         deferred_proxy_health: list[tuple[Account, ProxyResponseError]] = []
@@ -1092,6 +1045,63 @@ class _CompactMixin:
                     request_id,
                     exc_info=True,
                 )
+
+        previous_response_id = getattr(payload, "previous_response_id", None)
+        previous_response_preferred_account_id: str | None = None
+        sole_candidate_id: str | None = None
+        previous_response_lookup_session_id: str | None = None
+        if isinstance(previous_response_id, str) and previous_response_id.strip():
+            previous_response_id = previous_response_id.strip()
+            previous_response_lookup_session_id = _owner_lookup_session_id_from_headers(headers)
+            previous_response_preferred_account_id = await proxy._resolve_websocket_previous_response_owner(
+                previous_response_id=previous_response_id,
+                api_key=api_key,
+                session_id=previous_response_lookup_session_id,
+                surface="compact",
+            )
+            if (
+                previous_response_preferred_account_id is None
+                and turn_state_owner_account_id is None
+                and rewritten_file_account_id is None
+            ):
+                selection_inputs = await proxy._load_balancer._load_selection_inputs(
+                    model=None,
+                    additional_limit_name=None,
+                    account_ids=api_key.assigned_account_ids
+                    if api_key is not None and api_key.account_assignment_scope_enabled
+                    else None,
+                )
+                owner_candidates = selection_inputs.effective_continuity_owner_candidates
+                if len(owner_candidates) != 1:
+                    message = "Previous response owner account is unavailable; retry later."
+                    _record_continuity_fail_closed(
+                        surface="compact",
+                        reason="owner_account_unavailable",
+                        previous_response_id=previous_response_id,
+                        session_id=previous_response_lookup_session_id,
+                        upstream_error_code="owner_lookup_miss",
+                    )
+                    await settle_on_terminal_exit()
+                    raise ProxyResponseError(
+                        502,
+                        openai_error(
+                            "previous_response_owner_unavailable",
+                            message,
+                            error_type="server_error",
+                        ),
+                    )
+                sole_candidate_id = owner_candidates[0].id
+
+        # File pins are account ownership, not locality. Resolved turn-state or
+        # previous-response owners above still take precedence (and conflicts
+        # fail closed), while process-session/prompt-cache hints never hide a
+        # known file owner.
+        preferred_account_id = resolve_required_account_id(
+            ("turn state", turn_state_owner_account_id),
+            ("previous response", previous_response_preferred_account_id),
+            ("sole continuity candidate", sole_candidate_id),
+            ("input file", rewritten_file_account_id),
+        )
 
         async def record_or_defer_proxy_health(
             failed_account: Account,

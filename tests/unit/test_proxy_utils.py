@@ -5475,7 +5475,10 @@ async def test_compact_turn_state_owner_never_falls_back_to_unscoped_sticky_sess
 
 
 @pytest.mark.asyncio
-async def test_compact_turn_state_owner_is_a_strict_selection_constraint(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("previous_id", [None, "resp_missing"])
+async def test_compact_turn_state_owner_is_a_strict_selection_constraint(
+    monkeypatch: pytest.MonkeyPatch, previous_id: str | None
+) -> None:
     settings = _make_proxy_settings()
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     owner = _make_account("acc_compact_turn_owner")
@@ -5501,9 +5504,15 @@ async def test_compact_turn_state_owner_is_a_strict_selection_constraint(monkeyp
         AsyncMock(return_value=CompactResponsePayload.model_validate({"object": "response.compaction", "output": []})),
     )
 
-    payload = ResponsesCompactRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": []})
+    monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", AsyncMock(return_value=None))
+    infer_owner = AsyncMock(side_effect=AssertionError("known ownership must bypass candidate inference"))
+    monkeypatch.setattr(service._load_balancer, "_load_selection_inputs", infer_owner)
+    payload = ResponsesCompactRequest.model_validate(
+        {"model": "gpt-5.1", "instructions": "hi", "previous_response_id": previous_id, "input": []}
+    )
     await service.compact_responses(payload, {"x-codex-turn-state": turn_state})
 
+    infer_owner.assert_not_awaited()
     assert seen_selection["preferred_account_id"] == owner.id
     assert seen_selection["fallback_on_preferred_account_unavailable"] is False
     affinity = cast(proxy_service._AffinityPolicy, seen_selection["affinity_policy"])
@@ -5596,7 +5605,10 @@ async def test_compact_registered_synthesized_turn_state_is_a_strict_selection_c
 
 
 @pytest.mark.asyncio
-async def test_compact_synthesized_turn_state_allows_file_pin_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("previous_id", [None, "resp_missing"])
+async def test_compact_synthesized_turn_state_allows_file_pin_routing(
+    monkeypatch: pytest.MonkeyPatch, previous_id: str | None
+) -> None:
     settings = _make_proxy_settings()
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
@@ -5625,10 +5637,14 @@ async def test_compact_synthesized_turn_state_allows_file_pin_routing(monkeypatc
         AsyncMock(return_value=CompactResponsePayload.model_validate({"object": "response.compaction", "output": []})),
     )
 
+    monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", AsyncMock(return_value=None))
+    infer_owner = AsyncMock(side_effect=AssertionError("known ownership must bypass candidate inference"))
+    monkeypatch.setattr(service._load_balancer, "_load_selection_inputs", infer_owner)
     payload = ResponsesCompactRequest.model_validate(
         {
             "model": "gpt-5.1",
             "instructions": "hi",
+            "previous_response_id": previous_id,
             "input": [{"type": "input_file", "file_id": "file_pinned"}],
         }
     )
@@ -5637,6 +5653,7 @@ async def test_compact_synthesized_turn_state_allows_file_pin_routing(monkeypatc
     result = await service.compact_responses(payload, {"x-codex-turn-state": turn_state})
 
     assert result.model_extra == {"output": []}
+    infer_owner.assert_not_awaited()
     assert seen_selection["preferred_account_id"] == account.id
     assert seen_selection["fallback_on_preferred_account_unavailable"] is False
     owner_lookup.assert_awaited_once_with(
@@ -15655,12 +15672,24 @@ async def test_compact_responses_does_not_infer_previous_response_id_from_sessio
 
 
 @pytest.mark.asyncio
-async def test_compact_owner_miss_uses_api_key_scope_before_fail_closed(monkeypatch):
+@pytest.mark.parametrize("has_second_possible_owner", [False, True])
+async def test_compact_owner_miss_uses_api_key_scope_before_fail_closed(monkeypatch, has_second_possible_owner):
     settings = _make_proxy_settings()
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
     account = _make_account("acc_compact_scoped_owner_miss")
-    seen_account_ids: list[list[str] | None] = []
+    possible_owners = [account]
+    if has_second_possible_owner:
+        possible_owners.append(_make_account("acc_other_compact_owner"))
+    load_inputs = AsyncMock(
+        return_value=SelectionInputs(
+            accounts=[account],
+            latest_primary={},
+            latest_secondary={},
+            latest_monthly={},
+            continuity_owner_candidates=possible_owners,
+        )
+    )
 
     api_key = ApiKeyData(
         id="key_compact_scope",
@@ -15675,23 +15704,16 @@ async def test_compact_owner_miss_uses_api_key_scope_before_fail_closed(monkeypa
         created_at=utcnow(),
         last_used_at=None,
         account_assignment_scope_enabled=True,
-        assigned_account_ids=[account.id],
+        assigned_account_ids=[owner.id for owner in possible_owners],
     )
 
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
     monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", AsyncMock(return_value=None))
 
-    async def fake_load_selection_inputs(**kwargs):
-        seen_account_ids.append(kwargs.get("account_ids"))
-        return SimpleNamespace(accounts=[account])
-
-    monkeypatch.setattr(service._load_balancer, "_load_selection_inputs", fake_load_selection_inputs)
-    monkeypatch.setattr(
-        service._load_balancer,
-        "select_account",
-        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
-    )
+    monkeypatch.setattr(service._load_balancer, "_load_selection_inputs", load_inputs)
+    select_account = AsyncMock(return_value=AccountSelection(account=account, error_message=None))
+    monkeypatch.setattr(service._load_balancer, "select_account", select_account)
     monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(return_value=account))
     monkeypatch.setattr(service, "_settle_compact_api_key_usage", AsyncMock())
 
@@ -15710,11 +15732,20 @@ async def test_compact_owner_miss_uses_api_key_scope_before_fail_closed(monkeypa
         }
     )
 
-    result = await service.compact_responses(payload, {"session_id": "turn_compact_scope"}, api_key=api_key)
-
-    assert result.object == "response.compaction"
-    assert result.model_extra == {"output": []}
-    assert seen_account_ids == [[account.id]]
+    if has_second_possible_owner:
+        with pytest.raises(proxy_module.ProxyResponseError) as exc:
+            await service.compact_responses(payload, {"session_id": "turn_compact_scope"}, api_key=api_key)
+        assert exc.value.payload["error"]["code"] == "previous_response_owner_unavailable"
+        select_account.assert_not_awaited()
+    else:
+        result = await service.compact_responses(payload, {"session_id": "turn_compact_scope"}, api_key=api_key)
+        assert result.object == "response.compaction"
+        assert result.model_extra == {"output": []}
+        assert select_account.await_args is not None
+        assert select_account.await_args.kwargs["required_account_id"] == account.id
+    load_inputs.assert_awaited_once_with(
+        model=None, additional_limit_name=None, account_ids=api_key.assigned_account_ids
+    )
 
 
 @pytest.mark.asyncio

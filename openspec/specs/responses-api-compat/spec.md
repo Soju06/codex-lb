@@ -1015,6 +1015,22 @@ and durable circuit state.
 - **AND** a retirement that registration was deferring runs once the session
   is unowned
 
+### Requirement: Preserve absent retry cooldowns across storage
+
+The HTTP bridge MUST represent the absence of a retry cooldown as zero when translating between process and storage clocks. A missing row or a nonpositive stored deadline MUST NOT create a half-open admission. A positive deadline MUST retain the existing cooldown and expiry behavior.
+
+#### Scenario: Reload a row without a cooldown
+
+- **GIVEN** a durable hard-affinity retry circuit with a zero or negative deadline
+- **WHEN** two ordinary requests are admitted across reloads of that row
+- **THEN** neither request claims a half-open probe and both may proceed
+
+#### Scenario: Persist a strike without a cooldown
+
+- **WHEN** a strike leaves the process-local cooldown at zero
+- **THEN** its durable write carries a zero deadline
+- **AND** adopting that returned deadline does not claim a half-open probe
+
 ### Requirement: Long Codex websocket turns tolerate extended upstream silence
 The default compact request budget MUST be at least 180 seconds, and the default upstream stream idle timeout MUST be at least 600 seconds, so long-running Codex turns can survive expensive compaction or tool execution without a local proxy watchdog ending the turn prematurely. Responses streams over both HTTP and WebSocket transports MUST use `http_responses_stream_request_budget_seconds` when it is configured; they MUST fall back to `proxy_request_budget_seconds` only when no stream-specific budget is available.
 

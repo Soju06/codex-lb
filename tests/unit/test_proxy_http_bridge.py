@@ -32378,6 +32378,67 @@ async def test_http_bridge_retry_circuit_backoff_is_scoped_to_repeated_hard_keys
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cooldown_until_epoch", [0.0, -1.0])
+async def test_http_bridge_retry_circuit_nonpositive_durable_cooldown_allows_repeated_admission(
+    cooldown_until_epoch: float,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value=f"bridge-elapsed-row-{cooldown_until_epoch}")
+    service._durable_bridge = SimpleNamespace(
+        lookup_retry_circuit=AsyncMock(
+            return_value=SimpleNamespace(
+                consecutive_failures=2,
+                cooldown_until_epoch=cooldown_until_epoch,
+                last_detail="stream_incomplete",
+                updated_at_epoch=time.time(),
+            )
+        )
+    )
+
+    assert await service._http_bridge_precreated_retry_allowed(session) is True
+    state = cast(Any, service)._http_bridge_retry_circuits[session.key]
+    assert state.cooldown_until == 0.0
+    assert state.half_open_until == 0.0
+    assert await service._http_bridge_precreated_retry_allowed(session) is True
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_retry_circuit_missing_row_allows_repeated_admission() -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="bridge-without-circuit-row")
+    service._durable_bridge = SimpleNamespace(lookup_retry_circuit=AsyncMock(return_value=None))
+    claimed: list[float] = []
+
+    for _ in range(2):
+        assert await service._http_bridge_precreated_retry_allowed(session, claimed_lease_out=claimed) is True
+    assert claimed == []
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_retry_circuit_first_strike_persists_no_cooldown() -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="bridge-first-strike-no-cooldown")
+    persist = AsyncMock(
+        return_value=SimpleNamespace(
+            consecutive_failures=1,
+            cooldown_until_epoch=0.0,
+            last_detail="stream_incomplete",
+            updated_at_epoch=time.time(),
+        )
+    )
+    service._durable_bridge = SimpleNamespace(
+        lookup_retry_circuit=AsyncMock(return_value=None), persist_retry_circuit=persist
+    )
+
+    await service._record_http_bridge_retry_circuit_failure(session, detail="stream_incomplete")
+
+    assert persist.await_args is not None
+    assert persist.await_args.kwargs["cooldown_until_epoch"] == 0.0
+    state = cast(Any, service)._http_bridge_retry_circuits[session.key]
+    assert state.cooldown_until == 0.0
+
+
+@pytest.mark.asyncio
 async def test_http_bridge_retry_circuit_allows_only_one_half_open_probe() -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     hard_session = _make_bridge_session(key_value="bridge-circuit-half-open")

@@ -4756,6 +4756,7 @@ async def _run_turn_state_forward_failure_stream(
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         return request_state, '{"type":"response.create"}'

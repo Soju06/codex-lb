@@ -33,6 +33,7 @@ from app.core.clients.proxy import compact_responses as core_compact_responses  
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
     UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
+    UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     UpstreamWebSocketMessage,
     UpstreamWebSocketTransportError,
     is_account_neutral_websocket_error_code,
@@ -162,7 +163,6 @@ from app.modules.proxy._service.support import (
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
     _MODEL_OUTPUT_EVENT_TYPES,
     _PENDING_TOOL_CALL_ITEM_TYPES,
-    _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _account_capacity_wait_payload,
     _clear_websocket_deferred_reasoning_downstream_texts,
@@ -2346,6 +2346,14 @@ class _HTTPBridgeUpstreamEventsMixin:
                 session.last_upstream_close_generation += 1
                 session.last_upstream_close_code = message.close_code
                 retried = False
+                # Close code 1009 (message too big) is terminal payload
+                # evidence, not transport evidence: the frame this request
+                # produced exceeded a websocket message-size limit, so an
+                # identical re-dispatch on another socket or account can
+                # only repeat it. Classify it as the non-retryable client
+                # error ``payload_too_large`` (HTTP 400 / SSE error
+                # envelope), with no account penalty, exclusion or rotation
+                # (allow-bounded-inline-images-on-bridge).
                 payload_too_large_close = message.kind in ("close", "error") and (
                     _classify_upstream_close(message.close_code, response_events_seen=response_events_seen)
                     == "payload_too_large"
@@ -2406,7 +2414,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                             else message.error_code or "stream_incomplete"
                         ),
                         error_message=(
-                            _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
+                            UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
                             if payload_too_large_close
                             else _upstream_websocket_disconnect_message(message)
                         ),

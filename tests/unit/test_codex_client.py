@@ -1104,3 +1104,104 @@ async def test_routed_native_get_dispatch_timeout_never_falls_back(route: Resolv
     assert exc_info.value.retryable_same_contract is False
     assert len(native.request_calls) == 1
     assert len(session.calls) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("buffer_response", [False, True])
+async def test_request_via_socks_proxy_closes_session_on_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+    buffer_response: bool,
+) -> None:
+    close_calls = 0
+
+    class _FakeSession:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            raise asyncio.CancelledError
+
+        async def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+
+    monkeypatch.setattr(codex_module, "_socks_proxy_connector", lambda endpoint: object())
+    monkeypatch.setattr(codex_module.aiohttp, "ClientSession", _FakeSession)
+
+    endpoint = ResolvedProxyEndpoint("ep_1", "socks5h", "proxy.test", 1080)
+    with pytest.raises(asyncio.CancelledError):
+        await codex_module._request_via_socks_proxy(
+            "POST",
+            "https://api.example.test/responses",
+            endpoint,
+            buffer_response=buffer_response,
+        )
+
+    assert close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_request_via_socks_proxy_unbuffered_transfers_session_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    close_calls = 0
+    raw_response = object()
+
+    class _FakeSession:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            return raw_response
+
+        async def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+
+    monkeypatch.setattr(codex_module, "_socks_proxy_connector", lambda endpoint: object())
+    monkeypatch.setattr(codex_module.aiohttp, "ClientSession", _FakeSession)
+
+    endpoint = ResolvedProxyEndpoint("ep_1", "socks5h", "proxy.test", 1080)
+    response = await codex_module._request_via_socks_proxy(
+        "POST",
+        "https://api.example.test/responses",
+        endpoint,
+        buffer_response=False,
+    )
+
+    assert isinstance(response, codex_module._SessionOwnedResponse)
+    assert close_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_exhausted_fallback_transport_error_carries_last_attempted_route(
+    route: ResolvedUpstreamRoute,
+) -> None:
+    client = CodexClient(_ProxyConnectFailureSession(fail_all=True))
+
+    with pytest.raises(CodexTransportError) as exc_info:
+        await client.request_with_route_metadata(
+            "POST",
+            "https://upstream.test",
+            route=route,
+            buffer_response=False,
+            json={"x": 1},
+        )
+
+    assert exc_info.value.route is not None
+    assert exc_info.value.route.endpoint_id == "ep_2"
+    assert exc_info.value.fallback_used is True
+
+
+@pytest.mark.asyncio
+async def test_exhausted_websocket_fallback_transport_error_carries_last_attempted_route(
+    route: ResolvedUpstreamRoute,
+) -> None:
+    client = CodexClient(_WsFailSession())
+
+    with pytest.raises(CodexTransportError) as exc_info:
+        await client.open_ws_with_route_metadata("wss://upstream.test", route=route)
+
+    assert exc_info.value.route is not None
+    assert exc_info.value.route.endpoint_id == "ep_2"
+    assert exc_info.value.fallback_used is True

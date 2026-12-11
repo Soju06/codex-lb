@@ -233,6 +233,27 @@ async def test_probe_account_refreshes_token_before_sending_probe(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_probe_rejects_a_different_account_after_token_refresh(monkeypatch):
+    refreshed = _make_account()
+    refreshed.id = "other-account"
+    auth_manager = SimpleNamespace(ensure_fresh=AsyncMock(return_value=refreshed))
+    service = _build_service(_make_account(), auth_manager=auth_manager)
+    refresh_usage = AsyncMock()
+    monkeypatch.setattr(service, "_usage_updater", SimpleNamespace(force_refresh_result=refresh_usage))
+    resolve_route = AsyncMock()
+    send_probe = AsyncMock(return_value=200)
+    monkeypatch.setattr(service, "_resolve_account_route", resolve_route)
+    monkeypatch.setattr(service, "_send_probe_request", send_probe)
+
+    with pytest.raises(AccountNotProbableError, match="selected account"):
+        await service.probe_account(_ACCOUNT_ID)
+
+    resolve_route.assert_not_awaited()
+    send_probe.assert_not_awaited()
+    refresh_usage.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_probe_account_uses_default_model_when_omitted(monkeypatch):
     account = _make_account()
     service = _build_service(account=account, primary_pct=10.0, secondary_pct=20.0)

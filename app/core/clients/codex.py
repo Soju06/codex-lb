@@ -55,6 +55,8 @@ class CodexTransportError(RuntimeError):
         is_dispatch_timeout: bool = False,
         handshake_headers: Mapping[str, str] | None = None,
         handshake_message: str | None = None,
+        route: ResolvedUpstreamRoute | None = None,
+        fallback_used: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -70,6 +72,8 @@ class CodexTransportError(RuntimeError):
         # clients.
         self.handshake_headers = handshake_headers
         self.handshake_message = handshake_message
+        self.route = route
+        self.fallback_used = fallback_used
 
 
 def require_route_or_direct_egress_opt_in(
@@ -335,6 +339,8 @@ class CodexClient:
                     or exc.is_dispatch_timeout
                     or not (allow_fallback or (exc.retryable_same_contract and not exc.is_tls_verification_failure))
                 ):
+                    exc.route = candidate
+                    exc.fallback_used = index > 0
                     raise
             except Exception as exc:
                 pre_dispatch = is_pre_dispatch_connection_failure(exc) and not isinstance(exc, aiohttp.ClientSSLError)
@@ -345,6 +351,8 @@ class CodexClient:
                         exc,
                         failure_phase="connect" if is_pre_dispatch_connection_failure(exc) else "request",
                         retryable_same_contract=is_pre_dispatch_connection_failure(exc),
+                        route=candidate,
+                        fallback_used=index > 0,
                     ) from None
         raise RuntimeError("unreachable Codex client fallback state")
 
@@ -426,12 +434,16 @@ class CodexClient:
                 if entered_context is not None and hasattr(entered_context, "__aexit__"):
                     await entered_context.__aexit__(None, None, None)
                 if exc.is_tls_verification_failure or exc.is_dispatch_timeout:
+                    exc.route = candidate
+                    exc.fallback_used = index > 0
                     raise
                 if exc.status_code is not None and not retry_handshake_status:
-                    raise _without_same_contract_retry(exc) from None
+                    raise _without_same_contract_retry(exc, route=candidate, fallback_used=index > 0) from None
                 if exc.status_code is None and not retry_network_errors:
-                    raise _without_same_contract_retry(exc) from None
+                    raise _without_same_contract_retry(exc, route=candidate, fallback_used=index > 0) from None
                 if index == len(endpoints) - 1:
+                    exc.route = candidate
+                    exc.fallback_used = index > 0
                     raise
             except Exception as exc:
                 if entered_context is not None and hasattr(entered_context, "__aexit__"):
@@ -444,6 +456,8 @@ class CodexClient:
                         exc,
                         failure_phase="connect",
                         retryable_same_contract=False,
+                        route=candidate,
+                        fallback_used=index > 0,
                     ) from None
                 if handshake_status is None and not retry_network_errors:
                     raise _transport_error(
@@ -452,6 +466,8 @@ class CodexClient:
                         exc,
                         failure_phase="connect",
                         retryable_same_contract=False,
+                        route=candidate,
+                        fallback_used=index > 0,
                     ) from None
                 if index == len(endpoints) - 1:
                     raise _transport_error(
@@ -462,6 +478,8 @@ class CodexClient:
                         # No response.create frame can be delivered before the
                         # websocket open returns to its caller.
                         retryable_same_contract=is_pre_dispatch_connection_failure(exc),
+                        route=candidate,
+                        fallback_used=index > 0,
                     ) from None
         raise RuntimeError("unreachable Codex client websocket fallback state")
 
@@ -503,6 +521,7 @@ async def _request_via_socks_proxy(
         trust_env=False,
         skip_auto_headers=_CODEX_SKIP_AUTO_IDENTITY_HEADERS,
     )
+    closed = False
     try:
         try:
             response = await session.request(method, url, **kwargs)
@@ -526,11 +545,12 @@ async def _request_via_socks_proxy(
                     retryable_same_contract=False,
                 ) from None
         return _SessionOwnedResponse(response, session)
-    except Exception:
+    except BaseException:
+        closed = True
         await session.close()
         raise
     finally:
-        if buffer_response:
+        if buffer_response and not closed:
             await session.close()
 
 
@@ -898,6 +918,8 @@ def _transport_error(
     *,
     failure_phase: str,
     retryable_same_contract: bool,
+    route: ResolvedUpstreamRoute | None = None,
+    fallback_used: bool | None = None,
 ) -> CodexTransportError:
     process_network_failure = is_process_network_failure(exc, include_permanent_dns=False)
     return CodexTransportError(
@@ -913,6 +935,8 @@ def _transport_error(
         is_tls_verification_failure=isinstance(exc, aiohttp.ClientSSLError),
         handshake_headers=_transport_error_handshake_headers(exc),
         handshake_message=_transport_error_handshake_message(exc),
+        route=route,
+        fallback_used=fallback_used,
     )
 
 
@@ -968,7 +992,12 @@ def _native_transport_error(
     )
 
 
-def _without_same_contract_retry(exc: CodexTransportError) -> CodexTransportError:
+def _without_same_contract_retry(
+    exc: CodexTransportError,
+    *,
+    route: ResolvedUpstreamRoute | None = None,
+    fallback_used: bool | None = None,
+) -> CodexTransportError:
     return CodexTransportError(
         str(exc),
         status_code=exc.status_code,
@@ -979,6 +1008,8 @@ def _without_same_contract_retry(exc: CodexTransportError) -> CodexTransportErro
         is_dispatch_timeout=exc.is_dispatch_timeout,
         handshake_headers=exc.handshake_headers,
         handshake_message=exc.handshake_message,
+        route=route if route is not None else exc.route,
+        fallback_used=fallback_used if fallback_used is not None else exc.fallback_used,
     )
 
 

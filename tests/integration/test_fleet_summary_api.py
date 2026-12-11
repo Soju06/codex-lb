@@ -348,6 +348,7 @@ async def test_force_probe_advances_usage_freshness_without_changing_oauth_refre
 
     async def _fake_probe(self, *, access_token, chatgpt_account_id, model, route=None):
         del self, access_token, chatgpt_account_id, model
+        assert route is None
         return 200
 
     async def _force_refresh_with_new_snapshot(self, account):

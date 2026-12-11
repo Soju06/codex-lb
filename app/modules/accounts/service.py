@@ -297,7 +297,7 @@ class AccountsService:
 
     async def _fetch_usage_payload_for_reset_credits(self, account: Account) -> UsagePayload:
         access_token = self._encryptor.decrypt(account.access_token_encrypted)
-        route = await self._resolve_usage_reset_credit_route(account, operation="usage_reset_credits_read")
+        route = await self._resolve_account_route(account, operation="usage_reset_credits_read")
         try:
             return await fetch_usage(
                 access_token=access_token,
@@ -317,7 +317,7 @@ class AccountsService:
             if not account.chatgpt_account_id:
                 raise AccountUsageResetCreditsUnavailableError("Account is missing ChatGPT account identity") from exc
             access_token = self._encryptor.decrypt(account.access_token_encrypted)
-            retry_route = await self._resolve_usage_reset_credit_route(account, operation="usage_reset_credits_read")
+            retry_route = await self._resolve_account_route(account, operation="usage_reset_credits_read")
             return await fetch_usage(
                 access_token=access_token,
                 account_id=account.chatgpt_account_id,
@@ -405,7 +405,7 @@ class AccountsService:
             raise AccountUsageResetConsumeUnavailableError("Account is missing ChatGPT account identity")
         effective_redeem_request_id = redeem_request_id or str(uuid4())
         access_token = self._encryptor.decrypt(account.access_token_encrypted)
-        route = await self._resolve_usage_reset_credit_route(account, operation="usage_reset_credits_consume")
+        route = await self._resolve_account_route(account, operation="usage_reset_credits_consume")
         try:
             response = await consume_rate_limit_reset_credit(
                 access_token=access_token,
@@ -427,7 +427,7 @@ class AccountsService:
             if not account.chatgpt_account_id:
                 raise AccountUsageResetConsumeUnavailableError("Account is missing ChatGPT account identity") from exc
             access_token = self._encryptor.decrypt(account.access_token_encrypted)
-            retry_route = await self._resolve_usage_reset_credit_route(account, operation="usage_reset_credits_consume")
+            retry_route = await self._resolve_account_route(account, operation="usage_reset_credits_consume")
             response = await consume_rate_limit_reset_credit(
                 access_token=access_token,
                 account_id=account.chatgpt_account_id,
@@ -437,7 +437,7 @@ class AccountsService:
             )
             return response, account
 
-    async def _resolve_usage_reset_credit_route(
+    async def _resolve_account_route(
         self,
         account: Account,
         *,
@@ -737,11 +737,12 @@ class AccountsService:
 
         access_token = self._encryptor.decrypt(probe_account.access_token_encrypted)
         probe_model = model or resolve_default_host_model()
+        route = await self._resolve_account_route(probe_account, operation="account_probe")
         probe_status = await self._send_probe_request(
             access_token=access_token,
             chatgpt_account_id=probe_account.chatgpt_account_id,
             model=probe_model,
-            route=await self._resolve_usage_reset_credit_route(probe_account, operation="account_probe"),
+            route=route,
         )
 
         usage_refresh_fetch_succeeded: bool | None = None

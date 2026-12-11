@@ -41,6 +41,7 @@ from app.modules.proxy.continuity import (
     HTTP_BRIDGE_ACCOUNT_NEUTRAL_REPLAY_KIND,
     HTTP_BRIDGE_ACCOUNT_NEUTRAL_REPLAY_REBINDABLE_KINDS,
     is_http_bridge_account_neutral_replay,
+    resolve_required_account_id,
 )
 from app.modules.proxy.durable_bridge_transcript_codec import (
     DURABLE_BRIDGE_TRANSCRIPT_MAX_EVENTS,
@@ -1018,11 +1019,19 @@ class DurableBridgeRepository:
                 HttpBridgeSessionRecord.last_seen_at.desc(),
                 HttpBridgeSessionRecord.updated_at.desc(),
             )
-            .limit(1)
         )
         result = await self._session.execute(statement)
-        row = result.scalar_one_or_none()
-        return _to_snapshot(row)
+        rows = result.scalars().all()
+        live_rows = [
+            row
+            for row in rows
+            if not _bridge_continuity_is_abandoned(row.continuity_abandoned_at, row.continuity_abandonment_scope)
+        ]
+        eligible_owners = {row.account_id for row in live_rows if row.account_id is not None}
+        resolve_required_account_id(*(("durable latest turn state", owner) for owner in eligible_owners))
+        # A retired row carries recovery evidence only if no live row matches.
+        candidates = live_rows or rows
+        return _to_snapshot(candidates[0] if candidates else None)
 
     async def find_session_by_latest_response_id(
         self,

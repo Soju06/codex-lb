@@ -13,7 +13,7 @@ from app.core.balancer.logic import RATE_LIMITED_MIN_COOLDOWN_SECONDS
 from app.core.plan_types import normalize_account_plan_type
 from app.core.resilience.toggles import resolve_resilience_toggles
 from app.core.scheduling.leader_election_handle import get_leader_election as _get_leader_election
-from app.core.usage import capacity_for_plan, default_window_minutes
+from app.core.usage import capacity_for_plan, default_window_minutes, select_long_window_entry
 from app.core.usage.refresh_policy import USAGE_REFRESH_INTERVAL_SECONDS
 from app.core.utils.time import naive_utc_to_epoch
 from app.db.models import Account, AccountLimitWarmup, AccountStatus, UsageHistory
@@ -415,10 +415,11 @@ async def reconcile_recoverable_account_statuses(
             state = background_recovery_state_from_account(
                 account=account,
                 primary_entry=latest_primary.get(account.id),
-                secondary_entry=_select_long_window_entry(
+                secondary_entry=select_long_window_entry(
                     account=account,
                     monthly_entry=monthly_entry,
                     secondary_entry=latest_secondary.get(account.id),
+                    primary_entry=latest_primary.get(account.id),
                 ),
                 routing_tunables=routing_tunables,
                 soft_drain_enabled=soft_drain_enabled,
@@ -691,17 +692,6 @@ def _latest_confirmed_reset_transition_from(
     return latest_transition
 
 
-def _select_long_window_entry(
-    *,
-    account: Account,
-    monthly_entry: UsageHistory | None,
-    secondary_entry: UsageHistory | None,
-) -> UsageHistory | None:
-    if monthly_entry is not None and capacity_for_plan(account.plan_type, "monthly") is not None:
-        return monthly_entry
-    return secondary_entry
-
-
 def _select_long_window_entries(
     *,
     accounts: list[Account],
@@ -710,11 +700,10 @@ def _select_long_window_entries(
 ) -> dict[str, UsageHistory]:
     selected: dict[str, UsageHistory] = {}
     for account in accounts:
-        entry = _select_long_window_entry(
-            account=account,
-            monthly_entry=monthly_entries.get(account.id),
-            secondary_entry=secondary_entries.get(account.id),
-        )
+        # Warm-up still uses the monthly credit ledger only for supported plans.
+        entry = monthly_entries.get(account.id) if capacity_for_plan(account.plan_type, "monthly") is not None else None
+        if entry is None:
+            entry = secondary_entries.get(account.id)
         if entry is not None:
             selected[account.id] = entry
     return selected

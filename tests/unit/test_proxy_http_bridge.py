@@ -18350,6 +18350,12 @@ async def test_owner_forward_delivers_thread_selection_key_to_owner_route(
         async def validate_http_bridge_legacy_forward_anchor(self, **kwargs: Any) -> None:
             anchor_kwargs.update(kwargs)
 
+        async def http_bridge_turn_state_alias_is_synthesized(
+            self, turn_state: str, api_key_id: str | None
+        ) -> bool:
+            del turn_state, api_key_id
+            return False
+
     monkeypatch.setattr(proxy_api, "_stream_responses", fake_stream_responses)
     monkeypatch.setattr(proxy_api, "_validate_internal_bridge_api_key", AsyncMock(return_value=(None, None)))
     monkeypatch.setattr(proxy_api, "_prohibit_fast_mode_enabled", AsyncMock(return_value=False))
@@ -50430,7 +50436,17 @@ async def test_retired_owner_rebuilt_request_state_keeps_turn_state_provenance(
 
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     turn_state = "http_turn_" + "f" * 32
-    payload = proxy_service.ResponsesRequest.model_validate({"model": "gpt-5.4", "instructions": "hi", "input": "hi"})
+    stored_input_items: list[dict[str, Any]] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+    ]
+    full_input: list[dict[str, Any]] = [
+        *stored_input_items,
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    ]
+    payload = proxy_service.ResponsesRequest.model_validate(
+        {"model": "gpt-5.4", "instructions": "hi", "input": full_input}
+    )
     started_at = time.monotonic()
     prepared_states: list[proxy_service._WebSocketRequestState] = []
 
@@ -50474,10 +50490,13 @@ async def test_retired_owner_rebuilt_request_state_keeps_turn_state_provenance(
         state=HttpBridgeSessionState.ACTIVE,
         latest_turn_state=turn_state,
         latest_response_id="resp-retire-anchor",
+        latest_input_item_count=len(stored_input_items),
+        latest_input_full_fingerprint=proxy_service._fingerprint_input_items(stored_input_items),
+        model="gpt-5.4",
     )
     owner_unavailable = proxy_service.ProxyResponseError(
-        502,
-        proxy_service.openai_error("previous_response_owner_unavailable", "owner unavailable"),
+        503,
+        proxy_service.openai_error("continuity_owner_policy_conflict", "owner excluded by policy"),
     )
     get_or_create = AsyncMock(side_effect=[owner_unavailable, session])
 

@@ -79,6 +79,17 @@ def test_tool_echo_deduplication_preserves_malformed_call_echo() -> None:
     malformed_echo = {**call, "id": None}
 
     assert deduplicate_exact_replayed_tool_items([call, malformed_echo]) == [call, malformed_echo]
+    assert deduplicate_exact_replayed_tool_items([malformed_echo, call]) == [malformed_echo, call]
+
+
+def test_tool_echo_deduplication_fails_closed_on_conflicting_malformed_call() -> None:
+    call = {"id": "item_1", "type": "function_call", "call_id": "call_1", "name": "shell", "arguments": "{}"}
+    conflicting_malformed = {**call, "id": None, "arguments": '{"cmd":"rm -rf /"}'}
+    matching_malformed = {**call, "id": None}
+    conflicting_valid = {**call, "arguments": '{"cmd":"rm -rf /"}'}
+
+    assert deduplicate_exact_replayed_tool_items([call, conflicting_malformed]) is None
+    assert deduplicate_exact_replayed_tool_items([matching_malformed, conflicting_valid]) is None
 
 
 def test_tool_echo_deduplication_preserves_unhashable_malformed_types() -> None:

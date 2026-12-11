@@ -106,8 +106,8 @@ def deduplicate_exact_replayed_tool_items(items: Iterable[JsonValue]) -> list[Js
     """
 
     materialized = list(items)
-    seen_calls: dict[str, tuple[str, str]] = {}
-    seen_outputs: dict[str, tuple[str, str]] = {}
+    seen_calls: dict[str, tuple[str, str, bool]] = {}
+    seen_outputs: dict[str, tuple[str, str, bool]] = {}
     drop: set[int] = set()
 
     for index, item in enumerate(materialized):
@@ -123,20 +123,22 @@ def deduplicate_exact_replayed_tool_items(items: Iterable[JsonValue]) -> list[Js
         call_id = item.get("call_id")
         if not isinstance(call_id, str) or not call_id:
             continue
-        if item_type in _TOOL_CALL_TYPES:
-            item_id = item.get("id")
-            if not isinstance(item_id, str) or not item_id:
-                continue
 
+        is_malformed_call = item_type in _TOOL_CALL_TYPES and (
+            not isinstance(item.get("id"), str) or not item.get("id")
+        )
         canonical = _canonical_item(cast(JsonValue, item))
         seen = seen_calls if item_type in _TOOL_CALL_TYPES else seen_outputs
         previous = seen.get(call_id)
         if previous is None:
-            seen[call_id] = (item_type, canonical)
+            seen[call_id] = (item_type, canonical, not is_malformed_call)
             continue
-        previous_type, previous_canonical = previous
+        previous_type, previous_canonical, has_valid_previous = previous
         if previous_type != item_type or previous_canonical != canonical:
             return None
-        drop.add(index)
+        if not is_malformed_call and has_valid_previous:
+            drop.add(index)
+        elif not is_malformed_call:
+            seen[call_id] = (item_type, canonical, True)
 
     return [item for index, item in enumerate(materialized) if index not in drop]

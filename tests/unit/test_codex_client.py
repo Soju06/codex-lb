@@ -1084,7 +1084,12 @@ async def test_routed_native_get_dispatch_timeout_never_falls_back(route: Resolv
     session = _Session()
     native = _NativeClient(
         request_results=[
-            NativeEgressTransportError("native helper command dispatch timed out", is_dispatch_timeout=True),
+            NativeEgressTransportError(
+                "native helper command dispatch timed out",
+                failure_phase="helper_write",
+                retryable_same_contract=False,
+                is_dispatch_timeout=True,
+            ),
             _Response(headers={"content-type": "application/json"}),
         ]
     )
@@ -1093,6 +1098,8 @@ async def test_routed_native_get_dispatch_timeout_never_falls_back(route: Resolv
     with pytest.raises(CodexTransportError) as exc_info:
         await client.request_with_route_metadata("GET", "https://upstream.test/usage", route=route)
 
+    assert exc_info.value.failure_phase == "helper_write"
+    assert exc_info.value.error_code == "proxy_network_unavailable"
     assert exc_info.value.is_dispatch_timeout is True
     assert exc_info.value.retryable_same_contract is False
     assert len(native.request_calls) == 1

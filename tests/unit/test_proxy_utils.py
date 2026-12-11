@@ -56865,3 +56865,86 @@ async def test_process_upstream_websocket_text_routes_anonymous_output_to_create
     send_downstream.assert_awaited_once()
     assert send_downstream.await_args is not None
     assert send_downstream.await_args.kwargs["text"] == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routed", [False, True])
+async def test_compact_responses_native_dispatch_timeout_surfaces_account_neutral_without_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    routed: bool,
+) -> None:
+    import app.core.clients.codex as codex_module
+    from app.core.clients.native_egress import NativeEgressTransportError
+    from app.core.upstream_proxy import ResolvedProxyEndpoint, ResolvedUpstreamRoute
+
+    settings = _make_proxy_settings()
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account_one = _make_account("acc_compact_dispatch_1")
+    account_two = _make_account("acc_compact_dispatch_2")
+    select_account = AsyncMock(
+        side_effect=[
+            AccountSelection(account=account_one, error_message=None),
+            AccountSelection(account=account_two, error_message=None),
+        ]
+    )
+    record_error = AsyncMock()
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service._load_balancer, "select_account", select_account)
+    monkeypatch.setattr(service._load_balancer, "record_error", record_error)
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(side_effect=lambda acc, **_: acc))
+
+    dispatch_failure = NativeEgressTransportError(
+        "native helper command dispatch timed out",
+        failure_phase="helper_write",
+        retryable_same_contract=False,
+        is_dispatch_timeout=True,
+    )
+    native_client = SimpleNamespace(request=AsyncMock(side_effect=dispatch_failure))
+    http_session = SimpleNamespace(
+        post=MagicMock(),
+        request=AsyncMock(),
+        close=AsyncMock(),
+        closed=False,
+    )
+
+    if routed:
+        endpoint = ResolvedProxyEndpoint(
+            id="ep_dispatch_timeout",
+            scheme="http",
+            host="proxy.internal",
+            port=8080,
+        )
+        route = ResolvedUpstreamRoute(mode="pool", pool_id="pool_1", endpoint=endpoint)
+    else:
+        route = None
+
+    @asynccontextmanager
+    async def fake_lease_http_session(_session: object = None):
+        yield http_session
+
+    monkeypatch.setattr(service, "_resolve_upstream_route_for_account", AsyncMock(return_value=route))
+    monkeypatch.setattr(proxy_module, "lease_http_session", fake_lease_http_session)
+    monkeypatch.setattr(proxy_module, "create_codex_session", lambda: http_session)
+    monkeypatch.setattr(proxy_module, "discover_native_egress_client", lambda: native_client)
+    monkeypatch.setattr(codex_module, "discover_native_egress_client", lambda: native_client)
+
+    payload = ResponsesCompactRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": []})
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service.compact_responses(payload, {"session_id": "sid-compact-dispatch-timeout"})
+
+    exc = _assert_proxy_response_error(exc_info.value)
+    assert exc.status_code == 502
+    assert _proxy_error_code(exc) == "proxy_network_unavailable"
+    assert exc.failure_phase == "helper_write"
+    assert exc.retryable_same_contract is False
+    select_account.assert_awaited_once()
+    native_client.request.assert_awaited_once()
+    http_session.request.assert_not_awaited()
+    record_error.assert_not_awaited()
+    assert await service.drain_persistence_tasks(timeout_seconds=1)
+    assert request_logs.calls[0]["error_code"] == "proxy_network_unavailable"
+    assert request_logs.calls[0]["account_id"] == account_one.id

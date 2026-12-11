@@ -1096,6 +1096,8 @@ class SubprocessNativeEgressClient:
         except TimeoutError as exc:
             failure = NativeEgressTransportError(
                 "native helper command dispatch timed out",
+                failure_phase="helper_write",
+                retryable_same_contract=False,
                 is_dispatch_timeout=True,
             )
             if write_started:

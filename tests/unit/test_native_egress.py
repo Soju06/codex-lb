@@ -1644,6 +1644,7 @@ time.sleep(30)
     try:
         with pytest.raises(NativeEgressTransportError, match="command dispatch timed out") as exc:
             await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
+        assert exc.value.failure_phase == "helper_write"
         assert not exc.value.retryable_same_contract
         assert exc.value.is_dispatch_timeout is True
         assert not client._streams

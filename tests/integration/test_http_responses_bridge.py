@@ -14600,12 +14600,14 @@ async def test_v1_responses_http_bridge_ambiguous_send_failure_does_not_restart_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recovery_trigger", ["reader_timeout", "downstream_keepalive"])
 @pytest.mark.parametrize("reconnect_delay_seconds", [0.0, 0.25])
 async def test_v1_responses_http_bridge_idle_recovery_hands_reader_to_replacement(
     async_client,
     app_instance,
     monkeypatch,
     reconnect_delay_seconds: float,
+    recovery_trigger: str,
 ):
     app_settings = _make_app_settings(enabled=True)
     app_settings.sse_keepalive_interval_seconds = 0.01
@@ -14705,7 +14707,28 @@ async def test_v1_responses_http_bridge_idle_recovery_hands_reader_to_replacemen
             stream_idle_timeout_seconds=0.1,
         )
 
-    monkeypatch.setattr(service, "_next_websocket_receive_timeout", short_reader_timeout)
+    retry_calls: list[dict[str, Any]] = []
+    reader_task_pairs: list[tuple[Any, Any]] = []
+    original_retry = service._retry_http_bridge_precreated_request
+
+    async def spy_retry(session, *, restart_reader: bool = False):
+        initial_reader = session.upstream_reader
+        retry_calls.append({"restart_reader": restart_reader})
+        result = await original_retry(session, restart_reader=restart_reader)
+        reader_task_pairs.append((initial_reader, session.upstream_reader))
+        return result
+
+    monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", spy_retry)
+    if recovery_trigger == "reader_timeout":
+        monkeypatch.setattr(service, "_next_websocket_receive_timeout", short_reader_timeout)
+    else:
+        import app.modules.proxy._service.http_bridge.streaming as http_bridge_streaming_module
+
+        monkeypatch.setattr(
+            http_bridge_streaming_module,
+            "_http_bridge_eventless_max_keepalive_count",
+            lambda *_args, **_kwargs: 1,
+        )
     record_retry_circuit_failure = AsyncMock(wraps=service._record_http_bridge_retry_circuit_failure)
     monkeypatch.setattr(service, "_record_http_bridge_retry_circuit_failure", record_retry_circuit_failure)
 
@@ -14724,6 +14747,14 @@ async def test_v1_responses_http_bridge_idle_recovery_hands_reader_to_replacemen
     assert connect_count == 2
     assert upstreams[0].closed is True
     record_retry_circuit_failure.assert_not_awaited()
+    if recovery_trigger == "downstream_keepalive":
+        assert retry_calls == [{"restart_reader": True}]
+        assert len(reader_task_pairs) == 1
+        initial_reader, replacement_reader = reader_task_pairs[0]
+        assert replacement_reader is not None
+        assert replacement_reader is not initial_reader
+    else:
+        assert retry_calls == [{"restart_reader": False}]
 
 
 @pytest.mark.asyncio

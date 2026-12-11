@@ -14,7 +14,17 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("input_shape", ["parallel_outputs", "short_raw_string", "large_single_output"])
+@pytest.mark.parametrize(
+    "input_shape",
+    [
+        "parallel_outputs",
+        "raw_tool_role_outputs",
+        "short_raw_string",
+        "large_single_output",
+        "large_single_raw_tool_role_output",
+        "mixed_tool_and_user_message",
+    ],
+)
 async def test_quarantined_http_continuation_keeps_durable_anchor(async_client, app_instance, monkeypatch, input_shape):
     bridge._install_bridge_settings_with_limits(monkeypatch, enabled=True, instance_id=socket.gethostname())
     account_id = await bridge._import_account(async_client, "shape-account", "shape@example.com")
@@ -51,27 +61,56 @@ async def test_quarantined_http_continuation_keeps_durable_anchor(async_client, 
         quarantine._quarantine_http_bridge_session(
             service, session, reason=quarantine._HTTP_BRIDGE_QUARANTINE_WEDGED_REATTACH_REASON
         )
-        continuation = (
-            [
+        if input_shape == "parallel_outputs":
+            continuation = [
                 {"type": "function_call_output", "call_id": "call_a", "output": "a"},
                 {"type": "function_call_output", "call_id": "call_b", "output": "b"},
             ]
-            if input_shape == "parallel_outputs"
-            else "x" * 4095
-        )
-        if input_shape == "large_single_output":
+            expected_sent_input = continuation
+            expect_anchored = True
+        elif input_shape == "raw_tool_role_outputs":
+            continuation = [
+                {"role": "tool", "tool_call_id": "call_a", "content": "a"},
+                {"type": "message", "role": "tool", "tool_call_id": "call_b", "content": "b"},
+            ]
+            expected_sent_input = [
+                {"type": "function_call_output", "call_id": "call_a", "output": "a"},
+                {"type": "function_call_output", "call_id": "call_b", "output": "b"},
+            ]
+            expect_anchored = True
+        elif input_shape == "large_single_output":
             continuation = [{"type": "function_call_output", "call_id": "call_a", "output": "x" * 4096}]
+            expected_sent_input = continuation
+            expect_anchored = True
+        elif input_shape == "large_single_raw_tool_role_output":
+            continuation = [{"role": "tool", "tool_call_id": "call_a", "content": "x" * 4096}]
+            expected_sent_input = [{"type": "function_call_output", "call_id": "call_a", "output": "x" * 4096}]
+            expect_anchored = True
+        elif input_shape == "mixed_tool_and_user_message":
+            continuation = [
+                {"role": "tool", "tool_call_id": "call_a", "content": "a"},
+                {"role": "user", "content": "follow up"},
+            ]
+            expected_sent_input = [
+                {"type": "function_call_output", "call_id": "call_a", "output": "a"},
+                {"role": "user", "content": "follow up"},
+            ]
+            expect_anchored = False
+        else:
+            continuation = "x" * 4095
+            expected_sent_input = [{"role": "user", "content": [{"type": "input_text", "text": continuation}]}]
+            expect_anchored = True
         response = await async_client.post(
             "/v1/responses", json={"model": "gpt-5.1", "input": continuation}, headers=headers
         )
         assert response.status_code == 200, response.text
         assert len(connected) == 2
         sent = json.loads(upstreams[1].sent_text[0])
-        assert sent["previous_response_id"] == first_id
-        if input_shape in {"parallel_outputs", "large_single_output"}:
-            assert sent["input"] == continuation
+        if expect_anchored:
+            assert sent["previous_response_id"] == first_id
         else:
-            assert sent["input"] == [{"role": "user", "content": [{"type": "input_text", "text": continuation}]}]
+            assert "previous_response_id" not in sent
+        assert sent["input"] == expected_sent_input
     finally:
         for live in list(service._http_bridge_sessions.values()):
             await service._close_http_bridge_session(live)

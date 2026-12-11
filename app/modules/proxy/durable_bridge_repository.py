@@ -1064,6 +1064,10 @@ class DurableBridgeRepository:
         allow_takeover: bool,
         owner_process_epoch: str,
         force_owner_epoch_advance: bool = False,
+        enforce_takeover_observed_state: bool = False,
+        expected_takeover_owner_instance_id: str | None = None,
+        expected_takeover_owner_epoch: int | None = None,
+        expected_takeover_lease_expires_at: datetime | None = None,
     ) -> DurableBridgeSessionSnapshot:
         session_key_hash = durable_bridge_hash(session_key_value)
         # ``allow_takeover`` was decided by the caller against a pre-claim
@@ -1169,7 +1173,23 @@ class DurableBridgeRepository:
                 live_owned_draining = (
                     existing.state == HttpBridgeSessionState.DRAINING and not lease_expired and not owner_absent
                 )
-                takeover_permitted = allow_takeover and not contended
+                observed_matches_for_takeover = True
+                if enforce_takeover_observed_state:
+                    existing_lease = (
+                        to_utc_naive(existing.lease_expires_at) if existing.lease_expires_at is not None else None
+                    )
+                    expected_lease = (
+                        to_utc_naive(expected_takeover_lease_expires_at)
+                        if expected_takeover_lease_expires_at is not None
+                        else None
+                    )
+                    observed_matches_for_takeover = (
+                        expected_takeover_owner_epoch is not None
+                        and existing.owner_instance_id == expected_takeover_owner_instance_id
+                        and existing.owner_epoch == expected_takeover_owner_epoch
+                        and existing_lease == expected_lease
+                    )
+                takeover_permitted = allow_takeover and not contended and observed_matches_for_takeover
                 if live_owned_draining or (
                     not takeover_permitted and not lease_expired and not owner_absent and not state_closed
                 ):

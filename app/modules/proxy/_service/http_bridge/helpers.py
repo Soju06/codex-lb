@@ -2082,6 +2082,14 @@ def _http_bridge_session_retiring_with_visible_requests(session: "_HTTPBridgeSes
     )
 
 
+def _http_bridge_input_item_is_pending_tool_output(item: JsonValue) -> bool:
+    item_type = _http_bridge_input_item_type(item)
+    if item_type in _PENDING_TOOL_CALL_OUTPUT_ITEM_TYPES:
+        return True
+    # A tool-role item without a type, or with type "message", normalizes to function_call_output.
+    return is_json_mapping(item) and item.get("role") == "tool" and item_type in (None, "message")
+
+
 def _http_bridge_payload_looks_like_full_resend(payload: ResponsesRequest) -> bool:
     raw_input_provenance = payload._codex_lb_raw_input_provenance
     if raw_input_provenance is not None and payload.input is raw_input_provenance.normalized_value:
@@ -2099,13 +2107,11 @@ def _http_bridge_payload_looks_like_full_resend(payload: ResponsesRequest) -> bo
             # parallel calls completed by the anchored response. Without the
             # corresponding call items this payload is not self-contained and
             # must keep its durable anchor.
-            return not all(
-                _http_bridge_input_item_type(item) in _PENDING_TOOL_CALL_OUTPUT_ITEM_TYPES for item in input_value
-            )
+            return not all(_http_bridge_input_item_is_pending_tool_output(item) for item in input_value)
         if len(input_value) == 1:
             if (
                 not payload._codex_lb_legacy_owner_forwarding_input_shape
-                and _http_bridge_input_item_type(input_value[0]) in _PENDING_TOOL_CALL_OUTPUT_ITEM_TYPES
+                and _http_bridge_input_item_is_pending_tool_output(input_value[0])
             ):
                 return False
             if payload._codex_lb_legacy_owner_forwarding_input_shape:
@@ -2641,6 +2647,48 @@ def _http_bridge_claim_allows_takeover(
     if not force:
         return False
     return lookup is None or lookup.state != "draining"
+
+
+def _build_http_bridge_claim_kwargs(
+    durable_lookup: DurableBridgeLookup | None,
+    *,
+    force_durable_takeover: bool,
+    same_replica_durable_predecessor: bool,
+    allow_forced_durable_takeover: bool,
+    claim_fn: Callable[..., Any],
+) -> dict[str, Any]:
+    allow_takeover = (
+        _http_bridge_claim_allows_takeover(durable_lookup, force=force_durable_takeover)
+        if allow_forced_durable_takeover
+        else False
+    )
+    claim_kwargs: dict[str, Any] = {
+        "allow_takeover": allow_takeover,
+        "force_owner_epoch_advance": (force_durable_takeover or same_replica_durable_predecessor),
+    }
+    if durable_lookup is not None and _http_bridge_allow_durable_takeover(durable_lookup):
+        claim_kwargs["record_restart_takeover"] = True
+    if allow_takeover:
+        try:
+            accepts_observed_state = "enforce_takeover_observed_state" in inspect.signature(claim_fn).parameters
+        except (TypeError, ValueError):
+            accepts_observed_state = False
+        if accepts_observed_state:
+            claim_kwargs.update(
+                {
+                    "enforce_takeover_observed_state": True,
+                    "expected_takeover_owner_instance_id": (
+                        durable_lookup.owner_instance_id if durable_lookup is not None else None
+                    ),
+                    "expected_takeover_owner_epoch": (
+                        durable_lookup.owner_epoch if durable_lookup is not None else None
+                    ),
+                    "expected_takeover_lease_expires_at": (
+                        durable_lookup.lease_expires_at if durable_lookup is not None else None
+                    ),
+                }
+            )
+    return claim_kwargs
 
 
 def _http_bridge_has_durable_recovery_anchor(

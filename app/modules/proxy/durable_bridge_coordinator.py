@@ -413,6 +413,10 @@ class DurableBridgeSessionCoordinator:
         allow_takeover: bool,
         owner_process_epoch: str,
         force_owner_epoch_advance: bool = False,
+        enforce_takeover_observed_state: bool = False,
+        expected_takeover_owner_instance_id: str | None = None,
+        expected_takeover_owner_epoch: int | None = None,
+        expected_takeover_lease_expires_at: datetime | None = None,
     ) -> DurableBridgeLookup:
         api_key_scope = durable_bridge_api_key_scope(api_key_id)
         async with self._session() as session:
@@ -430,6 +434,10 @@ class DurableBridgeSessionCoordinator:
                 allow_takeover=allow_takeover,
                 owner_process_epoch=owner_process_epoch,
                 force_owner_epoch_advance=force_owner_epoch_advance,
+                enforce_takeover_observed_state=enforce_takeover_observed_state,
+                expected_takeover_owner_instance_id=expected_takeover_owner_instance_id,
+                expected_takeover_owner_epoch=expected_takeover_owner_epoch,
+                expected_takeover_lease_expires_at=expected_takeover_lease_expires_at,
             )
         return _to_lookup(snapshot)
 

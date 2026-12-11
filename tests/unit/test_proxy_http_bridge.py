@@ -354,6 +354,27 @@ def test_http_bridge_prepares_full_resend_shape_for_late_hard_anchor_injection()
             False,
             id="parallel-tool-output-delta",
         ),
+        pytest.param(
+            [
+                {"role": "tool", "tool_call_id": "call-1", "content": "first"},
+                {"type": "message", "role": "tool", "tool_call_id": "call-2", "content": "second"},
+            ],
+            False,
+            id="parallel-raw-tool-role-delta",
+        ),
+        pytest.param(
+            [{"role": "tool", "tool_call_id": "call-1", "content": "x" * 4096}],
+            False,
+            id="large-single-raw-tool-role-delta",
+        ),
+        pytest.param(
+            [
+                {"role": "tool", "tool_call_id": "call-1", "content": "first"},
+                {"role": "user", "content": "follow up"},
+            ],
+            True,
+            id="mixed-raw-tool-role-and-user-full-resend",
+        ),
         pytest.param([], False, id="empty-array"),
     ],
 )
@@ -18428,17 +18449,31 @@ async def test_forward_http_bridge_request_to_owner_preserves_session_header_key
 
 
 @pytest.mark.parametrize(
-    ("downstream_turn_state", "expected_synthesized"),
+    ("headers", "downstream_turn_state", "downstream_turn_state_synthesized", "expected_synthesized"),
     [
-        ("turn_" + "a" * 32, True),
-        ("http_turn_" + "b" * 32, True),
-        ("http_turn_generated", False),
+        ({"x-codex-session-id": "sid-123"}, "turn_" + "a" * 32, True, True),
+        ({"x-codex-session-id": "sid-123"}, "http_turn_" + "b" * 32, True, True),
+        ({"x-codex-session-id": "sid-123"}, "http_turn_generated", False, False),
+        (
+            {"x-codex-session-id": "sid-123", "x-codex-turn-state": "http_turn_" + "b" * 32},
+            "http_turn_" + "b" * 32,
+            False,
+            False,
+        ),
+        (
+            {"x-codex-session-id": "sid-123", "x-codex-turn-state": "turn_" + "a" * 32},
+            "http_turn_" + "c" * 32,
+            True,
+            False,
+        ),
     ],
 )
 @pytest.mark.asyncio
 async def test_forward_http_bridge_request_to_owner_marks_synthesized_turn_state(
     monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
     downstream_turn_state: str,
+    downstream_turn_state_synthesized: bool,
     expected_synthesized: bool,
 ) -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
@@ -18468,10 +18503,11 @@ async def test_forward_http_bridge_request_to_owner_marks_synthesized_turn_state
         async for chunk in service._forward_http_bridge_request_to_owner(
             owner_forward=owner_forward,
             payload=payload,
-            headers={"x-codex-session-id": "sid-123"},
+            headers=headers,
             api_key_reservation=None,
             codex_session_affinity=True,
             downstream_turn_state=downstream_turn_state,
+            downstream_turn_state_synthesized=downstream_turn_state_synthesized,
             request_started_at=10.0,
             proxy_api_authorization=None,
         )
@@ -18479,8 +18515,96 @@ async def test_forward_http_bridge_request_to_owner_marks_synthesized_turn_state
 
     assert chunks == []
     context = cast(proxy_service.HTTPBridgeForwardContext, captured["context"])
-    assert context.downstream_turn_state == downstream_turn_state
+    expected_turn_state = headers.get("x-codex-turn-state", downstream_turn_state)
+    assert context.downstream_turn_state == expected_turn_state
     assert context.downstream_turn_state_synthesized is expected_synthesized
+
+
+@pytest.mark.parametrize("lookup_outcome", ["already_expired", "timeout", "late_true"])
+@pytest.mark.asyncio
+async def test_forward_http_bridge_request_to_owner_bounds_capability_lookup_to_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    lookup_outcome: str,
+) -> None:
+    clock = VirtualClock(monotonic_value=10.0)
+    scheduler = VirtualScheduler(clock)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), scheduler=scheduler, clock=clock)
+    owner_forward = proxy_service._HTTPBridgeOwnerForward(
+        owner_instance="instance-b",
+        owner_endpoint="http://instance-b",
+        key=proxy_service._HTTPBridgeSessionKey("session_header", "sid-123", None),
+        owner_process_epoch="owner-process-b",
+    )
+    payload = proxy_service.ResponsesRequest.model_validate(
+        {"model": "gpt-5.4", "instructions": "hi", "input": "x" * 4095},
+    )
+    lookup_started = asyncio.Event()
+    lookup_calls = 0
+
+    async def fake_capability_lookup(*_args: object, **_kwargs: object) -> bool:
+        nonlocal lookup_calls
+        lookup_calls += 1
+        lookup_started.set()
+        if lookup_outcome == "timeout":
+            await asyncio.Future()
+        clock.advance(2.0)
+        return True
+
+    service._ring_membership = cast(
+        Any,
+        SimpleNamespace(owner_supports_capability=fake_capability_lookup),
+    )
+    owner_client_called = False
+
+    async def unexpected_stream_responses(**_kwargs: object):
+        nonlocal owner_client_called
+        owner_client_called = True
+        if False:
+            yield ""
+
+    app_settings = _make_app_settings()
+    app_settings.http_responses_session_bridge_request_budget_seconds = 1.0
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: app_settings)
+    monkeypatch.setattr(
+        service,
+        "_http_bridge_owner_client",
+        SimpleNamespace(stream_responses=unexpected_stream_responses),
+    )
+
+    if lookup_outcome == "already_expired":
+        clock.advance(1.5)
+
+    async def consume_forward() -> list[str]:
+        return [
+            chunk
+            async for chunk in service._forward_http_bridge_request_to_owner(
+                owner_forward=owner_forward,
+                payload=payload,
+                headers={},
+                api_key_reservation=None,
+                codex_session_affinity=True,
+                downstream_turn_state="http_turn_generated",
+                downstream_turn_state_synthesized=True,
+                request_started_at=10.0,
+                proxy_api_authorization=None,
+            )
+        ]
+
+    task = asyncio.create_task(consume_forward())
+    if lookup_outcome == "timeout":
+        await lookup_started.wait()
+        await scheduler.advance(1.1)
+
+    with pytest.raises(ProxyResponseError) as exc_info:
+        await task
+
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.payload["error"]["code"] == "upstream_request_timeout"
+    assert exc_info.value.failure_phase == "owner_forward"
+    assert exc_info.value.failure_detail == "owner_forward_budget_exhausted"
+    assert owner_client_called is False
+    if lookup_outcome == "already_expired":
+        assert lookup_calls == 0
 
 
 @pytest.mark.asyncio
@@ -20470,6 +20594,149 @@ async def test_stream_via_http_bridge_owner_input_shape_upgrade_recovers_locally
         assert lookup_targets.await_args.kwargs["previous_response_id"] is None
     if injected_anchor:
         assert recovery_kwargs["preferred_account_id"] == "acc-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("injected_anchor", [False, True])
+@pytest.mark.parametrize("lease_live", [True, False])
+async def test_stream_via_http_bridge_session_header_shape_refusal_respects_live_lease(
+    monkeypatch: pytest.MonkeyPatch,
+    injected_anchor: bool,
+    lease_live: bool,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    payload = proxy_service.ResponsesRequest.model_validate(
+        {"model": "gpt-5.4", "instructions": "hi", "input": "x" * 4095}
+    )
+    started_at = time.monotonic()
+
+    def fake_prepare(
+        prepared_payload: proxy_service.ResponsesRequest,
+        _headers: dict[str, str] | Any,
+        *,
+        api_key: proxy_service.ApiKeyData | None,
+        api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
+        request_id: str,
+        client_ip: str | None = None,
+    ) -> tuple[proxy_service._WebSocketRequestState, str]:
+        del api_key, api_key_reservation, request_id, client_ip
+        state = proxy_service._WebSocketRequestState(
+            request_id="req-shape-session",
+            model="gpt-5.4",
+            service_tier=None,
+            reasoning_effort=None,
+            api_key_reservation=None,
+            started_at=started_at,
+            event_queue=asyncio.Queue(),
+            transport="http",
+            previous_response_id=prepared_payload.previous_response_id,
+        )
+        return state, '{"type":"response.create"}'
+
+    owner_forward = proxy_service._HTTPBridgeOwnerForward(
+        owner_instance="instance-b",
+        owner_endpoint="http://instance-b",
+        key=proxy_service._HTTPBridgeSessionKey("session_header", "sid-shape-live", None),
+    )
+    recovery_session = _make_owner_forward_recovery_session()
+    service._ring_membership = cast(
+        Any,
+        SimpleNamespace(owner_supports_capability=AsyncMock(return_value=False)),
+    )
+
+    async def fake_submit_http_bridge_request(
+        _session: proxy_service._HTTPBridgeSession,
+        *,
+        request_state: proxy_service._WebSocketRequestState,
+        text_data: str,
+        queue_limit: int,
+    ) -> None:
+        del _session, text_data, queue_limit
+        event_queue = request_state.event_queue
+        assert event_queue is not None
+        await event_queue.put('data: {"type":"response.completed"}\n\n')
+        await event_queue.put(None)
+
+    get_or_create = AsyncMock(side_effect=[owner_forward, recovery_session])
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: cast(
+            Any,
+            SimpleNamespace(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(
+                        sticky_threads_enabled=False,
+                        openai_cache_affinity_max_age_seconds=1800,
+                        http_responses_session_bridge_prompt_cache_idle_ttl_seconds=3600,
+                        http_responses_session_bridge_gateway_safe_mode=False,
+                    )
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    initial_lookup = proxy_service.DurableBridgeLookup(
+        session_id="durable-shape-live",
+        canonical_kind="session_header",
+        canonical_key="sid-shape-live",
+        api_key_scope="__anonymous__",
+        account_id="acc-1",
+        owner_instance_id="instance-b" if lease_live else None,
+        owner_epoch=1,
+        lease_expires_at=(datetime.now(timezone.utc) + timedelta(seconds=60)) if lease_live else None,
+        state=HttpBridgeSessionState.ACTIVE,
+        latest_turn_state=None,
+        latest_response_id="resp-durable-shape" if injected_anchor else None,
+    )
+    monkeypatch.setattr(
+        service._durable_bridge,
+        "lookup_request_targets",
+        AsyncMock(side_effect=[initial_lookup, initial_lookup]),
+    )
+    monkeypatch.setattr(service._durable_bridge, "lookup_retry_circuit", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_http_bridge_has_live_local_session", AsyncMock(return_value=False))
+    monkeypatch.setattr(service, "_http_bridge_can_forward_to_active_owner", AsyncMock(return_value=False))
+    monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", AsyncMock(return_value="acc-1"))
+    monkeypatch.setattr(service, "_prepare_http_bridge_request", fake_prepare)
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", get_or_create)
+    monkeypatch.setattr(service, "_submit_http_bridge_request", fake_submit_http_bridge_request)
+    monkeypatch.setattr(service, "_detach_http_bridge_request", AsyncMock())
+    monkeypatch.setattr(
+        http_bridge_forwarding_module.aiohttp,
+        "ClientSession",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("owner I/O must not start")),
+    )
+
+    stream = service._stream_via_http_bridge(
+        payload,
+        headers={"x-codex-session-id": "sid-shape-live"},
+        codex_session_affinity=True,
+        propagate_http_errors=False,
+        openai_cache_affinity=False,
+        api_key=None,
+        api_key_reservation=None,
+        suppress_text_done_events=False,
+        idle_ttl_seconds=120.0,
+        codex_idle_ttl_seconds=900.0,
+        max_sessions=8,
+        queue_limit=4,
+    )
+    if lease_live:
+        with pytest.raises(ProxyResponseError) as exc_info:
+            _ = [chunk async for chunk in stream]
+        assert exc_info.value.failure_phase == "owner_forward"
+        assert exc_info.value.failure_detail == "owner_input_shape_upgrade_required"
+        assert get_or_create.await_count == 1
+        return
+
+    chunks = [chunk async for chunk in stream]
+    assert chunks == ['data: {"type":"response.completed"}\n\n']
+    assert get_or_create.await_count == 2
+    recovery_kwargs = get_or_create.await_args_list[1].kwargs
+    assert recovery_kwargs["allow_previous_response_recovery_rebind"] is False
+    assert recovery_kwargs["allow_bootstrap_owner_rebind"] is True
+    assert recovery_kwargs["allow_forced_durable_takeover"] is False
 
 
 async def _run_owner_forward_recovery_durable_anchor_stream(

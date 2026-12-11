@@ -71,17 +71,16 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR,
     _active_http_bridge_instance_ring,
     _alias_fallback_key,
+    _build_http_bridge_claim_kwargs,
     _durable_bridge_lookup_active_owner,
     _durable_bridge_lookup_allows_local_reuse,
     _forwarded_http_bridge_session_key,
     _http_bridge_alias_target_is_stale,
-    _http_bridge_allow_durable_takeover,
     _http_bridge_can_local_recover_without_ring,
     _http_bridge_can_recover_during_drain,
     _http_bridge_can_single_instance_owner_takeover_without_anchor,
     _http_bridge_can_single_instance_prompt_cache_takeover_without_anchor,
     _http_bridge_capacity_after_planned_closes,
-    _http_bridge_claim_allows_takeover,
     _http_bridge_compatible,
     _http_bridge_continuity_lost_error_envelope,
     _http_bridge_endpoint_matches_current_instance,
@@ -355,6 +354,7 @@ class _HTTPBridgeMixin(
         forwarded_affinity_key: str | None = None,
         allow_previous_response_recovery_rebind: bool = False,
         allow_bootstrap_owner_rebind: bool = False,
+        allow_forced_durable_takeover: bool = True,
         durable_lookup: DurableBridgeLookup | None = None,
         request_stage: str = "first_turn",
         preferred_account_id: str | None = None,
@@ -388,6 +388,7 @@ class _HTTPBridgeMixin(
         forwarded_affinity_key: str | None = None,
         allow_previous_response_recovery_rebind: bool = False,
         allow_bootstrap_owner_rebind: bool = False,
+        allow_forced_durable_takeover: bool = True,
         durable_lookup: DurableBridgeLookup | None = None,
         request_stage: str = "first_turn",
         preferred_account_id: str | None = None,
@@ -420,6 +421,7 @@ class _HTTPBridgeMixin(
         forwarded_affinity_key: str | None = None,
         allow_previous_response_recovery_rebind: bool = False,
         allow_bootstrap_owner_rebind: bool = False,
+        allow_forced_durable_takeover: bool = True,
         durable_lookup: DurableBridgeLookup | None = None,
         request_stage: str = "first_turn",
         preferred_account_id: str | None = None,
@@ -1118,7 +1120,9 @@ class _HTTPBridgeMixin(
                                 ring=ring,
                             ):
                                 force_durable_takeover = True
-                            elif allow_previous_response_recovery_rebind or allow_bootstrap_owner_rebind:
+                            elif (
+                                allow_previous_response_recovery_rebind or allow_bootstrap_owner_rebind
+                            ) and allow_forced_durable_takeover:
                                 force_durable_takeover = True
                             _log_http_bridge_event(
                                 "soft_locality_rebind",
@@ -1536,21 +1540,13 @@ class _HTTPBridgeMixin(
                             create_kwargs.pop(optional_kwarg, None)
                 created_session = await create_session(key, **create_kwargs)
                 await _raise_if_http_bridge_creation_superseded(self, key, inflight_future=inflight_future)
-                claim_kwargs: dict[str, Any] = {
-                    "allow_takeover": _http_bridge_claim_allows_takeover(
-                        durable_lookup,
-                        force=force_durable_takeover,
-                    ),
-                    "force_owner_epoch_advance": (force_durable_takeover or same_replica_durable_predecessor),
-                }
-                restart_takeover = durable_lookup is not None and _http_bridge_allow_durable_takeover(durable_lookup)
-                if restart_takeover:
-                    # restart_takeover means recovering a row whose previous
-                    # owner is genuinely gone. Every claim now advances the
-                    # epoch, so epoch > 1 alone would also count ordinary
-                    # local successor claims (no pre-claim lookup, or a
-                    # forced replace of a live local session).
-                    claim_kwargs["record_restart_takeover"] = True
+                claim_kwargs = _build_http_bridge_claim_kwargs(
+                    durable_lookup,
+                    force_durable_takeover=force_durable_takeover,
+                    same_replica_durable_predecessor=same_replica_durable_predecessor,
+                    allow_forced_durable_takeover=allow_forced_durable_takeover,
+                    claim_fn=self._claim_durable_http_bridge_session,
+                )
                 await self._claim_durable_http_bridge_session(created_session, **claim_kwargs)
                 async with self._http_bridge_lock:
                     current_future = self._http_bridge_inflight_sessions.get(key)

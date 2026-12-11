@@ -944,6 +944,7 @@ class _HTTPBridgeStreamingMixin:
         api_key_reservation: ApiKeyUsageReservationData | None = None,
         suppress_text_done_events: bool = False,
         downstream_turn_state: str | None = None,
+        downstream_turn_state_synthesized: bool = False,
         forwarded_request: bool = False,
         forwarded_original_request_unanchored: bool = False,
         forwarded_legacy_signature: bool = False,
@@ -969,6 +970,7 @@ class _HTTPBridgeStreamingMixin:
             api_key_reservation=api_key_reservation,
             suppress_text_done_events=suppress_text_done_events,
             downstream_turn_state=downstream_turn_state,
+            downstream_turn_state_synthesized=downstream_turn_state_synthesized,
             forwarded_request=forwarded_request,
             forwarded_original_request_unanchored=forwarded_original_request_unanchored,
             forwarded_legacy_signature=forwarded_legacy_signature,
@@ -995,6 +997,7 @@ class _HTTPBridgeStreamingMixin:
         api_key_reservation: ApiKeyUsageReservationData | None,
         suppress_text_done_events: bool,
         downstream_turn_state: str | None = None,
+        downstream_turn_state_synthesized: bool = False,
         forwarded_request: bool = False,
         forwarded_original_request_unanchored: bool = False,
         forwarded_legacy_signature: bool = False,
@@ -1133,6 +1136,7 @@ class _HTTPBridgeStreamingMixin:
                     queue_limit=runtime_config.queue_limit,
                     prompt_cache_idle_ttl_seconds=runtime_config.prompt_cache_idle_ttl_seconds,
                     downstream_turn_state=downstream_turn_state,
+                    downstream_turn_state_synthesized=downstream_turn_state_synthesized,
                     forwarded_request=forwarded_request,
                     forwarded_original_request_unanchored=forwarded_original_request_unanchored,
                     forwarded_legacy_signature=forwarded_legacy_signature,
@@ -1311,6 +1315,7 @@ class _HTTPBridgeStreamingMixin:
         queue_limit: int,
         prompt_cache_idle_ttl_seconds: float | None = None,
         downstream_turn_state: str | None = None,
+        downstream_turn_state_synthesized: bool = False,
         forwarded_request: bool = False,
         forwarded_original_request_unanchored: bool = False,
         forwarded_legacy_signature: bool = False,
@@ -2666,6 +2671,7 @@ class _HTTPBridgeStreamingMixin:
                     api_key_reservation=api_key_reservation,
                     codex_session_affinity=codex_session_affinity,
                     downstream_turn_state=downstream_turn_state,
+                    downstream_turn_state_synthesized=downstream_turn_state_synthesized,
                     file_owner_account_id=rewritten_file_account_id,
                     request_started_at=request_state.started_at,
                     proxy_api_authorization=proxy_api_authorization,
@@ -2691,14 +2697,14 @@ class _HTTPBridgeStreamingMixin:
                 if owner_forward_fresh_replay:
                     switch_to_account_neutral_replay()
                 recovery_previous_response_id = effective_payload.previous_response_id
-                if (
-                    proxy_injected_previous_response_id
-                    and incoming_turn_state_header is not None
-                    and exc.failure_phase == "owner_forward"
-                    and exc.failure_detail == "owner_input_shape_upgrade_required"
-                ):
+                is_shape_upgrade_refusal = (
+                    exc.failure_phase == "owner_forward" and exc.failure_detail == "owner_input_shape_upgrade_required"
+                )
+                if proxy_injected_previous_response_id and is_shape_upgrade_refusal:
                     # An injected anchor does not grant explicit-continuation
-                    # recovery authority. Refresh the client's turn-state lease.
+                    # recovery authority, regardless of whether a turn-state
+                    # header is present. Clear it so shape refusals cannot
+                    # force a live-lease takeover.
                     recovery_previous_response_id = None
                 should_attempt_previous_response_recovery = not owner_forward_fresh_replay and (
                     recovery_previous_response_id is not None
@@ -2713,6 +2719,58 @@ class _HTTPBridgeStreamingMixin:
                         previous_response_id=recovery_previous_response_id,
                     )
                 )
+                if should_attempt_bootstrap_rebind and is_shape_upgrade_refusal:
+                    # A classifier-proof refusal does not prove the remote
+                    # owner stopped serving. Keep the refusal while a live
+                    # lease exists, and allow local bootstrap only when no
+                    # active lease remains.
+                    try:
+                        fresh_bootstrap_lookup = await self._durable_bridge.lookup_request_targets(
+                            session_key_kind=bridge_session_key.affinity_kind,
+                            session_key_value=bridge_session_key.affinity_key,
+                            api_key_id=bridge_session_key.api_key_id,
+                            turn_state=None,
+                            session_header=durable_session_header_alias,
+                            previous_response_id=recovery_previous_response_id,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Bootstrap rebind lookup failed after shape refusal; failing closed",
+                            exc_info=True,
+                        )
+                        should_attempt_bootstrap_rebind = False
+                    else:
+                        if not _http_bridge_durable_lookup_allows_turn_state_takeover(fresh_bootstrap_lookup):
+                            should_attempt_bootstrap_rebind = False
+                        else:
+                            durable_lookup = fresh_bootstrap_lookup
+                            if fresh_bootstrap_lookup is None:
+                                durable_full_resend_anchor_count = None
+                                durable_full_resend_anchor_fingerprint = None
+                                durable_full_resend_has_safe_fresh_context = False
+                                durable_full_resend_anchor_reason = None
+                            else:
+                                (
+                                    durable_full_resend_anchor_count,
+                                    durable_full_resend_anchor_fingerprint,
+                                    durable_full_resend_has_safe_fresh_context,
+                                    durable_full_resend_anchor_reason,
+                                ) = classify_durable_full_resend(fresh_bootstrap_lookup)
+                                continuity_preferred_account_id = fresh_bootstrap_lookup.account_id
+                                request_state.preferred_account_id = resolve_required_account_id(
+                                    (
+                                        "proxy-injected previous response",
+                                        request_state.preferred_account_id
+                                        if proxy_injected_previous_response_id
+                                        else None,
+                                    ),
+                                    ("refreshed previous response or bridge", continuity_preferred_account_id),
+                                    ("input file", rewritten_file_account_id),
+                                )
+                                preferred_account_has_continuity_provenance = (
+                                    continuity_preferred_account_id is not None
+                                    and request_state.preferred_account_id == continuity_preferred_account_id
+                                )
                 should_attempt_turn_state_takeover = False
                 if (
                     not owner_forward_fresh_replay
@@ -2861,6 +2919,7 @@ class _HTTPBridgeStreamingMixin:
                                 (should_attempt_bootstrap_rebind or should_attempt_turn_state_takeover)
                                 and not owner_forward_fresh_replay
                             ),
+                            allow_forced_durable_takeover=not is_shape_upgrade_refusal,
                             durable_lookup=durable_lookup,
                             request_stage=(
                                 request_state.request_stage
@@ -2881,6 +2940,8 @@ class _HTTPBridgeStreamingMixin:
                             defer_account_health_writes=request_state.api_key_reservation is not None,
                         )
                     except ProxyResponseError as capacity_exc:
+                        if is_shape_upgrade_refusal and capacity_exc.status_code == 409:
+                            raise exc from capacity_exc
                         if owner_unavailable_allows_account_neutral_replay(capacity_exc):
                             switch_to_account_neutral_replay()
                             owner_forward_fresh_replay = True

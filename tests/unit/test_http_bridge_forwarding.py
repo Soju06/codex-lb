@@ -472,13 +472,15 @@ def test_parse_forwarded_request_rejects_body_with_injected_empty_tools() -> Non
         downstream_turn_state=None,
     )
     headers = build_owner_forward_headers(headers={}, payload=payload, context=context)
-    body = payload.model_dump_for_forwarding()
+    body = payload.model_dump_for_http_bridge_owner_forwarding()
+    assert body["input"] == "hi"
     assert "tools" not in body
 
     # The tamper-proofing signature must be computed over the tools-less
-    # forwarding dump that is actually posted: signing a body that carries an
-    # explicit empty tools list must yield a different signature, otherwise a
-    # body rewritten in transit to inject ``"tools": []`` would still verify.
+    # forwarding dump that preserves the raw input shape: signing a body that
+    # carries an explicit empty tools list must yield a different signature,
+    # otherwise a body rewritten in transit to inject ``"tools": []`` would
+    # still verify.
     tampered_body = dict(body)
     tampered_body["tools"] = []
     tampered_payload = ResponsesRequest.model_validate(tampered_body)
@@ -492,27 +494,35 @@ def test_parse_forwarded_request_rejects_body_with_injected_empty_tools() -> Non
         context=context,
     )
 
+    # Isolate the exact-shape proof (excluding primary and public V2 headers) so
+    # both the honest positive control and the injected-tools negative control
+    # exercise exact-shape signature verification directly.
+    exact_shape_only_headers = {
+        key: value
+        for key, value in headers.items()
+        if key
+        not in (
+            HTTP_BRIDGE_SIGNATURE_HEADER,
+            HTTP_BRIDGE_CLIENT_IP_SIGNATURE_HEADER,
+            HTTP_BRIDGE_SIGNATURE_V2_HEADER,
+        )
+    }
+
     # Honest round-trip of the posted body still verifies (new -> new).
     honest_payload = ResponsesRequest.model_validate(body)
     forwarded, error = parse_forwarded_request(
-        headers,
+        exact_shape_only_headers,
         payload=honest_payload,
         current_instance="instance-b",
     )
     assert error is None
     assert forwarded is not None
+    assert forwarded.context == context
 
-    # A tampered body with injected ``"tools": []`` fails the tamper-proofing
-    # verification. Without the primary shim signature headers (the post-shim
-    # contract), the forward is rejected outright, so the owner instance never
-    # re-marks ``tools`` as explicitly set.
-    tools_bound_only_headers = {
-        key: value
-        for key, value in headers.items()
-        if key not in (HTTP_BRIDGE_SIGNATURE_HEADER, HTTP_BRIDGE_CLIENT_IP_SIGNATURE_HEADER)
-    }
+    # A tampered body with injected ``"tools": []`` fails exact-shape
+    # verification, so the owner instance never re-marks ``tools`` as set.
     forwarded, error = parse_forwarded_request(
-        tools_bound_only_headers,
+        exact_shape_only_headers,
         payload=tampered_payload,
         current_instance="instance-b",
     )

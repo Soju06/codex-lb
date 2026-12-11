@@ -2623,7 +2623,6 @@ def _state_from_account(
     )
 
 
-
 def _sync_runtime_health_tier(
     *,
     account_id: str,

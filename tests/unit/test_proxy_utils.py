@@ -2965,6 +2965,27 @@ def test_normalize_unsupported_reasoning_effort_rewrites_minimal_to_low(caplog):
     assert any("reasoning_effort_normalized" in record.message for record in caplog.records)
 
 
+def test_log_effort_reports_the_normalized_request_level_fallback():
+    """A normalized request-level effort is what reaches upstream, so log that."""
+    from app.core.openai.requests import ResponsesReasoning
+
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.5",
+            "instructions": "hello",
+            "input": [],
+        }
+    )
+    payload.reasoning = ResponsesReasoning(effort="minimal")
+    registry = _build_registry_with_model("gpt-5.5", ["medium", "high"])
+
+    proxy_request_policy.apply_api_key_enforcement(payload, None, registry=registry)
+
+    assert payload.reasoning is not None
+    assert payload.reasoning.effort == "medium"
+    assert proxy_request_policy.client_reasoning_effort_for_log(payload) == "medium"
+
+
 def test_normalize_unsupported_reasoning_effort_rewrites_a_model_absent_from_the_snapshot():
     """Snapshot membership must not decide whether the workaround applies.
 
@@ -26408,6 +26429,354 @@ async def test_connect_proxy_websocket_releases_stream_lease_when_failure_emit_r
 
 
 @pytest.mark.asyncio
+async def test_emit_websocket_connect_failure_tolerates_client_already_gone(monkeypatch):
+    # An upstream connect that fails slowly (DNS outage) can outlast the client;
+    # the failure must still be recorded and the emit must not raise.
+    from starlette.websockets import WebSocketDisconnect
+
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="ws_req_client_gone",
+        model="gpt-5.1",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+    )
+    write_failure = AsyncMock()
+    monkeypatch.setattr(service, "_release_websocket_request_state_reservation", AsyncMock())
+    monkeypatch.setattr(service, "_write_websocket_connect_failure", write_failure)
+    websocket = SimpleNamespace(send_text=AsyncMock(side_effect=WebSocketDisconnect(code=1006)))
+
+    await service._emit_websocket_connect_failure(
+        cast(WebSocket, websocket),
+        client_send_lock=anyio.Lock(),
+        account_id="acc_client_gone",
+        api_key=None,
+        request_state=request_state,
+        status_code=502,
+        payload=openai_error("upstream_unavailable", "connect failed"),
+        error_code="upstream_unavailable",
+        error_message="connect failed",
+    )
+
+    websocket.send_text.assert_awaited_once()
+    write_failure.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_proxy_responses_websocket_stops_queued_request_after_connect_failure_client_gone(monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+
+    from app.modules.proxy._service.websocket import mixin as ws_mixin
+
+    settings = _make_proxy_settings()
+    settings.stream_idle_timeout_seconds = 300.0
+    settings.proxy_downstream_websocket_idle_timeout_seconds = 120.0
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account("acc_ws_client_gone_queue")
+    upstream = SimpleNamespace(send_text=AsyncMock(), send_bytes=AsyncMock(), close=AsyncMock())
+    finalized_pending: list[tuple[str, str, int]] = []
+    real_fail_pending = service._fail_pending_websocket_requests
+
+    async def spy_fail_pending(*args, **kwargs):
+        pending_requests = kwargs["pending_requests"]
+        finalized_pending.append((kwargs["error_code"], kwargs["status"], len(pending_requests)))
+        return await real_fail_pending(*args, **kwargs)
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(ws_mixin, "responses_model_is_source_owned", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        service._load_balancer,
+        "select_account",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(return_value=account))
+    open_upstream = AsyncMock(
+        side_effect=[
+            proxy_module.ProxyResponseError(502, openai_error("upstream_unavailable", "connect failed")),
+            upstream,
+        ]
+    )
+    monkeypatch.setattr(service, "_open_upstream_websocket", open_upstream)
+    monkeypatch.setattr(service, "_decide_websocket_failover_action", AsyncMock(return_value="surface"))
+    monkeypatch.setattr(service, "_relay_upstream_websocket_messages", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_fail_pending_websocket_requests", spy_fail_pending)
+
+    req_a = json.dumps(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "instructions": "",
+            "input": [{"role": "user", "content": "first"}],
+            "stream": True,
+        },
+        separators=(",", ":"),
+    )
+    req_b = json.dumps(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "instructions": "",
+            "input": [{"role": "user", "content": "queued second"}],
+            "stream": True,
+        },
+        separators=(",", ":"),
+    )
+
+    class _ClientGoneDownstream(_ScriptedDownstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            del text
+            raise WebSocketDisconnect(code=1006)
+
+    downstream = _ClientGoneDownstream(req_a, req_b)
+
+    await service.proxy_responses_websocket(
+        cast(WebSocket, downstream),
+        {},
+        codex_session_affinity=False,
+        openai_cache_affinity=False,
+        api_key=None,
+    )
+    assert await service.drain_persistence_tasks(timeout_seconds=1)
+
+    open_upstream.assert_awaited_once()
+    upstream.send_text.assert_not_awaited()
+    assert [(call["error_code"], call["status"]) for call in request_logs.calls] == [
+        ("upstream_unavailable", "error"),
+    ]
+    assert finalized_pending == [("client_disconnected", "cancelled", 0)]
+    assert len(downstream._messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_proxy_responses_websocket_exits_on_disconnect_after_connect_failure_client_gone(monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+
+    from app.modules.proxy._service.websocket import mixin as ws_mixin
+
+    settings = _make_proxy_settings()
+    settings.stream_idle_timeout_seconds = 300.0
+    settings.proxy_downstream_websocket_idle_timeout_seconds = 120.0
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account("acc_ws_client_gone_disconnect")
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(ws_mixin, "responses_model_is_source_owned", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        service._load_balancer,
+        "select_account",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(return_value=account))
+    monkeypatch.setattr(
+        service,
+        "_open_upstream_websocket",
+        AsyncMock(
+            side_effect=proxy_module.ProxyResponseError(
+                502,
+                openai_error("upstream_unavailable", "connect failed"),
+            )
+        ),
+    )
+    monkeypatch.setattr(service, "_decide_websocket_failover_action", AsyncMock(return_value="surface"))
+
+    req_a = json.dumps(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "instructions": "",
+            "input": [{"role": "user", "content": "first"}],
+            "stream": True,
+        },
+        separators=(",", ":"),
+    )
+
+    class _CountingClientGoneDownstream(_ScriptedDownstreamWebSocket):
+        def __init__(self, *request_texts: str) -> None:
+            super().__init__(*request_texts)
+            self.receive_calls = 0
+
+        async def receive(self) -> dict[str, object]:
+            self.receive_calls += 1
+            return await super().receive()
+
+        async def send_text(self, text: str) -> None:
+            del text
+            raise WebSocketDisconnect(code=1006)
+
+    downstream = _CountingClientGoneDownstream(req_a)
+
+    await service.proxy_responses_websocket(
+        cast(WebSocket, downstream),
+        {},
+        codex_session_affinity=False,
+        openai_cache_affinity=False,
+        api_key=None,
+    )
+    assert await service.drain_persistence_tasks(timeout_seconds=1)
+
+    assert downstream.receive_calls == 1
+    assert [(call["error_code"], call["status"]) for call in request_logs.calls] == [
+        ("upstream_unavailable", "error"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_proxy_responses_websocket_connect_failure_client_gone_skips_queued_invalid_frame(monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+
+    from app.modules.proxy._service.websocket import mixin as ws_mixin
+
+    settings = _make_proxy_settings()
+    settings.stream_idle_timeout_seconds = 300.0
+    settings.proxy_downstream_websocket_idle_timeout_seconds = 120.0
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account("acc_ws_client_gone_invalid_frame")
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(ws_mixin, "responses_model_is_source_owned", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        service._load_balancer,
+        "select_account",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(return_value=account))
+    monkeypatch.setattr(
+        service,
+        "_open_upstream_websocket",
+        AsyncMock(
+            side_effect=proxy_module.ProxyResponseError(
+                502,
+                openai_error("upstream_unavailable", "connect failed"),
+            )
+        ),
+    )
+    monkeypatch.setattr(service, "_decide_websocket_failover_action", AsyncMock(return_value="surface"))
+
+    req_a = json.dumps(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "instructions": "",
+            "input": [{"role": "user", "content": "first"}],
+            "stream": True,
+        },
+        separators=(",", ":"),
+    )
+
+    class _CountingClientGoneDownstream(_ScriptedDownstreamWebSocket):
+        def __init__(self, *request_texts: str) -> None:
+            super().__init__(*request_texts)
+            self.receive_calls = 0
+            self.send_calls = 0
+
+        async def receive(self) -> dict[str, object]:
+            self.receive_calls += 1
+            return await super().receive()
+
+        async def send_text(self, text: str) -> None:
+            del text
+            self.send_calls += 1
+            raise WebSocketDisconnect(code=1006)
+
+    downstream = _CountingClientGoneDownstream(req_a, "not-json")
+
+    await service.proxy_responses_websocket(
+        cast(WebSocket, downstream),
+        {},
+        codex_session_affinity=False,
+        openai_cache_affinity=False,
+        api_key=None,
+    )
+    assert await service.drain_persistence_tasks(timeout_seconds=1)
+
+    assert downstream.receive_calls == 1
+    assert downstream.send_calls == 1
+    assert [(call["error_code"], call["status"]) for call in request_logs.calls] == [
+        ("upstream_unavailable", "error"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_proxy_responses_websocket_connect_failure_send_success_continues_loop(monkeypatch):
+    from app.modules.proxy._service.websocket import mixin as ws_mixin
+
+    settings = _make_proxy_settings()
+    settings.stream_idle_timeout_seconds = 300.0
+    settings.proxy_downstream_websocket_idle_timeout_seconds = 120.0
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account("acc_ws_connect_fail_continues")
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(ws_mixin, "responses_model_is_source_owned", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        service._load_balancer,
+        "select_account",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(return_value=account))
+    monkeypatch.setattr(
+        service,
+        "_open_upstream_websocket",
+        AsyncMock(
+            side_effect=proxy_module.ProxyResponseError(
+                502,
+                openai_error("upstream_unavailable", "connect failed"),
+            )
+        ),
+    )
+    monkeypatch.setattr(service, "_decide_websocket_failover_action", AsyncMock(return_value="surface"))
+
+    req_a = json.dumps(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "instructions": "",
+            "input": [{"role": "user", "content": "first"}],
+            "stream": True,
+        },
+        separators=(",", ":"),
+    )
+
+    class _CountingDownstream(_ScriptedDownstreamWebSocket):
+        def __init__(self, *request_texts: str) -> None:
+            super().__init__(*request_texts)
+            self.receive_calls = 0
+
+        async def receive(self) -> dict[str, object]:
+            self.receive_calls += 1
+            return await super().receive()
+
+    downstream = _CountingDownstream(req_a, "not-json")
+
+    await service.proxy_responses_websocket(
+        cast(WebSocket, downstream),
+        {},
+        codex_session_affinity=False,
+        openai_cache_affinity=False,
+        api_key=None,
+    )
+    assert await service.drain_persistence_tasks(timeout_seconds=1)
+
+    assert downstream.receive_calls == 3
+    assert len(downstream.sent_text) == 2
+    assert json.loads(downstream.sent_text[0])["error"]["code"] == "upstream_unavailable"
+    assert json.loads(downstream.sent_text[1])["status"] == 400
+    assert [(call["error_code"], call["status"]) for call in request_logs.calls] == [
+        ("upstream_unavailable", "error"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_connect_proxy_websocket_maps_handshake_budget_exhaustion_to_timeout_error(monkeypatch):
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
@@ -48954,6 +49323,50 @@ def test_suppressed_catalog_model_remains_an_account_selection_blocker(monkeypat
     account = _make_account("acc_suppressed_catalog")
     account.plan_type = "plus"
     assert _filter_accounts_for_model([account], "private-alpha") == []
+
+
+@pytest.mark.asyncio
+async def test_filter_accounts_for_model_routes_business_prolite_via_bootstrap_without_pro_inheritance(monkeypatch):
+    from app.core.openai.model_registry import ModelRegistry, ReasoningLevel, UpstreamModel
+
+    def make_model(slug: str) -> UpstreamModel:
+        return UpstreamModel(
+            slug=slug,
+            display_name=slug,
+            description="",
+            context_window=128000,
+            input_modalities=("text",),
+            supported_reasoning_levels=(ReasoningLevel(effort="medium", description=""),),
+            default_reasoning_level="medium",
+            supports_reasoning_summaries=False,
+            support_verbosity=False,
+            default_verbosity=None,
+            prefer_websockets=True,
+            supports_parallel_tool_calls=True,
+            supported_in_api=True,
+            minimal_client_version=None,
+            priority=0,
+            available_in_plans=frozenset(),
+        )
+
+    registry = ModelRegistry(ttl_seconds=60.0)
+    monkeypatch.setattr("app.modules.proxy.load_balancer.get_model_registry", lambda: registry)
+
+    account = _make_account("acc_business_prolite")
+    account.plan_type = "self_serve_business_prolite"
+
+    # Without a catalog snapshot, bootstrap entitlements admit gpt-5.4 directly.
+    assert _filter_accounts_for_model([account], "gpt-5.4") == [account]
+
+    # Once a snapshot is loaded, pro/prolite entitlements do not leak to self_serve_business_prolite.
+    await registry.update(
+        {
+            "pro": [make_model("pro-only-model")],
+            "prolite": [make_model("prolite-only-model")],
+        }
+    )
+    assert _filter_accounts_for_model([account], "pro-only-model") == []
+    assert _filter_accounts_for_model([account], "prolite-only-model") == []
 
 
 def test_http_bridge_session_rejects_account_without_requested_model(monkeypatch):

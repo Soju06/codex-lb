@@ -4,8 +4,10 @@ import asyncio
 import contextlib
 import json
 import os
+import ssl
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -13,6 +15,13 @@ from urllib.parse import urlsplit
 import aiohttp
 import anyio
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+from h2.config import H2Configuration
+from h2.connection import H2Connection
+from h2.events import DataReceived, PingReceived, RequestReceived
 
 import app.core.clients.native_egress as native_module
 import app.core.clients.proxy as proxy_module
@@ -227,6 +236,100 @@ def _stream(
         suppress_live_usage=True,
         native_egress_client=native_worker,
     )
+
+
+def _local_h2_tls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ssl.SSLContext:
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    server_key = ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "H2 test CA")])
+    server_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+
+    def certificate(subject: x509.Name, key: ec.EllipticCurvePrivateKey) -> x509.CertificateBuilder:
+        return (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(ca_name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(datetime(2020, 1, 1, tzinfo=UTC))
+            .not_valid_after(datetime(2120, 1, 1, tzinfo=UTC))
+        )
+
+    ca = certificate(ca_name, ca_key).add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+    leaf = certificate(server_name, server_key).add_extension(
+        x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False
+    )
+    ca_path, cert_path, key_path = (tmp_path / name for name in ("ca.pem", "server.pem", "server.key"))
+    ca_path.write_bytes(ca.sign(ca_key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM))
+    cert_path.write_bytes(leaf.sign(ca_key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        server_key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+    )
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca_path))
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert_path, key_path)
+    tls.set_alpn_protocols(["h2"])
+    return tls
+
+
+@pytest.mark.asyncio
+async def test_native_h2_keepalive_on_quiet_stream(
+    native_worker: SubprocessNativeEgressClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
+    monkeypatch.setenv("no_proxy", "localhost,127.0.0.1")
+    finished = asyncio.get_running_loop().create_future()
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        connection = H2Connection(H2Configuration(client_side=False))
+        stream_id = None
+        try:
+            assert writer.get_extra_info("ssl_object").selected_alpn_protocol() == "h2"
+            connection.initiate_connection()
+            writer.write(connection.data_to_send())
+            await writer.drain()
+            async with asyncio.timeout(35):
+                while data := await reader.read(65536):
+                    for event in connection.receive_data(data):
+                        if isinstance(event, RequestReceived):
+                            stream_id = event.stream_id
+                            connection.send_headers(
+                                stream_id, [(":status", "200"), ("content-type", "text/event-stream")]
+                            )
+                        elif isinstance(event, DataReceived):
+                            connection.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                        elif isinstance(event, PingReceived) and stream_id is not None:
+                            # hyper-h2 queued the matching ACK before the DATA frame.
+                            connection.send_data(
+                                stream_id,
+                                b'data: {"type":"response.completed",'
+                                b'"response":{"id":"resp_keepalive","status":"completed"}}\n\n',
+                                end_stream=True,
+                            )
+                            writer.write(connection.data_to_send())
+                            await writer.drain()
+                            finished.set_result(None)
+                            return
+                    writer.write(connection.data_to_send())
+                    await writer.drain()
+            raise AssertionError("H2 stream closed before the client PING")
+        except Exception as exc:
+            finished.set_exception(exc)
+        finally:
+            writer.close()
+            with contextlib.suppress(ConnectionError):
+                await writer.wait_closed()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=_local_h2_tls(tmp_path, monkeypatch))
+    async with server:
+        port = server.sockets[0].getsockname()[1]
+        async with asyncio.timeout(40):
+            events, _ = await asyncio.gather(
+                _collect(_stream(f"https://localhost:{port}", native_worker, "quiet H2 stream")), finished
+            )
+    assert [_payload(event)["type"] for event in events] == ["response.completed"]
 
 
 @pytest.mark.asyncio

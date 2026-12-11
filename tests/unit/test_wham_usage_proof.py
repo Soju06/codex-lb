@@ -8,7 +8,12 @@ from starlette.requests import Request
 from app.core.auth import dependencies, wham_usage_proof
 from app.core.auth.wham_usage_proof import WhamUsageProofCache, wham_usage_proof_key
 from app.core.clients.usage import UsageFetchError
-from app.core.exceptions import ProxyAuthError, ProxyRateLimitError, ProxyUpstreamError
+from app.core.exceptions import (
+    ProxyAuthError,
+    ProxyRateLimitError,
+    ProxyUpstreamBadGatewayError,
+    ProxyUpstreamError,
+)
 from app.core.usage.models import UsagePayload
 
 
@@ -206,12 +211,12 @@ async def test_a_refused_bearer_costs_one_upstream_call_per_attempt(monkeypatch:
 
 
 @pytest.mark.parametrize(
-    ("status", "expected"),
+    ("status", "expected", "expected_http_status"),
     [
-        (401, ProxyAuthError),
-        (403, ProxyAuthError),
-        (429, ProxyRateLimitError),
-        (500, ProxyUpstreamError),
+        (401, ProxyAuthError, 401),
+        (403, ProxyAuthError, 401),
+        (429, ProxyRateLimitError, 429),
+        (500, ProxyUpstreamBadGatewayError, 502),
     ],
 )
 @pytest.mark.asyncio
@@ -219,6 +224,7 @@ async def test_a_failed_proof_keeps_the_public_error_mapping(
     monkeypatch: pytest.MonkeyPatch,
     status: int,
     expected: type[Exception],
+    expected_http_status: int,
 ) -> None:
     cache = WhamUsageProofCache()
 
@@ -233,5 +239,8 @@ async def test_a_failed_proof_keeps_the_public_error_mapping(
     monkeypatch.setattr(dependencies, "fetch_usage", rejecting_fetch_usage)
     monkeypatch.setattr(dependencies, "_pool_account_id_for_chatgpt_account", no_pool_account)
 
-    with pytest.raises(expected):
+    with pytest.raises(expected) as raised:
         await dependencies.validate_wham_usage_identity(_request(f"token-{status}"))
+    assert getattr(raised.value, "status_code", None) == expected_http_status
+    if expected is ProxyUpstreamBadGatewayError:
+        assert isinstance(raised.value, ProxyUpstreamError)

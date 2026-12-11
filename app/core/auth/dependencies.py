@@ -40,7 +40,13 @@ from app.core.clients.usage import UsageFetchError, fetch_usage
 from app.core.config.settings import get_settings
 from app.core.config.settings_cache import get_settings_cache
 from app.core.crypto import TokenEncryptor
-from app.core.exceptions import DashboardAuthError, DashboardPermissionError, ProxyAuthError, ProxyUpstreamError
+from app.core.exceptions import (
+    DashboardAuthError,
+    DashboardPermissionError,
+    ProxyAuthError,
+    ProxyUpstreamBadGatewayError,
+    ProxyUpstreamError,
+)
 from app.core.request_locality import is_local_request
 from app.core.socket_peer import raw_socket_peer_host
 from app.core.upstream_proxy import UpstreamProxyRouteError, resolve_upstream_route
@@ -658,7 +664,7 @@ async def validate_codex_usage_identity(request: Request) -> ApiKeyData | None:
             raise ProxyRateLimitError(exc.message) from exc
         if exc.status_code in (401, 403):
             raise ProxyAuthError("Invalid ChatGPT token or chatgpt-account-id") from exc
-        raise ProxyUpstreamError("Unable to validate ChatGPT credentials at this time") from exc
+        raise ProxyUpstreamBadGatewayError("Unable to validate ChatGPT credentials at this time") from exc
     if usage_payload is not None and (usage_payload.workspace_id or usage_payload.workspace_label):
         expected_account_id = generate_unique_account_id(
             account_id,
@@ -734,7 +740,7 @@ async def validate_wham_usage_identity(request: Request) -> ApiKeyData | None:
             raise ProxyRateLimitError(exc.message) from exc
         if exc.status_code in (401, 403):
             raise ProxyAuthError("Invalid ChatGPT token or chatgpt-account-id") from exc
-        raise ProxyUpstreamError("Unable to validate ChatGPT credentials at this time") from exc
+        raise ProxyUpstreamBadGatewayError("Unable to validate ChatGPT credentials at this time") from exc
     return None
 
 

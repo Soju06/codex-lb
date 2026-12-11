@@ -2,17 +2,7 @@
 
 ### Requirement: API keys can read their own `/v1/usage`
 
-The system SHALL expose `GET /v1/usage` for self-service usage lookup by API-key clients. The route MUST require a valid API key in the `Authorization` header using the Bearer authentication scheme even when `api_key_auth_enabled` is false globally. The response MUST include only data for the authenticated key and explicitly visible aggregate upstream quota sections, and MUST return:
-
-- `request_count`
-- `total_tokens`
-- `cached_input_tokens`
-- `total_cost_usd`
-- `limits[]` containing limits configured on the authenticated API key, with `limit_type`, `limit_window`, `max_value`, `current_value`, `remaining_value`, `model_filter`, `reset_at`, and `source`. When no API-key limits are configured and aggregate upstream quota details are visible to the caller, `limits[]` MAY mirror those aggregate upstream credit windows for legacy client compatibility.
-- `upstream_limits[]` containing aggregate upstream Codex credit windows when available, with the same fields and `source: "aggregate"`, subject to the key's `usage_sections` containing `upstream_limits`. An account's latest sample whose `reset_at` has elapsed MUST count as a reset window (0% used, no reset time) before aggregation, so an account that stopped reporting a window cannot pin the aggregate `reset_at` or `current_value` to a past window.
-- `account_pool_usage` containing `primary` and `secondary` float remaining percentages, subject to the key's `usage_sections` containing `account_pool_usage`
-
-Validation failures MUST use the existing OpenAI error envelope used by `/v1/*` routes.
+`GET /v1/usage` MUST require a valid Bearer API key even when `api_key_auth_enabled` is false, and MUST return only the authenticated key's totals (`request_count`, `total_tokens`, `cached_input_tokens`, `total_cost_usd`), `limits[]`, `upstream_limits[]`, and `account_pool_usage` (respecting `usage_sections`, with OpenAI-envelope validation errors). Elapsed account samples (`reset_at` passed) MUST reset to 0% used with no reset time before `upstream_limits[]` aggregation.
 
 #### Scenario: Missing API key is rejected
 

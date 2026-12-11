@@ -69,7 +69,7 @@ class _Lease:
 
 
 def _stub_transport(monkeypatch: pytest.MonkeyPatch, captured: dict[str, Any], *, status: int = 200) -> None:
-    monkeypatch.setattr(backend_relay, "lease_http_session", lambda: _Lease(captured, status))
+    monkeypatch.setattr(backend_relay, "lease_backend_relay_session", lambda: _Lease(captured, status))
     monkeypatch.setattr(
         backend_relay,
         "get_settings",
@@ -109,8 +109,9 @@ async def test_relay_requires_a_caller_bearer(monkeypatch: pytest.MonkeyPatch) -
 
     for headers in (
         [],
-        [("authorization", "Basic cG9vbDpzZWNyZXQ=")],
+        [("authorization", "Basic synthetic-non-bearer")],
         [("authorization", "Bearer   ")],
+        [("authorization", "Bearer sk-clb-balancer-key")],
     ):
         with pytest.raises(ProxyAuthError):
             await relay_backend_get("wham/accounts/check", headers=headers, query=[])
@@ -125,18 +126,20 @@ async def test_relay_forwards_only_the_callers_credential(monkeypatch: pytest.Mo
     await relay_backend_get(
         "wham/accounts/check",
         headers=[
-            ("authorization", "Bearer personal-token"),
+            ("authorization", "Bearer synthetic-caller-token"),
             ("chatgpt-account-id", "personal-account"),
             ("x-codex-turn-metadata", "meta"),
+            ("x-codex-internal-hop", "strip-me"),
+            ("connection", "keep-alive, x-codex-internal-hop"),
             # Neither of these belongs to the ChatGPT backend audience.
-            ("cookie", "codex_lb_dashboard_session=secret"),
-            ("proxy-authorization", "Basic cG9vbDpzZWNyZXQ="),
+            ("cookie", "codex_lb_dashboard_session=synthetic"),
+            ("proxy-authorization", "Basic synthetic-non-bearer"),
         ],
         query=[],
     )
 
     assert captured["headers"] == {
-        "authorization": "Bearer personal-token",
+        "authorization": "Bearer synthetic-caller-token",
         "chatgpt-account-id": "personal-account",
         "x-codex-turn-metadata": "meta",
     }
@@ -206,3 +209,11 @@ async def test_route_maps_the_pool_owned_namespace_to_404(monkeypatch: pytest.Mo
             _request("/backend-api/codex/models/", {"Authorization": "Bearer personal-token"}),
         )
     assert raised.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_lease_backend_relay_session_is_cookie_free() -> None:
+    import aiohttp
+
+    async with backend_relay.lease_backend_relay_session() as relay_session:
+        assert isinstance(relay_session.cookie_jar, aiohttp.DummyCookieJar)

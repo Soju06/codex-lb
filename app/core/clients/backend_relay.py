@@ -13,13 +13,15 @@ decode/call/map shim.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+import contextlib
+import os
+from collections.abc import AsyncGenerator, Iterable
 from dataclasses import dataclass
 from typing import Final
 
 import aiohttp
 
-from app.core.clients.http import lease_http_session
+from app.core.clients.http import _build_pooled_connector, _shared_ssl_context, _socks_proxy_config
 from app.core.config.settings import get_settings
 from app.core.exceptions import ProxyAuthError, ProxyUpstreamError
 
@@ -47,6 +49,21 @@ class BackendRelayResponse:
     content_type: str | None
 
 
+@contextlib.asynccontextmanager
+async def lease_backend_relay_session() -> AsyncGenerator[aiohttp.ClientSession]:
+    """Open a cookie-free HTTP session so relay callers never share cookies."""
+    settings = get_settings()
+    socks_config = _socks_proxy_config(os.environ)
+    connector = _build_pooled_connector(settings, _shared_ssl_context(), socks_config)
+    async with aiohttp.ClientSession(
+        connector=connector,
+        cookie_jar=aiohttp.DummyCookieJar(),
+        timeout=aiohttp.ClientTimeout(total=RELAY_TIMEOUT_SECONDS),
+        trust_env=not socks_config,
+    ) as session:
+        yield session
+
+
 async def relay_backend_get(
     path: str,
     *,
@@ -68,7 +85,7 @@ async def relay_backend_get(
     url = f"{get_settings().upstream_base_url.rstrip('/')}/{path}"
     timeout = aiohttp.ClientTimeout(total=RELAY_TIMEOUT_SECONDS)
     try:
-        async with lease_http_session() as client_session:
+        async with lease_backend_relay_session() as client_session:
             async with client_session.get(
                 url,
                 headers=_relay_headers(header_items),
@@ -95,13 +112,23 @@ def _is_reserved(path: str) -> bool:
 def _require_bearer(headers: Iterable[tuple[str, str]]) -> None:
     authorization = next((value for name, value in headers if name.lower() == "authorization"), "")
     scheme, _, token = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not token.strip():
+    stripped = token.strip()
+    if scheme.lower() != "bearer" or not stripped or stripped.lower().startswith("sk-clb-"):
         raise ProxyAuthError("Missing ChatGPT token in Authorization header")
 
 
 def _relay_headers(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
+    header_list = list(headers)
+    connection_nominated = {
+        token.strip().lower()
+        for name, value in header_list
+        if name.lower() == "connection"
+        for token in value.split(",")
+        if token.strip()
+    }
     return {
         name: value
-        for name, value in headers
-        if name.lower() in RELAY_HEADER_NAMES or name.lower().startswith(RELAY_HEADER_PREFIXES)
+        for name, value in header_list
+        if name.lower() not in connection_nominated
+        and (name.lower() in RELAY_HEADER_NAMES or name.lower().startswith(RELAY_HEADER_PREFIXES))
     }

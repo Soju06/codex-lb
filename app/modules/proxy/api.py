@@ -7529,7 +7529,7 @@ async def wham_usage(
     payload = (
         await _build_codex_usage_payload_for_api_key(api_key)
         if api_key is not None
-        else await context.service.get_rate_limit_payload()
+        else await context.service.get_rate_limit_payload(refresh=False)
     )
     return RateLimitStatusPayload.from_data(payload)
 

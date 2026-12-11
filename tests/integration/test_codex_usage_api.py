@@ -724,6 +724,62 @@ async def test_wham_usage_requires_bearer(async_client, db_setup):
 
 
 @pytest.mark.asyncio
+async def test_wham_usage_returns_502_on_upstream_validation_failure(async_client, db_setup, monkeypatch):
+    from app.core.clients.usage import UsageFetchError
+
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(
+            _make_account(
+                "acc_wham_502",
+                "wham-502@example.com",
+                chatgpt_account_id="chatgpt_wham_502",
+                plan_type="plus",
+            )
+        )
+
+    async def failing_fetch_usage(**_: object) -> UsagePayload:
+        raise UsageFetchError(503, "upstream down")
+
+    monkeypatch.setattr("app.core.auth.dependencies.fetch_usage", failing_fetch_usage)
+
+    for account_id in ("chatgpt_wham_502", "non-pool-account"):
+        response = await async_client.get(
+            "/backend-api/wham/usage",
+            headers={
+                "Authorization": f"Bearer token-{account_id}",
+                "chatgpt-account-id": account_id,
+            },
+        )
+        assert response.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_wham_usage_does_not_refresh_or_mutate_pool_accounts(async_client, app_instance, db_setup, monkeypatch):
+    now = utcnow()
+    await _seed_pool_usage(now=now)
+    service = get_proxy_service_for_app(app_instance)
+
+    async def fail_refresh(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("/backend-api/wham/usage must remain read-only and never refresh pool accounts")
+
+    async def stub_fetch_usage(**_: object) -> UsagePayload:
+        return UsagePayload.model_validate({"plan_type": "free"})
+
+    monkeypatch.setattr(service, "_refresh_usage", fail_refresh)
+    monkeypatch.setattr("app.core.auth.dependencies.fetch_usage", stub_fetch_usage)
+
+    response = await async_client.get(
+        "/backend-api/wham/usage",
+        headers={
+            "Authorization": "Bearer personal-readonly-token",
+            "chatgpt-account-id": "personal-readonly-account",
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["plan_type"] == "plus"
+
+
+@pytest.mark.asyncio
 async def test_codex_usage_api_key_exposes_monthly_credit_window(async_client, db_setup):
     key_id, plain_key = await _create_api_key(
         name="codex-usage-api-key-monthly",

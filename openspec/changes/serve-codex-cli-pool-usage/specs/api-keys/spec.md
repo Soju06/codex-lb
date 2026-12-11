@@ -2,50 +2,7 @@
 
 ### Requirement: `/backend-api/wham/usage` serves the pool's Codex rate limits
 
-The system SHALL expose `GET /backend-api/wham/usage` (and the trailing-slash
-variant `GET /backend-api/wham/usage/`) returning the Codex
-`RateLimitStatusPayload` shape: `plan_type`, `rate_limit` with `allowed`,
-`limit_reached`, `primary_window`, `secondary_window` and optional
-`monthly_window`, plus optional `credits`, `rate_limit_reset_credits` and
-`additional_rate_limits`.
-
-The payload MUST be built from the pool's aggregate usage
-(`ProxyService.get_rate_limit_payload`), not from the caller's own ChatGPT
-account. `plan_type` MUST be the pool plan type derived from the selected
-pool accounts via `_plan_type_for_accounts`. `primary_window` MUST describe
-the pool's 5h window, `secondary_window` the pool's 7d window, and
-`monthly_window` the pool's monthly window when one exists. Each window MUST
-carry `used_percent`, `limit_window_seconds` (300 minutes → `18000`, 10080
-minutes → `604800`, 43200 minutes → `2592000`), `reset_after_seconds`, and
-`reset_at` (epoch seconds) so the Codex client can map them to
-`usedPercent`, `windowDurationMins` and `resetsAt`.
-
-The route MUST require an `Authorization: Bearer` header and MUST NOT be
-covered by the router-level proxy API-key guard. Its dedicated dependency
-SHALL accept:
-
-- a balancer API key (`sk-clb-...`), which keeps the API-key view used by
-  `/api/codex/usage` (own limits, pool aggregate fallback, and
-  `hide_upstream_quota_from_api_keys` honoured);
-- a ChatGPT OAuth bearer, after one upstream usage validation, whether or not
-  its `chatgpt-account-id` belongs to an active pooled account. A pooled
-  `chatgpt-account-id` keeps the existing account-scoped route resolution; an
-  unknown or absent one uses direct egress.
-
-A successful validation for a foreign bearer SHALL be cached for 60 seconds so
-a polling client does not re-prove the same credential on every read. The cache
-key MUST be a hash of the bearer plus the presented `chatgpt-account-id`, never
-the raw token. Concurrent identical validations SHALL collapse into one
-upstream call, and a failed validation MUST NOT be cached. The validation call
-itself SHALL NOT retry: it MUST issue at most one upstream request per attempt,
-so a retryable failure or an upstream 429 cannot cost three. The cache is
-process-local and bounded (1024 entries); a revoked bearer therefore keeps
-answering from the pool for at most the remaining lifetime of its proof.
-
-A missing bearer MUST return 401. An upstream 401/403 MUST return 401, an
-upstream 429 MUST return 429, and any other validation failure MUST return
-502. The endpoint MUST NOT dispatch a proxied model request or mutate account
-health.
+`GET /backend-api/wham/usage` and `/backend-api/wham/usage/` MUST return the pool's `RateLimitStatusPayload` (`plan_type` via `_plan_type_for_accounts`, `rate_limit` with `primary_window`/`secondary_window`/`monthly_window` using `18000`/`604800`/`2592000` seconds, `credits`, `rate_limit_reset_credits`, `additional_rate_limits`) from a read-only aggregate without refreshing or mutating account health.
 
 #### Scenario: Codex CLI reads the pool through a personal login
 
@@ -100,24 +57,20 @@ health.
 - **THEN** `GET /backend-api/wham/usage` returns 200 with `plan_type` from the
   pool fallback (`guest`) and no windows
 
+### Requirement: `/backend-api/wham/usage` validates callers without retries and maps failures
+
+The route MUST NOT use the router-level API-key guard; its dependency SHALL accept `sk-clb-...` balancer keys (keeping the `/api/codex/usage` view) or a ChatGPT OAuth bearer proved once against upstream (`60` s / `1024`-entry hashed cache, singleflight, no retries, failures uncached). Missing/401/403 MUST return `401`, `429` MUST return `429`, and other validation failures MUST return `502`.
+
+#### Scenario: Missing or invalid bearer returns expected error status
+
+- **WHEN** a client calls `GET /backend-api/wham/usage` without a bearer or with an upstream 401/403
+- **THEN** the system returns `401`
+- **WHEN** upstream validation returns `429` or `5xx`/timeout
+- **THEN** the system returns `429` or `502` respectively without retrying
+
 ### Requirement: `/api/codex/usage` API-key payloads are Codex-readable
 
-The API-key branch of `GET /api/codex/usage` MUST return a `plan_type` that
-the Codex client recognises; it MUST NOT return `api_key`. It MUST use the
-pool plan type derived via `_plan_type_for_accounts`, or `guest` when the pool
-is empty.
-
-When the authenticated key has no credit limits of its own, the branch SHALL
-build `rate_limit` from the pool's aggregate upstream credit windows (the
-same `_build_aggregate_credit_limits` rows `/v1/usage` exposes as
-`upstream_limits`), rather than returning `rate_limit: null`. The fallback
-MUST require the key's `usage_sections` to contain `upstream_limits` and MUST
-NOT run while `hide_upstream_quota_from_api_keys` is enabled.
-
-Window conversion MUST map `5h`/`daily` to `limit_window_seconds = 18000` or
-`86400`, `7d`/`weekly` to `604800`, and `monthly` to `2592000`, with
-`used_percent` derived from `current_value / max_value` and `reset_at`
-converted from the aggregate row's ISO timestamp to epoch seconds.
+The API-key branch of `GET /api/codex/usage` MUST return `_plan_type_for_accounts` (or `guest`), never `api_key`. When the key has no credit limits, `usage_sections` includes `upstream_limits`, and `hide_upstream_quota_from_api_keys` is false, it SHALL populate `rate_limit` from `_build_aggregate_credit_limits` (`5h`/`daily` → `18000`/`86400`, `7d`/`weekly` → `604800`, `monthly` → `2592000`).
 
 #### Scenario: Key without limits gets pool windows
 
@@ -144,28 +97,7 @@ converted from the aggregate row's ISO timestamp to epoch seconds.
 
 ### Requirement: Unrecognised `/backend-api/*` reads are relayed upstream
 
-Pointing `chatgpt_base_url` at the balancer moves every account read the Codex
-CLI performs, not just the usage one. The system SHALL relay a `GET` for any
-`/backend-api/*` path that has no route of its own to `upstream_base_url`,
-preserving the caller's query string and credential, and SHALL return the
-upstream status, body and content type unchanged.
-
-The relay SHALL NOT attach pool credentials and SHALL require a non-empty
-`Bearer` credential. It SHALL forward only that credential, `chatgpt-account-id`,
-`Accept`/`Accept-Language`/`User-Agent` and `x-codex-*`/`openai-*` metadata:
-cookies, alternative authentication headers and internal proxy headers MUST NOT
-leave for the upstream backend. It SHALL NOT follow upstream redirects.
-
-The relay SHALL be registered after every specific router, and SHALL NOT answer
-for the `/backend-api/codex/*` or `/backend-api/wham/usage` namespaces even where
-only a different method has a handler, so those keep their own method and auth
-semantics. Without the relay, `account/read` fails with "workspace routing
-discovery failed", which fails the whole provider probe in clients such as
-T3 Code.
-
-The relay's transport policy (header allowlist, reserved namespaces, Bearer
-check, upstream request and redirect refusal) SHALL live in one client module,
-so the route only decodes the request, calls it and maps its errors.
+`GET /backend-api/*` paths without a dedicated handler (excluding `/backend-api/codex/*` and `/backend-api/wham/usage*`) SHALL relay to `upstream_base_url` via one client module using a cookie-free session (`DummyCookieJar`), refusing `sk-clb-` keys, stripping cookies/hop-by-hop/`Connection`-nominated headers, forwarding only caller auth/metadata, and refusing redirects.
 
 #### Scenario: Workspace routing discovery stays available
 
@@ -190,15 +122,8 @@ so the route only decodes the request, calls it and maps its errors.
 ## MODIFIED Requirements
 
 ### Requirement: API Key Bearer authentication guard
-The system SHALL validate API keys on protected proxy routes (`/v1/*`, `/backend-api/codex/*`, `/backend-api/transcribe`) when `api_key_auth_enabled` is true. Validation MUST be implemented as a router-level `Security` dependency, not ASGI middleware. The dependency MUST compute `sha256` of the Bearer token and look up the hash in the `api_keys` table.
 
-The dependency SHALL return a typed `ApiKeyData` value directly to the route handler. Route handlers MUST NOT access API key data via `request.state`.
-
-`/api/codex/usage` SHALL NOT be covered by the API key auth guard scope.
-
-`/backend-api/wham/usage` SHALL NOT be covered by the router-level API key auth guard scope either; it SHALL authenticate through its dedicated usage-identity dependency (balancer API key or validated ChatGPT bearer).
-
-The dependency SHALL raise a domain exception on validation failure. The exception handler SHALL format the response using the OpenAI error envelope.
+The system MUST validate Bearer API keys via sha256 lookup as a router `Security` dependency returning typed `ApiKeyData` (never `request.state`) on `/v1/*`, `/backend-api/codex/*`, and `/backend-api/transcribe` when `api_key_auth_enabled` is true, excluding `/api/codex/usage` and `/backend-api/wham/usage`. Failures MUST raise an OpenAI-envelope domain exception.
 
 #### Scenario: Disabled auth allowlist uses raw socket peer only
 - **WHEN** `api_key_auth_enabled` is false

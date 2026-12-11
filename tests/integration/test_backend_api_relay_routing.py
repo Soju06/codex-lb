@@ -28,7 +28,7 @@ class _ForbiddenLease:
 
 @pytest.fixture
 def forbid_relay_transport(monkeypatch):
-    monkeypatch.setattr(backend_relay, "lease_http_session", lambda: _ForbiddenLease())
+    monkeypatch.setattr(backend_relay, "lease_backend_relay_session", lambda: _ForbiddenLease())
 
 
 @pytest.mark.asyncio

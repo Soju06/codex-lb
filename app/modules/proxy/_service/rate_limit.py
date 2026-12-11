@@ -150,17 +150,18 @@ class _RateLimitMixin:
             headers.update(_credits_headers(await self._latest_usage_entries(repos, account_map)))
         return headers
 
-    async def get_rate_limit_payload(self) -> RateLimitStatusPayloadData:
+    async def get_rate_limit_payload(self, *, refresh: bool = True) -> RateLimitStatusPayloadData:
         proxy = cast(_RateLimitServiceProtocol, self)
-        async with proxy._repo_factory() as repos:
-            accounts = await repos.accounts.list_accounts()
-            latest_usage = await repos.usage.latest_by_account(window="primary")
-            if repos.session is not None:
-                detach_session_objects(repos.session)
+        if refresh:
+            async with proxy._repo_factory() as repos:
+                accounts = await repos.accounts.list_accounts()
+                latest_usage = await repos.usage.latest_by_account(window="primary")
+                if repos.session is not None:
+                    detach_session_objects(repos.session)
 
-        # Do not hold the request session while an owned refresh checks out its
-        # background session; pool_size=1 must still make progress.
-        await self._refresh_usage(accounts, latest_usage)
+            # Do not hold the request session while an owned refresh checks out its
+            # background session; pool_size=1 must still make progress.
+            await self._refresh_usage(accounts, latest_usage)
 
         async with proxy._repo_factory() as repos:
             accounts = await repos.accounts.list_accounts()

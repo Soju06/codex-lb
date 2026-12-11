@@ -26,7 +26,7 @@
 ## 4. Verification
 
 - [x] 4.0 Document the client line in `docs/client-setup.md` with a link back to `openspec/specs/api-keys/`
-- [ ] 4.1 `openspec validate --specs` — CLI is not installed in this environment; artifacts were written by hand in the existing format and reviewed against `openspec/specs/api-keys/spec.md`
+- [x] 4.1 `openspec validate --specs` and `openspec validate serve-codex-cli-pool-usage --strict` pass cleanly after reconciling requirements.
 - [x] 4.2 Report the client-side `chatgpt_base_url` line and rollback
 - [x] 4.3 Report header-path findings for `/backend-api/codex/responses`
 

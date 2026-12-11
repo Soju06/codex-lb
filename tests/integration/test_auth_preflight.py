@@ -13,6 +13,7 @@ import pytest
 
 from app.core.auth.refresh import RefreshError, TokenRefreshResult
 from app.core.balancer import PERMANENT_FAILURE_CODES
+from app.core.clients.proxy import ProxyResponseError
 from app.core.clients.usage import UsageFetchError
 from app.core.crypto import TokenEncryptor
 from app.core.usage.models import UsagePayload
@@ -354,6 +355,86 @@ async def test_automation_run_now_preflight_respects_committed_account_state(asy
                 peer_reason if peer_state == "invalidated" else PERMANENT_FAILURE_CODES[code]
             )
             assert current.access_token_encrypted == account.access_token_encrypted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preflight_refresh_fails", [True, False])
+@pytest.mark.parametrize("peer_reauth", [False, True])
+async def test_automation_run_now_token_invalidated_guards_against_peer_reauth(
+    async_client,
+    monkeypatch,
+    preflight_refresh_fails: bool,
+    peer_reauth: bool,
+):
+    account = await _create_stale_account()
+    encryptor = TokenEncryptor()
+    if not preflight_refresh_fails:
+        async with _repo_scope() as repo:
+            row = await repo.get_by_id(account.id)
+            assert row is not None
+            row.last_refresh = utcnow()
+            await repo.session.commit()
+
+    peer_access = "reauth-peer-access"
+    peer_refresh = "reauth-peer-refresh"
+
+    async def reject_refresh(_token: str, **_kwargs: object) -> TokenRefreshResult:
+        if not preflight_refresh_fails:
+            raise AssertionError("refresh should not run for fresh account")
+        raise RefreshError("refresh_token_invalidated", "Refresh token revoked", True)
+
+    async def compact_with_token_invalidated(_request, **_kwargs: object):
+        if peer_reauth:
+            async with _repo_scope() as peer:
+                row = await peer.get_by_id(account.id)
+                assert row is not None
+                row.status = AccountStatus.ACTIVE
+                row.deactivation_reason = None
+                row.reset_at = None
+                row.blocked_at = None
+                row.access_token_encrypted = encryptor.encrypt(peer_access)
+                row.refresh_token_encrypted = encryptor.encrypt(peer_refresh)
+                row.last_refresh = utcnow()
+                await peer.session.commit()
+        raise ProxyResponseError(
+            401,
+            {"error": {"code": "token_invalidated", "message": "Token invalidated"}},
+        )
+
+    monkeypatch.setattr(auth_manager_module, "refresh_access_token", reject_refresh)
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", compact_with_token_invalidated)
+
+    created = await async_client.post(
+        "/api/automations",
+        json={
+            "name": "Token invalidated CAS guard",
+            "enabled": False,
+            "schedule": {"type": "daily", "time": "05:00", "timezone": "UTC", "days": ["mon"]},
+            "model": "gpt-5.3-codex",
+            "prompt": "ping",
+            "accountIds": [account.id],
+        },
+    )
+    assert created.status_code == 200, created.text
+    response = await async_client.post(f"/api/automations/{created.json()['id']}/run-now")
+    assert response.status_code == 202, response.text
+    run = response.json()
+    assert run["status"] == "failed"
+    assert run["errorCode"] == "token_invalidated"
+
+    async with _repo_scope() as repo:
+        current = await repo.get_by_id(account.id)
+        assert current is not None
+        if peer_reauth:
+            assert current.status == AccountStatus.ACTIVE
+            assert current.deactivation_reason is None
+            assert encryptor.decrypt(current.access_token_encrypted) == peer_access
+            assert encryptor.decrypt(current.refresh_token_encrypted) == peer_refresh
+        else:
+            assert current.status == AccountStatus.REAUTH_REQUIRED
+            assert current.deactivation_reason == PERMANENT_FAILURE_CODES["token_invalidated"]
+            assert current.access_token_encrypted == account.access_token_encrypted
+            assert current.refresh_token_encrypted == account.refresh_token_encrypted
 
 
 @pytest.mark.asyncio

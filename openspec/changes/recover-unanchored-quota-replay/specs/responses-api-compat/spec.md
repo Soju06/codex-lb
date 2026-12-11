@@ -107,6 +107,7 @@ A non-quota failure MUST retain its existing retry and ownership behavior.
 #### Scenario: Full local transcript survives an exhausted sticky account
 
 - **GIVEN** account A is selected for an unanchored prompt-cache-affine request
+- **AND** deterministic failover is enabled
 - **AND** the input contains a full self-contained transcript, response-owned reasoning state,
   retained assistant output, and fresh user input or a canonical scheduled-task heartbeat
 - **AND** account B is eligible
@@ -121,6 +122,17 @@ A non-quota failure MUST retain its existing retry and ownership behavior.
 - **AND** the proxy sends the account-neutral full resend on account B
 - **AND** the response from account B is returned successfully
 
+#### Scenario: Unanchored quota replay stays surfaced when deterministic failover is disabled
+
+- **GIVEN** account A is selected for an unanchored prompt-cache-affine request
+- **AND** deterministic failover is disabled
+- **AND** the input contains a full self-contained transcript, response-owned reasoning state,
+  retained assistant output, and fresh user input or a canonical scheduled-task heartbeat
+- **AND** account B is eligible
+- **WHEN** account A returns a pre-visible quota rejection
+- **THEN** the proxy surfaces the failure without retrying on another account
+- **AND** no part of the request is sent to account B
+
 #### Scenario: HTTP and SSE quota rejection use the same recovery
 
 - **WHEN** the pre-visible quota rejection arrives as either an HTTP error status or the first
@@ -134,7 +146,8 @@ A non-quota failure MUST retain its existing retry and ownership behavior.
 - **WHEN** the selected account returns a pre-visible quota rejection
 - **THEN** the proxy treats historical heartbeats as account-neutral host input
 - **AND** the current heartbeat is retained as fresh input on the replay to another account
-- **AND** malformed, namespaced differently, or call-id-bearing function outputs remain fail-closed
+- **AND** malformed or differently namespaced heartbeat candidates, as well as heartbeat-shaped outputs carrying a `call_id`, are not recognized as heartbeats and remain fail-closed when they do not settle a retained call
+- **AND** an ordinary `function_call_output` with a matching `call_id` remains valid when it settles a retained call in the same transcript
 
 #### Scenario: Delta-shaped owner state stays fail-closed
 

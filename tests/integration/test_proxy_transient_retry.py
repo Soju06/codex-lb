@@ -15,12 +15,16 @@ import base64
 import json
 import logging
 import time
-from unittest.mock import MagicMock
+from typing import cast
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
+from aiohttp.client_reqrep import ConnectionKey
 from sqlalchemy import select
 
+import app.core.clients.proxy as core_proxy
+import app.core.resilience.network_recovery as network_recovery
 import app.modules.proxy.account_cache as account_cache_module
 import app.modules.proxy.api as proxy_api_module
 import app.modules.proxy.service as proxy_module
@@ -37,6 +41,7 @@ from app.modules.proxy._service import observability as proxy_observability_modu
 from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.usage import updater as usage_updater_module
 from app.modules.usage.repository import UsageRepository
+from tests.unit._proxy_test_helpers import WindowsOSError
 
 pytestmark = pytest.mark.integration
 
@@ -528,11 +533,7 @@ async def test_stream_body_read_client_error_surfaces_without_replay(async_clien
             yield ""
         raise aiohttp.ServerDisconnectedError("Server disconnected")
 
-    async def fake_sleep(delay: float, result: None = None) -> None:
-        pass
-
     monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
-    monkeypatch.setattr(proxy_module.asyncio, "sleep", fake_sleep)
 
     payload = {"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
     async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as resp:
@@ -649,12 +650,8 @@ async def test_stream_pinned_previsible_close_exhaustion_surfaces_stream_incompl
             yield ""
         return
 
-    async def fake_sleep(delay: float, result: None = None) -> None:
-        pass
-
     monkeypatch.setattr(proxy_module.ProxyService, "_resolve_websocket_previous_response_owner", fake_owner)
     monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
-    monkeypatch.setattr(proxy_module.asyncio, "sleep", fake_sleep)
 
     payload = {
         "model": "gpt-5.1",
@@ -828,6 +825,103 @@ async def test_stream_http_500_exhausts_then_failover(async_client, monkeypatch)
     b_calls = [aid for aid in seen_account_ids if aid == "acc_h5fo_b"]
     assert len(a_calls) == 3
     assert len(b_calls) >= 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("winerror", [1231, 1232])
+@pytest.mark.parametrize("pre_dispatch", [False, True])
+async def test_stream_windows_route_recovery_preserves_replay_safety(async_client, monkeypatch, winerror, pre_dispatch):
+    account_id = await _import_account(async_client, "acc_windows_transport", "windows-transport@example.com")
+    error: OSError = WindowsOSError(winerror)
+    if pre_dispatch:
+        error = aiohttp.ClientConnectorError(ConnectionKey("example.invalid", 443, True, True, None, None, None), error)
+
+    class FailedSession:
+        def post(self, *args, **kwargs):
+            del args, kwargs
+            raise error
+
+    failed_session = FailedSession()
+    rotate = AsyncMock(return_value="rotated")
+    monkeypatch.setattr(network_recovery, "rotate_shared_http_transport", rotate)
+    monkeypatch.setattr(network_recovery, "backoff_seconds", lambda attempt: 0)
+    calls: list[str | None] = []
+
+    async def fake_stream(payload, headers, access_token, selected_account_id, **kwargs):
+        del kwargs
+        calls.append(selected_account_id)
+        if len(calls) == 1:
+            async for event in core_proxy.stream_responses(
+                payload,
+                headers,
+                access_token,
+                selected_account_id,
+                session=cast(aiohttp.ClientSession, failed_session),
+                upstream_stream_transport_override="http",
+                raise_for_status=True,
+            ):
+                yield event
+            return
+        yield _success_sse_event("resp_windows_recovered")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True},
+    )
+
+    rotate.assert_awaited_once()
+    assert rotate.call_args.kwargs["failed_session"] is failed_session
+    if pre_dispatch:
+        assert "response.completed" in response.text, response.text
+        assert calls == ["acc_windows_transport", "acc_windows_transport"]
+    else:
+        assert calls == ["acc_windows_transport"]
+        assert "response.completed" not in response.text
+        assert "proxy_network_unavailable" in response.text
+        async with SessionLocal() as session:
+            account = await session.get(Account, account_id)
+            assert account is not None
+            assert account.status == AccountStatus.ACTIVE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("winerror", [64, 121])
+async def test_stream_windows_reset_and_timeout_do_not_rotate_shared_transport(async_client, monkeypatch, winerror):
+    await _import_account(async_client, "acc_windows_endpoint", "windows-endpoint@example.com")
+
+    class FailedSession:
+        def post(self, *args, **kwargs):
+            del args, kwargs
+            raise WindowsOSError(winerror)
+
+    rotate = AsyncMock(return_value="rotated")
+    monkeypatch.setattr(network_recovery, "rotate_shared_http_transport", rotate)
+    monkeypatch.setattr(network_recovery, "backoff_seconds", lambda attempt: 0)
+
+    async def fake_stream(payload, headers, access_token, selected_account_id, **kwargs):
+        del kwargs
+        async for event in core_proxy.stream_responses(
+            payload,
+            headers,
+            access_token,
+            selected_account_id,
+            session=cast(aiohttp.ClientSession, FailedSession()),
+            upstream_stream_transport_override="http",
+            raise_for_status=True,
+        ):
+            yield event
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True},
+    )
+
+    rotate.assert_not_awaited()
+    assert "response.completed" not in response.text
+    assert "proxy_network_unavailable" not in response.text
+    assert "upstream_unavailable" in response.text, response.text
 
 
 @pytest.mark.asyncio
@@ -1751,6 +1845,7 @@ async def test_stream_rate_limit_on_last_attempt_returns_actual_error(async_clie
                     "error": {
                         "code": "rate_limit_exceeded",
                         "message": "slow down",
+                        "resets_at": 1_700_003_600,
                     },
                 },
             }
@@ -1768,6 +1863,48 @@ async def test_stream_rate_limit_on_last_attempt_returns_actual_error(async_clie
     last_event = events[-1] if events else {}
     error = last_event.get("response", {}).get("error", {})
     assert error.get("code") != "no_accounts", "Client received generic no_accounts instead of actual error"
+    assert error.get("resets_at") == 1_700_003_600
+
+
+@pytest.mark.asyncio
+async def test_stream_post_refresh_exhaustion_preserves_fractional_reset(async_client, monkeypatch):
+    await _import_account(async_client, "acc_fractional_reset", "fractional-reset@example.com")
+    refresh_forces: list[bool] = []
+    upstream_accounts: list[str | None] = []
+    resets_at = 1_700_003_600.5
+    message = "Selected model is at capacity. Please try a different model."
+
+    async def fake_ensure_fresh(self, account, *, force=False, **kwargs):
+        refresh_forces.append(force)
+        return account
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        upstream_accounts.append(account_id)
+        if len(upstream_accounts) == 1:
+            raise ProxyResponseError(401, openai_error("invalid_api_key", "expired"))
+        raise ProxyResponseError(
+            400, {"error": {"code": "invalid_request_error", "message": message, "resets_at": resets_at}}
+        )
+        yield ""  # pragma: no cover
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(proxy_module, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 1)
+    monkeypatch.setattr(proxy_module, "_MAX_TRANSIENT_SAME_ACCOUNT_RETRIES", 1)
+
+    payload = {"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as response:
+        assert response.status_code == 200
+        events = _extract_events([line async for line in response.aiter_lines() if line])
+
+    assert refresh_forces == [False, True]
+    assert upstream_accounts == ["acc_fractional_reset", "acc_fractional_reset"]
+    failed = [event for event in events if event["type"] == "response.failed"]
+    assert len(failed) == 1
+    error = failed[0]["response"]["error"]
+    assert error["code"] == "invalid_request_error"
+    assert error["message"] == message
+    assert error["resets_at"] == resets_at
 
 
 @pytest.mark.asyncio

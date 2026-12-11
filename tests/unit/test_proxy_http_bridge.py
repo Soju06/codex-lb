@@ -18336,6 +18336,98 @@ def test_owner_forward_headers_reject_illegal_control_char_reservation_metadata(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("anchored", [False, True])
+async def test_owner_forward_delivers_thread_selection_key_to_owner_route(
+    monkeypatch: pytest.MonkeyPatch,
+    anchored: bool,
+) -> None:
+    # Regression for #2655: the proxy's own thread key starts with a line feed.
+    # The origin used to refuse it with bridge_forward_invalid before posting;
+    # it must now reach the owner's route byte for byte.
+    thread_key = proxy_affinity._codex_backend_identity({"thread-id": "thread-2655"}).thread_selection_key
+    assert thread_key is not None and thread_key.startswith("\n")
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    owner_forward = proxy_service._HTTPBridgeOwnerForward(
+        owner_instance="instance-b",
+        owner_endpoint="http://instance-b",
+        key=proxy_service._HTTPBridgeSessionKey("thread_header", thread_key, None),
+    )
+    payload = proxy_service.ResponsesRequest.model_validate({"model": "gpt-5.4", "instructions": "hi", "input": "hi"})
+    inbound = {"thread-id": "thread-2655"}
+    if anchored:
+        inbound["x-codex-turn-state"] = "http_turn_2655"
+    posted: dict[str, dict[str, str]] = {}
+
+    async def fake_owner_stream(**kwargs: Any):
+        # What HTTPBridgeOwnerClient.stream_responses puts on the wire.
+        posted["headers"] = http_bridge_forwarding_module.build_owner_forward_headers(
+            headers=kwargs["headers"],
+            payload=kwargs["payload"],
+            context=kwargs["context"],
+        )
+        if False:
+            yield ""
+
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(
+        service,
+        "_http_bridge_owner_client",
+        cast(Any, SimpleNamespace(stream_responses=fake_owner_stream)),
+    )
+    assert [
+        chunk
+        async for chunk in service._forward_http_bridge_request_to_owner(
+            owner_forward=owner_forward,
+            payload=payload,
+            headers=inbound,
+            api_key_reservation=None,
+            codex_session_affinity=True,
+            downstream_turn_state=None,
+            request_started_at=10.0,
+            proxy_api_authorization=None,
+        )
+    ] == []
+    headers = posted["headers"]
+    assert all("\n" not in value for value in headers.values())
+    assert http_bridge_forwarding_module.HTTP_BRIDGE_AFFINITY_KEY_HEADER not in headers
+
+    route_kwargs: dict[str, Any] = {}
+    anchor_kwargs: dict[str, Any] = {}
+
+    async def fake_stream_responses(*_args: object, **kwargs: Any) -> object:
+        route_kwargs.update(kwargs)
+        return object()
+
+    class _AnchorService:
+        async def validate_http_bridge_legacy_forward_anchor(self, **kwargs: Any) -> None:
+            anchor_kwargs.update(kwargs)
+
+    monkeypatch.setattr(proxy_api, "_stream_responses", fake_stream_responses)
+    monkeypatch.setattr(proxy_api, "_validate_internal_bridge_api_key", AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(proxy_api, "_prohibit_fast_mode_enabled", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        proxy_api,
+        "get_settings",
+        lambda: _make_app_settings(http_responses_session_bridge_instance_id="instance-b"),
+    )
+
+    response = await proxy_api.internal_bridge_responses(
+        request=cast(Any, SimpleNamespace(headers=headers)),
+        payload=payload,
+        context=cast(Any, SimpleNamespace(service=_AnchorService())),
+    )
+
+    assert response is not None
+    assert route_kwargs["forwarded_affinity_kind"] == "thread_header"
+    assert route_kwargs["forwarded_affinity_key"] == thread_key
+    assert route_kwargs["forwarded_legacy_signature"] is anchored
+    if anchored:
+        assert anchor_kwargs["original_affinity_key"] == thread_key
+    else:
+        assert anchor_kwargs == {}
+
+
+@pytest.mark.asyncio
 async def test_forward_http_bridge_request_to_owner_rejects_unsafe_reservation_before_owner_post(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -24927,6 +25019,62 @@ async def test_process_http_bridge_upstream_text_masks_failed_replay_usage_limit
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("line_break", ["\n", "\r\n", "\r"])
+async def test_process_http_bridge_upstream_text_settles_multi_line_error_frame(
+    monkeypatch: pytest.MonkeyPatch,
+    line_break: str,
+) -> None:
+    """Upstream sends some request errors as pretty-printed JSON. The bridge
+    must still match the error to the waiting request instead of dropping it
+    and waiting for response.created until the idle timeout."""
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    monkeypatch.setattr(service, "_write_request_log", AsyncMock())
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-multi-line-error",
+        model="gpt-5.5",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        awaiting_response_created=True,
+        event_queue=asyncio.Queue(),
+        request_text='{"type":"response.create","model":"gpt-5.5","input":"hello"}',
+        transport="http",
+    )
+    session = _make_bridge_session(
+        key_value="multi-line-error",
+        pending_requests=deque([request_state]),
+        queued_request_count=1,
+    )
+    error_text = json.dumps(
+        {
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "code": None,
+                "message": "Response input messages must contain the word 'json' in some form to use "
+                "'text.format' of type 'json_object'.",
+                "param": "input",
+            },
+            "status": 400,
+        },
+        indent=2,
+    ).replace("\n", line_break)
+
+    await service._process_http_bridge_upstream_text(session, error_text)
+
+    assert list(session.pending_requests) == []
+    assert session.queued_request_count == 0
+    event_queue = request_state.event_queue
+    assert event_queue is not None
+    terminal = await asyncio.wait_for(event_queue.get(), timeout=1.0)
+    assert terminal is not None
+    assert "must contain the word 'json'" in terminal
+    assert proxy_service.parse_sse_data_json(terminal) is not None
+
+
+@pytest.mark.asyncio
 async def test_process_http_bridge_upstream_text_preserves_raw_error_but_finalizes_metadata(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -27390,8 +27538,10 @@ async def test_process_http_bridge_upstream_text_marks_text_delta_downstream_vis
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("incomplete_reason", ["interrupted", "max_output_tokens"])
 async def test_http_bridge_recovery_releases_origin_after_terminal_event_following_created(
     monkeypatch: pytest.MonkeyPatch,
+    incomplete_reason: str,
 ) -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     request_state = proxy_service._WebSocketRequestState(
@@ -27405,7 +27555,7 @@ async def test_http_bridge_recovery_releases_origin_after_terminal_event_followi
         event_queue=asyncio.Queue(),
         request_text='{"type":"response.create","model":"gpt-5.4","input":"hello"}',
         transport="http",
-        skip_request_log=True,
+        skip_request_log=False,
         recovery_attempt_fingerprint="recovery-origin-terminal-fingerprint",
         recovery_attempt_session_id="durable-recovery-origin",
         recovery_attempt_owner_epoch=4,
@@ -27417,6 +27567,8 @@ async def test_http_bridge_recovery_releases_origin_after_terminal_event_followi
     )
     session.durable_session_id = "durable-replacement"
     session.durable_owner_epoch = 9
+    write_log = AsyncMock()
+    monkeypatch.setattr(service, "_write_request_log", write_log)
     mark_replayed = AsyncMock(return_value=True)
     release_origin = AsyncMock()
     service._durable_bridge = cast(
@@ -27449,7 +27601,8 @@ async def test_http_bridge_recovery_releases_origin_after_terminal_event_followi
                 "response": {
                     "id": "resp-recovery-origin",
                     "status": "incomplete",
-                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "incomplete_details": {"reason": incomplete_reason},
+                    "usage": {"input_tokens": 12, "output_tokens": 7, "total_tokens": 19},
                 },
             },
             separators=(",", ":"),
@@ -27463,6 +27616,14 @@ async def test_http_bridge_recovery_releases_origin_after_terminal_event_followi
         owner_epoch=4,
         draining=False,
     )
+
+    write_log.assert_awaited_once()
+    assert write_log.await_args is not None
+    log = write_log.await_args.kwargs
+    assert log["status"] == ("cancelled" if incomplete_reason == "interrupted" else "error")
+    assert log["error_code"] == incomplete_reason
+    assert log["input_tokens"] == 12
+    assert log["output_tokens"] == 7
 
 
 @pytest.mark.asyncio
@@ -46148,6 +46309,11 @@ async def test_http_bridge_precreated_usage_limit_defers_keyed_health_until_sett
     penalty = request_state.deferred_keyed_stream_health[0]
     assert penalty.account is session.account
     assert penalty.code == "usage_limit_reached"
+    assert penalty.error == {
+        "message": "The usage limit has been reached",
+        "resets_at": 1_778_790_595,
+        "resets_in_seconds": 14_555,
+    }
     assert getattr(request_state, "account_health_error_handled", False) is True
 
 

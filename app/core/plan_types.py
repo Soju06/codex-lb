@@ -10,6 +10,7 @@ ACCOUNT_PLAN_TYPES: Final[set[str]] = {
     "promax",
     "team",
     "business",
+    "self_serve_business_prolite",
     "enterprise",
     "edu",
 }

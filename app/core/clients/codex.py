@@ -499,6 +499,7 @@ async def _request_via_socks_proxy(
         trust_env=False,
         skip_auto_headers=_CODEX_SKIP_AUTO_IDENTITY_HEADERS,
     )
+    closed = False
     try:
         try:
             response = await session.request(method, url, **kwargs)
@@ -522,11 +523,12 @@ async def _request_via_socks_proxy(
                     retryable_same_contract=False,
                 ) from None
         return _SessionOwnedResponse(response, session)
-    except Exception:
+    except BaseException:
+        closed = True
         await session.close()
         raise
     finally:
-        if buffer_response:
+        if buffer_response and not closed:
             await session.close()
 
 

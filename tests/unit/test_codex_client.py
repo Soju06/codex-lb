@@ -1077,3 +1077,70 @@ async def test_socks_proxy_connector_reuses_shared_ssl_context() -> None:
     finally:
         await connector.close()
         _reset_shared_ssl_context()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("buffer_response", [False, True])
+async def test_request_via_socks_proxy_closes_session_on_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+    buffer_response: bool,
+) -> None:
+    close_calls = 0
+
+    class _FakeSession:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            raise asyncio.CancelledError
+
+        async def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+
+    monkeypatch.setattr(codex_module, "_socks_proxy_connector", lambda endpoint: object())
+    monkeypatch.setattr(codex_module.aiohttp, "ClientSession", _FakeSession)
+
+    endpoint = ResolvedProxyEndpoint("ep_1", "socks5h", "proxy.test", 1080)
+    with pytest.raises(asyncio.CancelledError):
+        await codex_module._request_via_socks_proxy(
+            "POST",
+            "https://api.example.test/responses",
+            endpoint,
+            buffer_response=buffer_response,
+        )
+
+    assert close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_request_via_socks_proxy_unbuffered_transfers_session_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    close_calls = 0
+    raw_response = object()
+
+    class _FakeSession:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            return raw_response
+
+        async def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+
+    monkeypatch.setattr(codex_module, "_socks_proxy_connector", lambda endpoint: object())
+    monkeypatch.setattr(codex_module.aiohttp, "ClientSession", _FakeSession)
+
+    endpoint = ResolvedProxyEndpoint("ep_1", "socks5h", "proxy.test", 1080)
+    response = await codex_module._request_via_socks_proxy(
+        "POST",
+        "https://api.example.test/responses",
+        endpoint,
+        buffer_response=False,
+    )
+
+    assert isinstance(response, codex_module._SessionOwnedResponse)
+    assert close_calls == 0

@@ -367,7 +367,8 @@ class QuotaWarmupService:
                 transport="quota_planner",
                 request_kind=WARMUP_REQUEST_KIND,
                 upstream_proxy_route_mode=route_trace.mode,
-                upstream_proxy_pool_id=route_trace.pool_id,
+                upstream_proxy_pool_id=route_trace.pool_id
+                or (exc.pool_id if isinstance(exc, UpstreamProxyRouteError) else None),
                 upstream_proxy_endpoint_id=route_trace.endpoint_id,
                 upstream_proxy_fallback_used=route_trace.fallback_used,
                 upstream_proxy_fail_closed_reason=exc.reason if isinstance(exc, UpstreamProxyRouteError) else None,

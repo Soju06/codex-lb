@@ -260,4 +260,6 @@ async def test_quota_warmup_failure_is_routed_and_recorded(db_setup, transports,
         else:
             assert not seen
             expected = "pool_unavailable" if failure == "pool" else "pool_has_no_active_endpoints"
+            assert row.upstream_proxy_pool_id == "bound-pool"
+            assert row.upstream_proxy_endpoint_id is None
             assert row.upstream_proxy_fail_closed_reason == expected

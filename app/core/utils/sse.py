@@ -70,6 +70,7 @@ async def inject_sse_keepalives(
             return
 
         async def _next_chunk(it: AsyncIterator[str]) -> str:
+            """Drive one source read in its independently owned task."""
             return await it.__anext__()
 
         pending: asyncio.Task[str] | None = None
@@ -77,20 +78,33 @@ async def inject_sse_keepalives(
             while True:
                 if pending is None:
                     pending = asyncio.create_task(_next_chunk(iterator))
+                idle_timer = asyncio.timeout(interval_seconds)
                 try:
                     # Not ``wait_for(shield(pending))``: Python 3.14's shield
                     # leaks a done-callback onto ``pending`` at every keepalive
                     # timeout, so a quiet upstream accumulates callbacks (and
                     # O(n) remove scans) until the next chunk arrives.
-                    chunk = await wait_on_shared_future(
-                        pending,
-                        timeout=interval_seconds,
-                    )
+                    async with idle_timer:
+                        chunk = await wait_on_shared_future(pending)
                 except asyncio.TimeoutError:
-                    if on_keepalive is not None:
-                        on_keepalive()
-                    yield keepalive_frame
-                    continue
+                    # A source timeout is terminal, not an idle heartbeat.
+                    # Rewaiting on that failed task would never suspend and
+                    # would flood the downstream while starving the event loop.
+                    if not idle_timer.expired():
+                        raise
+                    if pending.done():
+                        # Timer cancellation can win the waiter race even when
+                        # the source has already settled. Honor that outcome.
+                        try:
+                            chunk = pending.result()
+                        except StopAsyncIteration:
+                            pending = None
+                            break
+                    else:
+                        if on_keepalive is not None:
+                            on_keepalive()
+                        yield keepalive_frame
+                        continue
                 except StopAsyncIteration:
                     pending = None
                     break
@@ -217,10 +231,9 @@ def parse_sse_data_json_text(text: str) -> dict[str, JsonValue] | None:
     """Parse one ``data:`` value as a JSON object.
 
     Equivalent to ``parse_sse_data_json(f"data: {text}\\n\\n")`` but skips SSE
-    line parsing when ``text`` is a single-line JSON object — the shape every
-    upstream websocket frame has. Other inputs (blank, ``[DONE]``, multi-line or
-    whitespace-prefixed text) take the exact SSE field path so the ``None`` and
-    line-joining semantics stay identical.
+    line parsing when ``text`` is a single-line JSON object. Other inputs
+    (blank, ``[DONE]``, multi-line or whitespace-prefixed text) take the exact
+    SSE field path so the ``None`` and line-joining semantics stay identical.
     """
     if _is_single_line_json_object_text(text):
         try:
@@ -231,6 +244,22 @@ def parse_sse_data_json_text(text: str) -> dict[str, JsonValue] | None:
             return payload
         return None
     return parse_sse_data_json(f"data: {text}\n\n")
+
+
+def parse_websocket_json_text(text: str) -> dict[str, JsonValue] | None:
+    """Parse one websocket text frame as a JSON object.
+
+    A websocket frame carries one whole JSON document, which may span several
+    lines (upstream pretty-prints some error frames). Framing it as SSE with
+    ``data: {text}`` would keep only the first line, so decode it directly.
+    """
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if is_json_dict(payload):
+        return payload
+    return None
 
 
 def parse_sse_data_json(event_block: str) -> dict[str, JsonValue] | None:

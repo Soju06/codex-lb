@@ -17,6 +17,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from app.core.usage.logs import (
     CANCELLED_STATUS,
     CLIENT_DISCONNECT_ERROR_CODE,
+    CONTROLLED_INTERRUPTION_ERROR_CODE,
     NON_ERROR_STATUSES,
     RequestLogLike,
     calculated_cost_from_log,
@@ -962,6 +963,8 @@ class RequestLogsRepository:
                 .group_by(RequestLog.error_code)
             )
             for error_code, error_count in (await self._session.execute(stmt)).all():
+                if error_code is None:
+                    continue
                 counts[error_code] = counts.get(error_code, 0) + int(error_count)
         if not counts:
             return None
@@ -1044,6 +1047,7 @@ class RequestLogsRepository:
         sticky_key_source: str | None = None,
         sticky_kind: str | None = None,
         sticky_key_hash: str | None = None,
+        cache_write_input_tokens: int | None = None,
     ) -> RequestLog:
         async with sqlite_writer_section():
             # Telemetry write: this transaction only appends one request-log
@@ -1088,6 +1092,7 @@ class RequestLogsRepository:
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 cached_input_tokens=cached_input_tokens,
+                cache_write_input_tokens=cache_write_input_tokens,
                 reasoning_tokens=reasoning_tokens,
                 cost_usd=None,
                 reasoning_effort=reasoning_effort,
@@ -1313,7 +1318,14 @@ class RequestLogsRepository:
             return RequestLogsResult(logs=logs, total=total, aggregated_cost_usd=aggregated_cost_usd)
 
         demand_params: _DemandCountParams | None = None
-        if search is None and not error_codes_in and not error_codes_excluding:
+        if (
+            search is None
+            and not error_codes_in
+            and not error_codes_excluding
+            # Legacy interrupted rows were stored as errors. Demand rollups
+            # lack the error-code grain needed to split them from errors.
+            and include_cancelled == include_error_other
+        ):
             demand_params = _DemandCountParams(
                 since=since,
                 until=until,
@@ -1698,11 +1710,25 @@ class RequestLogsRepository:
         if include_success:
             status_conditions.append(RequestLog.status == "success")
         if include_cancelled:
-            status_conditions.append(RequestLog.status == CANCELLED_STATUS)
+            status_conditions.append(
+                or_(
+                    RequestLog.status == CANCELLED_STATUS,
+                    and_(
+                        RequestLog.status == "error",
+                        RequestLog.error_code == CONTROLLED_INTERRUPTION_ERROR_CODE,
+                    ),
+                )
+            )
         if error_codes_in:
             status_conditions.append(and_(RequestLog.status == "error", RequestLog.error_code.in_(error_codes_in)))
         if include_error_other:
-            error_clause = [RequestLog.status == "error"]
+            error_clause = [
+                RequestLog.status == "error",
+                or_(
+                    RequestLog.error_code.is_(None),
+                    RequestLog.error_code != CONTROLLED_INTERRUPTION_ERROR_CODE,
+                ),
+            ]
             if error_codes_excluding:
                 error_clause.append(
                     or_(

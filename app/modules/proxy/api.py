@@ -5,7 +5,17 @@ import json
 import logging
 import math
 import time
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Generator,
+    Iterable,
+    Mapping,
+)
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -221,6 +231,7 @@ from app.modules.model_sources.catalog import (
 )
 from app.modules.model_sources.forwarding import (
     ModelSourceForwardingError,
+    SourceJsonResult,
     SourceResponsesCompletion,
     SourceTimings,
     SourceUsage,
@@ -234,10 +245,16 @@ from app.modules.model_sources.forwarding import (
     forward_audio_transcription as forward_source_audio_transcription,
 )
 from app.modules.model_sources.forwarding import (
+    forward_decisions as forward_source_decisions,
+)
+from app.modules.model_sources.forwarding import (
     forward_embeddings as forward_source_embeddings,
 )
 from app.modules.model_sources.forwarding import (
     forward_responses as forward_source_responses,
+)
+from app.modules.model_sources.forwarding import (
+    forward_systemone as forward_source_systemone,
 )
 from app.modules.model_sources.forwarding import (
     stream_chat_completion as stream_source_chat_completion,
@@ -246,7 +263,7 @@ from app.modules.model_sources.forwarding import (
     stream_responses as stream_source_responses,
 )
 from app.modules.model_sources.projection import strip_source_telemetry
-from app.modules.model_sources.repository import ModelSourcesRepository
+from app.modules.model_sources.repository import ModelSourcesRepository, SourceEndpointCapability
 from app.modules.model_sources.selection import (
     allowed_source_ids_for_api_key,
     effective_model_for_api_key,
@@ -670,6 +687,9 @@ _CHAT_COMPLETIONS_STARTUP_ERROR_PROBE_SECONDS = 2.0
 _CURSOR_CHAT_COMPLETIONS_STARTUP_ERROR_PROBE_SECONDS = 15.0
 _CURSOR_CONTEXT_LIMIT_SYNTHETIC_USAGE_TOKENS: Final[int] = 1_000_000
 _V1_MAX_OUTPUT_TOKEN_OVERRIDES: Final[dict[str, int]] = {
+    "gpt-6-astra": 128_000,
+    "gpt-6-sol": 128_000,
+    "gpt-6-luna": 128_000,
     "gpt-5.4": 128_000,
     "gpt-5.5": 128_000,
     "gpt-5.4-mini": 128_000,
@@ -1876,7 +1896,7 @@ def _translate_v1_reset_credit_refresh_error(exc: RefreshError) -> HTTPException
 
 
 @asynccontextmanager
-async def _serialize_v1_reset_credit_redeem(account_id: str, *, session: AsyncSession) -> AsyncIterator[None]:
+async def _serialize_v1_reset_credit_redeem(account_id: str, *, session: AsyncSession) -> AsyncGenerator[None]:
     """Serialize the v1 redeem section, mapping claim contention to the OpenAI envelope.
 
     The shared serializer raises ``RedeemClaimTimeoutError`` on SQLite claim
@@ -1895,7 +1915,7 @@ async def _serialize_v1_reset_credit_redeem(account_id: str, *, session: AsyncSe
 
 
 @asynccontextmanager
-async def _v1_reset_credit_accounts_refresh_scope() -> AsyncIterator[AccountsRepository]:
+async def _v1_reset_credit_accounts_refresh_scope() -> AsyncGenerator[AccountsRepository]:
     async with get_background_session() as session:
         yield AccountsRepository(session)
 
@@ -2372,7 +2392,7 @@ async def _guard_chat_bridge_reservation(
     ready, dispatched, rejected = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     @contextmanager
-    def settlement_signals() -> Iterator[None]:
+    def settlement_signals() -> Generator[None]:
         ready_token = _bind_propagated_responses_service_cleanup_ready(ready)
         dispatched_token = _bind_propagated_responses_owner_forward_dispatched(dispatched)
         rejected_token = _bind_propagated_responses_owner_forward_rejected(rejected)
@@ -2714,6 +2734,38 @@ class V1EmbeddingsRequest(BaseModel):
     input: str | list[str] | list[int] | list[list[int]]
 
 
+class V1DecisionsRequest(BaseModel):
+    """OpenAI Decisions API request (``POST /v1/decisions``).
+
+    Only the presence of ``model`` (the routing key), ``input`` and
+    ``questions`` is validated here; their contents and every other field
+    (``safety_identifier``, …) pass through to the model source verbatim, and
+    the source owns the full schema.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    model: str
+    input: str | list[JsonValue]
+    questions: list[JsonValue]
+
+
+class V1SystemOneRequest(BaseModel):
+    """vLLM structured-decision request (``POST /v1/systemone``).
+
+    vLLM treats ``model`` as optional because a server hosts one model; the
+    proxy requires it because it is the routing key across sources. ``state``
+    and ``questions`` are required as upstream requires them; everything passes
+    through verbatim.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    model: str
+    state: JsonValue
+    questions: dict[str, JsonValue]
+
+
 @v1_router.post("/embeddings")
 async def v1_embeddings(
     request: Request,
@@ -2721,31 +2773,93 @@ async def v1_embeddings(
     context: ProxyContext = Depends(get_proxy_context),
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
 ) -> Response:
-    capability_transport_denial = await _required_capability_http_transport_denial(request, api_key)
+    return await _source_endpoint_request(
+        request,
+        payload=payload,
+        model=payload.model,
+        capability="embeddings",
+        forward=forward_source_embeddings,
+        context=context,
+        api_key=api_key,
+    )
+
+
+@v1_router.post("/decisions")
+async def v1_decisions(
+    request: Request,
+    payload: V1DecisionsRequest = Body(...),
+    context: ProxyContext = Depends(get_proxy_context),
+    api_key: ApiKeyData | None = Security(validate_proxy_api_key),
+) -> Response:
+    return await _source_endpoint_request(
+        request,
+        payload=payload,
+        model=payload.model,
+        capability="decisions",
+        forward=forward_source_decisions,
+        context=context,
+        api_key=api_key,
+    )
+
+
+@v1_router.post("/systemone")
+async def v1_systemone(
+    request: Request,
+    payload: V1SystemOneRequest = Body(...),
+    context: ProxyContext = Depends(get_proxy_context),
+    api_key: ApiKeyData | None = Security(validate_proxy_api_key),
+) -> Response:
+    return await _source_endpoint_request(
+        request,
+        payload=payload,
+        model=payload.model,
+        capability="systemone",
+        forward=forward_source_systemone,
+        context=context,
+        api_key=api_key,
+    )
+
+
+async def _source_endpoint_request(
+    request: Request,
+    *,
+    payload: BaseModel,
+    model: str,
+    capability: SourceEndpointCapability,
+    forward: Callable[[ModelSource, dict[str, JsonValue]], Awaitable[SourceJsonResult]],
+    context: ProxyContext,
+    api_key: ApiKeyData | None,
+) -> Response:
+    """Serve a JSON endpoint that only opted-in model sources implement.
+
+    Embeddings, decisions and structured decisions have no subscription-backed
+    fallback: a model no enabled capable source serves is ``model_not_found``.
+    """
+
+    capability_transport_denial = await _required_capability_http_transport_denial(request, api_key, payload=payload)
     if capability_transport_denial is not None:
         return capability_transport_denial
-    model = payload.model
     rate_limit_headers = await _rate_limit_headers_for_request(context, api_key)
-    source = await _select_embeddings_model_source(model, api_key)
+    source = await _select_endpoint_model_source(model, api_key, capability)
     if source is None:
-        # Embeddings have no subscription-backed fallback: only configured
-        # model sources can serve them.
         return _logged_error_json_response(
             request,
             status_code=404,
             content=openai_error(
                 "model_not_found",
-                f"The model '{model}' does not exist or no enabled model source supports embeddings for it",
+                f"The model '{model}' does not exist or no enabled model source supports {capability} for it",
                 error_type="invalid_request_error",
             ),
             headers=rate_limit_headers,
         )
     validate_model_access(api_key, model)
-    return await _source_embeddings_response(
+    return await _source_endpoint_response(
         request=request,
         model=model,
         payload=payload,
         source=source,
+        capability=capability,
+        forward=forward,
         api_key=api_key,
         rate_limit_headers=rate_limit_headers,
     )
@@ -4825,14 +4939,19 @@ async def _disabled_model_source_denial(
     return _logged_error_json_response(request, 503, error, headers=headers)
 
 
-async def _select_embeddings_model_source(model: str, api_key: ApiKeyData | None) -> ModelSource | None:
+async def _select_endpoint_model_source(
+    model: str,
+    api_key: ApiKeyData | None,
+    capability: SourceEndpointCapability,
+) -> ModelSource | None:
     assigned_source_ids = _allowed_source_ids_for_api_key(api_key)
     exact_allowed_models = _exact_source_allowed_models_for_api_key(api_key)
     if exact_allowed_models is not None and model not in exact_allowed_models:
         return None
     async with get_background_session() as session:
-        source = await ModelSourcesRepository(session).find_embeddings_source_for_model(
+        source = await ModelSourcesRepository(session).find_endpoint_source_for_model(
             model,
+            capability=capability,
             allowed_source_ids=assigned_source_ids,
         )
         detach_session_objects(session)
@@ -4884,12 +5003,14 @@ async def _parse_transcription_multipart(
         )
 
 
-async def _source_embeddings_response(
+async def _source_endpoint_response(
     *,
     request: Request,
     model: str,
-    payload: "V1EmbeddingsRequest",
+    payload: BaseModel,
     source: ModelSource,
+    capability: SourceEndpointCapability,
+    forward: Callable[[ModelSource, dict[str, JsonValue]], Awaitable[SourceJsonResult]],
     api_key: ApiKeyData | None,
     rate_limit_headers: Mapping[str, str],
 ) -> Response:
@@ -4898,10 +5019,12 @@ async def _source_embeddings_response(
         request_model=model,
         request_service_tier=None,
     )
+    # ``exclude_unset`` keeps field presence: explicit nulls reach the source,
+    # omitted fields stay absent.
     outbound = payload.model_dump(exclude_unset=True)
     outbound["model"] = model
     try:
-        result = await forward_source_embeddings(source, outbound)
+        result = await forward(source, outbound)
     except asyncio.CancelledError:
         release_exc: BaseException | None = None
         if reservation is not None:
@@ -4911,7 +5034,8 @@ async def _source_embeddings_response(
                 release_exc = exc
         if release_exc is not None:
             logger.warning(
-                "Failed to release source embeddings reservation after request cancellation source_id=%s model=%s",
+                "Failed to release source %s reservation after request cancellation source_id=%s model=%s",
+                capability,
                 source.id,
                 model,
                 exc_info=release_exc,
@@ -4936,7 +5060,7 @@ async def _source_embeddings_response(
         await _release_reservation(reservation)
         error = openai_error(
             "usage_unavailable",
-            "OpenAI-compatible model source embeddings response did not include token usage for a limited API key",
+            f"OpenAI-compatible model source {capability} response did not include token usage for a limited API key",
             error_type="server_error",
         )
         await _log_source_chat_completion(
@@ -4946,7 +5070,7 @@ async def _source_embeddings_response(
             model=model,
             status="error",
             error_code="usage_unavailable",
-            error_message="source embeddings response missing token usage",
+            error_message=f"source {capability} response missing token usage",
             upstream_status_code=result.upstream_status_code,
         )
         return _logged_error_json_response(request, 502, error, headers=rate_limit_headers)
@@ -6577,7 +6701,7 @@ async def _stream_responses(
             enforce_openai_sdk_contract=enforce_openai_sdk_contract,
         )
 
-    stream = build_response_stream()
+    probed_source = build_response_stream()
     startup_handoff_tasks: list[asyncio.Task[str]] = []
     capacity_wait_token = _bind_propagated_capacity_startup_wait(capacity_wait_event)
     capacity_ready_token = _bind_propagated_capacity_startup_ready(capacity_ready_event)
@@ -6593,7 +6717,7 @@ async def _stream_responses(
     try:
         try:
             stream, startup_error = await _probe_stream_startup_error(
-                stream,
+                probed_source,
                 convert_event_errors=bridge_active and enforce_openai_sdk_contract,
                 timeout_seconds=(
                     _HTTP_BRIDGE_STARTUP_ERROR_PROBE_SECONDS
@@ -6695,12 +6819,11 @@ async def _stream_responses(
             keepalive_frame=keepalive_frame,
             on_keepalive=lambda: _record_stream_keepalive("responses"),
         )
-    # Outermost so a client close after the initial heartbeat still closes
-    # the service stream, including when the startup probe already completed.
-    stream = _guard_responses_startup_handoff(
-        stream,
+    # Close the body wrappers before the source so any keepalive pull settles
+    # first. The probe can start the source before the normalizer ever runs.
+    startup_handoff = _guard_responses_startup_handoff(
         startup_task=startup_handoff_tasks[0] if startup_handoff_tasks else None,
-        streams_to_close=(service_stream,),
+        streams_to_close=(probed_source, service_stream, stream),
         reservation_cleanup=reservation_cleanup,
         responses_service_cleanup_ready_event=responses_service_cleanup_ready_event,
         responses_owner_forward_dispatched_event=responses_owner_forward_dispatched_event,
@@ -6709,6 +6832,7 @@ async def _stream_responses(
     return DeliveryTracedStreamingResponse(
         stream,
         surface="responses",
+        body_context=startup_handoff,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
@@ -8136,8 +8260,8 @@ def _record_stream_keepalive(surface: str) -> None:
         stream_keepalive_sent_total.labels(surface=surface).inc()
 
 
+@asynccontextmanager
 async def _guard_responses_startup_handoff(
-    stream: AsyncIterator[str],
     *,
     startup_task: asyncio.Task[str] | None,
     streams_to_close: tuple[AsyncIterator[str], ...],
@@ -8145,10 +8269,9 @@ async def _guard_responses_startup_handoff(
     responses_service_cleanup_ready_event: asyncio.Event,
     responses_owner_forward_dispatched_event: asyncio.Event,
     responses_owner_forward_rejected_event: asyncio.Event,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[None, None]:
     try:
-        async for line in stream:
-            yield line
+        yield
     finally:
         with anyio.CancelScope(shield=True):
             release_candidate = startup_task is None
@@ -8293,6 +8416,12 @@ async def _stream_response_error_events(
             # a marked terminal straight back into a terminated stream.
             failed_event = synthetic_transport_failure_event(failed_event)
         yield retry_hint + format_sse_event(failed_event)
+    finally:
+        # The native Responses path may stop consuming this wrapper after the
+        # terminal event. Close the inner lease-holding generator explicitly;
+        # async-generator ``aclose()`` does not cascade through a suspended
+        # ``async for`` by itself.
+        await _close_responses_stream_best_effort(stream, action="response error events")
 
 
 def _stream_startup_error_response(
@@ -8530,14 +8659,9 @@ def _redact_realtime_live_websocket_scope(websocket: WebSocket, *, path: str) ->
 async def _validate_internal_bridge_api_key(
     request: Request,
 ) -> tuple[ApiKeyData | None, JSONResponse | None]:
-    dashboard_settings = await get_settings_cache().get()
-    if not dashboard_settings.api_key_auth_enabled:
-        return None, None
     try:
-        api_key = await _validate_proxy_api_key_authorization_for_connection(
-            request.headers.get("authorization"),
-            request,
-        )
+        # The signed bridge envelope already authenticates the forwarding peer.
+        api_key = await validate_proxy_api_key_authorization(request.headers.get("authorization"))
     except ProxyAuthError as exc:
         return None, JSONResponse(
             status_code=exc.status_code,
@@ -9011,9 +9135,8 @@ async def _normalize_public_responses_stream(
     enforce_openai_sdk_contract: bool = True,
     forward_unparseable_data: bool = False,
     preserve_native_failure_lifecycle: bool = False,
-) -> AsyncIterator[str]:
-    stream = _normalize_reasoning_summary_stream(stream)
-    """Normalize the upstream SSE event stream for the public /v1 surface.
+) -> AsyncGenerator[str, None]:
+    """Normalize upstream SSE for public-contract and native Codex clients.
 
     Args:
         stream: the upstream SSE event blocks (post-error-conversion).
@@ -9022,194 +9145,222 @@ async def _normalize_public_responses_stream(
             outside response.* and error, backfill terminal output from streamed
             item events, and synthesize a leading response.created event
             when the upstream stream's first standard event is not
-            response.created. When False (used for /backend-api/codex/*,
-            which feeds the Codex CLI), all events including vendor events are
-            forwarded verbatim and no synthesis happens — the Codex CLI
-            relies on the upstream's native event shape.
+            response.created. OpenAI-shaped /backend-api/codex/responses
+            requests can also enable this contract. When False (native Codex
+            requests), retain vendor events and skip public-only synthesis
+            and terminal output backfill. Shared normalization can still
+            rewrite reasoning, error, and terminal response payloads.
     """
-    terminal_seen = False
-    done_seen = False
-    unparseable_forwarded = False
-    contract_violation_kind: str | None = None
-    next_sequence_number = 0
-    seen_text_delta_keys: set[tuple[str | None, int | None]] = set()
-    # Collect output items from streamed ``response.output_item.added`` /
-    # ``response.output_item.done`` events so the terminal
-    # ``response.completed`` / ``response.incomplete`` payload can be
-    # backfilled when the upstream Codex backend leaves ``response.output``
-    # empty. This mirrors the existing non-streaming behavior in
-    # ``_collect_responses_payload`` so OpenAI SDK consumers calling
-    # ``stream.get_final_response().output`` see the same items the
-    # non-streaming endpoint returns.
-    output_items: dict[int, dict[str, JsonValue]] = {}
-    # Track whether the first standard ``response.*`` event the public stream
-    # emits is ``response.created``. The OpenAI Responses SSE contract requires
-    # ``response.created`` to be the first event. The upstream Codex backend
-    # sometimes drops straight to a terminal event (e.g. ``response.failed``
-    # when upstream rejects the request mid-stream) without emitting
-    # ``response.created`` first, which makes the OpenAI SDK's
-    # ``_create_initial_response`` raise ``RuntimeError``. When that happens
-    # we synthesize a ``response.created`` snapshot from the terminal event's
-    # ``response`` envelope so the SDK parser can complete the stream.
-    created_emitted = False
-    # Anonymous pre-created events cannot be made SDK-safe until a response
-    # envelope arrives: the public OpenAI SDK requires response.created first.
-    # Buffer them temporarily. Once an envelope arrives, replay only lightweight
-    # visible content events (text/content-part deltas) after the created event;
-    # drop unowned output_item lifecycle events so cancelled-request orphans are
-    # not attached to the later response.
-    pre_created_buffer: list[dict[str, JsonValue]] = []
+    stream = _normalize_reasoning_summary_stream(stream)
 
-    def formatted_payloads_with_synthetic_deltas(
-        payload: dict[str, JsonValue], raw_block: str | None = None
-    ) -> list[str]:
-        synthetic_blocks = [
-            format_sse_event(synthetic_payload)
-            for synthetic_payload in _synthetic_text_delta_events(payload, seen_text_delta_keys)
-        ]
-        if raw_block is not None and not synthetic_blocks:
-            # Nothing rewrote the payload and nothing synthetic precedes it:
-            # pass the upstream block through instead of re-serializing.
-            return [raw_block]
-        return [*synthetic_blocks, format_sse_event(payload)]
+    try:
+        terminal_seen = False
+        done_seen = False
+        unparseable_forwarded = False
+        contract_violation_kind: str | None = None
+        next_sequence_number = 0
+        seen_text_delta_keys: set[tuple[str | None, int | None]] = set()
+        # Collect output items from streamed ``response.output_item.added`` /
+        # ``response.output_item.done`` events so the terminal
+        # ``response.completed`` / ``response.incomplete`` payload can be
+        # backfilled when the upstream Codex backend leaves ``response.output``
+        # empty. This mirrors the existing non-streaming behavior in
+        # ``_collect_responses_payload`` so OpenAI SDK consumers calling
+        # ``stream.get_final_response().output`` see the same items the
+        # non-streaming endpoint returns.
+        output_items: dict[int, dict[str, JsonValue]] = {}
+        # Track whether the first standard ``response.*`` event the public stream
+        # emits is ``response.created``. The OpenAI Responses SSE contract requires
+        # ``response.created`` to be the first event. The upstream Codex backend
+        # sometimes drops straight to a terminal event (e.g. ``response.failed``
+        # when upstream rejects the request mid-stream) without emitting
+        # ``response.created`` first, which makes the OpenAI SDK's
+        # ``_create_initial_response`` raise ``RuntimeError``. When that happens
+        # we synthesize a ``response.created`` snapshot from the terminal event's
+        # ``response`` envelope so the SDK parser can complete the stream.
+        created_emitted = False
+        # Anonymous pre-created events cannot be made SDK-safe until a response
+        # envelope arrives: the public OpenAI SDK requires response.created first.
+        # Buffer them temporarily. Once an envelope arrives, replay only lightweight
+        # visible content events (text/content-part deltas) after the created event;
+        # drop unowned output_item lifecycle events so cancelled-request orphans are
+        # not attached to the later response.
+        pre_created_buffer: list[dict[str, JsonValue]] = []
 
-    def buffered_pre_created_payloads_to_replay(response_id: str | None) -> list[str]:
-        try:
-            if _pre_created_buffer_has_indexed_lifecycle(pre_created_buffer):
-                return []
-            return _format_legacy_pre_created_payloads(
-                pre_created_buffer,
-                response_id=response_id,
-                seen_text_delta_keys=seen_text_delta_keys,
-            )
-        finally:
-            pre_created_buffer.clear()
+        def formatted_payloads_with_synthetic_deltas(
+            payload: dict[str, JsonValue], raw_block: str | None = None
+        ) -> list[str]:
+            synthetic_blocks = [
+                format_sse_event(synthetic_payload)
+                for synthetic_payload in _synthetic_text_delta_events(payload, seen_text_delta_keys)
+            ]
+            if raw_block is not None and not synthetic_blocks:
+                # Nothing rewrote the payload and nothing synthetic precedes it:
+                # pass the upstream block through instead of re-serializing.
+                return [raw_block]
+            return [*synthetic_blocks, format_sse_event(payload)]
 
-    def normalize_public_failure_sequence(
-        payload: dict[str, JsonValue],
-        *,
-        reserve_created_sequence: bool,
-    ) -> tuple[dict[str, JsonValue], int | None]:
-        nonlocal next_sequence_number
-        sequence_number = payload.get("sequence_number")
-        if isinstance(sequence_number, int) and not isinstance(sequence_number, bool):
-            next_sequence_number = max(next_sequence_number, sequence_number + 1)
-            if enforce_openai_sdk_contract and reserve_created_sequence and payload.get("type") == "response.failed":
-                return payload, sequence_number - 1
-            return payload, None
-        if enforce_openai_sdk_contract and payload.get("type") == "response.failed":
-            created_sequence_number: int | None = None
-            if reserve_created_sequence:
-                created_sequence_number = next_sequence_number
-                next_sequence_number += 1
-            normalized_payload = dict(payload)
-            normalized_payload["sequence_number"] = next_sequence_number
-            next_sequence_number += 1
-            return normalized_payload, created_sequence_number
-        return payload, None
-
-    async for event_block in stream:
-        if event_block.strip() == "data: [DONE]":
-            done_seen = True
-            if terminal_seen:
-                yield event_block
-            continue
-        if _looks_like_sse_comment_block(event_block):
-            yield event_block
-            continue
-        payload = _parse_sse_payload(event_block)
-        if payload is None:
-            is_unparseable_data = _looks_like_sse_data_block(event_block)
-            if is_unparseable_data:
-                contract_violation_kind = contract_violation_kind or "invalid_json"
-            if forward_unparseable_data:
-                # Source-routed streams forward blocks the proxy cannot parse
-                # byte-identically instead of eating upstream data: the pre-wrap
-                # contract was raw passthrough, and merged model-source routing
-                # tests assert source bytes reach the client.
-                if is_unparseable_data:
-                    # Only unparseable *data* suppresses terminal synthesis;
-                    # valid non-data control blocks (e.g. ``retry:``) keep the
-                    # truncated-stream failure contract intact.
-                    unparseable_forwarded = True
-                yield event_block
-            continue
-        parsed_payload = payload
-        if payload.get(SYNTHETIC_TRANSPORT_FAILURE_MARKER) is True:
-            payload = dict(payload)
-            payload.pop(SYNTHETIC_TRANSPORT_FAILURE_MARKER, None)
-            if preserve_native_failure_lifecycle:
-                raise ProxyResponseError(
-                    502,
-                    openai_error("stream_incomplete", "Native upstream transport ended before a terminal event"),
-                    failure_phase="upstream",
+        def buffered_pre_created_payloads_to_replay(response_id: str | None) -> list[str]:
+            try:
+                if _pre_created_buffer_has_indexed_lifecycle(pre_created_buffer):
+                    return []
+                return _format_legacy_pre_created_payloads(
+                    pre_created_buffer,
+                    response_id=response_id,
+                    seen_text_delta_keys=seen_text_delta_keys,
                 )
-        raw_event_type = payload.get("type")
-        if (
-            enforce_openai_sdk_contract
-            and isinstance(raw_event_type, str)
-            and raw_event_type
-            in (
-                "response.completed",
-                "response.incomplete",
-            )
-        ):
-            response_obj = payload.get("response")
-            if is_json_mapping(response_obj):
-                existing_output = response_obj.get("output")
-                needs_backfill = not (isinstance(existing_output, list) and existing_output)
-                if needs_backfill and output_items:
-                    merged_response = _merge_collected_output_items(response_obj, output_items)
-                    payload = dict(payload)
-                    payload["response"] = merged_response
-        normalized_payload, violation_kind = _normalize_public_stream_payload(
-            payload,
-            enforce_openai_sdk_contract=enforce_openai_sdk_contract,
-        )
-        if violation_kind is not None:
-            contract_violation_kind = contract_violation_kind or violation_kind
-        if normalized_payload is None:
-            continue
-        event_type = classify_event_type(normalized_payload)
-        synthetic_created = None
-        if (
-            enforce_openai_sdk_contract
-            and not created_emitted
-            and isinstance(event_type, str)
-            and event_type != "response.created"
-        ):
-            synthetic_created = _synthetic_response_created_envelope(normalized_payload)
-        normalized_payload, synthetic_created_sequence = normalize_public_failure_sequence(
-            normalized_payload,
-            reserve_created_sequence=synthetic_created is not None,
-        )
-        if synthetic_created is not None and synthetic_created_sequence is not None:
-            synthetic_created["sequence_number"] = synthetic_created_sequence
-        if not enforce_openai_sdk_contract and event_type in {"error", "response.failed"}:
-            terminal_seen = True
-            if normalized_payload is parsed_payload:
-                yield event_block
-            else:
-                yield format_sse_event(normalized_payload)
-            continue
+            finally:
+                pre_created_buffer.clear()
 
-        if enforce_openai_sdk_contract and not created_emitted and isinstance(event_type, str):
-            if event_type == "response.created":
-                created_emitted = True
-                yield format_sse_event(normalized_payload)
-                response_id = _response_id_from_event_payload(normalized_payload)
-                for formatted_payload in buffered_pre_created_payloads_to_replay(response_id):
-                    yield formatted_payload
+        def normalize_public_failure_sequence(
+            payload: dict[str, JsonValue],
+            *,
+            reserve_created_sequence: bool,
+        ) -> tuple[dict[str, JsonValue], int | None]:
+            nonlocal next_sequence_number
+            sequence_number = payload.get("sequence_number")
+            if isinstance(sequence_number, int) and not isinstance(sequence_number, bool):
+                next_sequence_number = max(next_sequence_number, sequence_number + 1)
+                if (
+                    enforce_openai_sdk_contract
+                    and reserve_created_sequence
+                    and payload.get("type") == "response.failed"
+                ):
+                    return payload, sequence_number - 1
+                return payload, None
+            if enforce_openai_sdk_contract and payload.get("type") == "response.failed":
+                created_sequence_number: int | None = None
+                if reserve_created_sequence:
+                    created_sequence_number = next_sequence_number
+                    next_sequence_number += 1
+                normalized_payload = dict(payload)
+                normalized_payload["sequence_number"] = next_sequence_number
+                next_sequence_number += 1
+                return normalized_payload, created_sequence_number
+            return payload, None
+
+        async for event_block in stream:
+            if event_block.strip() == "data: [DONE]":
+                done_seen = True
+                if terminal_seen:
+                    yield event_block
+                continue
+            if _looks_like_sse_comment_block(event_block):
+                yield event_block
+                continue
+            payload = _parse_sse_payload(event_block)
+            if payload is None:
+                is_unparseable_data = _looks_like_sse_data_block(event_block)
+                if is_unparseable_data:
+                    contract_violation_kind = contract_violation_kind or "invalid_json"
+                if forward_unparseable_data:
+                    # Source-routed streams forward blocks the proxy cannot parse
+                    # byte-identically instead of eating upstream data: the pre-wrap
+                    # contract was raw passthrough, and merged model-source routing
+                    # tests assert source bytes reach the client.
+                    if is_unparseable_data:
+                        # Only unparseable *data* suppresses terminal synthesis;
+                        # valid non-data control blocks (e.g. ``retry:``) keep the
+                        # truncated-stream failure contract intact.
+                        unparseable_forwarded = True
+                    yield event_block
+                continue
+            parsed_payload = payload
+            if payload.get(SYNTHETIC_TRANSPORT_FAILURE_MARKER) is True:
+                payload = dict(payload)
+                payload.pop(SYNTHETIC_TRANSPORT_FAILURE_MARKER, None)
+                if preserve_native_failure_lifecycle:
+                    await _close_responses_stream_best_effort(stream, action="native transport failure")
+                    raise ProxyResponseError(
+                        502,
+                        openai_error("stream_incomplete", "Native upstream transport ended before a terminal event"),
+                        failure_phase="upstream",
+                    )
+            raw_event_type = payload.get("type")
+            if (
+                enforce_openai_sdk_contract
+                and isinstance(raw_event_type, str)
+                and raw_event_type
+                in (
+                    "response.completed",
+                    "response.incomplete",
+                )
+            ):
+                response_obj = payload.get("response")
+                if is_json_mapping(response_obj):
+                    existing_output = response_obj.get("output")
+                    needs_backfill = not (isinstance(existing_output, list) and existing_output)
+                    if needs_backfill and output_items:
+                        merged_response = _merge_collected_output_items(response_obj, output_items)
+                        payload = dict(payload)
+                        payload["response"] = merged_response
+            normalized_payload, violation_kind = _normalize_public_stream_payload(
+                payload,
+                enforce_openai_sdk_contract=enforce_openai_sdk_contract,
+            )
+            if violation_kind is not None:
+                contract_violation_kind = contract_violation_kind or violation_kind
+            if normalized_payload is None:
+                continue
+            event_type = classify_event_type(normalized_payload)
+            synthetic_created = None
+            if (
+                enforce_openai_sdk_contract
+                and not created_emitted
+                and isinstance(event_type, str)
+                and event_type != "response.created"
+            ):
+                synthetic_created = _synthetic_response_created_envelope(normalized_payload)
+            normalized_payload, synthetic_created_sequence = normalize_public_failure_sequence(
+                normalized_payload,
+                reserve_created_sequence=synthetic_created is not None,
+            )
+            if synthetic_created is not None and synthetic_created_sequence is not None:
+                synthetic_created["sequence_number"] = synthetic_created_sequence
+            if not enforce_openai_sdk_contract and event_type in {"error", "response.failed"}:
+                terminal_seen = True
+                if normalized_payload is parsed_payload:
+                    yield event_block
+                else:
+                    yield format_sse_event(normalized_payload)
                 continue
 
-            if synthetic_created is not None:
-                yield format_sse_event(synthetic_created)
-                created_emitted = True
-                response_id = _response_id_from_event_payload(synthetic_created)
-                for formatted_payload in buffered_pre_created_payloads_to_replay(response_id):
-                    yield formatted_payload
-            elif _should_buffer_public_pre_created_event(event_type):
-                if len(pre_created_buffer) >= _PUBLIC_RESPONSES_PRE_CREATED_BUFFER_LIMIT:
+            if enforce_openai_sdk_contract and not created_emitted and isinstance(event_type, str):
+                if event_type == "response.created":
+                    created_emitted = True
+                    yield format_sse_event(normalized_payload)
+                    response_id = _response_id_from_event_payload(normalized_payload)
+                    for formatted_payload in buffered_pre_created_payloads_to_replay(response_id):
+                        yield formatted_payload
+                    continue
+
+                if synthetic_created is not None:
+                    yield format_sse_event(synthetic_created)
+                    created_emitted = True
+                    response_id = _response_id_from_event_payload(synthetic_created)
+                    for formatted_payload in buffered_pre_created_payloads_to_replay(response_id):
+                        yield formatted_payload
+                elif _should_buffer_public_pre_created_event(event_type):
+                    if len(pre_created_buffer) >= _PUBLIC_RESPONSES_PRE_CREATED_BUFFER_LIMIT:
+                        error_kind = contract_violation_kind or "upstream_stream_truncated"
+                        for formatted_payload in _public_response_failed_event_blocks(
+                            error_kind,
+                            include_created=True,
+                            sequence_number=next_sequence_number,
+                        ):
+                            yield formatted_payload
+                        return
+                    pre_created_buffer.append(normalized_payload)
+                    continue
+                elif event_type in _PUBLIC_RESPONSE_STREAM_TERMINAL_TYPES:
+                    if event_type == "error":
+                        for formatted_payload in _public_response_failed_event_blocks_from_error(
+                            normalized_payload,
+                            include_created=True,
+                            sequence_number=next_sequence_number,
+                        ):
+                            yield formatted_payload
+                        return
                     error_kind = contract_violation_kind or "upstream_stream_truncated"
                     for formatted_payload in _public_response_failed_event_blocks(
                         error_kind,
@@ -9218,83 +9369,69 @@ async def _normalize_public_responses_stream(
                     ):
                         yield formatted_payload
                     return
-                pre_created_buffer.append(normalized_payload)
-                continue
-            elif event_type in _PUBLIC_RESPONSE_STREAM_TERMINAL_TYPES:
-                if event_type == "error":
-                    for formatted_payload in _public_response_failed_event_blocks_from_error(
-                        normalized_payload,
-                        include_created=True,
-                        sequence_number=next_sequence_number,
-                    ):
-                        yield formatted_payload
-                    return
-                error_kind = contract_violation_kind or "upstream_stream_truncated"
-                for formatted_payload in _public_response_failed_event_blocks(
-                    error_kind,
-                    include_created=True,
+
+            if enforce_openai_sdk_contract and event_type == "error":
+                for formatted_payload in _public_response_failed_event_blocks_from_error(
+                    normalized_payload,
+                    include_created=not created_emitted,
                     sequence_number=next_sequence_number,
                 ):
                     yield formatted_payload
                 return
 
-        if enforce_openai_sdk_contract and event_type == "error":
-            for formatted_payload in _public_response_failed_event_blocks_from_error(
-                normalized_payload,
-                include_created=not created_emitted,
-                sequence_number=next_sequence_number,
-            ):
+            _collect_output_item_event(normalized_payload, output_items)
+            if event_type == "response.output_text.delta":
+                seen_text_delta_keys.add(_text_delta_stream_key(normalized_payload))
+            # Both the backfill branch and _normalize_public_stream_payload copy
+            # the dict when they change anything, so identity with the parsed
+            # payload proves the event is unmutated. Pass-through additionally
+            # requires the block to already carry the canonical `event: <type>`
+            # framing that format_sse_event would add: bridge rewrite paths can
+            # enqueue data-only blocks, and named-event (EventSource) clients
+            # would otherwise lose the event name re-serialization used to add.
+            unmutated_block = (
+                event_block
+                if normalized_payload is parsed_payload and _has_canonical_event_framing(event_block, event_type)
+                else None
+            )
+            for formatted_payload in formatted_payloads_with_synthetic_deltas(normalized_payload, unmutated_block):
                 yield formatted_payload
+            if isinstance(event_type, str) and event_type in _PUBLIC_RESPONSE_STREAM_TERMINAL_TYPES:
+                terminal_seen = True
+        if terminal_seen:
+            if not done_seen and not enforce_openai_sdk_contract:
+                yield "data: [DONE]\n\n"
             return
-
-        _collect_output_item_event(normalized_payload, output_items)
-        if event_type == "response.output_text.delta":
-            seen_text_delta_keys.add(_text_delta_stream_key(normalized_payload))
-        # Both the backfill branch and _normalize_public_stream_payload copy
-        # the dict when they change anything, so identity with the parsed
-        # payload proves the event is unmutated. Pass-through additionally
-        # requires the block to already carry the canonical `event: <type>`
-        # framing that format_sse_event would add: bridge rewrite paths can
-        # enqueue data-only blocks, and named-event (EventSource) clients
-        # would otherwise lose the event name re-serialization used to add.
-        unmutated_block = (
-            event_block
-            if normalized_payload is parsed_payload and _has_canonical_event_framing(event_block, event_type)
-            else None
+        if unparseable_forwarded:
+            # Raw source blocks already reached the client. Synthesizing a
+            # terminal here would mislabel a stream the proxy could not
+            # interpret (for example a successful source stream whose terminal
+            # event was not valid JSON) as a failure.
+            return
+        if preserve_native_failure_lifecycle:
+            # First-party Codex owns transport-failure interpretation. Preserve a
+            # missing terminal by aborting the body instead of manufacturing one
+            # on the LB boundary or completing a successful empty HTTP stream.
+            raise ProxyResponseError(
+                502,
+                openai_error("stream_incomplete", "Native upstream stream ended before a terminal event"),
+                failure_phase="upstream",
+            )
+        error_kind = contract_violation_kind or (
+            "upstream_stream_truncated" if enforce_openai_sdk_contract else "stream_incomplete"
         )
-        for formatted_payload in formatted_payloads_with_synthetic_deltas(normalized_payload, unmutated_block):
+        include_created = enforce_openai_sdk_contract and not created_emitted
+        for formatted_payload in _public_response_failed_event_blocks(
+            error_kind,
+            include_created=include_created,
+            sequence_number=next_sequence_number if enforce_openai_sdk_contract else None,
+        ):
             yield formatted_payload
-        if isinstance(event_type, str) and event_type in _PUBLIC_RESPONSE_STREAM_TERMINAL_TYPES:
-            terminal_seen = True
-    if terminal_seen:
-        if not done_seen and not enforce_openai_sdk_contract:
-            yield "data: [DONE]\n\n"
-        return
-    if unparseable_forwarded:
-        # Raw source blocks already reached the client. Synthesizing a
-        # terminal here would mislabel a stream the proxy could not
-        # interpret (for example a successful source stream whose terminal
-        # event was not valid JSON) as a failure.
-        return
-    if preserve_native_failure_lifecycle:
-        # First-party Codex owns transport-failure interpretation. Preserve a
-        # missing terminal by aborting the body instead of manufacturing one
-        # on the LB boundary or completing a successful empty HTTP stream.
-        raise ProxyResponseError(
-            502,
-            openai_error("stream_incomplete", "Native upstream stream ended before a terminal event"),
-            failure_phase="upstream",
-        )
-    error_kind = contract_violation_kind or (
-        "upstream_stream_truncated" if enforce_openai_sdk_contract else "stream_incomplete"
-    )
-    include_created = enforce_openai_sdk_contract and not created_emitted
-    for formatted_payload in _public_response_failed_event_blocks(
-        error_kind,
-        include_created=include_created,
-        sequence_number=next_sequence_number if enforce_openai_sdk_contract else None,
-    ):
-        yield formatted_payload
+    finally:
+        # Close the reasoning-summary wrapper on every exit (normal end, early
+        # return, exception, cancellation) so its own finally reaches the retry
+        # generator and releases the account lease.
+        await _close_responses_stream_best_effort(stream, action="public responses normalizer")
 
 
 def _should_buffer_public_pre_created_event(event_type: str) -> bool:
@@ -9940,68 +10077,74 @@ async def _normalize_reasoning_summary_stream(stream: AsyncIterator[str]) -> Asy
         normalized["delta"] = cleaned
         return [format_sse_event(normalized)]
 
-    async for event_block in stream:
-        payload = _parse_sse_payload(event_block)
-        if payload is None:
-            yield event_block
-            continue
-        # Error frames can omit the discriminator and carry only ``error``;
-        # classify those as terminal so a pending reasoning candidate flushes
-        # before the frame is forwarded.
-        event_type = classify_event_type(payload)
-        event_key = _reasoning_summary_delta_key(payload)
-        if (
-            pending
-            and not _is_reasoning_summary_interleavable_event(event_type)
-            and not (
-                event_type in _REASONING_SUMMARY_DELTA_TYPES | _REASONING_SUMMARY_DONE_TYPES and event_key in pending
-            )
-        ):
-            for pending_key in tuple(pending):
-                for buffered in flush(pending_key):
-                    yield buffered
-        if event_type in _REASONING_SUMMARY_DELTA_TYPES:
-            delta = payload.get("delta")
-            if not isinstance(delta, str):
+    try:
+        async for event_block in stream:
+            payload = _parse_sse_payload(event_block)
+            if payload is None:
                 yield event_block
                 continue
-            key = event_key
-            if key in pending:
-                pending[key].append((payload, event_block))
-                buffered_text = "".join(cast(str, item.get("delta")) for item, _ in pending[key])
-                if _strip_blank_html_comment_lines(buffered_text) != buffered_text:
+            # Error frames can omit the discriminator and carry only ``error``;
+            # classify those as terminal so a pending reasoning candidate flushes
+            # before the frame is forwarded.
+            event_type = classify_event_type(payload)
+            event_key = _reasoning_summary_delta_key(payload)
+            if (
+                pending
+                and not _is_reasoning_summary_interleavable_event(event_type)
+                and not (
+                    event_type in _REASONING_SUMMARY_DELTA_TYPES | _REASONING_SUMMARY_DONE_TYPES
+                    and event_key in pending
+                )
+            ):
+                for pending_key in tuple(pending):
+                    for buffered in flush(pending_key):
+                        yield buffered
+            if event_type in _REASONING_SUMMARY_DELTA_TYPES:
+                delta = payload.get("delta")
+                if not isinstance(delta, str):
+                    yield event_block
+                    continue
+                key = event_key
+                if key in pending:
+                    pending[key].append((payload, event_block))
+                    buffered_text = "".join(cast(str, item.get("delta")) for item, _ in pending[key])
+                    if _strip_blank_html_comment_lines(buffered_text) != buffered_text:
+                        for buffered in flush(key):
+                            yield buffered
+                        continue
+                    if _could_be_blank_html_comment_line(buffered_text):
+                        continue
                     for buffered in flush(key):
                         yield buffered
                     continue
-                if _could_be_blank_html_comment_line(buffered_text):
+                cleaned_delta = _strip_blank_html_comment_lines(delta)
+                if cleaned_delta != delta:
+                    normalized_payload = dict(payload)
+                    normalized_payload["delta"] = cleaned_delta
+                    yield format_sse_event(normalized_payload)
                     continue
+                if _could_be_blank_html_comment_line(delta):
+                    pending[key] = [(payload, event_block)]
+                    continue
+                yield event_block
+                continue
+            if event_type in _REASONING_SUMMARY_DONE_TYPES:
+                key = event_key
                 for buffered in flush(key):
                     yield buffered
-                continue
-            cleaned_delta = _strip_blank_html_comment_lines(delta)
-            if cleaned_delta != delta:
-                normalized_payload = dict(payload)
-                normalized_payload["delta"] = cleaned_delta
-                yield format_sse_event(normalized_payload)
-                continue
-            if _could_be_blank_html_comment_line(delta):
-                pending[key] = [(payload, event_block)]
-                continue
+            elif event_type in _PUBLIC_RESPONSE_STREAM_TERMINAL_TYPES:
+                for key in tuple(pending):
+                    for buffered in flush(key):
+                        yield buffered
             yield event_block
-            continue
-        if event_type in _REASONING_SUMMARY_DONE_TYPES:
-            key = event_key
+
+        for key in tuple(pending):
             for buffered in flush(key):
                 yield buffered
-        elif event_type in _PUBLIC_RESPONSE_STREAM_TERMINAL_TYPES:
-            for key in tuple(pending):
-                for buffered in flush(key):
-                    yield buffered
-        yield event_block
-
-    for key in tuple(pending):
-        for buffered in flush(key):
-            yield buffered
+    finally:
+        # Close the normalizer below this wrapper so a downstream early return
+        # reaches the retry generator and releases its account leases.
+        await _close_responses_stream_best_effort(stream, action="reasoning summary")
 
 
 def _is_public_passthrough_output_item_type(item_type: str) -> bool:

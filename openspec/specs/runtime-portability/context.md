@@ -51,3 +51,24 @@ docker run --rm \
   codex-lb codex-sessions retag --from openai --to codex-lb \
     --codex-home /codex-home --yes
 ```
+
+## Whole-home retag planning
+
+See [the operator guide](../../../docs/session-retag.md) for `--progress-json`,
+metadata bounds and recovery behavior. Whole-home retag caches one metadata plan
+and grouped database counts, then verifies only matched targets. JSONL discovery
+is capped at 64 KiB and covers consecutive leading canonical or legacy provider records, including multiple
+headers in a forked session. It does not search transcript content. For example, a dry run against a 2 MiB transcript
+reads the same bounded prefix as one against a 100 KiB transcript.
+
+Clients must remain stopped during writes. Hard-link backups are preserved by
+replacing the working file, but an external in-place writer can still change the
+backup inode. Failure reports retained backups without promising automatic
+rollback across files and databases. Targeted repair remains a separate command
+proposal in PR #2323.
+
+A supervisor must keep draining the stderr progress pipe or close the read end.
+An open pipe with no reader draining it can block when its buffer fills.
+If a progress write fails, retag disables subsequent progress and finishes the
+confirmed operation. The CLI keeps the standard streams and reports any later
+failure on stdout. A successful run still prints its verified summary.

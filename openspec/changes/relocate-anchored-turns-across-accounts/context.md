@@ -177,6 +177,31 @@ relocating would be a straightforward double-spend with no recovery value. The
 ambiguity window exists for the same reason in the time dimension: a dispatch old
 enough to be mid-execution is likelier to write its first event than to be lost.
 
+## Bounds used by the relocation decision
+
+An ambiguous dispatch is eligible for recovery from age zero through 90 seconds,
+inclusive. An unknown age or a later observation yields
+`outside_ambiguity_window`. The 90-second cutoff is a policy choice limiting
+the time during which another generation can be started for an eventless turn.
+The counts above describe failed turns and do not measure time to first event.
+A spooled event or an upstream response ID rules out recovery even inside the
+window.
+
+The 128-turn and 8 MiB limits match the defaults of
+`DurableBridgeCoordinator.get_replayable_transcript` and
+`DurableBridgeRepository.get_replayable_transcript`. Rebuilding applies the
+byte budget across the entire stored chain. The additional 32,768-item ceiling
+bounds per-item parsing and comparison work when many small items fit inside
+those 8 MiB. The walk charges items before overlap removal, including the
+client's current input. As a sizing example, restating two items per turn for
+128 turns contributes 16,512 stored input items before counting outputs and the
+current request. Reaching any limit exactly is permitted. Exceeding one leaves
+the turn on its owner.
+
+The boundary cases in `tests/unit/test_replay_relocation.py` exercise the
+public decision function with its shipped limits, including a chain whose
+individual turns fit the byte budget but whose total exceeds it.
+
 ## Relationship to #2336
 
 `drop-bridge-recovery-modes` deleted a four-valued operator selector whose three

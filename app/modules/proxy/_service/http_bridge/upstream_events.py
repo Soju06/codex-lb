@@ -139,7 +139,6 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _websocket_event_error_message,
     _websocket_event_error_param,
     _websocket_event_error_type,
-    _websocket_event_incomplete_reason,
     _websocket_event_upstream_error,
     _websocket_owner_pinned_quota_error_code,
     _websocket_precreated_auth_error_code,
@@ -4300,18 +4299,29 @@ class _HTTPBridgeUpstreamEventsMixin:
 
         if settlement_event_type in {"response.failed", "response.incomplete", "error"}:
             error_code = None
+            circuit_error_code = None
             if settlement_event_type == "error":
                 error = settlement_event.error if settlement_event else None
                 error_code = _normalize_error_code(error.code if error else None, error.type if error else None)
-            elif settlement_event and settlement_event.response:
-                error = settlement_event.response.error
-                error_code = _normalize_error_code(error.code if error else None, error.type if error else None)
+                circuit_error_code = error_code
+            else:
+                error = settlement_event.response.error if settlement_event and settlement_event.response else None
+                if settlement_event and settlement_event.response:
+                    error_code = _normalize_error_code(error.code if error else None, error.type if error else None)
+                    circuit_error_code = error_code
+                raw_response = settlement_payload.get("response") if isinstance(settlement_payload, dict) else None
+                raw_error = raw_response.get("error") if isinstance(raw_response, dict) else None
+                has_explicit_error = error is not None or raw_error is not None
+                raw_incomplete_details = (
+                    raw_response.get("incomplete_details") if isinstance(raw_response, dict) else None
+                )
+                raw_reason = raw_incomplete_details.get("reason") if isinstance(raw_incomplete_details, dict) else None
                 if (
-                    error is None
-                    and _websocket_event_incomplete_reason(settlement_event_type, settlement_payload)
-                    == "stream_incomplete"
+                    settlement_event_type == "response.incomplete"
+                    and not has_explicit_error
+                    and raw_reason == "stream_incomplete"
                 ):
-                    error_code = "stream_incomplete"
+                    circuit_error_code = "stream_incomplete"
             _log_http_bridge_event(
                 "terminal_error",
                 session.key,
@@ -4323,7 +4333,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 model_class=_extract_model_class(session.request_model) if session.request_model else None,
             )
             if (
-                error_code is not None
+                circuit_error_code is not None
                 and terminal_request_state is not None
                 and terminal_request_state.response_event_count == 0
                 # Internal warmup probes carry no anchor and prove nothing
@@ -4354,11 +4364,13 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # this request in place have all declined by here.
                 terminal_strike_failures = await self._record_http_bridge_retry_circuit_failure(
                     session,
-                    detail=error_code,
+                    detail=circuit_error_code,
                     attempt=terminal_request_state.response_create_attempt,
                     terminal_pre_response_frame=True,
                 )
-                terminal_poison_detail = await self._http_bridge_effective_anchor_poison_detail(session, error_code)
+                terminal_poison_detail = await self._http_bridge_effective_anchor_poison_detail(
+                    session, circuit_error_code
+                )
 
         matched_event_queue = (
             completed_event_queue

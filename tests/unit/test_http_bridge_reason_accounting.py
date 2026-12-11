@@ -178,3 +178,153 @@ async def test_incomplete_reason_keeps_existing_attempt_exclusions(
     assert terminal is not None and terminal["type"] == "response.incomplete"
     assert queue.get_nowait() is None
     assert not session.pending_requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "expect_strike"),
+    [
+        ("invalid_error_schema_with_stream_reason", False),
+        ("invalid_response_status_with_stream_reason", True),
+        ("invalid_response_status_with_raw_error", False),
+        ("padded_stream_reason", False),
+    ],
+)
+async def test_incomplete_reason_raw_payload_guards_and_log_detail(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+    expect_strike: bool,
+) -> None:
+    import logging
+
+    service, session, request = _make_terminal_error_bridge_fixture(
+        request_id=f"raw-{case}",
+        key_value=f"raw-{case}",
+        response_event_count=0,
+    )
+    request.awaiting_response_created = True
+    service._durable_bridge = SimpleNamespace(**_stateful_retry_circuit_persistence())
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+
+    response: dict[str, Any] = {
+        "id": "resp-raw-guard",
+        "object": "response",
+        "status": 42 if case.startswith("invalid_response_status") else "incomplete",
+        "incomplete_details": {
+            "reason": " stream_incomplete " if case == "padded_stream_reason" else "stream_incomplete"
+        },
+    }
+    if case in {"invalid_error_schema_with_stream_reason", "invalid_response_status_with_raw_error"}:
+        response["error"] = {"code": "permission_denied", "param": 42, "message": "Denied"}
+
+    payload = {"type": "response.incomplete", "response": response}
+    with caplog.at_level(logging.WARNING, logger="app.modules.proxy.service"):
+        await service._process_http_bridge_upstream_text(session, json.dumps(payload))
+
+    circuit = cast(Any, service)._http_bridge_retry_circuits.get(session.key)
+    count = circuit.consecutive_failures if circuit is not None else 0
+    assert count == (1 if expect_strike else 0)
+    assert service._durable_bridge.persist_retry_circuit.await_count == (1 if expect_strike else 0)
+    if case == "padded_stream_reason":
+        assert "event=terminal_error" in caplog.text
+        assert "detail=upstream_error" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_parsed_reason_only_terminal_keeps_upstream_error_log_detail(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    service, session, request = _make_terminal_error_bridge_fixture(
+        request_id="log-detail",
+        key_value="log-detail",
+        response_event_count=0,
+    )
+    request.awaiting_response_created = True
+    service._durable_bridge = SimpleNamespace(**_stateful_retry_circuit_persistence())
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+    payload = {
+        "type": "response.incomplete",
+        "response": {
+            "id": "resp-log-detail",
+            "object": "response",
+            "status": "incomplete",
+            "incomplete_details": {"reason": "stream_incomplete"},
+        },
+    }
+    with caplog.at_level(logging.WARNING, logger="app.modules.proxy.service"):
+        await service._process_http_bridge_upstream_text(session, json.dumps(payload))
+    assert "event=terminal_error" in caplog.text
+    assert "detail=upstream_error" in caplog.text
+    assert "detail=stream_incomplete" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_two_reason_only_incomplete_terminals_open_circuit_quarantine_and_abandon_anchor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.proxy._service.http_bridge import quarantine as http_bridge_quarantine_module
+    from app.modules.proxy._service.support import _HTTPBridgeResponseCreateAttempt
+
+    service, session, first = _make_terminal_error_bridge_fixture(
+        request_id="req-reason-open-1",
+        key_value="sid-reason-open",
+        response_event_count=0,
+    )
+    first.awaiting_response_created = True
+    session.durable_session_id = "durable-reason-poison"
+    session.durable_owner_epoch = 3
+    durable = _stateful_retry_circuit_persistence()
+    durable["rebind_session_account"] = AsyncMock(return_value=True)
+    durable["mark_retry_circuit_poison_cleared"] = AsyncMock(return_value=True)
+    service._durable_bridge = SimpleNamespace(**durable)
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+
+    frame = json.dumps(
+        {
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp-reason-open",
+                "object": "response",
+                "status": "incomplete",
+                "incomplete_details": {"reason": "stream_incomplete"},
+            },
+        }
+    )
+    await service._process_http_bridge_upstream_text(session, frame)
+    assert http_bridge_quarantine_module._http_bridge_session_key_quarantined(service, session.key) is False
+    durable["rebind_session_account"].assert_not_awaited()
+
+    second = proxy_service._WebSocketRequestState(
+        request_id="req-reason-open-2",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=2.0,
+        previous_response_id="resp_dead_anchor",
+        event_queue=asyncio.Queue(),
+        transport="http",
+    )
+    second.awaiting_response_created = True
+    second.response_create_attempt = _HTTPBridgeResponseCreateAttempt(ordinal=2)
+    session.pending_requests.append(second)
+    session.queued_request_count = 1
+    await service._process_http_bridge_upstream_text(session, frame)
+
+    assert http_bridge_quarantine_module._http_bridge_session_key_quarantined(service, session.key) is True
+    entry = http_bridge_quarantine_module._http_bridge_quarantine_registry(service)[session.key]
+    assert entry.reason == "retry_circuit_poisoned_anchor"
+    durable["rebind_session_account"].assert_awaited_once_with(
+        session_id="durable-reason-poison",
+        api_key_id=None,
+        instance_id=proxy_service.get_settings().http_responses_session_bridge_instance_id,
+        owner_epoch=3,
+        account_id="acc-1",
+        clear_continuity=True,
+        expected_latest_response_id="resp_poisoned_anchor",
+        expected_latest_turn_state=None,
+    )

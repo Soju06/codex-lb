@@ -500,9 +500,24 @@ def _clear_http_bridge_quarantine(
                 return False
         if entry.quarantined_until <= now:
             if local_cutoff is None:
-                if captured_generation is None or entry.generation != captured_generation:
+                if (
+                    captured_generation is None
+                    or entry.generation != captured_generation
+                    or entry.local_failure_generation > entry.generation
+                ):
                     return False
             elif entry.generation > local_cutoff:
+                return False
+            elif entry.local_failure_generation > local_cutoff:
+                if entry.consecutive_eventless_timeouts > 0:
+                    registry[key] = _HTTPBridgeQuarantineEntry(
+                        generation=entry.local_failure_generation,
+                        owner_ref=entry.owner_ref,
+                        local_failure_generation=entry.local_failure_generation,
+                        consecutive_eventless_timeouts=entry.consecutive_eventless_timeouts,
+                        last_touched_monotonic=entry.last_touched_monotonic,
+                    )
+                    return True
                 return False
             registry.pop(key, None)
             return True

@@ -56,7 +56,11 @@ async def test_failure_before_completion_pending_lock_survives(
             await self.lock.acquire()
             if not injected:
                 injected = True
-                deadline = arm(service, self.session, evidence)
+                try:
+                    deadline = arm(service, self.session, evidence)
+                except BaseException:
+                    self.lock.release()
+                    raise
 
         async def __aexit__(self, *args):
             self.lock.release()
@@ -207,7 +211,9 @@ async def test_first_touch_durable_poison_uses_planning_probe_without_owner_fail
 ):
     service = get_proxy_service_for_app(app_instance)
     lookup = service._durable_bridge.lookup_retry_circuit
+    ensure_loaded = service._ensure_http_bridge_retry_circuit_loaded_for_key
     seeded = False
+    planning_armed = False
 
     async def load(**kwargs):
         nonlocal seeded
@@ -217,9 +223,17 @@ async def test_first_touch_durable_poison_uses_planning_probe_without_owner_fail
             await seed_durable_poison(service, cooldown=-1.0, **kwargs)
         return await lookup(**kwargs)
 
+    async def observe_planning_load(key, *, request_model):
+        nonlocal planning_armed
+        await ensure_loaded(key, request_model=request_model)
+        assert not service._http_bridge_sessions
+        assert quarantine._http_bridge_session_key_poison_quarantined(service, key)
+        planning_armed = True
+
     monkeypatch.setattr(service._durable_bridge, "lookup_retry_circuit", load)
+    monkeypatch.setattr(service, "_ensure_http_bridge_retry_circuit_loaded_for_key", observe_planning_load)
     await complete(async_client, session_id="planning-poison")
-    assert seeded
+    assert seeded and planning_armed
     assert not quarantine._http_bridge_quarantine_registry(service)
 
 

@@ -6464,7 +6464,7 @@ When an HTTP bridge session proves silent/wedged, the proxy MUST quarantine its 
 
 While a session key is quarantined: an existing session under that key MUST NOT be selected for reuse (a new request detaches it and proceeds on a fresh session), and for durable-anchor selection a quarantined session that is still open MUST count as absent, exactly as if it were already gone. The quarantine registry verdict is authoritative for the key: any session under the key while the quarantine window is active — including a freshly created replacement whose own completion has not yet cleared the quarantine — is equally excluded from reuse and equally absent for anchor selection. A fresh reattach whose incoming payload already looks like a full conversation resend MUST NOT receive a proxy-injected durable anchor through any injection point — the fresh-reattach injection, session-state hydration of the durable anchor, or the session-level injection — so the dispatch goes upstream genuinely unanchored with the client's own untrimmed payload. A payload that does not look like a full resend (a genuine delta-only continuation) MUST still receive the durable anchor, because it has no other way to convey prior conversation state. When no anchor exists anywhere for such a payload — the client supplied none and durable continuity was abandoned — and the key carries poison evidence (an active poison quarantine, or a durable circuit row still recording the poison episode), planning MUST fail the request closed as `bridge_previous_response_not_found` instead of dispatching it unanchored as a new conversation.
 
-Quarantine state MUST be bounded and self-recovering: it is in-memory and session-scoped, expires by TTL (a live session that outlives its quarantine window MUST become reusable again), is cleared when a response completes on the same session key, and MUST NOT write account health or alter account selection.
+Quarantine state MUST be bounded and self-recovering: it is in-memory and session-scoped, expires by TTL (a live session that outlives its quarantine window MUST become reusable again), clears captured prior-owner quarantine (and durable-only poison adopted for that settlement once settlement and fresh-anchor registration succeed) when a response completes on the same session key while preserving post-start local quarantine failures, replacement-session evidence, and durable poison protection if settlement or registration fails, and MUST NOT write account health or alter account selection.
 
 A quarantine armed for reason `retry_circuit_poisoned_anchor` MUST NOT have that reason replaced by a weaker session-scoped fence while it is still active: the registry holds one entry per key, and the wedged-reattach and repeated-eventless fences carry no evidence about the anchor, so letting either overwrite the reason erases the only record that the anchor was proven dead.
 
@@ -6542,9 +6542,9 @@ A quarantine armed for reason `retry_circuit_poisoned_anchor` MUST remain in for
 
 #### Scenario: Quarantine is bounded and self-clearing
 
-- **GIVEN** a quarantined session key
-- **WHEN** a response completes on that session key, or the quarantine TTL elapses
-- **THEN** the quarantine (and its eventless strike counter) is cleared
+- **GIVEN** a quarantined session key with no post-start local failure or replacement-session evidence recorded after completion capture
+- **WHEN** a response completes on that session key (after successful settlement and fresh-anchor registration for any adopted durable-only poison), or the quarantine TTL elapses
+- **THEN** the captured quarantine (and any pre-capture eventless strike counter) is cleared while any post-start local failure or replacement-session evidence retains its own count and deadline
 - **AND** a session that survived the quarantine window is reusable again instead of staying rejected forever
 - **AND** no durable row, janitor work, or account-health write was involved at any point
 

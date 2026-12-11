@@ -59,6 +59,34 @@ def test_microdollar_cost_preserves_fractional_truncation(price, usage, expected
     assert calculate_cost_microdollars_from_usage(usage, price) == expected
 
 
+def test_microdollar_cost_flex_long_context_fallback_avoids_float_truncation():
+    price = ModelPrice(
+        input_per_1m=1.0,
+        output_per_1m=0.036,
+        flex_input_per_1m=0.5,
+        flex_output_per_1m=0.018,
+        long_context_threshold_tokens=272_000,
+        long_context_input_per_1m=2.0,
+        long_context_output_per_1m=0.054,
+    )
+    usage = UsageTokens(input_tokens=272_001, output_tokens=7_000)
+
+    assert calculate_cost_microdollars_from_usage(usage, price, service_tier="flex") == 272_190
+
+
+@pytest.mark.parametrize("service_tier", ["priority", "fast"])
+def test_microdollar_cost_priority_multiplier_avoids_float_truncation(service_tier: str):
+    price = ModelPrice(
+        input_per_1m=0.2,
+        cached_input_per_1m=0.02,
+        output_per_1m=0.4,
+        priority_multiplier=1.4,
+    )
+    usage = UsageTokens(input_tokens=1_000, output_tokens=1_000, cached_input_tokens=500)
+
+    assert calculate_cost_microdollars_from_usage(usage, price, service_tier=service_tier) == 714
+
+
 def test_get_pricing_for_model_alias():
     result = get_pricing_for_model("gpt-5.1-codex-mini-2025", DEFAULT_PRICING_MODELS, DEFAULT_MODEL_ALIASES)
     assert result is not None

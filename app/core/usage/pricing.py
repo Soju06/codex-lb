@@ -433,6 +433,10 @@ def _normalize_service_tier(service_tier: str | None) -> str | None:
     return stripped or None
 
 
+def _scale_rate(rate: float, multiplier: str | float) -> float:
+    return float(Decimal(str(rate)) * Decimal(str(multiplier)))
+
+
 def _effective_rates(
     usage: UsageTokens,
     price: ModelPrice,
@@ -486,9 +490,9 @@ def _effective_rates(
             )
             return price.priority_input_per_1m, priority_cached, price.priority_output_per_1m
         if price.priority_multiplier is not None:
-            input_rate *= price.priority_multiplier
-            cached_rate *= price.priority_multiplier
-            output_rate *= price.priority_multiplier
+            input_rate = _scale_rate(input_rate, price.priority_multiplier)
+            cached_rate = _scale_rate(cached_rate, price.priority_multiplier)
+            output_rate = _scale_rate(output_rate, price.priority_multiplier)
             return input_rate, cached_rate, output_rate
 
     if _uses_flex_tier(service_tier) and price.flex_input_per_1m is not None and price.flex_output_per_1m is not None:
@@ -496,9 +500,9 @@ def _effective_rates(
         cached_rate = price.flex_cached_input_per_1m if price.flex_cached_input_per_1m is not None else input_rate
         output_rate = price.flex_output_per_1m
         if is_long_context and has_standard_long_context:
-            input_rate *= 2.0
-            cached_rate *= 2.0
-            output_rate *= 1.5
+            input_rate = _scale_rate(input_rate, "2")
+            cached_rate = _scale_rate(cached_rate, "2")
+            output_rate = _scale_rate(output_rate, "1.5")
         return input_rate, cached_rate, output_rate
 
     if is_long_context and has_standard_long_context:

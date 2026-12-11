@@ -353,3 +353,18 @@ def test_snapshot_rejects_long_context_rates_without_positive_threshold(prefix, 
         values["long_context_threshold_tokens"] = threshold
     with pytest.raises(ValueError, match="Missing context threshold"):
         catalog.decode_snapshot({"schema_version": 1, "models": {"gpt-test": values}})
+
+
+def test_bundled_snapshot_avoids_float_artifact_undercharge():
+    raw = json.loads(catalog.BUNDLE_PATH.read_text())
+    artifacts = [
+        f"{model}.{field}={value!r}"
+        for model, fields in raw["models"].items()
+        for field, value in fields.items()
+        if isinstance(value, float) and value != round(value, 9)
+    ]
+    assert artifacts == []
+
+    luna = catalog.get_active_prices()["gpt-5.6-luna"]
+    assert calculate_cost_microdollars_from_usage(UsageTokens(272_005, 10), luna, service_tier="flex") == 54_410
+    assert calculate_cost_microdollars_from_usage(UsageTokens(272_001, 1), luna, service_tier="flex") == 54_401

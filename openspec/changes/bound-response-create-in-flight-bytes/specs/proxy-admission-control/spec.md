@@ -4,48 +4,7 @@
 
 ### Requirement: In-flight response.create bytes are capped on the upstream websocket path
 
-The proxy MUST enforce a process-wide cap on serialized `response.create`
-bytes held in flight across concurrent upstream websocket streams, in
-addition to the per-request cap and the count-based response-create gate.
-The cap MUST be four times the per-request serialized cap
-(`RESPONSE_CREATE_IN_FLIGHT_MAX_BYTES` = 4 x
-`UPSTREAM_RESPONSE_CREATE_MAX_BYTES`). A stream MUST acquire its estimated
-serialized bytes before the payload copies are made, MUST adjust the
-reservation to the exact serialized size once the payload is prepared, and
-MUST release the reservation when the stream ends, whether it ends by
-completion, failure, connect failure, cancellation, or generator close.
-The release MUST happen synchronously before any awaited stream cleanup
-runs, so a failing or cancelled cleanup cannot strand the reservation.
-The estimate MUST count the bytes `json.dumps(..., ensure_ascii=True)`
-produces for every string value and dict key, including escaping of
-non-ASCII characters, quotes, backslashes, control characters, and DEL.
-The estimate MUST NOT scan large ASCII payloads with a per-character
-Python loop: ordinary ASCII runs MUST be counted with C-level scanning,
-so sizing a 13 MiB base64 payload does not block the event loop.
-Admission is evaluated on the estimated unslimmed payload: a request whose
-estimated bytes exceed the total budget is rejected even if slimming would
-reduce it below the per-request cap — this is intentional, so admission
-never requires building the payload copies. When a single request alone
-exceeds the total budget, the 429 MUST tell the client to reduce the
-request instead of retrying it unchanged. A request that is refused MUST
-not pay for a full payload serialization first: the upstream-payload trace
-serialization for the websocket path MUST happen only after the budget
-admits the request. Closing the outer stream MUST close the inner
-websocket stream synchronously, so the reservation is freed by the close
-itself and not by the event loop's async-generator finalizer.
-
-This requirement covers the non-bridge upstream websocket stream path
-(`_stream_responses_via_websocket`). The HTTP bridge path
-(`app/modules/proxy/_service/http_bridge/`) is explicitly out of scope
-for this change: bridge sends hold one `response.create` at a time per
-session behind the per-session response-create gate and the per-account
-lease. Payloads over the websocket transport budget bypass the bridge
-before upstream transport selection. Under auto
-transport an oversized request selects HTTP (`_resolve_stream_transport`
-returns `"http"` above the websocket transport budget) and never enters
-this budgeted path. A process-wide byte lease for bridge sends needs a
-lease-lifetime design across durable replay, retry, and session handoff,
-which is follow-up work, not this change.
+The proxy MUST enforce a process-wide cap on serialized `response.create` bytes held in flight across concurrent upstream websocket streams (`RESPONSE_CREATE_IN_FLIGHT_MAX_BYTES` = 4 x `UPSTREAM_RESPONSE_CREATE_MAX_BYTES`), in addition to the per-request cap and count gate. Streams MUST acquire estimated unslimmed bytes before copying payloads and adjust to exact size; single requests exceeding the total cap MUST return 429 advising payload reduction.
 
 #### Scenario: Concurrent large requests are rejected before the copies are made
 
@@ -60,13 +19,39 @@ which is follow-up work, not this change.
   with code `response_create_bytes_budget_exceeded`
 - **AND** no upstream connection is opened for the rejected request
 
-#### Scenario: An oversized auto-transport request selects HTTP, not the budgeted websocket path
+#### Scenario: A request that would slim under the cap is still refused when its unslimmed estimate exceeds the total budget
 
-- **GIVEN** auto transport is configured and a `response.create` request
-  estimates above the websocket transport budget
-- **WHEN** the upstream transport is resolved
-- **THEN** `"http"` is selected
-- **AND** no in-flight byte budget is held for the request
+- **GIVEN** the in-flight budget is empty
+- **WHEN** a `response.create` request arrives whose estimated unslimmed bytes exceed the total budget, even though slimming its historical images would bring it under the per-request cap
+- **THEN** it is rejected with `429` and code `response_create_bytes_budget_exceeded`
+- **AND** the error tells the client the single request exceeds the total budget and to reduce the request instead of retrying it unchanged
+
+### Requirement: In-flight byte estimation and trace serialization avoid unbudgeted work
+
+The byte estimate MUST count `json.dumps(..., ensure_ascii=True)` escaped bytes (non-ASCII, quotes, backslashes, control chars, DEL) using C-level scanning for ordinary ASCII runs rather than a per-character Python loop. Upstream-payload trace serialization on the websocket path MUST execute only after the budget admits the request.
+
+#### Scenario: Non-ASCII payloads reserve their escaped size
+
+- **GIVEN** a `response.create` request carrying non-ASCII text
+- **WHEN** it is admitted
+- **THEN** the reserved bytes equal the exact serialized size, counting the `\uXXXX` escapes `ensure_ascii` produces
+
+#### Scenario: A refused request is not serialized for tracing first
+
+- **GIVEN** upstream-payload tracing is enabled
+- **WHEN** a `response.create` request arrives whose estimated bytes exceed the remaining budget
+- **THEN** it is rejected with `429` and code `response_create_bytes_budget_exceeded`
+- **AND** no upstream-payload trace entry is logged for the refused request
+
+#### Scenario: An admitted request still logs its upstream payload
+
+- **GIVEN** upstream-payload tracing is enabled
+- **WHEN** a `response.create` request is admitted by the budget
+- **THEN** its upstream payload is logged once the reservation is held
+
+### Requirement: In-flight response.create byte reservations release synchronously on every exit
+
+A stream MUST release its reservation synchronously before any awaited cleanup when it ends by completion, failure, connect failure, cancellation, or generator close. Closing the outer stream MUST close the inner websocket stream synchronously so release does not wait for the event loop's async-generator finalizer.
 
 #### Scenario: A completed stream frees its bytes for the next request
 
@@ -96,38 +81,24 @@ which is follow-up work, not this change.
 - **THEN** its bytes are released before the cleanup runs
 - **AND** a later request of the same size is admitted
 
-#### Scenario: Non-ASCII payloads reserve their escaped size
-
-- **GIVEN** a `response.create` request carrying non-ASCII text
-- **WHEN** it is admitted
-- **THEN** the reserved bytes equal the exact serialized size, counting the `\uXXXX` escapes `ensure_ascii` produces
-
-#### Scenario: A request that would slim under the cap is still refused when its unslimmed estimate exceeds the total budget
-
-- **GIVEN** the in-flight budget is empty
-- **WHEN** a `response.create` request arrives whose estimated unslimmed bytes exceed the total budget, even though slimming its historical images would bring it under the per-request cap
-- **THEN** it is rejected with `429` and code `response_create_bytes_budget_exceeded`
-- **AND** the error tells the client the single request exceeds the total budget and to reduce the request instead of retrying it unchanged
-
-#### Scenario: A refused request is not serialized for tracing first
-
-- **GIVEN** upstream-payload tracing is enabled
-- **WHEN** a `response.create` request arrives whose estimated bytes exceed the remaining budget
-- **THEN** it is rejected with `429` and code `response_create_bytes_budget_exceeded`
-- **AND** no upstream-payload trace entry is logged for the refused request
-
-#### Scenario: An admitted request still logs its upstream payload
-
-- **GIVEN** upstream-payload tracing is enabled
-- **WHEN** a `response.create` request is admitted by the budget
-- **THEN** its upstream payload is logged once the reservation is held
-
 #### Scenario: Closing the stream frees its bytes synchronously
 
 - **GIVEN** a `response.create` stream held bytes from the budget
 - **WHEN** the consumer closes the stream after receiving an event
 - **THEN** its bytes are released before the close returns
 - **AND** a later request of the same size is admitted without waiting for the async-generator finalizer
+
+### Requirement: Oversized requests and HTTP bridge requests bypass the websocket byte budget
+
+This cap MUST apply only to the non-bridge `_stream_responses_via_websocket` path. `app/modules/proxy/_service/http_bridge/` is excluded (bounded by per-session gate, per-account lease, and per-request cap; a bridge-wide lease across replay/retry/handoff is follow-up work). Payloads over the websocket budget MUST bypass the bridge before transport selection and select `"http"` under auto transport.
+
+#### Scenario: An oversized auto-transport request selects HTTP, not the budgeted websocket path
+
+- **GIVEN** auto transport is configured and a `response.create` request
+  estimates above the websocket transport budget
+- **WHEN** the upstream transport is resolved
+- **THEN** `"http"` is selected
+- **AND** no in-flight byte budget is held for the request
 
 #### Scenario: The HTTP bridge path is out of scope for this budget
 

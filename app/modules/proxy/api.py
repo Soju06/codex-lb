@@ -2198,13 +2198,12 @@ async def _build_account_pool_usage(
 
 
 def _to_v1_usage_limit_response(limit: ApiKeySelfLimitData) -> V1UsageLimitResponse:
-    current_value = max(0, min(limit.current_value, limit.max_value))
     return V1UsageLimitResponse(
         limit_type=limit.limit_type,
         limit_window=limit.limit_window,
         max_value=limit.max_value,
-        current_value=current_value,
-        remaining_value=max(0, limit.max_value - current_value),
+        current_value=limit.current_value,
+        remaining_value=limit.remaining_value,
         model_filter=limit.model_filter,
         reset_at=limit.reset_at.isoformat() + "Z",
         source=limit.source,
@@ -2599,6 +2598,7 @@ async def backend_files_create(
         api_key,
         request_model=_FILES_CREATE_LIMIT_MODEL,
         request_service_tier=None,
+        request_is_metadata=True,
     )
     try:
         result = await context.service.create_file(
@@ -2646,6 +2646,7 @@ async def backend_files_finalize(
         api_key,
         request_model=_FILES_FINALIZE_LIMIT_MODEL,
         request_service_tier=None,
+        request_is_metadata=True,
     )
     try:
         result = await context.service.finalize_file(
@@ -8610,6 +8611,7 @@ async def _enforce_request_limits(
     request_model: str | None,
     request_service_tier: str | None,
     request_usage_budget: ApiKeyRequestUsageBudget | None = None,
+    request_is_metadata: bool = False,
 ) -> ApiKeyUsageReservationData | None:
     if api_key is None:
         return None
@@ -8622,6 +8624,7 @@ async def _enforce_request_limits(
                 request_model=request_model,
                 request_service_tier=request_service_tier,
                 request_usage_budget=request_usage_budget,
+                request_is_metadata=request_is_metadata,
             )
         except ApiKeyRateLimitExceededError as exc:
             message = f"{exc}. Usage resets at {exc.reset_at.isoformat()}Z."

@@ -1114,6 +1114,53 @@ def test_projection_context_proof_guards_omitted_tools_and_manifest_settlement(
     )
 
 
+@pytest.mark.parametrize(
+    ("extra_position", "expected"),
+    [
+        ("before-prefix", True),
+        ("after-followup", False),
+        ("before-batch", False),
+    ],
+)
+def test_exact_manifest_replay_rejects_hoisted_instruction_in_suffix(
+    extra_position: str,
+    expected: bool,
+) -> None:
+    from app.core.openai.requests import ResponsesRequest
+
+    stored: list[JsonValue] = [{"role": "user", "content": "Inspect"}]
+    call: dict[str, JsonValue] = {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"}
+    output: dict[str, JsonValue] = {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"}
+    followup: dict[str, JsonValue] = {"role": "user", "content": [{"type": "input_text", "text": "Continue"}]}
+    late_developer: dict[str, JsonValue] = {"role": "developer", "content": "Follow the late instruction"}
+
+    if extra_position == "before-prefix":
+        raw_input: list[JsonValue] = [late_developer, *stored, call, output, followup]
+    elif extra_position == "before-batch":
+        raw_input = [*stored, late_developer, call, output, followup]
+    else:
+        raw_input = [*stored, call, output, followup, late_developer]
+
+    request = ResponsesRequest.model_validate(
+        {"model": "gpt-5.4", "instructions": "Base instructions", "input": raw_input}
+    )
+    assert isinstance(request.input, list)
+    projection = project_responses_input_for_account_neutral_fresh_replay(
+        cast(list[JsonValue], request.input),
+        stored_count=len(stored),
+        preserve_developer_message_ids=True,
+        hoisted_instruction_positions=request._codex_lb_hoisted_instruction_positions,
+    )
+    assert projection is not None
+    assert (
+        responses_replay_projection_retains_required_context(
+            projection,
+            pending_tool_calls={"call_1": "custom_tool_call"},
+        )
+        is expected
+    )
+
+
 def test_full_resend_tool_loop_manifest_tolerates_fresh_developer_interleave_after_historical_one() -> None:
     stored_input: list[JsonValue] = [
         {"role": "user", "content": "first question"},

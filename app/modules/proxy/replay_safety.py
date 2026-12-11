@@ -194,6 +194,7 @@ class AccountNeutralReplayProjection:
     omitted_tool_after_followup: bool = False
     omitted_tool_in_suffix: bool = False
     omitted_tool_after_retained_output: bool = False
+    hoisted_instruction_in_suffix: bool = False
 
 
 def project_responses_input_for_account_neutral_fresh_replay(
@@ -201,6 +202,7 @@ def project_responses_input_for_account_neutral_fresh_replay(
     *,
     stored_count: int,
     preserve_developer_message_ids: bool = False,
+    hoisted_instruction_positions: Sequence[int] = (),
 ) -> AccountNeutralReplayProjection | None:
     """Remove known response-owned bookkeeping after durable prefix proof.
 
@@ -261,6 +263,7 @@ def project_responses_input_for_account_neutral_fresh_replay(
         omitted_tool_after_followup=omitted_tool_after_followup,
         omitted_tool_in_suffix=omitted_tool_in_suffix,
         omitted_tool_after_retained_output=omitted_tool_after_retained_output,
+        hoisted_instruction_in_suffix=any(pos >= stored_count for pos in hoisted_instruction_positions),
     )
 
 
@@ -457,10 +460,13 @@ def responses_input_suffix_matches_pending_tool_calls(
     stored_count: int,
     pending_tool_calls: Mapping[str, str],
     canonical_lite_developer_index: int | None = None,
+    hoisted_instruction_positions: Sequence[int] = (),
 ) -> bool:
     """Prove the suffix exactly settles the durable prior-response call manifest."""
 
     if stored_count <= 0 or len(input_items) <= stored_count or not pending_tool_calls:
+        return False
+    if any(pos >= stored_count for pos in hoisted_instruction_positions):
         return False
     prefix_state = _direct_tool_call_prefix_state(
         input_items[:stored_count],
@@ -519,11 +525,15 @@ def responses_replay_projection_retains_required_context(
     if replay_projection.omitted_tool_after_followup or replay_projection.omitted_tool_after_retained_output:
         return False
     if pending_tool_calls:
-        if not replay_projection.omitted_tool_in_suffix and responses_input_suffix_matches_pending_tool_calls(
-            replay_projection.input_items,
-            stored_count=replay_projection.stored_prefix_count,
-            pending_tool_calls=pending_tool_calls,
-            canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+        if (
+            not replay_projection.hoisted_instruction_in_suffix
+            and not replay_projection.omitted_tool_in_suffix
+            and responses_input_suffix_matches_pending_tool_calls(
+                replay_projection.input_items,
+                stored_count=replay_projection.stored_prefix_count,
+                pending_tool_calls=pending_tool_calls,
+                canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+            )
         ):
             return True
         return responses_input_suffix_retains_prior_output(

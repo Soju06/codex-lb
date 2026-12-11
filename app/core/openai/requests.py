@@ -10,6 +10,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ModelWrapValidatorHandler,
     PrivateAttr,
     SerializeAsAny,
     SkipValidation,
@@ -333,21 +334,24 @@ def _sanitize_input_items(input_items: list[JsonValue]) -> list[JsonValue]:
     return sanitized_input
 
 
-def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_instructions: bool = False) -> JsonValue:
+def _normalize_responses_input_instructions_with_positions(
+    data: JsonValue, *, keep_json_mode_instructions: bool = False
+) -> tuple[JsonValue, tuple[int, ...]]:
     if not is_json_mapping(data):
-        return data
+        return data, ()
     input_value = data.get("input")
     if not is_json_list(input_value):
-        return data
+        return data, ()
     # Codex deliberately places the Lite tool bundle and base instructions in
     # the input prefix. Keep that wire shape intact instead of lifting its
     # developer message into the top-level ``instructions`` field.
     if responses_input_uses_lite_tools(input_value):
-        return data
+        return data, ()
     keep_json_mentions = keep_json_mode_instructions and _requests_json_object_format(data.get("text"))
 
     instruction_parts: list[str] = []
     input_items: list[JsonValue] = []
+    hoisted_positions: list[int] = []
     changed = False
     for item in input_value:
         item_mapping = _json_mapping_or_none(item)
@@ -380,6 +384,7 @@ def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_i
             input_items.append(kept_item)
             changed = True
             continue
+        hoisted_positions.append(len(input_items))
         if instruction_text:
             instruction_parts.append(instruction_text)
         if preserved_content is not None:
@@ -390,7 +395,7 @@ def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_i
         changed = True
 
     if not changed:
-        return data
+        return data, ()
 
     normalized: MutableJsonObject = dict(data)
     existing_instructions = normalized.get("instructions")
@@ -400,6 +405,13 @@ def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_i
     )
     normalized["instructions"] = merged_instructions
     normalized["input"] = input_items
+    return normalized, tuple(hoisted_positions)
+
+
+def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_instructions: bool = False) -> JsonValue:
+    normalized, _hoisted_positions = _normalize_responses_input_instructions_with_positions(
+        data, keep_json_mode_instructions=keep_json_mode_instructions
+    )
     return normalized
 
 
@@ -669,13 +681,28 @@ class ResponsesRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     _codex_lb_client_reasoning_effort: str | None = PrivateAttr(default=None)
     _codex_lb_provider_reasoning_effort_materialized: bool = PrivateAttr(default=False)
+    _codex_lb_hoisted_instruction_positions: tuple[int, ...] = PrivateAttr(default=())
 
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def _move_input_instruction_messages(cls, data: JsonValue) -> JsonValue:
+    def _move_input_instruction_messages(
+        cls,
+        data: JsonValue | ResponsesRequest,
+        handler: ModelWrapValidatorHandler[ResponsesRequest],
+    ) -> ResponsesRequest:
+        if isinstance(data, cls):
+            model = handler(data)
+            model._codex_lb_hoisted_instruction_positions = data._codex_lb_hoisted_instruction_positions
+            return model
         # Compact requests drop ``text`` before upstream, so only this request
         # type can carry JSON mode.
-        return _normalize_responses_input_instructions(data, keep_json_mode_instructions=True)
+        normalized, hoisted_positions = _normalize_responses_input_instructions_with_positions(
+            cast(JsonValue, data), keep_json_mode_instructions=True
+        )
+        model = handler(normalized)
+        if hoisted_positions:
+            model._codex_lb_hoisted_instruction_positions = hoisted_positions
+        return model
 
     model: str = Field(min_length=1)
     instructions: str

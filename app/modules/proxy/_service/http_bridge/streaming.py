@@ -461,6 +461,7 @@ class _VerifiedDurableFullResend:
             # inline Responses-Lite developer IDs must remain visible until
             # the exact-manifest check rejects response-owned messages.
             preserve_developer_message_ids=True,
+            hoisted_instruction_positions=payload._codex_lb_hoisted_instruction_positions,
         )
         pending_tool_calls = durable_lookup.latest_pending_tool_calls
         if replay_projection is None:
@@ -1567,6 +1568,7 @@ class _HTTPBridgeStreamingMixin:
         durable_full_resend_proof = _verify_durable_full_resend(payload, durable_lookup)
         durable_full_resend_fresh_bridge_proof: _VerifiedDurableFullResend | None = None
         force_local_recovery_creation = False
+        projected_client_history_checkpoint = False
         payload_looks_like_full_resend = _http_bridge_payload_looks_like_full_resend(payload)
         # First-touch circuit load before any anchor planning: an expired
         # at-threshold poison row recorded by another replica arms this
@@ -1612,6 +1614,7 @@ class _HTTPBridgeStreamingMixin:
                 # response-owned messages. Cross-account replay uses the
                 # default ID-stripping projection below.
                 preserve_developer_message_ids=True,
+                hoisted_instruction_positions=payload._codex_lb_hoisted_instruction_positions,
             )
             safe_fresh_context = False
             if replay_projection is not None:
@@ -2097,6 +2100,7 @@ class _HTTPBridgeStreamingMixin:
                     cast(list[JsonValue], payload.input),
                     stored_count=durable_full_resend_anchor_count,
                     preserve_developer_message_ids=True,
+                    hoisted_instruction_positions=payload._codex_lb_hoisted_instruction_positions,
                 )
                 if eligibility_projection is None or durable_lookup is None:
                     # A body the projection cannot rebuild carries state that
@@ -2165,6 +2169,15 @@ class _HTTPBridgeStreamingMixin:
                 model_class=_extract_model_class(payload.model) if payload.model else None,
                 owner_check_applied=True,
             )
+
+        def apply_client_history_checkpoint(state: _WebSocketRequestState) -> None:
+            nonlocal projected_client_history_checkpoint
+
+            if isinstance(payload.input, list) and payload.input:
+                client_items = cast(list[JsonValue], payload.input)
+                state.input_item_count = len(client_items)
+                state.input_full_fingerprint = _fingerprint_input_items(client_items)
+                projected_client_history_checkpoint = True
 
         def switch_model_transition_to_account_neutral_fork(exc: ProxyResponseError) -> bool:
             nonlocal account_neutral_recovery
@@ -2304,6 +2317,7 @@ class _HTTPBridgeStreamingMixin:
             effective_payload = durable_full_resend_fresh_payload
             proxy_injected_previous_response_id = False
             request_state, text_data = prepare_bridge_request(effective_payload)
+            apply_client_history_checkpoint(request_state)
             request_state.enforce_openai_sdk_contract = enforce_openai_sdk_contract
             request_state.affinity_policy = affinity
             request_state.transport = _REQUEST_TRANSPORT_HTTP
@@ -2392,6 +2406,7 @@ class _HTTPBridgeStreamingMixin:
             if fresh_payload is None:
                 raise RuntimeError("account-neutral replay projection missing after eligibility check")
             request_state, text_data = prepare_bridge_request(fresh_payload)
+            apply_client_history_checkpoint(request_state)
             if preserve_operation_identity:
                 request_state.operation_id = prior_operation_id
                 request_state.operation_fingerprint = prior_operation_fingerprint
@@ -4131,6 +4146,8 @@ class _HTTPBridgeStreamingMixin:
                     retry_payload,
                     reservation=retry_api_key_reservation,
                 )
+                if projected_client_history_checkpoint:
+                    apply_client_history_checkpoint(retry_request_state)
                 local_previous_response_recovery = recovery_path in {
                     "local_previous_response_error",
                     "local_previous_response_fresh_replay",

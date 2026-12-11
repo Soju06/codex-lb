@@ -10209,6 +10209,7 @@ async def test_backend_responses_http_bridge_real_selector_recovers_full_resend_
         "before-followup-tool-search",
         "retained-output-later-tool-search",
         "retained-output-missing-parallel-manifest",
+        "later-developer",
         "unverified-prefix",
     ],
 )
@@ -10339,6 +10340,8 @@ async def test_http_bridge_goal_followup_after_complete_tool_batch_leaves_unavai
                 "content": [{"type": "output_text", "text": "Completed partial inspection."}],
             }
         ]
+    if replay_case == "later-developer":
+        full_resend.append({"role": "developer", "content": "Follow the late instruction"})
     if replay_case == "unverified-prefix":
         full_resend[0] = {"role": "user", "content": [{"type": "input_text", "text": "Tampered history prefix"}]}
     if replay_case != "account-neutral":
@@ -10385,6 +10388,191 @@ async def test_http_bridge_goal_followup_after_complete_tool_batch_leaves_unavai
     )
     assert third[-1]["response"]["id"] == "resp_goal_replacement_2"
     assert connected == [owner.chatgpt_account_id, replacement.chatgpt_account_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/backend-api/codex/responses", "/v1/responses"])
+async def test_http_bridge_goal_followup_second_recovery_retains_client_call_id(
+    async_client, app_instance, monkeypatch, path
+):
+    class _CustomToolWithIdsUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
+        def __init__(self, response_id_prefix: str, *, item_id: str, call_id: str) -> None:
+            super().__init__(response_id_prefix)
+            self._item_id = item_id
+            self._call_id = call_id
+            self._prefix = response_id_prefix
+            self._call_turn = 0
+
+        async def send_text(self, text: str) -> None:
+            self.sent_text.append(text)
+            self._call_turn += 1
+            response_id = f"{self._prefix}_{self._call_turn}"
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.created",
+                            "response": {"id": response_id, "object": "response", "status": "in_progress"},
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.output_item.added",
+                            "response_id": response_id,
+                            "item": {
+                                "id": self._item_id,
+                                "type": "custom_tool_call",
+                                "status": "in_progress",
+                                "call_id": self._call_id,
+                                "name": "shell",
+                                "input": "",
+                            },
+                            "output_index": 0,
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.output_item.done",
+                            "response_id": response_id,
+                            "item": {
+                                "id": self._item_id,
+                                "type": "custom_tool_call",
+                                "status": "completed",
+                                "call_id": self._call_id,
+                                "name": "shell",
+                                "input": "pwd",
+                            },
+                            "output_index": 0,
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.completed",
+                            "response": {
+                                "id": response_id,
+                                "object": "response",
+                                "status": "completed",
+                                "output": [],
+                                "usage": {
+                                    "input_tokens": 24,
+                                    "output_tokens": 2,
+                                    "total_tokens": 26,
+                                    "input_tokens_details": {"cached_tokens": 20},
+                                    "output_tokens_details": {"reasoning_tokens": 0},
+                                },
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+            await self._messages.put(_FakeUpstreamMessage("close", close_code=1000))
+
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_1_id = await _import_account(async_client, "acc_goal_chain_1", "goal-chain-1@example.com")
+    owner_1 = await _get_account(owner_1_id)
+    assert owner_1.chatgpt_account_id is not None
+
+    upstream_1 = _CustomToolWithIdsUpstreamWebSocket("resp_chain_1", item_id="ctc_1", call_id="call_1")
+    upstream_2 = _CustomToolWithIdsUpstreamWebSocket("resp_chain_2", item_id="ctc_2", call_id="call_2")
+    upstream_3 = _FakeBridgeUpstreamWebSocket("resp_chain_3")
+    upstreams_by_account: dict[str, _FakeBridgeUpstreamWebSocket] = {
+        owner_1.chatgpt_account_id: upstream_1,
+    }
+    connected: list[str] = []
+
+    async def ensure_fresh(self, account, *, force=False, timeout_seconds):
+        return account
+
+    async def connect(headers, access_token, account_id_header, *, base_url=None, session=None):
+        connected.append(account_id_header)
+        return upstreams_by_account[account_id_header]
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+
+    session_id = "goal-tool-second-recovery-session"
+    history = [{"role": "user", "content": [{"type": "input_text", "text": "Inspect the workspace"}]}]
+    body = {"model": "gpt-5.1", "instructions": "Continue the diagnostic", "input": history, "stream": True}
+
+    first = await _collect_sse_events(async_client, path, json_body=body, headers={"session_id": session_id})
+    call_1 = next(event["item"] for event in first if event["type"] == "response.output_item.done")
+    assert call_1["id"] == "ctc_1"
+
+    owner_2_id = await _import_account(async_client, "acc_goal_chain_2", "goal-chain-2@example.com")
+    owner_2 = await _get_account(owner_2_id)
+    assert owner_2.chatgpt_account_id is not None
+    upstreams_by_account[owner_2.chatgpt_account_id] = upstream_2
+    async with SessionLocal() as session:
+        await session.execute(update(Account).where(Account.id == owner_1_id).values(status=AccountStatus.PAUSED))
+        await session.commit()
+
+    full_resend_1 = [
+        *history,
+        call_1,
+        {"type": "custom_tool_call_output", "call_id": call_1["call_id"], "output": "/workspace"},
+        {"role": "user", "content": [{"type": "input_text", "text": "First goal follow-up"}]},
+    ]
+    second = await _collect_sse_events(
+        async_client,
+        path,
+        json_body={**body, "input": full_resend_1, "previous_response_id": first[-1]["response"]["id"]},
+        headers={"session_id": session_id},
+    )
+    assert connected == [owner_1.chatgpt_account_id, owner_2.chatgpt_account_id]
+    replay_1 = json.loads(upstream_2.sent_text[0])
+    assert "previous_response_id" not in replay_1
+    assert replay_1["input"] == [{k: v for k, v in item.items() if k != "id"} for item in full_resend_1]
+
+    call_2 = next(event["item"] for event in second if event["type"] == "response.output_item.done")
+    assert call_2["id"] == "ctc_2"
+    second_response_id = second[-1]["response"]["id"]
+
+    owner_3_id = await _import_account(async_client, "acc_goal_chain_3", "goal-chain-3@example.com")
+    owner_3 = await _get_account(owner_3_id)
+    assert owner_3.chatgpt_account_id is not None
+    upstreams_by_account[owner_3.chatgpt_account_id] = upstream_3
+    async with SessionLocal() as session:
+        await session.execute(update(Account).where(Account.id == owner_2_id).values(status=AccountStatus.PAUSED))
+        await session.commit()
+
+    # Second recovery: client retains original call_1["id"] == "ctc_1" and references second_response_id.
+    full_resend_2 = [
+        *full_resend_1,
+        call_2,
+        {"type": "custom_tool_call_output", "call_id": call_2["call_id"], "output": "/workspace/src"},
+        {"role": "user", "content": [{"type": "input_text", "text": "Second goal follow-up"}]},
+    ]
+    third = await _collect_sse_events(
+        async_client,
+        path,
+        json_body={**body, "input": full_resend_2, "previous_response_id": second_response_id},
+        headers={"session_id": session_id},
+    )
+    assert connected == [owner_1.chatgpt_account_id, owner_2.chatgpt_account_id, owner_3.chatgpt_account_id]
+    replay_2 = json.loads(upstream_3.sent_text[0])
+    assert "previous_response_id" not in replay_2
+    assert replay_2["input"] == [{k: v for k, v in item.items() if k != "id"} for item in full_resend_2]
+    assert third[-1]["response"]["id"] == "resp_chain_3_1"
 
 
 @pytest.mark.asyncio

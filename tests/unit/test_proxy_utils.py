@@ -27503,6 +27503,7 @@ def test_websocket_client_previous_response_full_resend_retry_requires_matching_
         last_completed_input_count=1,
         last_completed_response_id="resp_client_anchor",
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(stored_prefix),
+        last_completed_input_covers_context=True,
     )
     mismatched_full_resend: list[JsonValue] = [
         {"role": "user", "content": [{"type": "input_text", "text": "different question"}]},

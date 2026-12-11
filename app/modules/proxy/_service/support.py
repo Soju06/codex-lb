@@ -1487,6 +1487,7 @@ class _HTTPBridgeSession:
     # handle on the detached session so the single close owner can drain it
     # instead of losing capacity accounting.
     pending_account_lease_releases: list[AccountLease] = field(default_factory=list)
+    pending_durable_session_release: bool = False
     upstream_close_attempted: bool = False
     seen_tool_call_keys: dict[ToolCallDedupeKey, None] = field(default_factory=dict)
     upstream_proxy_route_mode: str | None = None

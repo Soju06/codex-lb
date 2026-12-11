@@ -170,6 +170,7 @@ from app.modules.proxy._service.support import (
     _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _account_capacity_wait_payload,
+    _call_with_supported_optional_kwargs,
     _clear_websocket_deferred_reasoning_downstream_texts,
     _clear_websocket_precreated_replay_fallback,
     _clear_websocket_request_error_overrides,
@@ -3852,6 +3853,13 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # quarantine, and a full resend gets the dead anchor
                 # injected. Keep the episode unsettled; a completion that
                 # can actually register a fresh anchor settles it.
+                if completion_expected_episode is not None:
+                    await self._release_http_bridge_retry_circuit_half_open(
+                        session,
+                        detail="response_completed_without_anchor",
+                        probe_owner=terminal_request_state,
+                        expected_half_open_generation=completion_expected_episode[3],
+                    )
                 completion_circuit_settlement_failed = True
             elif not terminal_request_state.verified_stale_anchor_replay:
                 # A completion replacing a poison episode settles with the
@@ -3860,8 +3868,10 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # the old poisoned anchor stored while the reset row reads
                 # as disproved. The tombstone is erased once the fresh
                 # anchor commits.
-                circuit_settled = await self._clear_http_bridge_retry_circuit(
+                circuit_settled = await _call_with_supported_optional_kwargs(
+                    self._clear_http_bridge_retry_circuit,
                     session,
+                    optional_kwargs={"probe_owner": terminal_request_state},
                     settled_detail=(
                         _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
                         if completion_settles_onto_tombstone

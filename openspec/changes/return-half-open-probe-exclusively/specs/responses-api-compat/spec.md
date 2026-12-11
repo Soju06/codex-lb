@@ -31,7 +31,12 @@ counts MUST remain available for admission and later recovery decisions.
 ### Requirement: Half-open retry probes are exclusive within their owning process
 
 After a hard-key cooldown expires, the proxy MUST admit exactly one local
-half-open probe until it settles. Its lease MUST identify the owning bridge
+half-open probe until it settles, except under bounded retirement when the
+owning request remains pending after both its local lease window and
+`bridge_request_deadline` have elapsed (or the owner session closes, enters
+terminal settlement, or leaves pending tracking), in which case the owner is
+treated as non-live and admission MAY install a replacement probe without
+waiting for terminal settlement. Its lease MUST identify the owning bridge
 session, token, deadline, and local generation. A return MUST match all four,
 leave the durable failure count unchanged, and mark an elapsed local cooldown
 so the next admission can acquire a fresh lease. The durable row MUST provide
@@ -87,6 +92,19 @@ the replica-wide count and future cooldown. The lease MUST remain process-local.
 - **THEN** it MUST carry the durable episode and local generation captured at admission
 - **AND** the circuit MUST ignore it because the generation is stale
 - **AND** the replacement probe and its failure fence remain active
+
+#### Scenario: Bounded retirement replaces a probe past its request deadline
+
+- **GIVEN** a session owns a half-open probe whose request has attempted
+  `response.create` and remains pending without entering terminal settlement
+- **WHEN** both its local half-open lease window and its `bridge_request_deadline`
+  have elapsed
+- **THEN** the probe owner is treated as non-live
+- **AND** the next local admission MAY install a replacement probe with a new
+  process-local generation without waiting for the old request's terminal
+  settlement
+- **AND** any subsequent settlement from the retired owner MUST still carry its
+  captured generation and leave the replacement probe intact
 
 #### Scenario: Replica-wide durable state and local lease state stay distinct
 

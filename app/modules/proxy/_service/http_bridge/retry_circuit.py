@@ -268,6 +268,47 @@ class _HTTPBridgeRetryCircuitMixin:
     _http_bridge_retry_circuit_half_open_generation: int = 0
 
     @staticmethod
+    def _http_bridge_reset_changes_local_episode(
+        state: _HTTPBridgeRetryCircuitState,
+        *,
+        episode_replaced: bool,
+    ) -> bool:
+        return (
+            state.consecutive_failures != 0
+            or state.cooldown_until != 0.0
+            or state.last_detail is not None
+            or state.consumed_half_open_return_generation != state.half_open_return_generation
+            or state.elapsed_durable_cooldown_pending
+            or state.poison_anchor_cleared
+            or state.owed_poison_detail is not None
+            or (
+                episode_replaced
+                and (
+                    state.half_open_until != 0.0
+                    or state.half_open_owner_session is not None
+                    or state.half_open_owner_token is not None
+                    or state.half_open_lease_generation != 0
+                )
+            )
+        )
+
+    @staticmethod
+    def _release_http_bridge_half_open_lease_locked(
+        state: _HTTPBridgeRetryCircuitState,
+        *,
+        now: float,
+    ) -> int:
+        state.cooldown_until = max(state.cooldown_until, now)
+        state.half_open_until = 0.0
+        state.half_open_owner_session = None
+        state.half_open_owner_token = None
+        state.half_open_lease_generation = 0
+        state.last_half_open_release_monotonic = now
+        state.half_open_return_generation += 1
+        state.last_touched_monotonic = now
+        return state.consecutive_failures
+
+    @staticmethod
     def _http_bridge_retry_circuit_has_active_half_open_lease(
         state: _HTTPBridgeRetryCircuitState | None,
         *,
@@ -1012,11 +1053,15 @@ class _HTTPBridgeRetryCircuitMixin:
                     # A newer durable clear is authoritative when no local
                     # probe owns the key. Do not let an old in-memory cooldown
                     # keep suppressing this key after a remote settle.
+                    reset_changed_local_episode = self._http_bridge_reset_changes_local_episode(
+                        state, episode_replaced=episode_replaced
+                    )
                     state.consecutive_failures = 0
                     state.cooldown_until = 0.0
                     state.last_detail = None
                     state.consumed_half_open_return_generation = state.half_open_return_generation
-                    state.durable_reset_generation += 1
+                    if reset_changed_local_episode:
+                        state.durable_reset_generation += 1
                 elif active_local_probe:
                     # A remote writer may clear or lower its row while this
                     # process is probing. Preserve the local lease and fence;
@@ -1297,15 +1342,14 @@ class _HTTPBridgeRetryCircuitMixin:
                             and persisted.last_detail is None
                         )
                         # Do not consume a weaker durable version while the
-                        # local probe still owns this episode. Once the probe
+                        # local probe still owns this episode, including when a
+                        # strike's upsert lost to a durable reset while
+                        # ``local_failure_is_newer`` is True. Once the probe
                         # settles, the next load must be able to apply the
                         # reset or lower count instead of treating this row
                         # as already reconciled.
-                        defer_durable_snapshot = (
-                            persisted.updated_at_epoch > state.persisted_updated_at_epoch
-                            and not local_failure_is_newer
-                            and active_local_probe
-                            and (durable_reset or max(0, persisted.consecutive_failures) < state.consecutive_failures)
+                        defer_durable_snapshot = active_local_probe and (
+                            durable_reset or max(0, persisted.consecutive_failures) < state.consecutive_failures
                         )
                         # The upsert returns the post-write row: when this
                         # write landed the row reflects it, and when its base
@@ -1363,11 +1407,15 @@ class _HTTPBridgeRetryCircuitMixin:
                             if durable_reset and not active_local_probe:
                                 # A newer durable clear is authoritative when
                                 # no local probe owns the key.
+                                reset_changed_local_episode = self._http_bridge_reset_changes_local_episode(
+                                    state, episode_replaced=episode_replaced
+                                )
                                 state.consecutive_failures = 0
                                 state.cooldown_until = 0.0
                                 state.last_detail = None
                                 state.consumed_half_open_return_generation = state.half_open_return_generation
-                                state.durable_reset_generation += 1
+                                if reset_changed_local_episode:
+                                    state.durable_reset_generation += 1
                             elif active_local_probe:
                                 # Preserve the local probe lease and failure
                                 # fence while merging stronger durable state.
@@ -1384,6 +1432,15 @@ class _HTTPBridgeRetryCircuitMixin:
                                 else:
                                     state.cooldown_until = persisted_cooldown_until
                                 state.last_detail = persisted.last_detail
+                        elif active_local_probe:
+                            # Preserve the live probe's failure fence even when
+                            # a strike upsert loses to a durable reset.
+                            state.consecutive_failures = max(
+                                state.consecutive_failures,
+                                max(0, persisted.consecutive_failures),
+                            )
+                            state.cooldown_until = max(state.cooldown_until, persisted_cooldown_until)
+                            state.last_detail = state.last_detail or persisted.last_detail
                         else:
                             state.consecutive_failures = max(0, persisted.consecutive_failures)
                             state.cooldown_until = max(state.cooldown_until, persisted_cooldown_until)
@@ -1424,11 +1481,13 @@ class _HTTPBridgeRetryCircuitMixin:
                         # flight can carry a start stamp later than the entry
                         # time while its row snapshot predates the write, and
                         # the stale-load guard compares against this value.
-                        if not defer_durable_snapshot:
-                            state.last_durable_load_monotonic = max(
-                                state.last_durable_load_monotonic,
-                                clock_for(self).monotonic(),
-                            )
+                        # Always advance past this finished strike write so a
+                        # deferred reset can still be adopted after the probe
+                        # retires.
+                        state.last_durable_load_monotonic = max(
+                            state.last_durable_load_monotonic,
+                            clock_for(self).monotonic(),
+                        )
             async with self._http_bridge_retry_circuit_lock:
                 if self._http_bridge_retry_circuits.get(session.key) is state:
                     self._http_bridge_retry_circuit_persisted_keys.add(session.key)
@@ -1464,9 +1523,9 @@ class _HTTPBridgeRetryCircuitMixin:
                     state is not None
                     and state.consecutive_failures >= _HTTP_BRIDGE_RETRY_CIRCUIT_FAILURE_THRESHOLD
                     and state.half_open_until > now
-                    and not allow_fresh_hard_account_switch
-                    and not allow_proof_gated_continuity_replay
                 ):
+                    if allow_fresh_hard_account_switch or allow_proof_gated_continuity_replay:
+                        return True
                     if PROMETHEUS_AVAILABLE and http_bridge_retry_circuit_total is not None:
                         http_bridge_retry_circuit_total.labels(outcome="suppressed").inc()
                     return False
@@ -1508,6 +1567,10 @@ class _HTTPBridgeRetryCircuitMixin:
                     or state.half_open_return_pending
                     or abandoned_half_open_lease
                 ):
+                    if (
+                        allow_fresh_hard_account_switch or allow_proof_gated_continuity_replay
+                    ) and self._http_bridge_retry_circuit_has_active_half_open_lease(state, now=now):
+                        return True
                     state.cooldown_until = 0.0
                     state.elapsed_durable_cooldown_pending = False
                     state.consumed_half_open_return_generation = state.half_open_return_generation
@@ -1906,15 +1969,7 @@ class _HTTPBridgeRetryCircuitMixin:
             # A durable reload may have installed a newer future cooldown
             # while this local probe was in flight. Returning the probe must
             # never erase that protection.
-            state.cooldown_until = max(state.cooldown_until, now)
-            state.half_open_until = 0.0
-            state.half_open_owner_session = None
-            state.half_open_owner_token = None
-            state.half_open_lease_generation = 0
-            state.last_half_open_release_monotonic = now
-            state.half_open_return_generation += 1
-            state.last_touched_monotonic = now
-            consecutive_failures = state.consecutive_failures
+            consecutive_failures = self._release_http_bridge_half_open_lease_locked(state, now=now)
         if PROMETHEUS_AVAILABLE and http_bridge_retry_circuit_total is not None:
             http_bridge_retry_circuit_total.labels(outcome="half_open_released").inc()
         logger.info(
@@ -2026,13 +2081,7 @@ class _HTTPBridgeRetryCircuitMixin:
                     active_probe is None
                     or active_probe.half_open_owner_session is not session
                     or active_probe.half_open_owner_token is not claimed_probe.owner
-                    or (
-                        active_probe.persisted_updated_at_epoch,
-                        active_probe.consecutive_failures,
-                        active_probe.persisted_admission_generation,
-                        active_probe.half_open_lease_generation,
-                    )
-                    != claimed_probe.episode
+                    or active_probe.half_open_lease_generation != claimed_probe.episode[3]
                 ):
                     # Terminal bookkeeping may outlive its probe lease. The
                     # old request still finalizes, but cannot charge or clear
@@ -2664,6 +2713,7 @@ class _HTTPBridgeRetryCircuitMixin:
         settled_detail: str | None = None,
         settled_detail_authoritative: bool = False,
         expected_episode: tuple[float, int, int] | tuple[float, int, int, int] | None = None,
+        probe_owner: object | None = None,
     ) -> bool:
         """Settle a hard key's retry circuit; ``True`` when settlement held.
 
@@ -2685,6 +2735,7 @@ class _HTTPBridgeRetryCircuitMixin:
                 settled_detail=settled_detail,
                 settled_detail_authoritative=settled_detail_authoritative,
                 expected_episode=expected_episode,
+                probe_owner=probe_owner,
             )
         finally:
             key_lock.release()
@@ -2696,61 +2747,97 @@ class _HTTPBridgeRetryCircuitMixin:
         settled_detail: str | None = None,
         settled_detail_authoritative: bool = False,
         expected_episode: tuple[float, int, int] | tuple[float, int, int, int] | None = None,
+        probe_owner: object | None = None,
     ) -> bool:
         key = session.key
         durable_load_succeeded = await self._load_http_bridge_retry_circuit(session)
-        if expected_episode is not None:
-            # The caller settles a specific authorized episode — an
-            # abandonment clears only the circuit its abandonment
-            # invalidated. A replacement episode opened between the
-            # authorization and this settle (fresh strikes against a newly
-            # registered anchor) carries its own valid cooldown; resetting
-            # it would let the newly poisoned anchor retry immediately.
-            # The count discriminates lagging-clock merges the epoch alone
-            # cannot see. Nothing is popped on a mismatch: the settlement
-            # stays owed and the newer row stands untouched.
-            async with self._http_bridge_retry_circuit_lock:
-                fenced_state = self._http_bridge_retry_circuits.get(key)
-            if fenced_state is not None and (
-                fenced_state.persisted_updated_at_epoch != expected_episode[0]
-                or fenced_state.consecutive_failures != expected_episode[1]
-                # A replay claim advances only the admission generation:
-                # resetting beneath it would clear the circuit a claimed
-                # replay depends on and admit a second dispatch beside it.
-                or fenced_state.persisted_admission_generation != expected_episode[2]
-            ):
-                return False
-            if len(expected_episode) > 3 and (
-                fenced_state is None or fenced_state.half_open_lease_generation != expected_episode[3]
-            ):
-                # A completion can arrive after its 600-second lease expired
-                # and a replacement probe claimed the same hard key. The
-                # durable episode may be unchanged, so fence on the
-                # process-local lease generation as well.
-                return False
+        now_monotonic = clock_for(self).monotonic()
+        released_refused_owner_failures: int | None = None
         async with self._http_bridge_retry_circuit_lock:
-            state = self._http_bridge_retry_circuits.pop(key, None)
-            self._http_bridge_retry_circuit_loaded_keys.discard(key)
-            self._http_bridge_retry_circuit_persisted_keys.discard(key)
-            if state is not None or not durable_load_succeeded:
-                # The pop takes the state's stale-load watermark with it;
-                # keep a per-key watermark so a lookup that began before
-                # this settlement cannot adopt the pre-settlement row into a
-                # fresh state and resurrect the settled cooldown. A healthy
-                # key with no state and a confirmed durable miss has nothing
-                # to resurrect, and stamping every completed conversation
-                # would grow this map — and its global-lock prune scan —
-                # with every key the process ever serves.
-                self._http_bridge_retry_circuit_reconcile_watermarks[key] = clock_for(self).monotonic()
-            expected_updated_at_epoch = (
-                state.persisted_updated_at_epoch if state is not None and state.persisted_updated_at_epoch > 0 else None
+            fenced_state = self._http_bridge_retry_circuits.get(key)
+            if expected_episode is None:
+                if (
+                    fenced_state is not None
+                    and self._http_bridge_retry_circuit_has_active_half_open_lease(fenced_state, now=now_monotonic)
+                    and (
+                        fenced_state.half_open_owner_session is not session
+                        or (
+                            probe_owner is not None
+                            and fenced_state.half_open_owner_token is not None
+                            and fenced_state.half_open_owner_token is not probe_owner
+                        )
+                        or (
+                            probe_owner is None
+                            and fenced_state.half_open_owner_token is not None
+                            and hasattr(fenced_state.half_open_owner_token, "request_id")
+                        )
+                    )
+                ):
+                    return False
+            else:
+                if len(expected_episode) > 3 and (
+                    fenced_state is None or fenced_state.half_open_lease_generation != expected_episode[3]
+                ):
+                    # A completion can arrive after its 600-second lease expired
+                    # and a replacement probe claimed the same hard key. The
+                    # durable episode may be unchanged, so fence on the
+                    # process-local lease generation as well.
+                    return False
+                if fenced_state is not None and (
+                    fenced_state.persisted_updated_at_epoch != expected_episode[0]
+                    or fenced_state.consecutive_failures != expected_episode[1]
+                    # A replay claim advances only the admission generation:
+                    # resetting beneath it would clear the circuit a claimed
+                    # replay depends on and admit a second dispatch beside it.
+                    or fenced_state.persisted_admission_generation != expected_episode[2]
+                ):
+                    if (
+                        len(expected_episode) > 3
+                        and fenced_state.half_open_owner_session is session
+                        and fenced_state.half_open_lease_generation == expected_episode[3]
+                        and (probe_owner is None or fenced_state.half_open_owner_token is probe_owner)
+                    ):
+                        released_refused_owner_failures = self._release_http_bridge_half_open_lease_locked(
+                            fenced_state, now=now_monotonic
+                        )
+                    else:
+                        return False
+            if released_refused_owner_failures is None:
+                state = self._http_bridge_retry_circuits.pop(key, None)
+                self._http_bridge_retry_circuit_loaded_keys.discard(key)
+                self._http_bridge_retry_circuit_persisted_keys.discard(key)
+                if state is not None or not durable_load_succeeded:
+                    # The pop takes the state's stale-load watermark with it;
+                    # keep a per-key watermark so a lookup that began before
+                    # this settlement cannot adopt the pre-settlement row into a
+                    # fresh state and resurrect the settled cooldown. A healthy
+                    # key with no state and a confirmed durable miss has nothing
+                    # to resurrect, and stamping every completed conversation
+                    # would grow this map — and its global-lock prune scan —
+                    # with every key the process ever serves.
+                    self._http_bridge_retry_circuit_reconcile_watermarks[key] = clock_for(self).monotonic()
+                expected_updated_at_epoch = (
+                    state.persisted_updated_at_epoch
+                    if state is not None and state.persisted_updated_at_epoch > 0
+                    else None
+                )
+                expected_admission_generation = state.persisted_admission_generation if state is not None else None
+                # A lagging-clock strike merges a higher count without moving the
+                # epoch; the reset CAS carries the observed count so it cannot
+                # zero a newer episode's cooldown it never saw. A completion
+                # settle defeated this way still wins through the chase.
+                expected_consecutive_failures = state.consecutive_failures if state is not None else None
+        if released_refused_owner_failures is not None:
+            if PROMETHEUS_AVAILABLE and http_bridge_retry_circuit_total is not None:
+                http_bridge_retry_circuit_total.labels(outcome="half_open_released").inc()
+            logger.info(
+                "http_bridge_retry_circuit event=half_open_released bridge_kind=%s bridge_key=%s failures=%s detail=%s",
+                key.affinity_kind,
+                _hash_identifier(key.affinity_key),
+                released_refused_owner_failures,
+                "episode_fence_refused",
             )
-            expected_admission_generation = state.persisted_admission_generation if state is not None else None
-            # A lagging-clock strike merges a higher count without moving the
-            # epoch; the reset CAS carries the observed count so it cannot
-            # zero a newer episode's cooldown it never saw. A completion
-            # settle defeated this way still wins through the chase.
-            expected_consecutive_failures = state.consecutive_failures if state is not None else None
+            return False
         if (
             settled_detail is None
             # An authoritative None was chosen after consulting continuity —
@@ -2970,7 +3057,13 @@ class _HTTPBridgeRetryCircuitMixin:
             # drop it with the same fence.
             self._http_bridge_retry_circuit_reconcile_watermarks[key] = clock_for(self).monotonic()
             resurrected = self._http_bridge_retry_circuits.get(key)
-            if resurrected is not None and resurrected is not state:
+            if (
+                resurrected is not None
+                and resurrected is not state
+                and not self._http_bridge_retry_circuit_has_active_half_open_lease(
+                    resurrected, now=clock_for(self).monotonic()
+                )
+            ):
                 self._http_bridge_retry_circuits.pop(key, None)
                 self._http_bridge_retry_circuit_loaded_keys.discard(key)
                 self._http_bridge_retry_circuit_persisted_keys.discard(key)

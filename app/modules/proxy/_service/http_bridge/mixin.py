@@ -128,6 +128,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _release_http_bridge_account_lease_deferring_cancellation,
     _require_http_bridge_bound_account_not_excluded,
     _reserve_http_bridge_unanchored_handoff,
+    _resolve_http_bridge_reconnect_preferred_candidate_id,
     _settle_failed_http_bridge_creation,
     _turn_keys,
 )
@@ -2006,7 +2007,10 @@ class _HTTPBridgeMixin(
             _complete_http_bridge_handoff(session, self._http_bridge_inflight_sessions)
 
         async def fail_owner_unavailable_after_probe(
-            detail: str = "previous_response_owner_unavailable", *, release_account_lease: bool = False
+            detail: str = "previous_response_owner_unavailable",
+            *,
+            release_account_lease: bool = False,
+            owner_loss: bool = True,
         ) -> None:
             await _fail_http_bridge_owner_unavailable_after_probe(
                 self,
@@ -2016,6 +2020,7 @@ class _HTTPBridgeMixin(
                 release_account_lease=release_selected_account_lease if release_account_lease else None,
                 complete_failed_handoff=complete_failed_handoff,
                 release_probe=self._release_http_bridge_retry_circuit_half_open,
+                owner_loss=owner_loss,
             )
 
         async def fail_connect_after_probe() -> None:
@@ -2084,19 +2089,14 @@ class _HTTPBridgeMixin(
         retry_same_account_once = not skip_same_account and session.account.id not in excluded_account_ids
 
         def resolve_preferred_candidate_id() -> str | None:
-            if skip_same_account:
-                return None
-            if hard_close_account_bound and session.account.id not in excluded_account_ids:
-                return session.account.id
-            if required_preferred_account_id is not None:
-                return required_preferred_account_id
-            if forced_refresh_account_id is not None:
-                return forced_refresh_account_id
-            if request_state.preferred_account_id is not None:
-                return request_state.preferred_account_id
-            if session.account.id not in excluded_account_ids:
-                return session.account.id
-            return None
+            return _resolve_http_bridge_reconnect_preferred_candidate_id(
+                session,
+                request_state,
+                skip_same_account=skip_same_account,
+                hard_close_account_bound=hard_close_account_bound,
+                excluded_account_ids=excluded_account_ids,
+                required_preferred_account_id=required_preferred_account_id,
+            )
 
         preferred_candidate_id: str | None = resolve_preferred_candidate_id()
         selected_account_lease: AccountLease | None = None
@@ -2104,12 +2104,9 @@ class _HTTPBridgeMixin(
         file_owner = request_state.file_required_preferred_account
 
         def record_selected_account_takeover(
-            selected_account_id: str | None, preferred_account_id: str | None = session.account.id
+            selected_id: str | None, preferred_id: str | None = session.account.id
         ) -> None:
-            _record_same_account_takeover(
-                preferred_account_id=preferred_account_id,
-                selected_account_id=selected_account_id,
-            )
+            _record_same_account_takeover(preferred_account_id=preferred_id, selected_account_id=selected_id)
 
         async def release_selected_account_lease() -> None:
             nonlocal selected_account_lease
@@ -2128,7 +2125,10 @@ class _HTTPBridgeMixin(
         async def abandon_selected_account_retry(selected_account: Any) -> None:
             nonlocal preferred_candidate_id
             if hard_close_account_bound or selected_account_model_replacement:
-                await fail_owner_unavailable_after_probe(release_account_lease=True)
+                await fail_owner_unavailable_after_probe(
+                    release_account_lease=True,
+                    owner_loss=hard_close_account_bound,
+                )
                 raise
             excluded_account_ids.add(selected_account.id)
             preferred_candidate_id = None

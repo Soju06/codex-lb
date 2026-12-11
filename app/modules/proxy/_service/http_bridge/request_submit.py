@@ -112,6 +112,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _record_continuity_fail_closed,
     _record_http_bridge_prewarm_outcome,
     _register_http_bridge_turn_state_aliases_locked,
+    _release_http_bridge_session_durable_lease,
     _release_http_bridge_unanchored_handoff,
 )
 from app.modules.proxy._service.http_bridge.quarantine import (
@@ -2753,76 +2754,84 @@ class _HTTPBridgeRequestSubmitMixin:
                 session.admission_waiter_count = max(0, session.admission_waiter_count - 1)
                 request_state.admission_waiter_preregistered = False
             retire_closed_session = session.closed and session.admission_waiter_count == 0
-        if (
-            request_state.recovery_attempt_fingerprint is not None
-            and not request_state.recovery_attempt_claimed
-            and not request_state.recovery_attempt_dispatched
-            and session.durable_session_id is not None
-            and session.durable_owner_epoch is not None
-        ):
-            rollback_recovery_attempt = getattr(self._durable_bridge, "rollback_recovery_attempt_before_dispatch", None)
-            if callable(rollback_recovery_attempt):
-                try:
-                    await _call_with_supported_optional_kwargs(
-                        rollback_recovery_attempt,
-                        optional_kwargs={},
-                        session_id=session.durable_session_id,
-                        api_key_id=session.key.api_key_id,
-                        instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
-                        owner_epoch=session.durable_owner_epoch,
-                        request_fingerprint=request_state.recovery_attempt_fingerprint,
-                    )
-                except Exception:
-                    logger.warning(
-                        "Failed to roll back pre-dispatch HTTP bridge recovery checkpoint request_id=%s",
-                        request_state.request_id,
-                        exc_info=True,
-                    )
-        if (
-            (request_state.operation_created or request_state.operation_rebound)
-            and request_state.operation_registered
-            and request_state.operation_id is not None
-            and not request_state.operation_dispatched
-            and session.durable_session_id is not None
-            and session.durable_owner_epoch is not None
-        ):
-            rollback_operation = getattr(self._durable_bridge, "rollback_operation_before_dispatch", None)
-            if callable(rollback_operation):
-                try:
-                    rolled_back = await _call_with_supported_optional_kwargs(
-                        rollback_operation,
-                        optional_kwargs={
-                            "restore_rebound": request_state.operation_rebound,
-                            "rebound_from_session_id": request_state.operation_rebound_from_session_id,
-                            "rebound_from_account_id": request_state.operation_rebound_from_account_id,
-                            "rebound_from_model": request_state.operation_rebound_from_model,
-                            "rebound_from_parent_response_id": request_state.operation_rebound_from_parent_response_id,
-                        },
-                        operation_id=request_state.operation_id,
-                        session_id=session.durable_session_id,
-                        instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
-                        owner_epoch=session.durable_owner_epoch,
-                    )
-                except Exception:
-                    rolled_back = False
-                    logger.warning(
-                        "Failed to roll back pre-dispatch HTTP bridge operation operation_id=%s",
-                        request_state.operation_id,
-                        exc_info=True,
-                    )
-                if rolled_back:
-                    request_state.operation_registered = False
-                    request_state.operation_created = False
-                    if request_state.operation_rebound:
-                        # The failed durable row was restored rather than
-                        # deleted. Preserve its identity so a capacity/gate
-                        # retry must rebind that exact fence before send.
-                        request_state.operation_rebind_required = True
-                        request_state.operation_rebound = False
-                    else:
-                        request_state.operation_id = None
-                        request_state.operation_fingerprint = None
-                        request_state.operation_parent_response_id = None
+        try:
+            if (
+                request_state.recovery_attempt_fingerprint is not None
+                and not request_state.recovery_attempt_claimed
+                and not request_state.recovery_attempt_dispatched
+                and session.durable_session_id is not None
+                and session.durable_owner_epoch is not None
+            ):
+                rollback_recovery_attempt = getattr(
+                    self._durable_bridge, "rollback_recovery_attempt_before_dispatch", None
+                )
+                if callable(rollback_recovery_attempt):
+                    try:
+                        await _call_with_supported_optional_kwargs(
+                            rollback_recovery_attempt,
+                            optional_kwargs={},
+                            session_id=session.durable_session_id,
+                            api_key_id=session.key.api_key_id,
+                            instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                            owner_epoch=session.durable_owner_epoch,
+                            request_fingerprint=request_state.recovery_attempt_fingerprint,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Failed to roll back pre-dispatch HTTP bridge recovery checkpoint request_id=%s",
+                            request_state.request_id,
+                            exc_info=True,
+                        )
+            if (
+                (request_state.operation_created or request_state.operation_rebound)
+                and request_state.operation_registered
+                and request_state.operation_id is not None
+                and not request_state.operation_dispatched
+                and session.durable_session_id is not None
+                and session.durable_owner_epoch is not None
+            ):
+                rollback_operation = getattr(self._durable_bridge, "rollback_operation_before_dispatch", None)
+                if callable(rollback_operation):
+                    try:
+                        rolled_back = await _call_with_supported_optional_kwargs(
+                            rollback_operation,
+                            optional_kwargs={
+                                "restore_rebound": request_state.operation_rebound,
+                                "rebound_from_session_id": request_state.operation_rebound_from_session_id,
+                                "rebound_from_account_id": request_state.operation_rebound_from_account_id,
+                                "rebound_from_model": request_state.operation_rebound_from_model,
+                                "rebound_from_parent_response_id": (
+                                    request_state.operation_rebound_from_parent_response_id
+                                ),
+                            },
+                            operation_id=request_state.operation_id,
+                            session_id=session.durable_session_id,
+                            instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                            owner_epoch=session.durable_owner_epoch,
+                        )
+                    except Exception:
+                        rolled_back = False
+                        logger.warning(
+                            "Failed to roll back pre-dispatch HTTP bridge operation operation_id=%s",
+                            request_state.operation_id,
+                            exc_info=True,
+                        )
+                    if rolled_back:
+                        request_state.operation_registered = False
+                        request_state.operation_created = False
+                        if request_state.operation_rebound:
+                            # The failed durable row was restored rather than
+                            # deleted. Preserve its identity so a capacity/gate
+                            # retry must rebind that exact fence before send.
+                            request_state.operation_rebind_required = True
+                            request_state.operation_rebound = False
+                        else:
+                            request_state.operation_id = None
+                            request_state.operation_fingerprint = None
+                            request_state.operation_parent_response_id = None
+        finally:
+            if getattr(session, "pending_durable_session_release", False):
+                await _release_http_bridge_session_durable_lease(self, session)
         self._cancel_request_state_api_key_reservation_heartbeat(request_state)
         if request_state.response_create_gate is not None:
             if gate_acquired or request_state.response_create_gate_acquired:

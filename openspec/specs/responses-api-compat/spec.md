@@ -811,11 +811,16 @@ If the owner request remains
 pending after the default lease window, has attempted `response.create`, and
 has not entered terminal settlement, the lease MUST remain exclusive and be
 renewed through its `bridge_request_deadline` when that deadline is later than
-the default window. Completion and failure settlement MUST carry the captured
-durable episode and process-local generation. A late settlement whose generation
-no longer matches the active lease MUST NOT mutate the retry circuit, including
-its failure count, cooldown, episode, or replacement probe ownership. This fence
-MUST NOT skip the old request's terminal delivery or account settlement.
+the default window. Under bounded retirement, once both the local lease window
+and the owning request's `bridge_request_deadline` have elapsed (or the owner
+session closes, enters terminal settlement, or leaves pending tracking), the
+owner is treated as non-live and the next local admission MAY install a
+replacement probe without waiting for terminal settlement. Completion and
+failure settlement MUST carry the captured durable episode and process-local
+generation. A late settlement whose generation no longer matches the active
+lease MUST NOT mutate the retry circuit, including its failure count, cooldown,
+episode, or replacement probe ownership. This fence MUST NOT skip the old
+request's terminal delivery or account settlement.
 These leases are process-local; each replica may manage
 only its own owner after a shared durable deadline elapses.
 
@@ -1068,6 +1073,19 @@ and durable circuit state.
   process-local generation
 - **THEN** the settlement is ignored
 - **AND** the replacement probe remains active
+
+#### Scenario: Bounded retirement replaces a probe past its request deadline
+
+- **GIVEN** a local half-open probe has attempted `response.create` and remains
+  pending without entering terminal settlement
+- **WHEN** both its local half-open lease window and its `bridge_request_deadline`
+  have elapsed
+- **THEN** the probe owner is treated as non-live
+- **AND** the next local admission MAY install a replacement probe with a new
+  process-local generation without waiting for the old request's terminal
+  settlement
+- **AND** any subsequent settlement from the retired owner MUST still carry its
+  captured generation and leave the replacement probe intact
 
 ### Requirement: Proxy continuity reset teardown is ordered and cancellation-safe
 

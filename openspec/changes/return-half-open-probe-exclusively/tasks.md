@@ -82,6 +82,10 @@
 ## Remaining delivery and policy gates
 
 - [x] Reconcile current upstream constants and extract reason-only incomplete classification into an independently based change, with reduced-only and both-order composition proof.
+- [x] Implement and specify bounded retirement when a probe outlives both its
+  local lease and `bridge_request_deadline`, keeping late settlement generation-fenced.
 - [ ] Resolve the sibling-failure and later owner-success settlement contract with the maintainer, then implement and verify the accepted rule.
-- [ ] Resolve the abandoned-probe expiry investigation or accepted ownership policy without releasing genuinely owned cleanup prematurely.
+- [ ] Resolve any remaining abandoned-probe expiry policy beyond the implemented
+  `bridge_request_deadline` bounded-retirement rule without releasing genuinely
+  owned cleanup prematurely.
 - [ ] Complete current-head hosted checks and maintainer review before merge; archive only after final verification.

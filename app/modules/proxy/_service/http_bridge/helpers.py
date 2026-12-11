@@ -138,6 +138,7 @@ from app.modules.proxy._service.support import (
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
     _REQUEST_TRANSPORT_HTTP,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
+    _call_with_supported_optional_kwargs,
     _disarm_pending_response_create_attempts,
     _http_bridge_session_supports_service_tier,
     _HTTPBridgeResponseCreateAttempt,
@@ -263,6 +264,92 @@ class _ReleaseHTTPBridgeRetryCircuitProbe(Protocol):
     ) -> Awaitable[bool]: ...
 
 
+def _resolve_http_bridge_reconnect_preferred_candidate_id(
+    session: "_HTTPBridgeSession",
+    request_state: "_WebSocketRequestState",
+    *,
+    skip_same_account: bool,
+    hard_close_account_bound: bool,
+    excluded_account_ids: set[str],
+    required_preferred_account_id: str | None,
+) -> str | None:
+    if skip_same_account:
+        return None
+    if hard_close_account_bound and session.account.id not in excluded_account_ids:
+        return session.account.id
+    if required_preferred_account_id is not None:
+        return required_preferred_account_id
+    if request_state.force_refresh_account_id is not None:
+        return request_state.force_refresh_account_id
+    if request_state.preferred_account_id is not None:
+        return request_state.preferred_account_id
+    if session.account.id not in excluded_account_ids:
+        return session.account.id
+    return None
+
+
+def _http_bridge_request_has_unsubmitted_durable_claim(
+    session: "_HTTPBridgeSession",
+    request_state: "_WebSocketRequestState",
+) -> bool:
+    if getattr(session, "durable_session_id", None) is None or getattr(session, "durable_owner_epoch", None) is None:
+        return False
+    has_recovery_claim = (
+        getattr(request_state, "recovery_attempt_fingerprint", None) is not None
+        and not getattr(request_state, "recovery_attempt_claimed", False)
+        and not getattr(request_state, "recovery_attempt_dispatched", False)
+    )
+    has_operation_claim = (
+        (getattr(request_state, "operation_created", False) or getattr(request_state, "operation_rebound", False))
+        and getattr(request_state, "operation_registered", False)
+        and getattr(request_state, "operation_id", None) is not None
+        and not getattr(request_state, "operation_dispatched", False)
+    )
+    return has_recovery_claim or has_operation_claim
+
+
+async def _abandon_http_bridge_model_replacement_after_probe(
+    service: _HTTPBridgeServiceProtocol,
+    session: "_HTTPBridgeSession",
+    *,
+    request_state: "_WebSocketRequestState",
+    release_account_lease: Callable[[], Awaitable[None]],
+    complete_failed_handoff: Callable[[], None],
+    release_probe: _ReleaseHTTPBridgeRetryCircuitProbe,
+) -> None:
+    """Clean up a failed model-replacement reconnect without falsifying owner loss."""
+
+    async def cleanup() -> None:
+        try:
+            await release_account_lease()
+        finally:
+            try:
+                complete_failed_handoff()
+            except (asyncio.CancelledError, Exception):
+                logger.warning(
+                    "HTTP bridge model-replacement handoff completion failed bridge_key=%s",
+                    _hash_identifier(session.key.affinity_key),
+                    exc_info=True,
+                )
+            try:
+                await release_probe(
+                    session,
+                    detail="model_replacement_connect_failed",
+                    probe_owner=request_state,
+                )
+            except (asyncio.CancelledError, Exception):
+                logger.warning(
+                    "HTTP bridge model-replacement probe release failed bridge_key=%s",
+                    _hash_identifier(session.key.affinity_key),
+                    exc_info=True,
+                )
+
+    cleanup_task = scheduler_for(service).create_task(cleanup())
+    _, cancellation = await _await_task_deferring_cancellation(cleanup_task)
+    if cancellation is not None:
+        raise cancellation
+
+
 async def _fail_http_bridge_owner_unavailable_after_probe(
     service: _HTTPBridgeServiceProtocol,
     session: "_HTTPBridgeSession",
@@ -272,8 +359,20 @@ async def _fail_http_bridge_owner_unavailable_after_probe(
     release_account_lease: Callable[[], Awaitable[None]] | None,
     complete_failed_handoff: Callable[[], None],
     release_probe: _ReleaseHTTPBridgeRetryCircuitProbe,
+    owner_loss: bool = True,
 ) -> None:
     """Finish owner-loss cleanup before surfacing cancellation or failure."""
+    if not owner_loss:
+        assert release_account_lease is not None
+        await _abandon_http_bridge_model_replacement_after_probe(
+            service,
+            session,
+            request_state=request_state,
+            release_account_lease=release_account_lease,
+            complete_failed_handoff=complete_failed_handoff,
+            release_probe=release_probe,
+        )
+        return
     lifecycle_lock_held = session.lifecycle_lock.statistics().owner == anyio.get_current_task()
     # Capture the caller before moving cleanup into a child task. A reader
     # awaiting this cleanup cannot also be cancelled and awaited by close.
@@ -344,6 +443,7 @@ async def _fail_http_bridge_owner_unavailable_after_probe(
                     _hash_identifier(session.key.affinity_key),
                     exc_info=True,
                 )
+            defer_durable_release = _http_bridge_request_has_unsubmitted_durable_claim(session, request_state)
             if transition_completed:
                 try:
                     await run_step(
@@ -357,14 +457,30 @@ async def _fail_http_bridge_owner_unavailable_after_probe(
                     # stable typed continuity error.  The bounded wrapper
                     # may return while the detached session is still tracked
                     # in the background.
-                    await service._close_http_bridge_session(session)
+                    if defer_durable_release:
+                        session.pending_durable_session_release = True
+                        await _call_with_supported_optional_kwargs(
+                            service._close_http_bridge_session,
+                            session,
+                            optional_kwargs={"release_durable_session": False},
+                        )
+                    else:
+                        await service._close_http_bridge_session(session)
             else:
                 # Do not return a probe whose session was not safely detached
                 # and disarmed.  The close still runs so its resources remain
                 # owned and discoverable while the transition error bubbles
                 # to the caller.
                 await settle_pending_owner_unavailable()
-                await service._close_http_bridge_session(session)
+                if defer_durable_release:
+                    session.pending_durable_session_release = True
+                    await _call_with_supported_optional_kwargs(
+                        service._close_http_bridge_session,
+                        session,
+                        optional_kwargs={"release_durable_session": False},
+                    )
+                else:
+                    await service._close_http_bridge_session(session)
 
     cleanup_task = scheduler_for(service).create_task(cleanup())
     _, cancellation = await _await_task_deferring_cancellation(cleanup_task)
@@ -410,19 +526,11 @@ async def _release_http_bridge_account_lease_deferring_cancellation(
     return cancellation
 
 
-async def _release_http_bridge_session_account_leases(
+async def _release_current_http_bridge_session_account_lease(
     service: Any,
     session: "_HTTPBridgeSession",
-    *,
-    release_none_when_empty: bool,
-) -> None:
-    """Release all session-owned account leases, retaining failed handles.
-
-    Resource close is single-flight, but a balancer can reject a release after
-    the socket has already closed. Keep those handles on the session so a
-    later close or explicit cleanup pass can retry them without repeating the
-    rest of transport teardown.
-    """
+) -> tuple[bool, set[str], list["AccountLease"]]:
+    """Release the current session account lease without taking ``pending_lock``."""
     failed_account_leases: list[AccountLease] = []
     attempted_lease_ids: set[str] = set()
 
@@ -431,8 +539,9 @@ async def _release_http_bridge_session_account_leases(
     # not prevent account capacity from being returned. The session is already
     # admission-closed before this helper runs, so no new current lease can be
     # attached while the release awaits.
-    current_account_lease = session.account_lease
+    current_account_lease = getattr(session, "account_lease", None)
     session.account_lease = None
+    had_current_lease = current_account_lease is not None
     if current_account_lease is not None:
         attempted_lease_ids.add(current_account_lease.lease_id)
         try:
@@ -440,10 +549,30 @@ async def _release_http_bridge_session_account_leases(
         except (asyncio.CancelledError, Exception):
             failed_account_leases.append(current_account_lease)
             logger.warning("Failed to release HTTP bridge account lease during close", exc_info=True)
+    return had_current_lease, attempted_lease_ids, failed_account_leases
 
-    async with session.pending_lock:
-        pending_account_leases = list(session.pending_account_lease_releases)
-        session.pending_account_lease_releases.clear()
+
+async def _drain_http_bridge_session_pending_account_leases(
+    service: Any,
+    session: "_HTTPBridgeSession",
+    *,
+    had_current_lease: bool,
+    attempted_lease_ids: set[str],
+    failed_account_leases: list["AccountLease"],
+    release_none_when_empty: bool,
+) -> None:
+    """Drain retained account-lease handles at the pending-settlement boundary."""
+    pending_lock = getattr(session, "pending_lock", None)
+    pending_releases = getattr(session, "pending_account_lease_releases", None)
+    if pending_releases is None:
+        pending_account_leases: list[AccountLease] = []
+    elif pending_lock is not None:
+        async with pending_lock:
+            pending_account_leases = list(pending_releases)
+            pending_releases.clear()
+    else:
+        pending_account_leases = list(pending_releases)
+        pending_releases.clear()
 
     deduplicated_leases: list[AccountLease] = []
     seen_lease_ids: set[str] = set(attempted_lease_ids)
@@ -452,7 +581,7 @@ async def _release_http_bridge_session_account_leases(
             seen_lease_ids.add(lease.lease_id)
             deduplicated_leases.append(lease)
 
-    if not current_account_lease and not deduplicated_leases and release_none_when_empty:
+    if not had_current_lease and not deduplicated_leases and release_none_when_empty:
         # Preserve the existing close-call contract for balancer doubles and
         # implementations that use a None release as an explicit close hook.
         try:
@@ -466,11 +595,47 @@ async def _release_http_bridge_session_account_leases(
             failed_account_leases.append(account_lease)
             logger.warning("Failed to release HTTP bridge account lease during close", exc_info=True)
     if failed_account_leases:
-        async with session.pending_lock:
-            existing_lease_ids = {lease.lease_id for lease in session.pending_account_lease_releases}
-            session.pending_account_lease_releases.extend(
+        if pending_releases is None:
+            session.pending_account_lease_releases = list(failed_account_leases)
+        elif pending_lock is not None:
+            async with pending_lock:
+                existing_lease_ids = {lease.lease_id for lease in pending_releases}
+                pending_releases.extend(
+                    lease for lease in failed_account_leases if lease.lease_id not in existing_lease_ids
+                )
+        else:
+            existing_lease_ids = {lease.lease_id for lease in pending_releases}
+            pending_releases.extend(
                 lease for lease in failed_account_leases if lease.lease_id not in existing_lease_ids
             )
+
+
+async def _release_http_bridge_session_account_leases(
+    service: Any,
+    session: "_HTTPBridgeSession",
+    *,
+    release_none_when_empty: bool,
+) -> None:
+    """Release all session-owned account leases, retaining failed handles.
+
+    Resource close is single-flight, but a balancer can reject a release after
+    the socket has already closed. Keep those handles on the session so a
+    later close or explicit cleanup pass can retry them without repeating the
+    rest of transport teardown.
+    """
+    (
+        had_current_lease,
+        attempted_lease_ids,
+        failed_account_leases,
+    ) = await _release_current_http_bridge_session_account_lease(service, session)
+    await _drain_http_bridge_session_pending_account_leases(
+        service,
+        session,
+        had_current_lease=had_current_lease,
+        attempted_lease_ids=attempted_lease_ids,
+        failed_account_leases=failed_account_leases,
+        release_none_when_empty=release_none_when_empty,
+    )
 
 
 def _http_bridge_session_has_account_lease_releases(session: "_HTTPBridgeSession") -> bool:
@@ -1791,32 +1956,13 @@ async def _settle_failed_http_bridge_creation(
         return superseded
 
 
-async def _close_http_bridge_session_resources(
+async def _release_http_bridge_session_durable_lease_resources(
     service: Any,
     session: "_HTTPBridgeSession",
-    *,
-    turn_state_lock_held: bool = False,
-    release_durable_session: bool = True,
 ) -> None:
-    session.closed = True
     durable_session_id = getattr(session, "durable_session_id", None)
     durable_owner_epoch = getattr(session, "durable_owner_epoch", None)
-    durable_release_allowed = release_durable_session and _http_bridge_durable_release_allowed(service, session)
-    if turn_state_lock_held:
-        service._unregister_http_bridge_turn_states_locked(session)
-        service._unregister_http_bridge_previous_response_ids_locked(session)
-    else:
-        await service._unregister_http_bridge_turn_states(session)
-        await service._unregister_http_bridge_previous_response_ids(session)
-    # Release the current session lease before awaiting pending-request
-    # ownership. Existing close callers rely on this order when a pending
-    # cleanup lock is held. A later close retries any handle retained after a
-    # transient release failure.
-    await _release_http_bridge_session_account_leases(
-        service,
-        session,
-        release_none_when_empty=True,
-    )
+    durable_release_allowed = _http_bridge_durable_release_allowed(service, session)
     durable_release_succeeded = durable_owner_epoch is None
     if durable_release_allowed:
         try:
@@ -1852,6 +1998,65 @@ async def _close_http_bridge_session_resources(
             owner_epoch=durable_owner_epoch,
             preserve_response_ids=pending_denied_response_ids,
         )
+
+
+async def _release_http_bridge_session_durable_lease(
+    service: Any,
+    session: "_HTTPBridgeSession",
+) -> None:
+    """Release a deferred durable session lease after pre-dispatch rollback."""
+    if not getattr(session, "pending_durable_session_release", False):
+        return
+    session.pending_durable_session_release = False
+
+    async def release() -> None:
+        await _release_http_bridge_session_durable_lease_resources(service, session)
+        async with service._http_bridge_lock:
+            close_task = getattr(session, "resource_close_task", None)
+            if (
+                service._http_bridge_detached_sessions.get(id(session)) is session
+                and (close_task is None or close_task.done())
+                and not _http_bridge_session_has_account_lease_releases(session)
+                and not getattr(session, "pending_durable_session_release", False)
+            ):
+                service._http_bridge_detached_sessions.pop(id(session), None)
+
+    release_task = scheduler_for(service).create_task(
+        release(),
+        name=f"http-bridge-durable-lease-release-{_hash_identifier(session.key.affinity_key)}",
+    )
+    _, cancellation = await _await_task_deferring_cancellation(release_task)
+    if cancellation is not None:
+        raise cancellation
+
+
+async def _close_http_bridge_session_resources(
+    service: Any,
+    session: "_HTTPBridgeSession",
+    *,
+    turn_state_lock_held: bool = False,
+    release_durable_session: bool = True,
+) -> None:
+    session.closed = True
+    if turn_state_lock_held:
+        service._unregister_http_bridge_turn_states_locked(session)
+        service._unregister_http_bridge_previous_response_ids_locked(session)
+    else:
+        await service._unregister_http_bridge_turn_states(session)
+        await service._unregister_http_bridge_previous_response_ids(session)
+    # Release only the current session lease before durable teardown, reader
+    # cancellation, and socket close. Retained handles are drained under
+    # ``pending_lock`` at the pending-settlement boundary so a wedged lock
+    # holder cannot stall socket or durable release.
+    (
+        had_current_lease,
+        attempted_lease_ids,
+        failed_account_leases,
+    ) = await _release_current_http_bridge_session_account_lease(service, session)
+    if release_durable_session:
+        if getattr(session, "pending_durable_session_release", False):
+            session.pending_durable_session_release = False
+        await _release_http_bridge_session_durable_lease_resources(service, session)
     upstream_reader = session.upstream_reader
     if upstream_reader is not None:
         if upstream_reader is asyncio.current_task():
@@ -1869,6 +2074,14 @@ async def _close_http_bridge_session_resources(
         await session.upstream.close()
     except Exception:
         logger.debug("Failed to close HTTP bridge upstream websocket", exc_info=True)
+    await _drain_http_bridge_session_pending_account_leases(
+        service,
+        session,
+        had_current_lease=had_current_lease,
+        attempted_lease_ids=attempted_lease_ids,
+        failed_account_leases=failed_account_leases,
+        release_none_when_empty=True,
+    )
     pending_requests = getattr(session, "pending_requests", None)
     pending_lock = getattr(session, "pending_lock", None)
     response_create_gate = getattr(session, "response_create_gate", None)
@@ -1912,18 +2125,28 @@ async def _close_http_bridge_session(
         if existing is not None and (
             not existing.done() or (not existing.cancelled() and existing.exception() is None)
         ):
-            if not existing.done() or not _http_bridge_session_has_account_lease_releases(session):
+            if not existing.done():
                 return existing
-            created = scheduler_for(service).create_task(
-                _release_http_bridge_session_account_leases(
-                    service,
-                    session,
-                    release_none_when_empty=False,
-                ),
-                name=f"http-bridge-account-lease-retry-{_hash_identifier(session.key.affinity_key)}",
-            )
-            session.resource_close_task = created
-            return created
+            if _http_bridge_session_has_account_lease_releases(session):
+                created = scheduler_for(service).create_task(
+                    _release_http_bridge_session_account_leases(
+                        service,
+                        session,
+                        release_none_when_empty=False,
+                    ),
+                    name=f"http-bridge-account-lease-retry-{_hash_identifier(session.key.affinity_key)}",
+                )
+                session.resource_close_task = created
+                return created
+            if release_durable_session and getattr(session, "pending_durable_session_release", False):
+                session.pending_durable_session_release = False
+                created = scheduler_for(service).create_task(
+                    _release_http_bridge_session_durable_lease_resources(service, session),
+                    name=f"http-bridge-durable-lease-retry-{_hash_identifier(session.key.affinity_key)}",
+                )
+                session.resource_close_task = created
+                return created
+            return existing
         created = scheduler_for(service).create_task(
             _close_http_bridge_session_resources(
                 service,
@@ -1952,15 +2175,21 @@ async def _close_http_bridge_session(
     # independently owned because cancellation can begin while its lock waits.
     async def finalize_detached_ownership() -> None:
         if turn_state_lock_held:
-            if service._http_bridge_detached_sessions.get(
-                id(session)
-            ) is session and not _http_bridge_session_has_account_lease_releases(session):
+            if (
+                service._http_bridge_detached_sessions.get(id(session)) is session
+                and session.resource_close_task is close_task
+                and not _http_bridge_session_has_account_lease_releases(session)
+                and not getattr(session, "pending_durable_session_release", False)
+            ):
                 service._http_bridge_detached_sessions.pop(id(session), None)
         else:
             async with service._http_bridge_lock:
-                if service._http_bridge_detached_sessions.get(
-                    id(session)
-                ) is session and not _http_bridge_session_has_account_lease_releases(session):
+                if (
+                    service._http_bridge_detached_sessions.get(id(session)) is session
+                    and session.resource_close_task is close_task
+                    and not _http_bridge_session_has_account_lease_releases(session)
+                    and not getattr(session, "pending_durable_session_release", False)
+                ):
                     service._http_bridge_detached_sessions.pop(id(session), None)
 
     ownership_task = scheduler_for(service).create_task(

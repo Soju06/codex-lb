@@ -193,9 +193,14 @@ The upstream reconciliation preserves both this change's probe scenarios and
 the synchronized cooldown-suppressed session-retirement scenarios. Existing
 terminal tests cover both text-decoded and native-interpreted events, and
 single-flight probe admission remains independent of the dashboard-managed
-upstream account-breaker toggle. The sibling eventual-success settlement and
-expiry policy questions remain unresolved; this integration does not change
-their behavior.
+upstream account-breaker toggle. The `bridge_request_deadline` bounded-retirement
+exception is implemented in this change: once both the local half-open lease and
+the owning request's `bridge_request_deadline` elapse, the owner is treated as
+non-live and admission may install a replacement probe without waiting for
+settlement, while late settlement from the retired owner stays generation-fenced.
+Separately, the sibling eventual-success settlement question and any broader
+probe-expiry policy beyond `bridge_request_deadline` remain unresolved; this
+integration does not change their behavior.
 
 The later reconciliation with upstream
 `0da41b64e802331faae01077c89e8c8580b4bce0` passes strict validation for all
@@ -204,9 +209,9 @@ unrelated strict-validation failures recorded above. The accepted HTTP
 continuation promotion uses soft, API-key-scoped locality; it does not grant
 hard-continuity replay or probe ownership. Chat reservation settlement remains
 with the actor that accepted it. Automation run claims use their upstream
-captured-budget contract, independently of the unresolved bridge-expiry
+captured-budget contract, independently of the unresolved broader probe-expiry
 policy. This reconciliation preserves those contracts without changing the
-sibling-success or probe-expiry decisions.
+sibling-success or broader probe-expiry decisions.
 
 
 ## Independent classifier extraction on current main
@@ -215,4 +220,4 @@ The 2026-09-09 reconciliation includes upstream `c0beaaadd96a89f0240582b5449bf4d
 
 Reason-only `response.incomplete` classification now belongs to the independent `count-http-bridge-incomplete-reason` change and issue #2273. This probe change uses the existing explicit-error classification for its delayed terminal ownership regression, so its tests do not require the other branch. Its circuit eligibility and continuity-provenance requirements remain intact. The stuck-gate reader-cleanup test uses upstream's current constant rather than the removed setting.
 
-Both branches start from the same current main. The reduced probe branch passes 103 focused cases on its own; the classifier passes 19 cases on its own. Applying them in either order produces the same tree, and the combined 122-case set passes. These local results do not resolve the sibling-success settlement or abandoned-probe expiry questions tracked in #2272, and do not establish hosted approval or merge readiness.
+Both branches start from the same current main. The reduced probe branch passes 103 focused cases on its own; the classifier passes 19 cases on its own. Applying them in either order produces the same tree, and the combined 122-case set passes. These local results do not resolve the sibling-success settlement or any broader abandoned-probe expiry questions beyond the implemented `bridge_request_deadline` bounded-retirement rule tracked in #2272, and do not establish hosted approval or merge readiness.

@@ -1772,7 +1772,10 @@ class _HTTPBridgeStreamingMixin:
                 and (not payload_looks_like_full_resend or durable_anchor_trimmable)
             )
             fresh_reattach_anchor_tombstoned = False
-            if payload_looks_like_full_resend and not _http_bridge_session_key_quarantined(self, bridge_session_key):
+            key_quarantined_or_poisoned = _http_bridge_session_key_quarantined(
+                self, bridge_session_key
+            ) or _http_bridge_session_key_poison_quarantined(self, bridge_session_key)
+            if payload_looks_like_full_resend and not key_quarantined_or_poisoned:
                 # A transitional abandonment tombstone fences the stored
                 # anchor the same way a quarantine does: a crash between a
                 # poison settle and its registration leaves the old
@@ -1785,9 +1788,7 @@ class _HTTPBridgeStreamingMixin:
                     tombstone_state is not None
                     and tombstone_state.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
                 )
-            if payload_looks_like_full_resend and (
-                _http_bridge_session_key_quarantined(self, bridge_session_key) or fresh_reattach_anchor_tombstoned
-            ):
+            if payload_looks_like_full_resend and (key_quarantined_or_poisoned or fresh_reattach_anchor_tombstoned):
                 # The previous attach on this key proved silent/wedged
                 # (#1534). The client's own payload already carries the full
                 # conversation, so send it unanchored on the fresh path

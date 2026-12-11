@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import weakref
 from dataclasses import dataclass
@@ -35,6 +36,12 @@ _HTTP_BRIDGE_QUARANTINE_TTL_SECONDS = 600.0
 _HTTP_BRIDGE_QUARANTINE_EVENTLESS_TIMEOUT_THRESHOLD = 2
 _HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES = 1024
 _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_KEYS_ATTR = "_http_bridge_quarantine_poison_overflow_keys"
+_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_GENERATIONS_ATTR = "_http_bridge_quarantine_poison_overflow_generations"
+_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_ATTR = "_http_bridge_quarantine_poison_overflow_bloom"
+_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_BYTES = 2048
+_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_BITS = _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_BYTES * 8
+_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_HASHES = 8
+_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_BUCKETS = 2
 
 _HTTP_BRIDGE_QUARANTINE_WEDGED_REATTACH_REASON = "reattach_missing_response_created"
 _HTTP_BRIDGE_QUARANTINE_REPEATED_EVENTLESS_REASON = "repeated_eventless_timeout"
@@ -98,6 +105,20 @@ class _HTTPBridgeQuarantineClearFence:
     generation: int | None = None
     raw_generation: int | None = None
     eventless_timeout_count: int = 0
+    overflow_generation: int | None = None
+
+
+class _UnsetQuarantineFence:
+    pass
+
+
+_UNSET_QUARANTINE_FENCE = _UnsetQuarantineFence()
+
+
+@dataclass(slots=True)
+class _HTTPBridgePoisonOverflowBloomBucket:
+    bits: bytearray
+    until: float
 
 
 def _http_bridge_quarantine_owner_ref(
@@ -184,13 +205,108 @@ def _http_bridge_quarantine_poison_overflow_registry(
     return overflow
 
 
+def _http_bridge_quarantine_poison_overflow_generations(
+    service: Any,
+) -> dict[_HTTPBridgeSessionKey, int]:
+    generations = getattr(service, _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_GENERATIONS_ATTR, None)
+    if not isinstance(generations, dict):
+        generations = {}
+        setattr(service, _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_GENERATIONS_ATTR, generations)
+    return generations
+
+
+def _http_bridge_quarantine_poison_overflow_bloom_buckets(
+    service: Any,
+) -> list[_HTTPBridgePoisonOverflowBloomBucket]:
+    buckets = getattr(service, _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_ATTR, None)
+    if not isinstance(buckets, list):
+        buckets = []
+        setattr(service, _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_ATTR, buckets)
+    return buckets
+
+
+def _poison_overflow_bloom_bit_positions(key: _HTTPBridgeSessionKey) -> tuple[int, ...]:
+    digest = hashlib.sha256(
+        f"{key.affinity_kind}\0{key.affinity_key}\0{key.api_key_id or ''}\0{key.strength or ''}".encode("utf-8")
+    ).digest()
+    return tuple(
+        int.from_bytes(digest[idx * 2 : idx * 2 + 2], "big") % _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_BITS
+        for idx in range(_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_HASHES)
+    )
+
+
+def _prune_http_bridge_quarantine_poison_overflow_bloom(
+    buckets: list[_HTTPBridgePoisonOverflowBloomBucket],
+    now: float,
+) -> None:
+    buckets[:] = [bucket for bucket in buckets if bucket.until > now]
+
+
+def _remember_http_bridge_quarantine_poison_overflow_bloom(
+    service: Any,
+    key: _HTTPBridgeSessionKey,
+    deadline: float,
+    now: float,
+) -> None:
+    """Record a rejected poison key in a fixed-size time-bounded Bloom fallback.
+
+    Called only when the exact overflow map is already full of unexpired
+    rejected-key entries, so active overflow fences are never evicted and
+    memory remains strictly O(1).
+    """
+    buckets = _http_bridge_quarantine_poison_overflow_bloom_buckets(service)
+    _prune_http_bridge_quarantine_poison_overflow_bloom(buckets, now)
+    target_bucket: _HTTPBridgePoisonOverflowBloomBucket | None = None
+    for bucket in buckets:
+        if bucket.until >= deadline:
+            target_bucket = bucket
+            break
+    if target_bucket is None:
+        if len(buckets) >= _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_BUCKETS:
+            oldest = buckets.pop(0)
+            newest = buckets[0]
+            for idx, byte in enumerate(oldest.bits):
+                newest.bits[idx] |= byte
+            newest.until = max(newest.until, oldest.until)
+        target_bucket = _HTTPBridgePoisonOverflowBloomBucket(
+            bits=bytearray(_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_BYTES),
+            until=deadline,
+        )
+        buckets.append(target_bucket)
+    for bit_pos in _poison_overflow_bloom_bit_positions(key):
+        target_bucket.bits[bit_pos >> 3] |= 1 << (bit_pos & 7)
+
+
+def _http_bridge_quarantine_poison_overflow_bloom_until(
+    service: Any,
+    key: _HTTPBridgeSessionKey,
+    now: float,
+) -> float:
+    buckets = getattr(service, _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_ATTR, None)
+    if not isinstance(buckets, list) or not buckets:
+        return 0.0
+    _prune_http_bridge_quarantine_poison_overflow_bloom(buckets, now)
+    if not buckets:
+        return 0.0
+    positions = _poison_overflow_bloom_bit_positions(key)
+    matched_until = 0.0
+    for bucket in buckets:
+        if bucket.until > matched_until and all(bucket.bits[pos >> 3] & (1 << (pos & 7)) for pos in positions):
+            matched_until = bucket.until
+    return matched_until
+
+
 def _prune_http_bridge_quarantine_poison_overflow(
     overflow: dict[_HTTPBridgeSessionKey, float],
     now: float,
+    *,
+    generations: dict[_HTTPBridgeSessionKey, int] | None = None,
 ) -> None:
     for key, deadline in list(overflow.items()):
         if deadline <= now:
             overflow.pop(key, None)
+            if generations is not None:
+                generations.pop(key, None)
     excess = len(overflow) - _HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES
     if excess > 0:
         for stale_key in sorted(
@@ -204,6 +320,8 @@ def _prune_http_bridge_quarantine_poison_overflow(
             ),
         )[:excess]:
             overflow.pop(stale_key, None)
+            if generations is not None:
+                generations.pop(stale_key, None)
 
 
 def _http_bridge_quarantine_poison_overflow_until(
@@ -213,8 +331,12 @@ def _http_bridge_quarantine_poison_overflow_until(
 ) -> float:
     """Return the bounded fail-closed window for one rejected poison key."""
     overflow = _http_bridge_quarantine_poison_overflow_registry(service)
-    _prune_http_bridge_quarantine_poison_overflow(overflow, now)
-    return overflow.get(key, 0.0)
+    generations = _http_bridge_quarantine_poison_overflow_generations(service)
+    _prune_http_bridge_quarantine_poison_overflow(overflow, now, generations=generations)
+    return max(
+        overflow.get(key, 0.0),
+        _http_bridge_quarantine_poison_overflow_bloom_until(service, key, now),
+    )
 
 
 def _remember_http_bridge_quarantine_poison_overflow(
@@ -228,28 +350,23 @@ def _remember_http_bridge_quarantine_poison_overflow(
     A registry full of active poison fences has no safe eviction candidate. A
     rejected poison arm therefore records only its own affected key in a
     bounded overflow map; unrelated keys stay unquarantined and later poison
-    arms on retained entries cannot extend another key's deadline.
+    arms on retained entries cannot extend another key's deadline. When the
+    overflow map is itself full of unexpired entries, additional rejected keys
+    spill into a fixed-size time-bounded Bloom fallback so existing active
+    overflow fences are never evicted.
     """
     overflow = _http_bridge_quarantine_poison_overflow_registry(service)
-    _prune_http_bridge_quarantine_poison_overflow(overflow, now)
+    generations = _http_bridge_quarantine_poison_overflow_generations(service)
+    _prune_http_bridge_quarantine_poison_overflow(overflow, now, generations=generations)
     ttl_seconds = _HTTP_BRIDGE_QUARANTINE_TTL_SECONDS
     if minimum_seconds is not None:
         ttl_seconds = max(ttl_seconds, minimum_seconds)
     deadline = now + ttl_seconds
-    if key not in overflow and len(overflow) >= _HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES:
-        excess = len(overflow) + 1 - _HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES
-        for stale_key in sorted(
-            overflow,
-            key=lambda candidate: (
-                overflow[candidate],
-                candidate.affinity_kind,
-                candidate.affinity_key,
-                candidate.api_key_id or "",
-                candidate.strength or "",
-            ),
-        )[:excess]:
-            overflow.pop(stale_key, None)
-    overflow[key] = max(overflow.get(key, 0.0), deadline)
+    if key in overflow or len(overflow) < _HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES:
+        overflow[key] = max(overflow.get(key, 0.0), deadline)
+        generations[key] = _next_http_bridge_quarantine_generation(service, _http_bridge_quarantine_registry(service))
+        return
+    _remember_http_bridge_quarantine_poison_overflow_bloom(service, key, deadline, now)
 
 
 def _admit_http_bridge_quarantine_key(
@@ -310,6 +427,7 @@ def _revoke_http_bridge_poison_quarantine(
     captured_eventless_timeout_count: int = 0,
     restore_reason: str | None = None,
     restore_until: float = 0.0,
+    overflow_generation: int | None = None,
 ) -> bool:
     """Remove a poison quarantine whose opening did not survive persistence.
 
@@ -325,61 +443,70 @@ def _revoke_http_bridge_poison_quarantine(
     and deadline are restored instead, since only the poison upgrade is what
     the lost race disproved.
     """
-    if generation is None:
-        return False
-    registry = _http_bridge_quarantine_registry(service)
-    entry = registry.get(key)
-    if (
-        entry is not None
-        and entry.reason == _HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON
-        # The poison provenance, not the raw generation: a weaker fence
-        # arming during the speculative window bumps the generation while
-        # the no-downgrade guard keeps the poison reason, and that must not
-        # let disproved poison evidence outlive its revocation.
-        and entry.poison_generation == generation
-    ):
-        now = clock_for(service).monotonic()
-        entry.poison_quarantined_until = 0.0
-        if entry.suppressed_weaker_reason is not None and entry.suppressed_weaker_until <= now:
-            entry.suppressed_weaker_reason = None
-            entry.suppressed_weaker_until = 0.0
-        if entry.suppressed_weaker_reason is not None and entry.suppressed_weaker_until > now:
-            entry.reason = entry.suppressed_weaker_reason
-            entry.quarantined_until = entry.suppressed_weaker_until
-            entry.suppressed_weaker_reason = None
-            entry.suppressed_weaker_until = 0.0
-            entry.poison_generation = 0
-            entry.poison_raw_generation = 0
-            entry.poison_eventless_timeout_count = 0
-            entry.generation = _next_http_bridge_quarantine_generation(service, registry)
-            return True
-        if restore_reason is not None and restore_until > now:
-            entry.reason = restore_reason
-            entry.quarantined_until = restore_until
-            entry.poison_generation = 0
-            entry.poison_raw_generation = 0
-            entry.poison_eventless_timeout_count = 0
-            entry.generation = _next_http_bridge_quarantine_generation(service, registry)
-            return True
+    revoked = False
+    now = clock_for(service).monotonic()
+    if generation is not None:
+        registry = _http_bridge_quarantine_registry(service)
+        entry = registry.get(key)
         if (
-            raw_generation is not None
-            and entry.generation != raw_generation
-            and entry.consecutive_eventless_timeouts > captured_eventless_timeout_count
+            entry is not None
+            and entry.reason == _HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON
+            and entry.poison_quarantined_until > now
+            # The poison provenance, not the raw generation: a weaker fence
+            # arming during the speculative window bumps the generation while
+            # the no-downgrade guard keeps the poison reason, and that must not
+            # let disproved poison evidence outlive its revocation.
+            and entry.poison_generation == generation
         ):
-            # A first eventless strike recorded after this speculative arm was
-            # captured advances only the raw generation. Revoke the disproved
-            # poison evidence without erasing that later strike, so the next
-            # timeout is still the second consecutive failure.
-            entry.reason = None
-            entry.quarantined_until = 0.0
-            entry.poison_generation = 0
-            entry.poison_raw_generation = 0
-            entry.poison_eventless_timeout_count = 0
             entry.poison_quarantined_until = 0.0
-            return True
-        registry.pop(key, None)
-        return True
-    return False
+            if entry.suppressed_weaker_reason is not None and entry.suppressed_weaker_until <= now:
+                entry.suppressed_weaker_reason = None
+                entry.suppressed_weaker_until = 0.0
+            if entry.suppressed_weaker_reason is not None and entry.suppressed_weaker_until > now:
+                entry.reason = entry.suppressed_weaker_reason
+                entry.quarantined_until = entry.suppressed_weaker_until
+                entry.suppressed_weaker_reason = None
+                entry.suppressed_weaker_until = 0.0
+                entry.poison_generation = 0
+                entry.poison_raw_generation = 0
+                entry.poison_eventless_timeout_count = 0
+                entry.generation = _next_http_bridge_quarantine_generation(service, registry)
+                revoked = True
+            elif restore_reason is not None and restore_until > now:
+                entry.reason = restore_reason
+                entry.quarantined_until = restore_until
+                entry.poison_generation = 0
+                entry.poison_raw_generation = 0
+                entry.poison_eventless_timeout_count = 0
+                entry.generation = _next_http_bridge_quarantine_generation(service, registry)
+                revoked = True
+            elif (
+                raw_generation is not None
+                and entry.generation != raw_generation
+                and entry.consecutive_eventless_timeouts > captured_eventless_timeout_count
+            ):
+                # A first eventless strike recorded after this speculative arm was
+                # captured advances only the raw generation. Revoke the disproved
+                # poison evidence without erasing that later strike, so the next
+                # timeout is still the second consecutive failure.
+                entry.reason = None
+                entry.quarantined_until = 0.0
+                entry.poison_generation = 0
+                entry.poison_raw_generation = 0
+                entry.poison_eventless_timeout_count = 0
+                entry.poison_quarantined_until = 0.0
+                revoked = True
+            else:
+                registry.pop(key, None)
+                revoked = True
+    if overflow_generation is not None:
+        overflow = _http_bridge_quarantine_poison_overflow_registry(service)
+        overflow_generations = _http_bridge_quarantine_poison_overflow_generations(service)
+        if key in overflow and overflow_generations.get(key) == overflow_generation:
+            overflow.pop(key, None)
+            overflow_generations.pop(key, None)
+            revoked = True
+    return revoked
 
 
 def _http_bridge_request_state_wedged_reattach(request_state: _WebSocketRequestState) -> bool:
@@ -514,13 +641,18 @@ def _http_bridge_poison_quarantine_arm_fence_details(
     registry = _http_bridge_quarantine_registry(service)
     now = clock_for(service).monotonic()
     _prune_http_bridge_quarantine_registry(registry, now)
+    overflow = _http_bridge_quarantine_poison_overflow_registry(service)
+    overflow_generations = _http_bridge_quarantine_poison_overflow_generations(service)
+    _prune_http_bridge_quarantine_poison_overflow(overflow, now, generations=overflow_generations)
+    overflow_generation = overflow_generations.setdefault(key, 0) if overflow.get(key, 0.0) > now else None
     entry = registry.get(key)
     if entry is None or not _http_bridge_quarantine_has_active_poison(entry, now):
-        return _HTTPBridgeQuarantineClearFence()
+        return _HTTPBridgeQuarantineClearFence(overflow_generation=overflow_generation)
     return _HTTPBridgeQuarantineClearFence(
         generation=entry.poison_generation,
         raw_generation=entry.poison_raw_generation,
         eventless_timeout_count=entry.poison_eventless_timeout_count,
+        overflow_generation=overflow_generation,
     )
 
 
@@ -606,6 +738,7 @@ def _quarantine_http_bridge_session(
             entry.poison_raw_generation = entry.generation
             entry.poison_eventless_timeout_count = entry.consecutive_eventless_timeouts
             overflow_deadline = _http_bridge_quarantine_poison_overflow_registry(service).pop(session.key, 0.0)
+            _http_bridge_quarantine_poison_overflow_generations(service).pop(session.key, None)
             entry.poison_quarantined_until = max(
                 entry.poison_quarantined_until,
                 now + ttl_seconds,
@@ -697,8 +830,8 @@ def _clear_http_bridge_quarantine(
     service: Any,
     session: _HTTPBridgeSession,
     *,
-    key_generation: int | None = None,
-    key_raw_generation: int | None = None,
+    key_generation: int | None | _UnsetQuarantineFence = _UNSET_QUARANTINE_FENCE,
+    key_raw_generation: int | None | _UnsetQuarantineFence = _UNSET_QUARANTINE_FENCE,
     key_eventless_timeout_count: int = 0,
     key_generation_captured: bool = False,
     additional_key: _HTTPBridgeSessionKey | None = None,
@@ -720,21 +853,27 @@ def _clear_http_bridge_quarantine(
     provenance so only a first strike recorded after capture is retained.
     """
     registry = _http_bridge_quarantine_registry(service)
+    resolved_key_generation: int | None
+    resolved_key_raw_generation: int | None
     if additional_key == session.key:
         # A same-key recovery carries the origin fence separately from the
         # completing session's primary fence. It is the stronger authority:
         # use it before the primary clear runs, so an observed absence stays
         # an absence fence instead of being replaced by an auto-captured
         # generation for the entry armed during recovery.
-        key_generation = additional_key_generation
-        key_raw_generation = additional_key_raw_generation
+        resolved_key_generation = additional_key_generation
+        resolved_key_raw_generation = additional_key_raw_generation
         key_eventless_timeout_count = additional_key_eventless_timeout_count
-        key_generation_captured = True
-    elif not key_generation_captured:
+    elif not key_generation_captured and isinstance(key_generation, _UnsetQuarantineFence):
         fence = _http_bridge_quarantine_clear_fence_details(service, session.key)
-        key_generation = fence.generation
-        key_raw_generation = fence.raw_generation
+        resolved_key_generation = fence.generation
+        resolved_key_raw_generation = fence.raw_generation
         key_eventless_timeout_count = fence.eventless_timeout_count
+    else:
+        resolved_key_generation = None if isinstance(key_generation, _UnsetQuarantineFence) else key_generation
+        resolved_key_raw_generation = (
+            None if isinstance(key_raw_generation, _UnsetQuarantineFence) else key_raw_generation
+        )
     now = clock_for(service).monotonic()
 
     def clear_fenced(
@@ -828,8 +967,8 @@ def _clear_http_bridge_quarantine(
 
     if clear_fenced(
         session.key,
-        key_generation,
-        key_raw_generation,
+        resolved_key_generation,
+        resolved_key_raw_generation,
         key_eventless_timeout_count,
         is_primary=True,
     ):

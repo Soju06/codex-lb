@@ -8176,8 +8176,9 @@ async def test_http_bridge_completion_preserves_first_strike_recorded_during_ret
     async def arm_quarantine_during_settlement(
         completing_session: proxy_service._HTTPBridgeSession,
         **_: Any,
-    ) -> None:
+    ) -> bool:
         http_bridge_quarantine_module._record_http_bridge_quarantine_eventless_timeout(service, completing_session)
+        return True
 
     monkeypatch.setattr(service, "_clear_http_bridge_retry_circuit", arm_quarantine_during_settlement)
 
@@ -8245,13 +8246,14 @@ async def test_http_bridge_completion_preserves_existing_first_strike_generation
     async def record_first_strike_after_settlement_yields(
         completing_session: proxy_service._HTTPBridgeSession,
         **_: Any,
-    ) -> None:
+    ) -> bool:
         settlement_started.set()
         await release_settlement.wait()
         http_bridge_quarantine_module._record_http_bridge_quarantine_eventless_timeout(
             service,
             completing_session,
         )
+        return True
 
     monkeypatch.setattr(service, "_clear_http_bridge_retry_circuit", record_first_strike_after_settlement_yields)
 
@@ -37002,11 +37004,11 @@ def test_http_bridge_quarantine_first_strike_survives_detached_predecessor_compl
     replacement = _make_bridge_session(key=predecessor.key)
     service._http_bridge_sessions = {predecessor.key: replacement}
 
-    http_bridge_quarantine_module._record_http_bridge_quarantine_eventless_timeout(service, predecessor)
+    http_bridge_quarantine_module._record_http_bridge_quarantine_eventless_timeout(service, replacement)
     entry = http_bridge_quarantine_module._http_bridge_quarantine_registry(service)[predecessor.key]
     assert entry.consecutive_eventless_timeouts == 1
     assert entry.owner_ref is not None
-    assert entry.owner_ref() is predecessor
+    assert entry.owner_ref() is replacement
 
     predecessor.quarantined = False
     http_bridge_quarantine_module._clear_http_bridge_quarantine(service, predecessor)
@@ -37014,7 +37016,7 @@ def test_http_bridge_quarantine_first_strike_survives_detached_predecessor_compl
     current_entry = http_bridge_quarantine_module._http_bridge_quarantine_registry(service)[predecessor.key]
     assert current_entry.consecutive_eventless_timeouts == 1
     assert current_entry.owner_ref is not None
-    assert current_entry.owner_ref() is predecessor
+    assert current_entry.owner_ref() is replacement
 
 
 def test_http_bridge_quarantine_clear_rejects_ownerless_entry_without_canonical_session() -> None:
@@ -49389,3 +49391,224 @@ async def test_http_bridge_reader_stamps_the_upstream_terminal_when_it_parses_th
 
     assert observed == {"terminal_at": 112.0, "finalizer_entered_at": 122.0}
     assert request_state.upstream_terminal_at == 112.0
+
+
+def test_http_bridge_poison_overflow_preserves_older_rejected_key_past_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = VirtualClock(monotonic_value=1000.0)
+    monkeypatch.setattr(http_bridge_quarantine_module, "_HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES", 1)
+    service = SimpleNamespace(_clock=clock)
+    primary = _make_bridge_session(key_value="overflow-cap-primary")
+    rejected_b = _make_bridge_session(key_value="overflow-cap-b")
+    rejected_c = _make_bridge_session(key_value="overflow-cap-c")
+    unrelated = _make_bridge_session(key_value="overflow-cap-unrelated")
+
+    assert http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service,
+        primary,
+        reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+        minimum_seconds=700.0,
+    )
+    assert not http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service,
+        rejected_b,
+        reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+        minimum_seconds=650.0,
+    )
+    assert not http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service,
+        rejected_c,
+        reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+        minimum_seconds=650.0,
+    )
+
+    registry = http_bridge_quarantine_module._http_bridge_quarantine_registry(service)
+    overflow = http_bridge_quarantine_module._http_bridge_quarantine_poison_overflow_registry(service)
+    assert len(registry) == 1
+    assert len(overflow) == 1
+    assert http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, primary.key)
+    assert http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, rejected_b.key)
+    assert http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, rejected_c.key)
+    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, unrelated.key)
+
+    clock.advance(701.0)
+    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, rejected_b.key)
+    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, rejected_c.key)
+    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, unrelated.key)
+
+
+def test_http_bridge_quarantine_clear_respects_explicit_and_omitted_fences() -> None:
+    service = SimpleNamespace()
+    session = _make_bridge_session(key_value="clear-fence-distinction")
+    service._http_bridge_sessions = {session.key: session}
+    http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service,
+        session,
+        reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_WEDGED_REATTACH_REASON,
+    )
+    registry = http_bridge_quarantine_module._http_bridge_quarantine_registry(service)
+    gen_one = registry[session.key].generation
+    http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service,
+        session,
+        reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_WEDGED_REATTACH_REASON,
+    )
+    gen_two = registry[session.key].generation
+    assert gen_two > gen_one
+
+    # Explicit None means observed absence -> must not clear generation 2.
+    http_bridge_quarantine_module._clear_http_bridge_quarantine(service, session, key_generation=None)
+    assert session.key in registry
+
+    # Explicit stale fence without key_generation_captured -> must not replace with gen_two.
+    http_bridge_quarantine_module._clear_http_bridge_quarantine(service, session, key_generation=gen_one)
+    assert session.key in registry
+
+    # Explicit matching fence without key_generation_captured -> clears generation 2.
+    http_bridge_quarantine_module._clear_http_bridge_quarantine(service, session, key_generation=gen_two)
+    assert session.key not in registry
+
+    # Omitted fence -> captures at call time and clears.
+    http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service,
+        session,
+        reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_WEDGED_REATTACH_REASON,
+    )
+    assert session.key in registry
+    http_bridge_quarantine_module._clear_http_bridge_quarantine(service, session)
+    assert session.key not in registry
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_revokes_disproved_overflow_poison_preserving_newer_arm_and_weaker_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(http_bridge_quarantine_module, "_HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES", 1)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    primary = _make_bridge_session(key_value="revoke-overflow-primary")
+    target = _make_bridge_session(key_value="revoke-overflow-target")
+
+    # Fill primary registry slot with active poison.
+    assert http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service,
+        primary,
+        reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+    )
+    # Arm overflow poison on target.
+    assert not http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service,
+        target,
+        reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+    )
+    assert http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, target.key)
+
+    # Disproved durable reconciliation (zero-failure, non-tombstone row) revokes overflow poison.
+    service._durable_bridge = SimpleNamespace(
+        lookup_retry_circuit=AsyncMock(
+            return_value=SimpleNamespace(
+                consecutive_failures=0,
+                cooldown_until_epoch=0.0,
+                last_detail=None,
+                updated_at_epoch=time.time(),
+            )
+        )
+    )
+    await service._load_http_bridge_retry_circuit(target)
+    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, target.key)
+
+    # A newer overflow arm installed during lookup survives revocation of the older arm;
+    # independent weaker registry evidence also survives overflow revocation.
+    assert not http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service,
+        target,
+        reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+    )
+    rearm_started = asyncio.Event()
+
+    async def lookup_with_concurrent_rearm(**_kwargs: object) -> Any:
+        assert not http_bridge_quarantine_module._quarantine_http_bridge_session(
+            service,
+            target,
+            reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+        )
+        rearm_started.set()
+        return SimpleNamespace(
+            consecutive_failures=0,
+            cooldown_until_epoch=0.0,
+            last_detail=None,
+            updated_at_epoch=time.time(),
+        )
+
+    service._durable_bridge = SimpleNamespace(lookup_retry_circuit=lookup_with_concurrent_rearm)
+    await service._load_http_bridge_retry_circuit(target)
+    assert rearm_started.is_set()
+    assert http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, target.key)
+
+    # Now verify weaker evidence on primary slot survives when target's overflow poison is revoked.
+    registry = http_bridge_quarantine_module._http_bridge_quarantine_registry(service)
+    registry.pop(primary.key, None)
+    assert http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service,
+        target,
+        reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_WEDGED_REATTACH_REASON,
+    )
+    # Manually simulate overflow + independent weaker registry entry on target.
+    http_bridge_quarantine_module._remember_http_bridge_quarantine_poison_overflow(
+        service, target.key, time.monotonic(), None
+    )
+    service._durable_bridge = SimpleNamespace(
+        lookup_retry_circuit=AsyncMock(
+            return_value=SimpleNamespace(
+                consecutive_failures=0,
+                cooldown_until_epoch=0.0,
+                last_detail=None,
+                updated_at_epoch=time.time(),
+            )
+        )
+    )
+    await service._load_http_bridge_retry_circuit(target)
+    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, target.key)
+    assert http_bridge_quarantine_module._http_bridge_session_key_quarantined(service, target.key)
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_speculative_overflow_poison_rollback_on_clean_persist_merge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(http_bridge_quarantine_module, "_HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES", 1)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    primary = _make_bridge_session(key_value="speculative-overflow-primary")
+    target = _make_bridge_session(key_value="speculative-overflow-target")
+
+    assert http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service,
+        primary,
+        reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+    )
+    cast(Any, service)._http_bridge_retry_circuits[target.key] = SimpleNamespace(
+        consecutive_failures=1,
+        cooldown_until=0.0,
+        last_detail="stream_incomplete",
+        last_touched_monotonic=time.monotonic(),
+        persisted_updated_at_epoch=100.0,
+        admission_generation=0,
+        last_failure_monotonic=0.0,
+        last_durable_load_monotonic=0.0,
+        owed_poison_detail=None,
+    )
+    service._durable_bridge = SimpleNamespace(
+        lookup_retry_circuit=AsyncMock(return_value=None),
+        persist_retry_circuit=AsyncMock(
+            return_value=SimpleNamespace(
+                consecutive_failures=0,
+                cooldown_until_epoch=0.0,
+                last_detail=None,
+                updated_at_epoch=200.0,
+                admission_generation=0,
+            )
+        ),
+    )
+
+    await service._record_http_bridge_retry_circuit_failure(target, detail="stream_incomplete")
+    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, target.key)

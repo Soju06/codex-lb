@@ -127,12 +127,10 @@ async def test_healthy_completion_clears_observed_weaker_tail_but_preserves_new_
         durable_lookup.assert_awaited_once()
         assert session.key not in persisted_keys
         overflow = quarantine._http_bridge_quarantine_poison_overflow_registry(service)
+        assert session.key not in overflow
         if race == "poison":
-            assert session.key not in overflow
             assert after is not None
-            assert after.poison_quarantined_until == max(2200.0, clock.monotonic() + 600.0)
-        else:
-            assert overflow.get(session.key) == 2200.0
+            assert after.poison_quarantined_until == clock.monotonic() + 600.0
     if race is None:
         assert after is None
         assert not session.quarantined

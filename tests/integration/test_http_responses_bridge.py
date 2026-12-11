@@ -17570,7 +17570,8 @@ class _DeniesAnchoredTurnUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
 @pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
 @pytest.mark.parametrize("fence", ["tombstone", "poison"])
 @pytest.mark.parametrize(
-    "request_kind", ["full", "cached-miss", "delta", "explicit", "sibling", "other-scope", "conversation"]
+    "request_kind",
+    ["full", "cached-miss", "delta", "explicit", "sibling", "other-scope", "conversation", "conversation-resend"],
 )
 @pytest.mark.parametrize("identity", ["thread", "legacy-session"])
 async def test_http_bridge_split_turn_state_row_honors_thread_anchor_fence(
@@ -17685,6 +17686,8 @@ async def test_http_bridge_split_turn_state_row_honors_thread_anchor_fence(
         retry_body["input"] = "continue"
     elif request_kind == "conversation":
         retry_body.update(input="continue", conversation="conv_split")
+    elif request_kind == "conversation-resend":
+        retry_body["conversation"] = "conv_split"
     elif request_kind == "explicit":
         retry_body["previous_response_id"] = response_id
     async with _client_reporting_committed_stream_failures(app_instance) as client:
@@ -17711,7 +17714,7 @@ async def test_http_bridge_split_turn_state_row_honors_thread_anchor_fence(
     if request_kind in {"full", "cached-miss"}:
         assert "previous_response_id" not in forwarded
         assert forwarded["input"] == full_input
-    elif request_kind == "conversation":
+    elif request_kind in {"conversation", "conversation-resend"}:
         assert forwarded["conversation"] == "conv_split"
         assert "previous_response_id" not in forwarded
     else:

@@ -658,6 +658,17 @@
       ]
     },
     {
+      "login": "codex",
+      "name": "Codex",
+      "avatar_url": "https://avatars.githubusercontent.com/u/267193182?v=4",
+      "profile": "https://github.com/codex",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
+    },
+    {
       "login": "onlysdesign-ui",
       "name": "onlysdesign-ui",
       "avatar_url": "https://avatars.githubusercontent.com/u/251030415?v=4",

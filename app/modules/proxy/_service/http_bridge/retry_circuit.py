@@ -13,10 +13,12 @@ from app.core.errors import HTTP_BRIDGE_EVENTLESS_TIMEOUT_CODE
 from app.core.metrics.prometheus import PROMETHEUS_AVAILABLE, http_bridge_retry_circuit_total
 from app.modules.proxy._service.http_bridge.quarantine import (
     _HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
-    _http_bridge_quarantine_clear_fence,
-    _http_bridge_quarantine_generation,
+    _http_bridge_poison_quarantine_arm_fence_details,
+    _http_bridge_quarantine_clear_fence_details,
     _http_bridge_quarantine_registry,
     _http_bridge_session_key_poison_quarantined,
+    _HTTPBridgeQuarantineClearFence,
+    _log_http_bridge_quarantine_admission_rejected,
     _quarantine_http_bridge_session,
     _revoke_http_bridge_poison_quarantine,
 )
@@ -115,6 +117,23 @@ def _http_bridge_poison_quarantine_minimum_seconds(cooldown_remaining: float) ->
     same span the durable retry-circuit row already reserves for itself.
     """
     return max(0.0, cooldown_remaining) + _HTTP_BRIDGE_RETRY_CIRCUIT_HALF_OPEN_LEASE_SECONDS
+
+
+def _revoke_http_bridge_poison_quarantine_at_arm_fence(
+    service: Any,
+    key: _HTTPBridgeSessionKey,
+    *,
+    fence: _HTTPBridgeQuarantineClearFence | None = None,
+) -> bool:
+    resolved_fence = fence if fence is not None else _http_bridge_poison_quarantine_arm_fence_details(service, key)
+    return _revoke_http_bridge_poison_quarantine(
+        service,
+        key,
+        generation=resolved_fence.generation,
+        raw_generation=resolved_fence.raw_generation,
+        captured_eventless_timeout_count=resolved_fence.eventless_timeout_count,
+        overflow_generation=resolved_fence.overflow_generation,
+    )
 
 
 def _http_bridge_retry_circuit_suppression_message(block_reason: str, retry_after_seconds: int) -> str:
@@ -413,6 +432,27 @@ class _HTTPBridgeRetryCircuitMixin:
             current_state = self._http_bridge_retry_circuits.get(session.key)
             return current_state.consecutive_failures if current_state is not None else 0
 
+    async def _http_bridge_retry_circuit_fences_anchor(
+        self: Any,
+        key: _HTTPBridgeSessionKey,
+    ) -> bool:
+        """Return whether durable-reconciled circuit state fences the stored anchor.
+
+        Covers both transitional ``anchor_abandoned`` tombstones and active
+        at-threshold poison episodes whose key could not be admitted to the
+        bounded in-memory quarantine or exact overflow map.
+        """
+        async with self._http_bridge_retry_circuit_lock:
+            state = self._http_bridge_retry_circuits.get(key)
+        if state is None:
+            return False
+        if state.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL:
+            return True
+        threshold = max(1, _HTTP_BRIDGE_RETRY_CIRCUIT_FAILURE_THRESHOLD)
+        return (
+            state.consecutive_failures >= threshold and _http_bridge_anchor_poison_detail(state.last_detail) is not None
+        )
+
     async def _await_http_bridge_retry_circuit_attempt_settlement(
         self: Any,
         session: _HTTPBridgeSession,
@@ -544,6 +584,7 @@ class _HTTPBridgeRetryCircuitMixin:
             return True
 
         now_monotonic = clock_for(self).monotonic()
+        pre_lookup_arm_fence = _http_bridge_poison_quarantine_arm_fence_details(self, key)
         async with self._http_bridge_retry_circuit_lock:
             self._prune_http_bridge_retry_circuit_state(now_monotonic)
             local_state = self._http_bridge_retry_circuits.get(key)
@@ -613,11 +654,7 @@ class _HTTPBridgeRetryCircuitMixin:
                         # — settled or purged by another replica — and a
                         # remotely recovered key must not stay suppressed
                         # for the stale deadline.
-                        _revoke_http_bridge_poison_quarantine(
-                            self,
-                            key,
-                            generation=_http_bridge_quarantine_clear_fence(self, key),
-                        )
+                        _revoke_http_bridge_poison_quarantine_at_arm_fence(self, key, fence=pre_lookup_arm_fence)
             return True
 
         now_epoch = clock_for(self).time()
@@ -720,11 +757,7 @@ class _HTTPBridgeRetryCircuitMixin:
                         if _http_bridge_session_key_poison_quarantined(self, key):
                             # The expired row just purged is the episode this
                             # quarantine fenced; it ended long ago.
-                            _revoke_http_bridge_poison_quarantine(
-                                self,
-                                key,
-                                generation=_http_bridge_quarantine_clear_fence(self, key),
-                            )
+                            _revoke_http_bridge_poison_quarantine_at_arm_fence(self, key, fence=pre_lookup_arm_fence)
                 return True
 
         cooldown_remaining = max(0.0, persisted.cooldown_until_epoch - now_epoch)
@@ -888,18 +921,19 @@ class _HTTPBridgeRetryCircuitMixin:
             # the poisoned anchor. The re-arm extends the deadline against
             # the adopted cooldown and refreshes the poison provenance to
             # the lineage that now owns the row.
-            _quarantine_http_bridge_session(
+            installed = _quarantine_http_bridge_session(
                 self,
                 session,
                 reason=_HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
                 minimum_seconds=_http_bridge_poison_quarantine_minimum_seconds(poison_cooldown_remaining),
             )
+            if not installed:
+                _log_http_bridge_quarantine_admission_rejected(
+                    session,
+                    reason=_HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+                )
         elif revoke_stale_poison_quarantine and _http_bridge_session_key_poison_quarantined(self, key):
-            _revoke_http_bridge_poison_quarantine(
-                self,
-                key,
-                generation=_http_bridge_quarantine_clear_fence(self, key),
-            )
+            _revoke_http_bridge_poison_quarantine_at_arm_fence(self, key, fence=pre_lookup_arm_fence)
         return True
 
     async def _persist_http_bridge_retry_circuit(
@@ -1605,6 +1639,9 @@ class _HTTPBridgeRetryCircuitMixin:
             if duplicate_attempt is None:
                 assert state is not None
                 armed_quarantine_generation: int | None = None
+                armed_quarantine_raw_generation: int | None = None
+                armed_quarantine_eventless_timeout_count = 0
+                armed_quarantine_overflow_generation: int | None = None
                 pre_arm_quarantine_reason: str | None = None
                 pre_arm_quarantine_until = 0.0
                 if quarantine_poisoned_anchor:
@@ -1619,15 +1656,27 @@ class _HTTPBridgeRetryCircuitMixin:
                     ):
                         pre_arm_quarantine_reason = prior_entry.reason
                         pre_arm_quarantine_until = prior_entry.quarantined_until
-                    _quarantine_http_bridge_session(
+                    installed = _quarantine_http_bridge_session(
                         self,
                         session,
                         reason=_HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
                         minimum_seconds=_http_bridge_poison_quarantine_minimum_seconds(quarantine_cooldown_remaining),
                     )
-                    # Captured so a lost cross-replica race can revoke exactly
-                    # this speculative arm and nothing re-armed after it.
-                    armed_quarantine_generation = _http_bridge_quarantine_generation(self, session.key)
+                    if installed:
+                        # Captured so a lost cross-replica race can revoke exactly
+                        # this speculative arm and nothing re-armed after it.
+                        armed_quarantine_fence = _http_bridge_quarantine_clear_fence_details(self, session.key)
+                        armed_quarantine_generation = armed_quarantine_fence.generation
+                        armed_quarantine_raw_generation = armed_quarantine_fence.raw_generation
+                        armed_quarantine_eventless_timeout_count = armed_quarantine_fence.eventless_timeout_count
+                    else:
+                        armed_quarantine_overflow_generation = _http_bridge_poison_quarantine_arm_fence_details(
+                            self, session.key
+                        ).overflow_generation
+                        _log_http_bridge_quarantine_admission_rejected(
+                            session,
+                            reason=_HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+                        )
                 recorded_failures = await self._record_http_bridge_retry_circuit_failure_locked(
                     session,
                     state,
@@ -1636,6 +1685,9 @@ class _HTTPBridgeRetryCircuitMixin:
                     quarantine_poisoned_anchor=quarantine_poisoned_anchor,
                     quarantine_cooldown_remaining=quarantine_cooldown_remaining,
                     armed_quarantine_generation=armed_quarantine_generation,
+                    armed_quarantine_raw_generation=armed_quarantine_raw_generation,
+                    armed_quarantine_eventless_timeout_count=armed_quarantine_eventless_timeout_count,
+                    armed_quarantine_overflow_generation=armed_quarantine_overflow_generation,
                     pre_arm_quarantine_reason=pre_arm_quarantine_reason,
                     pre_arm_quarantine_until=pre_arm_quarantine_until,
                 )
@@ -1659,6 +1711,9 @@ class _HTTPBridgeRetryCircuitMixin:
         quarantine_poisoned_anchor: bool,
         quarantine_cooldown_remaining: float,
         armed_quarantine_generation: int | None = None,
+        armed_quarantine_raw_generation: int | None = None,
+        armed_quarantine_eventless_timeout_count: int = 0,
+        armed_quarantine_overflow_generation: int | None = None,
         pre_arm_quarantine_reason: str | None = None,
         pre_arm_quarantine_until: float = 0.0,
     ) -> int | None:
@@ -1740,19 +1795,27 @@ class _HTTPBridgeRetryCircuitMixin:
                         adopted_poison_class and consecutive_failures >= poison_arm_threshold
                     )
             if merged_poison_opened:
-                _quarantine_http_bridge_session(
+                installed = _quarantine_http_bridge_session(
                     self,
                     session,
                     reason=_HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
                     minimum_seconds=_http_bridge_poison_quarantine_minimum_seconds(merged_cooldown_remaining),
                 )
+                if not installed:
+                    _log_http_bridge_quarantine_admission_rejected(
+                        session,
+                        reason=_HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+                    )
             elif merged_poison_revoked:
                 _revoke_http_bridge_poison_quarantine(
                     self,
                     session.key,
                     generation=armed_quarantine_generation,
+                    raw_generation=armed_quarantine_raw_generation,
+                    captured_eventless_timeout_count=armed_quarantine_eventless_timeout_count,
                     restore_reason=pre_arm_quarantine_reason,
                     restore_until=pre_arm_quarantine_until,
+                    overflow_generation=armed_quarantine_overflow_generation,
                 )
             return consecutive_failures
         finally:

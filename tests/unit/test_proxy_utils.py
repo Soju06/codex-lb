@@ -49304,6 +49304,50 @@ def test_suppressed_catalog_model_remains_an_account_selection_blocker(monkeypat
     assert _filter_accounts_for_model([account], "private-alpha") == []
 
 
+@pytest.mark.asyncio
+async def test_filter_accounts_for_model_routes_business_prolite_via_bootstrap_without_pro_inheritance(monkeypatch):
+    from app.core.openai.model_registry import ModelRegistry, ReasoningLevel, UpstreamModel
+
+    def make_model(slug: str) -> UpstreamModel:
+        return UpstreamModel(
+            slug=slug,
+            display_name=slug,
+            description="",
+            context_window=128000,
+            input_modalities=("text",),
+            supported_reasoning_levels=(ReasoningLevel(effort="medium", description=""),),
+            default_reasoning_level="medium",
+            supports_reasoning_summaries=False,
+            support_verbosity=False,
+            default_verbosity=None,
+            prefer_websockets=True,
+            supports_parallel_tool_calls=True,
+            supported_in_api=True,
+            minimal_client_version=None,
+            priority=0,
+            available_in_plans=frozenset(),
+        )
+
+    registry = ModelRegistry(ttl_seconds=60.0)
+    monkeypatch.setattr("app.modules.proxy.load_balancer.get_model_registry", lambda: registry)
+
+    account = _make_account("acc_business_prolite")
+    account.plan_type = "self_serve_business_prolite"
+
+    # Without a catalog snapshot, bootstrap entitlements admit gpt-5.4 directly.
+    assert _filter_accounts_for_model([account], "gpt-5.4") == [account]
+
+    # Once a snapshot is loaded, pro/prolite entitlements do not leak to self_serve_business_prolite.
+    await registry.update(
+        {
+            "pro": [make_model("pro-only-model")],
+            "prolite": [make_model("prolite-only-model")],
+        }
+    )
+    assert _filter_accounts_for_model([account], "pro-only-model") == []
+    assert _filter_accounts_for_model([account], "prolite-only-model") == []
+
+
 def test_http_bridge_session_rejects_account_without_requested_model(monkeypatch):
     session = cast(
         proxy_service._HTTPBridgeSession,

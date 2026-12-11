@@ -39,6 +39,7 @@ EXPECTED_CORE_MODEL_PLANS = {
     "hc",
     "finserv",
     "quorum",
+    "self_serve_business_prolite",
     "self_serve_business_usage_based",
     "enterprise_cbp_usage_based",
 }

@@ -144,4 +144,31 @@ describe("useDashboardPreferencesStore", () => {
     expect(useDashboardPreferencesStore.getState().accountListSort).toBeNull();
     expect(window.localStorage.getItem("codex-lb-dashboard-account-list-sort")).toBeNull();
   });
+
+  it("keeps in-memory dashboard display mode when storage writes throw", async () => {
+    const quotaError = new DOMException("Storage quota exceeded", "QuotaExceededError");
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: () => null,
+        setItem: (key: string) => {
+          if (key === "codex-lb-dashboard-display-mode") {
+            throw quotaError;
+          }
+        },
+        removeItem: () => {},
+        clear: () => {},
+      },
+    });
+    const { useDashboardPreferencesStore } = await import("@/hooks/use-dashboard-preferences");
+
+    expect(() => useDashboardPreferencesStore.getState().initializePreferences()).not.toThrow();
+    expect(useDashboardPreferencesStore.getState().dashboardDisplayMode).toBe("weeklyPace");
+    expect(useDashboardPreferencesStore.getState().initialized).toBe(true);
+
+    expect(() =>
+      useDashboardPreferencesStore.getState().setDashboardDisplayMode("requestHeatmap"),
+    ).not.toThrow();
+    expect(useDashboardPreferencesStore.getState().dashboardDisplayMode).toBe("requestHeatmap");
+  });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
@@ -60,6 +60,10 @@ import { getErrorMessageOrNull } from "@/utils/errors";
 import { formatModelLabel, formatCurrency, formatSlug } from "@/utils/formatters";
 import { usePrivacyStore } from "@/hooks/use-privacy";
 import { getBrowserReportsTimeZone } from "@/features/reports/date";
+import {
+  getTimeZoneDateKey,
+  msUntilNextTimeZoneDay,
+} from "@/features/dashboard/components/request-activity-heatmap-utils";
 
 const MODEL_OPTION_DELIMITER = ":::";
 
@@ -127,6 +131,28 @@ export function DashboardPage() {
     dashboardDisplayMode === "requestHeatmap",
     requestActivityTimeZone,
   );
+  const [, triggerRequestActivityDayRollover] = useReducer((tick: number) => tick + 1, 0);
+  const requestActivityDate = getTimeZoneDateKey(new Date(), requestActivityTimeZone);
+
+  useEffect(() => {
+    if (dashboardDisplayMode !== "requestHeatmap") {
+      return;
+    }
+    let timeoutId: number | undefined;
+    const scheduleNextDayCheck = () => {
+      const delayMs = msUntilNextTimeZoneDay(new Date(), requestActivityTimeZone);
+      timeoutId = window.setTimeout(() => {
+        triggerRequestActivityDayRollover();
+        scheduleNextDayCheck();
+      }, delayMs);
+    };
+    scheduleNextDayCheck();
+    return () => {
+      if (timeoutId !== undefined) {
+        window.clearTimeout(timeoutId);
+      }
+    };
+  }, [dashboardDisplayMode, requestActivityTimeZone]);
   const [retainedDashboardLoadError, setRetainedDashboardLoadError] =
     useState<RetainedDashboardLoadError | null>(null);
   const [overviewRetryTimeframe, setOverviewRetryTimeframe] =
@@ -156,6 +182,7 @@ export function DashboardPage() {
     activeListIsFetching;
 
   const handleRefresh = useCallback(() => {
+    triggerRequestActivityDayRollover();
     void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
   }, [queryClient]);
 
@@ -503,6 +530,7 @@ export function DashboardPage() {
                 <RequestActivityHeatmap
                   days={requestActivityQuery.data?.days}
                   timeZone={requestActivityTimeZone}
+                  currentDate={requestActivityDate}
                   error={requestActivityQuery.error}
                   isLoading={requestActivityQuery.isPending || requestActivityQuery.isFetching}
                 />

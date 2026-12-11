@@ -9,7 +9,10 @@ import {
 } from "@/components/ui/tooltip";
 import type { RequestActivityDay } from "@/features/dashboard/schemas";
 import { SpinnerBlock } from "@/components/ui/spinner";
-import { buildRequestActivityCalendar } from "@/features/dashboard/components/request-activity-heatmap-utils";
+import {
+  buildRequestActivityCalendarForDate,
+  getTimeZoneDateKey,
+} from "@/features/dashboard/components/request-activity-heatmap-utils";
 import { cn } from "@/lib/utils";
 
 const ACTIVITY_LEVEL_CLASSES = [
@@ -23,6 +26,7 @@ const ACTIVITY_LEVEL_CLASSES = [
 export type RequestActivityHeatmapProps = {
   days?: RequestActivityDay[];
   timeZone?: string;
+  currentDate?: string;
   isLoading?: boolean;
   error?: Error | null;
 };
@@ -30,13 +34,15 @@ export type RequestActivityHeatmapProps = {
 export function RequestActivityHeatmap({
   days = [],
   timeZone = "UTC",
+  currentDate,
   isLoading = false,
   error = null,
 }: RequestActivityHeatmapProps) {
   const { t } = useTranslation();
+  const resolvedCurrentDate = currentDate ?? getTimeZoneDateKey(new Date(), timeZone);
   const calendar = useMemo(
-    () => buildRequestActivityCalendar(days, undefined, timeZone),
-    [days, timeZone],
+    () => buildRequestActivityCalendarForDate(days, resolvedCurrentDate),
+    [days, resolvedCurrentDate],
   );
   const weekCount = calendar.weeks.length;
   const gridStyle = { gridTemplateColumns: `repeat(${weekCount}, minmax(0, 1fr))` };

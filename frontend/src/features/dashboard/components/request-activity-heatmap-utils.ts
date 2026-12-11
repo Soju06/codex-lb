@@ -62,12 +62,31 @@ function activityLevel(requests: number, maximumRequests: number): RequestActivi
   return Math.min(4, Math.max(1, Math.ceil((requests / maximumRequests) * 4))) as RequestActivityLevel;
 }
 
-export function buildRequestActivityCalendar(
+export function getTimeZoneDateKey(value = new Date(), timeZone = "UTC"): string {
+  return formatDateOnly(startOfTimeZoneDayAsUtcDate(value, timeZone));
+}
+
+export function msUntilNextTimeZoneDay(value = new Date(), timeZone = "UTC"): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).formatToParts(value);
+  const values = new Map(parts.map((part) => [part.type, Number(part.value)]));
+  const hour = values.get("hour") ?? 0;
+  const minute = values.get("minute") ?? 0;
+  const second = values.get("second") ?? 0;
+  const elapsedMsToday = ((hour * 60 + minute) * 60 + second) * 1_000 + value.getMilliseconds();
+  return Math.max(1_000, DAY_MS - elapsedMsToday + 50);
+}
+
+export function buildRequestActivityCalendarForDate(
   days: RequestActivityDay[],
-  today = new Date(),
-  timeZone = "UTC",
+  endDateKey: string,
 ): RequestActivityCalendar {
-  const end = startOfTimeZoneDayAsUtcDate(today, timeZone);
+  const end = parseDateOnly(endDateKey) ?? startOfTimeZoneDayAsUtcDate(new Date(), "UTC");
   const start = addDays(end, -(REQUEST_ACTIVITY_DAYS - 1));
   const startDate = formatDateOnly(start);
   const endDate = formatDateOnly(end);
@@ -105,4 +124,12 @@ export function buildRequestActivityCalendar(
   }
 
   return { weeks };
+}
+
+export function buildRequestActivityCalendar(
+  days: RequestActivityDay[],
+  today = new Date(),
+  timeZone = "UTC",
+): RequestActivityCalendar {
+  return buildRequestActivityCalendarForDate(days, getTimeZoneDateKey(today, timeZone));
 }

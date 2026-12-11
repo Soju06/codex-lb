@@ -667,6 +667,53 @@ describe("DashboardPage", () => {
     expect(useDashboardRequestActivityMock).toHaveBeenCalledWith(true, "UTC");
   });
 
+  it("advances the heatmap calendar across UTC midnight when request counts are unchanged", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-10T23:59:30Z"));
+      mockReadyDashboard();
+      useDashboardPreferencesStore.setState({ dashboardDisplayMode: "requestHeatmap" });
+      const unchangedData = { days: [{ date: "2026-12-10", requests: 1 }] };
+      let dataUpdatedAt = Date.now();
+      useDashboardRequestActivityMock.mockImplementation(() => ({
+        data: unchangedData,
+        dataUpdatedAt,
+        error: null,
+        isFetching: false,
+        isPending: false,
+      }) as unknown as ReturnType<typeof useDashboardRequestActivity>);
+
+      const { rerender } = renderWithProviders(<DashboardPage />);
+
+      const cellsBefore = screen.getAllByTestId("request-activity-cell");
+      expect(cellsBefore.at(-1)).toHaveAttribute("data-date", "2026-12-10");
+
+      // Advance past UTC midnight without changing the response reference.
+      act(() => {
+        vi.advanceTimersByTime(31_000);
+      });
+
+      const cellsAfterMidnight = screen.getAllByTestId("request-activity-cell");
+      expect(cellsAfterMidnight.at(-1)).toHaveAttribute("data-date", "2026-12-11");
+      expect(
+        cellsAfterMidnight.find((cell) => cell.getAttribute("data-date") === "2026-12-10"),
+      ).toHaveAttribute("data-count", "1");
+      expect(
+        cellsAfterMidnight.find((cell) => cell.getAttribute("data-date") === "2026-12-11"),
+      ).toHaveAttribute("data-count", "0");
+
+      // Same-day poll updates dataUpdatedAt with the same data reference and keeps the Dec 11 end date.
+      dataUpdatedAt = Date.now();
+      rerender(<DashboardPage />);
+      expect(screen.getAllByTestId("request-activity-cell").at(-1)).toHaveAttribute(
+        "data-date",
+        "2026-12-11",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("switches the Accounts section to list view", async () => {
     const user = userEvent.setup();
     const overview = mockReadyDashboard();

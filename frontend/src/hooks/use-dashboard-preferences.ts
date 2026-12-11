@@ -144,7 +144,11 @@ function persistDashboardDisplayMode(mode: DashboardDisplayMode): void {
   if (typeof window === "undefined") {
     return;
   }
-  window.localStorage.setItem(DASHBOARD_DISPLAY_MODE_STORAGE_KEY, mode);
+  try {
+    window.localStorage.setItem(DASHBOARD_DISPLAY_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Storage can be full or blocked. Keep the in-memory preference.
+  }
 }
 
 export const useDashboardPreferencesStore = create<DashboardPreferencesState>((set) => ({

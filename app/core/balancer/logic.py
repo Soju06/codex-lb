@@ -34,6 +34,7 @@ PERMANENT_FAILURE_CODES = {
     # instead of remaining active while every request retries the dead token.
     "invalid_refresh_token": "Refresh token invalid - re-login required",
     "account_deactivated": "Account has been deactivated",
+    "deactivated_workspace": "Workspace has been deactivated",
     "account_suspended": "Account has been suspended",
     "account_deleted": "Account has been deleted",
 }
@@ -144,6 +145,9 @@ class AccountState:
     inflight_response_creates: int = 0
     inflight_streams: int = 0
     leased_tokens: float = 0.0
+    # Usage before runtime in-flight pressure; ``None`` means unknown (use the effective value).
+    persisted_used_percent: float | None = None
+    persisted_secondary_used_percent: float | None = None
     routing_policy: str = ROUTING_POLICY_NORMAL
     ignore_standard_quota: bool = False
     # Multiplier applied to this candidate's draw weight by the weighted
@@ -1367,7 +1371,7 @@ def handle_rate_limit(state: AccountState, error: UpstreamError) -> None:
     state.last_error_at = now
     state.blocked_at = now
 
-    reset_at = _extract_reset_at(error, now=now)
+    reset_at = upstream_reset_deadline(error, now=now)
 
     message = error.get("message")
     delay = parse_retry_after(message) if message else None
@@ -1379,7 +1383,7 @@ def handle_rate_limit(state: AccountState, error: UpstreamError) -> None:
     state.cooldown_until = now + delay
 
     if reset_at is not None:
-        state.reset_at = reset_at
+        state.reset_at = math.ceil(reset_at)
     else:
         # Persist the resolved cooldown deadline so replicas sharing the
         # database honor it instead of flipping the account back to ACTIVE
@@ -1419,9 +1423,9 @@ def handle_quota_exceeded(state: AccountState, error: UpstreamError) -> None:
     state.blocked_at = now
     state.cooldown_until = now + QUOTA_EXCEEDED_COOLDOWN_SECONDS
 
-    reset_at = _extract_reset_at(error, now=now)
+    reset_at = upstream_reset_deadline(error, now=now)
     if reset_at is not None:
-        state.reset_at = reset_at
+        state.reset_at = math.ceil(reset_at)
     else:
         state.reset_at = int(now + 3600)
 
@@ -1489,10 +1493,14 @@ def failover_decision(
     if downstream_visible:
         return "surface"
     if owner_bound:
-        return "retry_same_account" if same_account_retry_available else "surface"
+        return (
+            "retry_same_account"
+            if same_account_retry_available and failure_class != "account_unavailable"
+            else "surface"
+        )
     if candidates_remaining <= 0:
         return "surface"
-    if failure_class in ("rate_limit", "quota", "retryable_transient"):
+    if failure_class in ("rate_limit", "quota", "retryable_transient", "account_unavailable"):
         return "failover_next"
     return "surface"
 
@@ -1522,17 +1530,15 @@ def plausible_rate_limit_reset_at(
     return float(reset_at)
 
 
-def _extract_reset_at(error: UpstreamError, *, now: float) -> int | None:
+def upstream_reset_deadline(error: UpstreamError, *, now: float) -> float | None:
+    """Validate upstream reset evidence before persistence rounds to whole seconds."""
     reset_at = plausible_rate_limit_reset_at(
         error.get("resets_at"),
         now=now,
         allow_rounding_slack=False,
     )
     if reset_at is not None:
-        rounded_reset_at = int(math.ceil(reset_at))
-        if plausible_rate_limit_reset_at(rounded_reset_at, now=now) is not None:
-            return rounded_reset_at
-        return None
+        return reset_at
 
     reset_in = error.get("resets_in_seconds")
     if reset_in is None or isinstance(reset_in, bool):
@@ -1541,10 +1547,7 @@ def _extract_reset_at(error: UpstreamError, *, now: float) -> int | None:
         return None
     if reset_in <= 0 or reset_in > RATE_LIMIT_RESET_MAX_HORIZON_SECONDS:
         return None
-    rounded_reset_at = int(math.ceil(now + float(reset_in)))
-    if plausible_rate_limit_reset_at(rounded_reset_at, now=now) is not None:
-        return rounded_reset_at
-    return None
+    return now + float(reset_in)
 
 
 def evaluate_health_tier(

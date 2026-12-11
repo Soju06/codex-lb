@@ -36,6 +36,7 @@ from app.core.clients.proxy import compact_responses as core_compact_responses  
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
     UpstreamWebSocket,
+    is_upstream_message_too_big_close_code,
 )
 from app.core.clock import Clock
 from app.core.errors import (
@@ -610,7 +611,9 @@ def _classify_upstream_close(
     close_code: int | None,
     *,
     response_events_seen: int,
-) -> Literal["clean", "transient"]:
+) -> Literal["clean", "transient", "payload_too_large"]:
+    if is_upstream_message_too_big_close_code(close_code):
+        return "payload_too_large"
     if close_code == 1000 and response_events_seen == 0:
         # A clean websocket close before response.created does not prove that
         # the request was invalid.  The upstream can close a socket during a
@@ -623,18 +626,16 @@ def _classify_upstream_close(
 def _is_account_neutral_transport_drop(
     close_code: int | None,
     *,
-    response_events_seen: int,
+    close_frame_received: bool = False,
 ) -> bool:
     """Return whether an upstream websocket ending is account-neutral evidence.
 
-    An abrupt transport drop that carries no close frame and arrived before
-    any application-layer response event is the weakest possible evidence of
-    account ill-health: the account never spoke at the application layer for
-    this request. Charging the account lets a few infrastructure resets push
-    it into error backoff and 502 continuity-bound follow-ups while healthy
-    pool siblings idle (issue #1754). Any close frame — even a non-clean one —
-    is upstream-authored evidence and keeps the existing penalty semantics, as
-    does a drop after response events started streaming.
+    An abrupt transport drop that carries no close frame is not account-scoped
+    evidence, regardless of request progress. Valid response events before the
+    loss prove that authentication and application-layer processing worked;
+    they make replay unsafe rather than making the transport loss attributable
+    to the account. Any upstream-authored close frame keeps the existing
+    penalty semantics.
 
     Close code 1006 (abnormal closure) is reserved by RFC 6455 and can never
     appear in an actual close frame: adapters synthesize it locally when the
@@ -642,7 +643,10 @@ def _is_account_neutral_transport_drop(
     abnormal CLOSED), so it counts as frame-less here.
     """
 
-    return close_code in (None, 1006) and response_events_seen == 0
+    # aiohttp may report EOF as CLOSED with a synthesized normal code even
+    # though no close frame was received. Explicit frame provenance remains
+    # authoritative for that compatibility shape.
+    return not close_frame_received and close_code in (None, 1000, 1006)
 
 
 def _should_infer_upstream_status_from_proxy_error(exc: ProxyResponseError, upstream_error_code: str | None) -> bool:

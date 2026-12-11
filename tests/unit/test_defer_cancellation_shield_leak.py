@@ -29,6 +29,7 @@ from app.db.session import _shielded_bounded
 from app.modules.proxy._service.http_bridge.helpers import (
     _await_task_deferring_cancellation,
 )
+from app.modules.proxy._service.support import _DeferredKeyedStreamHealthPenalty
 
 pytestmark = pytest.mark.unit
 
@@ -252,15 +253,20 @@ async def test_keyed_health_drain_keeps_apply_task_callbacks_bounded():
         apply_task_holder["task"] = cast("asyncio.Task[None] | None", asyncio.current_task())
         await release.wait()
 
-    penalty = SimpleNamespace(account=SimpleNamespace(id="acc"), error=RuntimeError("x"), code="c")
+    penalty = _DeferredKeyedStreamHealthPenalty(
+        account=cast(Any, SimpleNamespace(id="acc")), error={"message": "overloaded"}, code="upstream_unavailable"
+    )
     request_state = SimpleNamespace(deferred_keyed_stream_health=[penalty])
     fake_self = SimpleNamespace(_handle_stream_error=slow_penalty)
 
     waiter = asyncio.create_task(
         aku._ApiKeyUsageMixin._drain_deferred_keyed_stream_health(cast(Any, fake_self), cast(Any, request_state))
     )
-    while apply_task_holder["task"] is None:
-        await asyncio.sleep(0)
+    async with asyncio.timeout(1):
+        while apply_task_holder["task"] is None:
+            if waiter.done():
+                await waiter
+            await asyncio.sleep(0)
 
     for _ in range(50):
         waiter.cancel()
@@ -290,7 +296,9 @@ async def test_keyed_health_drain_surfaces_level_cancellation_after_cleanup():
     async def quick_penalty(*_args: object) -> None:
         await asyncio.sleep(0)
 
-    penalty = SimpleNamespace(account=SimpleNamespace(id="acc"), error=RuntimeError("x"), code="c")
+    penalty = _DeferredKeyedStreamHealthPenalty(
+        account=cast(Any, SimpleNamespace(id="acc")), error={"message": "overloaded"}, code="upstream_unavailable"
+    )
     request_state = SimpleNamespace(deferred_keyed_stream_health=[penalty])
     fake_self = SimpleNamespace(_handle_stream_error=quick_penalty)
 

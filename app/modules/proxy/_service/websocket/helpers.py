@@ -40,7 +40,7 @@ from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # 
 from app.core.clients.proxy_websocket import (
     UpstreamWebSocketMessage,
 )
-from app.core.clock import Scheduler
+from app.core.clock import Scheduler, clock_for
 from app.core.errors import (
     PREVIOUS_RESPONSE_MALFORMED_PARAM_REASON,
     PREVIOUS_RESPONSE_NOT_FOUND_CODE,
@@ -349,6 +349,7 @@ from app.modules.proxy.helpers import (
     _is_account_model_unsupported_error,
     _normalize_error_code,
     _parse_openai_error,
+    _upstream_error_from_openai,
     is_upstream_model_capacity_error,
     is_upstream_usage_limit_rejection,
 )
@@ -554,6 +555,16 @@ def _install_verified_fresh_replay(
     return _install_fresh_replay_body(request_state, fresh_request_text, account_neutral=account_neutral)
 
 
+def _websocket_request_text_covers_anchor_context(request_text: str) -> bool:
+    try:
+        payload = json.loads(request_text)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    return not payload.get("previous_response_id") and not payload.get("conversation")
+
+
 def _install_fresh_replay_body(
     request_state: "_WebSocketRequestState",
     fresh_request_text: str,
@@ -599,6 +610,7 @@ def _install_fresh_replay_body(
     request_state.fresh_upstream_request_is_retry_safe = False
     request_state.responses_lite_model = request_state.fresh_upstream_request_responses_lite_model
     _refresh_websocket_request_input_fingerprint_from_text(request_state)
+    request_state.input_covers_anchor_context = _websocket_request_text_covers_anchor_context(fresh_request_text)
     return fresh_request_text
 
 
@@ -663,10 +675,10 @@ async def _record_or_defer_websocket_accepted_replay_health(
     request_state: "_WebSocketRequestState",
     *,
     account: Account,
-    error_message: str | None,
+    error: UpstreamError,
     error_code: str,
 ) -> None:
-    """Penalize the account an accepted replay leaves, now or after settlement.
+    """Record the original attempt's account penalty, now or after settlement.
 
     The accepted request keeps its API-key reservation open across the
     re-send, and account health must not be written while a reservation is
@@ -679,10 +691,11 @@ async def _record_or_defer_websocket_accepted_replay_health(
     terminal is never finalized on this surface, so a later terminal belongs to
     the replacement attempt and earns its own penalty.
     """
-    error: UpstreamError = {"message": error_message or "Upstream error"}
     if request_state.api_key_reservation is not None:
         request_state.deferred_keyed_stream_health.append(
-            _DeferredKeyedStreamHealthPenalty(account=account, error=error, code=error_code)
+            _DeferredKeyedStreamHealthPenalty(
+                account=account, error=error, code=error_code, observed_at=clock_for(proxy).time()
+            )
         )
         return
     await proxy._handle_stream_error(account, error, error_code)
@@ -702,8 +715,10 @@ def _prepare_websocket_request_state_for_account_switch(
 def _retire_websocket_continuity_anchor(continuity_state: _WebSocketContinuityState) -> None:
     """Drop the completed-response anchor and the state that only exists for it."""
     continuity_state.last_completed_response_id = None
+    continuity_state.last_completed_connection_id = None
     continuity_state.last_completed_input_count = 0
     continuity_state.last_completed_input_prefix_fingerprint = None
+    continuity_state.last_completed_input_covers_context = False
     continuity_state.last_pending_function_call_ids = []
     continuity_state.last_pending_tool_call_types = {}
 
@@ -789,20 +804,31 @@ def _websocket_client_previous_response_full_resend_is_retry_safe(
         return False
     if not _websocket_input_items_are_self_contained_fresh_replay(input_items):
         return False
+    # Only a client input proven to restate the stored context of the anchor
+    # this connection completed may be replayed without the anchor. Codex sends
+    # ``previous_response_id`` with only the incremental delta, so an anchor the
+    # proxy does not know (after an interrupted response, a prewarm or a new
+    # downstream connection) leaves a delta indistinguishable from a full
+    # history; replaying it anchorless would silently drop earlier context.
+    # Failing closed surfaces ``previous_response_not_found`` to the client,
+    # which retries with its complete history.
     if (
-        continuity_state is not None
-        and continuity_state.last_completed_response_id == previous_response_id
-        and (
-            continuity_state.last_completed_input_count > 0
-            or continuity_state.last_completed_input_prefix_fingerprint is not None
+        continuity_state is None
+        or continuity_state.last_completed_response_id != previous_response_id
+        # A completion recorded from a client-anchored delta stores only that
+        # delta, which does not restate the anchor's earlier context.
+        or not continuity_state.last_completed_input_covers_context
+        or (
+            continuity_state.last_completed_input_count <= 0
+            and continuity_state.last_completed_input_prefix_fingerprint is None
         )
     ):
-        return _facade()._input_prefix_matches_stored_context(
-            input_value,
-            stored_count=continuity_state.last_completed_input_count,
-            stored_fingerprint=continuity_state.last_completed_input_prefix_fingerprint,
-        )
-    return True
+        return False
+    return _facade()._input_prefix_matches_stored_context(
+        input_value,
+        stored_count=continuity_state.last_completed_input_count,
+        stored_fingerprint=continuity_state.last_completed_input_prefix_fingerprint,
+    )
 
 
 def _record_websocket_continuity_completion(
@@ -823,6 +849,7 @@ def _record_websocket_continuity_completion(
     # is cleared rather than left stale when the completed turn cannot
     # provide one.
     continuity_state.last_completed_response_id = response_id
+    continuity_state.last_completed_input_covers_context = request_state.input_covers_anchor_context
     if request_state.input_item_count > 0 and request_state.input_full_fingerprint is not None:
         continuity_state.last_completed_input_count = request_state.input_item_count
         continuity_state.last_completed_input_prefix_fingerprint = request_state.input_full_fingerprint
@@ -955,6 +982,7 @@ def _websocket_event_error_param(
     event_type: str | None,
     payload: dict[str, JsonValue] | None,
 ) -> OpenAIErrorParam | None:
+    """Extract typed parameters from the upstream frame's error payload."""
     error = _websocket_event_error_payload(event_type, payload)
     if not isinstance(error, dict):
         return None
@@ -962,6 +990,7 @@ def _websocket_event_error_param(
 
 
 def _websocket_event_error_message(event_type: str | None, payload: dict[str, JsonValue] | None) -> str | None:
+    """Return a nonempty, stripped error message when the frame supplies one."""
     error = _websocket_event_error_payload(event_type, payload)
     if not isinstance(error, dict):
         return None
@@ -972,6 +1001,14 @@ def _websocket_event_error_message(event_type: str | None, payload: dict[str, Js
     return stripped or None
 
 
+def _websocket_event_upstream_error(event_type: str | None, payload: dict[str, JsonValue] | None) -> UpstreamError:
+    """Preserve reset evidence when a retry records the upstream account's health."""
+    error = _websocket_event_error_payload(event_type, payload)
+    upstream_error = _upstream_error_from_openai(_parse_openai_error({"error": error}))
+    upstream_error["message"] = _websocket_event_error_message(event_type, payload) or "Upstream error"
+    return upstream_error
+
+
 def _websocket_precreated_retry_error_code(
     request_state: _WebSocketRequestState | None,
     *,
@@ -979,6 +1016,11 @@ def _websocket_precreated_retry_error_code(
     payload: dict[str, JsonValue] | None,
     has_other_pending_requests: bool,
 ) -> str | None:
+    """Classify errors for retries that have not exposed downstream output.
+
+    Accepted responses delegate to the output-free capacity retry policy;
+    pre-created responses must pass visibility and replay-budget guards.
+    """
     if request_state is None:
         return None
     if request_state.response_id is not None and not request_state.awaiting_response_created:

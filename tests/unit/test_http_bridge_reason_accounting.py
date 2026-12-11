@@ -283,18 +283,20 @@ async def test_two_reason_only_incomplete_terminals_open_circuit_quarantine_and_
     service._durable_bridge = SimpleNamespace(**durable)
     monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
 
-    frame = json.dumps(
-        {
-            "type": "response.incomplete",
-            "response": {
-                "id": "resp-reason-open",
-                "object": "response",
-                "status": "incomplete",
-                "incomplete_details": {"reason": "stream_incomplete"},
-            },
-        }
-    )
-    await service._process_http_bridge_upstream_text(session, frame)
+    def _make_frame(response_id: str) -> str:
+        return json.dumps(
+            {
+                "type": "response.incomplete",
+                "response": {
+                    "id": response_id,
+                    "object": "response",
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "stream_incomplete"},
+                },
+            }
+        )
+
+    await service._process_http_bridge_upstream_text(session, _make_frame("resp-reason-open-1"))
     assert http_bridge_quarantine_module._http_bridge_session_key_quarantined(service, session.key) is False
     durable["rebind_session_account"].assert_not_awaited()
 
@@ -313,7 +315,7 @@ async def test_two_reason_only_incomplete_terminals_open_circuit_quarantine_and_
     second.response_create_attempt = _HTTPBridgeResponseCreateAttempt(ordinal=2)
     session.pending_requests.append(second)
     session.queued_request_count = 1
-    await service._process_http_bridge_upstream_text(session, frame)
+    await service._process_http_bridge_upstream_text(session, _make_frame("resp-reason-open-2"))
 
     assert http_bridge_quarantine_module._http_bridge_session_key_quarantined(service, session.key) is True
     entry = http_bridge_quarantine_module._http_bridge_quarantine_registry(service)[session.key]
@@ -328,3 +330,83 @@ async def test_two_reason_only_incomplete_terminals_open_circuit_quarantine_and_
         expected_latest_response_id="resp_poisoned_anchor",
         expected_latest_turn_state=None,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_received_created", [False, True])
+async def test_duplicate_reason_only_incomplete_terminal_does_not_strike_next_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+    first_received_created: bool,
+) -> None:
+    from app.modules.proxy._service.http_bridge import quarantine as http_bridge_quarantine_module
+    from app.modules.proxy._service.support import _HTTPBridgeResponseCreateAttempt
+
+    service, session, first = _make_terminal_error_bridge_fixture(
+        request_id="req-reason-dup-1",
+        key_value=f"sid-reason-dup-{first_received_created}",
+        response_event_count=0,
+    )
+    first.awaiting_response_created = True
+    session.durable_session_id = "durable-reason-dup"
+    session.durable_owner_epoch = 3
+    durable = _stateful_retry_circuit_persistence()
+    durable["rebind_session_account"] = AsyncMock(return_value=True)
+    durable["mark_retry_circuit_poison_cleared"] = AsyncMock(return_value=True)
+    service._durable_bridge = SimpleNamespace(**durable)
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+
+    if first_received_created:
+        await service._process_http_bridge_upstream_text(
+            session,
+            json.dumps(
+                {
+                    "type": "response.created",
+                    "response": {"id": "resp-reason-dup-1", "object": "response", "status": "in_progress"},
+                }
+            ),
+        )
+
+    duplicate_frame = json.dumps(
+        {
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp-reason-dup-1",
+                "object": "response",
+                "status": "incomplete",
+                "incomplete_details": {"reason": "stream_incomplete"},
+            },
+        }
+    )
+    await service._process_http_bridge_upstream_text(session, duplicate_frame)
+
+    expected_count = 0 if first_received_created else 1
+    circuit = cast(Any, service)._http_bridge_retry_circuits.get(session.key)
+    count = circuit.consecutive_failures if circuit is not None else 0
+    assert count == expected_count
+    assert service._durable_bridge.persist_retry_circuit.await_count == expected_count
+    assert http_bridge_quarantine_module._http_bridge_session_key_quarantined(service, session.key) is False
+
+    second = proxy_service._WebSocketRequestState(
+        request_id="req-reason-dup-2",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=2.0,
+        previous_response_id="resp_dead_anchor",
+        event_queue=asyncio.Queue(),
+        transport="http",
+    )
+    second.awaiting_response_created = True
+    second.response_create_attempt = _HTTPBridgeResponseCreateAttempt(ordinal=2)
+    session.pending_requests.append(second)
+    session.queued_request_count = 1
+
+    await service._process_http_bridge_upstream_text(session, duplicate_frame)
+
+    circuit = cast(Any, service)._http_bridge_retry_circuits.get(session.key)
+    count = circuit.consecutive_failures if circuit is not None else 0
+    assert count == expected_count
+    assert service._durable_bridge.persist_retry_circuit.await_count == expected_count
+    assert http_bridge_quarantine_module._http_bridge_session_key_quarantined(service, session.key) is False
+    durable["rebind_session_account"].assert_not_awaited()

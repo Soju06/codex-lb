@@ -2833,7 +2833,20 @@ class _HTTPBridgeUpstreamEventsMixin:
                         matched_request_state.downstream_visible = True
 
             terminal_request_state = None
+            duplicate_settled_response_terminal = False
             if event_type in {"response.completed", "response.failed", "response.incomplete", "error"}:
+                settled_terminal_response_ids = getattr(session, "settled_terminal_response_ids", None)
+                duplicate_settled_response_terminal = bool(
+                    response_id is not None
+                    and (
+                        (
+                            isinstance(settled_terminal_response_ids, dict)
+                            and response_id in settled_terminal_response_ids
+                        )
+                        or response_id == getattr(session, "last_completed_response_id", None)
+                        or response_id in getattr(session, "previous_response_ids", ())
+                    )
+                )
                 early_retry_error_code = _websocket_precreated_retry_error_code(
                     matched_request_state,
                     event_type=event_type,
@@ -2963,6 +2976,18 @@ class _HTTPBridgeUpstreamEventsMixin:
                     claimed_request_state.terminal_settlement_phase = "claimed"
                     if claimed_request_state not in claimed_terminal_request_states:
                         claimed_terminal_request_states.append(claimed_request_state)
+            if (
+                event_type in {"response.completed", "response.failed", "response.incomplete", "error"}
+                and response_id is not None
+                and isinstance(settled_terminal_response_ids, dict)
+                and (
+                    (terminal_request_state is not None and terminal_request_state not in session.pending_requests)
+                    or grouped_previous_response_request_states
+                )
+            ):
+                settled_terminal_response_ids[response_id] = None
+                if len(settled_terminal_response_ids) > 1024:
+                    settled_terminal_response_ids.pop(next(iter(settled_terminal_response_ids)))
 
         if len(grouped_previous_response_request_states) > 1:
             session.upstream_control.reconnect_requested = True
@@ -4320,6 +4345,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     settlement_event_type == "response.incomplete"
                     and not has_explicit_error
                     and raw_reason == "stream_incomplete"
+                    and not duplicate_settled_response_terminal
                 ):
                     circuit_error_code = "stream_incomplete"
             _log_http_bridge_event(

@@ -207,6 +207,7 @@ def normalize_usage_inputs(
     if (
         effective_secondary_entry is not None
         and effective_secondary_entry.window == "monthly"
+        and effective_secondary_entry.used_percent is None
         and usage_core.capacity_for_plan(account.plan_type, "monthly") is None
     ):
         effective_secondary_entry = None

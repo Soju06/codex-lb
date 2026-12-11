@@ -146,6 +146,9 @@ class AccountState:
     inflight_response_creates: int = 0
     inflight_streams: int = 0
     leased_tokens: float = 0.0
+    # Usage before runtime in-flight pressure; ``None`` means unknown (use the effective value).
+    persisted_used_percent: float | None = None
+    persisted_secondary_used_percent: float | None = None
     routing_policy: str = ROUTING_POLICY_NORMAL
     ignore_standard_quota: bool = False
     # Multiplier applied to this candidate's draw weight by the weighted

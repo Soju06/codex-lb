@@ -6,14 +6,14 @@ import time
 from typing import Any, cast
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from app.db.models import HttpBridgeRetryCircuit, HttpBridgeSessionRecord
 from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
 from app.modules.proxy import service as proxy_service
 from app.modules.proxy._service.http_bridge import quarantine, upstream_events
-from app.modules.proxy.durable_bridge_repository import durable_bridge_hash
+from app.modules.proxy.durable_bridge_repository import durable_bridge_api_key_scope, durable_bridge_hash
 from tests.integration.test_http_responses_bridge import (
     _cleanup_http_bridge_sessions as cleanup_http_bridge_sessions,  # noqa: F401
 )
@@ -295,13 +295,16 @@ async def test_hard_key_completion_reconciles_tombstone_so_followup_uses_fresh_a
 
     # Seed a real durable at-threshold poison row (with expired cooldown so probe is admitted)
     # and mark the stored anchor back to resp_old so completion replaces it.
+    session_key_kind = first_session.key.affinity_kind
+    session_key_hash = durable_bridge_hash(first_session.key.affinity_key)
+    api_key_scope = durable_bridge_api_key_scope(first_session.key.api_key_id)
     now_wall = time.time()
     async with SessionLocal() as db:
         db.add(
             HttpBridgeRetryCircuit(
-                session_key_kind="session_header",
-                session_key_hash=durable_bridge_hash(session_key_value),
-                api_key_scope="",
+                session_key_kind=session_key_kind,
+                session_key_hash=session_key_hash,
+                api_key_scope=api_key_scope,
                 consecutive_failures=2,
                 cooldown_until_epoch=now_wall - 5.0,
                 last_detail="stream_incomplete",
@@ -311,7 +314,7 @@ async def test_hard_key_completion_reconciles_tombstone_so_followup_uses_fresh_a
         )
         await db.execute(
             update(HttpBridgeSessionRecord)
-            .where(HttpBridgeSessionRecord.session_key_hash == durable_bridge_hash(session_key_value))
+            .where(HttpBridgeSessionRecord.session_key_hash == session_key_hash)
             .values(latest_response_id="resp_old_poisoned")
         )
         await db.commit()
@@ -340,6 +343,16 @@ async def test_hard_key_completion_reconciles_tombstone_so_followup_uses_fresh_a
     )
     assert second[-1]["type"] == "response.completed"
     new_response_id = second[-1]["response"]["id"]
+
+    async with SessionLocal() as db:
+        settled_row = await db.scalar(
+            select(HttpBridgeRetryCircuit).where(
+                HttpBridgeRetryCircuit.session_key_kind == session_key_kind,
+                HttpBridgeRetryCircuit.session_key_hash == session_key_hash,
+                HttpBridgeRetryCircuit.api_key_scope == api_key_scope,
+            )
+        )
+        assert settled_row is None or (settled_row.consecutive_failures == 0 and settled_row.last_detail is None)
 
     # Force a fresh reattach on the follow-up without touching the DB row in the test;
     # the follow-up must read a clean row (not anchor_abandoned) and inject new_response_id.

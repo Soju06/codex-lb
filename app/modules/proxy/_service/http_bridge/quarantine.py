@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import logging
 import weakref
 from dataclasses import dataclass
@@ -37,11 +36,6 @@ _HTTP_BRIDGE_QUARANTINE_EVENTLESS_TIMEOUT_THRESHOLD = 2
 _HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES = 1024
 _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_KEYS_ATTR = "_http_bridge_quarantine_poison_overflow_keys"
 _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_GENERATIONS_ATTR = "_http_bridge_quarantine_poison_overflow_generations"
-_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_ATTR = "_http_bridge_quarantine_poison_overflow_bloom"
-_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_BYTES = 2048
-_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_BITS = _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_BYTES * 8
-_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_HASHES = 8
-_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_BUCKETS = 2
 
 _HTTP_BRIDGE_QUARANTINE_WEDGED_REATTACH_REASON = "reattach_missing_response_created"
 _HTTP_BRIDGE_QUARANTINE_REPEATED_EVENTLESS_REASON = "repeated_eventless_timeout"
@@ -113,12 +107,6 @@ class _UnsetQuarantineFence:
 
 
 _UNSET_QUARANTINE_FENCE = _UnsetQuarantineFence()
-
-
-@dataclass(slots=True)
-class _HTTPBridgePoisonOverflowBloomBucket:
-    bits: bytearray
-    until: float
 
 
 def _http_bridge_quarantine_owner_ref(
@@ -215,87 +203,6 @@ def _http_bridge_quarantine_poison_overflow_generations(
     return generations
 
 
-def _http_bridge_quarantine_poison_overflow_bloom_buckets(
-    service: Any,
-) -> list[_HTTPBridgePoisonOverflowBloomBucket]:
-    buckets = getattr(service, _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_ATTR, None)
-    if not isinstance(buckets, list):
-        buckets = []
-        setattr(service, _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_ATTR, buckets)
-    return buckets
-
-
-def _poison_overflow_bloom_bit_positions(key: _HTTPBridgeSessionKey) -> tuple[int, ...]:
-    digest = hashlib.sha256(
-        f"{key.affinity_kind}\0{key.affinity_key}\0{key.api_key_id or ''}\0{key.strength or ''}".encode("utf-8")
-    ).digest()
-    return tuple(
-        int.from_bytes(digest[idx * 2 : idx * 2 + 2], "big") % _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_BITS
-        for idx in range(_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_HASHES)
-    )
-
-
-def _prune_http_bridge_quarantine_poison_overflow_bloom(
-    buckets: list[_HTTPBridgePoisonOverflowBloomBucket],
-    now: float,
-) -> None:
-    buckets[:] = [bucket for bucket in buckets if bucket.until > now]
-
-
-def _remember_http_bridge_quarantine_poison_overflow_bloom(
-    service: Any,
-    key: _HTTPBridgeSessionKey,
-    deadline: float,
-    now: float,
-) -> None:
-    """Record a rejected poison key in a fixed-size time-bounded Bloom fallback.
-
-    Called only when the exact overflow map is already full of unexpired
-    rejected-key entries, so active overflow fences are never evicted and
-    memory remains strictly O(1).
-    """
-    buckets = _http_bridge_quarantine_poison_overflow_bloom_buckets(service)
-    _prune_http_bridge_quarantine_poison_overflow_bloom(buckets, now)
-    target_bucket: _HTTPBridgePoisonOverflowBloomBucket | None = None
-    for bucket in buckets:
-        if bucket.until >= deadline:
-            target_bucket = bucket
-            break
-    if target_bucket is None:
-        if len(buckets) >= _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_BUCKETS:
-            oldest = buckets.pop(0)
-            newest = buckets[0]
-            for idx, byte in enumerate(oldest.bits):
-                newest.bits[idx] |= byte
-            newest.until = max(newest.until, oldest.until)
-        target_bucket = _HTTPBridgePoisonOverflowBloomBucket(
-            bits=bytearray(_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_BYTES),
-            until=deadline,
-        )
-        buckets.append(target_bucket)
-    for bit_pos in _poison_overflow_bloom_bit_positions(key):
-        target_bucket.bits[bit_pos >> 3] |= 1 << (bit_pos & 7)
-
-
-def _http_bridge_quarantine_poison_overflow_bloom_until(
-    service: Any,
-    key: _HTTPBridgeSessionKey,
-    now: float,
-) -> float:
-    buckets = getattr(service, _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_BLOOM_ATTR, None)
-    if not isinstance(buckets, list) or not buckets:
-        return 0.0
-    _prune_http_bridge_quarantine_poison_overflow_bloom(buckets, now)
-    if not buckets:
-        return 0.0
-    positions = _poison_overflow_bloom_bit_positions(key)
-    matched_until = 0.0
-    for bucket in buckets:
-        if bucket.until > matched_until and all(bucket.bits[pos >> 3] & (1 << (pos & 7)) for pos in positions):
-            matched_until = bucket.until
-    return matched_until
-
-
 def _prune_http_bridge_quarantine_poison_overflow(
     overflow: dict[_HTTPBridgeSessionKey, float],
     now: float,
@@ -333,10 +240,7 @@ def _http_bridge_quarantine_poison_overflow_until(
     overflow = _http_bridge_quarantine_poison_overflow_registry(service)
     generations = _http_bridge_quarantine_poison_overflow_generations(service)
     _prune_http_bridge_quarantine_poison_overflow(overflow, now, generations=generations)
-    return max(
-        overflow.get(key, 0.0),
-        _http_bridge_quarantine_poison_overflow_bloom_until(service, key, now),
-    )
+    return overflow.get(key, 0.0)
 
 
 def _remember_http_bridge_quarantine_poison_overflow(
@@ -349,11 +253,11 @@ def _remember_http_bridge_quarantine_poison_overflow(
 
     A registry full of active poison fences has no safe eviction candidate. A
     rejected poison arm therefore records only its own affected key in a
-    bounded overflow map; unrelated keys stay unquarantined and later poison
-    arms on retained entries cannot extend another key's deadline. When the
-    overflow map is itself full of unexpired entries, additional rejected keys
-    spill into a fixed-size time-bounded Bloom fallback so existing active
-    overflow fences are never evicted.
+    bounded exact overflow map; unrelated keys stay unquarantined and later
+    poison arms on retained entries cannot extend another key's deadline. When
+    the overflow map is itself full of unexpired entries, active overflow
+    fences are preserved rather than evicted, and keys past both caps rely on
+    durable retry-circuit confirmation instead of probabilistic bit arrays.
     """
     overflow = _http_bridge_quarantine_poison_overflow_registry(service)
     generations = _http_bridge_quarantine_poison_overflow_generations(service)
@@ -365,8 +269,6 @@ def _remember_http_bridge_quarantine_poison_overflow(
     if key in overflow or len(overflow) < _HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES:
         overflow[key] = max(overflow.get(key, 0.0), deadline)
         generations[key] = _next_http_bridge_quarantine_generation(service, _http_bridge_quarantine_registry(service))
-        return
-    _remember_http_bridge_quarantine_poison_overflow_bloom(service, key, deadline, now)
 
 
 def _admit_http_bridge_quarantine_key(

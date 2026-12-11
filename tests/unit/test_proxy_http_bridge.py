@@ -49414,8 +49414,9 @@ def test_http_bridge_poison_overflow_preserves_older_rejected_key_past_cap(
         service,
         rejected_b,
         reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
-        minimum_seconds=650.0,
+        minimum_seconds=600.0,
     )
+    clock.advance(50.0)
     assert not http_bridge_quarantine_module._quarantine_http_bridge_session(
         service,
         rejected_c,
@@ -49427,15 +49428,72 @@ def test_http_bridge_poison_overflow_preserves_older_rejected_key_past_cap(
     overflow = http_bridge_quarantine_module._http_bridge_quarantine_poison_overflow_registry(service)
     assert len(registry) == 1
     assert len(overflow) == 1
+    assert overflow == {rejected_b.key: 1600.0}
     assert http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, primary.key)
     assert http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, rejected_b.key)
-    assert http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, rejected_c.key)
-    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, unrelated.key)
-
-    clock.advance(701.0)
-    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, rejected_b.key)
+    # Past both exact caps, in-memory quarantine does not evict rejected_b,
+    # does not extend rejected_b's deadline, and never classifies unrelated keys
+    # without exact or durable confirmation.
     assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, rejected_c.key)
     assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, unrelated.key)
+
+    clock.advance(551.0)
+    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, rejected_b.key)
+    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, unrelated.key)
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_poison_past_exact_overflow_requires_durable_confirmation_and_revokes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(http_bridge_quarantine_module, "_HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES", 1)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    primary = _make_bridge_session(key_value="durable-overflow-primary")
+    rejected_b = _make_bridge_session(key_value="durable-overflow-b")
+    rejected_c = _make_bridge_session(key_value="durable-overflow-c")
+    unrelated = _make_bridge_session(key_value="durable-overflow-unrelated")
+
+    assert http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service,
+        primary,
+        reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+    )
+    assert not http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service,
+        rejected_b,
+        reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+    )
+
+    service._durable_bridge = SimpleNamespace(
+        lookup_retry_circuit=AsyncMock(
+            return_value=SimpleNamespace(
+                consecutive_failures=2,
+                cooldown_until_epoch=time.time() + 60.0,
+                last_detail="stream_incomplete",
+                updated_at_epoch=time.time(),
+                admission_generation=0,
+            )
+        )
+    )
+    await service._load_http_bridge_retry_circuit(rejected_c)
+    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, rejected_c.key)
+    assert await service._http_bridge_retry_circuit_fences_anchor(rejected_c.key)
+    assert not await service._http_bridge_retry_circuit_fences_anchor(unrelated.key)
+
+    # Durable clean reset revokes the anchor fence immediately without leaving stale Bloom state.
+    service._durable_bridge = SimpleNamespace(
+        lookup_retry_circuit=AsyncMock(
+            return_value=SimpleNamespace(
+                consecutive_failures=0,
+                cooldown_until_epoch=0.0,
+                last_detail=None,
+                updated_at_epoch=time.time(),
+                admission_generation=0,
+            )
+        )
+    )
+    await service._load_http_bridge_retry_circuit(rejected_c)
+    assert not await service._http_bridge_retry_circuit_fences_anchor(rejected_c.key)
 
 
 def test_http_bridge_quarantine_clear_respects_explicit_and_omitted_fences() -> None:

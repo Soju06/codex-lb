@@ -121,7 +121,6 @@ from app.modules.proxy._service.http_bridge.quarantine import (
     _record_http_bridge_quarantine_wedged_pending,
 )
 from app.modules.proxy._service.http_bridge.retry_circuit import (
-    _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL,
     _HTTP_BRIDGE_RETRY_CIRCUIT_FAILURE_THRESHOLD,
     _POISON_ANCHOR_CAPTURE_UNAVAILABLE,
     _http_bridge_retry_circuit_suppression_message,
@@ -1142,15 +1141,10 @@ class _HTTPBridgeRequestSubmitMixin:
         submit_time_anchor_quarantined = _http_bridge_session_key_poison_quarantined(self, session.key)
         submit_time_anchor_tombstoned = False
         if request_state.proxy_injected_previous_response_id and not submit_time_anchor_quarantined:
-            # A remotely written abandonment tombstone arms no quarantine by
-            # design; the submit-time load adopted it, and the injected
-            # anchor it fences is just as dead as a quarantined one.
-            async with self._http_bridge_retry_circuit_lock:
-                submit_tombstone_state = self._http_bridge_retry_circuits.get(session.key)
-            submit_time_anchor_tombstoned = bool(
-                submit_tombstone_state is not None
-                and submit_tombstone_state.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
-            )
+            # A remotely written abandonment tombstone (or an active durable
+            # poison episode past in-memory quarantine capacity) fences the
+            # injected anchor just like an active quarantine.
+            submit_time_anchor_tombstoned = await self._http_bridge_retry_circuit_fences_anchor(session.key)
         if request_state.proxy_injected_previous_response_id and (
             submit_time_anchor_quarantined or submit_time_anchor_tombstoned
         ):

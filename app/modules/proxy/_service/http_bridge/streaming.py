@@ -134,7 +134,6 @@ from app.modules.proxy._service.http_bridge.quarantine import (
     _http_bridge_session_key_quarantined,
 )
 from app.modules.proxy._service.http_bridge.retry_circuit import (
-    _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL,
     _http_bridge_retry_circuit_suppression_message,
 )
 from app.modules.proxy._service.http_bridge.service_stubs import (
@@ -1781,17 +1780,12 @@ class _HTTPBridgeStreamingMixin:
                 self, bridge_session_key
             ) or _http_bridge_session_key_poison_quarantined(self, bridge_session_key)
             if payload_looks_like_full_resend and not key_quarantined_or_poisoned:
-                # A transitional abandonment tombstone fences the stored
-                # anchor the same way a quarantine does: a crash between a
-                # poison settle and its registration leaves the old
-                # poisoned anchor stored behind a zero-count tombstone that
-                # arms no quarantine, and injecting it here would defeat
-                # the crash-safe settle-to-registration transition.
-                async with self._http_bridge_retry_circuit_lock:
-                    tombstone_state = self._http_bridge_retry_circuits.get(bridge_session_key)
-                fresh_reattach_anchor_tombstoned = bool(
-                    tombstone_state is not None
-                    and tombstone_state.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
+                # A transitional abandonment tombstone or an active durable-backed
+                # poison episode past in-memory quarantine capacity fences the
+                # stored anchor the same way a quarantine does: injecting it
+                # here would defeat crash safety or replay a known-dead anchor.
+                fresh_reattach_anchor_tombstoned = await self._http_bridge_retry_circuit_fences_anchor(
+                    bridge_session_key
                 )
             if payload_looks_like_full_resend and (key_quarantined_or_poisoned or fresh_reattach_anchor_tombstoned):
                 # The previous attach on this key proved silent/wedged
@@ -3242,15 +3236,11 @@ class _HTTPBridgeStreamingMixin:
             if not unanchored_delta_poisoned:
                 # A settled abandonment leaves neither a quarantine nor a
                 # poison row; the tombstone detail on the zeroed circuit row
-                # is the durable record a restarted worker or another
-                # replica reads before dispatching a delta as a brand-new
-                # conversation.
-                async with self._http_bridge_retry_circuit_lock:
-                    tombstone_state = self._http_bridge_retry_circuits.get(bridge_session_key)
-                unanchored_delta_poisoned = bool(
-                    tombstone_state is not None
-                    and tombstone_state.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
-                )
+                # (or an active durable poison episode when in-memory
+                # quarantine capacity is saturated) is the durable record a
+                # restarted worker or another replica reads before dispatching
+                # a delta as a brand-new conversation.
+                unanchored_delta_poisoned = await self._http_bridge_retry_circuit_fences_anchor(bridge_session_key)
             if unanchored_delta_poisoned:
                 _log_http_bridge_event(
                     "previous_response_poisoned_anchor_fail_fast",
@@ -4000,8 +3990,9 @@ class _HTTPBridgeStreamingMixin:
                 )
                 if retry_injected_input is not None:
                     retry_payload = retry_payload.model_copy(update={"input": retry_injected_input})
-                if explicit_previous_response_rejection and _http_bridge_session_key_poison_quarantined(
-                    self, bridge_session_key
+                if explicit_previous_response_rejection and (
+                    _http_bridge_session_key_poison_quarantined(self, bridge_session_key)
+                    or await self._http_bridge_retry_circuit_fences_anchor(bridge_session_key)
                 ):
                     # An explicit rejection alone does not prove the anchor is
                     # dead: it can mean this session simply was not its owner,

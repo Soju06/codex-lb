@@ -432,6 +432,27 @@ class _HTTPBridgeRetryCircuitMixin:
             current_state = self._http_bridge_retry_circuits.get(session.key)
             return current_state.consecutive_failures if current_state is not None else 0
 
+    async def _http_bridge_retry_circuit_fences_anchor(
+        self: Any,
+        key: _HTTPBridgeSessionKey,
+    ) -> bool:
+        """Return whether durable-reconciled circuit state fences the stored anchor.
+
+        Covers both transitional ``anchor_abandoned`` tombstones and active
+        at-threshold poison episodes whose key could not be admitted to the
+        bounded in-memory quarantine or exact overflow map.
+        """
+        async with self._http_bridge_retry_circuit_lock:
+            state = self._http_bridge_retry_circuits.get(key)
+        if state is None:
+            return False
+        if state.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL:
+            return True
+        threshold = max(1, _HTTP_BRIDGE_RETRY_CIRCUIT_FAILURE_THRESHOLD)
+        return (
+            state.consecutive_failures >= threshold and _http_bridge_anchor_poison_detail(state.last_detail) is not None
+        )
+
     async def _await_http_bridge_retry_circuit_attempt_settlement(
         self: Any,
         session: _HTTPBridgeSession,

@@ -21,6 +21,17 @@ _bridge_drain_active: bool = False
 _in_flight: int = 0
 _control_plane_task_admission_open: bool = True
 _post_drain_cleanup_timeout_seconds: float | None = None
+_pending_http_client_closes: set[asyncio.Task[None]] = set()
+
+
+def track_http_client_close(task: asyncio.Task[None]) -> None:
+    _pending_http_client_closes.add(task)
+    task.add_done_callback(_pending_http_client_closes.discard)
+
+
+def pending_http_client_closes() -> set[asyncio.Task[None]]:
+    loop = asyncio.get_running_loop()
+    return {task for task in _pending_http_client_closes if task.get_loop() is loop and not task.done()}
 
 
 def _effective_drain_deadline() -> float | None:

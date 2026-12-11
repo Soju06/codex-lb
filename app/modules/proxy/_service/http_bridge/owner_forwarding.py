@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from enum import StrEnum
-from typing import Any, AsyncIterator, Mapping, TypeVar
+from typing import Any, AsyncIterator, Mapping, NoReturn, TypeVar
 
 import aiohttp
 
@@ -61,6 +62,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _durable_bridge_lookup_active_owner,
     _http_bridge_endpoint_matches_current_instance,
     _http_bridge_previous_response_alias_key,
+    _http_bridge_request_budget_seconds,
     _http_bridge_session_account_active,
     _http_bridge_session_allows_api_key,
     _http_bridge_session_retiring_with_visible_requests,
@@ -155,7 +157,9 @@ from app.modules.proxy.durable_bridge_coordinator import (
 from app.modules.proxy.http_bridge_forwarding import (
     HTTPBridgeForwardContext,
     OwnerForwardRelayFailure,
+    _http_bridge_owner_forward_requires_shape_upgrade,
 )
+from app.modules.proxy.ring_membership import HTTP_BRIDGE_INPUT_SHAPE_CLASSIFIER_CAPABILITY
 
 logger = logging.getLogger("app.modules.proxy.service")
 T = TypeVar("T")
@@ -396,6 +400,7 @@ class _HTTPBridgeOwnerForwardingMixin:
         api_key_reservation: ApiKeyUsageReservationData | None,
         codex_session_affinity: bool,
         downstream_turn_state: str | None,
+        downstream_turn_state_synthesized: bool = False,
         request_started_at: float,
         proxy_api_authorization: str | None,
         file_owner_account_id: str | None = None,
@@ -420,6 +425,9 @@ class _HTTPBridgeOwnerForwardingMixin:
             reservation=api_key_reservation,
             codex_session_affinity=codex_session_affinity,
             downstream_turn_state=forwarded_turn_state,
+            downstream_turn_state_synthesized=(
+                incoming_turn_state is None and downstream_turn_state is not None and downstream_turn_state_synthesized
+            ),
             original_request_unanchored=(
                 recovery_forward
                 or (
@@ -436,6 +444,7 @@ class _HTTPBridgeOwnerForwardingMixin:
         )
         forward_headers = _headers_with_authorization(headers, proxy_api_authorization)
         clock = clock_for(self)
+        scheduler = scheduler_for(self)
         start = clock.monotonic()
         _log_http_bridge_event(
             "owner_forward_start",
@@ -477,6 +486,49 @@ class _HTTPBridgeOwnerForwardingMixin:
             if api_key_reservation is not None:
                 _signal_propagated_responses_owner_forward_rejected()
 
+        request_deadline = request_started_at + _http_bridge_request_budget_seconds(_service_get_settings())
+
+        def raise_pre_dispatch_timeout() -> NoReturn:
+            error = ProxyResponseError(
+                502,
+                openai_error("upstream_request_timeout", "Proxy request budget exhausted"),
+                failure_phase="owner_forward",
+                failure_detail="owner_forward_budget_exhausted",
+            )
+            raise _OwnerForwardRequestError(error, outcome=_OwnerForwardOutcome.NOT_DISPATCHED)
+
+        owner_supports_input_shape_classifier = False
+        if (
+            _http_bridge_owner_forward_requires_shape_upgrade(payload)
+            and self._ring_membership is not None
+            and owner_forward.owner_process_epoch is not None
+        ):
+            remaining_budget = request_deadline - clock.monotonic()
+            if remaining_budget <= 0:
+                raise_pre_dispatch_timeout()
+            try:
+                with scheduler.fail_after(remaining_budget):
+                    owner_supports_input_shape_classifier = await self._ring_membership.owner_supports_capability(
+                        owner_forward.owner_instance,
+                        owner_process_epoch=owner_forward.owner_process_epoch,
+                        capability=HTTP_BRIDGE_INPUT_SHAPE_CLASSIFIER_CAPABILITY,
+                    )
+            except TimeoutError:
+                raise_pre_dispatch_timeout()
+            except Exception:
+                logger.debug(
+                    "Failed to prove HTTP bridge owner input-shape capability",
+                    exc_info=True,
+                )
+            if clock.monotonic() >= request_deadline:
+                raise_pre_dispatch_timeout()
+
+        if owner_supports_input_shape_classifier:
+            forward_context = replace(
+                forward_context,
+                expected_owner_process_epoch=owner_forward.owner_process_epoch,
+            )
+
         try:
             async for event_block in self._http_bridge_owner_client.stream_responses(
                 owner_endpoint=owner_forward.owner_endpoint,
@@ -484,11 +536,12 @@ class _HTTPBridgeOwnerForwardingMixin:
                 headers=forward_headers,
                 context=forward_context,
                 request_started_at=request_started_at,
+                owner_supports_input_shape_classifier=owner_supports_input_shape_classifier,
                 on_request_dispatched=owner_request_dispatched,
                 on_response_rejected=owner_response_rejected,
                 on_response_wait=_signal_propagated_capacity_startup_wait,
                 on_response_ready=owner_response_ready,
-                scheduler=scheduler_for(self),
+                scheduler=scheduler,
                 clock=clock,
             ):
                 forwarded_any = True

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Mapping
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from app.core.clients.proxy import ProxyResponseError
@@ -649,27 +650,49 @@ class _HTTPBridgeSessionRegistryMixin:
         claim_account_id: str | None = None,
         clear_latest_turn_state: bool = False,
         record_restart_takeover: bool = False,
+        enforce_takeover_observed_state: bool = False,
+        expected_takeover_owner_instance_id: str | None = None,
+        expected_takeover_owner_epoch: int | None = None,
+        expected_takeover_lease_expires_at: datetime | None = None,
     ) -> None:
         current_instance = _service_get_settings().http_responses_session_bridge_instance_id
         current_process_epoch = http_bridge_owner_process_epoch()
         try:
             lookup: DurableBridgeLookup | None = None
-            for claim_attempt in range(2):
-                lookup = await self._durable_bridge.claim_live_session(
-                    session_key_kind=session.key.affinity_kind,
-                    session_key_value=session.key.affinity_key,
-                    api_key_id=session.key.api_key_id,
-                    instance_id=current_instance,
-                    owner_process_epoch=current_process_epoch,
-                    lease_ttl_seconds=_http_bridge_durable_lease_ttl_seconds(),
-                    account_id=claim_account_id or session.account.id,
-                    model=session.request_model,
-                    service_tier=session.request_service_tier,
-                    latest_turn_state=None if clear_latest_turn_state else session.downstream_turn_state,
-                    latest_response_id=None,
-                    allow_takeover=allow_takeover,
-                    force_owner_epoch_advance=force_owner_epoch_advance or claim_attempt > 0,
+            claim_live_fn = self._durable_bridge.claim_live_session
+            try:
+                claim_live_sig = inspect.signature(claim_live_fn)
+                accepts_observed_state = "enforce_takeover_observed_state" in claim_live_sig.parameters or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in claim_live_sig.parameters.values()
                 )
+            except (TypeError, ValueError):
+                accepts_observed_state = False
+            for claim_attempt in range(2):
+                claim_live_kwargs: dict[str, Any] = {
+                    "session_key_kind": session.key.affinity_kind,
+                    "session_key_value": session.key.affinity_key,
+                    "api_key_id": session.key.api_key_id,
+                    "instance_id": current_instance,
+                    "owner_process_epoch": current_process_epoch,
+                    "lease_ttl_seconds": _http_bridge_durable_lease_ttl_seconds(),
+                    "account_id": claim_account_id or session.account.id,
+                    "model": session.request_model,
+                    "service_tier": session.request_service_tier,
+                    "latest_turn_state": None if clear_latest_turn_state else session.downstream_turn_state,
+                    "latest_response_id": None,
+                    "allow_takeover": allow_takeover,
+                    "force_owner_epoch_advance": force_owner_epoch_advance or claim_attempt > 0,
+                }
+                if enforce_takeover_observed_state and accepts_observed_state:
+                    claim_live_kwargs.update(
+                        {
+                            "enforce_takeover_observed_state": True,
+                            "expected_takeover_owner_instance_id": expected_takeover_owner_instance_id,
+                            "expected_takeover_owner_epoch": expected_takeover_owner_epoch,
+                            "expected_takeover_lease_expires_at": expected_takeover_lease_expires_at,
+                        }
+                    )
+                lookup = await claim_live_fn(**claim_live_kwargs)
                 if lookup.owner_instance_id == current_instance:
                     break
                 if lookup.owner_instance_id is None and claim_attempt == 0:

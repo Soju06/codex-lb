@@ -3863,3 +3863,120 @@ async def test_reclaimed_detached_row_fences_prior_generation_operations(
         request_text='{"model":"gpt-5.4","input":"new turn"}',
     )
     assert accepted is not None
+
+
+@pytest.mark.asyncio
+async def test_claim_with_observed_takeover_state_does_not_steal_concurrently_claimed_or_renewed_owner(
+    coordinator: DurableBridgeSessionCoordinator,
+    async_session_factory: Callable[[], AsyncSession],
+) -> None:
+    initial = await coordinator.claim_live_session(
+        session_key_kind="turn_state_header",
+        session_key_value="turn-stale-race",
+        api_key_id=None,
+        instance_id="instance-b",
+        owner_process_epoch="process-b-1",
+        lease_ttl_seconds=60.0,
+        account_id="acc-1",
+        model="gpt-5.4",
+        service_tier=None,
+        latest_turn_state="turn-stale-race",
+        latest_response_id="resp_1",
+        allow_takeover=True,
+    )
+    expired_at = utcnow() - timedelta(seconds=5)
+    async with async_session_factory() as session:
+        record = await session.get(HttpBridgeSessionRecord, initial.session_id)
+        assert record is not None
+        record.lease_expires_at = expired_at
+        await session.commit()
+
+    stale_lookup = await coordinator.lookup_request_targets(
+        session_key_kind="turn_state_header",
+        session_key_value="turn-stale-race",
+        api_key_id=None,
+        turn_state="turn-stale-race",
+        session_header=None,
+        previous_response_id=None,
+    )
+    assert stale_lookup is not None
+    assert stale_lookup.owner_epoch == initial.owner_epoch
+
+    # Before instance-a's recovery claim runs, instance-c claims the expired row.
+    winner = await coordinator.claim_live_session(
+        session_key_kind="turn_state_header",
+        session_key_value="turn-stale-race",
+        api_key_id=None,
+        instance_id="instance-c",
+        owner_process_epoch="process-c-1",
+        lease_ttl_seconds=60.0,
+        account_id="acc-1",
+        model="gpt-5.4",
+        service_tier=None,
+        latest_turn_state="turn-stale-race",
+        latest_response_id=None,
+        allow_takeover=False,
+    )
+    assert winner.owner_instance_id == "instance-c"
+    assert winner.owner_epoch > stale_lookup.owner_epoch
+
+    # Even with allow_takeover=True from the stale expired-lease lookup,
+    # instance-a must not replace instance-c's newly claimed live lease.
+    loser = await coordinator.claim_live_session(
+        session_key_kind="turn_state_header",
+        session_key_value="turn-stale-race",
+        api_key_id=None,
+        instance_id="instance-a",
+        owner_process_epoch="process-a-1",
+        lease_ttl_seconds=60.0,
+        account_id="acc-1",
+        model="gpt-5.4",
+        service_tier=None,
+        latest_turn_state="turn-stale-race",
+        latest_response_id=None,
+        allow_takeover=True,
+        enforce_takeover_observed_state=True,
+        expected_takeover_owner_instance_id=stale_lookup.owner_instance_id,
+        expected_takeover_owner_epoch=stale_lookup.owner_epoch,
+        expected_takeover_lease_expires_at=stale_lookup.lease_expires_at,
+    )
+    assert loser.owner_instance_id == "instance-c"
+    assert loser.owner_epoch == winner.owner_epoch
+
+    # Similarly, if the lookup observed no durable row and another replica
+    # inserted a live row in the meantime, observed-state takeover fails closed.
+    created_later = await coordinator.claim_live_session(
+        session_key_kind="session_header",
+        session_key_value="sid-absent-race",
+        api_key_id=None,
+        instance_id="instance-b",
+        owner_process_epoch="process-b-1",
+        lease_ttl_seconds=60.0,
+        account_id="acc-1",
+        model="gpt-5.4",
+        service_tier=None,
+        latest_turn_state=None,
+        latest_response_id=None,
+        allow_takeover=False,
+    )
+    assert created_later.owner_instance_id == "instance-b"
+    absent_loser = await coordinator.claim_live_session(
+        session_key_kind="session_header",
+        session_key_value="sid-absent-race",
+        api_key_id=None,
+        instance_id="instance-a",
+        owner_process_epoch="process-a-1",
+        lease_ttl_seconds=60.0,
+        account_id="acc-1",
+        model="gpt-5.4",
+        service_tier=None,
+        latest_turn_state=None,
+        latest_response_id=None,
+        allow_takeover=True,
+        enforce_takeover_observed_state=True,
+        expected_takeover_owner_instance_id=None,
+        expected_takeover_owner_epoch=None,
+        expected_takeover_lease_expires_at=None,
+    )
+    assert absent_loser.owner_instance_id == "instance-b"
+    assert absent_loser.owner_epoch == created_later.owner_epoch

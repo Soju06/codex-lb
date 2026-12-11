@@ -1555,6 +1555,9 @@ async def internal_bridge_responses(
         forwarded_legacy_signature=forwarded_request_context.context.signature_version is None,
         forwarded_headers=forwarded_headers,
         forwarded_downstream_turn_state=forwarded_request_context.context.downstream_turn_state,
+        forwarded_downstream_turn_state_synthesized=(
+            forwarded_request_context.context.downstream_turn_state_synthesized
+        ),
         forwarded_affinity_kind=forwarded_request_context.context.original_affinity_kind,
         forwarded_affinity_key=forwarded_request_context.context.original_affinity_key,
         forwarded_file_owner_account_id=forwarded_request_context.context.file_owner_account_id,
@@ -4649,7 +4652,9 @@ async def v1_chat_completions(
         )
     responses_payload.stream = True
     if bridge_active:
+        client_turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(request.headers)
         downstream_turn_state = proxy_affinity_module.ensure_http_downstream_turn_state(request.headers)
+        downstream_turn_state_synthesized = client_turn_state is None
         rate_limit_headers = {
             **rate_limit_headers,
             **proxy_affinity_module.build_downstream_turn_state_response_headers(downstream_turn_state),
@@ -4665,6 +4670,7 @@ async def v1_chat_completions(
             suppress_text_done_events=True,
             client_ip=resolve_request_client_host(request),
             downstream_turn_state=downstream_turn_state,
+            downstream_turn_state_synthesized=downstream_turn_state_synthesized,
             http_bridge_active=True,
         )
         stream = _guard_chat_bridge_reservation(stream, reservation=reservation, service=context.service)
@@ -6438,6 +6444,7 @@ async def _stream_responses(
     forwarded_legacy_signature: bool = False,
     forwarded_headers: Mapping[str, str] | None = None,
     forwarded_downstream_turn_state: str | None = None,
+    forwarded_downstream_turn_state_synthesized: bool = False,
     forwarded_affinity_kind: str | None = None,
     forwarded_affinity_key: str | None = None,
     forwarded_file_owner_account_id: str | None = None,
@@ -6556,13 +6563,16 @@ async def _stream_responses(
         policy_already_applied=forwarded_request,
     )
     client_ip = forwarded_client_ip if forwarded_request else resolve_request_client_host(request)
-    downstream_turn_state = (
-        forwarded_downstream_turn_state
-        if bridge_active and forwarded_downstream_turn_state is not None
-        else proxy_affinity_module.ensure_http_downstream_turn_state(effective_headers)
-        if bridge_active
-        else None
-    )
+    if bridge_active and forwarded_downstream_turn_state is not None:
+        downstream_turn_state = forwarded_downstream_turn_state
+        downstream_turn_state_synthesized = forwarded_downstream_turn_state_synthesized
+    elif bridge_active:
+        client_turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(effective_headers)
+        downstream_turn_state = proxy_affinity_module.ensure_http_downstream_turn_state(effective_headers)
+        downstream_turn_state_synthesized = client_turn_state is None
+    else:
+        downstream_turn_state = None
+        downstream_turn_state_synthesized = False
     turn_state_headers = (
         proxy_affinity_module.build_downstream_turn_state_response_headers(downstream_turn_state)
         if downstream_turn_state is not None
@@ -6681,6 +6691,7 @@ async def _stream_responses(
                 api_key_reservation=reservation,
                 suppress_text_done_events=suppress_text_done_events,
                 downstream_turn_state=downstream_turn_state,
+                downstream_turn_state_synthesized=downstream_turn_state_synthesized,
                 forwarded_request=forwarded_request,
                 forwarded_original_request_unanchored=forwarded_original_request_unanchored,
                 forwarded_legacy_signature=forwarded_legacy_signature,
@@ -6960,9 +6971,13 @@ async def _collect_responses(
         api_key,
         preferred=prefer_http_bridge,
     )
-    downstream_turn_state = (
-        proxy_affinity_module.ensure_http_downstream_turn_state(request.headers) if bridge_active else None
-    )
+    if bridge_active:
+        client_turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(request.headers)
+        downstream_turn_state = proxy_affinity_module.ensure_http_downstream_turn_state(request.headers)
+        downstream_turn_state_synthesized = client_turn_state is None
+    else:
+        downstream_turn_state = None
+        downstream_turn_state_synthesized = False
     client_ip = resolve_request_client_host(request)
     turn_state_headers = (
         proxy_affinity_module.build_downstream_turn_state_response_headers(downstream_turn_state)
@@ -6983,6 +6998,7 @@ async def _collect_responses(
             api_key_reservation=reservation,
             suppress_text_done_events=suppress_text_done_events,
             downstream_turn_state=downstream_turn_state,
+            downstream_turn_state_synthesized=downstream_turn_state_synthesized,
             client_ip=client_ip,
             http_bridge_active=bridge_active,
         )

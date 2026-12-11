@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import AsyncIterator, Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -17,7 +19,9 @@ from app.core.openai.requests import ResponsesRequest
 from app.core.types import JsonObject, JsonValue
 from app.core.utils.sse import format_sse_event, parse_sse_data_json, split_sse_lines
 from app.modules.api_keys.service import ApiKeyUsageReservationData
+from app.modules.proxy.affinity import _codex_backend_identity
 from app.modules.proxy.http_bridge_forwarding import (
+    HTTP_BRIDGE_AFFINITY_KEY_B64_HEADER,
     HTTP_BRIDGE_AFFINITY_KEY_HEADER,
     HTTP_BRIDGE_AFFINITY_KIND_HEADER,
     HTTP_BRIDGE_CLIENT_IP_HEADER,
@@ -1997,3 +2001,211 @@ async def test_iter_sse_event_blocks_receive_timeout_is_scheduler_owned() -> Non
     await scheduler.cancel_owned_tasks()
     assert scheduler.owned_tasks == frozenset()
     assert scheduler.pending_timers == 0
+
+
+def _thread_selection_key(thread_id: str = "thread-2655", session_id: str | None = None) -> str:
+    headers = {"thread-id": thread_id}
+    if session_id is not None:
+        headers["session_id"] = session_id
+    key = _codex_backend_identity(headers).thread_selection_key
+    assert key is not None and key.startswith("\n")
+    return key
+
+
+def _thread_forward_context(key: str, *, unanchored: bool) -> HTTPBridgeForwardContext:
+    return HTTPBridgeForwardContext(
+        origin_instance="instance-a",
+        target_instance="instance-b",
+        codex_session_affinity=True,
+        downstream_turn_state=None if unanchored else "http_turn_2655",
+        original_request_unanchored=unanchored,
+        original_affinity_kind="thread_header",
+        original_affinity_key=key,
+    )
+
+
+@pytest.mark.parametrize("unanchored", [False, True])
+@pytest.mark.parametrize("session_id", [None, "process-1"])
+def test_thread_selection_key_round_trips_in_encoded_header(unanchored: bool, session_id: str | None) -> None:
+    payload = _payload()
+    key = _thread_selection_key(session_id=session_id)
+    context = _thread_forward_context(key, unanchored=unanchored)
+
+    headers = build_owner_forward_headers(headers={}, payload=payload, context=context)
+
+    assert HTTP_BRIDGE_AFFINITY_KEY_HEADER not in headers
+    assert headers[HTTP_BRIDGE_AFFINITY_KEY_B64_HEADER] == base64.urlsafe_b64encode(key.encode()).decode()
+    assert all("\n" not in value for value in headers.values())
+    forwarded, error = parse_forwarded_request(headers, payload=payload, current_instance="instance-b")
+    assert error is None
+    assert forwarded is not None
+    assert forwarded.context == replace(context, signature_version="2" if unanchored else None)
+    assert forwarded.context.original_affinity_key == key
+
+
+def test_thread_selection_key_verifies_through_legacy_primary_signature() -> None:
+    payload = _payload()
+    key = _thread_selection_key()
+    context = _thread_forward_context(key, unanchored=False)
+    headers = build_owner_forward_headers(headers={}, payload=payload, context=context)
+    _use_legacy_forward_signature(headers, payload=payload, context=context)
+
+    forwarded, error = parse_forwarded_request(headers, payload=payload, current_instance="instance-b")
+
+    assert error is None
+    assert forwarded is not None
+    assert forwarded.context.original_affinity_key == key
+
+
+@pytest.mark.parametrize(
+    ("kind", "key"),
+    [("session_header", "sid-123"), ("turn_state_header", "b64:c2lkLTEyMw=="), ("thread_header", "plain-thread")],
+)
+def test_header_safe_affinity_keys_keep_plain_header(kind: str, key: str) -> None:
+    payload = _payload()
+    context = HTTPBridgeForwardContext(
+        origin_instance="instance-a",
+        target_instance="instance-b",
+        codex_session_affinity=True,
+        downstream_turn_state=None,
+        original_affinity_kind=kind,
+        original_affinity_key=key,
+    )
+
+    headers = build_owner_forward_headers(headers={}, payload=payload, context=context)
+
+    assert headers[HTTP_BRIDGE_AFFINITY_KEY_HEADER] == key
+    assert HTTP_BRIDGE_AFFINITY_KEY_B64_HEADER not in headers
+    forwarded, error = parse_forwarded_request(headers, payload=payload, current_instance="instance-b")
+    assert error is None
+    assert forwarded is not None
+    assert forwarded.context.original_affinity_key == key
+
+
+@pytest.mark.parametrize(
+    ("kind", "key"),
+    [
+        ("prompt_cache", "cache\nkey"),
+        ("thread_header", "\nfoo"),
+        ("thread_header", "\ncodex-lb-affinity-v1:thread_header:thread_only:not-a-digest"),
+        ("thread_header", _thread_selection_key() + "\n"),
+        ("session_header", _thread_selection_key()),
+        ("turn_state_header", _thread_selection_key()),
+    ],
+)
+def test_control_char_affinity_keys_that_are_not_thread_keys_fail_closed(kind: str, key: str) -> None:
+    context = HTTPBridgeForwardContext(
+        origin_instance="instance-a",
+        target_instance="instance-b",
+        codex_session_affinity=True,
+        downstream_turn_state=None,
+        original_affinity_kind=kind,
+        original_affinity_key=key,
+    )
+
+    with pytest.raises(ProxyResponseError) as exc_info:
+        build_owner_forward_headers(headers={}, payload=_payload(), context=context)
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.payload["error"]["code"] == "bridge_forward_invalid"
+
+
+def _signed_plain_forward() -> tuple[ResponsesRequest, dict[str, str]]:
+    payload = _payload()
+    context = HTTPBridgeForwardContext(
+        origin_instance="instance-a",
+        target_instance="instance-b",
+        codex_session_affinity=True,
+        downstream_turn_state=None,
+        original_request_unanchored=True,
+        original_affinity_kind="session_header",
+        original_affinity_key="sid-123",
+    )
+    return payload, build_owner_forward_headers(headers={}, payload=payload, context=context)
+
+
+_INVALID_AFFINITY_KEY_MESSAGE = "Internal bridge forward affinity key is invalid"
+
+
+def _assert_bridge_forward_invalid(
+    headers: dict[str, str], payload: ResponsesRequest, *, message: str | None = None
+) -> None:
+    forwarded, error = parse_forwarded_request(headers, payload=payload, current_instance="instance-b")
+    assert forwarded is None
+    assert error is not None
+    assert error.status_code == 400
+    assert error.payload["error"]["code"] == "bridge_forward_invalid"
+    if message is not None:
+        assert error.payload["error"]["message"] == message
+
+
+@pytest.mark.parametrize("encoded", ["!!!not-base64!!!", "/w==", "_w==", "YQ", "YQ==\x00", "", "c2lkLTEyMw"])
+def test_parse_forwarded_request_rejects_malformed_encoded_affinity_key(encoded: str) -> None:
+    payload, headers = _signed_plain_forward()
+    headers.pop(HTTP_BRIDGE_AFFINITY_KEY_HEADER)
+    headers[HTTP_BRIDGE_AFFINITY_KEY_B64_HEADER] = encoded
+
+    _assert_bridge_forward_invalid(headers, payload, message=_INVALID_AFFINITY_KEY_MESSAGE)
+
+
+def test_parse_forwarded_request_rejects_encoded_key_that_is_not_a_thread_key() -> None:
+    payload, headers = _signed_plain_forward()
+    headers.pop(HTTP_BRIDGE_AFFINITY_KEY_HEADER)
+    headers[HTTP_BRIDGE_AFFINITY_KEY_B64_HEADER] = base64.urlsafe_b64encode(b"sid-123").decode()
+
+    _assert_bridge_forward_invalid(headers, payload, message=_INVALID_AFFINITY_KEY_MESSAGE)
+
+
+def _signed_thread_forward() -> tuple[ResponsesRequest, dict[str, str], str]:
+    payload = _payload()
+    key = _thread_selection_key()
+    headers = build_owner_forward_headers(
+        headers={}, payload=payload, context=_thread_forward_context(key, unanchored=True)
+    )
+    return payload, headers, key
+
+
+def test_parse_forwarded_request_rejects_non_canonical_encoding_of_signed_thread_key() -> None:
+    payload, headers, key = _signed_thread_forward()
+    canonical = headers[HTTP_BRIDGE_AFFINITY_KEY_B64_HEADER]
+    # The key's byte length leaves unused low bits in the last Base64 character before the padding;
+    # setting one gives another spelling that lenient decoders map to the same signed bytes.
+    assert len(key.encode()) % 3 == 1 and canonical.endswith("==")
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    last = canonical[-3]
+    non_canonical = canonical[:-3] + alphabet[alphabet.index(last) ^ 1] + "=="
+    assert non_canonical != canonical
+    assert base64.urlsafe_b64decode(non_canonical) == key.encode()
+    headers[HTTP_BRIDGE_AFFINITY_KEY_B64_HEADER] = non_canonical
+
+    _assert_bridge_forward_invalid(headers, payload, message=_INVALID_AFFINITY_KEY_MESSAGE)
+
+
+def test_parse_forwarded_request_rejects_signed_thread_forward_with_both_key_headers() -> None:
+    payload, headers, _ = _signed_thread_forward()
+    headers[HTTP_BRIDGE_AFFINITY_KEY_HEADER] = "sid-123"
+
+    _assert_bridge_forward_invalid(headers, payload, message=_INVALID_AFFINITY_KEY_MESSAGE)
+
+
+@pytest.mark.parametrize("keep_plain_header", [False, True])
+@pytest.mark.parametrize("kind", ["session_header", "thread_header"])
+def test_parse_forwarded_request_rejects_planted_thread_key(keep_plain_header: bool, kind: str) -> None:
+    payload, headers = _signed_plain_forward()
+    if not keep_plain_header:
+        headers.pop(HTTP_BRIDGE_AFFINITY_KEY_HEADER)
+    headers[HTTP_BRIDGE_AFFINITY_KIND_HEADER] = kind
+    headers[HTTP_BRIDGE_AFFINITY_KEY_B64_HEADER] = base64.urlsafe_b64encode(_thread_selection_key().encode()).decode()
+
+    _assert_bridge_forward_invalid(headers, payload)
+
+
+def test_parse_forwarded_request_rejects_thread_key_swapped_for_another() -> None:
+    payload = _payload()
+    context = _thread_forward_context(_thread_selection_key("thread-a"), unanchored=True)
+    headers = build_owner_forward_headers(headers={}, payload=payload, context=context)
+    headers[HTTP_BRIDGE_AFFINITY_KEY_B64_HEADER] = base64.urlsafe_b64encode(
+        _thread_selection_key("thread-b").encode()
+    ).decode()
+
+    _assert_bridge_forward_invalid(headers, payload)

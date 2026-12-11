@@ -23,15 +23,17 @@ bytes for maximum header-list size.
 
 ### Requirement: Native HTTP client keepalive during quiet streams
 
-Every pooled native HTTP client MUST use TCP keepalive with a 15-second idle
-time. On HTTP/2 connections with active streams, it MUST arm a 20-second
-connection-level inactivity keepalive interval (scheduled from the last read,
-matching `hyper` 1.8.1) with a 20-second acknowledgement timeout. HTTP/2
-keepalive MUST be disabled while the connection is idle.
+Pooled native HTTP clients MUST use 15-second TCP keepalive and, when HTTP/2
+streams are active, a 20-second inactivity keepalive interval and 20-second ack
+timeout. Per `hyper` 1.8.1, DATA, response headers, trailers, and client PING
+acks reset the timer; server PING and WINDOW_UPDATE frames do not. New idle
+PINGs MUST be disabled while idle, without cancelling a pending PING ack
+timeout from an earlier active stream.
 
 #### Scenario: Native HTTP client pool configures TCP and HTTP/2 keepalive probes
 
 - **GIVEN** the packaged native egress helper is building an HTTP client
 - **WHEN** `ClientPool::get` creates a `reqwest::Client`
 - **THEN** TCP keepalive is enabled on upstream sockets with a 15-second idle time
-- **AND** HTTP/2 keepalive is configured with a 20-second connection-level inactivity interval (reset on connection reads) and a 20-second acknowledgement timeout while streams are active, and disabled on idle connections
+- **AND** HTTP/2 keepalive is configured with a 20-second inactivity interval (reset on DATA, response headers, trailers, and client PING acks; control frames alone such as server PING or WINDOW_UPDATE do not prevent a client PING after 20 seconds) and a 20-second acknowledgement timeout while streams are active
+- **AND** new HTTP/2 keepalive PINGs are disabled when idle while any already-pending PING acknowledgement timeout continues until acknowledged or expired (which may close the idle connection)

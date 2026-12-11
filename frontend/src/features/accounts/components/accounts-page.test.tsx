@@ -125,6 +125,7 @@ describe("AccountsPage", () => {
   });
 
   afterEach(() => {
+    localStorage.removeItem("codex-lb-account-sort");
     vi.restoreAllMocks();
     useAuthStore.setState({ role: "admin", permissions: ADMIN_PERMISSIONS, canWrite: true });
   });
@@ -206,6 +207,46 @@ describe("AccountsPage", () => {
 
     expect(mockedUseUpstreamProxyAdmin).toHaveBeenCalledWith({ enabled: true });
     expect(screen.getByRole("button", { name: "Need help?" })).toBeInTheDocument();
+  });
+
+  it("combines the plan filter with status and search", async () => {
+    const user = userEvent.setup();
+    mockAccountsQuery([
+      account({ accountId: "plus-active", displayName: "Plus Active" }),
+      account({ accountId: "plus-paused", displayName: "Plus Paused", status: "paused" }),
+      account({ accountId: "free-active", displayName: "Free Active", planType: "free" }),
+    ]);
+    render(<MemoryRouter><AccountsPage /></MemoryRouter>);
+    const list = within(screen.getByTestId("account-list-scroll-region"));
+
+    await user.click(screen.getByRole("combobox", { name: "Filter accounts by plan" }));
+    await user.click(screen.getByRole("option", { name: "Plus" }));
+    await user.click(screen.getByRole("combobox", { name: "Filter accounts by status" }));
+    await user.click(screen.getByRole("option", { name: "Active" }));
+
+    expect(list.getByText("Plus Active")).toBeInTheDocument();
+    expect(list.queryByText("Plus Paused")).not.toBeInTheDocument();
+    expect(list.queryByText("Free Active")).not.toBeInTheDocument();
+    await user.type(screen.getByPlaceholderText("Search accounts..."), "free");
+    expect(list.getByText("No matching accounts")).toBeInTheDocument();
+  });
+
+  it("restores the selected sort when the page is remounted", async () => {
+    const user = userEvent.setup();
+    mockAccountsQuery([
+      account({ accountId: "alpha", displayName: "Alpha" }),
+      account({ accountId: "zulu", displayName: "Zulu" }),
+    ]);
+    const page = render(<MemoryRouter><AccountsPage /></MemoryRouter>);
+    await user.click(screen.getByRole("combobox", { name: "Sort accounts" }));
+    await user.click(screen.getByRole("option", { name: "Name (Z-A)" }));
+    page.unmount();
+
+    render(<MemoryRouter><AccountsPage /></MemoryRouter>);
+
+    expect(screen.getByRole("combobox", { name: "Sort accounts" })).toHaveTextContent("Name (Z-A)");
+    const list = within(screen.getByTestId("account-list-scroll-region"));
+    expect(list.getAllByText(/^(Alpha|Zulu)$/).map((element) => element.textContent)).toEqual(["Zulu", "Alpha"]);
   });
 
   it("defaults the selected account to the first account after display sorting", () => {

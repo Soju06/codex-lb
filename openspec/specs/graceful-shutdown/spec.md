@@ -51,6 +51,41 @@ The project-owned Uvicorn server MUST commit graceful drain before Uvicorn close
 - **WHEN** an embedded application lifespan has completed and another embedded lifespan starts in the same process
 - **THEN** the new lifecycle starts with admission open and no inherited committed deadline
 
+### Requirement: Internal drain control authorizes the raw socket peer
+
+The unauthenticated internal drain endpoints MUST require both a launcher-preserved loopback socket peer and a resolved loopback client. A forwarded-client projection MUST NOT substitute for the raw peer. Missing or non-loopback addresses MUST yield 403 without disclosing or mutating drain state.
+
+#### Scenario: Spoofed loopback from a remote peer is rejected
+
+- **WHEN** forwarding projection trusts every peer
+- **AND** a request from a remote transport peer supplies a loopback forwarded client address
+- **AND** it posts to the drain-start endpoint with a drain-deadline header
+- **THEN** the response is 403
+- **AND** the process is not draining
+- **AND** the one-way shutdown barrier is not committed
+
+#### Scenario: Spoofed loopback cannot read or stop drain
+
+- **WHEN** forwarding projection trusts every peer
+- **AND** a request from a remote transport peer supplies a loopback forwarded client address
+- **THEN** the drain-stop endpoint responds 403
+- **AND** the drain-status endpoint responds 403
+
+#### Scenario: Drain access requires local peer and client
+
+- **WHEN** a loopback socket peer carries a resolved non-loopback client address
+- **THEN** the drain endpoints respond 403 without disclosing or mutating drain state
+
+#### Scenario: Local client stays authorized
+
+- **WHEN** both the socket peer and resolved client are loopback
+- **THEN** drain status reports current drain state
+
+#### Scenario: Missing raw-peer capture fails closed
+
+- **WHEN** an internal drain endpoint receives a request without preserved raw socket provenance
+- **THEN** the response is 403
+
 ### Requirement: Graceful drain closes WebSocket admission
 
 Once graceful drain begins, the application MUST reject every new external WebSocket connection before invoking the route handler. A Responses WebSocket scope admitted before the barrier MUST remain tracked until its handler exits. Other WebSocket protocols MUST receive the same late-admission rejection but MUST NOT hold the Responses in-flight counter for their full connection lifetime.
@@ -265,3 +300,25 @@ Recovery-settlement cleanup runs after the drain barrier, so it MUST be bounded 
 - **WHEN** configuration supplies zero, a negative value, or a value above 300
 - **THEN** settings validation fails
 
+### Requirement: Managed HTTP client shutdown wait is bounded
+
+The managed HTTP client close MUST force-close each client and then wait for its completion for at most 10 seconds before shutdown continues to process-death marking and database disposal. When that deadline passes the wait MUST be abandoned rather than cancelled, because each client owns its own close task and cancelling the waiter would not unwind a stalled transport teardown. The shutdown coordinator MUST retain the close task until it settles and consume any terminal exception. A close that fails or cancels itself MUST NOT fail shutdown.
+
+#### Scenario: A stalled transport teardown does not pin shutdown
+
+- **WHEN** a managed HTTP client never reports itself closed
+- **THEN** the close step returns once its deadline elapses
+- **AND** the abandoned close is left running rather than cancelled
+- **AND** shutdown continues to process-death marking and database disposal
+- **AND** if the close remains pending after lifespan, the server waits only within its existing process-exit deadline
+
+#### Scenario: A prompt close is awaited normally
+
+- **WHEN** every managed HTTP client closes before the deadline
+- **THEN** the close step returns as soon as they finish
+
+#### Scenario: A failing close does not fail shutdown
+
+- **WHEN** the managed HTTP client close raises
+- **THEN** the failure is reported
+- **AND** shutdown continues

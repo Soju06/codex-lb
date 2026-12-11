@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import csv
 import json
 import sqlite3
 from datetime import datetime, timedelta
+from io import BytesIO, StringIO
 
 import pytest
 from sqlalchemy import event, text
@@ -393,10 +395,40 @@ async def _seed_bulk_history_plan_fixture(session: AsyncSession) -> None:
         entries.append(_entry("acc1", 30.0 + offset, "secondary", recorded_at, 10080))
         entries.append(_entry("acc2", 40.0 + offset, "primary", recorded_at, 300))
         entries.append(_entry("acc2", 50.0 + offset, "secondary", recorded_at, 10080))
-    session.add_all(entries)
-    await session.commit()
-
-    await _vacuum_analyze_usage_history(session)
+    if _dialect_name(session) == "postgresql":
+        # db_setup recreated this test table. Freeze the committed fixture rows
+        # at load time so a snapshot from another connection cannot leave the
+        # visibility map dependent on when VACUUM happens to run.
+        await session.execute(text("TRUNCATE usage_history"))
+        rows = StringIO()
+        csv.writer(rows).writerows(
+            (entry.account_id, entry.used_percent, entry.window, entry.recorded_at, entry.window_minutes)
+            for entry in entries
+        )
+        connection = await session.connection()
+        raw_connection = await connection.get_raw_connection()
+        driver = raw_connection.driver_connection
+        assert driver is not None
+        if connection.dialect.driver == "psycopg":
+            async with driver.cursor() as cursor:
+                async with cursor.copy(
+                    'COPY usage_history (account_id, used_percent, "window", recorded_at, window_minutes) '
+                    "FROM STDIN WITH (FORMAT csv, FREEZE)"
+                ) as copy:
+                    await copy.write(rows.getvalue())
+        else:
+            await driver.copy_to_table(
+                "usage_history",
+                source=BytesIO(rows.getvalue().encode()),
+                columns=("account_id", "used_percent", "window", "recorded_at", "window_minutes"),
+                format="csv",
+                freeze=True,
+            )
+        await session.execute(text("ANALYZE usage_history"))
+        await session.commit()
+    else:
+        session.add_all(entries)
+        await _vacuum_analyze_usage_history(session)
 
 
 async def _vacuum_analyze_usage_history(session: AsyncSession) -> None:
@@ -428,7 +460,7 @@ async def test_bulk_history_since_primary_query_plan_is_index_only_postgresql(db
 
     Sequential and bitmap scans are disabled so the planner has to surface
     its index path for the bulk shape; with the covering payload in place
-    and the visibility map populated (the seed fixture runs VACUUM ANALYZE)
+    and the visibility map populated by the seed fixture
     that path must be an Index Only Scan (a bare index scan would prove the
     payload is missing).
     """
@@ -448,7 +480,7 @@ async def test_bulk_history_since_primary_query_plan_is_index_only_postgresql(db
                     SELECT id, account_id, used_percent, recorded_at, reset_at, window_minutes
                     FROM usage_history
                     WHERE account_id IN ('acc1', 'acc2')
-                      AND recorded_at >= now() - interval '5 hours'
+                      AND recorded_at >= timezone('UTC', now()) - interval '5 hours'
                       AND coalesce("window", 'primary') = 'primary'
                     ORDER BY account_id, recorded_at ASC
                     """
@@ -489,8 +521,8 @@ async def test_bulk_history_since_cutoff_query_plan_is_index_only_postgresql(db_
                     EXPLAIN (FORMAT JSON)
                     SELECT id, account_id, used_percent, recorded_at, reset_at, window_minutes
                     FROM usage_history
-                    WHERE ((account_id = 'acc1' AND recorded_at >= now() - interval '5 hours')
-                        OR (account_id = 'acc2' AND recorded_at >= now() - interval '7 days'))
+                    WHERE ((account_id = 'acc1' AND recorded_at >= timezone('UTC', now()) - interval '5 hours')
+                        OR (account_id = 'acc2' AND recorded_at >= timezone('UTC', now()) - interval '7 days'))
                       AND coalesce("window", 'primary') = 'primary'
                     ORDER BY account_id, recorded_at ASC
                     """
@@ -525,7 +557,7 @@ async def test_bulk_history_since_secondary_query_plan_is_index_only_postgresql(
                     SELECT id, account_id, used_percent, recorded_at, reset_at, window_minutes
                     FROM usage_history
                     WHERE account_id IN ('acc1', 'acc2')
-                      AND recorded_at >= now() - interval '7 days'
+                      AND recorded_at >= timezone('UTC', now()) - interval '7 days'
                       AND "window" = 'secondary'
                     ORDER BY account_id, recorded_at ASC
                     """
@@ -1464,6 +1496,22 @@ async def test_bulk_history_since_row_cap_all_recent_when_floor_covers_cutoff(db
     assert [s.used_percent for s in grouped["acc-floor-all"]] == [10.0 + i for i in range(8)]
 
 
+def _assert_capped_usage_history_index_only(plan: list[dict], *, branch_count: int) -> None:
+    pending = [plan[0]["Plan"]]
+    scans = []
+    while pending:
+        node = pending.pop()
+        pending.extend(node.get("Plans", ()))
+        if node.get("Relation Name") == "usage_history":
+            scans.append(node)
+    assert len(scans) == branch_count, plan
+    for scan in scans:
+        assert scan["Node Type"] == "Index Only Scan", plan
+        assert scan["Index Name"] == "idx_usage_window_raw_account_time_covering", plan
+        assert scan["Actual Rows"] > 0, plan
+        assert scan["Heap Fetches"] == 0, plan
+
+
 @pytest.mark.asyncio
 async def test_bulk_history_since_capped_query_plan_is_index_only_postgresql(db_setup):
     """The capped lateral probes must stay heap-free on the covering indexes.
@@ -1484,10 +1532,10 @@ async def test_bulk_history_since_capped_query_plan_is_index_only_postgresql(db_
             await session.execute(
                 text(
                     """
-                    EXPLAIN (FORMAT JSON)
+                    EXPLAIN (ANALYZE, FORMAT JSON)
                     SELECT recent.*
-                    FROM (VALUES ('acc1', now() - interval '5 hours'),
-                                 ('acc2', now() - interval '7 days'))
+                    FROM (VALUES ('acc1', timezone('UTC', now()) - interval '5 hours'),
+                                 ('acc2', timezone('UTC', now()) - interval '7 days'))
                          AS account_cutoffs (account_id, cutoff)
                     JOIN LATERAL (
                         SELECT id, account_id, used_percent, recorded_at, reset_at, window_minutes
@@ -1503,10 +1551,7 @@ async def test_bulk_history_since_capped_query_plan_is_index_only_postgresql(db_
             )
         ).scalar_one()
 
-    plan_json = json.dumps(plan)
-    assert "Index Only Scan" in plan_json
-    assert "idx_usage_window_raw_account_time_covering" in plan_json
-    assert "Seq Scan on usage_history" not in plan_json
+    _assert_capped_usage_history_index_only(plan, branch_count=1)
 
 
 @pytest.mark.asyncio
@@ -1525,10 +1570,14 @@ async def test_bulk_history_since_capped_floor_query_plan_is_index_only_postgres
             await session.execute(
                 text(
                     """
-                    EXPLAIN (FORMAT JSON)
+                    EXPLAIN (ANALYZE, FORMAT JSON)
                     SELECT recent.*
-                    FROM (VALUES ('acc1', now() - interval '7 days', now() - interval '4 hours'),
-                                 ('acc2', now() - interval '7 days', now() - interval '4 hours'))
+                    FROM (VALUES
+                        ('acc1', timezone('UTC', now()) - interval '7 days',
+                         timezone('UTC', now()) - interval '2 hours'),
+                        ('acc2', timezone('UTC', now()) - interval '7 days',
+                         timezone('UTC', now()) - interval '2 hours')
+                    )
                          AS account_cutoffs (account_id, cutoff, uncapped_floor)
                     JOIN LATERAL (
                         (SELECT id, account_id, used_percent, recorded_at, reset_at, window_minutes
@@ -1551,11 +1600,7 @@ async def test_bulk_history_since_capped_floor_query_plan_is_index_only_postgres
             )
         ).scalar_one()
 
-    plan_json = json.dumps(plan)
-    assert "Index Only Scan" in plan_json
-    assert "idx_usage_window_raw_account_time_covering" in plan_json
-    assert "Seq Scan on usage_history" not in plan_json
-    assert "Index Scan using" not in plan_json
+    _assert_capped_usage_history_index_only(plan, branch_count=2)
 
 
 @pytest.mark.asyncio

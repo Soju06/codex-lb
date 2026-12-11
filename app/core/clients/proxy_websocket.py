@@ -435,7 +435,8 @@ class WebsocketsUpstreamWebSocket:
                 kind="error",
                 error=codex_transport_error_message("websocket receive", None, exc),
                 error_code=_relay_receive_error_code(error_code),
-                transport_ended=self._connection.state is State.CLOSED or isinstance(exc, ConnectionError),
+                transport_ended=not _is_decode_error(exc)
+                and (self._connection.state is State.CLOSED or isinstance(exc, ConnectionError)),
             )
 
         if isinstance(message, str):
@@ -580,8 +581,11 @@ class CodexUpstreamWebSocket:
                 kind="error",
                 error=codex_transport_error_message("websocket receive", self._endpoint_id, classification_exc),
                 error_code=_relay_receive_error_code(error_code),
-                transport_ended=isinstance(classification_exc, (ConnectionError, aiohttp.ServerDisconnectedError))
-                or self._websocket.closed,
+                transport_ended=not _is_decode_error(classification_exc)
+                and (
+                    isinstance(classification_exc, (ConnectionError, aiohttp.ServerDisconnectedError))
+                    or self._websocket.closed
+                ),
             )
         if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED):
             liveness_exception = _aiohttp_stored_liveness_exception(self._websocket)
@@ -614,17 +618,24 @@ class CodexUpstreamWebSocket:
                 else "upstream_unavailable"
             )
             await _rotate_after_websocket_network_failure(error_code)
-            protocol_error = isinstance(exception, aiohttp.WebSocketError)
+            # Unknown errors need independent evidence that the socket closed.
+            # Protocol and decode errors do not count even on a closed socket.
+            protocol_error = isinstance(exception, aiohttp.WebSocketError) or _is_decode_error(exception)
+            transport_ended = not protocol_error and (
+                isinstance(exception, (ConnectionError, aiohttp.ServerDisconnectedError))
+                or is_account_neutral_websocket_error_code(error_code)
+                or bool(self._websocket.closed)
+            )
             return UpstreamWebSocketMessage(
                 kind="error",
-                close_code=exception.code if protocol_error else None,
+                close_code=exception.code if isinstance(exception, aiohttp.WebSocketError) else None,
                 error=(
                     codex_transport_error_message("websocket receive", self._endpoint_id, exception)
                     if exception is not None
                     else "Upstream websocket error"
                 ),
                 error_code=_relay_receive_error_code(error_code),
-                transport_ended=not protocol_error,
+                transport_ended=transport_ended,
             )
         if msg.type == aiohttp.WSMsgType.TEXT:
             text = msg.data if isinstance(msg.data, str) else str(msg.data)
@@ -1382,6 +1393,10 @@ async def connect_live_websocket(
         policy=_LIVE_SIDEBAND_WEBSOCKET_POLICY,
         subprotocols=subprotocols,
     )
+
+
+def _is_decode_error(exc: BaseException | None) -> bool:
+    return isinstance(exc, UnicodeError)
 
 
 def _close_code_from_exception(exc: ConnectionClosedOK | ConnectionClosedError) -> int | None:

@@ -9833,7 +9833,18 @@ async def test_backend_responses_http_bridge_real_selector_recovers_full_resend_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/backend-api/codex/responses", "/v1/responses"])
 @pytest.mark.parametrize("owner_status", [AccountStatus.PAUSED, AccountStatus.QUOTA_EXCEEDED])
-@pytest.mark.parametrize("replay_case", ["account-neutral", "file-pinned", "later-tool-search"])
+@pytest.mark.parametrize(
+    "replay_case",
+    [
+        "account-neutral",
+        "file-pinned",
+        "later-tool-search",
+        "before-followup-tool-search",
+        "retained-output-later-tool-search",
+        "retained-output-missing-parallel-manifest",
+        "unverified-prefix",
+    ],
+)
 async def test_http_bridge_goal_followup_after_complete_tool_batch_leaves_unavailable_owner(
     async_client, app_instance, monkeypatch, path, owner_status, replay_case
 ):
@@ -9904,6 +9915,65 @@ async def test_http_bridge_goal_followup_after_complete_tool_batch_leaves_unavai
                 {"type": "tool_search_output", "call_id": "later-search", "status": "completed", "output": []},
             ]
         )
+    if replay_case == "before-followup-tool-search":
+        full_resend[-1:-1] = [
+            {"type": "tool_search_call", "call_id": "mid-search", "status": "completed"},
+            {"type": "tool_search_output", "call_id": "mid-search", "status": "completed", "output": []},
+        ]
+    if replay_case == "retained-output-later-tool-search":
+        full_resend[-1:-1] = [
+            {
+                "type": "message",
+                "role": "assistant",
+                "phase": "final_answer",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "Completed initial inspection."}],
+            }
+        ]
+        full_resend.extend(
+            [
+                {"type": "tool_search_call", "call_id": "later-search", "status": "completed"},
+                {"type": "tool_search_output", "call_id": "later-search", "status": "completed", "output": []},
+            ]
+        )
+    if replay_case == "retained-output-missing-parallel-manifest":
+        assert lookup.latest_response_id is not None
+        expected_manifest = {
+            call["call_id"]: "custom_tool_call",
+            "call_missing_parallel": "custom_tool_call",
+        }
+        async with SessionLocal() as session:
+            await session.execute(
+                update(HttpBridgeSessionRecord)
+                .where(HttpBridgeSessionRecord.id == lookup.session_id)
+                .values(
+                    latest_pending_tool_calls_json=json.dumps(
+                        {"response_id": lookup.latest_response_id, "calls": expected_manifest}
+                    )
+                )
+            )
+            await session.commit()
+        updated_lookup = await service._durable_bridge.lookup_request_targets(
+            session_key_kind="session_header",
+            session_key_value=session_id,
+            api_key_id=None,
+            turn_state=None,
+            session_header=session_id,
+            previous_response_id=None,
+        )
+        assert updated_lookup is not None
+        assert updated_lookup.latest_pending_tool_calls == expected_manifest
+        full_resend[-1:-1] = [
+            {
+                "type": "message",
+                "role": "assistant",
+                "phase": "final_answer",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "Completed partial inspection."}],
+            }
+        ]
+    if replay_case == "unverified-prefix":
+        full_resend[0] = {"role": "user", "content": [{"type": "input_text", "text": "Tampered history prefix"}]}
     if replay_case != "account-neutral":
         rejected = await async_client.post(
             path, json={**body, "input": full_resend}, headers={"session_id": session_id}
@@ -9911,6 +9981,17 @@ async def test_http_bridge_goal_followup_after_complete_tool_batch_leaves_unavai
         assert connected == [owner.chatgpt_account_id]
         assert not replacement_upstream.sent_text
         assert rejected.status_code in (502, 503), rejected.text
+        if replay_case == "unverified-prefix":
+            after_lookup = await service._durable_bridge.lookup_request_targets(
+                session_key_kind="session_header",
+                session_key_value=session_id,
+                api_key_id=None,
+                turn_state=None,
+                session_header=session_id,
+                previous_response_id=None,
+            )
+            assert after_lookup is not None
+            assert after_lookup.account_id == owner_id
         return
     second = await _collect_sse_events(
         async_client,

@@ -15743,6 +15743,115 @@ def test_verified_durable_full_resend_accepts_response_bound_pending_tool_calls(
     )
 
 
+@pytest.mark.parametrize(
+    ("suffix", "pending_tool_calls"),
+    [
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call-1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call-1", "output": "/workspace"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+                {"type": "tool_search_call", "call_id": "later-search", "status": "completed"},
+            ],
+            None,
+            id="retained-output-omitted-tool-after-followup-no-manifest",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call-1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call-1", "output": "/workspace"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+                {"type": "tool_search_call", "call_id": "later-search", "status": "completed"},
+            ],
+            {"call-1": "custom_tool_call"},
+            id="retained-output-omitted-tool-after-followup-with-manifest",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call-1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call-1", "output": "/workspace"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+            {"call-1": "custom_tool_call", "call-2": "custom_tool_call"},
+            id="retained-output-missing-parallel-manifest-call",
+        ),
+        pytest.param(
+            [
+                {"type": "function_call", "call_id": "call-1", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call-1", "output": "ok"},
+                {"type": "tool_search_call", "call_id": "search-1", "status": "completed"},
+                {"type": "tool_search_output", "call_id": "search-1", "status": "completed", "tools": []},
+                {"role": "user", "content": "continue"},
+            ],
+            {"call-1": "function_call"},
+            id="pending-tools-omitted-tool-search-before-followup",
+        ),
+        pytest.param(
+            [
+                {"type": "function_call", "call_id": "call-1", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call-1", "output": "ok"},
+                {"type": "tool_search_call", "call_id": "search-1", "status": "completed"},
+                {"type": "tool_search_output", "call_id": "search-1", "status": "completed", "tools": []},
+            ],
+            {"call-1": "function_call"},
+            id="pending-tools-omitted-tool-search-without-followup",
+        ),
+    ],
+)
+def test_verified_durable_full_resend_rejects_omitted_tools_and_partial_manifests(
+    suffix: list[proxy_service.JsonValue],
+    pending_tool_calls: dict[str, str] | None,
+) -> None:
+    stored_input_items: list[proxy_service.JsonValue] = [{"role": "user", "content": "look that up"}]
+    payload = proxy_service.ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": [*stored_input_items, *suffix],
+        }
+    )
+    durable_lookup = proxy_service.DurableBridgeLookup(
+        session_id="sess-tool-proof-guard",
+        canonical_kind="session_header",
+        canonical_key="sid-tool-proof-guard",
+        api_key_scope="__anonymous__",
+        account_id="acc-proof",
+        owner_instance_id=None,
+        owner_epoch=3,
+        lease_expires_at=None,
+        state=HttpBridgeSessionState.CLOSED,
+        latest_turn_state="http_turn_tool_proof",
+        latest_response_id="resp-tool-proof",
+        latest_input_item_count=len(stored_input_items),
+        latest_input_full_fingerprint=proxy_service._fingerprint_input_items(stored_input_items),
+        model="gpt-5.4",
+        latest_pending_tool_calls=pending_tool_calls,
+    )
+
+    assert http_bridge_streaming_module._verify_durable_full_resend(payload, durable_lookup) is None
+
+
 @pytest.mark.asyncio
 async def test_stream_via_http_bridge_does_not_inject_durable_previous_response_anchor_for_explicit_prompt_cache_key(
     monkeypatch: pytest.MonkeyPatch,

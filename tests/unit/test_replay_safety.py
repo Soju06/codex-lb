@@ -13,6 +13,7 @@ from app.modules.proxy.replay_safety import (
     responses_input_suffix_matches_pending_tool_calls,
     responses_input_suffix_retains_prior_output,
     responses_payload_is_account_neutral_fresh_replay,
+    responses_replay_projection_retains_required_context,
 )
 
 
@@ -801,6 +802,183 @@ def test_goal_followup_keeps_exact_tool_manifest_fences(changed: str) -> None:
         [*stored, *suffix],
         stored_count=len(stored),
         pending_tool_calls=manifest,
+    )
+
+
+@pytest.mark.parametrize(
+    ("suffix", "pending_tool_calls", "expected"),
+    [
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+                {"type": "tool_search_call", "call_id": "later_search", "status": "completed"},
+            ],
+            None,
+            False,
+            id="retained-output-omitted-tool-after-followup-no-manifest",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"type": "tool_search_call", "call_id": "mid_search", "status": "completed"},
+                {"role": "user", "content": "continue"},
+            ],
+            None,
+            False,
+            id="retained-output-omitted-tool-after-assistant-before-followup",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "custom_tool_call", "call_2": "custom_tool_call"},
+            False,
+            id="retained-output-missing-manifest-call",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "turn 1"}],
+                },
+                {"type": "custom_tool_call", "call_id": "call_2", "name": "shell", "input": "ls"},
+                {"type": "custom_tool_call_output", "call_id": "call_2", "output": "a.py"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "turn 2"}],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "custom_tool_call", "call_2": "custom_tool_call"},
+            False,
+            id="retained-output-manifest-call-deferred-past-first-assistant",
+        ),
+        pytest.param(
+            [
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+                {"type": "tool_search_call", "call_id": "search_1", "status": "completed"},
+                {"type": "tool_search_output", "call_id": "search_1", "status": "completed", "tools": []},
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "function_call"},
+            False,
+            id="pending-tools-omitted-tool-search-before-followup",
+        ),
+        pytest.param(
+            [
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+                {"type": "tool_search_call", "call_id": "search_1", "status": "completed"},
+                {"type": "tool_search_output", "call_id": "search_1", "status": "completed", "tools": []},
+            ],
+            {"call_1": "function_call"},
+            False,
+            id="pending-tools-omitted-tool-search-without-followup",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {"type": "custom_tool_call", "call_id": "call_2", "name": "shell", "input": "ls"},
+                {"type": "custom_tool_call_output", "call_id": "call_2", "output": "a.py"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "custom_tool_call", "call_2": "custom_tool_call"},
+            True,
+            id="retained-output-settles-full-parallel-manifest",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {"type": "tool_search_call", "call_id": "search_1", "status": "completed"},
+                {"type": "tool_search_output", "call_id": "search_1", "status": "completed", "tools": []},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "custom_tool_call"},
+            True,
+            id="retained-output-strips-bookkeeping-before-assistant-when-manifest-settled",
+        ),
+        pytest.param(
+            [
+                {"type": "reasoning", "id": "rs_1", "encrypted_content": "opaque", "summary": []},
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "custom_tool_call"},
+            True,
+            id="pending-tools-omitted-reasoning-allowed",
+        ),
+    ],
+)
+def test_projection_context_proof_guards_omitted_tools_and_manifest_settlement(
+    suffix: list[JsonValue],
+    pending_tool_calls: dict[str, str] | None,
+    expected: bool,
+) -> None:
+    stored: list[JsonValue] = [{"role": "user", "content": "Inspect"}]
+    projection = project_responses_input_for_account_neutral_fresh_replay(
+        [*stored, *suffix],
+        stored_count=len(stored),
+        preserve_developer_message_ids=True,
+    )
+    assert projection is not None
+    assert (
+        responses_replay_projection_retains_required_context(
+            projection,
+            pending_tool_calls=pending_tool_calls,
+        )
+        is expected
     )
 
 

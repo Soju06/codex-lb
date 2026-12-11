@@ -271,9 +271,8 @@ from app.modules.proxy.helpers import (
 from app.modules.proxy.replay_safety import (
     AccountNeutralReplayProjection,
     project_responses_input_for_account_neutral_fresh_replay,
-    responses_input_suffix_matches_pending_tool_calls,
-    responses_input_suffix_retains_prior_output,
     responses_payload_is_account_neutral_fresh_replay,
+    responses_replay_projection_retains_required_context,
 )
 from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED
 
@@ -465,19 +464,9 @@ class _VerifiedDurableFullResend:
         pending_tool_calls = durable_lookup.latest_pending_tool_calls
         if replay_projection is None:
             return None
-        safe_fresh_context = responses_input_suffix_retains_prior_output(
-            replay_projection.input_items,
-            stored_count=replay_projection.stored_prefix_count,
-            canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
-        ) or (
-            pending_tool_calls is not None
-            and not replay_projection.omitted_tool_after_followup
-            and responses_input_suffix_matches_pending_tool_calls(
-                replay_projection.input_items,
-                stored_count=replay_projection.stored_prefix_count,
-                pending_tool_calls=pending_tool_calls,
-                canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
-            )
+        safe_fresh_context = responses_replay_projection_retains_required_context(
+            replay_projection,
+            pending_tool_calls=pending_tool_calls,
         )
         if not safe_fresh_context:
             return None
@@ -1598,19 +1587,9 @@ class _HTTPBridgeStreamingMixin:
             replay_projection: AccountNeutralReplayProjection,
             lookup: DurableBridgeLookup,
         ) -> bool:
-            return responses_input_suffix_retains_prior_output(
-                replay_projection.input_items,
-                stored_count=replay_projection.stored_prefix_count,
-                canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
-            ) or (
-                lookup.latest_pending_tool_calls is not None
-                and not replay_projection.omitted_tool_after_followup
-                and responses_input_suffix_matches_pending_tool_calls(
-                    replay_projection.input_items,
-                    stored_count=replay_projection.stored_prefix_count,
-                    pending_tool_calls=lookup.latest_pending_tool_calls,
-                    canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
-                )
+            return responses_replay_projection_retains_required_context(
+                replay_projection,
+                pending_tool_calls=lookup.latest_pending_tool_calls,
             )
 
         def classify_durable_full_resend(
@@ -2286,14 +2265,10 @@ class _HTTPBridgeStreamingMixin:
                 return False
             if durable_lookup.account_id != retiring_account_id:
                 return False
-            if (
-                durable_lookup.latest_pending_tool_calls
-                and durable_full_resend_anchor_count is not None
-                and not durable_full_resend_allows_account_neutral_replay()
-            ):
+            if durable_lookup.latest_pending_tool_calls and not durable_full_resend_allows_account_neutral_replay():
                 # Retiring the owner also resends this body on another account.
-                # For a full resend of a pending tool batch, honor the same
-                # context and account-neutral checks as explicit fresh replay.
+                # For any pending tool batch, honor the same prefix, context,
+                # and account-neutral checks as explicit fresh replay.
                 return False
             owner_retirement_attempted = True
             retired = await self._durable_bridge.retire_continuity_owner_if_unavailable(

@@ -161,6 +161,8 @@ class AccountNeutralReplayProjection:
     """
 
     omitted_tool_after_followup: bool = False
+    omitted_tool_in_suffix: bool = False
+    omitted_tool_after_retained_output: bool = False
 
 
 def project_responses_input_for_account_neutral_fresh_replay(
@@ -184,6 +186,8 @@ def project_responses_input_for_account_neutral_fresh_replay(
     canonical_lite_developer_index: int | None = None
     fresh_followup_seen = False
     omitted_tool_after_followup = False
+    omitted_tool_in_suffix = False
+    omitted_tool_after_retained_output = False
     prefix_begins_with_lite_tool_bundle = stored_count >= 2 and _is_canonical_lite_tool_bundle(input_items[0])
     for index, item in enumerate(input_items):
         projected_item = _project_account_neutral_replay_item(
@@ -191,10 +195,18 @@ def project_responses_input_for_account_neutral_fresh_replay(
             preserve_developer_message_ids=preserve_developer_message_ids,
         )
         if index >= stored_count and isinstance(item, dict):
-            if projected_item is None and item.get("type") != "reasoning" and fresh_followup_seen:
-                omitted_tool_after_followup = True
-            elif isinstance(projected_item, dict) and _is_fresh_followup_input(projected_item):
-                fresh_followup_seen = True
+            if projected_item is None and item.get("type") != "reasoning":
+                omitted_tool_in_suffix = True
+                omitted_tool_after_retained_output = True
+                if fresh_followup_seen:
+                    omitted_tool_after_followup = True
+            elif isinstance(projected_item, dict):
+                if _is_retained_response_message(projected_item):
+                    fresh_followup_seen = False
+                    omitted_tool_after_followup = False
+                    omitted_tool_after_retained_output = False
+                elif _is_fresh_followup_input(projected_item):
+                    fresh_followup_seen = True
         if projected_item is not None:
             projected_items.append(projected_item)
             # The canonical position is the bundle's original immediate
@@ -216,6 +228,8 @@ def project_responses_input_for_account_neutral_fresh_replay(
         stored_prefix_count=projected_stored_count,
         canonical_lite_developer_index=canonical_lite_developer_index,
         omitted_tool_after_followup=omitted_tool_after_followup,
+        omitted_tool_in_suffix=omitted_tool_in_suffix,
+        omitted_tool_after_retained_output=omitted_tool_after_retained_output,
     )
 
 
@@ -462,6 +476,74 @@ def responses_input_suffix_matches_pending_tool_calls(
             suffix_outputs[call_id] = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE[item_type]
     expected = dict(pending_tool_calls)
     return suffix_calls == expected and suffix_outputs == expected
+
+
+def responses_replay_projection_retains_required_context(
+    replay_projection: AccountNeutralReplayProjection,
+    *,
+    pending_tool_calls: Mapping[str, str] | None = None,
+) -> bool:
+    """Prove a projected suffix retains prior output or settles the pending manifest."""
+
+    if replay_projection.omitted_tool_after_followup or replay_projection.omitted_tool_after_retained_output:
+        return False
+    if pending_tool_calls:
+        if not replay_projection.omitted_tool_in_suffix and responses_input_suffix_matches_pending_tool_calls(
+            replay_projection.input_items,
+            stored_count=replay_projection.stored_prefix_count,
+            pending_tool_calls=pending_tool_calls,
+            canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+        ):
+            return True
+        return responses_input_suffix_retains_prior_output(
+            replay_projection.input_items,
+            stored_count=replay_projection.stored_prefix_count,
+            canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+        ) and _suffix_settles_pending_tool_manifest(
+            replay_projection.input_items,
+            stored_count=replay_projection.stored_prefix_count,
+            pending_tool_calls=pending_tool_calls,
+        )
+    return responses_input_suffix_retains_prior_output(
+        replay_projection.input_items,
+        stored_count=replay_projection.stored_prefix_count,
+        canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+    )
+
+
+def _suffix_settles_pending_tool_manifest(
+    input_items: list[JsonValue],
+    *,
+    stored_count: int,
+    pending_tool_calls: Mapping[str, str],
+) -> bool:
+    """Return whether every manifest call is settled before the first assistant boundary."""
+
+    if not pending_tool_calls:
+        return True
+    settled_calls: dict[str, str] = {}
+    settled_outputs: dict[str, str] = {}
+    for item in input_items[stored_count:]:
+        if not isinstance(item, dict):
+            return False
+        item_type = item.get("type")
+        if item_type in (None, "message") and item.get("role") == "assistant":
+            break
+        if isinstance(item_type, str) and item_type in _TOOL_CALL_TYPES:
+            call_id = item.get("call_id")
+            if isinstance(call_id, str) and call_id:
+                settled_calls[call_id] = item_type
+            continue
+        if isinstance(item_type, str):
+            call_type = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE.get(item_type)
+            if call_type is not None:
+                call_id = item.get("call_id")
+                if isinstance(call_id, str) and call_id:
+                    settled_outputs[call_id] = call_type
+    return all(
+        settled_calls.get(call_id) == call_type and settled_outputs.get(call_id) == call_type
+        for call_id, call_type in pending_tool_calls.items()
+    )
 
 
 def _direct_tool_call_prefix_state(

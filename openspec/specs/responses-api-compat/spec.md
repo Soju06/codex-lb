@@ -10684,10 +10684,24 @@ account-owned files, conversation references, or an unverified prefix.
 
 #### Scenario: Projection does not conceal a later tool operation
 
-- **GIVEN** a verified resend settles the pending tool manifest and appends fresh user input
-- **AND** a completed tool-search call or result follows that new input
+- **GIVEN** a verified resend settles the pending tool manifest or retains prior assistant output
+- **AND** a completed tool-search or web-search item is omitted from the suffix without a subsequent completed assistant boundary (before or after fresh user input)
 - **WHEN** the continuity owner is unavailable before dispatch
 - **THEN** the bridge does not switch accounts for that resend, including through on-request owner retirement
+
+#### Scenario: Retained assistant output requires full manifest settlement
+
+- **GIVEN** a durable pending-tool manifest names multiple calls
+- **AND** a verified resend includes retained assistant output and fresh user input after settling only part of that manifest
+- **WHEN** the continuity owner is unavailable before dispatch
+- **THEN** context proof fails and the bridge does not switch accounts or retire the owner
+
+#### Scenario: Unverified prefix cannot retire a pending-tool owner
+
+- **GIVEN** a durable row records pending tool calls
+- **AND** a request fails durable prefix verification
+- **WHEN** the continuity owner is unavailable before dispatch
+- **THEN** the bridge does not retire the owner or send the request to another account
 
 ### Requirement: Verified replay continuity remains task-specific and fenced
 

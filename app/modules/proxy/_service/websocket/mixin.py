@@ -3448,11 +3448,13 @@ class _WebSocketMixin:
         request_state.durable_capability_lineage_required = capability_route.require_security_work_authorized
         original_full_resend_input: JsonValue | None = None
         if session_anchor is not None:
-            request_state.input_covers_anchor_context = session_anchor_covers_context
+            request_state.input_covers_anchor_context = (
+                session_anchor_covers_context and not responses_payload.conversation
+            )
         else:
             request_state.input_covers_anchor_context = (
-                client_previous_response_id is None or client_full_resend_retry_safe
-            )
+                client_previous_response_id is None and not responses_payload.conversation
+            ) or client_full_resend_retry_safe
         if session_anchor is not None:
             request_state.proxy_injected_previous_response_id = True
             request_state.input_item_count = original_input_item_count or request_state.input_item_count

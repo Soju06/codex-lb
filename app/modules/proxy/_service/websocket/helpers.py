@@ -555,6 +555,16 @@ def _install_verified_fresh_replay(
     return _install_fresh_replay_body(request_state, fresh_request_text, account_neutral=account_neutral)
 
 
+def _websocket_request_text_covers_anchor_context(request_text: str) -> bool:
+    try:
+        payload = json.loads(request_text)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    return not payload.get("previous_response_id") and not payload.get("conversation")
+
+
 def _install_fresh_replay_body(
     request_state: "_WebSocketRequestState",
     fresh_request_text: str,
@@ -600,6 +610,7 @@ def _install_fresh_replay_body(
     request_state.fresh_upstream_request_is_retry_safe = False
     request_state.responses_lite_model = request_state.fresh_upstream_request_responses_lite_model
     _refresh_websocket_request_input_fingerprint_from_text(request_state)
+    request_state.input_covers_anchor_context = _websocket_request_text_covers_anchor_context(fresh_request_text)
     return fresh_request_text
 
 

@@ -28108,6 +28108,143 @@ async def test_prepare_websocket_response_create_request_injected_anchor_inherit
 
 
 @pytest.mark.asyncio
+async def test_prepare_websocket_response_create_request_conversation_does_not_cover_anchor_context(monkeypatch):
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    api_key = ApiKeyData(
+        id="key_ws_conv_coverage",
+        name="ws-conv-coverage",
+        key_prefix="sk-ws-conv-cov",
+        allowed_models=["gpt-5.1"],
+        enforced_model=None,
+        enforced_reasoning_effort=None,
+        enforced_service_tier=None,
+        expires_at=None,
+        is_active=True,
+        created_at=utcnow(),
+        last_used_at=None,
+    )
+
+    class Settings:
+        trace_channels = frozenset()
+
+    conv_input: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "conversation turn"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "more text"}]},
+    ]
+    follow_up: JsonValue = {"role": "user", "content": [{"type": "input_text", "text": "next turn"}]}
+
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
+    monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
+
+    prepared = await service._prepare_websocket_response_create_request(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "conversation": "conv_123",
+            "input": conv_input,
+        },
+        headers={},
+        codex_session_affinity=False,
+        openai_cache_affinity=True,
+        sticky_threads_enabled=False,
+        openai_cache_affinity_max_age_seconds=300,
+        api_key=api_key,
+    )
+
+    assert prepared.request_state.previous_response_id is None
+    assert prepared.request_state.input_covers_anchor_context is False
+
+    continuity_state = proxy_service._WebSocketContinuityState()
+    proxy_service._record_websocket_continuity_completion(
+        continuity_state,
+        request_state=prepared.request_state,
+        response_id="resp_conv_1",
+    )
+    assert continuity_state.last_completed_input_covers_context is False
+    assert (
+        proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
+            previous_response_id="resp_conv_1",
+            input_value=[*conv_input, follow_up],
+            continuity_state=continuity_state,
+        )
+        is False
+    )
+
+
+def test_install_fresh_replay_body_updates_input_covers_anchor_context() -> None:
+    from app.modules.proxy._service.websocket.helpers import _install_fresh_replay_body
+
+    full_input: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "first turn"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "second turn"}]},
+    ]
+    next_item: JsonValue = {"role": "user", "content": [{"type": "input_text", "text": "third turn"}]}
+
+    fresh_full_text = json.dumps({"type": "response.create", "model": "gpt-5.1", "input": full_input})
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="ws_fresh_cover",
+        model="gpt-5.1",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+    )
+    request_state.previous_response_id = "resp_injected"
+    request_state.proxy_injected_previous_response_id = True
+    request_state.input_covers_anchor_context = False
+    request_state.fresh_upstream_request_is_retry_safe = True
+    request_state.fresh_upstream_request_text = fresh_full_text
+
+    _install_fresh_replay_body(request_state, fresh_full_text, account_neutral=True)
+
+    assert request_state.input_covers_anchor_context is True
+    assert request_state.previous_response_id is None
+    assert request_state.proxy_injected_previous_response_id is False
+
+    continuity_state = proxy_service._WebSocketContinuityState()
+    proxy_service._record_websocket_continuity_completion(
+        continuity_state,
+        request_state=request_state,
+        response_id="resp_replayed",
+    )
+    assert continuity_state.last_completed_input_covers_context is True
+    assert (
+        proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
+            previous_response_id="resp_replayed",
+            input_value=[*full_input, next_item],
+            continuity_state=continuity_state,
+        )
+        is True
+    )
+
+    conv_fresh_text = json.dumps(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "conversation": "conv_123",
+            "input": full_input,
+        }
+    )
+    conv_state = proxy_service._WebSocketRequestState(
+        request_id="ws_fresh_conv",
+        model="gpt-5.1",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+    )
+    conv_state.input_covers_anchor_context = False
+    conv_state.fresh_upstream_request_is_retry_safe = True
+    conv_state.fresh_upstream_request_text = conv_fresh_text
+
+    _install_fresh_replay_body(conv_state, conv_fresh_text, account_neutral=True)
+
+    assert conv_state.input_covers_anchor_context is False
+
+
+@pytest.mark.asyncio
 async def test_prepare_websocket_response_create_request_does_not_fresh_retry_unknown_anchor_delta(monkeypatch):
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))

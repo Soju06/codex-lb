@@ -48,8 +48,14 @@ def run_migration() -> int:
     previous_sigint = signal.signal(signal.SIGINT, forward_signal)
     # Inherited SIG_IGN auto-reaps children before waitid can observe them.
     previous_sigchld = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    blocked_signals = {signal.SIGTERM, signal.SIGINT}
     try:
-        child = subprocess.Popen([sys.executable, "-m", "app.db.migrate", "upgrade"])
+        try:
+            child = subprocess.Popen([sys.executable, "-m", "app.db.migrate", "upgrade"])
+        except OSError:
+            if state.first_signal is not None:
+                return _migration_status(state.first_signal, 0)
+            raise
         state.child = child
         for signum in state.pending_signals:
             _signal_child(child, signum)
@@ -59,9 +65,13 @@ def run_migration() -> int:
         child_returncode = child.wait()
     finally:
         signal.signal(signal.SIGCHLD, previous_sigchld)
-        if state.first_signal is None:
-            signal.signal(signal.SIGTERM, previous_sigterm)
-            signal.signal(signal.SIGINT, previous_sigint)
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, blocked_signals)
+        try:
+            if state.first_signal is None and not (signal.sigpending() & blocked_signals):
+                signal.signal(signal.SIGTERM, previous_sigterm)
+                signal.signal(signal.SIGINT, previous_sigint)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
         # An interrupted launcher exits immediately. Keep its handlers in place
         # so a later stop signal cannot replace the recorded status on that path.
     return _migration_status(state.first_signal, child_returncode)

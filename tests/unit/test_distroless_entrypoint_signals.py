@@ -148,3 +148,96 @@ def test_signals_during_spawn_are_forwarded_and_first_signal_wins(monkeypatch: p
 
     assert run_migration() == 130
     assert harness.kill_attempts == [(CHILD_PID, signal.SIGINT), (CHILD_PID, signal.SIGTERM)]
+
+
+def test_popen_oserror_after_signal_returns_signal_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    namespace = runpy.run_path(str(ENTRYPOINT), run_name="distroless_entrypoint_under_test")
+    run_migration = namespace["run_migration"]
+    assert isinstance(run_migration, MigrationRunner)
+    harness = SignalHarness()
+
+    def fake_signal(
+        _signum: int,
+        handler: ParentSignalHandler | signal.Handlers,
+    ) -> ParentSignalHandler | signal.Handlers:
+        if callable(handler):
+            harness.parent_handler = handler
+        return signal.SIG_DFL
+
+    def interrupted_popen(_command: list[str]) -> object:
+        handler = harness.parent_handler
+        assert handler is not None
+        handler(signal.SIGTERM, None)
+        raise OSError("interrupted spawn")
+
+    monkeypatch.setattr(signal, "signal", fake_signal)
+    monkeypatch.setattr(subprocess, "Popen", interrupted_popen)
+
+    assert run_migration() == 143
+
+
+def test_popen_oserror_without_signal_reraises(monkeypatch: pytest.MonkeyPatch) -> None:
+    namespace = runpy.run_path(str(ENTRYPOINT), run_name="distroless_entrypoint_under_test")
+    run_migration = namespace["run_migration"]
+    assert isinstance(run_migration, MigrationRunner)
+
+    def fake_signal(
+        _signum: int,
+        handler: ParentSignalHandler | signal.Handlers,
+    ) -> ParentSignalHandler | signal.Handlers:
+        return signal.SIG_DFL
+
+    def failing_popen(_command: list[str]) -> object:
+        raise FileNotFoundError("missing python")
+
+    monkeypatch.setattr(signal, "signal", fake_signal)
+    monkeypatch.setattr(subprocess, "Popen", failing_popen)
+
+    with pytest.raises(FileNotFoundError, match="missing python"):
+        run_migration()
+
+
+def test_pending_signal_during_restore_keeps_handlers_and_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    namespace = runpy.run_path(str(ENTRYPOINT), run_name="distroless_entrypoint_under_test")
+    run_migration = namespace["run_migration"]
+    assert isinstance(run_migration, MigrationRunner)
+    harness = SignalHarness()
+    pending = False
+
+    class CompletedChild:
+        pid = CHILD_PID
+
+        def wait(self) -> int:
+            return 0
+
+    def fake_signal(
+        signum: int,
+        handler: ParentSignalHandler | signal.Handlers,
+    ) -> ParentSignalHandler | signal.Handlers:
+        if callable(handler):
+            harness.parent_handler = handler
+        elif signum in (signal.SIGTERM, signal.SIGINT):
+            raise AssertionError("handlers must not be restored while stop signal is pending")
+        return signal.SIG_DFL
+
+    def fake_sigmask(how: int, mask: set[int]) -> set[int]:
+        nonlocal pending
+        if how == signal.SIG_BLOCK:
+            pending = True
+        elif how == signal.SIG_SETMASK and pending:
+            pending = False
+            handler = harness.parent_handler
+            assert handler is not None
+            handler(signal.SIGTERM, None)
+        return set()
+
+    def fake_sigpending() -> set[int]:
+        return {signal.SIGTERM} if pending else set()
+
+    monkeypatch.setattr(signal, "signal", fake_signal)
+    monkeypatch.setattr(signal, "pthread_sigmask", fake_sigmask)
+    monkeypatch.setattr(signal, "sigpending", fake_sigpending)
+    monkeypatch.setattr(subprocess, "Popen", lambda _cmd: CompletedChild())
+    monkeypatch.setattr(os, "waitid", lambda *_args: WaitObservation(si_pid=CHILD_PID))
+
+    assert run_migration() == 143

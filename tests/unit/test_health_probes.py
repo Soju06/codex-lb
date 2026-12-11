@@ -5,7 +5,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest

@@ -189,7 +189,10 @@ def _encode_hoisted_instruction_positions(positions: tuple[int, ...]) -> str:
 def _decode_hoisted_instruction_positions(value: str) -> tuple[int, ...] | None:
     if not value or _HOISTED_INSTRUCTION_POSITIONS_PATTERN.fullmatch(value) is None:
         return None
-    parsed = tuple(int(part) for part in value.split(","))
+    try:
+        parsed = tuple(int(part) for part in value.split(","))
+    except ValueError:
+        return None
     if _encode_hoisted_instruction_positions(parsed) != value:
         return None
     if any(earlier > later for earlier, later in zip(parsed, parsed[1:])):
@@ -833,33 +836,35 @@ def _structured_bridge_signing_payload(
     # Canonical structured encoding: object boundaries make field re-packing
     # impossible, the client-IP mode is itself authenticated, and ``protocol``
     # domain-separates the primary and tamper-proofing signatures.
+    signing_object: dict[str, object] = {
+        "body_digest": body_digest,
+        "client_ip": context.client_ip if include_client_ip else None,
+        "client_ip_present": context.client_ip is not None,
+        "codex_session_affinity": context.codex_session_affinity,
+        "downstream_turn_state": context.downstream_turn_state,
+        "file_owner_account_id": context.file_owner_account_id,
+        "include_client_ip": include_client_ip,
+        "origin_instance": context.origin_instance,
+        "original_affinity_key": context.original_affinity_key,
+        "original_affinity_kind": context.original_affinity_kind,
+        "original_request_unanchored": context.original_request_unanchored,
+        "protocol": protocol,
+        "reservation": (
+            {
+                "id": context.reservation.reservation_id,
+                "key_id": context.reservation.key_id,
+                "model": context.reservation.model,
+            }
+            if context.reservation is not None
+            else None
+        ),
+        "signature_version": signature_version,
+        "target_instance": context.target_instance,
+    }
+    if context.hoisted_instruction_positions:
+        signing_object["hoisted_instruction_positions"] = list(context.hoisted_instruction_positions)
     return json.dumps(
-        {
-            "body_digest": body_digest,
-            "client_ip": context.client_ip if include_client_ip else None,
-            "client_ip_present": context.client_ip is not None,
-            "codex_session_affinity": context.codex_session_affinity,
-            "downstream_turn_state": context.downstream_turn_state,
-            "file_owner_account_id": context.file_owner_account_id,
-            "hoisted_instruction_positions": list(context.hoisted_instruction_positions),
-            "include_client_ip": include_client_ip,
-            "origin_instance": context.origin_instance,
-            "original_affinity_key": context.original_affinity_key,
-            "original_affinity_kind": context.original_affinity_kind,
-            "original_request_unanchored": context.original_request_unanchored,
-            "protocol": protocol,
-            "reservation": (
-                {
-                    "id": context.reservation.reservation_id,
-                    "key_id": context.reservation.key_id,
-                    "model": context.reservation.model,
-                }
-                if context.reservation is not None
-                else None
-            ),
-            "signature_version": signature_version,
-            "target_instance": context.target_instance,
-        },
+        signing_object,
         ensure_ascii=True,
         sort_keys=True,
         separators=(",", ":"),

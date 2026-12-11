@@ -10686,6 +10686,197 @@ async def test_http_bridge_turn_state_takeover_rechecks_full_resend(
 
 
 @pytest.mark.asyncio
+async def test_http_bridge_owner_forward_failure_preserves_client_history_checkpoint_for_next_resend(
+    async_client, app_instance, monkeypatch
+):
+    from sqlalchemy import select
+
+    from app.db.models import HttpBridgeSessionRecord
+
+    _install_bridge_settings(monkeypatch, enabled=True)
+    replacement_id = await _import_account(async_client, "acc_fwd_checkpoint", "fwd-checkpoint@example.com")
+    replacement = await _get_account(replacement_id)
+    service = get_proxy_service_for_app(app_instance)
+    turn_state = "http_turn_fwd_checkpoint_proof"
+    history = [{"role": "user", "content": "Inspect workspace"}]
+    call_1 = {
+        "id": "ctc_client_1",
+        "type": "custom_tool_call",
+        "call_id": "call-old",
+        "name": "echo",
+        "input": "original",
+    }
+    full_resend_1 = [
+        *history,
+        call_1,
+        {"type": "custom_tool_call_output", "call_id": "call-old", "output": "ok"},
+        {"role": "user", "content": "Continue the goal"},
+    ]
+    call_2 = {
+        "id": "ctc_client_2",
+        "type": "custom_tool_call",
+        "call_id": "call-next",
+        "name": "echo",
+        "input": "next",
+    }
+
+    class _ToolThenCompleteUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            self.sent_text.append(text)
+            turn = len(self.sent_text)
+            response_id = f"resp_fwd_checkpoint_{turn}"
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.created",
+                            "response": {"id": response_id, "object": "response", "status": "in_progress"},
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+            if turn == 1:
+                await self._messages.put(
+                    _FakeUpstreamMessage(
+                        "text",
+                        text=json.dumps(
+                            {
+                                "type": "response.output_item.done",
+                                "response_id": response_id,
+                                "item": call_2,
+                                "output_index": 0,
+                            },
+                            separators=(",", ":"),
+                        ),
+                    )
+                )
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.completed",
+                            "response": {
+                                "id": response_id,
+                                "object": "response",
+                                "status": "completed",
+                                "output": [],
+                                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+
+    original = proxy_module.DurableBridgeLookup(
+        session_id="durable-owner-fwd-checkpoint",
+        canonical_kind="turn_state",
+        canonical_key=turn_state,
+        api_key_scope="__anonymous__",
+        account_id="acc_unavailable_owner",
+        owner_instance_id="remote-owner",
+        owner_epoch=1,
+        lease_expires_at=None,
+        state=HttpBridgeSessionState.ACTIVE,
+        latest_turn_state=turn_state,
+        latest_response_id="resp_owner_anchor",
+        latest_input_item_count=len(history),
+        latest_input_full_fingerprint=proxy_module._fingerprint_input_items(history),
+        latest_pending_tool_calls={"call-old": "custom_tool_call"},
+    )
+    upstream = _ToolThenCompleteUpstreamWebSocket("resp_fwd_checkpoint")
+    attempted = []
+    use_real_lookup = False
+
+    real_lookup = service._durable_bridge.lookup_request_targets
+
+    async def lookup(**kwargs):
+        if use_real_lookup:
+            return await real_lookup(**kwargs)
+        return original
+
+    async def can_forward(lookup_row):
+        return lookup_row is original
+
+    get_or_create = service._get_or_create_http_bridge_session
+
+    async def create(key, **kwargs):
+        attempted.append((kwargs["durable_lookup"], kwargs["preferred_account_id"]))
+        if len(attempted) == 1:
+            return proxy_module._HTTPBridgeOwnerForward("remote-owner", "http://unused", key)
+        if len(attempted) == 2:
+            raise proxy_module.ProxyResponseError(
+                502, proxy_module.openai_error("previous_response_owner_unavailable", "Owner unavailable")
+            )
+        return await get_or_create(key, **kwargs)
+
+    async def forward(**kwargs):
+        raise proxy_module.ProxyResponseError(
+            502, proxy_module.openai_error("bridge_owner_unreachable", "Owner unreachable")
+        )
+        yield ""  # pragma: no cover
+
+    async def ensure_fresh(self, account, *, force=False, timeout_seconds):
+        return account
+
+    async def connect(headers, access_token, account_id_header, **kwargs):
+        assert account_id_header == replacement.chatgpt_account_id
+        return upstream
+
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", lookup)
+    monkeypatch.setattr(service, "_http_bridge_can_forward_to_active_owner", can_forward)
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", create)
+    monkeypatch.setattr(service, "_forward_http_bridge_request_to_owner", forward)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+
+    first_takeover = await async_client.post(
+        "/v1/responses",
+        json={"model": "gpt-5.1", "instructions": "Continue", "input": full_resend_1},
+        headers={"x-codex-turn-state": turn_state},
+    )
+    assert first_takeover.status_code == 200, first_takeover.text
+    takeover_response_id = first_takeover.json()["id"]
+    assert takeover_response_id == "resp_fwd_checkpoint_1"
+    replay_1 = json.loads(upstream.sent_text[0])
+    assert replay_1["input"] == [{k: v for k, v in item.items() if k != "id"} for item in full_resend_1]
+
+    async with SessionLocal() as db:
+        session_row = await db.scalar(
+            select(HttpBridgeSessionRecord).where(HttpBridgeSessionRecord.latest_response_id == takeover_response_id)
+        )
+        assert session_row is not None
+        assert session_row.latest_input_item_count == len(full_resend_1)
+        assert session_row.latest_input_full_fingerprint == proxy_module._fingerprint_input_items(full_resend_1)
+
+    # Next full resend with the original tool-call item ID still matches the stored prefix.
+    use_real_lookup = True
+    full_resend_2 = [
+        *full_resend_1,
+        call_2,
+        {"type": "custom_tool_call_output", "call_id": "call-next", "output": "done"},
+        {"role": "user", "content": "Finish"},
+    ]
+    second_followup = await async_client.post(
+        "/v1/responses",
+        json={
+            "model": "gpt-5.1",
+            "instructions": "Continue",
+            "input": full_resend_2,
+            "previous_response_id": takeover_response_id,
+        },
+    )
+    assert second_followup.status_code == 200, second_followup.text
+    assert second_followup.json()["id"] == "resp_fwd_checkpoint_2"
+    anchored_delta = json.loads(upstream.sent_text[1])
+    assert anchored_delta["previous_response_id"] == takeover_response_id
+    assert anchored_delta["input"] == full_resend_2[len(full_resend_1) :]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("with_late_developer", [True, False])
 async def test_internal_bridge_forward_preserves_hoisted_positions_for_owner_replay_proof(
     async_client, app_instance, monkeypatch, with_late_developer

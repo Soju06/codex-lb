@@ -3,12 +3,18 @@ from __future__ import annotations
 from copy import deepcopy
 
 import pytest
+from sqlalchemy import select as sa_select
+from sqlalchemy import update
 
 import app.modules.proxy.service as proxy_module
+from app.db.models import Account, AccountStatus, HttpBridgeSessionRecord
+from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
 from app.modules.proxy._service.http_bridge import streaming as bridge_streaming
+from app.modules.proxy.load_balancer import CONTINUITY_OWNER_POLICY_CONFLICT, AccountSelection
 from tests.integration.test_http_native_anchor_recovery import NativeToolUpstream, native_output
 from tests.integration.test_http_responses_bridge import (
+    _TEST_SYNC_TIMEOUT_SECONDS,
     _cleanup_http_bridge_sessions,  # noqa: F401
     _collect_sse_events,
     _FakeBridgeUpstreamWebSocket,
@@ -110,3 +116,109 @@ async def test_native_full_resend_does_not_fallback_from_unavailable_owner(
     assert response.json()["error"]["code"] == "previous_response_owner_unavailable"
     assert connected_accounts == [owner.chatgpt_account_id, alternate.chatgpt_account_id]
     assert len(alternate_upstream.sent_text) == alternate_sends
+
+
+@pytest.mark.asyncio
+async def test_native_full_resend_does_not_retire_policy_excluded_owner(
+    async_client, app_instance, monkeypatch
+) -> None:
+    """An owner-bound-only native tool resend must stay pinned even on policy conflict."""
+    import asyncio
+    import time
+
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(async_client, "native_policy_owner", "native-policy-owner@example.com")
+    healthy_id = await _import_account(async_client, "native_policy_healthy", "native-policy-healthy@example.com")
+    owner = await _get_account(owner_id)
+    healthy = await _get_account(healthy_id)
+    output = native_output(with_commentary=True)
+    first = NativeToolUpstream(output)
+    alternate = _FakeBridgeUpstreamWebSocket("resp_native_policy_alt")
+    served: list[str] = []
+
+    async def select(self, deadline, **kwargs):
+        del self, deadline
+        preferred = kwargs.get("preferred_account_id")
+        if preferred == owner.id:
+            return AccountSelection(
+                account=None,
+                error_message="Required continuity owner is outside the eligible account policy",
+                error_code=CONTINUITY_OWNER_POLICY_CONFLICT,
+            )
+        account = owner if not served else healthy
+        served.append(account.id)
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fresh(self, target, **kwargs):
+        return target
+
+    async def connect(headers, access_token, account_id_header, **kwargs):
+        del headers, access_token, account_id_header, kwargs
+        return first if len(served) == 1 else alternate
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", select)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fresh)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+
+    headers = {"session_id": "native-policy-session", "thread-id": "native-policy-thread"}
+    history = [{"role": "user", "content": "Run the native check."}]
+    body = {
+        "model": "gpt-5.1",
+        "instructions": "Keep context.",
+        "input": history,
+        "prompt_cache_key": "native-policy-cache",
+    }
+    first_resp = await asyncio.wait_for(
+        async_client.post("/backend-api/codex/responses", headers=headers, json=body),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+    assert first_resp.status_code == 200
+
+    service = get_proxy_service_for_app(app_instance)
+    deadline = time.monotonic() + _TEST_SYNC_TIMEOUT_SECONDS
+    owned: list[HttpBridgeSessionRecord] = []
+    while time.monotonic() < deadline:
+        async with SessionLocal() as session:
+            owned = list(
+                (
+                    await session.execute(
+                        sa_select(HttpBridgeSessionRecord).where(HttpBridgeSessionRecord.account_id == owner.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        if owned:
+            break
+        await asyncio.sleep(0.05)
+    assert owned
+    async with service._http_bridge_lock:
+        service._http_bridge_sessions.clear()
+
+    async with SessionLocal() as session:
+        await session.execute(
+            update(Account)
+            .where(Account.id == owner.id)
+            .values(status=AccountStatus.RATE_LIMITED, reset_at=int(time.time()) + 6 * 3600)
+        )
+        await session.commit()
+
+    owner_bound_history = [
+        *history,
+        *deepcopy(output),
+        {
+            "type": "custom_tool_call_output",
+            "call_id": "call_native",
+            "output": "done",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "turn_native", "create_time": 1792706041.0},
+        },
+    ]
+    blocked = await async_client.post(
+        "/backend-api/codex/responses",
+        headers=headers,
+        json={**body, "input": owner_bound_history},
+    )
+    assert blocked.status_code == 503
+    assert blocked.json()["error"]["code"] == CONTINUITY_OWNER_POLICY_CONFLICT
+    assert served == [owner.id]
+    assert alternate.sent_text == []

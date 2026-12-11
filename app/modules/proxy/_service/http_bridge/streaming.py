@@ -415,6 +415,10 @@ class _VerifiedDurableFullResend:
         raise TypeError("verified durable full resend proofs cannot be serialized")
 
     @property
+    def owner_account_id(self) -> str:
+        return self._owner_account_id
+
+    @property
     def stored_input_item_count(self) -> int:
         return self._stored_input_item_count
 
@@ -1953,7 +1957,7 @@ class _HTTPBridgeStreamingMixin:
             payload=effective_payload,
             durable_lookup=durable_lookup,
         )
-        request_state.preferred_account_id = (
+        continuity_preferred_account_id = (
             durable_lookup.account_id
             if (
                 durable_lookup is not None
@@ -1969,12 +1973,24 @@ class _HTTPBridgeStreamingMixin:
             )
             else request_state.preferred_account_id
         )
+        durable_full_resend_requires_bridge_owner = (
+            durable_full_resend_proof is not None and durable_full_resend_is_account_neutral is not True
+        )
+        durable_proof_owner_account_id = (
+            durable_full_resend_proof.owner_account_id
+            if durable_full_resend_requires_bridge_owner and durable_full_resend_proof is not None
+            else None
+        )
         if (
-            request_state.preferred_account_id is None
+            continuity_preferred_account_id is None
             and durable_model_transition_lookup is not None
             and durable_model_transition_requires_owner
         ):
-            request_state.preferred_account_id = durable_model_transition_lookup.account_id
+            continuity_preferred_account_id = durable_model_transition_lookup.account_id
+        request_state.preferred_account_id = resolve_required_account_id(
+            ("durable proof", durable_proof_owner_account_id),
+            ("durable bridge", continuity_preferred_account_id),
+        )
         local_previous_response_owner: str | None = None
         indexed_previous_response_owner: str | None = None
         if request_state.previous_response_id is not None:
@@ -2017,6 +2033,7 @@ class _HTTPBridgeStreamingMixin:
                     ("live bridge", local_previous_response_owner),
                     ("previous-response index", indexed_previous_response_owner),
                 )
+            continuity_preferred_account_id = request_state.preferred_account_id
         durable_lookup_requires_owner = durable_lookup is not None and (
             request_state.previous_response_id is not None
             or bridge_session_key.strength == "hard"
@@ -2050,7 +2067,6 @@ class _HTTPBridgeStreamingMixin:
             or durable_owner_missing
             or model_transition_owner_missing
         )
-        continuity_preferred_account_id = request_state.preferred_account_id
         # Existing bridge/response ownership and file ownership are equally
         # hard. Merge them before transport creation; source ordering must not
         # turn a conflict into an implicit account switch.
@@ -2214,6 +2230,7 @@ class _HTTPBridgeStreamingMixin:
                 or error_code != "continuity_owner_conflict"
                 or model_transition_owner_conflict_fork_attempted
                 or forwarded_request
+                or durable_full_resend_requires_bridge_owner
                 or not _http_bridge_payload_is_account_neutral_fresh_replay(effective_payload)
                 or request_state.previous_response_id is not None
                 or rewritten_file_account_id is not None
@@ -2294,8 +2311,8 @@ class _HTTPBridgeStreamingMixin:
                 return False
             if payload.previous_response_id is not None or rewritten_file_account_id is not None:
                 return False
-            if durable_full_resend_proof is not None:
-                # A context-only proof does not authorize account relocation.
+            if durable_full_resend_requires_bridge_owner:
+                # An owner-bound-only proof does not authorize account relocation.
                 return False
             retiring_account_id = request_state.preferred_account_id
             if durable_lookup is None or retiring_account_id is None:
@@ -2549,7 +2566,7 @@ class _HTTPBridgeStreamingMixin:
                     preferred_account_id=request_state.preferred_account_id,
                     preferred_account_has_continuity_provenance=preferred_account_has_continuity_provenance,
                     fallback_on_preferred_account_unavailable=not (
-                        file_required_preferred_account or durable_full_resend_proof is not None
+                        file_required_preferred_account or durable_full_resend_requires_bridge_owner
                     ),
                     request_usage_budget=request_state.request_usage_budget,
                     request_deadline=request_deadline,
@@ -2571,7 +2588,7 @@ class _HTTPBridgeStreamingMixin:
                 # carries its own continuity is a safe fresh raw-HTTP replay.
                 if effective_payload.previous_response_id != payload.previous_response_id:
                     setattr(exc, _HTTP_BRIDGE_PREPARED_ANCHOR_ATTR, True)
-                if durable_full_resend_proof is not None:
+                if durable_full_resend_requires_bridge_owner:
                     setattr(exc, _HTTP_BRIDGE_OWNER_BOUND_RESEND_ATTR, True)
                 if switch_model_transition_to_account_neutral_fork(exc):
                     continue
@@ -2743,7 +2760,13 @@ class _HTTPBridgeStreamingMixin:
                                         durable_full_resend_has_safe_fresh_context,
                                         durable_full_resend_anchor_reason,
                                     ) = classify_durable_full_resend(fresh_turn_state_lookup)
-                                    continuity_preferred_account_id = fresh_turn_state_lookup.account_id
+                                    continuity_preferred_account_id = resolve_required_account_id(
+                                        ("durable proof", durable_proof_owner_account_id),
+                                        (
+                                            "refreshed previous response or bridge",
+                                            fresh_turn_state_lookup.account_id,
+                                        ),
+                                    )
                                     request_state.preferred_account_id = resolve_required_account_id(
                                         (
                                             "refreshed previous response or bridge",

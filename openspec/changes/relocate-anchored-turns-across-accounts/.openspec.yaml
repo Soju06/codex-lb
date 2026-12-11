@@ -1,4 +1,4 @@
 schema: spec-driven
 created: 2026-09-11
-status: pending
-owner: proxy
+x-status: pending
+x-owner: proxy

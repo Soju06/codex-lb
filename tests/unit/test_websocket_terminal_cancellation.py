@@ -4,9 +4,10 @@ import asyncio
 import json
 import logging
 from collections import deque
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from types import SimpleNamespace
-from typing import Any, AsyncIterator, cast
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import anyio
@@ -20,6 +21,7 @@ from app.core.utils.time import utcnow
 from app.db.models import Account
 from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
 from app.modules.proxy import service as proxy_service
+from app.modules.proxy._service import request_log as request_log_mixin
 from app.modules.proxy._service.websocket import mixin as websocket_mixin
 from tests.simulation.virtual_time import VirtualClock, VirtualScheduler
 
@@ -157,7 +159,7 @@ async def test_cancelled_websocket_scope_cleanup_is_deadline_bounded_and_remains
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=_RequestLogsRecorder(), api_keys=object())
 
     service = proxy_service.ProxyService(cast(proxy_service.ProxyRepoFactory, repo_factory))
@@ -334,7 +336,7 @@ async def test_cancelled_websocket_scope_cleanup_draws_on_published_post_drain_r
     """
 
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=_RequestLogsRecorder(), api_keys=object())
 
     service = proxy_service.ProxyService(cast(proxy_service.ProxyRepoFactory, repo_factory))
@@ -490,7 +492,7 @@ async def test_normal_websocket_scope_cleanup_uses_separate_scope_budget(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=_RequestLogsRecorder(), api_keys=object())
 
     service = proxy_service.ProxyService(cast(proxy_service.ProxyRepoFactory, repo_factory))
@@ -574,7 +576,7 @@ async def test_cancelled_scope_isolates_owned_reconnect_child_failure_and_finish
     failing_child: str,
 ) -> None:
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=_RequestLogsRecorder(), api_keys=object())
 
     settings = SimpleNamespace(
@@ -776,7 +778,7 @@ async def test_drain_start_during_admission_rejects_turn_before_connect_or_send(
     release_failure: str | None,
 ) -> None:
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=_RequestLogsRecorder(), api_keys=object())
 
     settings = SimpleNamespace(
@@ -956,7 +958,7 @@ async def test_terminal_send_failure_does_not_skip_mandatory_cleanup_or_next_sta
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=_RequestLogsRecorder(), api_keys=object())
 
     service = proxy_service.ProxyService(cast(proxy_service.ProxyRepoFactory, repo_factory))
@@ -1073,7 +1075,7 @@ async def test_pending_failure_cancellation_after_claim_remains_drain_owned(
     request_logs = _RequestLogsRecorder()
 
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=request_logs, api_keys=object())
 
     service = proxy_service.ProxyService(cast(proxy_service.ProxyRepoFactory, repo_factory))
@@ -1232,7 +1234,7 @@ async def test_terminal_message_ownership_survives_relay_cancellation(
     api_keys_repo = object()
 
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=request_logs, api_keys=api_keys_repo)
 
     finalized: list[dict[str, object]] = []
@@ -1388,13 +1390,24 @@ async def test_terminal_message_ownership_survives_relay_cancellation(
         await asyncio.wait_for(gate_entered.wait(), timeout=1.0)
         assert pending_requests == deque()
 
+    terminal_task = upstream_control.terminal_message_task
+    assert terminal_task is not None
+    drain_observed_terminal = asyncio.Event()
+    original_is_persistence_task = request_log_mixin._is_persistence_task
+
+    def observe_persistence_task(task: asyncio.Task[None], prefixes: tuple[str, ...] | None = None) -> bool:
+        matches = original_is_persistence_task(task, prefixes)
+        if task is terminal_task and matches and asyncio.current_task() is persistence_drain:
+            drain_observed_terminal.set()
+        return matches
+
+    monkeypatch.setattr(request_log_mixin, "_is_persistence_task", observe_persistence_task)
     relay.cancel()
-    await asyncio.sleep(0)
     persistence_drain = asyncio.create_task(
         service.drain_persistence_tasks(timeout_seconds=1.0),
         name="test-terminal-persistence-drain",
     )
-    await asyncio.sleep(0.01)
+    await asyncio.wait_for(drain_observed_terminal.wait(), timeout=1.0)
     terminal_work_was_drain_owned = not persistence_drain.done()
 
     if cancel_before_archive_attribution:
@@ -1415,6 +1428,7 @@ async def test_terminal_message_ownership_survives_relay_cancellation(
             "input_tokens": 12,
             "output_tokens": 7,
             "cached_input_tokens": 3,
+            "cache_write_input_tokens": 0,
             "service_tier": request_state.service_tier,
         }
     ]
@@ -1438,7 +1452,7 @@ async def test_terminal_message_ownership_survives_relay_cancellation(
 )
 async def test_websocket_owned_child_kinds_are_persistence_drained(task_name: str) -> None:
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=_RequestLogsRecorder(), api_keys=object())
 
     service = proxy_service.ProxyService(cast(proxy_service.ProxyRepoFactory, repo_factory))
@@ -1463,7 +1477,7 @@ async def test_terminal_message_cancellation_is_bounded_by_shared_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=_RequestLogsRecorder(), api_keys=object())
 
     service = proxy_service.ProxyService(cast(proxy_service.ProxyRepoFactory, repo_factory))
@@ -1580,7 +1594,7 @@ async def test_terminal_message_cancellation_without_drain_leaves_owned_task_run
 @pytest.mark.asyncio
 async def test_stuck_upstream_close_is_cancelled_after_scope_cleanup_timeout() -> None:
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=_RequestLogsRecorder(), api_keys=object())
 
     service = proxy_service.ProxyService(cast(proxy_service.ProxyRepoFactory, repo_factory))
@@ -1619,7 +1633,7 @@ async def test_upstream_close_cleanup_uses_injected_scheduler_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=_RequestLogsRecorder(), api_keys=object())
 
     clock = VirtualClock()
@@ -1673,7 +1687,7 @@ async def test_upstream_close_cleanup_uses_injected_scheduler_timeout(
 @pytest.mark.asyncio
 async def test_upstream_close_is_cancelled_when_cleanup_budget_is_exhausted() -> None:
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=_RequestLogsRecorder(), api_keys=object())
 
     service = proxy_service.ProxyService(cast(proxy_service.ProxyRepoFactory, repo_factory))
@@ -1714,7 +1728,7 @@ async def test_reader_cancellation_remains_cancelled_when_owned_child_fails(
     message_kind: str,
 ) -> None:
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=_RequestLogsRecorder(), api_keys=object())
 
     service = proxy_service.ProxyService(cast(proxy_service.ProxyRepoFactory, repo_factory))
@@ -1795,7 +1809,7 @@ async def test_reader_cancellation_after_transport_end_claim_waits_for_child_own
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=_RequestLogsRecorder(), api_keys=object())
 
     service = proxy_service.ProxyService(cast(proxy_service.ProxyRepoFactory, repo_factory))
@@ -1880,7 +1894,7 @@ async def test_scope_cancellation_finalizes_turn_when_connection_lease_release_f
     request_logs = _RequestLogsRecorder()
 
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=request_logs, api_keys=object())
 
     settings = SimpleNamespace(
@@ -2084,7 +2098,7 @@ async def test_scope_cancellation_while_waiting_for_reconnect_reader_preserves_a
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[SimpleNamespace]:
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
         yield SimpleNamespace(request_logs=_RequestLogsRecorder(), api_keys=object())
 
     settings = SimpleNamespace(

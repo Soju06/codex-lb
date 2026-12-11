@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import sys
 from dataclasses import replace
 from typing import Any, AsyncGenerator, AsyncIterator, Mapping, cast
@@ -36,6 +37,7 @@ from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler, clock_f
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.errors import (
     SYNTHETIC_TRANSPORT_FAILURE_CODES,
+    ResponseFailedEvent,
     openai_error,
     synthetic_transport_failure_event,
 )
@@ -136,6 +138,23 @@ _POST_REFRESH_TRANSIENT_EXHAUSTED_ATTR = "_codex_lb_post_refresh_transient_exhau
 # replica-local burst cooldown, never ``record_error``), but every surfaced
 # pre-visible failure is penalized once by construction.
 _STREAM_HEALTH_RECORDED_ATTR = "_codex_lb_stream_health_recorded"
+
+
+def _response_failed_event_from_upstream_error(
+    code: str,
+    error: UpstreamError,
+    *,
+    response_id: str | None,
+) -> ResponseFailedEvent:
+    """Build a terminal event without dropping the upstream reset timestamp."""
+    message = str(error.get("message") or "Upstream error")
+    event = response_failed_event(code, message, response_id=response_id)
+    resets_at = error.get("resets_at")
+    if (isinstance(resets_at, int) and not isinstance(resets_at, bool)) or (
+        isinstance(resets_at, float) and math.isfinite(resets_at)
+    ):
+        event["response"]["error"]["resets_at"] = resets_at
+    return event
 
 
 def _resolve_http_downstream_transport(policy: str, *, payload: ResponsesRequest, headers: Mapping[str, str]) -> str:
@@ -818,6 +837,29 @@ class _StreamingRetryMixin:
                 return settled
             return True
 
+        async def _write_post_terminal_health(
+            account: Account,
+            error: UpstreamError,
+            code: str,
+            *,
+            http_status: int | None = None,
+            upstream_http_status: int | None = None,
+        ) -> None:
+            try:
+                if upstream_http_status is not None:
+                    await proxy._handle_stream_error(account, error, code, upstream_http_status=upstream_http_status)
+                elif http_status is None:
+                    await proxy._handle_stream_error(account, error, code)
+                else:
+                    await proxy._handle_stream_error(account, error, code, http_status=http_status)
+            except Exception:
+                logger.warning(
+                    "Failed to write post-terminal stream health account_id=%s request_id=%s",
+                    account.id,
+                    request_id,
+                    exc_info=True,
+                )
+
         async def _finalize_terminal_settlement_after_downstream_close(
             current_settlement: _StreamSettlement,
             account: Account,
@@ -845,7 +887,7 @@ class _StreamingRetryMixin:
                 if not settled:
                     return
                 if current_settlement.account_health_error:
-                    await proxy._handle_stream_error(
+                    await _write_post_terminal_health(
                         account,
                         _stream_settlement_error_payload(current_settlement),
                         current_settlement.error_code or "upstream_error",
@@ -1130,9 +1172,9 @@ class _StreamingRetryMixin:
                         setattr(retry_exc, _POST_REFRESH_TRANSIENT_EXHAUSTED_ATTR, True)
                         raise retry_exc from exc
                     yield format_sse_event(
-                        response_failed_event(
+                        _response_failed_event_from_upstream_error(
                             exc.code,
-                            error_message,
+                            exc.error,
                             response_id=settlement.response_id or request_id,
                         )
                     )
@@ -1737,12 +1779,12 @@ class _StreamingRetryMixin:
                     if propagate_http_errors and last_transient_exc is not None:
                         raise last_transient_exc
                     if last_retryable_stream_error is not None:
-                        error_message = str(last_retryable_stream_error.error.get("message") or "Upstream error")
-                        event = response_failed_event(
+                        event = _response_failed_event_from_upstream_error(
                             last_retryable_stream_error.code,
-                            error_message,
+                            last_retryable_stream_error.error,
                             response_id=request_id,
                         )
+                        error_message = str(last_retryable_stream_error.error.get("message") or "Upstream error")
                         yield format_sse_event(event)
                         await proxy._write_request_log(
                             affinity_observation=affinity_observation,
@@ -2442,7 +2484,7 @@ class _StreamingRetryMixin:
                                         raise
                                 settled = await _settle_stream_usage_before_pending_penalty(settlement)
                                 if settled and settlement.account_health_error:
-                                    await proxy._handle_stream_error(
+                                    await _write_post_terminal_health(
                                         account,
                                         _stream_settlement_error_payload(settlement),
                                         settlement.error_code or "upstream_error",
@@ -2724,13 +2766,25 @@ class _StreamingRetryMixin:
                                         outcome="owner_previsible_failure",
                                     )
                                     break
-                                await proxy._handle_stream_error(
-                                    account,
-                                    _upstream_error_from_openai(error),
-                                    code,
-                                    http_status=tex.status_code,
-                                    **_retry_after_kwargs(tex.retry_after_seconds),
-                                )
+                                # Workspace failures are terminal for this
+                                # owner; defer keyed health until settlement.
+                                # Preserve the existing policy for other codes.
+                                if classified["failure_class"] == "account_unavailable":
+                                    await _handle_or_defer_keyed_stream_health(
+                                        account,
+                                        _upstream_error_from_openai(error),
+                                        code,
+                                        http_status=tex.status_code,
+                                        retry_after_seconds=tex.retry_after_seconds,
+                                    )
+                                else:
+                                    await proxy._handle_stream_error(
+                                        account,
+                                        _upstream_error_from_openai(error),
+                                        code,
+                                        http_status=tex.status_code,
+                                        **_retry_after_kwargs(tex.retry_after_seconds),
+                                    )
                                 setattr(tex, _STREAM_HEALTH_RECORDED_ATTR, True)
                                 if burst:
                                     _stamp_surfaced_burst_retry_after(tex)
@@ -2819,7 +2873,7 @@ class _StreamingRetryMixin:
                         else:
                             settled = await _settle_stream_usage_before_pending_penalty(settlement)
                             if settled and settlement.account_health_error:
-                                await proxy._handle_stream_error(
+                                await _write_post_terminal_health(
                                     account,
                                     _stream_settlement_error_payload(settlement),
                                     settlement.error_code or "upstream_error",
@@ -2887,7 +2941,7 @@ class _StreamingRetryMixin:
                     else:
                         health_write_allowed = await _settle_stream_usage_before_pending_penalty(settlement)
                         if health_write_allowed and settlement.account_health_error:
-                            await proxy._handle_stream_error(
+                            await _write_post_terminal_health(
                                 account,
                                 _stream_settlement_error_payload(settlement),
                                 settlement.error_code or "upstream_error",
@@ -3230,7 +3284,7 @@ class _StreamingRetryMixin:
                                 )
                                 settled = await _settle_stream_usage_before_pending_penalty(settlement)
                                 if settled and settlement.account_health_error:
-                                    await proxy._handle_stream_error(
+                                    await _write_post_terminal_health(
                                         account,
                                         _stream_settlement_error_payload(settlement),
                                         settlement.error_code or "upstream_error",
@@ -3485,7 +3539,7 @@ class _StreamingRetryMixin:
                                 and settlement.account_health_error
                                 and not current_account_penalty_queued
                             ):
-                                await proxy._handle_stream_error(
+                                await _write_post_terminal_health(
                                     account,
                                     _stream_settlement_error_payload(settlement),
                                     settlement.error_code or "upstream_error",
@@ -3603,12 +3657,12 @@ class _StreamingRetryMixin:
                 yield _render_dispatch_transport_error(last_pre_dispatch_transport_error)
                 return
             if last_retryable_stream_error is not None:
-                retries_exhausted_msg = str(last_retryable_stream_error.error.get("message") or "Upstream error")
-                event = response_failed_event(
+                event = _response_failed_event_from_upstream_error(
                     last_retryable_stream_error.code,
-                    retries_exhausted_msg,
+                    last_retryable_stream_error.error,
                     response_id=request_id,
                 )
+                retries_exhausted_msg = str(last_retryable_stream_error.error.get("message") or "Upstream error")
                 if last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES:
                     event = synthetic_transport_failure_event(event)
                 if not (

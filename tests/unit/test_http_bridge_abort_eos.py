@@ -214,3 +214,55 @@ async def test_best_effort_advisory_reports_custom_queue_drop_without_leaking_bu
         assert await event_queue.get() is None
     else:
         assert event_queue.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consumer_started", [False, True])
+async def test_best_effort_advisory_drop_does_not_revoke_or_lose_terminal(consumer_started: bool) -> None:
+    budget = http_bridge_request_submit._HTTPBridgeLiveEventQueueByteBudget(max_bytes=128)
+    other_queue = http_bridge_request_submit._HTTPBridgeLiveEventQueue(
+        maxsize=0,
+        revoked=asyncio.Event(),
+        byte_budget=budget,
+    )
+    other_queue.put_nowait("x" * 120)
+    event_queue = http_bridge_request_submit._HTTPBridgeLiveEventQueue(
+        maxsize=0,
+        max_bytes=4,
+        revoked=asyncio.Event(),
+        byte_budget=budget,
+    )
+    request_state = _make_claimed_request_state(event_queue, event_queue_revoked=event_queue.revoked)
+    request_state.event_queue_consumer_started = consumer_started
+
+    # Exceeds per-request max_bytes (4) and also fails process budget for a 16-byte advisory.
+    assert (
+        await http_bridge_upstream_events._enqueue_http_bridge_event(
+            request_state,
+            event_queue,
+            "advisory-16bytes",
+            nonblocking_preconsumer=True,
+        )
+        is False
+    )
+    assert not event_queue.revoked.is_set()
+    assert not event_queue.budget_exceeded.is_set()
+    assert not event_queue.terminal_budget_exceeded
+
+    # Once another consumer frees process bytes, the real upstream terminal succeeds.
+    assert other_queue.get_nowait() == "x" * 120
+    terminal = 'data: {"type":"response.failed","response":{"id":"resp-1","error":{"code":"err"}}}\n\n'
+    assert (
+        await http_bridge_upstream_events._enqueue_http_bridge_event(
+            request_state,
+            event_queue,
+            terminal,
+            terminal=True,
+        )
+        is True
+    )
+    assert await event_queue.get() == terminal
+    assert await event_queue.get() is None
+    event_queue.discard()
+    other_queue.discard()
+    assert budget.used_bytes == 0

@@ -4671,7 +4671,7 @@ class _HTTPBridgeStreamingMixin:
                 )
             )
 
-        async def detach_downstream_request() -> None:
+        async def detach_downstream_request(*, abandon_upstream: bool = True) -> None:
             with anyio.CancelScope(shield=True):
                 request_state.event_queue_consumer_attaching = False
                 # The stream is no longer an owner once its generator is
@@ -4679,7 +4679,10 @@ class _HTTPBridgeStreamingMixin:
                 # completed-delivery claim so terminal cleanup can discard
                 # unread bytes if terminal bookkeeping aborts.
                 _revoke_http_bridge_event_queue(request_state)
-                await self._detach_http_bridge_request(session, request_state=request_state)
+                if abandon_upstream:
+                    await self._detach_http_bridge_request(session, request_state=request_state)
+                else:
+                    await self._release_overflowed_http_bridge_downstream_queue(session, request_state=request_state)
                 session.last_used_at = clock.monotonic()
                 await self._maybe_release_idle_http_bridge_session_lease(session)
 
@@ -4862,6 +4865,7 @@ class _HTTPBridgeStreamingMixin:
             yield terminal_event
             return
         idle_settlement_task: asyncio.Task[None] | None = None
+        overflow_detach = False
         try:
             if downstream_turn_state is not None and not account_neutral_recovery:
                 await self._register_http_bridge_turn_state(session, downstream_turn_state)
@@ -4911,7 +4915,13 @@ class _HTTPBridgeStreamingMixin:
                     completed_delivery_owns_queue = completed_delivery_scope is not None and (
                         completed_delivery_scope.active or completed_delivery_scope.terminal_enqueued
                     )
-                    if completed_delivery_owns_queue:
+                    current_event_queue = request_state.event_queue
+                    queue_has_output = current_event_queue is not None and (
+                        not current_event_queue.empty()
+                        or bool(getattr(current_event_queue, "terminal_pending", False))
+                        or bool(getattr(current_event_queue, "terminal_budget_exceeded", False))
+                    )
+                    if completed_delivery_owns_queue or queue_has_output:
                         keepalive_count = 0
                     elif revoke_queue_if_inactive:
                         # The terminal idle timeout and completed queue claim
@@ -4934,11 +4944,17 @@ class _HTTPBridgeStreamingMixin:
                         max(0.0, clock.monotonic() - request_state.started_at),
                     )
                     completed_delivery_suppression_logged = True
-                return completed_delivery_owns_queue
+                return completed_delivery_owns_queue or queue_has_output
 
             def stream_idle_keepalive(*, downstream_response_id: str) -> str | None:
                 nonlocal keepalive_sent, yielded_any
 
+                if (
+                    not event_queue.empty()
+                    or getattr(event_queue, "terminal_pending", False)
+                    or getattr(event_queue, "terminal_budget_exceeded", False)
+                ):
+                    return None
                 if propagate_http_errors and request_state.response_id is None and not circuit_keepalive_waiting:
                     return None
                 keepalive_sent = True
@@ -5037,6 +5053,7 @@ class _HTTPBridgeStreamingMixin:
                             event_queue, timeout=wait_timeout, scheduler=scheduler
                         )
                     except _HTTPBridgeLiveEventQueueBudgetExceeded:
+                        overflow_detach = True
                         yield await budget_exhausted_terminal_event()
                         break
                     except asyncio.TimeoutError:
@@ -5411,9 +5428,14 @@ class _HTTPBridgeStreamingMixin:
                             event_queue, timeout=None, scheduler=scheduler
                         )
                     except _HTTPBridgeLiveEventQueueBudgetExceeded:
+                        overflow_detach = True
                         yield await budget_exhausted_terminal_event()
                         break
                 if event_block is None:
+                    if getattr(event_queue, "delivery_deadline_exceeded", False) or getattr(
+                        event_queue, "terminal_budget_exceeded", False
+                    ):
+                        overflow_detach = True
                     break
                 keepalive_count = 0
                 # A real upstream event means the stream is active again; do
@@ -5473,6 +5495,11 @@ class _HTTPBridgeStreamingMixin:
                         request_state.error_http_status_override,
                         _openai_error_envelope_from_response_failed_payload(block_payload),
                     )
+                if block_event_type == "response.failed" and (
+                    getattr(event_queue, "delivery_deadline_exceeded", False)
+                    or getattr(event_queue, "terminal_budget_exceeded", False)
+                ):
+                    overflow_detach = True
                 # Carry the parsed payload so the API-layer normalizers reuse
                 # it instead of parsing the same block again.
                 yield sse_block_with_payload(event_block, block_payload)
@@ -5493,4 +5520,4 @@ class _HTTPBridgeStreamingMixin:
                             "HTTP bridge idle poison settlement failed during stream finalization",
                             exc_info=True,
                         )
-                await detach_downstream_request()
+                await detach_downstream_request(abandon_upstream=not overflow_detach)

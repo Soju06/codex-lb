@@ -1124,7 +1124,22 @@ async def test_http_bridge_cancellation_before_consumer_loop_revokes_full_queue(
     lock_held = False
 
     try:
-        await asyncio.wait_for(cooldown_entered.wait(), timeout=1.0)
+        cooldown_task = asyncio.create_task(cooldown_entered.wait())
+        try:
+            done, _pending = await asyncio.wait(
+                (cooldown_task, consumer_task),
+                timeout=1.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if consumer_task in done:
+                await consumer_task
+                raise AssertionError("consumer_task exited before cooldown was entered")
+            if cooldown_task not in done:
+                raise TimeoutError("Timed out waiting for precreated cooldown")
+        finally:
+            if not cooldown_task.done():
+                cooldown_task.cancel()
+            await asyncio.gather(cooldown_task, return_exceptions=True)
         if hold_detach_lock:
             await session.pending_lock.acquire()
             lock_held = True
@@ -1160,10 +1175,13 @@ async def test_http_bridge_cancellation_before_consumer_loop_revokes_full_queue(
     finally:
         if lock_held:
             session.pending_lock.release()
-        consumer_task.cancel()
-        if producer_task is not None:
-            producer_task.cancel()
-            await asyncio.gather(producer_task, return_exceptions=True)
+        for task in (consumer_task, producer_task):
+            if task is not None and not task.done():
+                task.cancel()
+        await asyncio.gather(
+            *(task for task in (consumer_task, producer_task) if task is not None),
+            return_exceptions=True,
+        )
         await stream.aclose()
 
 
@@ -26805,6 +26823,9 @@ async def test_prewarm_budget_failure_is_not_treated_as_success(
     assert exc_info.value.status_code == 502
     assert exc_info.value.payload["error"]["code"] == "upstream_unavailable"
     assert request_state.prewarm_status == "error"
+    assert session.closed is True
+    assert session.upstream_control.retire_after_drain is True
+    assert session.key not in service._http_bridge_sessions
     assert session.pending_requests == deque()
     assert session.response_create_gate.locked() is False
     warmup_queue = captured["warmup"].event_queue

@@ -6160,10 +6160,20 @@ that event before reporting the timeout.
 
 The shared upstream reader MUST publish live HTTP bridge Responses events
 without waiting for consumer capacity. The live queue MUST enforce a
-per-request byte cap under the existing process-wide budget. If a payload
+per-request byte cap under the existing process-wide budget, including
+deferred reasoning prelude events retained prior to flush (transferring their
+reserved bytes on flush and releasing them on discard). If a payload
 would exceed the cap, only its request MUST be revoked. The downstream
-consumer MUST receive its retained prefix, one `upstream_unavailable`
-failure, and EOS. A healthy same-session sibling MUST continue processing.
+consumer MUST receive the retained events that fit in order, one
+`upstream_unavailable` failure (or fail-closed process-budget error), and EOS. A
+healthy same-session sibling MUST continue processing.
+
+Downstream overflow cleanup MUST release the request's downstream queue credits
+and deliver the local failure without waiting for upstream settlement, while
+retaining upstream pending/reservation ownership until upstream terminal
+settlement or a bounded upstream-failure path. Optional advisory events MUST
+drop on capacity/budget pressure without revoking the stream or losing the
+original upstream result.
 
 If the request's enqueue deadline expires before an event payload is accepted,
 the live queue MUST retain that delivery failure independently of producer

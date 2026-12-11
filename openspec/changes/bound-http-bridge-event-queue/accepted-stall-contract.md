@@ -11,20 +11,21 @@ for shared-reader delivery and native transport.
 
 The same disposition requires bounded per-request delivery-stall termination, retained-prefix delivery followed by failure/EOS, reservation release, and same-session sibling progress. Those outcomes are accepted. The maximum continuous stall duration remains a maintainer decision. Upstream idle timeout measures upstream silence and cannot substitute for that decision.
 
-Keep the native HTTP-bridge bypass pending separate validation. Native transport and residual performance acceptance remain separate. Do not archive this change or close issue 2266 on the strength of this reconciliation.
+Under the September 10 decision, the native HTTP-bridge bypass was kept pending separate validation; the [later transport decision](design.md) supersedes that bypass with ordinary native WebSocket selection (as enforced by `tests/integration/test_http_responses_bridge.py`). Native transport and residual performance acceptance remain separate. Do not archive this change or close issue 2266 on the strength of this reconciliation.
 
 ## Current implementation and evidence limits
 
-At `d46c98b9f8ca53ed9072f9ff59ee9f229c7ba31b`, `upstream_events.py`'s `put_with_request_deadline` uses only `bridge_request_deadline`. With no deadline it awaits queue capacity without a timeout. This confirms the accepted independent stall requirement is missing; it is not a configuration mistake. No new runtime test is claimed by this document.
+Historically at `d46c98b9f8ca53ed9072f9ff59ee9f229c7ba31b` (the superseded blocking-queue implementation recorded in `deadline-flush-20260908.md`), `upstream_events.py`'s `put_with_request_deadline` used only `bridge_request_deadline` and awaited queue capacity without an independent stall timeout. On the current head, nonblocking per-request byte caps (`_HTTP_BRIDGE_LIVE_EVENT_QUEUE_REQUEST_BYTES`) and deferred-prelude reservations replace blocking producer puts, and `test_http_bridge_terminal_flush_deadline_cannot_report_success_after_lost_output` / `test_http_bridge_live_event_queue_applies_backpressure` remain revision-pinned historical records in `deadline-flush-20260908.md`. No new runtime test is claimed by this document.
 
-| Existing proof | What it establishes | What remains missing |
+| Current proof on this head | What it establishes | What remains missing / mocked |
 | --- | --- | --- |
-| `test_http_bridge_reader_deadline.py` | Real shared reader releases after a shortened request deadline and fails an already-expired sibling | Healthy sibling success before long request deadlines; independent stall expiry |
-| `test_http_bridge_terminal_flush_deadline_cannot_report_success_after_lost_output` | Real stream generator and dispatcher retain the prefix, emit `request_timeout`, end the stream, and restore byte accounting after draining | Combined healthy sibling proof; blocked credit measured at expiry; a non-null API-key reservation |
-| `test_http_bridge_live_event_queue_applies_backpressure` | Paced/resumed order and detach unblocking through preparation and dispatch | Independent stall termination |
-| `test_http_bridge_delivery_deadline.py` | Failure latch, budget fallback, and accepted-terminal/EOS-only exception | Independent delivery-stall timing |
+| `tests/unit/test_http_bridge_reader_deadline.py::test_full_live_queue_does_not_block_healthy_sibling` | Real shared reader revokes an overflowing request queue at the request byte cap and completes a healthy same-session sibling without waiting for request expiry | Independent stall expiry (nonblocking cap triggers immediately instead of on a stall timer) |
+| `tests/integration/test_http_responses_bridge.py::test_http_bridge_terminal_flush_overflow_preserves_prefix_and_fails` | Real stream generator and dispatcher retain the fitting deferred prelude prefix, emit `upstream_unavailable` (`response.failed`) and EOS without `response.completed`, release byte accounting after draining, and invoke settlement with a non-null synthetic `ApiKeyUsageReservationData` | Submission is mocked and `_settle_stream_api_key_usage` is mocked (not an HTTP socket slow-reader trial or a database-persisted settlement outcome) |
+| `tests/integration/test_http_responses_bridge.py::test_v1_responses_http_bridge_budget_exhaustion_after_first_event_stays_sse` | Real ASGI slow-send overflow under both process-wide and per-request byte caps keeps a healthy same-session sibling completing on the single upstream connection (`connect_count == 1`) | Independent stall termination |
+| `tests/unit/test_http_bridge_delivery_deadline.py` | Failure latch, budget fallback, and accepted-terminal/EOS-only exception | Independent delivery-stall timing |
+| `tests/unit/test_http_bridge_put_waiters.py` | Producer-owned capacity futures, cancellation/timeout reservation release, and zero per-event child tasks | Real HTTP stream end-to-end load |
 
-The terminal-flush test drives service streaming and dispatch, with submission mocked. It is not an HTTP socket slow-reader trial. Its reservation starts as `None`; the final `None` assertion does not prove real API-key settlement. Historical execution results stay tied to their recorded candidates in `deadline-flush-20260908.md`.
+The terminal-flush test drives service streaming and dispatch with submission mocked, and asserts a mocked `_settle_stream_api_key_usage` call on a synthetic reservation rather than a persisted database outcome. Historical blocking-queue execution results stay tied to their recorded candidates in `deadline-flush-20260908.md`.
 
 ## Concrete regression and design plan (historical — superseded)
 

@@ -179,6 +179,7 @@ from app.modules.proxy._service.support import (
     _REQUEST_TRANSPORT_WEBSOCKET,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _api_key_fair_share_threshold_pct_from_settings,
+    _clear_websocket_deferred_reasoning_downstream_texts,
     _clear_websocket_request_error_overrides,
     _copy_websocket_route_metadata_from_session,
     _event_type_from_payload,
@@ -354,6 +355,7 @@ class _HTTPBridgeLiveEventQueue(asyncio.Queue[str | None]):
         self._terminal_budget_exceeded = False
         self._delivery_deadline_exceeded = False
         self._discarded = False
+        self._deferred_bytes = 0
 
     @property
     def queued_bytes(self) -> int:
@@ -388,6 +390,12 @@ class _HTTPBridgeLiveEventQueue(asyncio.Queue[str | None]):
         """Whether terminal payload retention failed at the process budget."""
 
         return self._terminal_budget_exceeded
+
+    @property
+    def delivery_deadline_exceeded(self) -> bool:
+        """Whether local delivery failed after losing a payload."""
+
+        return self._delivery_deadline_exceeded
 
     def _queue_terminal_items(self, items: tuple[str | None, ...]) -> bool:
         if self._terminal_budget_exceeded:
@@ -502,17 +510,86 @@ class _HTTPBridgeLiveEventQueue(asyncio.Queue[str | None]):
             self.revoke()
 
     def enqueue_best_effort_nowait(self, item: str) -> bool:
-        """Try one optional pre-consumer item without claiming delivery."""
-        if self._discarded or self._terminal_pending or self._revoked.is_set():
+        """Try one optional item without revoking the stream or claiming delivery."""
+        if self._discarded or self._terminal_pending or self._revoked.is_set() or self.full():
+            return False
+        item_bytes = _http_bridge_live_event_queue_item_bytes(item)
+        if self._max_bytes is not None and self._queued_bytes + item_bytes > self._max_bytes:
+            return False
+        if not self._byte_budget.reserve(item_bytes):
             return False
         try:
-            super().put_nowait(item)
-        except asyncio.QueueFull:
-            return False
-        except _HTTPBridgeLiveEventQueueByteBudgetExceeded:
-            self.revoke()
-            return False
+            self._append_reserved(item, item_bytes)
+            self._unfinished_tasks += 1
+            self._finished.clear()
+        except BaseException:
+            self._byte_budget.release(item_bytes)
+            raise
         return True
+
+    def reserve_deferred_nowait(self, item: str) -> Literal["reserved", "revoked", "request_cap", "budget_exceeded"]:
+        """Charge one deferred prelude event against request and process budgets."""
+        if self._discarded or self._terminal_pending or self._revoked.is_set():
+            return "revoked"
+        item_bytes = _http_bridge_live_event_queue_item_bytes(item)
+        if self._max_bytes is not None and self._queued_bytes + item_bytes > self._max_bytes:
+            return "request_cap"
+        if not self._byte_budget.reserve(item_bytes):
+            self._mark_live_event_budget_exceeded(item_bytes)
+            return "budget_exceeded"
+        self._deferred_bytes += item_bytes
+        self._queued_bytes += item_bytes
+        return "reserved"
+
+    def transfer_deferred_nowait(self, item: str, *, allow_if_revoked: bool = False) -> bool:
+        """Move one already-reserved deferred item into the live queue."""
+        item_bytes = _http_bridge_live_event_queue_item_bytes(item)
+        released = min(self._deferred_bytes, item_bytes)
+        self._deferred_bytes -= released
+        if self._discarded or (self._revoked.is_set() and not allow_if_revoked):
+            self._queued_bytes = max(0, self._queued_bytes - released)
+            self._byte_budget.release(released)
+            return False
+        if self.full():
+            self._queued_bytes = max(0, self._queued_bytes - released)
+            self._byte_budget.release(released)
+            return False
+        extra = item_bytes - released
+        if extra > 0:
+            if not self._byte_budget.reserve(extra):
+                self._queued_bytes = max(0, self._queued_bytes - released)
+                self._byte_budget.release(released)
+                self._mark_live_event_budget_exceeded(extra)
+                return False
+            self._queued_bytes += extra
+        try:
+            self._append_reserved(item, 0)
+            self._unfinished_tasks += 1
+            self._finished.clear()
+        except BaseException:
+            self._queued_bytes = max(0, self._queued_bytes - item_bytes)
+            self._byte_budget.release(item_bytes)
+            raise
+        return True
+
+    def release_deferred_item(self, item: str) -> None:
+        """Release the byte reservation held for one unqueued deferred item."""
+        item_bytes = _http_bridge_live_event_queue_item_bytes(item)
+        released = min(self._deferred_bytes, item_bytes)
+        if released <= 0:
+            return
+        self._deferred_bytes -= released
+        self._queued_bytes = max(0, self._queued_bytes - released)
+        self._byte_budget.release(released)
+
+    def release_deferred_bytes(self) -> None:
+        """Release all remaining byte reservations held for deferred prelude items."""
+        if self._deferred_bytes <= 0:
+            return
+        released = self._deferred_bytes
+        self._deferred_bytes = 0
+        self._queued_bytes = max(0, self._queued_bytes - released)
+        self._byte_budget.release(released)
 
     def discard(self) -> None:
         """Release unread payload credits after downstream ownership is gone.
@@ -527,6 +604,7 @@ class _HTTPBridgeLiveEventQueue(asyncio.Queue[str | None]):
 
         self.revoke()
         self._discarded = True
+        self.release_deferred_bytes()
         while True:
             try:
                 # ``asyncio.Queue.get_nowait`` dispatches to this queue's
@@ -612,12 +690,16 @@ class _HTTPBridgeLiveEventQueue(asyncio.Queue[str | None]):
         # until a synchronous enqueue transfers it to the queue. Cleanup has no
         # await where repeated cancellation could interrupt reservation release.
         item_bytes = _http_bridge_live_event_queue_item_bytes(item)
+        if self._max_bytes is not None and item_bytes > self._max_bytes:
+            raise asyncio.QueueFull
         if not self._byte_budget.reserve(item_bytes):
             self._mark_live_event_budget_exceeded(item_bytes)
             return
         reserved = True
         try:
-            while self.full() and not self._revoked.is_set():
+            while (
+                self.full() or (self._max_bytes is not None and self._queued_bytes + item_bytes > self._max_bytes)
+            ) and not self._revoked.is_set():
                 putter = asyncio.get_running_loop().create_future()
                 self._put_waiters.append(putter)
                 try:
@@ -2958,6 +3040,7 @@ class _HTTPBridgeRequestSubmitMixin:
             gate_acquired = False
             request_enqueued = False
             warmup_send_started = False
+            local_delivery_failure = False
             try:
                 event_queue = warmup_state.event_queue
                 assert event_queue is not None
@@ -3067,9 +3150,9 @@ class _HTTPBridgeRequestSubmitMixin:
                         if budget_exceeded is not None and budget_exceeded.is_set():
                             # A budget-revoked prewarm queue uses the normal
                             # EOS sentinel to cross the queue boundary. Treat
-                            # it as the same startup failure as any other
-                            # prewarm transport error so interruption cleanup
-                            # removes the warmup state and releases its queue.
+                            # it as a local delivery failure so cleanup fences
+                            # the socket before any sibling reuses it.
+                            local_delivery_failure = True
                             raise ProxyResponseError(
                                 502,
                                 openai_error(
@@ -3082,6 +3165,8 @@ class _HTTPBridgeRequestSubmitMixin:
                     event = parse_sse_event(event_block)
                     event_type = _event_type_from_payload(event, payload)
                     if event_type in {"response.failed", "response.incomplete", "error"}:
+                        async with session.pending_lock:
+                            local_delivery_failure = warmup_state in session.pending_requests
                         raise ProxyResponseError(
                             502,
                             openai_error(
@@ -3097,6 +3182,13 @@ class _HTTPBridgeRequestSubmitMixin:
                 error = _parse_openai_error(exc.payload)
                 code = _normalize_error_code(error.code if error else None, error.type if error else None)
                 _revoke_http_bridge_event_queue(warmup_state)
+                if local_delivery_failure and warmup_send_started:
+                    # The warmup request was sent upstream and lost output locally
+                    # before upstream terminated. Fence the socket so a late
+                    # warmup terminal cannot claim a sibling on this session.
+                    session.closed = True
+                    session.upstream_control.reconnect_requested = True
+                    session.upstream_control.retire_after_drain = True
                 await self._cleanup_http_bridge_submit_interruption(
                     session,
                     request_state=warmup_state,
@@ -3104,6 +3196,13 @@ class _HTTPBridgeRequestSubmitMixin:
                     request_enqueued=request_enqueued,
                     counted_in_queue=False,
                 )
+                if (
+                    local_delivery_failure
+                    and warmup_send_started
+                    and session.upstream_control.retire_after_drain
+                    and not session.upstream_close_attempted
+                ):
+                    await self._retire_http_bridge_after_drain_if_ready(session)
                 if is_local_overload_error_code(code):
                     session.prewarmed = False
                     request_state.prewarm_latency_ms = int(max(0.0, clock.monotonic() - prewarm_started_at) * 1000)
@@ -3458,6 +3557,36 @@ class _HTTPBridgeRequestSubmitMixin:
         if cancellation is not None:
             raise cancellation
 
+    @staticmethod
+    def _release_http_bridge_downstream_queue_locked(request_state: _WebSocketRequestState) -> None:
+        # A completed handler that already claimed the request owns its
+        # queue until terminal event+EOS delivery finishes. Detachment
+        # must not revoke that local claim while bookkeeping is awaiting
+        # durable append/settlement work.
+        completed_scope = request_state.completed_delivery_scope
+        preserve_completed_delivery_queue = False
+        if completed_scope is not None and completed_scope.active and request_state.event_queue is not None:
+            completed_scope.detach_requested = True
+            preserve_completed_delivery_queue = True
+        if not preserve_completed_delivery_queue:
+            orphaned_event_queue = request_state.event_queue
+            request_state.event_queue = None
+            request_state.event_queue_revoked.set()
+            discard = getattr(orphaned_event_queue, "discard", None)
+            if callable(discard):
+                discard()
+
+    async def _release_overflowed_http_bridge_downstream_queue(
+        self: Any,
+        session: "_HTTPBridgeSession",
+        *,
+        request_state: _WebSocketRequestState,
+    ) -> None:
+        """Release downstream queue credits on overflow while retaining upstream ownership."""
+        async with session.pending_lock:
+            request_state.downstream_visible = False
+            self._release_http_bridge_downstream_queue_locked(request_state)
+
     async def _detach_http_bridge_request(
         self: Any,
         session: "_HTTPBridgeSession",
@@ -3465,7 +3594,6 @@ class _HTTPBridgeRequestSubmitMixin:
         request_state: _WebSocketRequestState,
     ) -> bool:
         detached = False
-        orphaned_event_queue: asyncio.Queue[str | None] | None = None
         async with session.pending_lock:
             if request_state in session.pending_requests and not request_state.draining_until_terminal:
                 request_state.draining_until_terminal = True
@@ -3474,22 +3602,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 session.upstream_control.reconnect_requested = True
                 session.upstream_control.retire_after_drain = True
                 detached = True
-            # A completed handler that already claimed the request owns its
-            # queue until terminal event+EOS delivery finishes. Detachment
-            # must not revoke that local claim while bookkeeping is awaiting
-            # durable append/settlement work.
-            completed_scope = request_state.completed_delivery_scope
-            preserve_completed_delivery_queue = False
-            if completed_scope is not None and completed_scope.active and request_state.event_queue is not None:
-                completed_scope.detach_requested = True
-                preserve_completed_delivery_queue = True
-            if not preserve_completed_delivery_queue:
-                orphaned_event_queue = request_state.event_queue
-                request_state.event_queue = None
-                request_state.event_queue_revoked.set()
-                discard = getattr(orphaned_event_queue, "discard", None)
-                if callable(discard):
-                    discard()
+            self._release_http_bridge_downstream_queue_locked(request_state)
         await _release_websocket_response_create_gate(
             request_state, session.response_create_gate, scheduler=scheduler_for(self)
         )
@@ -4832,7 +4945,7 @@ class _HTTPBridgeRequestSubmitMixin:
         request_state.response_id = None
         request_state.response_event_count = 0
         request_state.upstream_model_output_seen = False
-        request_state.deferred_reasoning_downstream_texts = []
+        _clear_websocket_deferred_reasoning_downstream_texts(request_state)
         request_state.awaiting_response_created = True
         if retry_text != request_state.request_text:
             _bind_http_bridge_proxy_injected_anchor(
@@ -5013,7 +5126,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 request_state.response_id = previous_response_id
                 request_state.response_event_count = previous_response_event_count
                 request_state.upstream_model_output_seen = previous_upstream_model_output_seen
-                request_state.deferred_reasoning_downstream_texts = []
+                _clear_websocket_deferred_reasoning_downstream_texts(request_state)
                 request_state.affinity_policy = previous_affinity_policy
                 request_state.affinity_observation = previous_affinity_observation
                 session.affinity = previous_session_affinity

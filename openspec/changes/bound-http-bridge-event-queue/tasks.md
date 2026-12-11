@@ -68,7 +68,7 @@
 - [x] 7.4 Clarify the HTTP-bridge native-egress exception and record residual costs without claiming native flow control
 - [x] 7.5 Record immutable benchmark evidence and run affected local verification
 - [x] 7.6 Verify delayed-terminal delivery at submit, cooldown, and registration waits in both response modes; run a truncation-producing red control
-- [ ] 7.7 Obtain maintainer acceptance of the native fallback and residual performance cost before merge
+- [ ] 7.7 Obtain maintainer acceptance of the residual performance cost before merge (the earlier native-fallback acceptance gate is superseded by tasks 6.3 and 14.4 restoring ordinary native WebSocket selection)
 
 ## 8. Upstream timing integration
 

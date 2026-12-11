@@ -1740,6 +1740,10 @@ def _pop_websocket_deferred_reasoning_downstream_texts(request_state: _WebSocket
 def _clear_websocket_deferred_reasoning_downstream_texts(request_state: _WebSocketRequestState | None) -> None:
     if request_state is not None:
         request_state.deferred_reasoning_downstream_texts = []
+        event_queue = getattr(request_state, "event_queue", None)
+        release_deferred = getattr(event_queue, "release_deferred_bytes", None)
+        if callable(release_deferred):
+            release_deferred()
 
 
 def _mark_response_create_attempt_observed(

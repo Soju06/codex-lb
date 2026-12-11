@@ -102,13 +102,24 @@ async def test_native_websocket_oversized_integers_preserve_peer_exchanges() -> 
 
 @pytest.mark.asyncio
 async def test_bridge_parser_finishes_completed_scope_without_native_helper(bridge_parser_session: Any) -> None:
-    process = AsyncMock()
+    activated = False
+
+    async def activate_scope(*_args: Any, **kwargs: Any) -> None:
+        nonlocal activated
+        completed_scope = kwargs["completed_delivery_scope"]
+        assert completed_scope is not None
+        async with bridge_parser_session.pending_lock:
+            completed_scope.active = True
+        activated = True
+
+    process = AsyncMock(side_effect=activate_scope)
     harness = SimpleNamespace(_process_parsed_http_bridge_upstream_event=process)
     text = '{"type":"response.completed","response":{"id":"resp-completed"}}'
     await bridge._HTTPBridgeUpstreamEventsMixin._process_http_bridge_upstream_text(
         harness, bridge_parser_session, text, scheduler=REAL_SCHEDULER, clock=REAL_CLOCK
     )
     process.assert_awaited_once()
+    assert activated is True
     assert process.await_args is not None
     assert process.await_args.args[0] is bridge_parser_session
     scope = process.await_args.kwargs["completed_delivery_scope"]

@@ -180,3 +180,28 @@ async def test_failed_new_reservation_wakes_already_blocked_producer() -> None:
         producer.cancel()
         await asyncio.gather(producer, return_exceptions=True)
         queue.discard()
+
+
+@pytest.mark.asyncio
+async def test_put_enforces_max_bytes_consistently_with_put_nowait() -> None:
+    budget = _HTTPBridgeLiveEventQueueByteBudget(max_bytes=16)
+    queue = _HTTPBridgeLiveEventQueue(maxsize=0, max_bytes=4, revoked=asyncio.Event(), byte_budget=budget)
+    try:
+        with pytest.raises(asyncio.QueueFull):
+            queue.put_nowait("12345")
+        with pytest.raises(asyncio.QueueFull):
+            await queue.put("12345")
+        assert budget.used_bytes == 0
+
+        queue.put_nowait("aa")
+        blocked_put = asyncio.create_task(queue.put("bbb"))
+        await asyncio.sleep(0)
+        assert not blocked_put.done()
+        assert budget.used_bytes == 5
+
+        assert queue.get_nowait() == "aa"
+        await asyncio.wait_for(blocked_put, timeout=1.0)
+        assert queue.get_nowait() == "bbb"
+        assert budget.used_bytes == 0
+    finally:
+        queue.discard()

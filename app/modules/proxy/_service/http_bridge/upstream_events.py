@@ -468,14 +468,14 @@ async def _enqueue_http_bridge_event(
             _expire_http_bridge_event_delivery(request_state, event_queue, event_block)
             return False
         return _enqueue_http_bridge_terminal_event(request_state, event_queue, event_block)
-    if nonblocking_preconsumer and not getattr(request_state, "event_queue_consumer_started", False):
+    if nonblocking_preconsumer:
         enqueue_best_effort = getattr(event_queue, "enqueue_best_effort_nowait", None)
         if callable(enqueue_best_effort):
             return bool(enqueue_best_effort(event_block))
         try:
             event_queue.put_nowait(event_block)
         except asyncio.QueueFull:
-            logger.info("Dropping best-effort HTTP bridge advisory before downstream consumer attachment")
+            logger.info("Dropping best-effort HTTP bridge advisory")
             return False
         return True
 
@@ -511,10 +511,44 @@ async def _enqueue_http_bridge_deferred_event(
     *,
     scheduler: Scheduler = REAL_SCHEDULER,
     clock: Clock = REAL_CLOCK,
-) -> None:
-    """Deliver one deferred event until capacity returns or ownership ends."""
+) -> bool:
+    """Deliver one deferred event using its pre-reserved queue capacity."""
 
-    await _enqueue_http_bridge_event(request_state, event_queue, event_block, scheduler=scheduler, clock=clock)
+    transfer_deferred = getattr(event_queue, "transfer_deferred_nowait", None)
+    if not callable(transfer_deferred):
+        return await _enqueue_http_bridge_event(
+            request_state, event_queue, event_block, scheduler=scheduler, clock=clock
+        )
+    release_deferred_item = getattr(event_queue, "release_deferred_item", None)
+    event_queue_revoked = getattr(request_state, "event_queue_revoked", None)
+    if event_queue_revoked is not None and event_queue_revoked.is_set():
+        if callable(release_deferred_item):
+            release_deferred_item(event_block)
+        return False
+    deadline = getattr(request_state, "bridge_request_deadline", None)
+    if deadline is not None and deadline <= clock.monotonic():
+        if callable(release_deferred_item):
+            release_deferred_item(event_block)
+        _expire_http_bridge_event_delivery(request_state, event_queue, event_block)
+        return False
+    if transfer_deferred(event_block):
+        return event_queue_revoked is None or not event_queue_revoked.is_set()
+    if not (event_queue_revoked is not None and event_queue_revoked.is_set()) and not getattr(
+        event_queue, "terminal_budget_exceeded", False
+    ):
+        fail_delivery = getattr(event_queue, "fail_delivery_deadline", None)
+        if callable(fail_delivery):
+            fail_delivery(
+                format_sse_event(
+                    response_failed_event(
+                        "upstream_unavailable",
+                        "HTTP bridge request live event buffer is full",
+                        response_id=_websocket_downstream_response_id(request_state),
+                    )
+                )
+            )
+        _revoke_http_bridge_event_queue(request_state)
+    return False
 
 
 async def _persist_http_bridge_operation_event(
@@ -2939,6 +2973,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             created_request_state = None
             suppress_downstream_event = False
             deferred_reasoning_prelude_event = False
+            flushed_overflow_deferred_texts: list[str] = []
             has_other_pending_requests = False
             grouped_previous_response_request_states: list[_WebSocketRequestState] = []
             anonymous_event_prefers_draining = event_type not in {"response.failed", "response.incomplete", "error"}
@@ -3038,7 +3073,38 @@ class _HTTPBridgeUpstreamEventsMixin:
                         # upstream JSON text instead of serializing the dict again.
                         event_block = format_sse_event_from_text(payload, text)
                 if _websocket_should_defer_reasoning_prelude(matched_request_state, event_type, payload):
-                    matched_request_state.deferred_reasoning_downstream_texts.append(event_block)
+                    matched_queue = matched_request_state.event_queue
+                    reserve_deferred = getattr(matched_queue, "reserve_deferred_nowait", None)
+                    if callable(reserve_deferred):
+                        reserve_status = reserve_deferred(event_block)
+                        if reserve_status == "reserved":
+                            matched_request_state.deferred_reasoning_downstream_texts.append(event_block)
+                        elif reserve_status in {"request_cap", "budget_exceeded"}:
+                            flushed_overflow_deferred_texts = _pop_websocket_deferred_reasoning_downstream_texts(
+                                matched_request_state
+                            )
+                            transfer_deferred = getattr(matched_queue, "transfer_deferred_nowait", None)
+                            for deferred_text in flushed_overflow_deferred_texts:
+                                if callable(transfer_deferred):
+                                    transfer_deferred(
+                                        deferred_text,
+                                        allow_if_revoked=(reserve_status == "budget_exceeded"),
+                                    )
+                            if reserve_status == "request_cap":
+                                fail_delivery = getattr(matched_queue, "fail_delivery_deadline", None)
+                                if callable(fail_delivery):
+                                    fail_delivery(
+                                        format_sse_event(
+                                            response_failed_event(
+                                                "upstream_unavailable",
+                                                "HTTP bridge request live event buffer is full",
+                                                response_id=_websocket_downstream_response_id(matched_request_state),
+                                            )
+                                        )
+                                    )
+                            _revoke_http_bridge_event_queue(matched_request_state)
+                    elif matched_queue is not None and not matched_request_state.event_queue_revoked.is_set():
+                        matched_request_state.deferred_reasoning_downstream_texts.append(event_block)
                     matched_request_state.last_upstream_activity_at = now
                     matched_request_state.upstream_model_output_seen = True
                     suppress_downstream_event = True
@@ -4602,6 +4668,15 @@ class _HTTPBridgeUpstreamEventsMixin:
 
         async def _publish_matched_and_terminal_frames() -> None:
             nonlocal matched_terminal_enqueued
+            if matched_request_state is not None and flushed_overflow_deferred_texts:
+                for deferred_text in flushed_overflow_deferred_texts:
+                    await _persist_http_bridge_operation_event(
+                        self,
+                        session,
+                        matched_request_state,
+                        deferred_text,
+                        terminal=False,
+                    )
             if matched_request_state is not None and not suppress_downstream_event:
                 for deferred_text in matched_deferred_texts:
                     await _persist_http_bridge_operation_event(
@@ -4620,6 +4695,10 @@ class _HTTPBridgeUpstreamEventsMixin:
                         scheduler=scheduler,
                         clock=clock,
                     )
+            elif matched_request_state is not None and matched_deferred_texts:
+                release_deferred = getattr(matched_request_state.event_queue, "release_deferred_bytes", None)
+                if callable(release_deferred):
+                    release_deferred()
             if matched_request_state is not None and not suppress_downstream_event:
                 matched_terminal_enqueued = await _persist_http_bridge_operation_event(
                     self,

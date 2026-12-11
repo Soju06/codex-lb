@@ -17217,53 +17217,66 @@ async def test_v1_responses_http_bridge_budget_exhaustion_after_first_event_stay
 
         await app_instance(scope, receive, send_and_release)
 
+    first_task: asyncio.Task[Any] | None = None
     try:
         async with AsyncClient(
             transport=ASGITransport(app=app_with_controlled_upstream), base_url="http://testserver"
         ) as client:
-            first_task = asyncio.create_task(
-                client.post(
-                    "/v1/responses",
-                    json={
-                        "model": "gpt-5.4",
-                        "instructions": "Return exactly OK.",
-                        "input": "exhaust the live event budget after response.created",
-                        "prompt_cache_key": "budget-after-commit",
-                        "stream": True,
-                    },
+            try:
+                first_task = asyncio.create_task(
+                    client.post(
+                        "/v1/responses",
+                        json={
+                            "model": "gpt-5.4",
+                            "instructions": "Return exactly OK.",
+                            "input": "exhaust the live event budget after response.created",
+                            "prompt_cache_key": "budget-after-commit",
+                            "stream": True,
+                        },
+                    )
                 )
-            )
-            await asyncio.wait_for(first_send_paused.wait(), timeout=3.0)
-            # Run a healthy sibling on the same session while the first request
-            # remains blocked at the ASGI send boundary after overflow.
-            sibling_response = await asyncio.wait_for(
-                client.post(
-                    "/v1/responses",
-                    json={
-                        "model": "gpt-5.4",
-                        "instructions": "Return exactly OK.",
-                        "input": "healthy sibling on same session",
-                        "prompt_cache_key": "budget-after-commit",
-                        "stream": True,
-                    },
-                ),
-                timeout=3.0,
-            )
-            assert sibling_response.status_code == 200, sibling_response.text
-            sibling_frames = [
-                parsed
-                for block in sibling_response.text.split("\n\n")
-                if block.strip()
-                if (parsed := proxy_module.parse_sse_data_json(block)) is not None
-                and parsed.get("type") != "codex.keepalive"
-            ]
-            _assert_created_text_delta_completed(sibling_frames)
-            assert connect_count == 1
+                await asyncio.wait_for(first_send_paused.wait(), timeout=3.0)
+                # Run a healthy sibling on the same session while the first request
+                # remains blocked at the ASGI send boundary after overflow.
+                sibling_response = await asyncio.wait_for(
+                    client.post(
+                        "/v1/responses",
+                        json={
+                            "model": "gpt-5.4",
+                            "instructions": "Return exactly OK.",
+                            "input": "healthy sibling on same session",
+                            "prompt_cache_key": "budget-after-commit",
+                            "stream": True,
+                        },
+                    ),
+                    timeout=3.0,
+                )
+                assert sibling_response.status_code == 200, sibling_response.text
+                sibling_frames = [
+                    parsed
+                    for block in sibling_response.text.split("\n\n")
+                    if block.strip()
+                    if (parsed := proxy_module.parse_sse_data_json(block)) is not None
+                    and parsed.get("type") != "codex.keepalive"
+                ]
+                _assert_created_text_delta_completed(sibling_frames)
+                assert connect_count == 1
 
-            release_first_send.set()
-            response = await asyncio.wait_for(first_task, timeout=3.0)
+                release_first_send.set()
+                response = await asyncio.wait_for(first_task, timeout=3.0)
+            except BaseException:
+                release_first_send.set()
+                if first_task is not None and not first_task.done():
+                    first_task.cancel()
+                if first_task is not None:
+                    await asyncio.gather(first_task, return_exceptions=True)
+                raise
     finally:
         release_first_send.set()
+        if first_task is not None and not first_task.done():
+            first_task.cancel()
+        if first_task is not None:
+            await asyncio.gather(first_task, return_exceptions=True)
 
     assert response.status_code == 200, response.text
     assert emitted
@@ -17362,11 +17375,21 @@ async def test_http_bridge_terminal_flush_overflow_preserves_prefix_and_fails(
         for event in (
             {"type": "response.output_item.added", "item": {"id": "rs_flush", "type": "reasoning"}},
             {"type": "response.reasoning_summary_text.delta", "item_id": "rs_flush", "delta": "kept"},
-            {"type": "response.reasoning_summary_text.delta", "item_id": "rs_flush", "delta": "LOST" * 200},
         ):
             await dispatch({**event, "response_id": "resp_flush_deadline"})
-        assert len(request_state.deferred_reasoning_downstream_texts) == 3
+        assert len(request_state.deferred_reasoning_downstream_texts) == 2
         assert queue.empty()
+        assert http_bridge_request_submit_module._HTTP_BRIDGE_LIVE_EVENT_QUEUE_BYTE_BUDGET.used_bytes > baseline_bytes
+        await dispatch(
+            {
+                "type": "response.reasoning_summary_text.delta",
+                "response_id": "resp_flush_deadline",
+                "item_id": "rs_flush",
+                "delta": "LOST" * 200,
+            }
+        )
+        assert request_state.deferred_reasoning_downstream_texts == []
+        assert request_state.event_queue_revoked.is_set()
         request_state.bridge_request_deadline = clock.monotonic() + 60.0
         terminal_task = scheduler.create_task(
             dispatch(

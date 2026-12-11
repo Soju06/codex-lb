@@ -1188,6 +1188,25 @@ async def test_native_history_notes_without_body_session_forward_once_without_af
     assert malformed.status_code == 400
     assert unknown_route.status_code == 405
 
+    surrogate_session_body = b'{"context":{"session_id":"\\ud800"}}'
+    large_int_body = b'{"unused":' + b"9" * 5000 + b',"context":{"current_agent_name":"/root"}}'
+    surrogate_response = await async_client.post(
+        "/backend-api/codex/alpha/notes/v2/thread_hint",
+        content=surrogate_session_body,
+        headers={**auth_headers, "content-type": "application/json"},
+    )
+    large_int_response = await async_client.post(
+        "/backend-api/codex/alpha/notes/v2/thread_hint",
+        content=large_int_body,
+        headers={**auth_headers, "content-type": "application/json"},
+    )
+    assert surrogate_response.status_code == 200
+    assert large_int_response.status_code == 200
+    assert calls[1:] == [
+        ("alpha/notes/v2/thread_hint", surrogate_session_body, None),
+        ("alpha/notes/v2/thread_hint", large_int_body, None),
+    ]
+
 
 @pytest.mark.asyncio
 async def test_codex_alpha_search_forwards_request_and_response(async_client, monkeypatch):

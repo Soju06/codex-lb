@@ -1017,14 +1017,21 @@ def _native_history_notes_session_id(payload: bytes) -> str | None:
     JSON object without a usable identity is therefore forwarded unpinned.
     """
     try:
-        parsed = json.loads(payload)
-    except (JSONDecodeError, UnicodeDecodeError) as exc:
+        # Ignore integer token values when extracting ``context.session_id`` so
+        # oversized numeric fields in unrelated JSON members cannot trigger
+        # Python's int-string conversion limit (ValueError) before forwarding.
+        parsed = json.loads(payload, parse_int=lambda _raw: None)
+    except (JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="native history and notes payload must be valid JSON") from exc
     if not isinstance(parsed, dict):
         raise HTTPException(status_code=400, detail="native history and notes payload must be a JSON object")
     context = parsed.get("context")
     session_id = context.get("session_id") if isinstance(context, dict) else None
     if not isinstance(session_id, str) or not session_id.strip():
+        return None
+    try:
+        session_id.encode("utf-8")
+    except UnicodeEncodeError:
         return None
     return session_id
 

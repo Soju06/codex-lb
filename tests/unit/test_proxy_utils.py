@@ -13992,7 +13992,7 @@ def test_sticky_key_for_codex_control_request_pins_body_session_in_hard_history_
     assert kwargs["spill_bare_session_on_account_cap"] is False
 
 
-@pytest.mark.parametrize("body_session_id", (None, "", "   "))
+@pytest.mark.parametrize("body_session_id", (None, "", "   ", "\ud800"))
 def test_sticky_key_for_codex_control_request_without_body_session_keeps_header_affinity(body_session_id):
     headers = {"session_id": "control-header-session"}
 

@@ -559,13 +559,26 @@ def _affinity_with_payload_continuity(
     return replace(policy, require_unambiguous_account=True)
 
 
+def _is_utf8_encodable(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _sticky_key_for_codex_control_request(
     headers: Mapping[str, str],
     *,
     codex_session_affinity: bool,
     body_session_id: str | None = None,
 ) -> _AffinityPolicy:
-    if codex_session_affinity and isinstance(body_session_id, str) and (session_id := body_session_id.strip()):
+    if (
+        codex_session_affinity
+        and isinstance(body_session_id, str)
+        and (session_id := body_session_id.strip())
+        and _is_utf8_encodable(session_id)
+    ):
         # Native history/notes requests carry no session header; their body
         # ``context.session_id`` is the Codex process session whose history
         # and notes live on exactly one upstream account. Pin them in a

@@ -1768,6 +1768,17 @@
         "test",
         "doc"
       ]
+    },
+    {
+      "login": "anhnt256",
+      "name": "Nguyễn Tuấn Anh",
+      "avatar_url": "https://avatars.githubusercontent.com/u/19179293?v=4",
+      "profile": "https://github.com/anhnt256",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
     }
   ],
   "contributorsPerLine": 7,

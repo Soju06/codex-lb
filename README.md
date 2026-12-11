@@ -376,6 +376,7 @@ Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/e
     </tr>
     <tr>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/husan42"><img src="https://avatars.githubusercontent.com/u/9379637?v=4?s=100" width="100px;" alt="husan42"/><br /><sub><b>husan42</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=husan42" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=husan42" title="Tests">⚠️</a> <a href="https://github.com/Soju06/codex-lb/commits?author=husan42" title="Documentation">📖</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/anhnt256"><img src="https://avatars.githubusercontent.com/u/19179293?v=4?s=100" width="100px;" alt="Nguyễn Tuấn Anh"/><br /><sub><b>Nguyễn Tuấn Anh</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=anhnt256" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=anhnt256" title="Tests">⚠️</a> <a href="https://github.com/Soju06/codex-lb/commits?author=anhnt256" title="Documentation">📖</a></td>
     </tr>
   </tbody>
 </table>

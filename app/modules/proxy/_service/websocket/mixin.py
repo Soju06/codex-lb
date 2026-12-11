@@ -2673,6 +2673,8 @@ class _WebSocketMixin:
                                 response_create_gate,
                                 scheduler=scheduler_for(proxy),
                             )
+                        if downstream_activity.disconnected:
+                            break
                         continue
                     await release_current_account_lease()
                     account_lease = request_state.websocket_stream_lease

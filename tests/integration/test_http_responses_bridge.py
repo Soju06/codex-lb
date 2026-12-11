@@ -14057,9 +14057,15 @@ async def test_v1_responses_session_header_live_draining_foreign_lease_keeps_ret
             assert instance_id == "instance-a"
             return "http://instance-a"
 
+    forward_calls = 0
+    connect_calls = 0
+
     async def fake_forward_http_bridge_request_to_owner(
         *, owner_forward: proxy_module._HTTPBridgeOwnerForward, **_kwargs: Any
     ) -> AsyncGenerator[str, None]:
+        nonlocal forward_calls
+        forward_calls += 1
+        assert owner_forward.owner_instance == "instance-a"
         raise http_bridge_owner_forwarding_module._OwnerForwardRequestError(
             proxy_module.ProxyResponseError(
                 503,
@@ -14082,7 +14088,9 @@ async def test_v1_responses_session_header_live_draining_foreign_lease_keeps_ret
         base_url=None,
         session=None,
     ):
+        nonlocal connect_calls
         del headers, access_token, account_id_header, base_url, session
+        connect_calls += 1
         return _FakeBridgeUpstreamWebSocket("resp_live_drain_lease")
 
     async def fake_ensure_fresh_with_budget(self, account, *, force=False, timeout_seconds):
@@ -14114,6 +14122,8 @@ async def test_v1_responses_session_header_live_draining_foreign_lease_keeps_ret
 
     assert response.status_code == 503, response.text
     assert response.json()["error"]["code"] == "bridge_drain_active"
+    assert forward_calls == 1
+    assert connect_calls == 0
 
 
 @pytest.mark.asyncio
@@ -14156,6 +14166,7 @@ async def test_v1_responses_session_header_trusted_drain_refusal_rebinds_locally
     reserved_ids: list[str] = []
     finalized_ids: list[str] = []
     released_ids: list[str] = []
+    finalize_done = asyncio.Event()
     forward_calls = 0
 
     api_keys_service_cls = proxy_module.ApiKeysService
@@ -14170,8 +14181,10 @@ async def test_v1_responses_session_header_trusted_drain_refusal_rebinds_locally
         return reservation
 
     async def spy_finalize(self, reservation_id, **kwargs):
+        result = await original_finalize(self, reservation_id, **kwargs)
         finalized_ids.append(reservation_id)
-        return await original_finalize(self, reservation_id, **kwargs)
+        finalize_done.set()
+        return result
 
     async def spy_release(self, reservation_id):
         released_ids.append(reservation_id)
@@ -14246,6 +14259,9 @@ async def test_v1_responses_session_header_trusted_drain_refusal_rebinds_locally
     finally:
         service._ring_membership = original_ring
 
+    from app.modules.proxy.durable_bridge_repository import durable_bridge_api_key_scope
+
+    await asyncio.wait_for(finalize_done.wait(), timeout=5.0)
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "completed"
     assert forward_calls == 1
@@ -14256,9 +14272,15 @@ async def test_v1_responses_session_header_trusted_drain_refusal_rebinds_locally
     async with SessionLocal() as db_session:
         reservation_stmt = select(ApiKeyUsageReservation).where(ApiKeyUsageReservation.api_key_id == api_key_id)
         rows = (await db_session.execute(reservation_stmt)).scalars().all()
-        lease_rows = (await db_session.execute(select(HttpBridgeSessionRecord))).scalars().all()
+        lease_stmt = select(HttpBridgeSessionRecord).where(
+            HttpBridgeSessionRecord.session_key_kind == "session_header",
+            HttpBridgeSessionRecord.session_key_value == session_header,
+            HttpBridgeSessionRecord.api_key_scope == durable_bridge_api_key_scope(api_key_id),
+        )
+        lease_rows = (await db_session.execute(lease_stmt)).scalars().all()
     assert [(row.id, row.status) for row in rows] == [(reserved_ids[0], "finalized")]
-    assert all(row.owner_instance_id == "instance-b" for row in lease_rows)
+    assert len(lease_rows) == 1
+    assert lease_rows[0].owner_instance_id == "instance-b"
 
 
 @pytest.mark.asyncio

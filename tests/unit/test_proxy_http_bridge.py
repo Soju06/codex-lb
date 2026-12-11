@@ -22517,7 +22517,9 @@ async def test_stream_via_http_bridge_drain_rebind_claim_race_keeps_retryable_dr
     )
 
     async def fake_owner_stream_responses(**kwargs: object):
-        del kwargs
+        on_rejected = kwargs.get("on_response_rejected")
+        if callable(on_rejected):
+            on_rejected()
         raise ProxyResponseError(
             503,
             proxy_service.openai_error(
@@ -22636,7 +22638,7 @@ def test_drain_rebind_rejects_unproved_turn_state_context(
         ("unmarked", "bridge_drain_active", 0),
         ("marked", None, 1),
         ("fork", "bridge_drain_active", 0),
-        ("abandoned", "bridge_previous_response_not_found", 1),
+        ("abandoned", "bridge_previous_response_not_found", 0),
         ("file", None, 1),
         ("released", None, 1),
         ("leased", "bridge_drain_active", 0),
@@ -22889,13 +22891,15 @@ async def test_drain_rebind_claim_refuses_foreign_lease_acquired_after_routing_l
         "get_settings",
         lambda: _make_app_settings(http_responses_session_bridge_instance_id="instance-a"),
     )
-    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
-    monkeypatch.setattr(
-        proxy_service,
-        "_active_http_bridge_instance_ring",
-        AsyncMock(return_value=("instance-a", ["instance-a", "instance-c"])),
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(http_bridge_mixin_module, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    service._ring_membership = cast(
+        Any,
+        SimpleNamespace(
+            list_active=AsyncMock(return_value=["instance-a", "instance-c"]),
+            resolve_endpoint=AsyncMock(return_value=None),
+        ),
     )
-    service._ring_membership = cast(Any, SimpleNamespace(resolve_endpoint=AsyncMock(return_value=None)))
 
     async def claim_after_foreign_replica(*args: Any, **kwargs: Any) -> DurableBridgeLookup:
         if seed == "foreign_live_after_lookup":
@@ -23028,6 +23032,9 @@ async def test_stream_via_http_bridge_long_turn_state_drain_rejection_preserves_
 
     async def fake_owner_stream_responses(**kwargs: object):
         captured_owner_context.update(kwargs)
+        on_rejected = kwargs.get("on_response_rejected")
+        if callable(on_rejected):
+            on_rejected()
         raise ProxyResponseError(
             503,
             proxy_service.openai_error(
@@ -23035,6 +23042,7 @@ async def test_stream_via_http_bridge_long_turn_state_drain_rejection_preserves_
                 "HTTP bridge owner is draining",
                 error_type="server_error",
             ),
+            local_pre_dispatch_refusal=True,
         )
         yield ""
 
@@ -23075,7 +23083,14 @@ async def test_stream_via_http_bridge_long_turn_state_drain_rejection_preserves_
     lookup = None
     if case != "long":
         lookup = replace(
-            _durable_owner_lookup(process_epoch="boot-a", lease_expires_at=datetime.now(UTC) + timedelta(minutes=5)),
+            _durable_owner_lookup(
+                process_epoch="boot-a",
+                lease_expires_at=(
+                    datetime.now(UTC) - timedelta(minutes=5)
+                    if case == "canonical_alias"
+                    else datetime.now(UTC) + timedelta(minutes=5)
+                ),
+            ),
             account_id=recovery_session.account.id,
             canonical_kind="session_header" if case == "canonical_alias" else "turn_state_header",
             canonical_key="sid-canonical" if case == "canonical_alias" else turn_state,
@@ -23251,6 +23266,179 @@ async def test_stream_via_http_bridge_delta_turn_state_drain_rejection_keeps_ret
     assert error.get("code") == "bridge_drain_active"
     assert get_or_create.await_count == 1
     assert len(prepared_states) == 1
+
+
+@pytest.mark.parametrize("stage", ["before_creation", "after_forked_creation"])
+@pytest.mark.asyncio
+async def test_stream_via_http_bridge_drain_recovery_checks_original_key_tombstone(
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    from app.modules.proxy._service.http_bridge.retry_circuit import (
+        _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL,
+    )
+    from app.modules.proxy.durable_bridge_repository import DurableBridgeRetryCircuitSnapshot
+
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session_header = f"sid-drain-tombstone-{stage}"
+    original_key = proxy_service._HTTPBridgeSessionKey("session_header", session_header, None)
+    forked_key = proxy_service._HTTPBridgeSessionKey("session_header", f"{session_header}-forked", None)
+    payload = proxy_service.ResponsesRequest.model_validate(
+        {"model": "gpt-5.4", "instructions": "hi", "input": "continue"}
+    )
+    started_at = time.monotonic()
+
+    def fake_prepare(
+        prepared_payload: proxy_service.ResponsesRequest,
+        _headers: dict[str, str] | Any,
+        *,
+        api_key: proxy_service.ApiKeyData | None,
+        api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
+        request_id: str,
+        client_ip: str | None = None,
+    ) -> tuple[proxy_service._WebSocketRequestState, str]:
+        del prepared_payload, api_key, api_key_reservation, request_id, client_ip
+        state = proxy_service._WebSocketRequestState(
+            request_id=f"req-drain-tombstone-{stage}",
+            model="gpt-5.4",
+            service_tier=None,
+            reasoning_effort=None,
+            api_key_reservation=None,
+            started_at=started_at,
+            event_queue=asyncio.Queue(),
+            transport="http",
+        )
+        return state, '{"type":"response.create"}'
+
+    owner_forward = proxy_service._HTTPBridgeOwnerForward(
+        owner_instance="instance-b",
+        owner_endpoint="http://instance-b",
+        key=original_key,
+    )
+    forked_session = _make_bridge_session(key=forked_key, key_value=forked_key.affinity_key)
+
+    async def fake_owner_stream_responses(**kwargs: object):
+        on_rejected = kwargs.get("on_response_rejected")
+        if callable(on_rejected):
+            on_rejected()
+        raise ProxyResponseError(
+            503,
+            proxy_service.openai_error(
+                "bridge_drain_active",
+                "HTTP bridge owner is draining",
+                error_type="server_error",
+            ),
+            local_pre_dispatch_refusal=True,
+        )
+        yield ""
+
+    async def fake_stream_http_bridge_session_events(*_args: object, **_kwargs: object):
+        raise AssertionError("abandoned unanchored delta must not dispatch")
+        yield ""
+
+    tombstone = DurableBridgeRetryCircuitSnapshot(
+        session_key_kind="session_header",
+        session_key_hash="hash",
+        api_key_scope="__anonymous__",
+        consecutive_failures=0,
+        cooldown_until_epoch=0.0,
+        last_detail=_HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL,
+        updated_at_epoch=time.time(),
+        admission_generation=0,
+    )
+    tombstone_active = stage == "before_creation"
+    circuit_lookups: list[tuple[str, str]] = []
+
+    async def fake_lookup_retry_circuit(
+        *,
+        session_key_kind: str,
+        session_key_value: str,
+        api_key_id: str | None = None,
+    ) -> DurableBridgeRetryCircuitSnapshot | None:
+        del api_key_id
+        circuit_lookups.append((session_key_kind, session_key_value))
+        if tombstone_active and (session_key_kind, session_key_value) == ("session_header", session_header):
+            return tombstone
+        return None
+
+    async def fake_get_or_create(key: proxy_service._HTTPBridgeSessionKey, **kwargs: Any):
+        del key, kwargs
+        nonlocal tombstone_active
+        if fake_get_or_create_calls == 0:
+            return owner_forward
+        if stage == "before_creation":
+            raise ProxyResponseError(
+                429,
+                proxy_service.openai_error("usage_limit_reached", "no capacity"),
+            )
+        tombstone_active = True
+        return forked_session
+
+    fake_get_or_create_calls = 0
+
+    async def counting_get_or_create(key: proxy_service._HTTPBridgeSessionKey, **kwargs: Any):
+        nonlocal fake_get_or_create_calls
+        try:
+            return await fake_get_or_create(key, **kwargs)
+        finally:
+            fake_get_or_create_calls += 1
+
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: cast(
+            Any,
+            SimpleNamespace(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(
+                        sticky_threads_enabled=False,
+                        openai_cache_affinity_max_age_seconds=1800,
+                        http_responses_session_bridge_prompt_cache_idle_ttl_seconds=3600,
+                        http_responses_session_bridge_gateway_safe_mode=False,
+                    )
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=None))
+    monkeypatch.setattr(service._durable_bridge, "lookup_retry_circuit", fake_lookup_retry_circuit)
+    monkeypatch.setattr(service, "_prepare_http_bridge_request", fake_prepare)
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", counting_get_or_create)
+    monkeypatch.setattr(
+        service,
+        "_http_bridge_owner_client",
+        cast(Any, SimpleNamespace(stream_responses=fake_owner_stream_responses)),
+    )
+    monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_http_bridge_session_events)
+    monkeypatch.setattr(service, "_detach_http_bridge_request", AsyncMock())
+
+    with pytest.raises(ProxyResponseError) as exc_info:
+        async for _ in service._stream_via_http_bridge(
+            payload,
+            headers={"x-codex-session-id": session_header},
+            codex_session_affinity=True,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            idle_ttl_seconds=120.0,
+            codex_idle_ttl_seconds=900.0,
+            max_sessions=8,
+            queue_limit=4,
+            downstream_turn_state=None,
+        ):
+            pass
+
+    assert exc_info.value.status_code == 404
+    assert cast(dict[str, Any], exc_info.value.payload)["error"]["code"] == "bridge_previous_response_not_found"
+    assert ("session_header", session_header) in circuit_lookups
+    if stage == "before_creation":
+        assert fake_get_or_create_calls == 1
+    else:
+        assert fake_get_or_create_calls == 2
+        assert all(key_value == session_header for _, key_value in circuit_lookups)
 
 
 @pytest.mark.parametrize(

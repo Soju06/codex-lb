@@ -137,6 +137,7 @@ from app.modules.proxy._service.http_bridge.quarantine import (
 from app.modules.proxy._service.http_bridge.retry_circuit import (
     _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL,
     _http_bridge_retry_circuit_suppression_message,
+    _HTTPBridgeRetryCircuitKeyProbe,
 )
 from app.modules.proxy._service.http_bridge.service_stubs import (
     _build_rewritten_stream_response_failed_event,
@@ -2617,7 +2618,7 @@ class _HTTPBridgeStreamingMixin:
             break
 
         async def reject_abandoned_delta(
-            session: _HTTPBridgeSession,
+            session: _HTTPBridgeSession | None,
             key: _HTTPBridgeSessionKey,
             candidate: ResponsesRequest,
             has_previous_response_id: bool,
@@ -2634,7 +2635,12 @@ class _HTTPBridgeStreamingMixin:
             # client resends its full history.
             unanchored_delta_poisoned = _http_bridge_session_key_poison_quarantined(self, key)
             if not unanchored_delta_poisoned:
-                await self._load_http_bridge_retry_circuit(session)
+                circuit_target: Any = (
+                    session
+                    if session is not None and session.key == key
+                    else _HTTPBridgeRetryCircuitKeyProbe(key=key, request_model=candidate.model)
+                )
+                await self._load_http_bridge_retry_circuit(circuit_target)
                 unanchored_delta_poisoned = _http_bridge_session_key_poison_quarantined(self, key)
             if not unanchored_delta_poisoned:
                 # A settled abandonment leaves neither a quarantine nor a
@@ -2885,6 +2891,10 @@ class _HTTPBridgeStreamingMixin:
                     model_class=_extract_model_class(effective_payload.model) if effective_payload.model else None,
                     owner_check_applied=True,
                 )
+                if should_attempt_bootstrap_rebind and drain_refusal:
+                    await reject_abandoned_delta(
+                        None, rebind_key, effective_payload, effective_payload.previous_response_id is not None
+                    )
                 while True:
                     try:
                         session = await self._get_or_create_http_bridge_session(

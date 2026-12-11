@@ -204,8 +204,9 @@ class LeaderElection:
         # more, never less. A transient acquisition failure observed before
         # this deadline passes must not demote an already-held lease.
         self._lease_deadline: float | None = None
-        # Gated bodies that were detached after the cancellation grace and may
-        # still be draining shielded singleton work as the (former) leader.
+        # Gated bodies that are draining after cancellation (and remain tracked
+        # once detached past the cancellation grace) and may still be running
+        # shielded singleton work as the (former) leader.
         self._detached_bodies: set[asyncio.Task[Any]] = set()
         # Renewal tasks abandoned after their time-box elapsed. The heartbeat
         # must not await a stalled renewal's (possibly hung) cancellation
@@ -830,22 +831,34 @@ class LeaderElection:
         and usage refresh singleflights) and drain them after a cancellation
         request, so this uses ``asyncio.wait`` (which does not re-cancel on
         timeout) and detaches the task after the grace instead of blocking on
-        the shielded upstream call. A detached task keeps draining in the
-        background bounded by the underlying operation's own timeout; it is
-        tracked so ``release`` will not hand the lease over while it may still
-        run, and its outcome is logged from a done callback so failures are
-        still observed.
+        the shielded upstream call. The body is registered in
+        ``_detached_bodies`` BEFORE awaiting the grace so that if a caller's
+        shorter bounded stop returns while this grace wait is still running,
+        ``release()`` already sees the draining body and does not delete the
+        lease row prematurely. A task still running after the grace stays in
+        ``_detached_bodies`` with ``_on_detached_body_done`` so its outcome is
+        logged and ``release`` keeps waiting/renewing for it.
         """
+        self._detached_bodies.add(task)
+        task.add_done_callback(self._detached_bodies.discard)
         task.cancel()
-        _, pending = await asyncio.wait({task}, timeout=_CANCEL_GRACE_SECONDS)
+        try:
+            _, pending = await asyncio.wait({task}, timeout=_CANCEL_GRACE_SECONDS)
+        except BaseException:
+            if not task.done():
+                task.remove_done_callback(self._detached_bodies.discard)
+                task.add_done_callback(self._on_detached_body_done)
+            raise
         if pending:
-            self._detached_bodies.add(task)
+            task.remove_done_callback(self._detached_bodies.discard)
             task.add_done_callback(self._on_detached_body_done)
             logger.warning(
                 "Leader-gated task still draining shielded work %.1fs after cancellation; detaching",
                 _CANCEL_GRACE_SECONDS,
             )
             return
+        self._detached_bodies.discard(task)
+        task.remove_done_callback(self._detached_bodies.discard)
         if task.cancelled():
             return
         exc = task.exception()

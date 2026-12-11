@@ -60,7 +60,12 @@ cancelled immediately.
   `app/modules/quota_planner/scheduler.py`.
 - Shutdown time: unchanged for idle tasks. The stops run sequentially, so the
   worst case adds up to 2s per task caught mid-tick in slow DB work.
-- **PostgreSQL was not tested.** The logged `NullPool`/aiosqlite path is
-  SQLite-specific. The code change is backend-independent, and so is the
-  lease-keeper fix, but neither the symptom nor the fix has been measured on
-  Postgres.
+- **PostgreSQL follow-up and barrier limitation.** The logged
+  `NullPool`/aiosqlite path is SQLite-specific and the code change is
+  backend-independent. Follow-up runs on PostgreSQL 18.4 with asyncpg 0.31.0
+  (30 interleaved runs each of `main` at `09a140fa` and PR head `a4c2b84b4`
+  using the prompt-SIGTERM harness) showed no reproduction on either build
+  (0/30 pool errors, 0/30 ERROR/Traceback lines, 0/30 leftover
+  `scheduler_leader` rows; exit time median 0.39s / max 0.866s on `main` vs
+  median 1.016s / max 1.818s on the PR). The deterministic barrier test was not
+  run on PostgreSQL.

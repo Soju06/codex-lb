@@ -1740,3 +1740,98 @@ async def test_release_waits_for_the_keeper_to_finish_when_no_drain_time_left(
     await election.release()
 
     assert events == ["renew-start", "renew-session-closed", "release-continues"]
+
+
+@pytest.mark.asyncio
+async def test_release_waits_for_draining_leader_body_before_cancel_grace_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Regression (PR #2506 review): when a scheduler task is cancelled via
+    # stop_task_after_grace, the bounded scheduler stop returns after
+    # DATABASE_TASK_STOP_GRACE_SECONDS (2s) while run_if_leader's
+    # _cancel_within_grace is still awaiting the body for _CANCEL_GRACE_SECONDS
+    # (5s). If release() starts in that gap (e.g. remaining schedulers are
+    # idle), _detached_bodies must already include the draining body so
+    # release() waits and renews instead of deleting the lease row while the
+    # leader body is still running.
+    session = _FakeSession("postgresql", [1] + [1] * 12)
+    _install(monkeypatch, session, ttl=5)
+    monkeypatch.setattr(shutdown_module, "remaining_drain_timeout_seconds", lambda: 0.0)
+    monkeypatch.setattr(task_shutdown, "DATABASE_TASK_STOP_GRACE_SECONDS", 0.05)
+    monkeypatch.setattr(leader_election_module, "_CANCEL_GRACE_SECONDS", 2.0)
+    monkeypatch.setattr(leader_election_module, "_RELEASE_DRAIN_GRACE_SECONDS", 2.0)
+
+    in_shield = asyncio.Event()
+    release_body = asyncio.Event()
+    body_done = asyncio.Event()
+
+    async def _body() -> str:
+        inner = asyncio.create_task(release_body.wait())
+        in_shield.set()
+        try:
+            await asyncio.shield(inner)
+        except asyncio.CancelledError:
+            await inner
+            body_done.set()
+            raise
+        return "ran"
+
+    election = leader_election_module.LeaderElection(leader_id="node-a")
+    scheduler_task: asyncio.Task[Any] = asyncio.create_task(election.run_if_leader(_body))
+    await in_shield.wait()
+
+    await task_shutdown.stop_task_after_grace(scheduler_task)
+
+    assert not scheduler_task.done()
+    assert not body_done.is_set()
+    assert len(election._detached_bodies) == 1
+
+    release_task: asyncio.Task[bool] = asyncio.ensure_future(election.release())
+    await asyncio.sleep(0.15)
+    assert not release_task.done()
+    assert not any(isinstance(statement, Delete) for statement in session.statements)
+
+    release_body.set()
+    assert await release_task is True
+    assert body_done.is_set()
+    assert any(isinstance(statement, Delete) for statement in session.statements)
+    assert election._detached_bodies == set()
+    with pytest.raises(asyncio.CancelledError):
+        await scheduler_task
+
+
+@pytest.mark.asyncio
+async def test_cancel_within_grace_finishing_in_grace_clears_tracking_without_detach_log(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    session = _FakeSession("postgresql", [1])
+    _install(monkeypatch, session, ttl=5)
+    monkeypatch.setattr(leader_election_module, "_CANCEL_GRACE_SECONDS", 1.0)
+    caplog.set_level(logging.INFO, logger=leader_election_module.__name__)
+
+    in_shield = asyncio.Event()
+    release_body = asyncio.Event()
+
+    async def _body() -> str:
+        inner = asyncio.create_task(release_body.wait())
+        in_shield.set()
+        try:
+            await asyncio.shield(inner)
+        except asyncio.CancelledError:
+            await inner
+            raise
+        return "ran"
+
+    election = leader_election_module.LeaderElection(leader_id="node-a")
+    run_task: asyncio.Task[Any] = asyncio.create_task(election.run_if_leader(_body))
+    await in_shield.wait()
+
+    run_task.cancel()
+    await asyncio.sleep(0.05)
+    release_body.set()
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
+
+    assert election._detached_bodies == set()
+    assert not any("Detached leader-gated task" in r.getMessage() for r in caplog.records)
+    assert not any("still draining shielded work" in r.getMessage() for r in caplog.records)

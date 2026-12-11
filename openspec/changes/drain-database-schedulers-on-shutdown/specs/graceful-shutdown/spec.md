@@ -49,29 +49,31 @@ event) MUST NOT be warned about or cancelled.
 
 ### Requirement: Scheduler loop stops stay within the drain deadline
 
-For the periodic scheduler loops, the grace MUST be capped by the time remaining
-in the shared drain deadline and MUST NOT use the post-drain cleanup reserve,
-which belongs to the steps that follow the stops (leader-lease release,
-metrics-server wait, database disposal).
+For the periodic scheduler loops, the pre-cancellation grace MUST be capped by
+the time remaining in the shared drain deadline without using the 25-second
+post-drain cleanup reserve. After cancelling, each stop MUST wait up to the
+plain 2-second grace (using the cleanup reserve if the drain deadline is
+exhausted) before tracking a task that defers cancellation.
 
 #### Scenario: Sequential stops stay within the shutdown budget
 
 - **GIVEN** a committed shutdown with only a fraction of a second left in the shared drain deadline
-- **WHEN** seven wedged background tasks are stopped one after another
-- **THEN** all of them are stopped within that remaining budget, not 2 seconds (or more) each
-- **AND** a task that defers cancellation is still tracked so the shutdown is not recorded clean
+- **WHEN** seven wedged background scheduler tasks are stopped one after another
+- **THEN** tasks that honour cancellation promptly complete within that remaining drain budget, without waiting 2 seconds of pre-cancellation grace each
+- **AND** any task that defers cancellation is waited on for at most the plain 2-second post-cancellation grace (using the post-drain cleanup reserve if needed) before being logged and tracked so the shutdown is not recorded clean
 
-### Requirement: Cancelled background tasks are awaited and tracked
+### Requirement: Cancelled scheduler tasks are awaited and tracked
 
-After cancelling, the stop MUST wait up to the plain grace for the cancellation
-to take effect, so that a promptly cancelled task has finished before the next
-stop in the shutdown order begins. A task still running after that MUST be
+For periodic scheduler tasks (excluding the leader-lease keeper), after
+cancelling, the stop MUST wait up to the plain grace for the cancellation to
+take effect, so that a promptly cancelled task has finished before the next stop
+in the shutdown order begins. A scheduler task still running after that MUST be
 logged and tracked, and while any such task is still running the shutdown MUST
 NOT be recorded as clean.
 
-#### Scenario: A task deferring cancellation does not block shutdown
+#### Scenario: A scheduler task deferring cancellation does not block shutdown
 
-- **GIVEN** a cancelled task that is still running 2 seconds after cancellation
+- **GIVEN** a cancelled scheduler task that is still running 2 seconds after cancellation
 - **WHEN** the bounded wait expires
 - **THEN** shutdown proceeds without awaiting it further
 - **AND** a WARNING names the task

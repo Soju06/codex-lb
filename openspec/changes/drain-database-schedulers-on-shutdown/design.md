@@ -60,15 +60,24 @@ still unwinding. So:
   could take its grace plus the bounded post-cancel wait (2s + 2s), so seven
   sequential stops could reach about 28s. That exceeds the server's 25s
   post-drain cleanup reserve, after which it force-exits before the lease
-  release and DB disposal (found in review). Each wait is therefore capped by
-  the time left in the shared *drain* deadline
-  (`shutdown_state.remaining_drain_timeout_seconds()`), never touching the 25s
-  post-drain cleanup reserve. That reserve is exactly the lease-release
-  deadline (10s) plus the metrics-server wait (5s) plus `close_db()`'s bounded
-  teardown drain (2 x 5s). A first revision subtracted a 15s reserve from the
-  post-drain budget, which left `close_db()` unbudgeted (also found in review).
-  With no drain time left, a task is cancelled without grace, and one that
-  still defers cancellation is tracked, so the clean record is withheld.
-- [PostgreSQL untested] → The code path is backend-independent, but neither the
-  symptom nor the fix was measured on Postgres. This is called out in the
-  proposal and the PR.
+  release and DB disposal (found in review). Each pre-cancellation grace wait
+  is therefore capped by the time left in the shared *drain* deadline
+  (`shutdown_state.remaining_drain_timeout_seconds()`), leaving the 25s
+  post-drain cleanup reserve for lease release (10s), metrics-server wait (5s),
+  and `close_db()`'s bounded teardown drain (2 x 5s) when tasks honour
+  cancellation promptly. (A first revision subtracted a 15s reserve from the
+  post-drain budget, which left `close_db()` unbudgeted.) However, once
+  cancelled, each scheduler stop still waits up to the plain 2s grace
+  (`DATABASE_TASK_STOP_GRACE_SECONDS`) so a promptly cancelled task finishes
+  before the next stop begins. Trade-off: with no drain time left, a task
+  is cancelled without grace, and one that exits promptly finishes within the
+  remaining budget, but sequential tasks that *defer* cancellation can still
+  spend up to 2s each after cancellation and consume the 25s post-drain cleanup
+  reserve before being tracked so the clean record is withheld.
+- [PostgreSQL testing] → The code path is backend-independent. Follow-up runs
+  on PostgreSQL 18.4 with asyncpg 0.31.0 (30 interleaved runs each of `main` at
+  `09a140fa` and PR head `a4c2b84b4` using the prompt-SIGTERM harness) showed no
+  reproduction on either build (0/30 pool-error markers, 0/30 ERROR/Traceback
+  lines, 0/30 leftover `scheduler_leader` rows; exit time median 0.39s / max
+  0.866s on `main` vs median 1.016s / max 1.818s on the PR). Limitation: the
+  deterministic barrier test was not run against PostgreSQL.

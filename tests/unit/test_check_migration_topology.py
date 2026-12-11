@@ -362,7 +362,10 @@ def test_branch_revision_on_the_base_head_is_accepted(checker: ModuleType, tmp_p
     assert report.errors == []
 
 
-def test_merge_revision_is_exempt_from_the_branch_fork_check(checker: ModuleType, tmp_path: Path) -> None:
+@pytest.mark.parametrize("both_heads_on_base", [False, True])
+def test_merge_revision_is_exempt_from_the_branch_fork_check(
+    checker: ModuleType, tmp_path: Path, both_heads_on_base: bool
+) -> None:
     """Merging the two heads is the sanctioned repair; it must not be flagged."""
     versions = tmp_path / "versions"
     head = _linear_fixture(checker, versions)
@@ -377,8 +380,9 @@ def test_merge_revision_is_exempt_from_the_branch_fork_check(checker: ModuleType
         _base_revision(checker, "20260901_000000_fixture_base", None),
         _base_revision(checker, head, "20260901_000000_fixture_base"),
         _base_revision(checker, "20260912_000000_landed_on_main", head),
-        _base_revision(checker, "20260912_010000_other_head", head),
     ]
+    if both_heads_on_base:
+        base_revisions.append(_base_revision(checker, "20260912_010000_other_head", head))
 
     revisions = checker.load_graph(versions)
     assert checker.check_branch_fork(revisions, base_revisions, "origin/main").errors == []

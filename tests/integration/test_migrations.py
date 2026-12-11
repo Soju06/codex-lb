@@ -115,8 +115,8 @@ def test_staged_limit_warmup_reset_threshold_is_nullable_unbackfilled_and_revers
     # revision that follows it makes the same column non-null with the 0.0
     # default, so this test pins the stage on the revision itself rather than
     # on the head, which the activation migration owns.
-    previous_revision = "20260913_000000_add_oidc_provider_flow"
-    staged_revision = "20260909_130000_stage_limit_warmup_zero_compat"
+    previous_revision = "20261211_000000_merge_cache_write_and_model_source_heads"
+    staged_revision = "20261212_000000_stage_limit_warmup_zero_compat"
     command.upgrade(config, previous_revision)
     engine = sa.create_engine(f"sqlite:///{db_path}")
     try:
@@ -1016,7 +1016,7 @@ async def test_limit_warmup_threshold_migration_adds_active_column_without_mutat
 
         from app.db.migrate import _build_alembic_config
 
-        compatibility_revision = "20260909_130000_stage_limit_warmup_zero_compat"
+        compatibility_revision = "20261212_000000_stage_limit_warmup_zero_compat"
         await to_thread.run_sync(lambda: command.downgrade(_build_alembic_config(db_url), compatibility_revision))
 
         async with session_factory() as session:
@@ -1164,7 +1164,7 @@ async def test_limit_warmup_threshold_downgrade_restores_compatibility_shape(
 ):
     db_url = f"sqlite+aiosqlite:///{tmp_path / f'limit-warmup-downgrade-{active_threshold}.sqlite'}"
     parent_revision = "20260830_000000_add_quota_warmup_claim_expiry"
-    compatibility_revision = "20260909_130000_stage_limit_warmup_zero_compat"
+    compatibility_revision = "20261212_000000_stage_limit_warmup_zero_compat"
 
     await to_thread.run_sync(lambda: run_upgrade(db_url, parent_revision, bootstrap_legacy=True))
 

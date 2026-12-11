@@ -1,8 +1,8 @@
 """activate the reset warm-up threshold with an opt-in zero default
 
-Revision ID: 20260906_000000_restore_limit_warmup_threshold_default
-Revises: 20260909_130000_stage_limit_warmup_zero_compat
-Create Date: 2026-09-06
+Revision ID: 20261212_010000_restore_limit_warmup_threshold_default
+Revises: 20261212_000000_stage_limit_warmup_zero_compat
+Create Date: 2026-12-12
 """
 
 from __future__ import annotations
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.engine import Connection
 
-revision = "20260906_000000_restore_limit_warmup_threshold_default"
-down_revision = "20260909_130000_stage_limit_warmup_zero_compat"
+revision = "20261212_010000_restore_limit_warmup_threshold_default"
+down_revision = "20261212_000000_stage_limit_warmup_zero_compat"
 branch_labels = None
 depends_on = None
 

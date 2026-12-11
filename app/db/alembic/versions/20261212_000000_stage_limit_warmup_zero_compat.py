@@ -1,8 +1,8 @@
 """stage the reset warm-up threshold for a mixed-version rollout
 
-Revision ID: 20260909_130000_stage_limit_warmup_zero_compat
-Revises: 20260918_000000_merge_scim_and_overflow_heads
-Create Date: 2026-09-09
+Revision ID: 20261212_000000_stage_limit_warmup_zero_compat
+Revises: 20261211_000000_merge_cache_write_and_model_source_heads
+Create Date: 2026-12-12
 """
 
 from __future__ import annotations
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.engine import Connection
 
-revision = "20260909_130000_stage_limit_warmup_zero_compat"
-down_revision = "20260918_000000_merge_scim_and_overflow_heads"
+revision = "20261212_000000_stage_limit_warmup_zero_compat"
+down_revision = "20261211_000000_merge_cache_write_and_model_source_heads"
 branch_labels = None
 depends_on = None
 

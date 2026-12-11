@@ -3,13 +3,12 @@
 ### Requirement: Limit warm-up persistence
 
 The database SHALL retain the legacy `limit_warmup_exhausted_threshold_percent`
-column and SHALL include the active
-`limit_warmup_reset_threshold_percent` Float column. The activation migration
-MUST depend on the compatibility migration, initialize every existing active
-value to `0.0`, and make the active column non-null with a `0.0` server default.
-The legacy column and its stored values MUST remain untouched. The current ORM
-MUST read and write only the active column for the public setting; the legacy
-column may remain internally mapped solely to prevent schema drift.
+column untouched and include the active `limit_warmup_reset_threshold_percent`
+Float column. The activation migration MUST depend on the compatibility
+migration, initialize existing active values to `0.0`, and make the active
+column non-null with server default `0.0`. The ORM MUST read and write only the
+active column for the public setting, keeping the legacy column mapped only
+against schema drift.
 
 #### Scenario: Existing rows receive the active default
 

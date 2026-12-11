@@ -2,31 +2,12 @@
 
 ### Requirement: Reset-confirmed limit warm-up
 
-The system SHALL support an optional limit warm-up mechanism that is disabled
-by default. When enabled globally and for an account, background usage refresh
-MAY send one minimal upstream Responses request after it confirms that a
-selected quota window has moved into a newly available reset window. The
-pre-reset usage gate SHALL be configurable through
-`limit_warmup_exhausted_threshold_percent`, SHALL use an inclusive comparison
-(`before.used_percent >= threshold`), and SHALL default to `0.0` percent. A
-zero threshold SHALL qualify every confirmed reset; a positive threshold SHALL
-require the observed pre-reset sample to meet that floor. Existing post-reset
-availability, opt-in, active-account, sender, and durable deduplication gates
-remain required.
-
-Background usage refresh MUST complete any applicable blocked-status
-reconciliation before warm-up evaluation. Candidate evaluation and the
-sender's fresh preflight check MUST both require the account to be `active`;
-paused, deactivated, `reauth_required`, `rate_limited`, and `quota_exceeded`
-accounts MUST NOT receive warm-up traffic. When a reset-confirmed recovery
-uses persisted transition evidence, warm-up SHALL reuse that same before/after
-pair so the new account/window/reset tuple enters the ordinary durable
-deduplication path.
-
-The configured `limit_warmup_cooldown_seconds` SHALL gate only staggered idle
-warm-up candidates. It MUST NOT suppress a reset-confirmed candidate for a
-distinct account/window/reset tuple, which remains protected by the durable
-atomic attempt claim for that tuple.
+When limit warm-up is enabled globally and for an `active` account (after
+blocked-status reconciliation), background usage refresh MAY send one minimal
+Responses request on a confirmed quota reset. Eligibility SHALL check
+`before.used_percent >= limit_warmup_exhausted_threshold_percent` (default
+`0.0`) alongside availability, persisted recovery evidence, and durable
+deduplication gates, and MUST NOT be suppressed by `limit_warmup_cooldown_seconds`.
 
 #### Scenario: Zero threshold warms a non-exhausted confirmed reset
 

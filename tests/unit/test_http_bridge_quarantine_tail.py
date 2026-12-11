@@ -88,7 +88,7 @@ async def test_healthy_completion_clears_observed_weaker_tail_but_preserves_new_
     if durable_miss:
         service._durable_bridge = Mock(lookup_retry_circuit=durable_lookup)
         monkeypatch.setattr(service, "_http_bridge_retry_circuit_persisted_keys", persisted_keys)
-        monkeypatch.setattr(service, "_http_bridge_quarantine_poison_overflow_until", 2200.0, raising=False)
+        quarantine._http_bridge_quarantine_poison_overflow_registry(service)[session.key] = 2200.0
         assert quarantine._http_bridge_session_key_poison_quarantined(service, session.key)
     else:
         service._load_http_bridge_retry_circuit = AsyncMock()
@@ -113,7 +113,7 @@ async def test_healthy_completion_clears_observed_weaker_tail_but_preserves_new_
     if native_interpreted:
         monkeypatch.setattr(
             upstream_events,
-            "parse_sse_data_json_text",
+            "parse_websocket_json_text",
             Mock(side_effect=AssertionError("native event must use its interpreted payload")),
         )
     await service._process_http_bridge_upstream_text(session, text, message=message)
@@ -122,12 +122,17 @@ async def test_healthy_completion_clears_observed_weaker_tail_but_preserves_new_
     assert owner.event_queue.get_nowait() == f"data: {text}\n\n"
     assert owner.event_queue.get_nowait() is None
     service._register_http_bridge_previous_response_id.assert_awaited_once()
+    after = quarantine._http_bridge_quarantine_registry(service).get(session.key)
     if durable_miss:
         durable_lookup.assert_awaited_once()
         assert session.key not in persisted_keys
-        expected_overflow = max(2200.0, clock.monotonic() + 600.0) if race == "poison" else 2200.0
-        assert quarantine._http_bridge_quarantine_poison_overflow_until(service, clock.monotonic()) == expected_overflow
-    after = quarantine._http_bridge_quarantine_registry(service).get(session.key)
+        overflow = quarantine._http_bridge_quarantine_poison_overflow_registry(service)
+        if race == "poison":
+            assert session.key not in overflow
+            assert after is not None
+            assert after.poison_quarantined_until == max(2200.0, clock.monotonic() + 600.0)
+        else:
+            assert overflow.get(session.key) == 2200.0
     if race is None:
         assert after is None
         assert not session.quarantined

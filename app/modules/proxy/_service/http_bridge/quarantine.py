@@ -34,7 +34,7 @@ logger = logging.getLogger("app.modules.proxy.service")
 _HTTP_BRIDGE_QUARANTINE_TTL_SECONDS = 600.0
 _HTTP_BRIDGE_QUARANTINE_EVENTLESS_TIMEOUT_THRESHOLD = 2
 _HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES = 1024
-_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_UNTIL_ATTR = "_http_bridge_quarantine_poison_overflow_until"
+_HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_KEYS_ATTR = "_http_bridge_quarantine_poison_overflow_keys"
 
 _HTTP_BRIDGE_QUARANTINE_WEDGED_REATTACH_REASON = "reattach_missing_response_created"
 _HTTP_BRIDGE_QUARANTINE_REPEATED_EVENTLESS_REASON = "repeated_eventless_timeout"
@@ -174,44 +174,82 @@ def _http_bridge_quarantine_eviction_order(
     )
 
 
-def _http_bridge_quarantine_poison_overflow_until(service: Any, now: float) -> float:
-    """Return the bounded fail-closed window for rejected poison arms."""
-    deadline = float(getattr(service, _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_UNTIL_ATTR, 0.0) or 0.0)
-    if deadline <= now:
-        if deadline:
-            setattr(service, _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_UNTIL_ATTR, 0.0)
-        return 0.0
-    return deadline
+def _http_bridge_quarantine_poison_overflow_registry(
+    service: Any,
+) -> dict[_HTTPBridgeSessionKey, float]:
+    overflow = getattr(service, _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_KEYS_ATTR, None)
+    if not isinstance(overflow, dict):
+        overflow = {}
+        setattr(service, _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_KEYS_ATTR, overflow)
+    return overflow
+
+
+def _prune_http_bridge_quarantine_poison_overflow(
+    overflow: dict[_HTTPBridgeSessionKey, float],
+    now: float,
+) -> None:
+    for key, deadline in list(overflow.items()):
+        if deadline <= now:
+            overflow.pop(key, None)
+    excess = len(overflow) - _HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES
+    if excess > 0:
+        for stale_key in sorted(
+            overflow,
+            key=lambda candidate: (
+                overflow[candidate],
+                candidate.affinity_kind,
+                candidate.affinity_key,
+                candidate.api_key_id or "",
+                candidate.strength or "",
+            ),
+        )[:excess]:
+            overflow.pop(stale_key, None)
+
+
+def _http_bridge_quarantine_poison_overflow_until(
+    service: Any,
+    key: _HTTPBridgeSessionKey,
+    now: float,
+) -> float:
+    """Return the bounded fail-closed window for one rejected poison key."""
+    overflow = _http_bridge_quarantine_poison_overflow_registry(service)
+    _prune_http_bridge_quarantine_poison_overflow(overflow, now)
+    return overflow.get(key, 0.0)
 
 
 def _remember_http_bridge_quarantine_poison_overflow(
     service: Any,
-    registry: dict[_HTTPBridgeSessionKey, _HTTPBridgeQuarantineEntry],
+    key: _HTTPBridgeSessionKey,
     now: float,
     minimum_seconds: float | None,
 ) -> None:
-    """Keep rejected poison keys fail-closed without growing the registry.
+    """Keep a rejected poison key fail-closed without growing the registry.
 
     A registry full of active poison fences has no safe eviction candidate. A
-    rejected key is therefore covered by one bounded service-level deadline;
-    callers treat unknown keys as poison evidence until that window expires.
-    The deadline includes the required window of the rejected arm and every
-    active poison fence currently retained by the registry.
+    rejected poison arm therefore records only its own affected key in a
+    bounded overflow map; unrelated keys stay unquarantined and later poison
+    arms on retained entries cannot extend another key's deadline.
     """
+    overflow = _http_bridge_quarantine_poison_overflow_registry(service)
+    _prune_http_bridge_quarantine_poison_overflow(overflow, now)
     ttl_seconds = _HTTP_BRIDGE_QUARANTINE_TTL_SECONDS
     if minimum_seconds is not None:
         ttl_seconds = max(ttl_seconds, minimum_seconds)
     deadline = now + ttl_seconds
-    for entry in registry.values():
-        if entry.reason != _HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON:
-            continue
-        if entry.poison_quarantined_until > now:
-            deadline = max(deadline, entry.poison_quarantined_until)
-    deadline = max(
-        deadline,
-        float(getattr(service, _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_UNTIL_ATTR, 0.0) or 0.0),
-    )
-    setattr(service, _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_UNTIL_ATTR, deadline)
+    if key not in overflow and len(overflow) >= _HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES:
+        excess = len(overflow) + 1 - _HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES
+        for stale_key in sorted(
+            overflow,
+            key=lambda candidate: (
+                overflow[candidate],
+                candidate.affinity_kind,
+                candidate.affinity_key,
+                candidate.api_key_id or "",
+                candidate.strength or "",
+            ),
+        )[:excess]:
+            overflow.pop(stale_key, None)
+    overflow[key] = max(overflow.get(key, 0.0), deadline)
 
 
 def _admit_http_bridge_quarantine_key(
@@ -398,11 +436,11 @@ def _http_bridge_session_key_poison_quarantined(service: Any, key: _HTTPBridgeSe
         and entry.poison_quarantined_until > now
     ):
         return True
-    # When every registry slot is an active poison fence, a new poison arm is
-    # rejected to preserve the hard cap. A later weaker arm can admit that key
-    # after a slot opens, but it must not hide the still-live overflow proof.
-    # Fall back whenever the retained entry does not itself prove active poison.
-    return _http_bridge_quarantine_poison_overflow_until(service, now) > now
+    # When every registry slot holds an active poison fence, a rejected poison
+    # arm records only its own key in the bounded overflow map. A later weaker
+    # entry for that same key cannot mask its rejected-key poison evidence, while
+    # unrelated keys with no poison evidence remain unaffected.
+    return _http_bridge_quarantine_poison_overflow_until(service, key, now) > now
 
 
 def _http_bridge_quarantine_generation(service: Any, key: _HTTPBridgeSessionKey) -> int | None:
@@ -512,7 +550,7 @@ def _quarantine_http_bridge_session(
     _prune_http_bridge_quarantine_registry(registry, now)
     if not _admit_http_bridge_quarantine_key(registry, session.key, now):
         if reason == _HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON:
-            _remember_http_bridge_quarantine_poison_overflow(service, registry, now, minimum_seconds)
+            _remember_http_bridge_quarantine_poison_overflow(service, session.key, now, minimum_seconds)
         return False
     entry = registry.setdefault(session.key, _HTTPBridgeQuarantineEntry())
     already_quarantined = entry.quarantined_until > now
@@ -567,14 +605,13 @@ def _quarantine_http_bridge_session(
             entry.poison_generation = entry.generation
             entry.poison_raw_generation = entry.generation
             entry.poison_eventless_timeout_count = entry.consecutive_eventless_timeouts
-            entry.poison_quarantined_until = max(entry.poison_quarantined_until, now + ttl_seconds)
-            overflow_until = _http_bridge_quarantine_poison_overflow_until(service, now)
-            if overflow_until > now:
-                setattr(
-                    service,
-                    _HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_UNTIL_ATTR,
-                    max(overflow_until, entry.poison_quarantined_until),
-                )
+            overflow_deadline = _http_bridge_quarantine_poison_overflow_registry(service).pop(session.key, 0.0)
+            entry.poison_quarantined_until = max(
+                entry.poison_quarantined_until,
+                now + ttl_seconds,
+                overflow_deadline,
+            )
+            entry.quarantined_until = max(entry.quarantined_until, entry.poison_quarantined_until)
     else:
         # The weaker fence stands on its own evidence; record it, with its
         # own expiry, so a later revocation of the poison arm can downgrade

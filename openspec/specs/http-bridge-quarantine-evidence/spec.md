@@ -35,15 +35,15 @@ Completion and recovery MUST capture quarantine provenance, raw generation and f
 - **AND** failed settlement, unreadable durable state, an abandonment tombstone, or newer poison evidence MUST keep the relevant fence in force; independent weaker quarantine and later first-strike evidence MUST remain protected
 
 ### Requirement: Poison admission remains bounded and conservative
-The registry MUST admit at most 1024 entries. It MUST evict non-poison entries deterministically by age, generation and key before refusing admission; active poison provenance MUST NOT be evicted before its own deadline. If all slots hold active poison evidence, a rejected poison arm MUST establish a service-level fail-closed deadline covering its required lifetime and retained active poison deadlines. Unknown keys and subsequently admitted weaker entries MUST remain poison-classified during that window. Rejection MUST be logged without exposing raw keys and MUST NOT prevent existing request retirement or failure handling. Quarantine MUST NOT write account health.
+The registry MUST admit at most 1024 entries, evicting non-poison entries deterministically before refusing admission and retaining active poison until its deadline. At saturation, a rejected poison arm MUST record only its own affected key in a bounded key-scoped overflow map without classifying unrelated keys or letting later arms extend another key's deadline. Rejection MUST be logged without exposing raw keys and MUST NOT write account health or block failure handling.
 
 #### Scenario: Poison fills the registry
 - **GIVEN** every registry slot contains active poison evidence
 - **WHEN** another poison key is rejected
 - **THEN** the registry does not grow or evict active poison
-- **AND** the bounded overflow deadline prevents anchorless deltas from dispatching as new conversations
+- **AND** the key-scoped overflow entry prevents anchorless deltas on that rejected key from dispatching as new conversations, while unrelated keys remain unaffected
 
 #### Scenario: A weaker entry is admitted during overflow
-- **GIVEN** poison overflow is active and a registry slot becomes available
-- **WHEN** an eventless first strike is admitted
-- **THEN** its weaker entry cannot hide the active overflow poison classification
+- **GIVEN** a rejected poison key is recorded in the bounded overflow map and a registry slot becomes available
+- **WHEN** an eventless first strike is admitted for that rejected key
+- **THEN** its weaker entry cannot hide its active overflow poison classification

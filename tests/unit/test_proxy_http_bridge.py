@@ -36843,17 +36843,17 @@ async def test_http_bridge_retry_circuit_poison_overflow_fails_closed_for_unstor
         for session in sessions
     )
     unrelated_key = _make_bridge_session(key_value="quarantine-poison-unrelated")
-    assert http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, unrelated_key.key)
+    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, unrelated_key.key)
     assert all(session.quarantined for session in sessions[:max_entries])
     assert all(not session.quarantined for session in sessions[max_entries:])
     assert {key: entry.generation for key, entry in registry.items()} == retained_generations
-    assert (
-        getattr(service, http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_UNTIL_ATTR)
-        > time.monotonic()
-    )
+    overflow = getattr(service, http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_KEYS_ATTR)
+    assert len(overflow) == 8
+    assert all(overflow[session.key] > time.monotonic() for session in sessions[max_entries:])
+    assert unrelated_key.key not in overflow
 
     # A slot later opens and the rejected key records its first eventless
-    # timeout. The new inactive entry must not mask the service-level overflow
+    # timeout. The new inactive entry must not mask the key-scoped overflow
     # proof left by the rejected poison arm.
     registry.pop(sessions[0].key)
     admitted_after_rejection = sessions[max_entries]
@@ -36869,6 +36869,7 @@ async def test_http_bridge_retry_circuit_poison_overflow_fails_closed_for_unstor
         service,
         admitted_after_rejection.key,
     )
+    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, unrelated_key.key)
 
 
 def test_http_bridge_poison_overflow_ignores_a_longer_weaker_fence(
@@ -36879,6 +36880,7 @@ def test_http_bridge_poison_overflow_ignores_a_longer_weaker_fence(
     service = SimpleNamespace(_clock=VirtualClock(monotonic_value=now))
     retained = _make_bridge_session(key_value="quarantine-poison-retained")
     rejected = _make_bridge_session(key_value="quarantine-poison-rejected")
+    unrelated = _make_bridge_session(key_value="quarantine-poison-unrelated-weaker")
 
     assert http_bridge_quarantine_module._quarantine_http_bridge_session(
         service,
@@ -36902,13 +36904,13 @@ def test_http_bridge_poison_overflow_ignores_a_longer_weaker_fence(
         reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
         minimum_seconds=650.0,
     )
-    assert (
-        getattr(service, http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_UNTIL_ATTR)
-        == now + 700.0
-    )
+    overflow = getattr(service, http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_KEYS_ATTR)
+    assert overflow == {rejected.key: now + 650.0}
+    assert http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, rejected.key)
+    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, unrelated.key)
 
 
-def test_http_bridge_poison_rearm_extends_active_overflow_deadline(
+def test_http_bridge_poison_rearm_does_not_extend_other_keys_or_poison_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = VirtualClock(monotonic_value=1000.0)
@@ -36930,7 +36932,8 @@ def test_http_bridge_poison_rearm_extends_active_overflow_deadline(
         reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
         minimum_seconds=650.0,
     )
-    assert getattr(service, http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_UNTIL_ATTR) == 1700.0
+    overflow = getattr(service, http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_KEYS_ATTR)
+    assert overflow == {rejected.key: 1650.0}
 
     clock.advance(500.0)
     assert http_bridge_quarantine_module._quarantine_http_bridge_session(
@@ -36941,10 +36944,12 @@ def test_http_bridge_poison_rearm_extends_active_overflow_deadline(
     )
     entry = http_bridge_quarantine_module._http_bridge_quarantine_registry(service)[retained.key]
     assert entry.poison_quarantined_until == 2400.0
-    assert getattr(service, http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISON_OVERFLOW_UNTIL_ATTR) == 2400.0
+    assert overflow == {rejected.key: 1650.0}
+    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, unknown)
 
     clock.advance(300.0)
-    assert http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, unknown) is True
+    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, rejected.key)
+    assert not http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, unknown)
 
 
 def test_http_bridge_wedged_quarantine_reports_rejected_admission(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -10686,6 +10686,107 @@ async def test_http_bridge_turn_state_takeover_rechecks_full_resend(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_late_developer", [True, False])
+async def test_internal_bridge_forward_preserves_hoisted_positions_for_owner_replay_proof(
+    async_client, app_instance, monkeypatch, with_late_developer
+):
+    from app.core.config.settings import get_settings
+    from app.modules.proxy.http_bridge_forwarding import HTTPBridgeForwardContext, build_owner_forward_headers
+
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(async_client, "acc_fwd_hoist_owner", "fwd-hoist-owner@example.com")
+    owner = await _get_account(owner_id)
+    owner_upstream = _ClosingInterruptedCustomToolUpstreamWebSocket()
+    replacement_upstream = _FakeBridgeUpstreamWebSocket("resp_fwd_hoist_replacement")
+    connected = []
+
+    async def ensure_fresh(self, account, *, force=False, timeout_seconds):
+        return account
+
+    async def connect(headers, access_token, account_id_header, *, base_url=None, session=None):
+        connected.append(account_id_header)
+        return owner_upstream if account_id_header == owner.chatgpt_account_id else replacement_upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+
+    session_id = f"fwd-hoist-session-{with_late_developer}"
+    history = [{"role": "user", "content": [{"type": "input_text", "text": "Inspect the workspace"}]}]
+    first = await _collect_sse_events(
+        async_client,
+        "/v1/responses",
+        json_body={"model": "gpt-5.1", "instructions": "Continue the diagnostic", "input": history, "stream": True},
+        headers={"session_id": session_id},
+    )
+    call = next(event["item"] for event in first if event["type"] == "response.output_item.done")
+
+    replacement_id = await _import_account(
+        async_client, "acc_fwd_hoist_replacement", "fwd-hoist-replacement@example.com"
+    )
+    replacement = await _get_account(replacement_id)
+    async with SessionLocal() as session:
+        await session.execute(update(Account).where(Account.id == owner_id).values(status=AccountStatus.QUOTA_EXCEEDED))
+        await session.commit()
+
+    full_resend = [
+        *history,
+        call,
+        {"type": "custom_tool_call_output", "call_id": call["call_id"], "output": "/workspace"},
+        {"role": "user", "content": [{"type": "input_text", "text": "Continue the goal."}]},
+    ]
+    if with_late_developer:
+        full_resend.append({"role": "developer", "content": "Follow the late instruction"})
+
+    origin_payload = proxy_module.ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.1",
+            "instructions": "Continue the diagnostic",
+            "input": full_resend,
+            "stream": True,
+        }
+    )
+    if with_late_developer:
+        assert origin_payload._codex_lb_hoisted_instruction_positions == (4,)
+    else:
+        assert origin_payload._codex_lb_hoisted_instruction_positions == ()
+
+    current_instance = get_settings().http_responses_session_bridge_instance_id
+    forward_context = HTTPBridgeForwardContext(
+        origin_instance="origin-peer",
+        target_instance=current_instance,
+        codex_session_affinity=True,
+        downstream_turn_state=None,
+        original_request_unanchored=True,
+        original_affinity_kind="session_header",
+        original_affinity_key=session_id,
+        hoisted_instruction_positions=origin_payload._codex_lb_hoisted_instruction_positions,
+    )
+    forward_body = origin_payload.model_dump_for_forwarding()
+    forward_headers = build_owner_forward_headers(
+        headers={"x-request-id": "req-fwd-hoist", "session_id": session_id},
+        payload=origin_payload,
+        context=forward_context,
+    )
+
+    forwarded_response = await async_client.post(
+        "/internal/bridge/responses",
+        json=forward_body,
+        headers=forward_headers,
+    )
+    if with_late_developer:
+        assert forwarded_response.status_code in (502, 503), forwarded_response.text
+        assert connected == [owner.chatgpt_account_id]
+        assert not replacement_upstream.sent_text
+    else:
+        assert forwarded_response.status_code == 200, forwarded_response.text
+        assert '"type":"response.completed"' in forwarded_response.text
+        assert connected == [owner.chatgpt_account_id, replacement.chatgpt_account_id]
+        replay = json.loads(replacement_upstream.sent_text[0])
+        assert "previous_response_id" not in replay
+        assert replay["input"] == [{k: v for k, v in item.items() if k != "id"} for item in full_resend]
+
+
+@pytest.mark.asyncio
 async def test_backend_responses_http_bridge_declines_cross_account_anchor_and_settles(
     async_client, app_instance, monkeypatch
 ):

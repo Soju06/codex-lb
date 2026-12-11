@@ -432,6 +432,7 @@ class _HTTPBridgeOwnerForwardingMixin:
             original_affinity_kind=owner_forward.key.affinity_kind,
             original_affinity_key=owner_forward.key.affinity_key,
             file_owner_account_id=file_owner_account_id,
+            hoisted_instruction_positions=payload._codex_lb_hoisted_instruction_positions,
             client_ip=client_ip,
         )
         forward_headers = _headers_with_authorization(headers, proxy_api_authorization)

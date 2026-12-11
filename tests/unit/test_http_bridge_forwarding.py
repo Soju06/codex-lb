@@ -27,6 +27,7 @@ from app.modules.proxy.http_bridge_forwarding import (
     HTTP_BRIDGE_CODEX_AFFINITY_HEADER,
     HTTP_BRIDGE_FILE_OWNER_HEADER,
     HTTP_BRIDGE_FORWARDED_HEADER,
+    HTTP_BRIDGE_HOISTED_INSTRUCTION_POSITIONS_HEADER,
     HTTP_BRIDGE_LOCAL_PRE_DISPATCH_REFUSAL_HEADER,
     HTTP_BRIDGE_ORIGIN_INSTANCE_HEADER,
     HTTP_BRIDGE_ORIGINAL_UNANCHORED_HEADER,
@@ -2014,3 +2015,108 @@ def test_parse_forwarded_request_rejects_thread_key_swapped_for_another() -> Non
     ).decode()
 
     _assert_bridge_forward_invalid(headers, payload)
+
+
+def test_parse_forwarded_request_preserves_signed_hoisted_instruction_positions() -> None:
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": [
+                {"role": "user", "content": "first"},
+                {"role": "developer", "content": "late one"},
+                {"role": "developer", "content": "late two"},
+            ],
+        }
+    )
+    assert payload._codex_lb_hoisted_instruction_positions == (1, 1)
+    forward_body = payload.model_dump_for_forwarding()
+    upstream_body = payload.to_payload()
+    assert "_codex_lb_hoisted_instruction_positions" not in forward_body
+    assert "_codex_lb_hoisted_instruction_positions" not in upstream_body
+
+    context = HTTPBridgeForwardContext(
+        origin_instance="instance-a",
+        target_instance="instance-b",
+        codex_session_affinity=True,
+        downstream_turn_state=None,
+    )
+    headers = build_owner_forward_headers(headers={}, payload=payload, context=context)
+    assert headers[HTTP_BRIDGE_HOISTED_INSTRUCTION_POSITIONS_HEADER] == "1,1"
+    assert HTTP_BRIDGE_SIGNATURE_HEADER not in headers
+
+    reconstructed = ResponsesRequest.model_validate(forward_body)
+    assert reconstructed._codex_lb_hoisted_instruction_positions == ()
+
+    forwarded, error = parse_forwarded_request(
+        headers,
+        payload=reconstructed,
+        current_instance="instance-b",
+    )
+
+    assert error is None
+    assert forwarded is not None
+    assert forwarded.context.hoisted_instruction_positions == (1, 1)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "tamper_value",
+        "strip_positions",
+        "strip_v2_signature",
+        "strip_both",
+        "leading_zero",
+        "descending",
+        "negative",
+        "empty",
+    ],
+)
+def test_parse_forwarded_request_rejects_tampered_or_downgraded_hoisted_positions(mutation: str) -> None:
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": [
+                {"role": "user", "content": "first"},
+                {"role": "developer", "content": "late"},
+            ],
+        }
+    )
+    context = HTTPBridgeForwardContext(
+        origin_instance="instance-a",
+        target_instance="instance-b",
+        codex_session_affinity=True,
+        downstream_turn_state=None,
+        hoisted_instruction_positions=payload._codex_lb_hoisted_instruction_positions,
+    )
+    headers = build_owner_forward_headers(headers={}, payload=payload, context=context)
+    if mutation == "tamper_value":
+        headers[HTTP_BRIDGE_HOISTED_INSTRUCTION_POSITIONS_HEADER] = "0"
+    elif mutation == "strip_positions":
+        headers.pop(HTTP_BRIDGE_HOISTED_INSTRUCTION_POSITIONS_HEADER)
+    elif mutation == "strip_v2_signature":
+        headers.pop(HTTP_BRIDGE_SIGNATURE_V2_HEADER)
+    elif mutation == "strip_both":
+        headers.pop(HTTP_BRIDGE_HOISTED_INSTRUCTION_POSITIONS_HEADER)
+        headers.pop(HTTP_BRIDGE_SIGNATURE_V2_HEADER)
+    elif mutation == "leading_zero":
+        headers[HTTP_BRIDGE_HOISTED_INSTRUCTION_POSITIONS_HEADER] = "01"
+    elif mutation == "descending":
+        headers[HTTP_BRIDGE_HOISTED_INSTRUCTION_POSITIONS_HEADER] = "2,1"
+    elif mutation == "negative":
+        headers[HTTP_BRIDGE_HOISTED_INSTRUCTION_POSITIONS_HEADER] = "-1"
+    elif mutation == "empty":
+        headers[HTTP_BRIDGE_HOISTED_INSTRUCTION_POSITIONS_HEADER] = ""
+
+    reconstructed = ResponsesRequest.model_validate(payload.model_dump_for_forwarding())
+    forwarded, error = parse_forwarded_request(
+        headers,
+        payload=reconstructed,
+        current_instance="instance-b",
+    )
+
+    assert forwarded is None
+    assert error is not None
+    assert error.status_code == 400
+    assert error.payload["error"]["code"] == "bridge_forward_invalid"

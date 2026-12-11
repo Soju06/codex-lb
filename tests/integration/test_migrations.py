@@ -3336,7 +3336,7 @@ async def test_http_bridge_transcript_core_migration_upgrade_and_downgrade(tmp_p
     from app.db.migrate import _build_alembic_config
 
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'http-bridge-transcript-core.sqlite'}"
-    revision = "20261204_000000_add_http_bridge_transcript_core"
+    revision = "20261211_230000_add_http_bridge_transcript_core"
     parent_revision = ScriptDirectory.from_config(_build_alembic_config(db_url)).get_revision(revision).down_revision
     assert isinstance(parent_revision, str)
     table = "http_bridge_operations"
@@ -3433,7 +3433,8 @@ async def test_http_bridge_transcript_core_migration_upgrade_and_downgrade(tmp_p
                 text("UPDATE alembic_version SET version_num = '20260914_010000_add_http_bridge_transcript_core'")
             )
             await conn.execute(
-                text("INSERT INTO alembic_version (version_num) VALUES (:parent)"), {"parent": parent_revision}
+                text("INSERT INTO alembic_version (version_num) VALUES (:parent)"),
+                {"parent": "20260918_000000_merge_scim_and_overflow_heads"},
             )
         remapped = await to_thread.run_sync(lambda: run_upgrade(db_url, revision, bootstrap_legacy=False))
         assert remapped.current_revision == revision

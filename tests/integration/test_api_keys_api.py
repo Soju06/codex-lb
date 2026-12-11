@@ -812,6 +812,170 @@ async def test_api_key_enforces_model_and_reasoning_for_responses(async_client, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("later_effort", [None, "low"])
+async def test_api_key_rejects_disallowed_configuration_update_effort(async_client, monkeypatch, later_effort):
+    enable = await async_client.put(
+        "/api/settings",
+        json={
+            "stickyThreadsEnabled": False,
+            "preferEarlierResetAccounts": False,
+            "totpRequiredOnLogin": False,
+            "apiKeyAuthEnabled": True,
+        },
+    )
+    assert enable.status_code == 200
+
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={"name": "allowlist-update-effort", "allowedReasoningEfforts": ["low", "medium"]},
+    )
+    assert created.status_code == 200
+    key = created.json()["key"]
+
+    await _import_account(async_client, "acc_allowlist_update", "allowlist-update@example.com")
+
+    upstream_calls: list[object] = []
+
+    async def fake_stream(*args, **kwargs):
+        upstream_calls.append(args)
+        if False:
+            yield ""
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "model": "gpt-5.1",
+            "instructions": "hi",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "start"}]},
+                {"type": "configuration_update", "reasoning": {"effort": "max"}},
+                *([{"type": "configuration_update", "reasoning": {"effort": later_effort}}] if later_effort else []),
+            ],
+            "stream": False,
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "reasoning_effort_not_allowed"
+    assert upstream_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later_effort", [None, "low"])
+async def test_api_key_rejects_configuration_update_conflicting_with_enforced_effort(
+    async_client, monkeypatch, later_effort
+):
+    enable = await async_client.put(
+        "/api/settings",
+        json={
+            "stickyThreadsEnabled": False,
+            "preferEarlierResetAccounts": False,
+            "totpRequiredOnLogin": False,
+            "apiKeyAuthEnabled": True,
+        },
+    )
+    assert enable.status_code == 200
+
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={"name": "enforced-conflict-update-effort", "enforcedReasoningEffort": "low"},
+    )
+    assert created.status_code == 200
+    key = created.json()["key"]
+
+    await _import_account(async_client, "acc_enforced_conflict", "enforced-conflict@example.com")
+
+    upstream_calls: list[object] = []
+
+    async def fake_stream(*args, **kwargs):
+        upstream_calls.append(args)
+        if False:
+            yield ""
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "model": "gpt-5.1",
+            "instructions": "hi",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "start"}]},
+                {"type": "configuration_update", "reasoning": {"effort": "high"}},
+                *([{"type": "configuration_update", "reasoning": {"effort": later_effort}}] if later_effort else []),
+            ],
+            "stream": False,
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "reasoning_effort_not_allowed"
+    assert upstream_calls == []
+
+
+@pytest.mark.asyncio
+async def test_api_key_allows_and_forwards_configuration_update_effort(async_client, monkeypatch):
+    enable = await async_client.put(
+        "/api/settings",
+        json={
+            "stickyThreadsEnabled": False,
+            "preferEarlierResetAccounts": False,
+            "totpRequiredOnLogin": False,
+            "apiKeyAuthEnabled": True,
+        },
+    )
+    assert enable.status_code == 200
+
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={"name": "allowlist-forward-update-effort", "allowedReasoningEfforts": ["low", "high"]},
+    )
+    assert created.status_code == 200
+    key = created.json()["key"]
+
+    await _import_account(async_client, "acc_allowlist_forward_update", "allowlist-forward-update@example.com")
+
+    seen: dict[str, object] = {}
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **_kw):
+        seen["input"] = payload.input
+        yield 'data: {"type":"response.completed","response":{"id":"resp_forward_update"}}\n\n'
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    request_input = [
+        {"role": "user", "content": [{"type": "input_text", "text": "start"}]},
+        {"type": "configuration_update", "reasoning": {"effort": "high"}},
+    ]
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "model": "gpt-5.1",
+            "instructions": "hi",
+            "input": request_input,
+            "reasoning": {"effort": "low"},
+            "stream": True,
+        },
+    ) as response:
+        assert response.status_code == 200
+        _ = [line async for line in response.aiter_lines() if line]
+
+    assert seen["input"] == request_input
+
+    async with SessionLocal() as session:
+        result = await session.execute(select(RequestLog).order_by(RequestLog.requested_at.desc()))
+        latest_log = result.scalars().first()
+    assert latest_log is not None
+    assert latest_log.reasoning_effort == "high"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("enforced_service_tier", "expected_service_tier"),
     [("fast", "priority"), ("ULTRAFAST", "ultrafast")],
@@ -1569,6 +1733,78 @@ async def test_backend_codex_responses_filters_unsupported_model_source_tools(as
     assert forwarded_payload["tool_choice"] == "auto"
     assert forwarded_payload["parallel_tool_calls"] is True
     assert any("resp_source_tools" in line for line in lines)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/backend-api/codex/responses", "/backend-api/codex/responses/", "/v1/responses", "/v1/responses/"],
+)
+@pytest.mark.asyncio
+async def test_responses_preserves_collaboration_namespace_for_multi_agent_source(async_client, monkeypatch, path):
+    """The collaboration namespace survives Responses forwarding for multi-agent sources."""
+    model = "external-multi-agent-responses"
+
+    await _create_model_source(
+        async_client,
+        name="multi-agent-responses",
+        model=model,
+        supports_responses=True,
+        raw_metadata_json='{"tool_mode":"code_mode_only","multi_agent_version":"v2"}',
+    )
+
+    observed: dict[str, object] = {}
+
+    async def fake_stream(source, payload, **_kwargs):
+        observed["payload"] = dict(payload)
+
+        usage_holder = SourceUsageHolder()
+
+        async def body():
+            usage_holder.usage = SourceUsage(input_tokens=2, output_tokens=1, cached_input_tokens=0)
+            yield (
+                b'data: {"type":"response.completed","response":{"id":"resp_multi_agent",'
+                b'"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}}\n\n'
+            )
+
+        return SourceResponsesStream(body=body(), usage_holder=usage_holder, upstream_status_code=200)
+
+    monkeypatch.setattr(proxy_api, "stream_source_responses", fake_stream)
+
+    collaboration_tool = {
+        "type": "namespace",
+        "name": "collaboration",
+        "description": "Tools for spawning and managing sub-agents.",
+        "tools": [
+            {
+                "type": "function",
+                "name": "spawn_agent",
+                "parameters": {"type": "object", "properties": {"task": {"type": "string"}}},
+            }
+        ],
+    }
+
+    response = await async_client.post(
+        path,
+        json={
+            "model": model,
+            "instructions": "hi",
+            "input": [],
+            "stream": True,
+            "tools": [collaboration_tool, {"type": "web_search"}],
+            "tool_choice": {"type": "namespace", "name": "collaboration"},
+            "parallel_tool_calls": True,
+        },
+    )
+
+    assert response.status_code == 200
+
+    forwarded_payload = cast("dict[str, object]", observed["payload"])
+
+    assert forwarded_payload["tools"] == [collaboration_tool]
+
+    assert forwarded_payload["tool_choice"] == {"type": "namespace", "name": "collaboration"}
+
+    assert forwarded_payload["parallel_tool_calls"] is True
 
 
 @pytest.mark.asyncio

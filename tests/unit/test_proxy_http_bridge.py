@@ -24965,8 +24965,10 @@ async def test_process_http_bridge_upstream_text_masks_failed_replay_usage_limit
 
 
 @pytest.mark.asyncio
-async def test_process_http_bridge_upstream_text_settles_cr_delimited_error_frame(
+@pytest.mark.parametrize("line_break", ["\n", "\r\n", "\r"])
+async def test_process_http_bridge_upstream_text_settles_multi_line_error_frame(
     monkeypatch: pytest.MonkeyPatch,
+    line_break: str,
 ) -> None:
     """Upstream sends some request errors as pretty-printed JSON. The bridge
     must still match the error to the waiting request instead of dropping it
@@ -25004,7 +25006,7 @@ async def test_process_http_bridge_upstream_text_settles_cr_delimited_error_fram
             "status": 400,
         },
         indent=2,
-    ).replace("\n", "\r")
+    ).replace("\n", line_break)
 
     await service._process_http_bridge_upstream_text(session, error_text)
 

@@ -9321,12 +9321,13 @@ async def test_v1_responses_http_bridge_keeps_policy_conflict_for_an_available_o
 @pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
 @pytest.mark.parametrize("reset_field", ["resets_at", "resets_in_seconds"])
 async def test_http_bridge_usage_limit_preserves_reset_and_retires_unavailable_owner(
-    async_client, app_instance, monkeypatch, path, reset_field
+    async_client, app_instance, monkeypatch, caplog, path, reset_field
 ):
-    """Persist a long quota reset so an eligible follow-up can change owners.
+    """Persist a long quota reset and recover on a verified full resend.
 
-    The explicit client anchor must still fail closed before the unanchored
-    follow-up uses the existing retirement path and a healthy replacement.
+    Explicit-anchor and delta-only follow-ups must fail closed while
+    preserving the upstream reset horizon; a verified full resend then
+    recovers via ``owner_unavailable_fresh_resend`` on a healthy replacement.
     """
     _install_bridge_settings(monkeypatch, enabled=True)
     now = 2_000_000_000.0
@@ -9375,16 +9376,17 @@ async def test_http_bridge_usage_limit_preserves_reset_and_retires_unavailable_o
     monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fresh_account)
     monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
     headers = {"session_id": "reset-session", "thread-id": "reset-thread"}
-    body = {"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": "hello", "stream": True}
+    first_input = [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}]
+    body = {"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": first_input, "stream": True}
     first, first_headers = await _collect_sse_events_with_headers(async_client, path, json_body=body, headers=headers)
     assert first[-1]["response"]["id"] == "resp_reset_owner_1"
     headers["x-codex-turn-state"] = first_headers["x-codex-turn-state"]
 
     replacement_id = await _import_account(async_client, "acc_reset_replacement", "reset-replacement@example.com")
     replacement = await _get_account(replacement_id)
-    # This continuation has no verified full-resend proof. The existing
-    # retirement path must use the real reset horizon, not bypass the
-    # account-neutral full-resend proof gate.
+    # A delta-only continuation fails closed under the full-resend proof gate,
+    # while preserving the owner's upstream reset horizon; a verified full
+    # resend then retires that unavailable owner within the same request.
     failed = await async_client.post(path, json={**body, "input": "continue"}, headers=headers)
     assert failed.status_code == 502
     assert failed.json()["error"]["code"] == "stream_incomplete"
@@ -9401,18 +9403,28 @@ async def test_http_bridge_usage_limit_preserves_reset_and_retires_unavailable_o
     assert explicit.json()["error"]["code"] == "previous_response_owner_unavailable"
     assert replacement_upstream.sent_text == []
 
-    resumed = await _collect_sse_events(async_client, path, json_body={**body, "input": "continue"}, headers=headers)
+    caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
+    delta_only = await async_client.post(path, json={**body, "input": "continue"}, headers=headers)
+    assert delta_only.status_code == 502
+    assert delta_only.json()["error"]["code"] == "previous_response_owner_unavailable"
+    assert replacement_upstream.sent_text == []
+    assert not any("owner_retired_on_request" in record.getMessage() for record in caplog.records)
+
+    history = [
+        *first_input,
+        {"role": "assistant", "content": [{"type": "output_text", "text": "OK"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+    resumed = await _collect_sse_events(async_client, path, json_body={**body, "input": history}, headers=headers)
     assert resumed[-1]["response"]["id"] == "resp_reset_replacement_1"
     assert connected_accounts[-1] == replacement.chatgpt_account_id
     assert len(owner_upstream.sent_text) == 2
-    assert json.loads(replacement_upstream.sent_text[0])["input"] == [
-        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}
-    ]
+    assert json.loads(replacement_upstream.sent_text[0])["input"] == history
     assert "previous_response_id" not in json.loads(replacement_upstream.sent_text[0])
+    assert any("owner_unavailable_fresh_resend" in record.getMessage() for record in caplog.records)
     async with SessionLocal() as session:
         rows = (await session.execute(select(HttpBridgeSessionRecord))).scalars().all()
     assert any(row.account_id == replacement_id for row in rows)
-    assert all(row.account_id != owner_id for row in rows)
 
 
 @pytest.mark.asyncio
@@ -19454,3 +19466,134 @@ async def test_smart_single_turn_stays_http_before_history_promotes(async_client
     assert len(upstreams) == 1
     assert "reason=smart_single_turn" in caplog.text
     assert "reason=smart_history" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_routes_backed_off_hard_continuity_owner(
+    async_client,
+    app_instance,
+    monkeypatch,
+):
+    """HTTP bridge entry-point regression for #2486: an unexpired transient
+    error backoff on a proven hard continuity owner must still admit and route
+    the continuation to that owner without selecting a healthy sibling."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(
+        async_client,
+        "acc_http_bridge_backoff_owner",
+        "http-bridge-backoff-owner@example.com",
+    )
+    owner = await _get_account(owner_id)
+
+    owner_turn1_upstream = _FakeBridgeUpstreamWebSocket("resp_backoff_owner_t1")
+    owner_turn2_upstream = _FakeBridgeUpstreamWebSocket("resp_backoff_owner_t2")
+    sibling_upstream = _FakeBridgeUpstreamWebSocket("resp_backoff_sibling")
+    upstreams_by_account: dict[str, deque[_FakeBridgeUpstreamWebSocket]] = {
+        "acc_http_bridge_backoff_owner": deque([owner_turn1_upstream, owner_turn2_upstream]),
+        "acc_http_bridge_backoff_sibling": deque([sibling_upstream]),
+    }
+    connect_calls: list[str | None] = []
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        connect_calls.append(account_id_header)
+        assert account_id_header is not None
+        return upstreams_by_account[account_id_header].popleft()
+
+    async def fail_legacy_stream(*args, **kwargs):
+        del args, kwargs
+        raise AssertionError("legacy core_stream_responses path must not be used when HTTP bridge is enabled")
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fail_legacy_stream)
+
+    first = await async_client.post(
+        "/v1/responses",
+        json={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": "turn 1",
+            "prompt_cache_key": "http-bridge-hard-owner-backoff",
+        },
+    )
+    assert first.status_code == 200, first.text
+    first_response_id = first.json()["id"]
+    assert first_response_id == "resp_backoff_owner_t1_1"
+
+    service = get_proxy_service_for_app(app_instance)
+    assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
+
+    # Close the in-memory bridge session without releasing the durable owner
+    # record so the continuation must re-run bridge session creation and real
+    # LoadBalancer selection with proven continuity ownership.
+    async with service._http_bridge_lock:
+        live_sessions = list(service._http_bridge_sessions.values())
+        service._http_bridge_sessions.clear()
+        service._http_bridge_turn_state_index.clear()
+        service._http_bridge_previous_response_index.clear()
+    for live_session in live_sessions:
+        await service._close_http_bridge_session(live_session, release_durable_session=False)
+
+    sibling_id = await _import_account(
+        async_client,
+        "acc_http_bridge_backoff_sibling",
+        "http-bridge-backoff-sibling@example.com",
+    )
+    sibling = await _get_account(sibling_id)
+    assert sibling.status == AccountStatus.ACTIVE
+
+    # Arm an unexpired transient error backoff on the proven owner.
+    service._load_balancer._runtime[owner.id] = load_balancer_module.RuntimeState(
+        error_count=5,
+        last_error_at=time.time() - 1.0,
+    )
+
+    # Confirm the healthy sibling is preferred for unrelated traffic while the
+    # owner is in backoff.
+    unrelated = await async_client.post(
+        "/v1/responses",
+        json={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": "unrelated turn",
+            "prompt_cache_key": "http-bridge-unrelated-healthy-check",
+        },
+    )
+    assert unrelated.status_code == 200, unrelated.text
+    assert unrelated.json()["id"] == "resp_backoff_sibling_1"
+
+    # Now send the continuation referencing the owner's previous_response_id:
+    # the HTTP bridge and ProxyService must preserve ownership evidence and
+    # admit the backed-off owner instead of selecting the healthy sibling.
+    second = await async_client.post(
+        "/v1/responses",
+        json={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": "turn 2",
+            "prompt_cache_key": "http-bridge-hard-owner-backoff",
+            "previous_response_id": first_response_id,
+        },
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["id"] == "resp_backoff_owner_t2_1"
+    assert connect_calls == [
+        "acc_http_bridge_backoff_owner",
+        "acc_http_bridge_backoff_sibling",
+        "acc_http_bridge_backoff_owner",
+    ]
+    assert len(sibling_upstream.sent_text) == 1
+    assert len(owner_turn2_upstream.sent_text) == 1
+    assert json.loads(owner_turn2_upstream.sent_text[0])["previous_response_id"] == first_response_id

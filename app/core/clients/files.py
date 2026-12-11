@@ -483,6 +483,8 @@ async def _codex_request(
             route_trace.record(route=route, fallback_used=False)
         return response
     except CodexTransportError as exc:
+        if route_trace is not None and exc.route is not None:
+            route_trace.record(route=exc.route, fallback_used=bool(exc.fallback_used))
         raise FileProxyError(
             502,
             openai_error(exc.error_code or "upstream_unavailable", str(exc)),

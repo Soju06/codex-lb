@@ -538,9 +538,21 @@ async def test_scheduler_restart_uses_anchored_persisted_evidence(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("same_second_baseline", "competing_reset_offset", "recovered"),
+    [
+        (False, None, True),
+        (True, None, True),
+        (True, 2, False),
+        (True, 60, True),
+    ],
+)
 async def test_scheduler_recovers_rate_limited_pro_after_early_weekly_reset(
     db_setup,
     monkeypatch: pytest.MonkeyPatch,
+    same_second_baseline: bool,
+    competing_reset_offset: int | None,
+    recovered: bool,
 ) -> None:
     """A paid account benched on its 7d window recovers when upstream rolls that window early.
 
@@ -569,6 +581,24 @@ async def test_scheduler_recovers_rate_limited_pro_after_early_weekly_reset(
 
     async with SessionLocal() as session:
         await AccountsRepository(session).upsert(account)
+        if same_second_baseline:
+            await UsageRepository(session).add_entry(
+                account.id,
+                100.0,
+                window="primary",
+                recorded_at=datetime.fromtimestamp(blocked_at + 0.266599, timezone.utc).replace(tzinfo=None),
+                reset_at=weekly_reset_at,
+                window_minutes=10_080,
+            )
+        if competing_reset_offset is not None:
+            await UsageRepository(session).add_entry(
+                account.id,
+                100.0,
+                window="secondary",
+                recorded_at=datetime.fromtimestamp(blocked_at + 0.266599, timezone.utc).replace(tzinfo=None),
+                reset_at=weekly_reset_at + competing_reset_offset,
+                window_minutes=10_080,
+            )
         # The exhausted 7d window that produced the 429, still carrying the
         # deadline persisted on the account.
         await UsageRepository(session).add_entry(
@@ -613,8 +643,7 @@ async def test_scheduler_recovers_rate_limited_pro_after_early_weekly_reset(
     async with SessionLocal() as session:
         persisted_account = await AccountsRepository(session).get_by_id(account.id)
     assert persisted_account is not None
-    assert (persisted_account.status, persisted_account.reset_at, persisted_account.blocked_at) == (
-        AccountStatus.ACTIVE,
-        None,
-        None,
+    expected = (
+        (AccountStatus.ACTIVE, None, None) if recovered else (AccountStatus.RATE_LIMITED, weekly_reset_at, blocked_at)
     )
+    assert (persisted_account.status, persisted_account.reset_at, persisted_account.blocked_at) == expected

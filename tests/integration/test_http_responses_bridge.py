@@ -1729,6 +1729,7 @@ async def test_http_bridge_routing_hint_is_first_handshake_only(async_client, mo
     account = await _get_account(account_id)
     upstream = _FakeBridgeUpstreamWebSocket("resp_hint_reuse")
     handshake_headers: list[dict[str, str]] = []
+    python_handshake_headers: list[dict[str, str]] = []
 
     async def select_account(self, deadline, **kwargs):
         return AccountSelection(account=account, error_message=None, error_code=None)
@@ -1759,7 +1760,7 @@ async def test_http_bridge_routing_hint_is_first_handshake_only(async_client, mo
         return message.text
 
     async def connect_python(_url, *, additional_headers, **_kwargs):
-        handshake_headers.append(dict(additional_headers))
+        python_handshake_headers.append(dict(additional_headers))
         return SimpleNamespace(
             send=upstream.send_text,
             recv=receive_python,
@@ -1804,6 +1805,7 @@ async def test_http_bridge_routing_hint_is_first_handshake_only(async_client, mo
     # Then the first header remains; second-frame tier absence never reconnects.
     assert any(event["type"] == "response.completed" for event in second)
     assert len(handshake_headers) == 1
+    assert python_handshake_headers == []
     assert handshake_headers[0].get("x-codex-routing-hint") == "model=gpt-5.4;tier=priority"
     frames = [json.loads(text) for text in upstream.sent_text]
     assert len(frames) == 2
@@ -17111,6 +17113,9 @@ async def test_v1_responses_http_bridge_budget_exhaustion_after_first_event_stay
 ) -> None:
     class CreatedThenOversizedEventUpstream(_FakeBridgeUpstreamWebSocket):
         async def send_text(self, text: str) -> None:
+            if len(self.sent_text) >= 1:
+                await super().send_text(text)
+                return
             self.sent_text.append(text)
             await self._messages.put(
                 _FakeUpstreamMessage(
@@ -17153,9 +17158,10 @@ async def test_v1_responses_http_bridge_budget_exhaustion_after_first_event_stay
     account = await _get_account(account_id)
     upstream = CreatedThenOversizedEventUpstream()
     budget = http_bridge_request_submit_module._HTTPBridgeLiveEventQueueByteBudget(
-        max_bytes=16_384 if per_request else 1024
+        max_bytes=16_384 if per_request else 2048
     )
     normalize_raised_proxy_error = Mock(wraps=http_bridge_streaming_module._partial_output_proxy_error_event_block)
+    connect_count = 0
 
     async def fake_select_account_with_budget(self, deadline, **kwargs):
         del self, deadline, kwargs
@@ -17174,6 +17180,8 @@ async def test_v1_responses_http_bridge_budget_exhaustion_after_first_event_stay
         session=None,
     ):
         del headers, access_token, account_id_header, base_url, session
+        nonlocal connect_count
+        connect_count += 1
         return upstream
 
     if per_request:
@@ -17193,39 +17201,85 @@ async def test_v1_responses_http_bridge_budget_exhaustion_after_first_event_stay
     )
 
     emitted = False
+    first_send_paused = asyncio.Event()
+    release_first_send = asyncio.Event()
 
     async def app_with_controlled_upstream(scope, receive, send):
         async def send_and_release(message):
             nonlocal emitted
             await send(message)
-            if not emitted and b'"type":"response.created"' in message.get("body", b""):
+            body = message.get("body", b"")
+            if not emitted and b'"id":"resp_budget_after_commit"' in body and b'"type":"response.created"' in body:
                 emitted = True
                 await upstream.emit_oversized_event()
+                first_send_paused.set()
+                await release_first_send.wait()
 
         await app_instance(scope, receive, send_and_release)
 
-    async with AsyncClient(
-        transport=ASGITransport(app=app_with_controlled_upstream), base_url="http://testserver"
-    ) as client:
-        response = await asyncio.wait_for(
-            client.post(
-                "/v1/responses",
-                json={
-                    "model": "gpt-5.4",
-                    "instructions": "Return exactly OK.",
-                    "input": "exhaust the live event budget after response.created",
-                    "prompt_cache_key": "budget-after-commit",
-                    "stream": True,
-                },
-            ),
-            timeout=3.0,
-        )
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app_with_controlled_upstream), base_url="http://testserver"
+        ) as client:
+            first_task = asyncio.create_task(
+                client.post(
+                    "/v1/responses",
+                    json={
+                        "model": "gpt-5.4",
+                        "instructions": "Return exactly OK.",
+                        "input": "exhaust the live event budget after response.created",
+                        "prompt_cache_key": "budget-after-commit",
+                        "stream": True,
+                    },
+                )
+            )
+            await asyncio.wait_for(first_send_paused.wait(), timeout=3.0)
+            # Run a healthy sibling on the same session while the first request
+            # remains blocked at the ASGI send boundary after overflow.
+            sibling_response = await asyncio.wait_for(
+                client.post(
+                    "/v1/responses",
+                    json={
+                        "model": "gpt-5.4",
+                        "instructions": "Return exactly OK.",
+                        "input": "healthy sibling on same session",
+                        "prompt_cache_key": "budget-after-commit",
+                        "stream": True,
+                    },
+                ),
+                timeout=3.0,
+            )
+            assert sibling_response.status_code == 200, sibling_response.text
+            sibling_frames = [
+                parsed
+                for block in sibling_response.text.split("\n\n")
+                if block.strip()
+                if (parsed := proxy_module.parse_sse_data_json(block)) is not None
+                and parsed.get("type") != "codex.keepalive"
+            ]
+            _assert_created_text_delta_completed(sibling_frames)
+            assert connect_count == 1
+
+            release_first_send.set()
+            response = await asyncio.wait_for(first_task, timeout=3.0)
+    finally:
+        release_first_send.set()
+
     assert response.status_code == 200, response.text
     assert emitted
-    assert response.text.count('"type":"response.created"') == 1
-    assert response.text.count('"type":"response.failed"') == 1
-    assert '"code":"upstream_unavailable"' in response.text
-    assert '"type":"response.completed"' not in response.text
+    frames = [
+        parsed
+        for block in response.text.split("\n\n")
+        if block.strip()
+        if (parsed := proxy_module.parse_sse_data_json(block)) is not None and parsed.get("type") != "codex.keepalive"
+    ]
+    assert [frame["type"] for frame in frames] == ["response.created", "response.failed"]
+    failure_response = frames[1]["response"]
+    assert isinstance(failure_response, dict)
+    failure_error = failure_response["error"]
+    assert isinstance(failure_error, dict)
+    assert failure_error["code"] == "upstream_unavailable"
+    assert connect_count == 1
 
     assert budget.used_bytes == 0
     normalize_raised_proxy_error.assert_not_called()
@@ -17249,8 +17303,35 @@ async def test_http_bridge_terminal_flush_overflow_preserves_prefix_and_fails(
     monkeypatch.setattr(service, "_scheduler", scheduler)
     monkeypatch.setattr(http_bridge_request_submit_module, "_HTTP_BRIDGE_LIVE_EVENT_QUEUE_REQUEST_BYTES", 512)
     payload = proxy_module.ResponsesRequest(model="gpt-5.4", instructions="Return OK.", input="flush deadline")
+    api_key = _make_api_key_data(key_id="key_flush_deadline", assigned_account_ids=[account_id])
+    reservation = proxy_module.ApiKeyUsageReservationData(
+        reservation_id="res_flush_deadline",
+        key_id=api_key.id,
+        model=payload.model,
+    )
+    settled_calls: list[tuple[str, str]] = []
+    released_calls: list[str] = []
+
+    async def fake_settle_stream_api_key_usage(
+        current_api_key,
+        current_reservation,
+        settlement,
+        request_id,
+        **kwargs: Any,
+    ) -> bool:
+        del current_api_key, request_id, kwargs
+        if current_reservation is not None:
+            settled_calls.append((current_reservation.reservation_id, settlement.status))
+        return True
+
+    async def fake_release_reservation(current_request_state) -> None:
+        if current_request_state.api_key_reservation is not None:
+            released_calls.append(current_request_state.api_key_reservation.reservation_id)
+
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", fake_settle_stream_api_key_usage)
+    monkeypatch.setattr(service, "_release_websocket_request_state_reservation", fake_release_reservation)
     request_state, _ = service._prepare_http_bridge_request(
-        payload, {}, api_key=None, api_key_reservation=None, request_id="req_flush_deadline"
+        payload, {}, api_key=api_key, api_key_reservation=reservation, request_id="req_flush_deadline"
     )
     session = _make_dummy_bridge_session(proxy_module._HTTPBridgeSessionKey("prompt_cache", "flush-deadline", None))
     session.account = await _get_account(account_id)
@@ -17300,10 +17381,11 @@ async def test_http_bridge_terminal_flush_overflow_preserves_prefix_and_fails(
         await asyncio.wait_for(terminal_task, timeout=2.0)
         assert request_state.event_queue_revoked.is_set()
         delivered = [first]
-        async for block in stream:
-            event = proxy_module.parse_sse_data_json(block)
-            if event is not None:
-                delivered.append(event)
+        async with asyncio.timeout(2.0):
+            async for block in stream:
+                event = proxy_module.parse_sse_data_json(block)
+                if event is not None:
+                    delivered.append(event)
         assert all(event["type"] != "response.completed" for event in delivered), delivered
         assert delivered[-1]["type"] == "response.failed"
         failure_response = delivered[-1]["response"]
@@ -17321,6 +17403,8 @@ async def test_http_bridge_terminal_flush_overflow_preserves_prefix_and_fails(
         assert not session.pending_requests
         assert session.queued_request_count == 0
         assert request_state.api_key_reservation is None
+        assert settled_calls == [(reservation.reservation_id, "success")]
+        assert released_calls == []
     finally:
         await stream.aclose()
     assert http_bridge_request_submit_module._HTTP_BRIDGE_LIVE_EVENT_QUEUE_BYTE_BUDGET.used_bytes == baseline_bytes
@@ -17664,14 +17748,25 @@ async def test_http_bridge_preconsumer_keeps_terminal_and_eos_after_terminal_abo
     await asyncio.wait_for(terminal_task, timeout=_TEST_SYNC_TIMEOUT_SECONDS)
     assert request_state.event_queue_revoked.is_set() is True
 
+    monkeypatch.setattr(service, "_submit_http_bridge_request", AsyncMock())
+    monkeypatch.setattr(service, "_http_bridge_precreated_retry_cooldown_seconds", AsyncMock(return_value=0.0))
+    stream = service._stream_http_bridge_session_events(
+        session,
+        request_state=request_state,
+        text_data="{}",
+        queue_limit=8,
+        propagate_http_errors=False,
+        downstream_turn_state=None,
+    )
     delivered_types: list[str] = []
-    while True:
-        event_block = await asyncio.wait_for(event_queue.get(), timeout=_TEST_SYNC_TIMEOUT_SECONDS)
-        if event_block is None:
-            break
-        event_payload = proxy_module.parse_sse_data_json(event_block)
-        assert event_payload is not None
-        delivered_types.append(cast(str, event_payload["type"]))
+    try:
+        async with asyncio.timeout(_TEST_SYNC_TIMEOUT_SECONDS):
+            async for event_block in stream:
+                event_payload = proxy_module.parse_sse_data_json(event_block)
+                if event_payload is not None:
+                    delivered_types.append(cast(str, event_payload["type"]))
+    finally:
+        await stream.aclose()
 
     await asyncio.wait_for(terminal_task, timeout=_TEST_SYNC_TIMEOUT_SECONDS)
     assert delivered_types == [

@@ -88,6 +88,65 @@ async def test_full_live_queue_keeps_accepted_completion_and_eos() -> None:
     assert await queue.get() is None
     queue.discard()
     await scheduler.drain()
+
+
+@pytest.mark.asyncio
+async def test_preconsumer_terminal_checks_deadline_unless_queue_already_revoked() -> None:
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = VirtualScheduler(clock)
+    budget = _HTTPBridgeLiveEventQueueByteBudget(max_bytes=4096)
+
+    # Unrevoked pre-consumer queue rejects a late completion past the request deadline.
+    unrevoked_queue = _HTTPBridgeLiveEventQueue(
+        maxsize=2, revoked=asyncio.Event(), byte_budget=budget, scheduler=scheduler
+    )
+    unrevoked_state = _state(unrevoked_queue, 100.0)
+    unrevoked_state.event_queue_consumer_started = False
+    assert not await _enqueue_http_bridge_event(
+        unrevoked_state,
+        unrevoked_queue,
+        'data: {"type":"response.completed"}\n\n',
+        terminal=True,
+        scheduler=scheduler,
+        clock=clock,
+    )
+    failure_block = unrevoked_queue.get_nowait()
+    assert failure_block is not None
+    failure = parse_sse_data_json(failure_block)
+    assert failure is not None
+    assert failure["type"] == "response.failed"
+    failure_response = failure["response"]
+    assert isinstance(failure_response, dict)
+    failure_error = failure_response["error"]
+    assert isinstance(failure_error, dict)
+    assert failure_error["code"] == "request_timeout"
+    assert unrevoked_queue.get_nowait() is None
+    unrevoked_queue.discard()
+
+    # Already-revoked pre-consumer queue preserves the already-selected terminal payload.
+    revoked_queue = _HTTPBridgeLiveEventQueue(
+        maxsize=2, revoked=asyncio.Event(), byte_budget=budget, scheduler=scheduler
+    )
+    revoked_queue.revoked.set()
+    revoked_state = _state(revoked_queue, 100.0)
+    revoked_state.event_queue_consumer_started = False
+    selected_terminal = (
+        'data: {"type":"response.failed","response":{"id":"resp-deadline",'
+        '"error":{"code":"upstream_websocket_liveness_timeout"}}}\n\n'
+    )
+    assert await _enqueue_http_bridge_event(
+        revoked_state,
+        revoked_queue,
+        selected_terminal,
+        terminal=True,
+        scheduler=scheduler,
+        clock=clock,
+    )
+    assert revoked_queue.get_nowait() == selected_terminal
+    assert revoked_queue.get_nowait() is None
+    revoked_queue.discard()
+    assert budget.used_bytes == 0
+    await scheduler.drain()
     assert scheduler.pending_timers == 0
     assert all(task.done() for task in scheduler.owned_tasks)
 

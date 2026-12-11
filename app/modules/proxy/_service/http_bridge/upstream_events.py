@@ -430,17 +430,19 @@ def _expire_http_bridge_event_delivery(
     event_queue: asyncio.Queue[str | None],
     item: str | None,
 ) -> None:
-    fail_deadline = getattr(event_queue, "fail_delivery_deadline", None)
-    if item is not None and callable(fail_deadline):
-        fail_deadline(
-            format_sse_event(
-                response_failed_event(
-                    "request_timeout",
-                    "HTTP bridge request deadline expired while delivering queued output",
-                    response_id=_websocket_downstream_response_id(request_state),
-                )
+    if item is not None:
+        timeout_block = format_sse_event(
+            response_failed_event(
+                "request_timeout",
+                "HTTP bridge request deadline expired while delivering queued output",
+                response_id=_websocket_downstream_response_id(request_state),
             )
         )
+        fail_deadline = getattr(event_queue, "fail_delivery_deadline", None)
+        if callable(fail_deadline):
+            fail_deadline(timeout_block)
+        elif request_state.event_queue is event_queue:
+            _enqueue_http_bridge_terminal_event(request_state, event_queue, timeout_block)
     _revoke_http_bridge_event_queue(request_state)
 
 
@@ -456,13 +458,16 @@ async def _enqueue_http_bridge_event(
 ) -> bool:
     """Deliver a bridge event with bounded pre-consumer terminal handling."""
     event_queue_revoked = getattr(request_state, "event_queue_revoked", None)
-    if terminal and (
-        not getattr(request_state, "event_queue_consumer_started", False)
-        or (event_queue_revoked is not None and event_queue_revoked.is_set())
-    ):
+    if terminal and event_queue_revoked is not None and event_queue_revoked.is_set():
         return _enqueue_http_bridge_terminal_event(request_state, event_queue, event_block)
     if event_queue_revoked is not None and event_queue_revoked.is_set():
         return False
+    deadline = getattr(request_state, "bridge_request_deadline", None)
+    if terminal and not getattr(request_state, "event_queue_consumer_started", False):
+        if deadline is not None and deadline <= clock.monotonic():
+            _expire_http_bridge_event_delivery(request_state, event_queue, event_block)
+            return False
+        return _enqueue_http_bridge_terminal_event(request_state, event_queue, event_block)
     if nonblocking_preconsumer and not getattr(request_state, "event_queue_consumer_started", False):
         enqueue_best_effort = getattr(event_queue, "enqueue_best_effort_nowait", None)
         if callable(enqueue_best_effort):
@@ -474,7 +479,6 @@ async def _enqueue_http_bridge_event(
             return False
         return True
 
-    deadline = getattr(request_state, "bridge_request_deadline", None)
     if deadline is not None and deadline <= clock.monotonic():
         _expire_http_bridge_event_delivery(request_state, event_queue, event_block)
         return False

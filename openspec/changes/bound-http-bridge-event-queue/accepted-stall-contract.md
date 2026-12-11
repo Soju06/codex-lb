@@ -26,7 +26,9 @@ At `d46c98b9f8ca53ed9072f9ff59ee9f229c7ba31b`, `upstream_events.py`'s `put_with_
 
 The terminal-flush test drives service streaming and dispatch, with submission mocked. It is not an HTTP socket slow-reader trial. Its reservation starts as `None`; the final `None` assertion does not prove real API-key settlement. Historical execution results stay tied to their recorded candidates in `deadline-flush-20260908.md`.
 
-## Concrete regression and design plan
+## Concrete regression and design plan (historical — superseded)
+
+> **Superseded:** This plan assumed a two-event queue with a blocking producer (`put_with_request_deadline`). The current implementation uses nonblocking `put_nowait` and a per-request byte cap that revokes only the overflowing queue (`upstream_events.py`), as specified in [design.md](design.md) and proved in `tests/integration/test_http_responses_bridge.py` and `tests/unit/test_http_bridge_delivery_deadline.py`. Retained below only as historical context.
 
 Use the existing injected clock/scheduler and real shared reader plus stream generator. Call the future maintainer-selected duration `D`. `D` is a test parameter here, not a production default. Keep both request deadlines beyond the whole scenario. Do not shorten the request budget to simulate delivery-stall expiry.
 

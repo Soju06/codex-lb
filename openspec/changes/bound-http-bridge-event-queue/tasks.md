@@ -56,7 +56,7 @@
 
 - [x] 6.2 Preserve delayed-generator terminal delivery while discarding only explicitly abandoned queues
 
-- [x] 6.3 Keep HTTP-bridge direct and routed WebSockets off native egress while preserving the native default elsewhere
+- [x] 6.3 Restore ordinary native WebSocket egress selection for HTTP-bridge direct and routed sockets once nonblocking per-request caps replaced blocking puts (historical intermediate step kept them off native egress)
 
 - [x] 6.4 Add deadline, terminal append-exception, and direct/routed native-bypass regressions and rerun the affected proof lanes
 

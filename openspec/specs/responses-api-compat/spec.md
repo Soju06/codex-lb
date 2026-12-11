@@ -6222,18 +6222,6 @@ owner MAY discard the queue and release unread-byte reservations.
   reservations
 - **AND** no later upstream event is delivered to that queue
 
-#### Scenario: HTTP bridge bypasses native egress
-
-- **WHEN** the bridge opens a direct or routed upstream Responses WebSocket
-- **THEN** it selects the existing non-native adapter
-- **AND** native egress is not selected for that bridge socket
-
-#### Scenario: Unrelated native WebSockets retain their default
-
-- **WHEN** a non-bridge direct or routed Responses WebSocket opens without an
-  explicit transport override
-- **THEN** native egress remains eligible under its existing selection rules
-
 ### Requirement: Replayed tool-call namespace metadata is local-only on upstream input
 
 For standard and compact Responses requests, the proxy MUST omit `namespace` from every replayed `input` item whose `type` is `function_call`, `custom_tool_call`, or `apply_patch_call` before forwarding the request upstream. The proxy MUST preserve all other fields on that item, MUST retain the original namespace metadata for local call-identity and replay-deduplication processing, and MUST NOT alter client-provided top-level tool entries as part of this normalization.

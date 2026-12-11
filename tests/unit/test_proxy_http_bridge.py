@@ -1009,8 +1009,12 @@ async def test_http_bridge_aborted_attached_stream_gets_eos_without_keepalives(
     )
     stream_task = asyncio.create_task(anext(stream))
     try:
-        while not request_state.event_queue_consumer_started:
-            await asyncio.sleep(0)
+        async with asyncio.timeout(1.0):
+            while not request_state.event_queue_consumer_started:
+                if stream_task.done():
+                    await stream_task
+                    pytest.fail("stream_task exited before consumer attached")
+                await asyncio.sleep(0)
         assert not stream_task.done()
 
         # Model a completed request claimed for terminal bookkeeping and then
@@ -1398,6 +1402,7 @@ async def test_http_bridge_second_attachment_rechecks_revocation_before_marking_
 
         # Model terminal cleanup winning after the second queue lookup but
         # before attachment can publish ownership.
+        event_queue.discard()
         request_state.event_queue = None
         request_state.event_queue_revoked.set()
         session.pending_lock.release()
@@ -9384,8 +9389,8 @@ async def test_terminal_append_exception_falls_back_to_live_terminal_delivery() 
         is True
     )
     append_terminal_event.assert_awaited_once()
-    assert await event_queue.get() == event_block
-    assert await event_queue.get() is None
+    assert event_queue.get_nowait() == event_block
+    assert event_queue.get_nowait() is None
 
 
 @pytest.mark.asyncio

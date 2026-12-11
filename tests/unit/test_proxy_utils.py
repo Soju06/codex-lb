@@ -9895,7 +9895,7 @@ async def test_stream_responses_websocket_normalizes_typeless_error_as_terminal(
     assert failed_error["message"] == "No tool output found for function call call_missing."
     assert failed_error["param"] == "input"
     assert isinstance(events[1], ParsedSseBlock)
-    assert events[1].response_id_is_local is True
+    assert events[1].response_id_is_local is False
     assert events[1].is_local is False
     assert websocket._index == 2
 
@@ -10958,7 +10958,7 @@ async def test_stream_codex_websocket_events_preserves_error_origin_when_normali
     if enforce_sdk:
         assert event_type == "response.failed"
         assert isinstance(event_block, ParsedSseBlock)
-        assert event_block.response_id_is_local is True
+        assert event_block.response_id_is_local is False
         assert event_block.is_local is False
     else:
         assert parse_sse_data_json(event_block) == raw_payload
@@ -53886,7 +53886,7 @@ def test_normalize_stream_payload_for_http_block_still_rewrites_error_frames():
     assert normalized_type == "response.failed"
     assert '"boom"' in normalized_block
     assert isinstance(normalized_block, ParsedSseBlock)
-    assert normalized_block.response_id_is_local is True
+    assert normalized_block.response_id_is_local is False
     assert normalized_block.is_local is False
 
 
@@ -56417,6 +56417,46 @@ async def _collect_keyed_burst_stream(
             api_key_reservation=reservation,
         )
     ]
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_keyed_model_not_found_429_skips_burst_cooldown(monkeypatch):
+    clock = VirtualClock(monotonic_value=5_000.0)
+    account = _make_account("acc_burst_keyed_model_not_found")
+    service, scheduler, api_key, reservation = _keyed_burst_stream_service(
+        monkeypatch, account_id=account.id, clock=clock
+    )
+    monkeypatch.setattr(
+        service._load_balancer,
+        "select_account",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    stream_attempts = 0
+    message = "The model `gpt-5.5` does not exist or you do not have access to it."
+
+    async def fake_stream(payload, headers, access_token, account_id, *args, **kwargs):
+        nonlocal stream_attempts
+        del payload, headers, access_token, account_id, args, kwargs
+        stream_attempts += 1
+        raise proxy_module.ProxyResponseError(
+            429,
+            proxy_module.openai_error("model_not_found", message, error_type="invalid_request_error"),
+        )
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(proxy_service, "core_stream_responses", fake_stream)
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await _collect_keyed_burst_stream(
+            service, _burst_payload(_BURST_OWNER_BOUND_INPUT), api_key=api_key, reservation=reservation
+        )
+
+    assert exc_info.value.status_code == 429
+    assert stream_attempts == 1
+    assert scheduler.sleeps == []
+    runtime = service._load_balancer._runtime.get(account.id)
+    assert runtime is None or runtime.burst_backoff_until is None
+    assert runtime is None or runtime.error_count == 0
 
 
 @pytest.mark.asyncio

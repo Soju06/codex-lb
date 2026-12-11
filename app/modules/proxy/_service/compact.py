@@ -2070,7 +2070,11 @@ class _CompactMixin:
                             http_status=exc.status_code,
                             phase="first_event",
                         )
-                        if resilience.deterministic_failover_enabled:
+                        if code == "model_not_found" and not responses_payload_is_account_neutral_fresh_replay(
+                            payload.to_payload()
+                        ):
+                            action = "surface"
+                        elif resilience.deterministic_failover_enabled:
                             action = failover_decision(
                                 failure_class=classified["failure_class"],
                                 downstream_visible=False,

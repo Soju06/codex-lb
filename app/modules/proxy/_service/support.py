@@ -676,11 +676,38 @@ def _request_log_client_fields(
 
 
 class _RetryableStreamError(Exception):
-    def __init__(self, code: str, error: UpstreamError, *, exclude_account: bool = False) -> None:
+    def __init__(
+        self,
+        code: str,
+        error: UpstreamError,
+        *,
+        exclude_account: bool = False,
+        error_type: str | None = None,
+        error_param: OpenAIErrorParam | JsonValue = None,
+    ) -> None:
         super().__init__(code)
         self.code = code
         self.error = error
         self.exclude_account = exclude_account
+        self.error_type = error_type
+        self.error_param = error_param
+
+    @classmethod
+    def retryable(
+        cls,
+        code: str,
+        error: UpstreamError,
+        raw_error_type: str | None,
+        raw_error_param: OpenAIErrorParam | JsonValue,
+    ) -> _RetryableStreamError:
+        has_model_rejection = code == "model_not_found"
+        return cls(
+            code,
+            error,
+            exclude_account=True,
+            error_type=raw_error_type if has_model_rejection else None,
+            error_param=raw_error_param if has_model_rejection else None,
+        )
 
 
 class _WebSocketConnectFailureEmitted(Exception):
@@ -896,6 +923,7 @@ class _StreamSettlement:
     downstream_visible: bool = False
     downstream_text_visible: bool = False
     response_id: str | None = None
+    model_rejection_retry_allowed: bool = False
     usage_settlement_transferred: bool = False
     # Monotonic instant the upstream terminal frame (``response.completed`` /
     # ``response.failed`` / ``response.incomplete`` / ``error``) was parsed by
@@ -1099,7 +1127,11 @@ class _WebSocketRequestState:
     clean_close_retry_close_generation: int | None = None
     auth_replay_count: int = 0
     auth_replay_counts_by_account: dict[str, int] = field(default_factory=dict)
+    model_rejection_replay_count: int = 0
     force_refresh_account_id: str | None = None
+    # Set only after a forced refresh completes; cleared by auth replay or an
+    # account switch so an unrelated account cannot inherit the model retry.
+    completed_forced_refresh_account_id: str | None = None
     excluded_account_ids: set[str] = field(default_factory=set)
     # A narrowly classified pre-acceptance account/model rejection may move
     # once to another account. Keep the original upstream error until that

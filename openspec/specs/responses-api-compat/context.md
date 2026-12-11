@@ -175,8 +175,13 @@ when upstream reports a different actual tier.
 - `file_search_call.results`
 - `message.input_image.image_url`
 - `message.output_text.logprobs`
+- `output.encrypted_content`
 - `reasoning.encrypted_content`
 - `web_search_call.action.sources`
+
+The output selector is additive: clients may request it alongside reasoning encryption.
+The proxy forwards the selector unchanged and continues to reject unknown include values.
+The allowlist change does not alter encrypted item handling or account routing.
 
 ## Failure Modes
 
@@ -299,6 +304,12 @@ OpenSpec change first.
 - Post-deploy: monitor `previous_response_not_found` on `/backend-api/codex/responses`; recurring spikes show repeated continuity failures, which may come from malformed client identifiers, server-side invalidation, or connection lifecycle. Clients should perform the documented full-context retry without `previous_response_id`. Investigate socket-lifecycle remediation only when a separate close-reason, reconnect, or transport diagnostic correlates with the failures.
 - Websocket/Codex CLI tier verification runbook: `openspec/specs/responses-api-compat/ops.md`
 
+
+## Scheduled retry cleanup races
+
+Scheduled cleanup compares the selected observation timestamp, admission generation, failure count and null-safe failure detail before deletion. For example, an old row at generation 3 survives if a replay claims generation 4 after cleanup selected it, even when the timestamp still meets the age cutoff. A conditional-delete miss ends that cleanup pass after its selected batch; the next scheduled pass applies the normal retention rules to the surviving state. See the scheduled cleanup requirement in [spec.md](spec.md).
+
+This uses existing columns and does not establish leased-receipt lifetime protection. The receipt lifecycle and stranded-owner and success-versus-claim policy decisions remain separate in #2271 and PR #1954.
 
 ## HTTP continuation promotion
 

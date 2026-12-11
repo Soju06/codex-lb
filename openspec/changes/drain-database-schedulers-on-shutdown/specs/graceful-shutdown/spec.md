@@ -5,9 +5,10 @@
 When shutdown stops a background task that performs database work (the
 leader-lease keeper and the periodic scheduler loops), it MUST first signal the
 task to stop and then wait up to a fixed grace of 2 seconds for the task to
-finish the unit of work in progress. It MUST cancel the task only if it is
-still running after that grace, and MUST log a WARNING naming the task when it
-does.
+finish the unit of work in progress. Periodic scheduler loops are the
+exception: their grace is capped by the drain time left and may be zero. It
+MUST cancel the task only if it is still running after that grace, and MUST log
+a WARNING naming the task when it does.
 
 #### Scenario: Prompt shutdown after startup leaves no pool errors
 
@@ -59,7 +60,7 @@ exhausted) before tracking a task that defers cancellation.
 
 - **GIVEN** a committed shutdown with only a fraction of a second left in the shared drain deadline
 - **WHEN** seven wedged background scheduler tasks are stopped one after another
-- **THEN** tasks that honour cancellation promptly complete within that remaining drain budget, without waiting 2 seconds of pre-cancellation grace each
+- **THEN** tasks that honour cancellation promptly are not given 2 seconds of pre-cancellation grace each; their cancellation may complete after the drain deadline, using the post-drain cleanup reserve
 - **AND** any task that defers cancellation is waited on for at most the plain 2-second post-cancellation grace (using the post-drain cleanup reserve if needed) before being logged and tracked so the shutdown is not recorded clean
 
 ### Requirement: Cancelled scheduler tasks are awaited and tracked

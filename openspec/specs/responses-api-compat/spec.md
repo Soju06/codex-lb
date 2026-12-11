@@ -6542,11 +6542,19 @@ A quarantine armed for reason `retry_circuit_poisoned_anchor` MUST remain in for
 
 #### Scenario: Quarantine is bounded and self-clearing
 
-- **GIVEN** a quarantined session key with no post-start local failure or replacement-session evidence recorded after completion capture
-- **WHEN** a response completes on that session key (after successful settlement and fresh-anchor registration for any adopted durable-only poison), or the quarantine TTL elapses
+- **GIVEN** a locally quarantined session key with no durable-only poison adopted and no post-start local failure or replacement-session evidence recorded after completion capture
+- **WHEN** a response completes on that session key, or the quarantine TTL elapses
 - **THEN** the captured quarantine (and any pre-capture eventless strike counter) is cleared while any post-start local failure or replacement-session evidence retains its own count and deadline
 - **AND** a session that survived the quarantine window is reusable again instead of staying rejected forever
 - **AND** no durable row, janitor work, or account-health write was involved at any point
+
+#### Scenario: Adopted durable-only poison clears only after settlement and registration
+
+- **GIVEN** a session key carrying durable-only poison adopted during completion settlement with no post-start local failure or replacement-session evidence
+- **WHEN** settlement and fresh-anchor registration succeed, or the quarantine TTL elapses
+- **THEN** the adopted poison quarantine (and any pre-capture eventless strike counter) is cleared while any post-start local failure or replacement-session evidence retains its own count and deadline
+- **AND** if settlement or fresh-anchor registration fails, existing poison protection remains intact
+- **AND** no janitor work or account-health write was involved
 
 #### Scenario: Retry circuit opened by eventless failures quarantines the key
 

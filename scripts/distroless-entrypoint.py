@@ -33,8 +33,13 @@ def _migration_status(first_signal: int | None, child_returncode: int) -> int:
     return child_returncode
 
 
-def run_migration() -> int:
-    state = SupervisionState()
+def run_migration(
+    state: SupervisionState | None = None,
+    *,
+    restore_handlers: bool = True,
+) -> int:
+    if state is None:
+        state = SupervisionState()
 
     def forward_signal(signum: int, _frame: FrameType | None) -> None:
         if state.first_signal is None:
@@ -67,21 +72,34 @@ def run_migration() -> int:
         signal.signal(signal.SIGCHLD, previous_sigchld)
         previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, blocked_signals)
         try:
-            if state.first_signal is None and not (signal.sigpending() & blocked_signals):
+            pending_signals = signal.sigpending() & blocked_signals
+        finally:
+            # Unmask while forward_signal is still installed so any stop signal
+            # arriving after sigpending() is recorded rather than discarded by
+            # PID 1's SIG_DFL disposition.
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+        if state.first_signal is None and not pending_signals:
+            if restore_handlers:
                 signal.signal(signal.SIGTERM, previous_sigterm)
                 signal.signal(signal.SIGINT, previous_sigint)
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+            else:
+                if previous_sigterm == signal.SIG_IGN:
+                    signal.signal(signal.SIGTERM, previous_sigterm)
+                if previous_sigint == signal.SIG_IGN:
+                    signal.signal(signal.SIGINT, previous_sigint)
         # An interrupted launcher exits immediately. Keep its handlers in place
         # so a later stop signal cannot replace the recorded status on that path.
     return _migration_status(state.first_signal, child_returncode)
 
 
 def main() -> int:
-    migration_status = run_migration()
+    state = SupervisionState()
+    migration_status = run_migration(state, restore_handlers=False)
     if migration_status != 0:
         return migration_status
     os.environ["CODEX_LB_DATABASE_MIGRATE_ON_STARTUP"] = "false"
+    if state.first_signal is not None:
+        return _migration_status(state.first_signal, 0)
     # app.cli, not `fastapi run`: the CLI wires ws_max_size (websocket ingress
     # budget) and timeout_keep_alive into uvicorn, matching docker-entrypoint.sh.
     os.execv(sys.executable, [sys.executable, "-m", "app.cli", "--host", "0.0.0.0", "--port", "2455"])

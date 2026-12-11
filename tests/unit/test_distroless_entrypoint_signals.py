@@ -241,3 +241,117 @@ def test_pending_signal_during_restore_keeps_handlers_and_status(monkeypatch: py
     monkeypatch.setattr(os, "waitid", lambda *_args: WaitObservation(si_pid=CHILD_PID))
 
     assert run_migration() == 143
+
+
+def test_signal_after_pending_check_is_recorded_instead_of_discarded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    namespace = runpy.run_path(str(ENTRYPOINT), run_name="distroless_entrypoint_under_test")
+    run_migration = namespace["run_migration"]
+    assert isinstance(run_migration, MigrationRunner)
+    current_handlers: dict[int, ParentSignalHandler | signal.Handlers] = {
+        signal.SIGTERM: signal.SIG_DFL,
+        signal.SIGINT: signal.SIG_DFL,
+    }
+    blocked = False
+    pending_after_check = False
+
+    class CompletedChild:
+        pid = CHILD_PID
+
+        def wait(self) -> int:
+            return 0
+
+    def fake_signal(
+        signum: int,
+        handler: ParentSignalHandler | signal.Handlers,
+    ) -> ParentSignalHandler | signal.Handlers:
+        previous = current_handlers.get(signum, signal.SIG_DFL)
+        current_handlers[signum] = handler
+        return previous
+
+    def fake_sigpending() -> set[int]:
+        nonlocal pending_after_check
+        assert blocked
+        # Signal arrives after sigpending() returns empty while still masked.
+        pending_after_check = True
+        return set()
+
+    def fake_sigmask(how: int, _mask: set[int]) -> set[int]:
+        nonlocal blocked, pending_after_check
+        if how == signal.SIG_BLOCK:
+            blocked = True
+        elif how == signal.SIG_SETMASK:
+            blocked = False
+            if pending_after_check:
+                pending_after_check = False
+                handler = current_handlers[signal.SIGTERM]
+                if callable(handler):
+                    handler(signal.SIGTERM, None)
+        return set()
+
+    monkeypatch.setattr(signal, "signal", fake_signal)
+    monkeypatch.setattr(signal, "sigpending", fake_sigpending)
+    monkeypatch.setattr(signal, "pthread_sigmask", fake_sigmask)
+    monkeypatch.setattr(subprocess, "Popen", lambda _cmd: CompletedChild())
+    monkeypatch.setattr(os, "waitid", lambda *_args: WaitObservation(si_pid=CHILD_PID))
+
+    assert run_migration() == 143
+    assert callable(current_handlers[signal.SIGTERM])
+    assert callable(current_handlers[signal.SIGINT])
+
+
+def test_main_keeps_recording_handlers_until_execv_and_aborts_on_late_signal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    namespace = runpy.run_path(str(ENTRYPOINT), run_name="distroless_entrypoint_under_test")
+    main_fn = namespace["main"]
+    current_handlers: dict[int, ParentSignalHandler | signal.Handlers] = {
+        signal.SIGTERM: signal.SIG_DFL,
+        signal.SIGINT: signal.SIG_DFL,
+    }
+    exec_calls: list[tuple[str, list[str]]] = []
+
+    class CompletedChild:
+        pid = CHILD_PID
+
+        def wait(self) -> int:
+            return 0
+
+    def fake_signal(
+        signum: int,
+        handler: ParentSignalHandler | signal.Handlers,
+    ) -> ParentSignalHandler | signal.Handlers:
+        previous = current_handlers.get(signum, signal.SIG_DFL)
+        current_handlers[signum] = handler
+        return previous
+
+    def fake_execv(path: str, argv: list[str]) -> None:
+        exec_calls.append((path, argv))
+
+    def fake_waitid(*_args: object) -> WaitObservation:
+        return WaitObservation(si_pid=CHILD_PID)
+
+    original_environ = os.environ.copy()
+    monkeypatch.setattr(signal, "signal", fake_signal)
+    monkeypatch.setattr(signal, "sigpending", set)
+    monkeypatch.setattr(signal, "pthread_sigmask", lambda _how, _mask: set())
+    monkeypatch.setattr(subprocess, "Popen", lambda _cmd: CompletedChild())
+    monkeypatch.setattr(os, "waitid", fake_waitid)
+    monkeypatch.setattr(os, "execv", fake_execv)
+
+    def inject_late_signal_on_setmask(how: int, _mask: set[int]) -> set[int]:
+        if how == signal.SIG_SETMASK:
+            # Verify SIG_DFL was not restored and deliver late SIGTERM before execv.
+            handler = current_handlers[signal.SIGTERM]
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
+        return set()
+
+    monkeypatch.setattr(signal, "pthread_sigmask", inject_late_signal_on_setmask)
+    try:
+        assert main_fn() == 143
+        assert exec_calls == []
+    finally:
+        os.environ.clear()
+        os.environ.update(original_environ)

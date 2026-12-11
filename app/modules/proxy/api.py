@@ -5387,10 +5387,15 @@ def _shape_source_responses_payload(
         or (api_key.allowed_reasoning_efforts is not None and payload._codex_lb_client_reasoning_effort is not None)
     ):
         normalize_source_reasoning_aliases(source_payload)
+    request_reasoning_effort = (
+        payload._codex_lb_request_reasoning_effort
+        if payload._codex_lb_configuration_update_effort is not None
+        else (payload._codex_lb_request_reasoning_effort or payload._codex_lb_client_reasoning_effort)
+    )
     source_reasoning_effort = (
         api_key.enforced_reasoning_effort
         if api_key is not None and api_key.enforced_reasoning_effort is not None
-        else payload._codex_lb_client_reasoning_effort
+        else request_reasoning_effort
     )
     if source_reasoning_effort is not None and not preserve_materialized_provider_alias:
         source_reasoning_effort = resolve_wire_reasoning_effort(source_reasoning_effort)

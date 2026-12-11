@@ -4,15 +4,7 @@
 
 ### Requirement: Usage-limit messages classify as account rate limits
 
-When an upstream error envelope carries a message asserting that the account's usage limit has been reached, and its normalized error code is the `upstream_error` value a missing code normalizes to, the proxy MUST classify the failure `rate_limit`. The override is deliberately limited to that one code.
-
-A code that already carries its own classification decision — a rate-limit or quota code, `overloaded_error`, or any other transient code — keeps it, so this requirement cannot silently reverse "Model-capacity messages are retryable transient failures" or the rule that `overloaded_error` stays retryable regardless of status. `invalid_request_error` is excluded for a different reason and it is the sharper one: that envelope is how upstream rejects a request, and a rejection frequently quotes the request back. A message reading the phrase out of content the client supplied would bench an account that is perfectly healthy, and benching is the expensive direction — the account leaves the pool until its reset deadline. An envelope that carries no code at all cannot be quoting anything. Such a failure MUST NOT be classified `retryable_transient`, MUST NOT be treated as a burst rejection, and MUST NOT be answered with same-account backoff: the account is out of quota, so waiting on it cannot succeed.
-
-This requirement does not change the classification of an envelope that already carries a quota or rate-limit code; that case keeps the stronger classification it has today.
-
-Reclassification MUST NOT remove client-visible retry guidance. A rejection that would previously have surfaced with a `Retry-After` hint MUST still carry one, or an `error.resets_at`, when it reaches the client.
-
-Message matching MUST be punctuation-insensitive and MUST NOT depend on the HTTP status, because upstream delivers this message both as an HTTP body and as a serialized `response.failed` frame that carries no status.
+The proxy MUST classify a direct usage-limit assertion as `rate_limit` when the normalized upstream code is `upstream_error`. Match the assertion without depending on internal punctuation or HTTP status. Other error codes MUST keep their classifications. Reclassification MUST preserve client retry guidance through `Retry-After` or `error.resets_at`.
 
 #### Scenario: Code-less usage-limit 429 rotates instead of backing off
 
@@ -20,6 +12,11 @@ Message matching MUST be punctuation-insensitive and MUST NOT depend on the HTTP
 - **THEN** `classify_upstream_failure` returns `failure_class = "rate_limit"`
 - **AND** the failure is not a burst rejection
 - **AND** an unbound request excludes the account and continues the pool walk instead of waiting 1 s / 2 s / 4 s on it
+
+#### Scenario: Reported text does not assert exhaustion
+
+- **WHEN** a code-less rejection mentions the usage-limit phrase inside a description or negation
+- **THEN** the mentioned phrase does not change the failure classification
 
 #### Scenario: A request rejection is never read from its message
 
@@ -35,19 +32,14 @@ Message matching MUST be punctuation-insensitive and MUST NOT depend on the HTTP
 
 ### Requirement: Model-capacity rejections do not exclude the account from the pool walk
 
-A rejection whose message says the selected model is at capacity describes the requested model, not the selected account. When the proxy decides whether a pre-visible failure justifies excluding the selected account for the remainder of the request, a model-capacity rejection MUST NOT justify that exclusion — but only for a failure class whose account-health write leaves the account selectable.
-
-A rejection that benches the account is the opposite case and MUST still exclude it. A `rate_limit` or `quota` classification persists a status and a reset deadline, so selection will not offer that account again regardless of what the walk decides; reporting it as "do not exclude" would hand the walk a candidate selection cannot use, and would make the two answers contradict each other for the one envelope that carries both a benching code and the capacity message. The health write is the authority on whether an account is benched; the capacity carve-out applies to the walkable classes it leaves alone.
-
-The account-health write, the persisted status, the reset deadline and the model-capacity replay wait are unchanged by this requirement: it governs account selection only.
-
-The exclusion answer the classifier reports MUST be the selection predicate, not an exhaustion predicate. It is true for every pre-visible failure the walk may move away from — `rate_limit`, `quota` and `retryable_transient` alike, which includes the code-less burst 429 that "An unbound burst rejection walks instead of surfacing" requires to be excluded — and false only when the rejection is a model-capacity one. A field that answers "was this account exhaustion" instead collapses the burst rejection and the capacity rejection to the same value and cannot drive the walk. A message that asserts the usage limit MUST take precedence over a model-capacity match when both appear in one envelope, because the usage limit is account-scoped.
+The proxy MUST exclude accounts on pre-visible quota and rate-limit failures. It MUST also exclude on retryable transient failures unless the message only describes requested-model capacity. An account usage-limit assertion MUST take precedence over a capacity message. Capacity replay waits MUST still apply when the account remains selectable.
 
 #### Scenario: Capacity on a walkable class does not rotate the pool
 
 - **GIVEN** a pool of several selectable accounts and a request that is not owner-bound
 - **WHEN** the selected account returns a `retryable_transient` rejection whose message says the selected model is at capacity
-- **THEN** the account is not excluded, and the pool is not walked for a condition no account can serve
+- **THEN** the account remains eligible for reselection
+- **AND** the health write counts the failed attempts, including batched retries, without changing the account-wide transient error streak or burst and overload cooldowns
 
 #### Scenario: A benching code excludes even under a capacity message
 

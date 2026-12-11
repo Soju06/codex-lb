@@ -18350,9 +18350,7 @@ async def test_owner_forward_delivers_thread_selection_key_to_owner_route(
         async def validate_http_bridge_legacy_forward_anchor(self, **kwargs: Any) -> None:
             anchor_kwargs.update(kwargs)
 
-        async def http_bridge_turn_state_alias_is_synthesized(
-            self, turn_state: str, api_key_id: str | None
-        ) -> bool:
+        async def http_bridge_turn_state_alias_is_synthesized(self, turn_state: str, api_key_id: str | None) -> bool:
             del turn_state, api_key_id
             return False
 
@@ -50436,9 +50434,7 @@ async def test_retired_owner_rebuilt_request_state_keeps_turn_state_provenance(
 
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     turn_state = "http_turn_" + "f" * 32
-    stored_input_items: list[dict[str, Any]] = [
-        {"role": "user", "content": [{"type": "input_text", "text": "hello"}]}
-    ]
+    stored_input_items: list[dict[str, Any]] = [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}]
     full_input: list[dict[str, Any]] = [
         *stored_input_items,
         {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK"}]},

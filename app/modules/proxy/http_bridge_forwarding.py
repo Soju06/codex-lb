@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import hmac
 import json
+import re
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from typing import cast
@@ -28,6 +31,7 @@ from app.core.utils.request_id import get_request_id
 from app.core.utils.sse import format_sse_event
 from app.modules.api_keys.service import ApiKeyUsageReservationData
 from app.modules.proxy._service.http_bridge.helpers import _http_bridge_request_budget_seconds
+from app.modules.proxy.affinity import _CODEX_SELECTION_KEY_PREFIX
 
 # HTTP-only and hop-by-hop headers that must not be forwarded through the
 # internal bridge. These headers are either illegal in WebSocket handshakes or
@@ -61,6 +65,14 @@ HTTP_BRIDGE_RESERVATION_KEY_ID_HEADER = "x-codex-bridge-reservation-key-id"
 HTTP_BRIDGE_RESERVATION_MODEL_HEADER = "x-codex-bridge-reservation-model"
 HTTP_BRIDGE_AFFINITY_KIND_HEADER = "x-codex-bridge-affinity-kind"
 HTTP_BRIDGE_AFFINITY_KEY_HEADER = "x-codex-bridge-affinity-key"
+# The proxy's own thread selection key starts with a line feed (the
+# header-impossible namespace in ``affinity._CODEX_SELECTION_KEY_PREFIX``), so
+# it cannot travel in ``x-codex-bridge-affinity-key`` (#2655). Such a key is
+# carried here instead, as the padded URL-safe Base64 of its UTF-8 bytes. Every
+# other key keeps the plain header, byte for byte as before, and the text of a
+# plain key (``b64:`` included) has no special meaning. Signatures always cover
+# the decoded key.
+HTTP_BRIDGE_AFFINITY_KEY_B64_HEADER = "x-codex-bridge-affinity-key-b64"
 HTTP_BRIDGE_FILE_OWNER_HEADER = "x-codex-bridge-file-owner"
 HTTP_BRIDGE_ORIGINAL_UNANCHORED_HEADER = "x-codex-bridge-original-unanchored"
 HTTP_BRIDGE_SIGNATURE_VERSION_HEADER = "x-codex-bridge-signature-version"
@@ -129,6 +141,42 @@ class OwnerForwardRelayFailure(Exception):
     event_block: str
 
 
+_THREAD_AFFINITY_KIND = "thread_header"
+_THREAD_SELECTION_KEY_PATTERN = re.compile(
+    re.escape(_CODEX_SELECTION_KEY_PREFIX) + r":thread_header:(?:thread_only|process_thread):[0-9a-f]{64}"
+)
+
+
+def _is_thread_selection_affinity(kind: str | None, key: str | None) -> bool:
+    """Return whether this is the proxy's own thread key, the only key sent encoded."""
+
+    if kind != _THREAD_AFFINITY_KIND or key is None:
+        return False
+    return _THREAD_SELECTION_KEY_PATTERN.fullmatch(key) is not None
+
+
+def _encode_thread_selection_key(key: str) -> str:
+    return base64.urlsafe_b64encode(key.encode("utf-8")).decode("ascii")
+
+
+_URL_SAFE_BASE64_PATTERN = re.compile(r"(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{2}==|[A-Za-z0-9_-]{3}=)?")
+
+
+def _decode_thread_selection_key(value: str) -> str | None:
+    """Decode the encoded header strictly: canonical padded URL-safe Base64 of UTF-8 text."""
+
+    if not value or _URL_SAFE_BASE64_PATTERN.fullmatch(value) is None:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(value.encode("ascii"))
+        key = raw.decode("utf-8")
+    except (binascii.Error, ValueError):
+        return None
+    if base64.urlsafe_b64encode(raw).decode("ascii") != value:
+        return None
+    return key
+
+
 def _bridge_header_name_has_illegal_control_char(name: str) -> bool:
     return any(ord(char) < 32 or ord(char) == 127 for char in name)
 
@@ -157,12 +205,16 @@ def _reject_illegal_bridge_header_value(name: str, value: str | None) -> None:
 
 
 def _validate_bridge_forward_context_headers(context: HTTPBridgeForwardContext) -> None:
+    affinity_key = context.original_affinity_key
+    if _is_thread_selection_affinity(context.original_affinity_kind, affinity_key):
+        # Sent encoded in HTTP_BRIDGE_AFFINITY_KEY_B64_HEADER, never raw.
+        affinity_key = None
     for name, value in (
         (HTTP_BRIDGE_ORIGIN_INSTANCE_HEADER, context.origin_instance),
         (HTTP_BRIDGE_TARGET_INSTANCE_HEADER, context.target_instance),
         ("x-codex-turn-state", context.downstream_turn_state),
         (HTTP_BRIDGE_AFFINITY_KIND_HEADER, context.original_affinity_kind),
-        (HTTP_BRIDGE_AFFINITY_KEY_HEADER, context.original_affinity_key),
+        (HTTP_BRIDGE_AFFINITY_KEY_HEADER, affinity_key),
         (HTTP_BRIDGE_FILE_OWNER_HEADER, context.file_owner_account_id),
         (HTTP_BRIDGE_CLIENT_IP_HEADER, context.client_ip),
     ):
@@ -322,8 +374,7 @@ def build_owner_forward_headers(
     # filter_inbound_headers strips Authorization, but the owner instance
     # re-validates the client API key from this header (see
     # _validate_internal_bridge_api_key) before swapping in its own upstream
-    # access token. Preserve it so api_key_auth_enabled deployments still
-    # authenticate forwarded bridge requests.
+    # access token.
     authorization = next(
         (value for key, value in headers.items() if key.lower() == "authorization"),
         None,
@@ -340,7 +391,10 @@ def build_owner_forward_headers(
         forwarded[HTTP_BRIDGE_ORIGINAL_UNANCHORED_HEADER] = "1"
     if context.original_affinity_kind and context.original_affinity_key:
         forwarded[HTTP_BRIDGE_AFFINITY_KIND_HEADER] = context.original_affinity_kind
-        forwarded[HTTP_BRIDGE_AFFINITY_KEY_HEADER] = context.original_affinity_key
+        if _is_thread_selection_affinity(context.original_affinity_kind, context.original_affinity_key):
+            forwarded[HTTP_BRIDGE_AFFINITY_KEY_B64_HEADER] = _encode_thread_selection_key(context.original_affinity_key)
+        else:
+            forwarded[HTTP_BRIDGE_AFFINITY_KEY_HEADER] = context.original_affinity_key
     if context.file_owner_account_id:
         # This proof is accepted only with the full-context signature below;
         # the legacy primary signature intentionally remains byte-compatible.
@@ -420,14 +474,18 @@ def parse_forwarded_request(
         original_request_unanchored = False
     else:
         return None, _invalid_bridge_forward_signature_error()
+    original_affinity_kind = _optional_header(headers.get(HTTP_BRIDGE_AFFINITY_KIND_HEADER))
+    original_affinity_key, affinity_key_error = _forwarded_affinity_key(headers, affinity_kind=original_affinity_kind)
+    if affinity_key_error is not None:
+        return None, affinity_key_error
     context = HTTPBridgeForwardContext(
         origin_instance=headers.get(HTTP_BRIDGE_ORIGIN_INSTANCE_HEADER, "").strip() or "unknown",
         target_instance=target_instance,
         codex_session_affinity=_bool_header(headers.get(HTTP_BRIDGE_CODEX_AFFINITY_HEADER)),
         downstream_turn_state=_optional_header(headers.get("x-codex-turn-state")),
         original_request_unanchored=original_request_unanchored,
-        original_affinity_kind=_optional_header(headers.get(HTTP_BRIDGE_AFFINITY_KIND_HEADER)),
-        original_affinity_key=_optional_header(headers.get(HTTP_BRIDGE_AFFINITY_KEY_HEADER)),
+        original_affinity_kind=original_affinity_kind,
+        original_affinity_key=original_affinity_key,
         file_owner_account_id=_optional_header(headers.get(HTTP_BRIDGE_FILE_OWNER_HEADER)),
         client_ip=client_ip,
         reservation=_reservation_from_headers(headers),
@@ -500,6 +558,34 @@ def parse_forwarded_request(
     if not signature_valid:
         return None, _invalid_bridge_forward_signature_error()
     return HTTPBridgeForwardedRequest(context=context), None
+
+
+def _forwarded_affinity_key(
+    headers: Mapping[str, str],
+    *,
+    affinity_kind: str | None,
+) -> tuple[str | None, ProxyResponseError | None]:
+    encoded = headers.get(HTTP_BRIDGE_AFFINITY_KEY_B64_HEADER)
+    if encoded is None:
+        return _optional_header(headers.get(HTTP_BRIDGE_AFFINITY_KEY_HEADER)), None
+    if headers.get(HTTP_BRIDGE_AFFINITY_KEY_HEADER) is not None:
+        return None, _invalid_bridge_forward_affinity_key_error()
+    # The decoded key keeps its leading line feed: it is never stripped.
+    key = _decode_thread_selection_key(encoded.strip())
+    if key is None or not _is_thread_selection_affinity(affinity_kind, key):
+        return None, _invalid_bridge_forward_affinity_key_error()
+    return key, None
+
+
+def _invalid_bridge_forward_affinity_key_error() -> ProxyResponseError:
+    return ProxyResponseError(
+        400,
+        openai_error(
+            "bridge_forward_invalid",
+            "Internal bridge forward affinity key is invalid",
+            error_type="invalid_request_error",
+        ),
+    )
 
 
 def _invalid_bridge_forward_signature_error() -> ProxyResponseError:

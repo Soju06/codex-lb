@@ -76,6 +76,16 @@
       ]
     },
     {
+      "login": "loz100loz",
+      "name": "Ninjie",
+      "avatar_url": "https://avatars.githubusercontent.com/u/25230273?v=4",
+      "profile": "https://github.com/loz100loz",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
       "login": "Soju06",
       "name": "Soju06",
       "avatar_url": "https://avatars.githubusercontent.com/u/34199905?v=4",
@@ -237,6 +247,15 @@
       "contributions": [
         "code",
         "test"
+      ]
+    },
+    {
+      "login": "aacarcrash",
+      "name": "aacarcrash",
+      "avatar_url": "https://avatars.githubusercontent.com/u/29751759?v=4",
+      "profile": "https://github.com/aacarcrash",
+      "contributions": [
+        "code"
       ]
     },
     {
@@ -597,6 +616,15 @@
       ]
     },
     {
+      "login": "Bigbadboybob",
+      "name": "Lucas Klein",
+      "avatar_url": "https://avatars.githubusercontent.com/u/20326866?v=4",
+      "profile": "https://github.com/Bigbadboybob",
+      "contributions": [
+        "test"
+      ]
+    },
+    {
       "login": "Lotfree618",
       "name": "Lotfree",
       "avatar_url": "https://avatars.githubusercontent.com/u/91266981?v=4",
@@ -808,6 +836,16 @@
       "name": "n3crosis",
       "avatar_url": "https://avatars.githubusercontent.com/u/11072158?v=4",
       "profile": "https://github.com/n3crosis",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
+      "login": "DeanOuY",
+      "name": "Dean",
+      "avatar_url": "https://avatars.githubusercontent.com/u/22442060?v=4",
+      "profile": "https://github.com/DeanOuY",
       "contributions": [
         "code",
         "test"
@@ -1081,6 +1119,15 @@
       ]
     },
     {
+      "login": "monsterlag",
+      "name": "monsterlag",
+      "avatar_url": "https://avatars.githubusercontent.com/u/64719697?v=4",
+      "profile": "https://github.com/monsterlag",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
       "login": "fozbek",
       "name": "Fatih Özbek",
       "avatar_url": "https://avatars.githubusercontent.com/u/17993880?v=4",
@@ -1117,6 +1164,17 @@
       "profile": "https://github.com/yshishenya",
       "contributions": [
         "code"
+      ]
+    },
+    {
+      "login": "matthematics1137",
+      "name": "matthematics1137",
+      "avatar_url": "https://avatars.githubusercontent.com/u/113807100?v=4",
+      "profile": "https://github.com/matthematics1137",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
       ]
     },
     {
@@ -1573,6 +1631,17 @@
       ]
     },
     {
+      "login": "Tsury",
+      "name": "Tsury",
+      "avatar_url": "https://avatars.githubusercontent.com/u/4947581?v=4",
+      "profile": "https://github.com/Tsury",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
+    },
+    {
       "login": "uniskela",
       "name": "Uniskela",
       "avatar_url": "https://avatars.githubusercontent.com/u/104075208?v=4",
@@ -1597,6 +1666,16 @@
       "profile": "https://github.com/tubededentifrice-dev",
       "contributions": [
         "code"
+      ]
+    },
+    {
+      "login": "crudfifth",
+      "name": "CRUD5th-髙橋綱弥-",
+      "avatar_url": "https://avatars.githubusercontent.com/u/162397476?v=4",
+      "profile": "https://github.com/crudfifth",
+      "contributions": [
+        "code",
+        "test"
       ]
     },
     {
@@ -1648,6 +1727,16 @@
       ]
     },
     {
+      "login": "luisleo526",
+      "name": "Hao-Liang Wen",
+      "avatar_url": "https://avatars.githubusercontent.com/u/20812494?v=4",
+      "profile": "https://github.com/luisleo526",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
       "login": "SantaDiegoKairos",
       "name": "SantaDiegoKairos",
       "avatar_url": "https://avatars.githubusercontent.com/u/200135200?v=4",
@@ -1679,12 +1768,14 @@
       ]
     },
     {
-      "login": "Bigbadboybob",
-      "name": "Lucas Klein",
-      "avatar_url": "https://avatars.githubusercontent.com/u/20326866?v=4",
-      "profile": "https://github.com/Bigbadboybob",
+      "login": "husan42",
+      "name": "husan42",
+      "avatar_url": "https://avatars.githubusercontent.com/u/9379637?v=4",
+      "profile": "https://github.com/husan42",
       "contributions": [
-        "test"
+        "code",
+        "test",
+        "doc"
       ]
     }
   ],

@@ -63,6 +63,10 @@ class ProxyUpstreamError(AppError):
     error_type = "server_error"
 
 
+class ProxyUpstreamBadGatewayError(ProxyUpstreamError):
+    status_code = 502
+
+
 class ProxyRequiredCapabilityTransportError(AppError):
     status_code = 400
     code = "required_capability_transport_unsupported"

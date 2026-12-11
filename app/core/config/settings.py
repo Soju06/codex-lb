@@ -508,6 +508,12 @@ class Settings(BaseSettings):
     bulkhead_proxy_limit: int = Field(default=512, ge=0)
     bulkhead_dashboard_limit: int = Field(default=50, ge=0)
     dashboard_bootstrap_token: str | None = None
+    # Hands the operator's own Codex installs a pool account's current access
+    # token (``GET /api/codex/auth-share``) so they never hold the refresh token:
+    # ChatGPT rotates it, and a second holder refreshing revokes the pool's login.
+    # Unset key disables the route; only the comma-separated e-mails are shared.
+    codex_auth_share_key: str | None = None
+    codex_auth_share_emails: str = ""
     # T1 (topology). Address the dashboard tells operators to point clients at
     # (``GET /api/settings/runtime/connect-address``). Unset derives it from
     # the request host; a blank value collapses to unset.

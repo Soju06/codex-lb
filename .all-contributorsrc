@@ -1716,6 +1716,17 @@
         "code",
         "test"
       ]
+    },
+    {
+      "login": "husan42",
+      "name": "husan42",
+      "avatar_url": "https://avatars.githubusercontent.com/u/9379637?v=4",
+      "profile": "https://github.com/husan42",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
     }
   ],
   "contributorsPerLine": 7,

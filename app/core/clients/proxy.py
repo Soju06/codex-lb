@@ -377,6 +377,14 @@ class UpstreamProxyRouteTrace:
         self.fallback_used = None
 
 
+def _record_transport_error_route(
+    route_trace: UpstreamProxyRouteTrace | None,
+    exc: CodexTransportError,
+) -> None:
+    if route_trace is not None and exc.route is not None:
+        route_trace.record(route=exc.route, fallback_used=bool(exc.fallback_used))
+
+
 def _codex_route_transport_error_message(
     *,
     route: ResolvedUpstreamRoute | None,
@@ -2924,13 +2932,17 @@ async def _stream_responses_via_websocket(
         try:
             opener = getattr(active_codex_client, "open_ws_with_route_metadata", None)
             if callable(opener):
-                result = await opener(
-                    websocket_url,
-                    route=route,
-                    headers=headers,
-                    timeout=connect_timeout_seconds,
-                    max_msg_size=max_event_bytes,
-                )
+                try:
+                    result = await opener(
+                        websocket_url,
+                        route=route,
+                        headers=headers,
+                        timeout=connect_timeout_seconds,
+                        max_msg_size=max_event_bytes,
+                    )
+                except CodexTransportError as exc:
+                    _record_transport_error_route(route_trace, exc)
+                    raise
                 websocket = result.websocket
                 websocket_context = result.context
                 if route_trace is not None:
@@ -3908,7 +3920,11 @@ async def _stream_responses_with_session(
                     )
                 request_with_metadata = getattr(active_codex_client, "request_with_route_metadata", None)
                 if callable(request_with_metadata):
-                    result = await request_with_metadata("POST", url, route=route, **request_kwargs)
+                    try:
+                        result = await request_with_metadata("POST", url, route=route, **request_kwargs)
+                    except CodexTransportError as exc:
+                        _record_transport_error_route(route_trace, exc)
+                        raise
                     raw_resp = result.response
                     if route_trace is not None:
                         route_trace.record(route=result.route, fallback_used=result.fallback_used)
@@ -5013,7 +5029,11 @@ class _CompactCommandTransport:
                 }
                 request_with_metadata = getattr(active_codex_client, "request_with_route_metadata", None)
                 if callable(request_with_metadata):
-                    result = await request_with_metadata("POST", url, route=self.route, **request_kwargs)
+                    try:
+                        result = await request_with_metadata("POST", url, route=self.route, **request_kwargs)
+                    except CodexTransportError as exc:
+                        _record_transport_error_route(self.route_trace, exc)
+                        raise
                     raw_response = result.response
                     if self.route_trace is not None:
                         self.route_trace.record(route=result.route, fallback_used=result.fallback_used)
@@ -5464,7 +5484,11 @@ async def thread_goal_request(
             try:
                 request_with_metadata = getattr(active_codex_client, "request_with_route_metadata", None)
                 if callable(request_with_metadata):
-                    result = await request_with_metadata(request_method, url, route=route, **request_kwargs)
+                    try:
+                        result = await request_with_metadata(request_method, url, route=route, **request_kwargs)
+                    except CodexTransportError as exc:
+                        _record_transport_error_route(route_trace, exc)
+                        raise
                     response = result.response
                     if route_trace is not None:
                         route_trace.record(route=result.route, fallback_used=result.fallback_used)
@@ -5700,7 +5724,11 @@ async def codex_control_request(
                 }
                 request_with_metadata = getattr(active_codex_client, "request_with_route_metadata", None)
                 if callable(request_with_metadata):
-                    result = await request_with_metadata(request_method, url, **request_kwargs)
+                    try:
+                        result = await request_with_metadata(request_method, url, **request_kwargs)
+                    except CodexTransportError as exc:
+                        _record_transport_error_route(route_trace, exc)
+                        raise
                     response = result.response
                     if route_trace is not None:
                         route_trace.record(route=result.route, fallback_used=result.fallback_used)
@@ -5944,7 +5972,11 @@ async def _transcribe_audio_with_session(
                     "timeout": effective_total_timeout,
                 }
                 if callable(request_with_metadata):
-                    result = await request_with_metadata("POST", url, route=route, **request_kwargs)
+                    try:
+                        result = await request_with_metadata("POST", url, route=route, **request_kwargs)
+                    except CodexTransportError as exc:
+                        _record_transport_error_route(route_trace, exc)
+                        raise
                     response = result.response
                     if route_trace is not None:
                         route_trace.record(route=result.route, fallback_used=result.fallback_used)

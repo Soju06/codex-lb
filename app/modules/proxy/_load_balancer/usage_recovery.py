@@ -25,6 +25,7 @@ def _rate_limited_freshness_entry(
     if (
         long_window_entry is not None
         and long_window_entry.window == "monthly"
+        and long_window_entry.used_percent is None
         and capacity_for_plan(account.plan_type, "monthly") is None
     ):
         long_window_entry = None

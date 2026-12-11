@@ -853,6 +853,7 @@ async def test_proxy_sticky_switches_when_pinned_rate_limited(async_client, monk
         yield 'data: {"type":"response.completed","response":{"id":"resp_ok"}}\n\n'
 
     monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr("time.time", lambda: float(now_epoch))
 
     payload = {
         "model": "gpt-5.6-sol",
@@ -870,7 +871,9 @@ async def test_proxy_sticky_switches_when_pinned_rate_limited(async_client, monk
 
     # A fresh usage sample is not proof the upstream block ended. Reconnects
     # must not revive the soft-sticky owner while its weekly quota is exhausted.
-    monkeypatch.setattr("time.time", lambda: now_epoch + 5)
+    reconnect_epoch = now_epoch + 5
+    reconnect_at = datetime.fromtimestamp(reconnect_epoch, tz=timezone.utc).replace(tzinfo=None)
+    monkeypatch.setattr("time.time", lambda: float(reconnect_epoch))
     async with SessionLocal() as session:
         usage_repo = UsageRepository(session)
         await usage_repo.add_entry(
@@ -879,6 +882,7 @@ async def test_proxy_sticky_switches_when_pinned_rate_limited(async_client, monk
             window="primary",
             reset_at=now_epoch + 3600,
             window_minutes=300,
+            recorded_at=reconnect_at,
         )
         await usage_repo.add_entry(
             account_id=acc_a.id,
@@ -886,6 +890,7 @@ async def test_proxy_sticky_switches_when_pinned_rate_limited(async_client, monk
             window="secondary",
             reset_at=now_epoch + 5 * 24 * 3600,
             window_minutes=10080,
+            recorded_at=reconnect_at,
         )
         sticky_repo = StickySessionsRepository(session)
         await sticky_repo.upsert(

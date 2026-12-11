@@ -14,6 +14,7 @@ evidence rules.
 
 - **GIVEN** a sticky account was blocked by upstream `usage_limit_reached`
 - **AND** the local retry backoff elapsed but the upstream reset is in the future
+- **AND** the account has no usable credit override (neither unlimited credits nor a positive credit balance)
 - **WHEN** a post-block refresh reports primary usage below 100% and weekly usage at 100%
 - **THEN** early recovery does not clear the account's block
 - **AND** a replay-safe request can use another eligible account without changing its model or reasoning effort

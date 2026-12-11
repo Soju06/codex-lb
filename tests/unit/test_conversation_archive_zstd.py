@@ -459,6 +459,16 @@ def test_merge_crash_after_publish_does_not_duplicate_late_records(
         assert published_marker.is_file()
         assert gzip.decompress(source.read_bytes()) == late + b'{"request_id":"req_after_crash"}\n'
         assert _zstd_bytes(target) == expected
+        page = conversation_archive_service.read_archive_records(filename=None, limit=10, offset=0)
+        assert [record["request_id"] for record in page.records] == ["req_1", "req_late", "req_after_crash"]
+        by_gz = conversation_archive_service.read_archive_records(filename=source.name, limit=10, offset=0)
+        assert [record["request_id"] for record in by_gz.records] == ["req_1", "req_late", "req_after_crash"]
+        by_zst = conversation_archive_service.read_archive_records(filename=target.name, limit=10, offset=0)
+        assert [record["request_id"] for record in by_zst.records] == ["req_1", "req_late", "req_after_crash"]
+        assert conversation_archive.seal_gzip_archive(source)
+        assert _zstd_bytes(target) == expected + b'{"request_id":"req_after_crash"}\n'
+        assert not source.exists()
+        assert not published_marker.exists()
         return
     assert conversation_archive.seal_gzip_archive(source)
     assert _zstd_bytes(target) == expected + b'{"request_id":"req_after_crash"}\n'
@@ -753,3 +763,236 @@ def test_legacy_append_between_write_and_stat_keeps_validated_gzip_boundary(
     assert gzip.decompress(source.read_bytes()) == (
         original + b'{"request_id":"upgrade"}\n' + legacy + b'{"request_id":"opted-in"}\n'
     )
+
+
+def test_late_append_to_older_hour_uses_latest_observed_hour_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(conversation_archive, "archive_enabled", lambda: True)
+    (tmp_path / ".enable-zstd-sealing").touch()
+    hour10 = tmp_path / "2026-04-29T10.jsonl.gz"
+    hour11 = tmp_path / "2026-04-29T11.jsonl.gz"
+    original = _write_gzip_members(hour10, ["req_10"])
+    _write_gzip_members(hour11, ["req_11"])
+    _age(hour10, 3600)
+    _age(hour11, 3600)
+
+    retries: list[tuple[float, Callable[[], None]]] = []
+
+    class ImmediateThread:
+        def __init__(self, *, target: Callable[[], None], **_kwargs: object) -> None:
+            self.target = target
+
+        def start(self) -> None:
+            self.target()
+
+    class CapturedTimer:
+        def __init__(self, delay: float, callback: Callable[[], None]) -> None:
+            self.delay = delay
+            self.callback = callback
+            self.daemon = False
+
+        def start(self) -> None:
+            retries.append((self.delay, self.callback))
+
+    monkeypatch.setattr(conversation_archive.threading, "Thread", ImmediateThread)
+    monkeypatch.setattr(conversation_archive.threading, "Timer", CapturedTimer)
+    monkeypatch.setattr(conversation_archive, "_SEALED_UP_TO", {})
+    monkeypatch.setattr(conversation_archive, "_PENDING_SEAL_RETRIES", set())
+    monkeypatch.setattr(conversation_archive, "_SEAL_QUIET_SECONDS", 300.0)
+
+    conversation_archive._schedule_seal_of_closed_hours(hour11)
+    assert not hour10.exists()
+    assert hour11.exists()
+    assert not retries
+
+    late = _write_gzip_members(hour10, ["req_10_late"])
+    conversation_archive._schedule_seal_of_closed_hours(hour10)
+    assert conversation_archive._SEALED_UP_TO[tmp_path] == hour11.name
+    assert len(retries) == 1 and retries[0][0] > 0
+    assert hour10.exists()
+    assert hour11.exists()
+
+    _age(hour10, 3600)
+    retries.pop()[1]()
+    assert not hour10.exists()
+    assert hour11.exists()
+    assert _zstd_bytes(tmp_path / "2026-04-29T10.jsonl.zst") == original + late
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX read lock permissions")
+def test_reader_allows_inaccessible_lock_file_but_propagates_archive_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    _write_gzip_members(source, ["req_zst"])
+    assert conversation_archive.seal_gzip_archive(source)
+    _write_gzip_members(source, ["req_gz"])
+    (tmp_path / ".archive-write.lock").touch()
+
+    open_fd = os.open
+
+    def deny_lock_open(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], flags: int, *args, **kwargs):
+        if Path(os.fsdecode(path)).name == ".archive-write.lock":
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return open_fd(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny_lock_open)
+    monkeypatch.setattr(
+        conversation_archive_service, "get_settings", lambda: SimpleNamespace(conversation_archive_dir=tmp_path)
+    )
+
+    page = conversation_archive_service.read_archive_records(filename=None, limit=10, offset=0)
+    assert [record["request_id"] for record in page.records] == ["req_zst", "req_gz"]
+
+    def deny_archive_open(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], flags: int, *args, **kwargs):
+        if Path(os.fsdecode(path)) == source:
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return open_fd(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny_archive_open)
+    with pytest.raises(PermissionError):
+        conversation_archive_service.read_archive_records(filename=None, limit=10, offset=0)
+
+
+def test_new_archive_recovers_stable_legacy_damage_without_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    monkeypatch.setattr(conversation_archive, "_schedule_seal_of_closed_hours", lambda *_: None)
+    monkeypatch.setattr(conversation_archive, "_RECOVERY_CHECKED_PATHS", {})
+    monkeypatch.setattr(conversation_archive, "_EXTERNAL_GROWTH_SEEN", {})
+    monkeypatch.setattr(
+        conversation_archive_service, "get_settings", lambda: SimpleNamespace(conversation_archive_dir=tmp_path)
+    )
+
+    conversation_archive._append_record(source, {"request_id": "first"})
+    with source.open("ab") as fh:
+        fh.write(b"\x1f\x8b\x08truncated-member")
+
+    # Immediate append while a legacy peer may still be writing avoids quarantining.
+    conversation_archive._append_record(source, {"request_id": "while_live"})
+    assert not list(tmp_path.glob("*.corrupt-*"))
+
+    # Once damage has remained stable across the quiet period, opt-out appends recover it.
+    future = time.time() + conversation_archive._SEAL_QUIET_SECONDS + 10.0
+    monkeypatch.setattr(conversation_archive.time, "time", lambda: future)
+    conversation_archive._append_record(source, {"request_id": "after_quiet"})
+    assert len(list(tmp_path.glob("*.corrupt-*"))) == 1
+    page = conversation_archive_service.read_archive_records(filename=None, limit=10, offset=0)
+    assert [record["request_id"] for record in page.records] == ["first", "after_quiet"]
+
+
+def test_scheduler_releases_seal_lock_and_rolls_back_when_thread_start_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(conversation_archive, "archive_enabled", lambda: True)
+    (tmp_path / ".enable-zstd-sealing").touch()
+    active = tmp_path / "2026-04-29T11.jsonl.gz"
+    monkeypatch.setattr(conversation_archive, "_SEALED_UP_TO", {})
+    passes: list[str] = []
+    monkeypatch.setattr(
+        conversation_archive,
+        "_seal_pass",
+        lambda _dir, *, active_stem, **_kwargs: (passes.append(active_stem) or 0, None),
+    )
+
+    class FailingThread:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            raise RuntimeError("cannot start thread")
+
+    monkeypatch.setattr(conversation_archive.threading, "Thread", FailingThread)
+    conversation_archive._schedule_seal_of_closed_hours(active)
+
+    assert tmp_path not in conversation_archive._SEALED_UP_TO
+    assert conversation_archive._SEAL_LOCK.acquire(blocking=False)
+    conversation_archive._SEAL_LOCK.release()
+
+    monkeypatch.setattr(
+        conversation_archive.threading, "Thread", lambda *, target, **_kwargs: SimpleNamespace(start=target)
+    )
+    conversation_archive._schedule_seal_of_closed_hours(active)
+    assert passes == ["2026-04-29T11"]
+
+
+def test_retry_clears_pending_key_when_timer_start_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(conversation_archive, "archive_enabled", lambda: True)
+    (tmp_path / ".enable-zstd-sealing").touch()
+    active = tmp_path / "2026-04-29T11.jsonl.gz"
+    monkeypatch.setattr(conversation_archive, "_PENDING_SEAL_RETRIES", set())
+    started: list[Callable[[], None]] = []
+
+    class FailingTimer:
+        def __init__(self, _delay: float, _callback: Callable[[], None]) -> None:
+            self.daemon = False
+
+        def start(self) -> None:
+            raise RuntimeError("cannot start timer")
+
+    class RecordingTimer:
+        def __init__(self, _delay: float, callback: Callable[[], None]) -> None:
+            self.callback = callback
+            self.daemon = False
+
+        def start(self) -> None:
+            started.append(self.callback)
+
+    monkeypatch.setattr(conversation_archive.threading, "Timer", FailingTimer)
+    conversation_archive._arm_seal_retry(active, 1.0)
+    assert (active, True) not in conversation_archive._PENDING_SEAL_RETRIES
+
+    monkeypatch.setattr(conversation_archive.threading, "Timer", RecordingTimer)
+    conversation_archive._arm_seal_retry(active, 1.0)
+    assert len(started) == 1
+
+
+def test_explicit_hourly_zstd_filename_paginates_with_late_gzip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        conversation_archive_service, "get_settings", lambda: SimpleNamespace(conversation_archive_dir=tmp_path)
+    )
+    source = tmp_path / "2026-04-29T10.jsonl.gz"
+    _write_gzip_members(source, ["req_zst"])
+    assert conversation_archive.seal_gzip_archive(source)
+    _write_gzip_members(source, ["req_late"])
+
+    page = conversation_archive_service.read_archive_records(filename="2026-04-29T10.jsonl.zst", limit=1, offset=1)
+    assert page.total == 2
+    assert [record["request_id"] for record in page.records] == ["req_late"]
+
+    # Non-hourly zstd and plain jsonl filenames stay scoped to the named file.
+    (tmp_path / "2026-04-29.jsonl.zst").write_bytes(zstandard.ZstdCompressor().compress(b'{"request_id":"zst_only"}\n'))
+    _write_gzip_members(tmp_path / "2026-04-29.jsonl.gz", ["gz_daily"])
+    daily_page = conversation_archive_service.read_archive_records(filename="2026-04-29.jsonl.zst", limit=10, offset=0)
+    assert [record["request_id"] for record in daily_page.records] == ["zst_only"]
+
+    plain = tmp_path / "2026-04-29T10.jsonl"
+    plain.write_text('{"request_id":"plain_only"}\n', encoding="utf-8")
+    plain_page = conversation_archive_service.read_archive_records(filename=plain.name, limit=10, offset=0)
+    assert [record["request_id"] for record in plain_page.records] == ["plain_only"]
+
+
+def test_reader_retains_zstd_when_matching_gzip_member_lacks_trailer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        conversation_archive_service, "get_settings", lambda: SimpleNamespace(conversation_archive_dir=tmp_path)
+    )
+    record_line = b'{"request_id":"req_1"}\n'
+    (tmp_path / "2026-04-29T10.jsonl.zst").write_bytes(zstandard.ZstdCompressor().compress(record_line))
+    gz = tmp_path / "2026-04-29T10.jsonl.gz"
+    gz.write_bytes(gzip.compress(record_line)[:-8])
+
+    page = conversation_archive_service.read_archive_records(filename=None, limit=10, offset=0)
+    assert page.total == 1
+    assert [record["request_id"] for record in page.records] == ["req_1"]
+
+    # An intact redundant pair still returns its record only once.
+    gz.write_bytes(gzip.compress(record_line))
+    intact_page = conversation_archive_service.read_archive_records(filename=None, limit=10, offset=0)
+    assert intact_page.total == 1
+    assert [record["request_id"] for record in intact_page.records] == ["req_1"]

@@ -63,6 +63,8 @@ _BACKPRESSURE_SUPPRESSED_WARNINGS = 0
 _BACKPRESSURE_WARNING_LOCK = threading.Lock()
 # The size in each validated signature is the last known good compressed boundary.
 _RECOVERY_CHECKED_PATHS: dict[Path, tuple[int, int, int, int]] = {}
+# Track when unvalidated growth was last modified externally: (dev, inode, size, since_epoch).
+_EXTERNAL_GROWTH_SEEN: dict[Path, tuple[int, int, int, float]] = {}
 _DISK_PRESSURE_PAUSE_SECONDS = 60.0
 _DISK_PRESSURE_WARNING_INTERVAL_SECONDS = 300.0
 _DISK_PRESSURE_PAUSED_UNTIL = 0.0
@@ -387,21 +389,41 @@ def _append_records(items: Sequence[tuple[Path, Mapping[str, Any], int]]) -> Non
                 with _archive_append_guard(path.parent) as sealing_enabled:
                     if sealing_enabled:
                         _recover_published_gzip(path, _zstd_path(path), require_opt_in=True)
+                    resolved_path = path.resolve()
                     validated = _recover_corrupt_gzip_archive(path, validate_growth=sealing_enabled)
                     if len(records) == 1:
                         _write_gzip_jsonl_record(path, records[0])
                     else:
                         _write_gzip_jsonl_records(path, records)
+                    post_signature = _file_signature(path)
                     if validated:
-                        resolved_path = path.resolve()
                         if sealing_enabled:
-                            _RECOVERY_CHECKED_PATHS[resolved_path] = _file_signature(path)
-                        elif resolved_path not in _RECOVERY_CHECKED_PATHS:
-                            # With legacy writers active, only the empty boundary is safe on a new file.
-                            dev, inode, _, modified = _file_signature(path)
-                            _RECOVERY_CHECKED_PATHS[resolved_path] = (dev, inode, 0, modified)
+                            _RECOVERY_CHECKED_PATHS[resolved_path] = post_signature
+                            _EXTERNAL_GROWTH_SEEN.pop(resolved_path, None)
+                        else:
+                            if resolved_path not in _RECOVERY_CHECKED_PATHS:
+                                # With legacy writers active, only the empty boundary is safe on a new file.
+                                dev, inode, _, modified = post_signature
+                                _RECOVERY_CHECKED_PATHS[resolved_path] = (dev, inode, 0, modified)
+                            _EXTERNAL_GROWTH_SEEN[resolved_path] = (
+                                post_signature[0],
+                                post_signature[1],
+                                post_signature[2],
+                                min(time.time(), post_signature[3] / 1_000_000_000),
+                            )
+                    else:
+                        seen = _EXTERNAL_GROWTH_SEEN.get(resolved_path)
+                        if seen is not None and seen[:2] == post_signature[:2]:
+                            _EXTERNAL_GROWTH_SEEN[resolved_path] = (
+                                post_signature[0],
+                                post_signature[1],
+                                post_signature[2],
+                                seen[3],
+                            )
             except Exception as exc:
-                _RECOVERY_CHECKED_PATHS.pop(path.resolve(), None)
+                resolved_path = path.resolve()
+                _RECOVERY_CHECKED_PATHS.pop(resolved_path, None)
+                _EXTERNAL_GROWTH_SEEN.pop(resolved_path, None)
                 if _is_disk_pressure_error(exc):
                     _pause_archive_for_disk_pressure(path, exc)
                     return
@@ -433,7 +455,7 @@ def archive_append_read_lock(directory: Path) -> Generator[bool]:
         return
     try:
         fd = os.open(directory / _APPEND_LOCK_NAME, os.O_RDONLY)
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
         yield False
         return
     try:
@@ -611,20 +633,37 @@ def _recover_corrupt_gzip_archive(path: Path, *, validate_growth: bool) -> bool:
         signature = _file_signature(path)
     except FileNotFoundError:
         _RECOVERY_CHECKED_PATHS.pop(resolved_path, None)
+        _EXTERNAL_GROWTH_SEEN.pop(resolved_path, None)
         return True
     cached = _RECOVERY_CHECKED_PATHS.get(resolved_path)
     if cached == signature:
+        _EXTERNAL_GROWTH_SEEN.pop(resolved_path, None)
         return True
     offset = 0
     if cached is not None and cached[:2] == signature[:2] and cached[2] < signature[2]:
-        # A legacy peer may still be writing the suffix without the append lock.
+        # A legacy peer may still be writing the suffix without the append lock; wait until growth is stable.
         if not validate_growth:
-            return False
+            now = time.time()
+            seen = _EXTERNAL_GROWTH_SEEN.get(resolved_path)
+            if seen is not None and seen[:3] == signature[:3]:
+                since = seen[3]
+            else:
+                since = min(now, signature[3] / 1_000_000_000)
+            if now - since < _SEAL_QUIET_SECONDS:
+                _EXTERNAL_GROWTH_SEEN[resolved_path] = (signature[0], signature[1], signature[2], since)
+                return False
         offset = cached[2]
     _RECOVERY_CHECKED_PATHS.pop(resolved_path, None)
+    _EXTERNAL_GROWTH_SEEN.pop(resolved_path, None)
     if signature[2] == 0:
         return True
-    readable = _gzip_archive_is_readable(path, offset=offset)
+    zstd_target = _zstd_path(path)
+    published_offset = published_gzip_offset(path, zstd_target, source_signature=signature)
+    check_offset = max(offset, published_offset) if published_offset is not None else offset
+    if check_offset >= signature[2]:
+        readable = True
+    else:
+        readable = _gzip_archive_is_readable(path, offset=check_offset)
     if not validate_growth and _file_signature(path) != signature:
         # The read may have completed a member that was still partial when we took its signature.
         return False
@@ -632,24 +671,54 @@ def _recover_corrupt_gzip_archive(path: Path, *, validate_growth: bool) -> bool:
         _RECOVERY_CHECKED_PATHS[resolved_path] = signature
         return True
 
+    if not validate_growth and _file_signature(path) != signature:
+        return False
+
     timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     backup = path.with_name(f"{path.name}.corrupt-{timestamp}")
     recovered = path.with_name(f".{path.name}.recovered-{timestamp}")
     recovered_count = 0
     try:
-        with gzip.open(path, "rb") as source, recovered.open("wb") as target:
-            while True:
-                try:
-                    line = source.readline()
-                except (EOFError, gzip.BadGzipFile, zlib.error):
-                    break
-                if not line:
-                    break
-                target.write(gzip.compress(line))
-                recovered_count += 1
+        preserve_prefix = (
+            published_offset if published_offset is not None and 0 < published_offset <= signature[2] else 0
+        )
+        with path.open("rb") as raw, recovered.open("wb") as target:
+            if preserve_prefix:
+                remaining = preserve_prefix
+                while remaining > 0:
+                    chunk = raw.read(min(_ZSTD_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        raise EOFError("Unexpected EOF while copying published gzip prefix")
+                    target.write(chunk)
+                    remaining -= len(chunk)
+            with gzip.GzipFile(fileobj=raw, mode="rb") as source:
+                while True:
+                    try:
+                        line = source.readline()
+                    except (EOFError, gzip.BadGzipFile, zlib.error):
+                        break
+                    if not line:
+                        break
+                    target.write(gzip.compress(line))
+                    recovered_count += 1
         path.replace(backup)
         recovered.replace(path)
-        _RECOVERY_CHECKED_PATHS[resolved_path] = _file_signature(path)
+        new_signature = _file_signature(path)
+        if preserve_prefix:
+            parsed = _parse_publish_marker(path)
+            if parsed is not None:
+                _source_id, target_id, prefix_hash = parsed
+                _publish_marker(path).write_text(
+                    json.dumps(
+                        [
+                            [new_signature[1], preserve_prefix, new_signature[3]],
+                            target_id,
+                            *([prefix_hash] if prefix_hash is not None else []),
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+        _RECOVERY_CHECKED_PATHS[resolved_path] = new_signature
         logger.warning(
             "Recovered readable conversation archive prefix from corrupt gzip file",
             extra={
@@ -699,12 +768,24 @@ def _schedule_seal_of_closed_hours(active_path: Path, *, retry: bool = False) ->
     if not _runtime_sealing_enabled(directory):
         _SEALED_UP_TO.pop(directory, None)
         return
-    if not retry and _SEALED_UP_TO.get(directory) == active_path.name:
+    previous_name = _SEALED_UP_TO.get(directory)
+    candidate_stem = active_path.name.removesuffix(_GZIP_SUFFIX)
+    if (
+        previous_name is not None
+        and is_hourly_archive_stem(previous_name.removesuffix(_GZIP_SUFFIX))
+        and (not is_hourly_archive_stem(candidate_stem) or active_path.name < previous_name)
+    ):
+        effective_path = directory / previous_name
+        force_scan = True
+    else:
+        effective_path = active_path
+        force_scan = retry
+    if not force_scan and previous_name == effective_path.name:
         return
     if not _SEAL_LOCK.acquire(blocking=False):
-        _arm_seal_retry(active_path, _SEAL_RETRY_SLACK_SECONDS, retry=retry)
+        _arm_seal_retry(effective_path, _SEAL_RETRY_SLACK_SECONDS, retry=force_scan)
         return
-    _SEALED_UP_TO[directory] = active_path.name
+    _SEALED_UP_TO[directory] = effective_path.name
 
     def run() -> None:
         retry_in: float | None = None
@@ -713,7 +794,7 @@ def _schedule_seal_of_closed_hours(active_path: Path, *, retry: bool = False) ->
                 return
             _sealed, retry_in = _seal_pass(
                 directory,
-                active_stem=active_path.name.removesuffix(_GZIP_SUFFIX),
+                active_stem=effective_path.name.removesuffix(_GZIP_SUFFIX),
                 quiet_seconds=_SEAL_QUIET_SECONDS,
                 require_opt_in=True,
             )
@@ -724,9 +805,17 @@ def _schedule_seal_of_closed_hours(active_path: Path, *, retry: bool = False) ->
                 _SEALED_UP_TO.pop(directory, None)
             _SEAL_LOCK.release()
         if retry_in is not None:
-            _arm_seal_retry(active_path, retry_in + _SEAL_RETRY_SLACK_SECONDS)
+            _arm_seal_retry(effective_path, retry_in + _SEAL_RETRY_SLACK_SECONDS)
 
-    threading.Thread(target=run, name="conversation-archive-sealer", daemon=True).start()
+    try:
+        threading.Thread(target=run, name="conversation-archive-sealer", daemon=True).start()
+    except Exception:
+        if previous_name is None:
+            _SEALED_UP_TO.pop(directory, None)
+        else:
+            _SEALED_UP_TO[directory] = previous_name
+        _SEAL_LOCK.release()
+        logger.warning("Failed to start conversation archive sealer thread", exc_info=True)
 
 
 def _arm_seal_retry(active_path: Path, delay: float, *, retry: bool = True) -> None:
@@ -740,12 +829,17 @@ def _arm_seal_retry(active_path: Path, delay: float, *, retry: bool = True) -> N
 
     def run() -> None:
         with _SEAL_RETRY_LOCK:
-            _PENDING_SEAL_RETRIES.remove(key)
+            _PENDING_SEAL_RETRIES.discard(key)
         _schedule_seal_of_closed_hours(active_path, retry=retry)
 
-    timer = threading.Timer(delay, run)
-    timer.daemon = True
-    timer.start()
+    try:
+        timer = threading.Timer(delay, run)
+        timer.daemon = True
+        timer.start()
+    except Exception:
+        with _SEAL_RETRY_LOCK:
+            _PENDING_SEAL_RETRIES.discard(key)
+        logger.warning("Failed to start conversation archive seal retry timer", exc_info=True)
 
 
 def seal_closed_archive_hours(directory: Path, *, active_stem: str, quiet_seconds: float | None = None) -> int:
@@ -814,25 +908,95 @@ def _publish_marker(path: Path) -> Path:
     return path.with_name(f".{path.name}.published")
 
 
+def _stream_sha256(raw: IO[bytes], *, limit: int) -> str:
+    digest = hashlib.sha256()
+    remaining = limit
+    while remaining > 0:
+        chunk = raw.read(min(_ZSTD_CHUNK_BYTES, remaining))
+        if not chunk:
+            raise EOFError("Unexpected EOF while hashing published gzip prefix")
+        digest.update(chunk)
+        remaining -= len(chunk)
+    return digest.hexdigest()
+
+
+def _parse_publish_marker(path: Path) -> tuple[list[int], list[int], str | None] | None:
+    try:
+        payload = json.loads(_publish_marker(path).read_bytes())
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+    if not isinstance(payload, list) or len(payload) not in {2, 3}:
+        return None
+    source_version, target_version = payload[0], payload[1]
+    prefix_hash = payload[2] if len(payload) == 3 else None
+    if prefix_hash is not None and not isinstance(prefix_hash, str):
+        return None
+    if not all(
+        isinstance(version, list) and len(version) in {3, 4} and all(isinstance(item, int) for item in version)
+        for version in (source_version, target_version)
+    ):
+        return None
+    source_id = source_version[1:] if len(source_version) == 4 else source_version
+    target_id = target_version[1:] if len(target_version) == 4 else target_version
+    return source_id, target_id, prefix_hash
+
+
+def published_gzip_offset(
+    path: Path,
+    target: Path,
+    *,
+    source_signature: tuple[int, int, int, int] | None = None,
+    target_signature: tuple[int, int, int, int] | None = None,
+    source_stream: IO[bytes] | None = None,
+) -> int | None:
+    """Return the compressed byte offset of ``path`` already incorporated into ``target``, if any."""
+    parsed = _parse_publish_marker(path)
+    if parsed is None:
+        return None
+    source_id, target_id, prefix_hash = parsed
+    try:
+        src_sig = source_signature if source_signature is not None else _file_signature(path)
+        tgt_sig = target_signature if target_signature is not None else _file_signature(target)
+    except FileNotFoundError:
+        return None
+    if list(tgt_sig[1:]) != target_id:
+        return None
+    if list(src_sig[1:]) == source_id:
+        return src_sig[2]
+    if prefix_hash is not None and src_sig[1] == source_id[0] and src_sig[2] >= source_id[1]:
+        try:
+            if source_stream is not None:
+                source_stream.seek(0)
+                actual_hash = _stream_sha256(source_stream, limit=source_id[1])
+                source_stream.seek(0)
+            else:
+                with path.open("rb") as raw:
+                    actual_hash = _stream_sha256(raw, limit=source_id[1])
+        except (OSError, EOFError):
+            return None
+        if actual_hash == prefix_hash:
+            return source_id[1]
+    return None
+
+
 def gzip_is_published(path: Path, target: Path) -> bool:
     """Check whether a published zstd file already contains this exact late gzip file."""
     try:
-        pair = json.loads(_publish_marker(path).read_bytes())
-        # A filesystem's file ID is shared; the device number belongs to the local mount.
-        source_id = list(_file_signature(path)[1:])
-        target_id = list(_file_signature(target)[1:])
-        return pair == [source_id, target_id] or (
-            isinstance(pair, list)
-            and len(pair) == 2
-            and all(isinstance(version, list) and len(version) == 4 for version in pair)
-            and [version[1:] for version in pair] == [source_id, target_id]
-        )
-    except (FileNotFoundError, ValueError):
+        return published_gzip_offset(path, target) == _file_signature(path)[2]
+    except FileNotFoundError:
         return False
 
 
 def _recover_published_gzip(path: Path, target: Path, *, require_opt_in: bool = False) -> bool:
-    published = gzip_is_published(path, target)
+    try:
+        source_size = _file_signature(path)[2]
+    except FileNotFoundError:
+        return False
+    offset = published_gzip_offset(path, target)
+    if offset is not None and offset < source_size:
+        # Later appends sit after the incorporated prefix; keep both the file and marker until merged.
+        return False
+    published = offset is not None
     if require_opt_in and not _automatic_sealing_enabled(path.parent):
         return False
     if published:
@@ -876,13 +1040,20 @@ def _complete_zstd_chunks(path: Path) -> Generator[bytes]:
         yield from _complete_zstd_stream_chunks(raw)
 
 
-def zstd_stream_is_prefix_of_gzip(gz: gzip.GzipFile, raw: IO[bytes]) -> bool:
-    """Compare open streams without closing them, validating all zstd frames."""
+def zstd_stream_prefix_len_of_gzip(gz: gzip.GzipFile, raw: IO[bytes]) -> int | None:
+    """Return decompressed byte length of ``raw`` if it is a leading prefix of ``gz``; else ``None``."""
     matches = True
+    total = 0
     for expected in _complete_zstd_stream_chunks(raw):
+        total += len(expected)
         if matches and _read_exact(gz, len(expected)) != expected:
             matches = False
-    return matches
+    return total if matches else None
+
+
+def zstd_stream_is_prefix_of_gzip(gz: gzip.GzipFile, raw: IO[bytes]) -> bool:
+    """Compare open streams without closing them, validating all zstd frames."""
+    return zstd_stream_prefix_len_of_gzip(gz, raw) is not None
 
 
 def zstd_is_prefix_of_gzip(gzip_path: Path, zstd_path: Path) -> bool:
@@ -927,6 +1098,7 @@ def _seal_gzip_archive(path: Path, *, quiet_seconds: float, require_opt_in: bool
     partial: Path | None = None
     write_lock = path.parent / _APPEND_LOCK_NAME
     source_signature: tuple[int, int, int, int] | None = None
+    published_offset: int | None = None
     try:
         with _archive_file_lock(write_lock):
             if require_opt_in and not _runtime_sealing_enabled(path.parent):
@@ -939,20 +1111,24 @@ def _seal_gzip_archive(path: Path, *, quiet_seconds: float, require_opt_in: bool
                 return False, None
             if _recover_published_gzip(path, target, require_opt_in=require_opt_in):
                 return True, None
+            published_offset = published_gzip_offset(path, target, source_signature=source_signature)
         # Only the process holding the sealer lock can own a staging file here.
         for abandoned in path.parent.glob(f"{staging_prefix}*.partial"):
             abandoned.unlink(missing_ok=True)
         target_signature: tuple[int, int, int, int] | None = None
         keep_target_content = False
         if target.exists():
-            try:
-                keep_target_content = not zstd_is_prefix_of_gzip(path, target)
-            except zstandard.ZstdError:
-                logger.warning(
-                    "Cannot reconcile conversation archive gzip with existing zstd; keeping both",
-                    extra={"archive_file": str(path)},
-                )
-                return False, None
+            if published_offset is not None:
+                keep_target_content = True
+            else:
+                try:
+                    keep_target_content = not zstd_is_prefix_of_gzip(path, target)
+                except zstandard.ZstdError:
+                    logger.warning(
+                        "Cannot reconcile conversation archive gzip with existing zstd; keeping both",
+                        extra={"archive_file": str(path)},
+                    )
+                    return False, None
             target_signature = _file_signature(target)
         source_digest = hashlib.sha256()
         params = zstandard.ZstdCompressionParameters.from_level(
@@ -971,7 +1147,13 @@ def _seal_gzip_archive(path: Path, *, quiet_seconds: float, require_opt_in: bool
                 ):
                     for chunk in iter(lambda: reader.read(_ZSTD_CHUNK_BYTES), b""):
                         source_digest.update(chunk)
-            with gzip.open(path, "rb") as source:
+            with contextlib.ExitStack() as source_stack:
+                if published_offset:
+                    raw_source = source_stack.enter_context(path.open("rb"))
+                    raw_source.seek(published_offset)
+                    source: Any = source_stack.enter_context(gzip.GzipFile(fileobj=raw_source, mode="rb"))
+                else:
+                    source = source_stack.enter_context(gzip.open(path, "rb"))
                 with compressor.stream_writer(out, closefd=False) as writer:
                     for chunk in iter(lambda: source.read(_ZSTD_CHUNK_BYTES), b""):
                         source_digest.update(chunk)
@@ -999,8 +1181,11 @@ def _seal_gzip_archive(path: Path, *, quiet_seconds: float, require_opt_in: bool
                 return False, None
             if keep_target_content:
                 # If the process exits after replace but before unlink, do not merge the same gzip again.
+                with path.open("rb") as raw_source:
+                    source_prefix_sha256 = _stream_sha256(raw_source, limit=source_signature[2])
                 _publish_marker(path).write_text(
-                    json.dumps([source_signature[1:], _file_signature(partial)[1:]]), encoding="utf-8"
+                    json.dumps([list(source_signature[1:]), list(_file_signature(partial)[1:]), source_prefix_sha256]),
+                    encoding="utf-8",
                 )
             partial.replace(target)
             path.unlink()

@@ -19,9 +19,9 @@ import zstandard
 from app.core.config.settings import get_settings
 from app.core.conversation_archive import (
     archive_append_read_lock,
-    gzip_is_published,
     is_hourly_archive_stem,
-    zstd_stream_is_prefix_of_gzip,
+    published_gzip_offset,
+    zstd_stream_prefix_len_of_gzip,
 )
 
 _JSONL_SUFFIX = ".jsonl"
@@ -153,7 +153,7 @@ def _iter_lookup_records(paths: list[Path], *, explicit: bool = False) -> Iterat
         gz = candidates[0].with_name(stem + _GZIP_JSONL_SUFFIX)
         zs = candidates[0].with_name(stem + _ZSTD_JSONL_SUFFIX)
         with ExitStack() as stack:
-            explicit_hour = explicit and candidates[0] == gz and is_hourly_archive_stem(stem)
+            explicit_hour = explicit and candidates[0] in (gz, zs) and is_hourly_archive_stem(stem)
             if explicit and not explicit_hour:
                 path = candidates[0]
                 try:
@@ -175,20 +175,25 @@ def _iter_lookup_records(paths: list[Path], *, explicit: bool = False) -> Iterat
             opened, published = _open_compressed_snapshot(stack, zs, gz)
             if explicit_hour and not opened:
                 raise ConversationArchiveNotFoundError("Conversation archive file not found")
-            if published:
-                del opened[gz]
-            elif gz in opened and zs in opened:
+            skip_gz_bytes = 0
+            if not published and gz in opened and zs in opened:
+                prefix_len: int | None = None
                 try:
                     with gzip.GzipFile(fileobj=opened[gz], mode="rb") as uncompressed:
-                        prefix = zstd_stream_is_prefix_of_gzip(uncompressed, opened[zs])
-                    if prefix:
-                        del opened[zs]
-                except (OSError, EOFError, gzip.BadGzipFile, zlib.error, zstandard.ZstdError):
+                        prefix_len = zstd_stream_prefix_len_of_gzip(uncompressed, opened[zs])
+                        if prefix_len is not None:
+                            while uncompressed.read(65536):
+                                pass
+                            del opened[zs]
+                except (OSError, EOFError, gzip.BadGzipFile, zlib.error):
+                    if prefix_len is not None:
+                        skip_gz_bytes = prefix_len
+                except zstandard.ZstdError:
                     pass
                 for raw in opened.values():
                     raw.seek(0)
             for path, raw in opened.items():
-                fh = _text_from_binary(stack, path, raw)
+                fh = _text_from_binary(stack, path, raw, skip_bytes=skip_gz_bytes if path == gz else 0)
                 for record in _iter_records(fh):
                     yield path, record
 
@@ -206,7 +211,32 @@ def _open_compressed_snapshot(stack: ExitStack, zs: Path, gz: Path) -> tuple[dic
                     raw, version = sample
                     versions[path] = version
                     opened[path] = attempt.enter_context(_GzipSnapshot(raw, version.st_size)) if path == gz else raw
-                published = gz in opened and zs in opened and gzip_is_published(gz, zs)
+                published_offset: int | None = None
+                if gz in opened and zs in opened:
+                    gz_version = versions[gz]
+                    zs_version = versions[zs]
+                    published_offset = published_gzip_offset(
+                        gz,
+                        zs,
+                        source_signature=(
+                            gz_version.st_dev,
+                            gz_version.st_ino,
+                            gz_version.st_size,
+                            gz_version.st_mtime_ns,
+                        ),
+                        target_signature=(
+                            zs_version.st_dev,
+                            zs_version.st_ino,
+                            zs_version.st_size,
+                            zs_version.st_mtime_ns,
+                        ),
+                        source_stream=opened[gz],
+                    )
+                    if published_offset is not None:
+                        if published_offset >= gz_version.st_size:
+                            del opened[gz]
+                        else:
+                            opened[gz].seek(published_offset)
 
             if not locked:
                 # A first writer may have created the lock while the paths were opened.
@@ -216,7 +246,7 @@ def _open_compressed_snapshot(stack: ExitStack, zs: Path, gz: Path) -> tuple[dic
                         continue
 
             stack.enter_context(attempt.pop_all())
-            return opened, published
+            return opened, published_offset is not None
     raise OSError("Conversation archive changed while opening its compressed files")
 
 
@@ -263,11 +293,21 @@ class _GzipSnapshot(io.BufferedReader):
         return super().read(remaining if size is None or size < 0 else min(size, remaining))
 
 
-def _text_from_binary(stack: ExitStack, path: Path, raw: IO[bytes]) -> IO[str]:
+def _text_from_binary(stack: ExitStack, path: Path, raw: IO[bytes], *, skip_bytes: int = 0) -> IO[str]:
     if path.name.endswith(_ZSTD_JSONL_SUFFIX):
         reader = zstandard.ZstdDecompressor().stream_reader(raw, read_across_frames=True, closefd=False)
     else:
         reader = gzip.GzipFile(fileobj=raw, mode="rb")
+    if skip_bytes > 0:
+        remaining = skip_bytes
+        try:
+            while remaining > 0:
+                chunk = reader.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except (OSError, EOFError, gzip.BadGzipFile, zlib.error, zstandard.ZstdError):
+            return io.StringIO("")
     return stack.enter_context(io.TextIOWrapper(reader, encoding="utf-8"))
 
 

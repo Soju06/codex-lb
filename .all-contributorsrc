@@ -1698,22 +1698,22 @@
       ]
     },
     {
+      "login": "mgoulart",
+      "name": "Micah Goulart",
+      "avatar_url": "https://avatars.githubusercontent.com/u/1581297?v=4",
+      "profile": "https://github.com/mgoulart",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
       "login": "hanmin6",
       "name": "hanmin6",
       "avatar_url": "https://avatars.githubusercontent.com/u/226948540?v=4",
       "profile": "https://github.com/hanmin6",
       "contributions": [
         "doc",
-        "code",
-        "test"
-      ]
-    },
-    {
-      "login": "mgoulart",
-      "name": "Micah Goulart",
-      "avatar_url": "https://avatars.githubusercontent.com/u/1581297?v=4",
-      "profile": "https://github.com/mgoulart",
-      "contributions": [
         "code",
         "test"
       ]

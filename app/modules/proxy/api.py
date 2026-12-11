@@ -8548,14 +8548,9 @@ def _redact_realtime_live_websocket_scope(websocket: WebSocket, *, path: str) ->
 async def _validate_internal_bridge_api_key(
     request: Request,
 ) -> tuple[ApiKeyData | None, JSONResponse | None]:
-    dashboard_settings = await get_settings_cache().get()
-    if not dashboard_settings.api_key_auth_enabled:
-        return None, None
     try:
-        api_key = await _validate_proxy_api_key_authorization_for_connection(
-            request.headers.get("authorization"),
-            request,
-        )
+        # The signed bridge envelope already authenticates the forwarding peer.
+        api_key = await validate_proxy_api_key_authorization(request.headers.get("authorization"))
     except ProxyAuthError as exc:
         return None, JSONResponse(
             status_code=exc.status_code,

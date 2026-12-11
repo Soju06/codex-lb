@@ -677,6 +677,8 @@ class _ResponsesRawInputProvenance:
 class ResponsesRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     _codex_lb_client_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_request_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_configuration_update_effort: str | None = PrivateAttr(default=None)
     _codex_lb_provider_reasoning_effort_materialized: bool = PrivateAttr(default=False)
     _codex_lb_raw_input_provenance: _ResponsesRawInputProvenance | None = PrivateAttr(default=None)
     _codex_lb_input_shape_wire_version: str | None = PrivateAttr(default="2")
@@ -856,6 +858,8 @@ class ResponsesRequest(BaseModel):
 class ResponsesCompactRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     _codex_lb_client_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_request_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_configuration_update_effort: str | None = PrivateAttr(default=None)
 
     @model_validator(mode="before")
     @classmethod

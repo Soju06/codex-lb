@@ -96,6 +96,7 @@ from app.core.resilience.network_recovery import (
 from app.core.resilience.toggles import bind_resilience_toggles
 from app.core.types import JsonValue
 from app.core.upstream_proxy import UpstreamProxyRouteError
+from app.core.usage.logs import CANCELLED_STATUS, CONTROLLED_INTERRUPTION_ERROR_CODE
 from app.core.utils.request_id import get_request_id, reset_request_id, set_request_id
 from app.core.utils.sse import CODEX_KEEPALIVE_FRAME as CODEX_KEEPALIVE_FRAME  # noqa: F401
 from app.core.utils.sse import format_sse_event
@@ -428,6 +429,7 @@ from app.modules.proxy._service.websocket.helpers import (
     _record_websocket_responses_lite_acceptance,
     _record_websocket_stale_anchor_failure,
     _release_websocket_response_create_gate,
+    _retire_websocket_continuity_anchor,
     _rewrite_websocket_continuity_corruption_event,
     _rewrite_websocket_downstream_response_id,
     _rewrite_websocket_previous_response_owner_unavailable_event,
@@ -454,6 +456,7 @@ from app.modules.proxy._service.websocket.helpers import (
     _websocket_event_error_param,
     _websocket_event_error_type,
     _websocket_event_incomplete_reason,
+    _websocket_event_upstream_error,
     _websocket_full_resend_conflicts_with_visible_pending,
     _websocket_input_items_are_self_contained_fresh_replay,
     _websocket_owner_switch_has_other_pending_requests,
@@ -1167,6 +1170,8 @@ async def _process_and_forward_upstream_websocket_text(
                     exc_info=True,
                 )
             return True
+    if not suppress_downstream_event and parsed_frame.event_type == "response.completed":
+        upstream_control.completed_response_delivered = True
     if upstream_control.reconnect_requested:
         should_reconnect = upstream_control.replay_request_state is not None
         if not should_reconnect:
@@ -1272,6 +1277,8 @@ async def _process_upstream_websocket_transport_end(
     upstream_control: _WebSocketUpstreamControl,
     response_create_gate: asyncio.Semaphore,
     downstream_activity: _DownstreamWebSocketActivity,
+    continuity_state: _WebSocketContinuityState | None = None,
+    codex_session_affinity: bool = False,
 ) -> bool:
     """Finalize only requests that crossed this transport's send boundary."""
 
@@ -1289,6 +1296,30 @@ async def _process_upstream_websocket_transport_end(
         pending_requests,
         pending_lock=pending_lock,
     )
+    if codex_session_affinity and not reader_owned and upstream_control.completed_response_delivered:
+        async with client_send_lock:
+            async with pending_lock:
+                idle_codex_loss = not pending_requests and upstream_control.replay_request_state is None
+                if idle_codex_loss:
+                    if (
+                        continuity_state is not None
+                        and continuity_state.last_completed_connection_id == upstream_control.connection_id
+                    ):
+                        _retire_websocket_continuity_anchor(continuity_state)
+                    # Publish the disconnect before yielding to the close handshake.
+                    downstream_was_connected = not downstream_activity.disconnected
+                    downstream_activity.mark_disconnected()
+            if idle_codex_loss and downstream_was_connected:
+                try:
+                    await websocket.close(code=1012, reason="Upstream connection lost; reconnect with full context")
+                except Exception:
+                    _facade().logger.debug("Downstream already closed after idle upstream loss", exc_info=True)
+        if idle_codex_loss:
+            try:
+                await upstream.close()
+            except Exception:
+                _facade().logger.debug("Failed to close lost idle upstream websocket", exc_info=True)
+            return True
     replay_refusal_reasons: list[str] = []
     replay_request_state = None
     message_error_code = getattr(message, "error_code", None)
@@ -2445,6 +2476,12 @@ class _WebSocketMixin:
                         )
                         async with pending_lock:
                             pending_requests.append(response_create_request_state)
+                            if downstream_activity.disconnected:
+                                # The idle reader may close while preparation or
+                                # admission waits. Keep cleanup ownership, but
+                                # never dispatch after the reconnect notification.
+                                request_state_registered = True
+                                break
                             if shutdown_state.is_draining():
                                 # Register-first makes this barrier fail-closed
                                 # against a synchronous shutdown signal between
@@ -5329,6 +5366,8 @@ class _WebSocketMixin:
                         upstream_control=upstream_control,
                         response_create_gate=response_create_gate,
                         downstream_activity=downstream_activity,
+                        continuity_state=continuity_state,
+                        codex_session_affinity=codex_session_affinity,
                     ),
                     name=f"proxy-websocket-transport-end-{account_id_value}",
                 )
@@ -5456,6 +5495,12 @@ class _WebSocketMixin:
         parsed_frame: _ParsedUpstreamWebSocketFrame | None = None,
         clock: Clock | None = None,
     ) -> str:
+        """Apply one upstream frame and return the text to forward downstream.
+
+        Pending-request matching and replay guards retain account ownership.
+        Eligible retries carry the original health evidence and signal frame
+        suppression through upstream_control while a replay is staged.
+        """
         proxy = cast(_WebSocketServiceProtocol, self)
         # The reader loop resolves the owner clock once per connection and
         # passes it per frame; the fallback only serves direct callers (tests).
@@ -5944,7 +5989,7 @@ class _WebSocketMixin:
         ):
             await proxy._handle_stream_error(
                 account,
-                {"message": _websocket_event_error_message(event_type, payload) or "Upstream error"},
+                _websocket_event_upstream_error(event_type, payload),
                 retry_error_code,
             )
             event, payload, event_type, downstream_text = _rewrite_websocket_previous_response_owner_unavailable_event(
@@ -5956,7 +6001,7 @@ class _WebSocketMixin:
             if safe_request_text is None:
                 await proxy._handle_stream_error(
                     account,
-                    {"message": _websocket_event_error_message(event_type, payload) or "Upstream error"},
+                    _websocket_event_upstream_error(event_type, payload),
                     retry_error_code,
                 )
                 event, payload, event_type, downstream_text = (
@@ -6096,13 +6141,13 @@ class _WebSocketMixin:
                         proxy,
                         request_state,
                         account=account,
-                        error_message=_websocket_event_error_message(event_type, payload),
+                        error=_websocket_event_upstream_error(event_type, payload),
                         error_code=retry_error_code,
                     )
                 else:
                     await proxy._handle_stream_error(
                         account,
-                        {"message": _websocket_event_error_message(event_type, payload) or "Upstream error"},
+                        _websocket_event_upstream_error(event_type, payload),
                         retry_error_code,
                     )
             if retry_error_code is not None:
@@ -6123,6 +6168,7 @@ class _WebSocketMixin:
             and completed_usage.output_tokens == 0
         )
         if event_type == "response.completed" and continuity_state is not None and not completed_empty_prewarm:
+            continuity_state.last_completed_connection_id = upstream_control.connection_id
             _record_websocket_continuity_completion(
                 continuity_state,
                 request_state=request_state,
@@ -6480,6 +6526,8 @@ class _WebSocketMixin:
             if incomplete_reason is not None:
                 error_code = incomplete_reason
                 error_message = incomplete_reason
+                if incomplete_reason == CONTROLLED_INTERRUPTION_ERROR_CODE:
+                    status = CANCELLED_STATUS
             if event_type == "response.failed":
                 error_payload = _upstream_error_from_openai(error)
             usage = event.response.usage if event and event.response else None

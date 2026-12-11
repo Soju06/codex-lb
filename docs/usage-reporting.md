@@ -34,3 +34,11 @@ The Codex client-version fallback is also retained across restarts. Bundled pric
 ---
 
 *Spec: [frontend-architecture](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/frontend-architecture)*
+
+## Filtering accounts and sorting quota
+
+Use the plan picker on the Accounts page to narrow the list to a subscription plan. You can combine it with search and the status filter. The browser remembers your last sort selection.
+
+On the Accounts page, use the sort selector to order accounts by status or by remaining 5-hour, weekly, or monthly quota, in either direction. Unknown quota values stay last. Zero means a known exhausted quota. Sorting only affects the displayed list. The default remains **Most reset credits**.
+
+Spec: [frontend-architecture](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/frontend-architecture).

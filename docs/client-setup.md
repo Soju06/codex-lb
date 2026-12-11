@@ -4,6 +4,12 @@ Point any OpenAI-compatible client at codex-lb. If [API key auth](api-keys.md) i
 
 Model availability is discovered from the upstream Codex model catalog and can vary by account plan, workspace, rollout, and upstream deprecation state. Prefer the live `GET /v1/models` or `GET /backend-api/codex/models` response over a copied static table when configuring clients or API-key model allowlists.
 
+Images use a separate compatibility route: `gpt-image-*` models may be absent
+from that catalog even when `POST /v1/images/generations` and
+`POST /v1/images/edits` are available. Do not use catalog absence alone to
+diagnose missing image support. See the
+[Images API example and troubleshooting notes](https://github.com/Soju06/codex-lb/blob/main/openspec/specs/images-api-compat/context.md#model-discovery-and-direct-api-example).
+
 The examples below use the current frontier lineup: **`gpt-5.6-sol`** (strongest), **`gpt-5.6-terra`** (balanced), and **`gpt-5.6-luna`** (fast) — all with a 272k default input budget and an 872k upstream maximum ([opt-in, Codex CLI only](#opting-into-the-872k-context-window)). `gpt-5.5` and `gpt-5.4` are still served for older pinned clients; retired slugs such as `gpt-5.3-codex`, `gpt-5.3-codex-spark`, and `gpt-5.1-codex-mini` were dropped from the upstream bundled catalog and should no longer be used in new configs.
 
 | Client | Endpoint | Config |
@@ -23,13 +29,48 @@ model = "gpt-5.6-sol"
 model_reasoning_effort = "xhigh"
 model_provider = "codex-lb"
 
+[features]
+api_key_model_discovery = true
+
 [model_providers.codex-lb]
 name = "openai"  # required — enables remote /responses/compact. Lowercase since Codex 2026-05-23; older "OpenAI" stops resolving gpt-5.5
 base_url = "http://127.0.0.1:2455/backend-api/codex"
+model_catalog_url = "http://127.0.0.1:2455/backend-api/codex/models"
 wire_api = "responses"
 supports_websockets = true
+supports_standalone_web_search = true # requires codex-lb >= 1.22.0
 requires_openai_auth = true # required for codex app
 ```
+
+### Model discovery in the Codex app
+
+For a custom provider using API-key authentication through `env_key`, set an
+explicit `model_catalog_url` in that provider's table. Keep
+`features.api_key_model_discovery` enabled. Codex 0.166.0 enables it by default,
+and the example also sets it explicitly for clients such as 0.159.0.
+An API key alone leaves discovery on the bundled catalog, which can omit models
+codex-lb already advertises. Selecting a model with `model = "..."` does not
+refresh the picker. See the
+[Codex gateway documentation](https://learn.chatgpt.com/docs/enterprise/roll-out-a-gateway#implement-the-catalog-endpoint).
+
+The examples use loopback HTTP. For a remote installation, use HTTPS for
+both URLs and keep them on the same origin (scheme, host, and port). Merge
+these keys into existing `[features]` and provider
+tables rather than duplicating the tables, then fully quit and reopen the
+Codex app. See the [model discovery context](https://github.com/Soju06/codex-lb/blob/main/openspec/specs/model-catalog-compat/context.md#codex-client-discovery)
+for the client-side conditions and verification scope.
+### Native web search
+
+`supports_standalone_web_search = true` declares that the custom provider supports
+Codex's standalone search endpoint; it requires codex-lb >= 1.22.0.
+Custom providers default this capability to `false`, so `--search` alone may not
+make native search available. Use `codex --search` for live search in one session,
+or set `web_search = "live"` at the top level of `config.toml` for a persistent
+preference. This provider capability is separate from the experimental
+`[features].standalone_web_search` flag; enabling that feature flag is not part
+of this setup. The Codex version and selected model must also support standalone
+search. See [OpenAI's web-search documentation](https://learn.chatgpt.com/docs/web-search)
+and the [standalone search proxy specification](https://github.com/Soju06/codex-lb/blob/main/openspec/specs/responses-api-compat/spec.md#requirement-standalone-codex-web-search-is-forwarded-faithfully).
 
 ### Opting into the 872k context window
 
@@ -69,6 +110,7 @@ First add this opt-in provider to the same machine-local
 [model_providers.codex-lb-daybreak-blue]
 name = "openai"
 base_url = "http://127.0.0.1:2455/backend-api/codex"
+model_catalog_url = "http://127.0.0.1:2455/backend-api/codex/models"
 wire_api = "responses"
 env_key = "CODEX_LB_API_KEY"
 supports_websockets = true
@@ -167,12 +209,17 @@ environment proxies and connect directly.
 When [API key auth](api-keys.md) is enabled:
 
 ```toml
+[features]
+api_key_model_discovery = true
+
 [model_providers.codex-lb]
 name = "openai"
 base_url = "http://127.0.0.1:2455/backend-api/codex"
+model_catalog_url = "http://127.0.0.1:2455/backend-api/codex/models"
 wire_api = "responses"
 env_key = "CODEX_LB_API_KEY"
 supports_websockets = true
+supports_standalone_web_search = true # requires codex-lb >= 1.22.0
 requires_openai_auth = true # required for codex app
 ```
 

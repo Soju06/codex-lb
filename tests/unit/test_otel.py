@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import errno
+import importlib
 import json
 import logging
 import sys
@@ -23,7 +24,7 @@ from yarl import URL
 import app.core.tracing.otel as otel
 import app.modules.proxy.service as proxy_module
 from app.core.audit import service as audit_service_module
-from app.core.auth.dashboard_access import DashboardAuthMode, DashboardPrincipal, admin_principal
+from app.core.auth.dashboard_access import DashboardAuthMode, DashboardPrincipal, Permission, admin_principal
 from app.core.clients.proxy import ProxyResponseError
 from app.core.clients.proxy_websocket import UpstreamWebSocket
 from app.core.config.settings import Settings
@@ -126,6 +127,10 @@ def _install_fake_otel(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     opentelemetry_module = ModuleType("opentelemetry")
     opentelemetry_module.__path__ = []
     setattr(opentelemetry_module, "trace", trace_module)
+    # FastAPI >= 0.162 imports these itself when the test client starts the
+    # lifespan, so the fake package has to keep the real ones reachable.
+    setattr(opentelemetry_module, "_logs", importlib.import_module("opentelemetry._logs"))
+    setattr(opentelemetry_module, "metrics", importlib.import_module("opentelemetry.metrics"))
 
     sdk_module = ModuleType("opentelemetry.sdk")
     sdk_module.__path__ = []
@@ -578,7 +583,7 @@ async def test_lifespan_drains_actual_audit_and_cancelled_fleet_tasks_before_res
     import app.main as main
     from app.core import shutdown as shutdown_state
     from app.core.auth.dependencies import (
-        require_dashboard_write_access,
+        require_dashboard_permission,
         validate_dashboard_session,
         validate_usage_api_key,
     )
@@ -742,7 +747,9 @@ async def test_lifespan_drains_actual_audit_and_cancelled_fleet_tasks_before_res
     monkeypatch.setattr(shutdown_state, "wait_for_in_flight_drain", _force_in_flight_timeout)
     monkeypatch.setattr(main, "_drain_detached_control_plane_tasks", _track_control_plane_drain)
     monkeypatch.setitem(main.app.dependency_overrides, validate_dashboard_session, _allow_dashboard_access)
-    monkeypatch.setitem(main.app.dependency_overrides, require_dashboard_write_access, _allow_dashboard_access)
+    monkeypatch.setitem(
+        main.app.dependency_overrides, require_dashboard_permission(Permission.ACCOUNTS_WRITE), _allow_dashboard_access
+    )
     monkeypatch.setitem(main.app.dependency_overrides, get_accounts_context, _accounts_context_override)
     monkeypatch.setitem(main.app.dependency_overrides, validate_usage_api_key, _fleet_api_key_override)
     caplog.set_level(logging.WARNING, logger=audit_service_module.__name__)
@@ -842,9 +849,11 @@ async def test_lifespan_drains_actual_audit_and_cancelled_fleet_tasks_before_res
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dispose_failure", [False, True], ids=["clean-dispose", "failed-dispose"])
+@pytest.mark.parametrize("http_close_stalls", [False, True], ids=["prompt-http-close", "stalled-http-close"])
 async def test_lifespan_marks_bridge_membership_stale_and_records_clean_shutdown(
     monkeypatch: pytest.MonkeyPatch,
     dispose_failure: bool,
+    http_close_stalls: bool,
 ):
     import app.core.startup as startup_module
     import app.main as main
@@ -867,10 +876,33 @@ async def test_lifespan_marks_bridge_membership_stale_and_records_clean_shutdown
     api_key_limit_reset_scheduler = _DummyScheduler()
     model_scheduler = _DummyScheduler()
     sticky_scheduler = _DummyScheduler()
-    close_http_client = AsyncMock()
+    close_gate = asyncio.Event()
+    close_cancelled = False
+
+    async def waiting_close() -> None:
+        nonlocal close_cancelled
+        try:
+            await close_gate.wait()
+        except asyncio.CancelledError:
+            close_cancelled = True
+            raise
+
+    close_http_client = AsyncMock(side_effect=waiting_close if http_close_stalls else None)
+    actual_wait = asyncio.wait
+
+    async def short_http_close_wait(tasks, *, timeout):
+        if any(task.get_name() == "shutdown-http-client-close" for task in tasks):
+            assert timeout == 10
+            timeout = 0.01
+        return await actual_wait(tasks, timeout=timeout)
+
+    if http_close_stalls:
+        monkeypatch.setattr(asyncio, "wait", short_http_close_wait)
     shutdown_events: list[str] = []
 
     async def _close_db() -> bool:
+        if http_close_stalls:
+            assert main.shutdown_state.pending_http_client_closes()
         shutdown_events.append("close_db")
         if dispose_failure:
             raise RuntimeError("dispose failed")
@@ -931,7 +963,8 @@ async def test_lifespan_marks_bridge_membership_stale_and_records_clean_shutdown
     monkeypatch.setattr(main, "_wait_for_bridge_advertise_endpoint", wait_for_reachable)
     validate_advertise = AsyncMock()
     monkeypatch.setattr(main, "_validate_bridge_advertise_endpoint_for_multi_replica", validate_advertise)
-    monkeypatch.setattr(main, "mark_process_dead", Mock())
+    mark_dead = Mock()
+    monkeypatch.setattr(main, "mark_process_dead", mark_dead)
     monkeypatch.setattr(
         "app.core.cache.invalidation.CacheInvalidationPoller",
         lambda session_factory: cache_poller,
@@ -941,15 +974,26 @@ async def test_lifespan_marks_bridge_membership_stale_and_records_clean_shutdown
         lambda: routing_availability_cache,
     )
 
-    if dispose_failure:
-        with pytest.raises(RuntimeError, match="dispose failed"):
-            async with main.lifespan(main.app):
-                await asyncio.sleep(0)
-                assert startup_module._startup_complete is True
-    else:
-        async with main.lifespan(main.app):
-            await asyncio.sleep(0)
-            assert startup_module._startup_complete is True
+    try:
+        async with asyncio.timeout(2):
+            if dispose_failure:
+                with pytest.raises(RuntimeError, match="dispose failed"):
+                    async with main.lifespan(main.app):
+                        await asyncio.sleep(0)
+                        assert startup_module._startup_complete is True
+            else:
+                async with main.lifespan(main.app):
+                    await asyncio.sleep(0)
+                    assert startup_module._startup_complete is True
+        mark_dead.assert_called_once()
+        close_db.assert_awaited_once()
+        close_http_client.assert_awaited_once()
+        assert close_cancelled is False
+    finally:
+        close_gate.set()
+        retained = main.shutdown_state.pending_http_client_closes()
+        if retained:
+            await asyncio.gather(*retained, return_exceptions=True)
 
     register.assert_awaited_once_with("pod-a", endpoint_base_url=None)
     wait_for_reachable.assert_not_awaited()

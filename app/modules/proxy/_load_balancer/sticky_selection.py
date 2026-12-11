@@ -20,6 +20,7 @@ from app.core.balancer import (
     RoutingStrategy,
     SelectionResult,
     TrafficClass,
+    evaluate_health_tier,
     select_account,
 )
 from app.core.clock import Clock
@@ -76,16 +77,35 @@ AccountCapRejectionCallback = Callable[[AccountLeaseKind | None], None]
 
 
 class SelectionInputsProtocol(Protocol):
-    accounts: list[Account]
-    latest_primary: dict[str, UsageHistory | AdditionalUsageHistory]
-    latest_secondary: dict[str, UsageHistory | AdditionalUsageHistory]
-    latest_monthly: dict[str, UsageHistory]
-    quota_planner_settings: PlannerSettings
-    runtime_accounts: list[Account] | None
-    error_message: str | None
-    error_code: str | None
-    ignore_standard_quota_account_ids: frozenset[str]
-    routing_policy_override: str | None
+    @property
+    def accounts(self) -> list[Account]: ...
+
+    @property
+    def latest_primary(self) -> dict[str, UsageHistory | AdditionalUsageHistory]: ...
+
+    @property
+    def latest_secondary(self) -> dict[str, UsageHistory | AdditionalUsageHistory]: ...
+
+    @property
+    def latest_monthly(self) -> dict[str, UsageHistory]: ...
+
+    @property
+    def quota_planner_settings(self) -> PlannerSettings: ...
+
+    @property
+    def runtime_accounts(self) -> list[Account] | None: ...
+
+    @property
+    def error_message(self) -> str | None: ...
+
+    @property
+    def error_code(self) -> str | None: ...
+
+    @property
+    def ignore_standard_quota_account_ids(self) -> frozenset[str]: ...
+
+    @property
+    def routing_policy_override(self) -> str | None: ...
 
     @property
     def effective_continuity_owner_candidates(self) -> list[Account]: ...
@@ -264,6 +284,7 @@ class StickySelectionOwner(Protocol):
         sticky_key: str | None,
         sticky_kind: StickySessionKind | None,
         reallocate_sticky: bool,
+        require_unambiguous_account: bool,
         sticky_max_age_seconds: int | None,
         budget_threshold_pct: float,
         secondary_budget_threshold_pct: float,
@@ -895,6 +916,7 @@ async def run_sticky_selection_path(
                         sticky_key=sticky_key,
                         sticky_kind=sticky_kind,
                         reallocate_sticky=reallocate_sticky,
+                        require_unambiguous_account=require_unambiguous_account,
                         sticky_max_age_seconds=sticky_max_age_seconds,
                         budget_threshold_pct=budget_threshold_pct,
                         secondary_budget_threshold_pct=secondary_budget_threshold_pct,
@@ -1409,6 +1431,7 @@ async def _select_with_stickiness(
     sticky_key: str | None,
     sticky_kind: StickySessionKind | None,
     reallocate_sticky: bool,
+    require_unambiguous_account: bool = False,
     sticky_max_age_seconds: int | None,
     budget_threshold_pct: float = 95.0,
     secondary_budget_threshold_pct: float = 100.0,
@@ -1445,6 +1468,9 @@ async def _select_with_stickiness(
                 traffic_class=traffic_class,
                 ignore_standard_quota=ignore_standard_quota,
                 routing_costs_by_account_id=routing_costs_by_account_id,
+                allow_usage_draining_burn_first=not require_unambiguous_account,
+                now=clock.time(),
+                redact_sensitive_details=redact_sensitive_details,
                 allow_usage_exhaustion_error=allow_usage_exhaustion_error,
                 usage_exhaustion_states=usage_exhaustion_states,
             )
@@ -1538,6 +1564,11 @@ async def _select_with_stickiness(
             traffic_class=traffic_class,
             ignore_standard_quota=ignore_standard_quota,
             routing_costs_by_account_id=routing_costs_by_account_id,
+            # Only a key with no mapping is fresh routing; an existing owner
+            # (pinned, isolated, or off-pool) must not be rebound by this.
+            allow_usage_draining_burn_first=(not existing and not require_unambiguous_account),
+            now=clock.time(),
+            redact_sensitive_details=redact_sensitive_details,
             allow_usage_exhaustion_error=allow_usage_exhaustion_error,
             usage_exhaustion_states=usage_exhaustion_state_list,
         )
@@ -2255,8 +2286,24 @@ def _select_account_preferring_budget_safe(
     allow_usage_exhaustion_error: bool = True,
     usage_exhaustion_states: Iterable[AccountState] | None = None,
     selection_seed: str | None = None,
+    allow_usage_draining_burn_first: bool = False,
+    now: float | None = None,
+    redact_sensitive_details: bool = False,
 ) -> SelectionResult:
     state_list = list(states)
+    # Classify before the recovery prepass: select_account resets error_count and
+    # last_error_at on the shared states once the error backoff expires, which
+    # would erase the error evidence evaluate_health_tier still counts as drain.
+    # ``now`` is the caller's clock reading; the exception is skipped without it.
+    usage_draining_burn_first: list[AccountState] = []
+    if (
+        allow_usage_draining_burn_first
+        and now is not None
+        and routing_strategy not in ("sequential_drain", "reset_drain", "single_account")
+    ):
+        usage_draining_burn_first = [
+            state for state in state_list if _is_usage_only_draining_burn_first(state, now=now)
+        ]
     if selection_seed is None and routing_strategy not in ("sequential_drain", "reset_drain", "single_account"):
         # This pass must precede budget-safe and routing-policy shortcuts below;
         # otherwise a healthy preferred account can starve PROBING indefinitely.
@@ -2285,6 +2332,73 @@ def _select_account_preferring_budget_safe(
         )
         if recovery_probe.account is not None:
             return recovery_probe
+    if usage_draining_burn_first:
+        healthy_fallbacks = [state for state in state_list if state.health_tier == HEALTH_TIER_HEALTHY]
+        # Deterministic proof that a healthy fallback is selectable; it
+        # runs on clones and must not consume or log a weighted winner.
+        fallback = select_account(
+            (replace(state) for state in healthy_fallbacks),
+            now=now,
+            routing_strategy="single_account",
+            allow_backoff_fallback=False,
+            traffic_class=traffic_class,
+            ignore_standard_quota=ignore_standard_quota,
+            allow_usage_exhaustion_error=allow_usage_exhaustion_error,
+            usage_exhaustion_states=usage_exhaustion_states,
+        )
+        if fallback.account is None:
+            _log_usage_drain_outcome(
+                "no_fallback",
+                None,
+                usage_draining_burn_first,
+                healthy_fallbacks,
+                redact_sensitive_details=redact_sensitive_details,
+            )
+        else:
+            selection_state_by_id = {
+                state.account_id: state for state in (*usage_draining_burn_first, *healthy_fallbacks)
+            }
+            # Tier is normalized only inside this comparison pool; the
+            # original state of the single winner is what gets returned.
+            selection_context = [
+                *(replace(state, health_tier=HEALTH_TIER_HEALTHY) for state in usage_draining_burn_first),
+                *(replace(state) for state in healthy_fallbacks),
+            ]
+            burn_first = select_account(
+                selection_context,
+                now=now,
+                prefer_earlier_reset=prefer_earlier_reset,
+                prefer_earlier_reset_window=prefer_earlier_reset_window,
+                routing_strategy=routing_strategy,
+                allow_backoff_fallback=False,
+                deterministic_probe=deterministic_probe,
+                relative_availability_power=relative_availability_power,
+                relative_availability_top_k=relative_availability_top_k,
+                traffic_class=traffic_class,
+                ignore_standard_quota=ignore_standard_quota,
+                routing_costs=routing_costs_by_account_id,
+                allow_usage_exhaustion_error=allow_usage_exhaustion_error,
+                usage_exhaustion_states=usage_exhaustion_states,
+                selection_seed=selection_seed,
+            )
+            selected_state = (
+                selection_state_by_id.get(burn_first.account.account_id) if burn_first.account is not None else None
+            )
+            if selected_state is None:
+                outcome = "no_selection"
+            elif any(state.account_id == selected_state.account_id for state in usage_draining_burn_first):
+                outcome = "selected_burn_first"
+            else:
+                outcome = "selected_healthy"
+            _log_usage_drain_outcome(
+                outcome,
+                selected_state,
+                usage_draining_burn_first,
+                healthy_fallbacks,
+                redact_sensitive_details=redact_sensitive_details,
+            )
+            if selected_state is not None:
+                return SelectionResult(selected_state, burn_first.error_message)
     state_budget_threshold = (
         (
             lambda state: _state_above_sticky_budget_threshold(
@@ -2399,6 +2513,73 @@ def _select_account_preferring_budget_safe(
         allow_usage_exhaustion_error=allow_usage_exhaustion_error,
         usage_exhaustion_states=usage_exhaustion_states,
         selection_seed=selection_seed,
+    )
+
+
+def _persisted_usage_percents(state: AccountState) -> tuple[float | None, float | None]:
+    # Usage before runtime lease/in-flight pressure, which inflates the
+    # effective values but does not feed the health tier.
+    return (
+        state.persisted_used_percent if state.persisted_used_percent is not None else state.used_percent,
+        (
+            state.persisted_secondary_used_percent
+            if state.persisted_secondary_used_percent is not None
+            else state.secondary_used_percent
+        ),
+    )
+
+
+def _log_usage_drain_outcome(
+    outcome: str,
+    selected: AccountState | None,
+    candidates: list[AccountState],
+    healthy_fallbacks: list[AccountState],
+    *,
+    redact_sensitive_details: bool = False,
+) -> None:
+    primary, secondary = _persisted_usage_percents(selected if selected is not None else candidates[0])
+    logger.info(
+        "Usage-draining burn_first outcome=%s selected=%s candidates=%s fallbacks=%d primary=%s secondary=%s",
+        outcome,
+        ("<redacted>" if redact_sensitive_details else selected.account_id) if selected is not None else "-",
+        "<redacted>" if redact_sensitive_details else ",".join(state.account_id for state in candidates),
+        len(healthy_fallbacks),
+        f"{primary:.1f}" if primary is not None else "-",
+        f"{secondary:.1f}" if secondary is not None else "-",
+    )
+
+
+def _is_usage_only_draining_burn_first(
+    state: AccountState,
+    *,
+    now: float,
+) -> bool:
+    used_percent, secondary_used_percent = _persisted_usage_percents(state)
+    if (
+        state.status != AccountStatus.ACTIVE
+        or state.routing_policy != ROUTING_POLICY_BURN_FIRST
+        or state.health_tier != HEALTH_TIER_DRAINING
+        or (used_percent is not None and used_percent >= 100.0)
+        or (secondary_used_percent is not None and secondary_used_percent >= 100.0)
+    ):
+        return False
+    usage_only_state = replace(
+        state,
+        used_percent=used_percent,
+        secondary_used_percent=secondary_used_percent,
+        health_tier=HEALTH_TIER_HEALTHY,
+        error_count=0,
+        last_error_at=None,
+    )
+    error_only_state = replace(
+        state,
+        health_tier=HEALTH_TIER_HEALTHY,
+        used_percent=None,
+        secondary_used_percent=None,
+    )
+    return (
+        evaluate_health_tier(usage_only_state, now=now) == HEALTH_TIER_DRAINING
+        and evaluate_health_tier(error_only_state, now=now) == HEALTH_TIER_HEALTHY
     )
 
 

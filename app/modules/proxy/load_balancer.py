@@ -59,6 +59,7 @@ from app.core.resilience.circuit_breaker import are_all_account_circuit_breakers
 from app.core.resilience.degradation import get_status as get_degradation_status
 from app.core.resilience.degradation import set_degraded, set_normal
 from app.core.resilience.toggles import resolve_resilience_toggles
+from app.core.usage import select_long_window_entry as _select_long_window_entry
 from app.core.usage.quota import apply_usage_quota
 from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
 from app.core.utils.time import to_utc_naive, utcnow
@@ -885,6 +886,7 @@ class LoadBalancer:
                     relative_availability_power=relative_availability_power,
                     relative_availability_top_k=relative_availability_top_k,
                     required_account_id=required_account_id,
+                    require_unambiguous_account=require_unambiguous_account,
                     budget_threshold_pct=budget_threshold_pct,
                     secondary_budget_threshold_pct=secondary_budget_threshold_pct,
                     routing_costs_by_account_id=routing_costs_by_account_id,
@@ -1655,6 +1657,7 @@ class LoadBalancer:
         sticky_key: str | None,
         sticky_kind: StickySessionKind | None,
         reallocate_sticky: bool,
+        require_unambiguous_account: bool = False,
         sticky_max_age_seconds: int | None,
         budget_threshold_pct: float = 95.0,
         secondary_budget_threshold_pct: float = 100.0,
@@ -1682,6 +1685,7 @@ class LoadBalancer:
             sticky_key=sticky_key,
             sticky_kind=sticky_kind,
             reallocate_sticky=reallocate_sticky,
+            require_unambiguous_account=require_unambiguous_account,
             sticky_max_age_seconds=sticky_max_age_seconds,
             budget_threshold_pct=budget_threshold_pct,
             secondary_budget_threshold_pct=secondary_budget_threshold_pct,
@@ -1857,6 +1861,15 @@ class LoadBalancer:
                 account=account,
                 monthly_entry=monthly_entry,
                 secondary_entry=secondary_entry,
+                primary_entry=primary_entry,
+            )
+            primary_entry = usage_core.current_primary_usage(primary_entry, effective_secondary_entry)
+            # Repository teardown rolls back reads and expires ORM rows. Keep
+            # loaded snapshots for normalization after the session has closed.
+            account = _clone_account(account)
+            primary_entry = clone_row(primary_entry) if primary_entry is not None else None
+            effective_secondary_entry = (
+                clone_row(effective_secondary_entry) if effective_secondary_entry is not None else None
             )
             now = self._clock.time()
             normalized_usage = _normalize_usage_inputs(
@@ -2121,6 +2134,7 @@ def _build_states(
                 account=account,
                 monthly_entry=latest_monthly.get(account.id),
                 secondary_entry=secondary_entry,
+                primary_entry=latest_primary.get(account.id),
             )
         state = _state_from_account(
             account=account,
@@ -2270,6 +2284,7 @@ def _state_from_account(
     now = REAL_CLOCK.time() if now is None else now
     tunables = routing_tunables or effective_routing_tunables()
     routing_policy = _normalize_account_routing_policy(getattr(account, "routing_policy", None))
+    primary_entry = usage_core.current_primary_usage(primary_entry, secondary_entry)
     normalized_usage = _normalize_usage_inputs(
         account=account,
         primary_entry=primary_entry,
@@ -2569,6 +2584,8 @@ def _state_from_account(
         blocked_at=next_blocked_at,
         cooldown_until=runtime.cooldown_until,
         secondary_used_percent=effective_secondary_used_percent,
+        persisted_used_percent=used_percent,
+        persisted_secondary_used_percent=secondary_used,
         secondary_reset_at=secondary_reset,
         last_error_at=runtime.last_error_at,
         last_selected_at=runtime.last_selected_at,
@@ -2605,6 +2622,7 @@ def _normalize_usage_inputs(
     if (
         effective_secondary_entry is not None
         and effective_secondary_entry.window == "monthly"
+        and effective_secondary_entry.used_percent is None
         and usage_core.capacity_for_plan(account.plan_type, "monthly") is None
     ):
         effective_secondary_entry = None
@@ -2735,6 +2753,7 @@ def background_recovery_state_from_account(
     ``soft_drain_enabled`` are the caller's dashboard-snapshot values (health tier follows the dashboard).
     """
 
+    primary_entry = usage_core.current_primary_usage(primary_entry, secondary_entry)
     runtime = RuntimeState()
     blocked_at = float(account.blocked_at) if account.blocked_at is not None else None
     now = REAL_CLOCK.time()
@@ -2796,17 +2815,6 @@ def background_recovery_state_from_account(
     return state
 
 
-def _select_long_window_entry(
-    *,
-    account: Account,
-    monthly_entry: UsageHistory | None,
-    secondary_entry: UsageHistory | AdditionalUsageHistory | None,
-) -> UsageHistory | AdditionalUsageHistory | None:
-    if monthly_entry is not None and usage_core.capacity_for_plan(account.plan_type, "monthly") is not None:
-        return monthly_entry
-    return secondary_entry
-
-
 def _rate_limited_freshness_entry(
     *,
     account: Account,
@@ -2823,6 +2831,7 @@ def _rate_limited_freshness_entry(
     if (
         long_window_entry is not None
         and long_window_entry.window == "monthly"
+        and long_window_entry.used_percent is None
         and usage_core.capacity_for_plan(account.plan_type, "monthly") is None
     ):
         long_window_entry = None

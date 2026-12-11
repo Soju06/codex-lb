@@ -1,7 +1,7 @@
 """add model source decisions capabilities
 
 Revision ID: 20261014_000000_add_model_source_decisions
-Revises: 20260927_190000_add_cache_write_usage
+Revises: 20260918_000000_merge_scim_and_overflow_heads
 Create Date: 2026-10-14 00:00:00.000000
 """
 
@@ -12,7 +12,7 @@ from alembic import op
 from sqlalchemy.engine import Connection
 
 revision = "20261014_000000_add_model_source_decisions"
-down_revision = "20260927_190000_add_cache_write_usage"
+down_revision = "20260918_000000_merge_scim_and_overflow_heads"
 branch_labels = None
 depends_on = None
 

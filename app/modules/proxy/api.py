@@ -168,6 +168,7 @@ from app.core.openai.requests import (
     ResponsesCompactRequest,
     ResponsesRequest,
     extract_input_file_ids,
+    normalize_tool_choice,
     normalize_tool_type,
     responses_request_has_explicit_prompt_cache_controls,
     strip_replayed_tool_call_namespaces_from_payload,
@@ -5431,10 +5432,19 @@ async def _source_responses_response(
             return _logged_error_json_response(
                 request, 400, _source_compaction_unsupported_error(payload.model), headers=rate_limit_headers
             )
+        status_code = exc.status_code
+        error_payload: JsonValue | dict[str, JsonValue] = exc.payload
+        if isinstance(payload, ResponsesCompactRequest):
+            parsed_error = _parse_error_envelope(exc.payload)
+            if _is_previous_response_not_found_public_error(parsed_error.error):
+                status_code, masked_error = _mask_previous_response_not_found_error(
+                    parsed_error, default_status=exc.status_code
+                )
+                error_payload = masked_error.model_dump(mode="json", exclude_none=True)
         return _logged_error_json_response(
             request,
-            exc.status_code,
-            exc.payload,
+            status_code,
+            error_payload,
             headers=_source_error_response_headers(rate_limit_headers, exc),
         )
     except ClientDisconnectedDuringOpen as exc:
@@ -5681,6 +5691,11 @@ def _drop_unsupported_source_response_tools(
     *,
     supported_tool_types: frozenset[str],
 ) -> None:
+    tool_choice = payload.get("tool_choice")
+    if tool_choice is not None:
+        normalized_choice = normalize_tool_choice(tool_choice)
+        if normalized_choice is not tool_choice and normalized_choice is not None:
+            payload["tool_choice"] = normalized_choice
     _normalize_source_allowed_tool_choice_aliases(payload)
     tools = payload.get("tools")
     if not is_json_list(tools):
@@ -5688,18 +5703,27 @@ def _drop_unsupported_source_response_tools(
     kept_tools: list[JsonValue] = []
     kept_types: set[str] = set()
     dropped_types: set[str] = set()
+    normalized_any = False
     for tool in tools:
         if not is_json_mapping(tool):
             continue
         tool_type = tool.get("type")
+        if isinstance(tool_type, str):
+            normalized_type = normalize_tool_type(tool_type)
+            if normalized_type != tool_type:
+                tool = {**tool, "type": normalized_type}
+                tool_type = normalized_type
+                normalized_any = True
         if not _source_tool_type_supported(tool_type, supported_tool_types):
             if isinstance(tool_type, str):
-                dropped_types.add(normalize_tool_type(tool_type))
+                dropped_types.add(tool_type)
             continue
         kept_tools.append(tool)
         if isinstance(tool_type, str):
             kept_types.add(tool_type)
     if len(kept_tools) == len(tools):
+        if normalized_any:
+            payload["tools"] = kept_tools
         return
     _prune_source_tool_specific_includes(payload, frozenset(dropped_types))
     if not kept_tools:

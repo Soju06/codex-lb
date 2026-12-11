@@ -430,3 +430,42 @@ async def test_compact_applies_source_request_overrides(async_client, route):
     assert received[0]["options"] == {"num_ctx": 32768}
     assert "tools" not in received[0]
     assert "tool_choice" not in received[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/responses/compact", "/backend-api/codex/responses/compact"])
+async def test_compact_normalizes_and_retains_supported_web_search_preview_alias(async_client, route):
+    received = []
+
+    async def compact(request):
+        received.append(await request.json())
+        return web.json_response(
+            {"object": "response.compaction", "output": [{"type": "compaction", "encrypted_content": "state"}]}
+        )
+
+    async with stub_source_upstreams() as start:
+        base = await start(compact)
+        await _create_model_source(
+            async_client,
+            name="search-alias",
+            model="external-compact-model",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json=json.dumps({"supports_compaction": True, "supports_search_tool": True}),
+        )
+        response = await async_client.post(
+            route,
+            json={
+                "model": "external-compact-model",
+                "instructions": "Compact",
+                "input": [],
+                "tools": [{"type": "web_search_preview"}],
+                "tool_choice": {"type": "web_search_preview"},
+                "include": ["web_search_call.action.sources"],
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert received[0]["tools"] == [{"type": "web_search"}]
+    assert received[0]["tool_choice"] == {"type": "web_search"}
+    assert received[0]["include"] == ["web_search_call.action.sources"]

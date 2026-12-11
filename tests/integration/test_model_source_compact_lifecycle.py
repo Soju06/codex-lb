@@ -224,3 +224,41 @@ async def test_compact_departure_releases_limited_key_and_source_capacity(async_
             if not runner.done():
                 runner.cancel()
                 await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/responses/compact", "/backend-api/codex/responses/compact"])
+async def test_compact_masks_source_previous_response_not_found_error(async_client, path):
+    async def compact(_request):
+        return web.json_response(
+            {
+                "error": {
+                    "code": "previous_response_not_found",
+                    "message": "Previous response with id 'resp_secret_missing' not found.",
+                    "type": "invalid_request_error",
+                    "param": "previous_response_id",
+                }
+            },
+            status=400,
+        )
+
+    async with stub_source_upstreams() as start:
+        base = await start(compact)
+        await _create_model_source(
+            async_client,
+            name="masked-prnf",
+            model="source-compact",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
+        )
+        response = await async_client.post(
+            path,
+            json={**_BODY, "previous_response_id": "resp_secret_missing"},
+        )
+
+    assert response.status_code == 502, response.text
+    body = response.json()
+    assert body["error"]["code"] == "stream_incomplete"
+    assert "resp_secret_missing" not in response.text
+    assert "previous_response_not_found" not in response.text

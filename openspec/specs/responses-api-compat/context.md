@@ -244,9 +244,12 @@ without the rejected anchor.
 ## Direct external compact forwarding
 
 Explicit compact requests use the configured Responses source when native
-continuity or an uploaded file does not pin the request to subscription accounts.
+continuity or an uploaded file does not pin the request to subscription accounts,
+provided the selected model declares `supports_compaction: true` as well as the
+source implementing `/responses/compact` (otherwise the proxy returns
+`400 compaction_unsupported` without contacting the source).
 For example, `/v1/responses/compact` for an external model can succeed with no
-subscription accounts when the source implements `/responses/compact`.
+subscription accounts when both conditions hold.
 
 The source receives conversation history, opaque compaction state, and tool
 definitions that survive the regular Responses capability filter. For example,
@@ -257,10 +260,12 @@ existing source dispatcher owns concurrency, disconnect handling, settlement
 and redaction. Native compact ownership and serialization stay in the native
 service.
 
-Responses capability does not guarantee provider compact support. An unsupported
-endpoint returns its source error without fallback. This feature covers explicit
-compact endpoints; terminal-trigger and overflow-pinned compaction retain their
-existing behavior. It supplies no provider history store or tool translator.
+Responses capability does not guarantee provider compact support. Source
+responses with status 404 or 405 are translated by the proxy into a `400
+compaction_unsupported` response without fallback, rather than returned as
+source errors. This feature covers explicit compact endpoints; terminal-trigger
+and overflow-pinned compaction retain their existing behavior. It supplies no
+provider history store or tool translator.
 See issue [#2318](https://github.com/Soju06/codex-lb/issues/2318) and the requirements
 in [spec.md](spec.md).
 

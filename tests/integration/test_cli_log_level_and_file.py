@@ -94,7 +94,12 @@ def _run_server(
                     pass
     finally:
         proc.terminate()
-        proc.wait(timeout=60)
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
     return output_path.read_text(), port
 
 
@@ -158,6 +163,22 @@ def test_unwritable_log_file_fails_startup(tmp_path: Path) -> None:
 
     assert completed.returncode == 1
     assert f"Unable to prepare log file {blocker / 'codex-lb.log'}" in completed.stderr
+    assert "Traceback" not in completed.stderr
+
+
+def test_log_file_that_is_a_directory_fails_startup(tmp_path: Path) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    completed = subprocess.run(
+        [sys.executable, "-m", "app.cli", "--port", str(_free_port()), "--log-file", str(log_dir)],
+        env=_server_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert completed.returncode == 1
+    assert f"Unable to prepare log file {log_dir}" in completed.stderr
     assert "Traceback" not in completed.stderr
 
 
@@ -235,8 +256,9 @@ def test_single_handler_owns_rotation(tmp_path: Path) -> None:
     combined = "".join(p.read_text(encoding="utf-8") for p in [*rotated, log_file])
     app_ids = re.findall(r"app-record-(\d{4})", combined)
     access_ids = re.findall(r"/access-record-(\d{4})", combined)
-    assert app_ids == sorted(app_ids) and len(app_ids) == len(set(app_ids))
-    assert access_ids == sorted(access_ids) and len(access_ids) == len(set(access_ids))
+    expected_ids = [f"{i:04d}" for i in range(400)]
+    assert app_ids == expected_ids
+    assert access_ids == expected_ids
 
 
 def test_json_log_file_access_line_has_client_request_and_status(tmp_path: Path) -> None:

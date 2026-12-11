@@ -261,20 +261,15 @@ def _run_server(app: str, *, log_file: Path | None = None, app_log_level: str | 
     logging.captureWarnings(True)
     uvicorn = _load_uvicorn()
     drain_timeout_seconds = _load_shutdown_drain_timeout_seconds()
-    config = uvicorn.Config(
-        app,
-        # One process per instance is the binding topology contract. Passing
-        # this explicitly prevents Uvicorn from treating ambient
-        # WEB_CONCURRENCY as an unsupported multiprocess launch.
-        workers=1,
-        # Serve valid HTTP/1.1 requests that opportunistically offer an h2c
-        # upgrade (JetBrains/Ktor clients) instead of rejecting them; the
-        # stock httptools protocol drops the body or answers 400. See
-        # app/core/http_protocol.py and issue #1757.
-        http=_load_http_protocol_class(),
-        timeout_graceful_shutdown=drain_timeout_seconds,
-        **kwargs,
-    )
+    try:
+        config = _build_uvicorn_config(uvicorn, app, drain_timeout_seconds=drain_timeout_seconds, **kwargs)
+    except (OSError, ValueError) as exc:
+        if log_file is None:
+            raise
+        # uvicorn applies the log config (and opens the file handler) in Config();
+        # dictConfig wraps the open failure in ValueError.
+        raise SystemExit(f"Unable to prepare log file {log_file}: {exc}") from None
+
     # uvicorn applied the log config in Config(); state it so the log itself
     # records which level and file are in force.
     # Announce the configured (app.*) level, not uvicorn's clamped one.
@@ -292,6 +287,23 @@ def _run_server(app: str, *, log_file: Path | None = None, app_log_level: str | 
         from uvicorn.main import STARTUP_FAILURE
 
         raise SystemExit(STARTUP_FAILURE)
+
+
+def _build_uvicorn_config(uvicorn: Any, app: str, *, drain_timeout_seconds: int, **kwargs: Any) -> Any:
+    return uvicorn.Config(
+        app,
+        # One process per instance is the binding topology contract. Passing
+        # this explicitly prevents Uvicorn from treating ambient
+        # WEB_CONCURRENCY as an unsupported multiprocess launch.
+        workers=1,
+        # Serve valid HTTP/1.1 requests that opportunistically offer an h2c
+        # upgrade (JetBrains/Ktor clients) instead of rejecting them; the
+        # stock httptools protocol drops the body or answers 400. See
+        # app/core/http_protocol.py and issue #1757.
+        http=_load_http_protocol_class(),
+        timeout_graceful_shutdown=drain_timeout_seconds,
+        **kwargs,
+    )
 
 
 def _build_log_config(level: str, log_file: Path | None) -> "LogConfig":

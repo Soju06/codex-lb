@@ -275,6 +275,10 @@ from app.modules.proxy.replay_safety import (
     responses_payload_is_account_neutral_fresh_replay,
     responses_replay_projection_retains_required_context,
 )
+from app.modules.proxy.request_policy import (
+    client_reasoning_effort_for_log,
+    retain_configuration_update_effort,
+)
 from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED
 
 logger = logging.getLogger("app.modules.proxy.service")
@@ -1196,7 +1200,7 @@ class _HTTPBridgeStreamingMixin:
                             start=bridge_attempt_started_at,
                             error_code=bridge_error_code,
                             error_message=bridge_error_message or "Continuity owner account is unavailable",
-                            reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                            reasoning_effort=client_reasoning_effort_for_log(payload),
                             service_tier=payload.service_tier,
                             useragent=useragent,
                             useragent_group=useragent_group,
@@ -1308,6 +1312,7 @@ class _HTTPBridgeStreamingMixin:
         dead_owner_anchor = False
         dead_owner_process_epoch_mismatch = False
         request_id = _denied_anchor_request_id or ensure_request_id()
+        retain_configuration_update_effort(payload)
         dashboard_settings = await _service_get_settings_cache().get()
         runtime_config = _http_bridge_runtime_config(dashboard_settings, _service_get_settings())
         if deferred_account_backoff_tracker is None:

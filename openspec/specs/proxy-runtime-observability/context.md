@@ -61,3 +61,17 @@ The subsequent invite migration converges through a second no-op join. Pending, 
 `/internal/drain/status` reports `request_persistence_state` separately from request and bridge activity. For example, a closed HTTP stream can have global and bridge pending counts of0 while its detached API-key finalizer remains pending1. The count includes registered owners whose completion callback has not yet transferred fallback work. Unknown observation omits the count; consumers must not treat it as zero.
 
 The signal observes current ownership without waiting, DB access or changing admission. Drained does not certify historical write success or atomic stop safety. Admission, bridge activity and graceful lifecycle remain separate controls, and installing this field in a new candidate does not retrofit its running predecessor.
+
+## Optional model-source telemetry
+
+Source metadata is ancillary to the forwarded response. Preserve reported reasoning
+usage, but leave missing reasoning unknown; reject boolean counts and values beyond
+PostgreSQL's signed 32-bit request-log storage range. Validate timing operands and
+their sum before rounding. For example, two individually finite 1e308 timings are
+not usable measurements and cannot interrupt an otherwise valid response.
+
+The usage parser incrementally decodes UTF-8 and waits for complete SSE events,
+including multi-line data and CRLF split across network chunks. Forwarding still
+yields original upstream bytes. Source routing, metric qualification and report
+cohorts are unchanged. See the optional-source-metrics requirement in spec.md and
+`openspec/changes/archive/2026-09-28-harden-model-source-usage/verification.md`.

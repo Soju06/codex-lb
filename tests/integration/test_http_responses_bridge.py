@@ -10052,33 +10052,54 @@ async def test_http_bridge_preserves_agent_message_full_resend(
         assert attempts == [("soft", False)]
         return
     if replay_case in {"owner-connect-unavailable", "owner-submit-cooldown"}:
+        original_stream_with_retry = service._stream_with_retry
         raw_retry = Mock(side_effect=AssertionError("owner-bound input must stay on its bridge"))
         monkeypatch.setattr(service, "_stream_with_retry", raw_retry)
-        if replay_case == "owner-connect-unavailable":
+        try:
+            if replay_case == "owner-connect-unavailable":
 
-            async def unavailable(*args, **kwargs):
-                assert kwargs["preferred_account_id"] == owner_id
-                assert kwargs["fallback_on_preferred_account_unavailable"] is False
-                raise proxy_module.ProxyResponseError(
-                    502,
-                    proxy_module.openai_error("upstream_unavailable", "WebSocket unavailable"),
-                    failure_phase="connect",
-                    failure_detail="upstream_websocket_transport_unavailable",
+                async def unavailable(*args, **kwargs):
+                    assert kwargs["preferred_account_id"] == owner_id
+                    assert kwargs["fallback_on_preferred_account_unavailable"] is False
+                    raise proxy_module.ProxyResponseError(
+                        502,
+                        proxy_module.openai_error("upstream_unavailable", "WebSocket unavailable"),
+                        failure_phase="connect",
+                        failure_detail="upstream_websocket_transport_unavailable",
+                    )
+
+                monkeypatch.setattr(service, "_get_or_create_http_bridge_session", unavailable)
+            else:
+                monkeypatch.setattr(service, "_http_bridge_precreated_retry_allowed", AsyncMock(return_value=False))
+                monkeypatch.setattr(
+                    service, "_http_bridge_precreated_retry_block", AsyncMock(return_value=(1.0, "cooldown"))
                 )
-
-            monkeypatch.setattr(service, "_get_or_create_http_bridge_session", unavailable)
-        else:
-            monkeypatch.setattr(service, "_http_bridge_precreated_retry_allowed", AsyncMock(return_value=False))
-            monkeypatch.setattr(
-                service, "_http_bridge_precreated_retry_block", AsyncMock(return_value=(1.0, "cooldown"))
-            )
-        response = await async_client.post(path, json=request_body, headers=headers)
-        assert response.status_code == 502
-        assert response.json()["error"]["code"] == "previous_response_owner_unavailable"
-        raw_retry.assert_not_called()
-        assert replacement_upstream.sent_text == []
-        if replay_case == "owner-connect-unavailable":
-            assert http_bridge_streaming_module.upstream_websocket_transport_recently_failed() is True
+            response = await async_client.post(path, json=request_body, headers=headers)
+            assert response.status_code == 502
+            assert response.json()["error"]["code"] == "previous_response_owner_unavailable"
+            raw_retry.assert_not_called()
+            assert replacement_upstream.sent_text == []
+            if replay_case == "owner-connect-unavailable":
+                assert http_bridge_streaming_module.upstream_websocket_transport_recently_failed() is True
+                # Retrying immediately while the transport marker is active must
+                # still resolve and enforce the durable bridge owner rather than
+                # letting raw HTTP dispatch the opaque input to an alternate.
+                monkeypatch.setattr(service, "_stream_with_retry", original_stream_with_retry)
+                async with SessionLocal() as session:
+                    await session.execute(
+                        update(Account).where(Account.id == owner_id).values(status=AccountStatus.PAUSED)
+                    )
+                    await session.commit()
+                raw_http_dispatch = Mock(
+                    side_effect=AssertionError("alternate account must not receive owner-bound input")
+                )
+                monkeypatch.setattr(proxy_module, "core_stream_responses", raw_http_dispatch)
+                retry_events = await _collect_sse_events(async_client, path, json_body=request_body, headers=headers)
+                assert retry_events[-1]["type"] == "response.failed"
+                assert retry_events[-1]["response"]["error"]["code"] == "previous_response_owner_unavailable"
+                raw_http_dispatch.assert_not_called()
+                assert replacement_upstream.sent_text == []
+        finally:
             proxy_support.clear_upstream_websocket_transport_failure()
         return
     if replay_case == "malformed-message":
@@ -10131,17 +10152,21 @@ async def test_http_bridge_preserves_agent_message_full_resend(
     assert len(rejecting_upstream.sent_text) == (1 if replay_case == "stale-anchor" else 0)
 
     if replay_case in {"fresh", "stale-anchor"}:
+        turn_state = response_headers.get("x-codex-turn-state")
+        assert isinstance(turn_state, str) and turn_state
         # The replacement becomes the owner of subsequent incremental turns;
         # recovery must not keep reusing the response ID from the old socket.
         next_input = [*full_resend, *events[-1]["response"]["output"], {"role": "user", "content": "Continue."}]
+        next_headers = (
+            {"x-codex-turn-state": turn_state}
+            if replay_case == "fresh"
+            else {**headers, "x-codex-turn-state": turn_state}
+        )
         next_events = await _collect_sse_events(
             async_client,
             path,
             json_body={**request_body, "input": next_input, "previous_response_id": None},
-            headers={
-                **headers,
-                **{key: value for key, value in response_headers.items() if key == "x-codex-turn-state"},
-            },
+            headers=next_headers,
         )
         assert next_events[-1]["type"] == "response.completed"
         assert len(replacement_upstream.sent_text) == 2

@@ -414,6 +414,10 @@ class _VerifiedDurableFullResend:
         raise TypeError("verified durable full resend proofs cannot be serialized")
 
     @property
+    def owner_account_id(self) -> str:
+        return self._owner_account_id
+
+    @property
     def stored_input_item_count(self) -> int:
         return self._stored_input_item_count
 
@@ -471,20 +475,9 @@ class _VerifiedDurableFullResend:
         pending_tool_calls = durable_lookup.latest_pending_tool_calls
         if replay_projection is None:
             return None
-        safe_fresh_context = responses_input_suffix_retains_prior_output(
-            replay_projection.input_items,
-            stored_count=replay_projection.stored_prefix_count,
-            canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
-            allow_same_owner_agent_messages=True,
-        ) or (
-            pending_tool_calls is not None
-            and responses_input_suffix_matches_pending_tool_calls(
-                replay_projection.input_items,
-                stored_count=replay_projection.stored_prefix_count,
-                pending_tool_calls=pending_tool_calls,
-                canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
-                allow_same_owner_agent_messages=True,
-            )
+        safe_fresh_context = _durable_full_resend_suffix_has_safe_context(
+            replay_projection,
+            pending_tool_calls=pending_tool_calls,
         )
         if not safe_fresh_context:
             return None
@@ -498,6 +491,30 @@ class _VerifiedDurableFullResend:
             full_input_fingerprint=_fingerprint_input_items(input_items),
             pending_tool_calls=_pending_tool_calls_identity(pending_tool_calls),
         )
+
+
+def _durable_full_resend_suffix_has_safe_context(
+    replay_projection: AccountNeutralReplayProjection,
+    *,
+    pending_tool_calls: Mapping[str, str] | None,
+) -> bool:
+    if pending_tool_calls:
+        # When the prior turn left pending tool calls, the suffix must settle
+        # that manifest explicitly; retained assistant commentary alone cannot
+        # authorize unanchored replay without those calls and outputs.
+        return responses_input_suffix_matches_pending_tool_calls(
+            replay_projection.input_items,
+            stored_count=replay_projection.stored_prefix_count,
+            pending_tool_calls=pending_tool_calls,
+            canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+            allow_same_owner_agent_messages=True,
+        )
+    return responses_input_suffix_retains_prior_output(
+        replay_projection.input_items,
+        stored_count=replay_projection.stored_prefix_count,
+        canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+        allow_same_owner_agent_messages=True,
+    )
 
 
 def _pending_tool_calls_identity(
@@ -898,6 +915,185 @@ async def _registered_turn_state_anchor_lookup(
     return lookup
 
 
+async def _resolve_http_bridge_durable_targets(
+    service: Any,
+    *,
+    payload: ResponsesRequest,
+    headers: Mapping[str, str],
+    api_key: ApiKeyData | None,
+    bridge_session_key: _HTTPBridgeSessionKey,
+    affinity: _AffinityPolicy,
+    incoming_turn_state_header: str | None,
+    incoming_session_header: str | None,
+    explicit_prompt_cache_key: str | None,
+    downstream_turn_state: str | None = None,
+    forwarded_request: bool = False,
+    forwarded_legacy_signature: bool = False,
+) -> tuple[
+    DurableBridgeLookup | None,
+    _HTTPBridgeSessionKey | None,
+    str | None,
+    str | None,
+    DurableBridgeLookup | None,
+]:
+    durable_lookup_turn_state = (
+        downstream_turn_state
+        if forwarded_request
+        and is_http_bridge_account_neutral_replay(
+            kind=bridge_session_key.affinity_kind,
+            key=bridge_session_key.affinity_key,
+        )
+        else incoming_turn_state_header
+    )
+    session_header_fallback_key = (
+        _make_http_bridge_session_header_fallback_key(
+            headers=headers,
+            api_key=api_key,
+            explicit_prompt_cache_key=explicit_prompt_cache_key,
+        )
+        if not forwarded_request
+        else None
+    )
+    durable_session_header_alias = (
+        None
+        if _codex_backend_identity(headers).thread_id is not None
+        else session_header_fallback_key.affinity_key
+        if explicit_prompt_cache_key is not None and session_header_fallback_key is not None
+        else incoming_session_header
+    )
+    legacy_anchor_lookup = await _legacy_forward_anchor_lookup(
+        durable_bridge=service._durable_bridge,
+        bridge_session_key=bridge_session_key,
+        turn_state=_sticky_key_from_turn_state_header(headers),
+        api_key=api_key,
+        previous_response_id=payload.previous_response_id,
+        forwarded_request=forwarded_request,
+        forwarded_legacy_signature=forwarded_legacy_signature,
+    )
+    if legacy_anchor_lookup is not None:
+        incoming_turn_state_header = _sticky_key_from_turn_state_header(headers)
+        durable_lookup: DurableBridgeLookup | None = legacy_anchor_lookup
+    else:
+        try:
+            durable_lookup = await service._durable_bridge.lookup_request_targets(
+                session_key_kind=bridge_session_key.affinity_kind,
+                session_key_value=bridge_session_key.affinity_key,
+                api_key_id=bridge_session_key.api_key_id,
+                turn_state=durable_lookup_turn_state,
+                # A raw process alias is ambiguous when thread-id exists.
+                # Exact turn/response aliases remain independent inputs.
+                session_header=durable_session_header_alias,
+                previous_response_id=payload.previous_response_id,
+            )
+        except ProxyResponseError:
+            # Conflicting durable aliases are a continuity decision, not a
+            # metadata outage. Never soften that fail-closed result into a
+            # non-durable first-match fallback.
+            raise
+        except Exception as exc:
+            missing_durable_tables = _is_missing_durable_bridge_table_error(exc)
+            hard_continuity_lookup = (
+                bridge_session_key.strength == "hard"
+                or incoming_turn_state_header is not None
+                or payload.previous_response_id is not None
+            )
+            if hard_continuity_lookup:
+                _record_continuity_fail_closed(
+                    surface="http_bridge",
+                    reason="owner_metadata_unavailable",
+                    previous_response_id=payload.previous_response_id,
+                    session_id=incoming_turn_state_header or incoming_session_header,
+                    upstream_error_code="durable_lookup_failed",
+                )
+                logger.warning("Durable bridge continuity lookup failed; failing closed", exc_info=True)
+                raise ProxyResponseError(
+                    502,
+                    _http_bridge_owner_lookup_unavailable_error_envelope(),
+                ) from exc
+            if missing_durable_tables:
+                logger.warning(
+                    "Durable bridge tables missing; using ordinary in-memory bridge fallback",
+                    exc_info=True,
+                )
+            else:
+                logger.warning(
+                    "Durable bridge lookup failed; falling back to non-durable request handling",
+                    exc_info=True,
+                )
+            durable_lookup = None
+    if affinity.abandon_unavailable_legacy_owner:
+        durable_lookup = None
+    return (
+        durable_lookup,
+        session_header_fallback_key,
+        durable_session_header_alias,
+        incoming_turn_state_header,
+        legacy_anchor_lookup,
+    )
+
+
+async def _resolve_http_bridge_marker_bypass_owner(
+    service: Any,
+    *,
+    payload: ResponsesRequest,
+    headers: Mapping[str, str],
+    codex_session_affinity: bool,
+    openai_cache_affinity: bool,
+    dashboard_settings: Any,
+    api_key: ApiKeyData | None,
+    request_id: str,
+    forwarded_request: bool,
+) -> str | None:
+    if (
+        forwarded_request
+        or payload.previous_response_id is not None
+        or _http_bridge_payload_is_account_neutral_fresh_replay(payload)
+    ):
+        return None
+    incoming_turn_state_header = _sticky_key_from_turn_state_header(headers)
+    incoming_session_header = _sticky_key_from_session_header(headers)
+    explicit_prompt_cache_key = _prompt_cache_key_from_request_model(payload)
+    affinity = _sticky_key_for_responses_request(
+        payload,
+        headers,
+        codex_session_affinity=codex_session_affinity,
+        openai_cache_affinity=openai_cache_affinity,
+        openai_cache_affinity_max_age_seconds=dashboard_settings.openai_cache_affinity_max_age_seconds,
+        sticky_threads_enabled=dashboard_settings.sticky_threads_enabled,
+        api_key=api_key,
+    )
+    bridge_session_key = _make_http_bridge_session_key(
+        payload,
+        headers=headers,
+        affinity=affinity,
+        api_key=api_key,
+        request_id=request_id,
+        explicit_prompt_cache_key=explicit_prompt_cache_key,
+        allow_forwarded_affinity_headers=False,
+        forwarded_affinity_kind=None,
+        forwarded_affinity_key=None,
+    )
+    durable_lookup, _, _, _, _ = await _resolve_http_bridge_durable_targets(
+        service,
+        payload=payload,
+        headers=headers,
+        api_key=api_key,
+        bridge_session_key=bridge_session_key,
+        affinity=affinity,
+        incoming_turn_state_header=incoming_turn_state_header,
+        incoming_session_header=incoming_session_header,
+        explicit_prompt_cache_key=explicit_prompt_cache_key,
+    )
+    proof = _verify_durable_full_resend(payload, durable_lookup)
+    if proof is not None:
+        return proof.owner_account_id
+    if durable_lookup is not None and bridge_session_key.strength == "hard":
+        if durable_lookup.account_id is None and not durable_lookup.continuity_abandoned:
+            raise _http_bridge_previous_response_owner_unavailable_error()
+        return durable_lookup.account_id
+    return None
+
+
 class _HTTPBridgeStreamingMixin:
     async def validate_http_bridge_legacy_forward_anchor(
         self: Any,
@@ -1002,6 +1198,7 @@ class _HTTPBridgeStreamingMixin:
     ) -> AsyncIterator[str]:
         dashboard_settings = await _service_get_settings_cache().get()
         runtime_config = _http_bridge_runtime_config(dashboard_settings, _service_get_settings())
+        bridge_configured_enabled = runtime_config.enabled
         if http_bridge_active is False:
             runtime_config = dataclasses.replace(runtime_config, enabled=False)
         request_id = ensure_request_id()
@@ -1070,6 +1267,7 @@ class _HTTPBridgeStreamingMixin:
         # stall on its websocket session creation, and the raw path's "smart"
         # policy can resolve a sticky follow-up straight back to the
         # unavailable websocket upstream.
+        bridge_required_account_id: str | None = None
         if force_upstream_stream_transport is None and upstream_websocket_transport_recently_failed():
             if runtime_config.enabled:
                 record_http_bridge_routing(stage="bypass", reason="recent_ws_failure")
@@ -1079,9 +1277,29 @@ class _HTTPBridgeStreamingMixin:
                     request_id,
                 )
                 runtime_config = dataclasses.replace(runtime_config, enabled=False)
+            if (
+                bridge_configured_enabled
+                and payload_size_estimate_bytes <= ws_payload_budget_bytes
+                and not (image_request or image_generation_request)
+                and configured_upstream_stream_transport(dashboard_settings) != "http"
+            ):
+                bridge_required_account_id = await _resolve_http_bridge_marker_bypass_owner(
+                    self,
+                    payload=payload,
+                    headers=headers,
+                    codex_session_affinity=codex_session_affinity,
+                    openai_cache_affinity=openai_cache_affinity,
+                    dashboard_settings=dashboard_settings,
+                    api_key=api_key,
+                    request_id=request_id,
+                    forwarded_request=forwarded_request,
+                )
             force_upstream_stream_transport = "http"
         if not runtime_config.enabled:
             stream_with_retry = cast(Callable[..., AsyncGenerator[str, None]], self._stream_with_retry)
+            retry_kwargs: dict[str, Any] = {}
+            if bridge_required_account_id is not None:
+                retry_kwargs["bridge_required_account_id"] = bridge_required_account_id
             retry_stream = stream_with_retry(
                 payload,
                 headers,
@@ -1097,6 +1315,7 @@ class _HTTPBridgeStreamingMixin:
                 upstream_stream_transport_override=force_upstream_stream_transport,
                 client_ip=client_ip,
                 enforce_openai_sdk_contract=enforce_openai_sdk_contract,
+                **retry_kwargs,
             )
             async with aclosing(retry_stream):
                 async for line in retry_stream:
@@ -1451,42 +1670,26 @@ class _HTTPBridgeStreamingMixin:
             forwarded_affinity_kind=forwarded_affinity_kind,
             forwarded_affinity_key=forwarded_affinity_key,
         )
-        durable_lookup_turn_state = (
-            downstream_turn_state
-            if forwarded_request
-            and is_http_bridge_account_neutral_replay(
-                kind=bridge_session_key.affinity_kind,
-                key=bridge_session_key.affinity_key,
-            )
-            else incoming_turn_state_header
-        )
-        session_header_fallback_key = (
-            _make_http_bridge_session_header_fallback_key(
-                headers=headers,
-                api_key=api_key,
-                explicit_prompt_cache_key=explicit_prompt_cache_key,
-            )
-            if not forwarded_request
-            else None
-        )
-        durable_session_header_alias = (
-            None
-            if _codex_backend_identity(headers).thread_id is not None
-            else session_header_fallback_key.affinity_key
-            if explicit_prompt_cache_key is not None and session_header_fallback_key is not None
-            else incoming_session_header
-        )
-        legacy_anchor_lookup = await _legacy_forward_anchor_lookup(
-            durable_bridge=self._durable_bridge,
-            bridge_session_key=bridge_session_key,
-            turn_state=_sticky_key_from_turn_state_header(headers),
+        (
+            durable_lookup,
+            session_header_fallback_key,
+            durable_session_header_alias,
+            incoming_turn_state_header,
+            legacy_anchor_lookup,
+        ) = await _resolve_http_bridge_durable_targets(
+            self,
+            payload=payload,
+            headers=headers,
             api_key=api_key,
-            previous_response_id=payload.previous_response_id,
+            bridge_session_key=bridge_session_key,
+            affinity=affinity,
+            incoming_turn_state_header=incoming_turn_state_header,
+            incoming_session_header=incoming_session_header,
+            explicit_prompt_cache_key=explicit_prompt_cache_key,
+            downstream_turn_state=downstream_turn_state,
             forwarded_request=forwarded_request,
             forwarded_legacy_signature=forwarded_legacy_signature,
         )
-        if legacy_anchor_lookup is not None:
-            incoming_turn_state_header = _sticky_key_from_turn_state_header(headers)
         original_request_unanchored = _http_bridge_request_needs_unanchored_handoff(
             bridge_session_key,
             _sticky_key_from_turn_state_header(headers),
@@ -1494,62 +1697,6 @@ class _HTTPBridgeStreamingMixin:
             forwarded_request,
             forwarded_original_request_unanchored,
         )
-        if legacy_anchor_lookup is not None:
-            durable_lookup = legacy_anchor_lookup
-        else:
-            try:
-                durable_lookup = await self._durable_bridge.lookup_request_targets(
-                    session_key_kind=bridge_session_key.affinity_kind,
-                    session_key_value=bridge_session_key.affinity_key,
-                    api_key_id=bridge_session_key.api_key_id,
-                    turn_state=durable_lookup_turn_state,
-                    # A raw process alias is ambiguous when thread-id exists.
-                    # Exact turn/response aliases remain independent inputs.
-                    session_header=durable_session_header_alias,
-                    previous_response_id=payload.previous_response_id,
-                )
-            except ProxyResponseError:
-                # Conflicting durable aliases are a continuity decision, not a
-                # metadata outage. Never soften that fail-closed result into a
-                # non-durable first-match fallback.
-                raise
-            except Exception as exc:
-                missing_durable_tables = _is_missing_durable_bridge_table_error(exc)
-                hard_continuity_lookup = (
-                    bridge_session_key.strength == "hard"
-                    or incoming_turn_state_header is not None
-                    or payload.previous_response_id is not None
-                )
-                if hard_continuity_lookup:
-                    _record_continuity_fail_closed(
-                        surface="http_bridge",
-                        reason="owner_metadata_unavailable",
-                        previous_response_id=payload.previous_response_id,
-                        session_id=incoming_turn_state_header or incoming_session_header,
-                        upstream_error_code="durable_lookup_failed",
-                    )
-                    logger.warning("Durable bridge continuity lookup failed; failing closed", exc_info=True)
-                    raise ProxyResponseError(
-                        502,
-                        _http_bridge_owner_lookup_unavailable_error_envelope(),
-                    ) from exc
-                if missing_durable_tables:
-                    logger.warning(
-                        "Durable bridge tables missing; using ordinary in-memory bridge fallback",
-                        exc_info=True,
-                    )
-                else:
-                    logger.warning(
-                        "Durable bridge lookup failed; falling back to non-durable request handling",
-                        exc_info=True,
-                    )
-                durable_lookup = None
-        if affinity.abandon_unavailable_legacy_owner:
-            # A verified goal restart deliberately resends all portable state.
-            # The old bridge row is therefore not additional ownership proof:
-            # promoting it to preferred_account_id below would bypass the only
-            # selection path allowed to atomically retire the raw sticky owner.
-            durable_lookup = None
         if durable_lookup is not None and durable_lookup.latest_response_id is not None:
             current_instance = _service_get_settings().http_responses_session_bridge_instance_id
             current_process_epoch = http_bridge_owner_process_epoch()
@@ -1606,20 +1753,9 @@ class _HTTPBridgeStreamingMixin:
             replay_projection: AccountNeutralReplayProjection,
             lookup: DurableBridgeLookup,
         ) -> bool:
-            return responses_input_suffix_retains_prior_output(
-                replay_projection.input_items,
-                stored_count=replay_projection.stored_prefix_count,
-                canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
-                allow_same_owner_agent_messages=True,
-            ) or (
-                lookup.latest_pending_tool_calls is not None
-                and responses_input_suffix_matches_pending_tool_calls(
-                    replay_projection.input_items,
-                    stored_count=replay_projection.stored_prefix_count,
-                    pending_tool_calls=lookup.latest_pending_tool_calls,
-                    canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
-                    allow_same_owner_agent_messages=True,
-                )
+            return _durable_full_resend_suffix_has_safe_context(
+                replay_projection,
+                pending_tool_calls=lookup.latest_pending_tool_calls,
             )
 
         def classify_durable_full_resend(
@@ -1972,19 +2108,21 @@ class _HTTPBridgeStreamingMixin:
         durable_full_resend_requires_bridge_owner = (
             durable_full_resend_proof is not None and durable_full_resend_is_account_neutral is not True
         )
-        request_state.preferred_account_id = (
-            durable_lookup.account_id
-            if durable_lookup is not None and durable_full_resend_requires_bridge_owner
-            else continuity_preferred_account_id
+        durable_proof_owner_account_id = (
+            durable_full_resend_proof.owner_account_id
+            if durable_full_resend_requires_bridge_owner and durable_full_resend_proof is not None
+            else None
         )
         if (
-            request_state.preferred_account_id is None
+            continuity_preferred_account_id is None
             and durable_model_transition_lookup is not None
             and durable_model_transition_requires_owner
         ):
-            continuity_preferred_account_id = request_state.preferred_account_id = (
-                durable_model_transition_lookup.account_id
-            )
+            continuity_preferred_account_id = durable_model_transition_lookup.account_id
+        request_state.preferred_account_id = resolve_required_account_id(
+            ("durable proof", durable_proof_owner_account_id),
+            ("durable bridge", continuity_preferred_account_id),
+        )
         local_previous_response_owner: str | None = None
         indexed_previous_response_owner: str | None = None
         if request_state.previous_response_id is not None:
@@ -2233,6 +2371,7 @@ class _HTTPBridgeStreamingMixin:
                 or error_code != "continuity_owner_conflict"
                 or model_transition_owner_conflict_fork_attempted
                 or forwarded_request
+                or durable_full_resend_requires_bridge_owner
                 or not _http_bridge_payload_is_account_neutral_fresh_replay(effective_payload)
                 or request_state.previous_response_id is not None
                 or rewritten_file_account_id is not None
@@ -2771,7 +2910,13 @@ class _HTTPBridgeStreamingMixin:
                                         durable_full_resend_has_safe_fresh_context,
                                         durable_full_resend_anchor_reason,
                                     ) = classify_durable_full_resend(fresh_turn_state_lookup)
-                                    continuity_preferred_account_id = fresh_turn_state_lookup.account_id
+                                    continuity_preferred_account_id = resolve_required_account_id(
+                                        ("durable proof", durable_proof_owner_account_id),
+                                        (
+                                            "refreshed previous response or bridge",
+                                            fresh_turn_state_lookup.account_id,
+                                        ),
+                                    )
                                     request_state.preferred_account_id = resolve_required_account_id(
                                         (
                                             "refreshed previous response or bridge",

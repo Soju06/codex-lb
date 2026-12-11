@@ -365,6 +365,7 @@ class _StreamingRetryMixin:
         upstream_stream_transport_override: str | None = None,
         client_ip: str | None = None,
         enforce_openai_sdk_contract: bool = True,
+        bridge_required_account_id: str | None = None,
     ) -> AsyncIterator[str]:
         proxy = cast(_StreamingServiceProtocol, self)
         scheduler = scheduler_for(proxy)
@@ -562,11 +563,15 @@ class _StreamingRetryMixin:
         estimated_lease_tokens = _facade()._estimated_lease_tokens_from_request_usage_budget(
             estimate_api_key_request_usage(payload)
         )
-        verified_fresh_replay_payload = _verified_cross_transport_fresh_replay(
-            proxy,
-            payload=payload,
-            headers=headers,
-            api_key=api_key,
+        verified_fresh_replay_payload = (
+            None
+            if bridge_required_account_id is not None
+            else _verified_cross_transport_fresh_replay(
+                proxy,
+                payload=payload,
+                headers=headers,
+                api_key=api_key,
+            )
         )
 
         async def _release_tracked_stream_lease(lease: AccountLease | None) -> None:
@@ -1415,11 +1420,16 @@ class _StreamingRetryMixin:
             # be hidden by whichever source happened to run first. A hard turn
             # state is checked against this required owner by the balancer.
             preferred_account_id = resolve_required_account_id(
+                ("bridge owner", bridge_required_account_id),
                 ("turn state", turn_state_owner_account_id),
                 ("previous response", preferred_account_id),
                 ("input file", rewritten_file_account_id),
             )
-            require_preferred_account = require_preferred_account or turn_state_owner_account_id is not None
+            require_preferred_account = (
+                require_preferred_account
+                or turn_state_owner_account_id is not None
+                or bridge_required_account_id is not None
+            )
             file_required_preferred_account = rewritten_file_account_id is not None
             for attempt in range(max_attempts):
                 remaining_budget = proxy._remaining_budget_seconds(deadline)

@@ -145,6 +145,9 @@ class AccountState:
     inflight_response_creates: int = 0
     inflight_streams: int = 0
     leased_tokens: float = 0.0
+    # Usage before runtime in-flight pressure; ``None`` means unknown (use the effective value).
+    persisted_used_percent: float | None = None
+    persisted_secondary_used_percent: float | None = None
     routing_policy: str = ROUTING_POLICY_NORMAL
     ignore_standard_quota: bool = False
     # Multiplier applied to this candidate's draw weight by the weighted
@@ -472,6 +475,7 @@ def select_account(
     prefer_earlier_reset_window: ResetPreferenceWindow = "secondary",
     routing_strategy: RoutingStrategy = "capacity_weighted",
     allow_backoff_fallback: bool = True,
+    hard_owner_pool: bool = False,
     deterministic_probe: bool = False,
     recovery_probe_only: bool = False,
     relative_availability_power: float = DEFAULT_RELATIVE_AVAILABILITY_POWER,
@@ -512,6 +516,10 @@ def select_account(
         allow_backoff_fallback: Whether to allow a fallback attempt with the
             backoff account nearest to recovery when no fully available
             account exists.
+        hard_owner_pool: Whether ``states`` is a pool the caller already
+            narrowed to a resolved hard continuity owner. Such a pool has no
+            other accounts to compare against, so the backoff fallback admits
+            its sole backed-off candidate instead of failing the turn.
         deterministic_probe: Whether weighted strategies should use a
             deterministic probe order instead of random weighted choice.
         recovery_probe_only: Whether to return only a due probing-account
@@ -635,7 +643,22 @@ def select_account(
             and state.account_id not in in_error_backoff_ids
             for state in all_states
         )
-        if allow_backoff_fallback and (len(in_error_backoff) > 1 or (in_error_backoff and hard_blocked_exists)):
+        # Both clauses above answer one question -- "is this pool empty for a
+        # reason other than the backoff?" -- by inspecting the *other*
+        # accounts. A resolved hard continuity owner has none: the caller
+        # narrows the pool to that single account before selecting, so the
+        # question is unanswerable and both clauses are unreachable, and a
+        # transient backoff on the owner fails the turn outright. ``Local
+        # caps, retry exclusions, transient runtime health, and budget
+        # pressure never authorize hard-owner abandonment``
+        # (sticky-session-operations), and the overload-isolation window
+        # already honours that by dropping an account only while another
+        # candidate remains. ``hard_owner_pool`` extends the same rule here.
+        if allow_backoff_fallback and (
+            len(in_error_backoff) > 1
+            or (in_error_backoff and hard_blocked_exists)
+            or (in_error_backoff and hard_owner_pool)
+        ):
 
             def _backoff_expires_at(s: AccountState) -> float:
                 backoff = min(300, 30 * (2 ** (s.error_count - ERROR_BACKOFF_THRESHOLD)))
@@ -1368,7 +1391,7 @@ def handle_rate_limit(state: AccountState, error: UpstreamError) -> None:
     state.last_error_at = now
     state.blocked_at = now
 
-    reset_at = _extract_reset_at(error, now=now)
+    reset_at = upstream_reset_deadline(error, now=now)
 
     message = error.get("message")
     ignore_message_retry_after = error.get("ignore_message_retry_after")
@@ -1381,7 +1404,7 @@ def handle_rate_limit(state: AccountState, error: UpstreamError) -> None:
     state.cooldown_until = now + delay
 
     if reset_at is not None:
-        state.reset_at = reset_at
+        state.reset_at = math.ceil(reset_at)
         if ignore_message_retry_after:
             # The marking replica must also recover by the frozen reset.
             state.cooldown_until = min(state.cooldown_until, reset_at)
@@ -1424,9 +1447,9 @@ def handle_quota_exceeded(state: AccountState, error: UpstreamError) -> None:
     state.blocked_at = now
     state.cooldown_until = now + QUOTA_EXCEEDED_COOLDOWN_SECONDS
 
-    reset_at = _extract_reset_at(error, now=now)
+    reset_at = upstream_reset_deadline(error, now=now)
     if reset_at is not None:
-        state.reset_at = reset_at
+        state.reset_at = math.ceil(reset_at)
     else:
         state.reset_at = int(now + 3600)
 
@@ -1531,17 +1554,15 @@ def plausible_rate_limit_reset_at(
     return float(reset_at)
 
 
-def _extract_reset_at(error: UpstreamError, *, now: float) -> int | None:
+def upstream_reset_deadline(error: UpstreamError, *, now: float) -> float | None:
+    """Validate upstream reset evidence before persistence rounds to whole seconds."""
     reset_at = plausible_rate_limit_reset_at(
         error.get("resets_at"),
         now=now,
         allow_rounding_slack=False,
     )
     if reset_at is not None:
-        rounded_reset_at = int(math.ceil(reset_at))
-        if plausible_rate_limit_reset_at(rounded_reset_at, now=now) is not None:
-            return rounded_reset_at
-        return None
+        return reset_at
 
     reset_in = error.get("resets_in_seconds")
     if reset_in is None or isinstance(reset_in, bool):
@@ -1550,46 +1571,7 @@ def _extract_reset_at(error: UpstreamError, *, now: float) -> int | None:
         return None
     if reset_in <= 0 or reset_in > RATE_LIMIT_RESET_MAX_HORIZON_SECONDS:
         return None
-    rounded_reset_at = int(math.ceil(now + float(reset_in)))
-    if plausible_rate_limit_reset_at(rounded_reset_at, now=now) is not None:
-        return rounded_reset_at
-    return None
-
-
-def freeze_reset_deadline(error: UpstreamError, *, now: float) -> int | float | None:
-    """Freeze the reset deadline an upstream error describes at ``now``.
-
-    Callers that carry an account penalty across an asynchronous boundary (a
-    health write deferred until API-key reservation settlement) must anchor
-    relative hints at observation time: re-anchoring ``resets_in_seconds`` at
-    application time stretches the hold by the whole delay and can resurrect an
-    elapsed hold. A valid absolute ``resets_at`` is returned verbatim after the
-    same strict check the consumer applies (no rounding slack on raw metadata);
-    otherwise a valid relative hint is frozen to a whole-second deadline clamped
-    into the horizon measured from ``now`` -- ``ceil`` can land fractionally past
-    it, and the consumer re-checks an absolute deadline without rounding slack.
-    Returns ``None`` when neither field is usable.
-    """
-
-    reset_at = error.get("resets_at")
-    if isinstance(reset_at, (int, float)) and not isinstance(reset_at, bool):
-        if plausible_rate_limit_reset_at(reset_at, now=now, allow_rounding_slack=False) is not None:
-            return reset_at
-
-    reset_in = error.get("resets_in_seconds")
-    if reset_in is None or isinstance(reset_in, bool):
-        return None
-    if not isinstance(reset_in, (int, float)):
-        return None
-    if isinstance(reset_in, float) and not math.isfinite(reset_in):
-        return None
-    if reset_in <= 0 or reset_in > RATE_LIMIT_RESET_MAX_HORIZON_SECONDS:
-        return None
-    rounded = int(math.ceil(now + float(reset_in)))
-    if plausible_rate_limit_reset_at(rounded, now=now) is None:
-        return None
-    horizon_ceiling = int(math.floor(now + RATE_LIMIT_RESET_MAX_HORIZON_SECONDS))
-    return min(rounded, horizon_ceiling)
+    return now + float(reset_in)
 
 
 def evaluate_health_tier(

@@ -8,7 +8,6 @@ from typing import Any, TypeVar, cast
 
 import anyio
 
-from app.core.balancer.logic import freeze_reset_deadline
 from app.core.balancer.types import UpstreamError
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
 from app.core.clients.files import finalize_file as core_finalize_file  # noqa: F401
@@ -50,9 +49,13 @@ from app.core.types import JsonValue
 from app.core.usage.live_hub import publish_live_usage
 from app.core.usage.live_snapshots import EVENT_MARKER, parse_rate_limit_event_text
 from app.core.utils.request_id import reset_request_id, set_request_id
-from app.core.utils.retry import parse_retry_after
 from app.core.utils.shared_future import wait_on_shared_future
-from app.core.utils.sse import format_sse_event, format_sse_event_from_text, parse_sse_data_json_text
+from app.core.utils.sse import (
+    format_sse_data,
+    format_sse_event,
+    format_sse_event_from_text,
+    parse_websocket_json_text,
+)
 from app.db.models import Account
 from app.modules.proxy._service.api_key_usage import (
     _API_KEY_RESERVATION_HEARTBEAT_SECONDS as _API_KEY_RESERVATION_HEARTBEAT_SECONDS,
@@ -135,8 +138,8 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _websocket_event_error_code,
     _websocket_event_error_message,
     _websocket_event_error_param,
-    _websocket_event_error_payload,
     _websocket_event_error_type,
+    _websocket_event_upstream_error,
     _websocket_owner_pinned_quota_error_code,
     _websocket_precreated_auth_error_code,
     _websocket_precreated_retry_error_code,
@@ -164,6 +167,7 @@ from app.modules.proxy._service.support import (
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
     _MODEL_OUTPUT_EVENT_TYPES,
     _PENDING_TOOL_CALL_ITEM_TYPES,
+    _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _account_capacity_wait_payload,
     _clear_websocket_deferred_reasoning_downstream_texts,
@@ -222,7 +226,6 @@ from app.modules.proxy.affinity import (
 from app.modules.proxy.continuity import is_http_bridge_account_neutral_replay
 from app.modules.proxy.helpers import (
     _normalize_error_code,
-    classify_upstream_failure,
     is_upstream_model_capacity_error,
 )
 from app.modules.proxy.tool_call_dedupe import (
@@ -234,22 +237,6 @@ from app.modules.proxy.tool_call_dedupe import (
 )
 
 logger = logging.getLogger("app.modules.proxy.service")
-
-
-def _websocket_event_health_error(
-    event_type: str | None,
-    payload: dict[str, JsonValue] | None,
-    message: str | None,
-    now: float,
-) -> UpstreamError:
-    # Anchor relative reset hints before deferred health writes can shift them.
-    error: UpstreamError = {"message": message or "Upstream error"}
-    details = _websocket_event_error_payload(event_type, payload)
-    if isinstance(details, dict):
-        deadline = freeze_reset_deadline(cast(UpstreamError, details), now=now)
-        if deadline is not None:
-            error["resets_at"] = deadline
-    return error
 
 
 _HTTP_BRIDGE_RECOVERY_SETTLEMENT_RETRY_DELAYS = (
@@ -2365,6 +2352,10 @@ class _HTTPBridgeUpstreamEventsMixin:
                 session.last_upstream_close_generation += 1
                 session.last_upstream_close_code = message.close_code
                 retried = False
+                payload_too_large_close = message.kind in ("close", "error") and (
+                    _classify_upstream_close(message.close_code, response_events_seen=response_events_seen)
+                    == "payload_too_large"
+                )
                 # Account-neutral transport failures do not prove that the
                 # upstream rejected response.create. The request may still be
                 # executing, so replay could duplicate work, billing, or tool
@@ -2374,7 +2365,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # Only a terminal transport message (close or error) may replay
                 # an accepted turn: a protocol-invalid binary frame did not end
                 # the socket, so it keeps the pre-created retry semantics only.
-                if not account_neutral and (message.kind in {"close", "error"} or not accepted_response_pending):
+                if (
+                    not account_neutral
+                    and not payload_too_large_close
+                    and (message.kind in {"close", "error"} or not accepted_response_pending)
+                ):
                     retried = await self._retry_http_bridge_precreated_request(session)
                 if retried:
                     continue
@@ -2411,8 +2406,16 @@ class _HTTPBridgeUpstreamEventsMixin:
                         break
                     await self._fail_http_bridge_reader_and_maybe_retire(
                         session,
-                        error_code=message.error_code or "stream_incomplete",
-                        error_message=_upstream_websocket_disconnect_message(message),
+                        error_code=(
+                            "payload_too_large"
+                            if payload_too_large_close
+                            else message.error_code or "stream_incomplete"
+                        ),
+                        error_message=(
+                            _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
+                            if payload_too_large_close
+                            else _upstream_websocket_disconnect_message(message)
+                        ),
                         upstream_close_code=message.close_code,
                         response_events_seen=response_events_seen,
                         transport_classification=(
@@ -2422,7 +2425,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                         ),
                         retry_circuit_attempt_selection=reader_failure_retry_circuit_attempt_selection,
                         penalize_account=(
-                            not account_neutral
+                            not payload_too_large_close
+                            and not account_neutral
                             and not account_neutral_transport_drop
                             and not (message.kind == "close" and close_classification == "clean")
                         ),
@@ -2534,9 +2538,13 @@ class _HTTPBridgeUpstreamEventsMixin:
             event_type = message.event_type
             routing = message.routing
         else:
-            payload = parse_sse_data_json_text(text)
+            # A multi-line frame (upstream pretty-prints some request errors) is
+            # still one JSON document; SSE framing would keep only its first line.
+            payload = parse_websocket_json_text(text)
             event_type = classify_event_type(payload)
             routing = None
+            if payload is not None and ("\n" in text or "\r" in text):
+                event_block = format_sse_data(payload)
         event = parse_sse_event_payload(payload) if event_type in _LIFECYCLE_EVENT_TYPES else None
         completed_delivery_scope = _HTTPBridgeCompletedDeliveryScope() if event_type == "response.completed" else None
         claimed_terminal_request_states: list[_WebSocketRequestState] = []
@@ -2633,7 +2641,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         error: UpstreamError,
         code: str,
         *,
-        received_at: float,
+        observed_at: float | None = None,
     ) -> None:
         """Write account health now, or defer it until reservation settlement.
 
@@ -2649,22 +2657,13 @@ class _HTTPBridgeUpstreamEventsMixin:
         finalization does not apply a duplicate penalty.
         """
         if request_state is not None and request_state.api_key_reservation is not None:
-            # Message durations are relative to the upstream rejection, not settlement.
-            deferred_error: UpstreamError = {**error, "ignore_message_retry_after": True}
-            if "resets_at" not in deferred_error:
-                delay = parse_retry_after(error.get("message", ""))
-                if (
-                    delay is not None
-                    and classify_upstream_failure(error_code=code, error=error, http_status=None, phase="first_event")[
-                        "failure_class"
-                    ]
-                    == "rate_limit"
-                ):
-                    deadline = freeze_reset_deadline({"resets_in_seconds": delay}, now=received_at)
-                    if deadline is not None:
-                        deferred_error["resets_at"] = deadline
             request_state.deferred_keyed_stream_health.append(
-                _DeferredKeyedStreamHealthPenalty(account=account, error=deferred_error, code=code)
+                _DeferredKeyedStreamHealthPenalty(
+                    account=account,
+                    error=error,
+                    code=code,
+                    observed_at=observed_at if observed_at is not None else clock_for(self).time(),
+                )
             )
         else:
             await self._handle_stream_error(account, error, code)
@@ -2686,6 +2685,12 @@ class _HTTPBridgeUpstreamEventsMixin:
         scheduler: Scheduler,
         clock: Clock,
     ) -> None:
+        """Dispatch a parsed upstream frame to its pending HTTP bridge request.
+
+        Match request ownership before retry or terminal handling. Retry health
+        retains the upstream error evidence, including reset fields, through
+        the existing deferred settlement path for API-key reservations.
+        """
         received_at = clock.time()
         original_text = text
         error_message = _websocket_event_error_message(event_type, payload)
@@ -3516,14 +3521,9 @@ class _HTTPBridgeUpstreamEventsMixin:
             await self._handle_or_defer_precreated_stream_health(
                 status_request_state,
                 session.account,
-                _websocket_event_health_error(
-                    event_type,
-                    payload,
-                    retry_error_message,
-                    now=received_at,
-                ),
+                _websocket_event_upstream_error(event_type, payload),
                 retry_error_code,
-                received_at=received_at,
+                observed_at=received_at,
             )
             retry_consumer_attached = (
                 retry_consumer_attached
@@ -3590,14 +3590,9 @@ class _HTTPBridgeUpstreamEventsMixin:
             await self._handle_or_defer_precreated_stream_health(
                 status_request_state,
                 session.account,
-                _websocket_event_health_error(
-                    event_type,
-                    payload,
-                    retry_error_message,
-                    now=received_at,
-                ),
+                _websocket_event_upstream_error(event_type, payload),
                 owner_pinned_quota_error,
-                received_at=received_at,
+                observed_at=received_at,
             )
             if (
                 status_request_state is not None
@@ -3721,14 +3716,9 @@ class _HTTPBridgeUpstreamEventsMixin:
             await self._handle_or_defer_precreated_stream_health(
                 status_request_state,
                 session.account,
-                _websocket_event_health_error(
-                    event_type,
-                    payload,
-                    retry_error_message,
-                    now=received_at,
-                ),
+                _websocket_event_upstream_error(event_type, payload),
                 retry_error_code,
-                received_at=received_at,
+                observed_at=received_at,
             )
             # Pre-created anchored requests belong to the owner-pinned branch
             # above; an accepted anchored follow-up with a proxy-injected

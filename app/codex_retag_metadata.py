@@ -15,6 +15,8 @@ _TRANSCRIPT_TYPES = frozenset({"response_item", "event_msg", "turn_context"})
 class Metadata:
     records: tuple[dict[str, object], ...]
     end: int
+    prefix: bytes = b""
+    more_bytes: bool = False
 
     def counts(self) -> Counter[str]:
         return Counter(provider for record in self.records if (provider := record_provider(record)) is not None)
@@ -64,12 +66,9 @@ def _is_opaque_tail_prefix(raw: bytes) -> bool:
         return False
 
 
-def read_metadata(path: Path) -> Metadata:
+def parse_metadata_prefix(prefix: bytes, *, more_bytes: bool, path: Path) -> Metadata:
     records: list[dict[str, object]] = []
     end = 0
-    with path.open("rb") as source:
-        prefix = source.read(METADATA_BYTE_LIMIT)
-        more_bytes = os.fstat(source.fileno()).st_size > len(prefix)
     with BytesIO(prefix) as handle:
         while handle.tell() < METADATA_BYTE_LIMIT:
             remaining = METADATA_BYTE_LIMIT - handle.tell()
@@ -78,7 +77,7 @@ def read_metadata(path: Path) -> Metadata:
                 break
             if not raw.endswith(b"\n") and len(raw) == remaining and more_bytes:
                 if records and _is_opaque_tail_prefix(raw):
-                    return Metadata(tuple(records), end)
+                    return Metadata(tuple(records), end, prefix, more_bytes)
                 raise ValueError(f"Session metadata exceeds {METADATA_BYTE_LIMIT} bytes: {path}")
             try:
                 record = json.loads(raw)
@@ -92,4 +91,11 @@ def read_metadata(path: Path) -> Metadata:
             end = handle.tell()
         if end == METADATA_BYTE_LIMIT and more_bytes:
             raise ValueError(f"Session metadata exceeds {METADATA_BYTE_LIMIT} bytes: {path}")
-    return Metadata(tuple(records), end)
+    return Metadata(tuple(records), end, prefix, more_bytes)
+
+
+def read_metadata(path: Path) -> Metadata:
+    with path.open("rb") as source:
+        prefix = source.read(METADATA_BYTE_LIMIT)
+        more_bytes = os.fstat(source.fileno()).st_size > len(prefix)
+    return parse_metadata_prefix(prefix, more_bytes=more_bytes, path=path)

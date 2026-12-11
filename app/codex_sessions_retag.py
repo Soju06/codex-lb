@@ -9,12 +9,13 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import cast
 from urllib.parse import quote
 
-from app.codex_retag_metadata import read_metadata
+from app.codex_retag_metadata import METADATA_BYTE_LIMIT, Metadata, parse_metadata_prefix, read_metadata
 
 JsonObject = dict[str, object]
 ProgressLogger = Callable[[str], None]
@@ -112,7 +113,11 @@ def retag_codex_sessions(
     counts_by_path: dict[Path, Counter[str]] = {}
     total = len(jsonl_files) + len(state_dbs)
     for path in jsonl_files:
-        counts_by_path[path] = read_metadata(path).counts()
+        metadata = read_metadata(path)
+        counts = metadata.counts()
+        if counts[source_provider]:
+            _validate_rewritten_metadata(path, metadata, source_provider, target_provider)
+        counts_by_path[path] = counts
         _progress(progress_callback, "discovery", len(counts_by_path), total)
     for db in state_dbs:
         counts_by_path[db] = _sqlite_provider_counts(db)
@@ -279,26 +284,50 @@ def _jsonl_contains_provider(path: Path, provider: str) -> bool:
     return any(_jsonl_record_provider(record) == provider for record in _read_jsonl_records(path))
 
 
+def _rewrite_metadata_header_bytes(
+    metadata: Metadata,
+    source_provider: str,
+    target_provider: str,
+) -> bytes:
+    parts: list[bytes] = []
+    with BytesIO(metadata.prefix[: metadata.end]) as handle:
+        while handle.tell() < metadata.end:
+            raw_line = handle.readline(metadata.end - handle.tell())
+            record = json.loads(raw_line)
+            if _retag_jsonl_record_provider(record, source_provider, target_provider):
+                parts.append((json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+            else:
+                parts.append(raw_line)
+    return b"".join(parts)
+
+
+def _validate_rewritten_metadata(
+    path: Path,
+    metadata: Metadata,
+    source_provider: str,
+    target_provider: str,
+) -> None:
+    rewritten_header = _rewrite_metadata_header_bytes(metadata, source_provider, target_provider)
+    combined = rewritten_header + metadata.prefix[metadata.end :]
+    combined_more_bytes = metadata.more_bytes or len(combined) > METADATA_BYTE_LIMIT
+    parse_metadata_prefix(combined[:METADATA_BYTE_LIMIT], more_bytes=combined_more_bytes, path=path)
+
+
 def _retag_jsonl_file(path: Path, source_provider: str, target_provider: str) -> bool:
     metadata = read_metadata(path)
     if not metadata.counts()[source_provider]:
         return False
+    rewritten_header = _rewrite_metadata_header_bytes(metadata, source_provider, target_provider)
     temp_path: Path | None = None
     try:
         with (
             path.open("rb") as input_handle,
-            NamedTemporaryFile("w", encoding="utf-8", newline="", dir=path.parent, delete=False) as output_handle,
+            NamedTemporaryFile("wb", dir=path.parent, delete=False) as output_handle,
         ):
             temp_path = Path(output_handle.name)
-            while input_handle.tell() < metadata.end:
-                raw_line = input_handle.readline(metadata.end - input_handle.tell())
-                record = json.loads(raw_line)
-                if _retag_jsonl_record_provider(record, source_provider, target_provider):
-                    output_handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-                else:
-                    output_handle.write(raw_line.decode("utf-8"))
-            output_handle.flush()
-            shutil.copyfileobj(input_handle, output_handle.buffer)
+            output_handle.write(rewritten_header)
+            input_handle.seek(metadata.end)
+            shutil.copyfileobj(input_handle, output_handle)
         shutil.copymode(path, temp_path)
         temp_path.replace(path)
     except Exception:

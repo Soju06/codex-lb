@@ -410,3 +410,47 @@ def test_complete_progress_counts_only_planned_targets(tmp_path, capsys):
     _run(tmp_path, "--yes", "--progress-json")
     progress = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
     assert progress[-1] == {"phase": "complete", "completed": 1, "total": 1}
+
+
+def test_cli_rejects_header_that_exceeds_metadata_limit_after_provider_rewrite_before_backup(tmp_path):
+    path = tmp_path / "sessions" / "boundary-overflow.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = (
+        json.dumps(
+            {"model_provider": "openai", "padding": "x" * 65_494},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+    )
+    assert len(header) == 65_535
+    path.write_bytes(header)
+
+    for flags in (("--dry-run",), ("--yes",)):
+        with pytest.raises(SystemExit, match="metadata exceeds 65536 bytes"):
+            _run(tmp_path, *flags)
+        assert path.read_bytes() == header
+        assert not (tmp_path / "backups").exists()
+
+
+def test_cli_accepts_header_that_reaches_exact_metadata_limit_after_provider_rewrite(tmp_path):
+    path = tmp_path / "sessions" / "boundary-exact.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = (
+        json.dumps(
+            {"model_provider": "openai", "padding": "x" * 65_493},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+    )
+    assert len(header) == 65_534
+    path.write_bytes(header)
+
+    _run(tmp_path, "--yes")
+
+    rewritten = path.read_bytes()
+    assert len(rewritten) == 65_536
+    assert json.loads(rewritten)["model_provider"] == "codex-lb"
+    backup = next((tmp_path / "backups" / "provider-retag").glob("*/sessions/boundary-exact.jsonl"))
+    assert backup.read_bytes() == header

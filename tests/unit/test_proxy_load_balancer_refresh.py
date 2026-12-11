@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncGenerator, Collection
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -338,7 +338,7 @@ async def _repo_factory(
     usage_repo: StubUsageRepository,
     sticky_repo: StubStickySessionsRepository,
     additional_usage_repo: StubAdditionalUsageRepository | None = None,
-) -> AsyncIterator[ProxyRepositories]:
+) -> AsyncGenerator[ProxyRepositories]:
     yield ProxyRepositories(
         accounts=accounts_repo,
         usage=usage_repo,
@@ -1772,7 +1772,7 @@ async def test_select_account_does_not_hold_runtime_lock_during_input_loading(mo
     monkeypatch.setattr(accounts_repo, "list_accounts", blocking_list_accounts)
 
     @asynccontextmanager
-    async def repo_factory() -> AsyncIterator[ProxyRepositories]:
+    async def repo_factory() -> AsyncGenerator[ProxyRepositories]:
         yield ProxyRepositories(
             accounts=accounts_repo,
             usage=usage_repo,
@@ -1830,7 +1830,7 @@ async def test_select_account_does_not_open_repo_before_runtime_lock(monkeypatch
     release_repo = asyncio.Event()
 
     @asynccontextmanager
-    async def blocking_repo_factory() -> AsyncIterator[ProxyRepositories]:
+    async def blocking_repo_factory() -> AsyncGenerator[ProxyRepositories]:
         repo_entered.set()
         await release_repo.wait()
         yield ProxyRepositories(
@@ -3102,6 +3102,47 @@ async def test_select_account_uses_bootstrap_plan_filter_during_partial_first_re
 async def test_select_account_treats_prolite_as_pro_for_registry_plan_filter(monkeypatch) -> None:
     account = _make_account("acc-prolite-plan-filtered", "prolite-plan-filtered@example.com")
     account.plan_type = "prolite"
+    now = utcnow()
+    now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
+    primary_entry = UsageHistory(
+        id=1,
+        account_id=account.id,
+        recorded_at=now,
+        window="primary",
+        used_percent=5.0,
+        reset_at=now_epoch + 300,
+        window_minutes=300,
+    )
+    secondary_entry = UsageHistory(
+        id=2,
+        account_id=account.id,
+        recorded_at=now,
+        window="secondary",
+        used_percent=5.0,
+        reset_at=now_epoch + 604800,
+        window_minutes=10080,
+    )
+    accounts_repo = StubAccountsRepository([account])
+    usage_repo = StubUsageRepository(primary={account.id: primary_entry}, secondary={account.id: secondary_entry})
+    sticky_repo = StubStickySessionsRepository()
+
+    monkeypatch.setattr(
+        "app.modules.proxy.load_balancer.get_model_registry",
+        lambda: SimpleNamespace(plan_types_for_model=lambda _model: frozenset({"pro"})),
+    )
+
+    balancer = LoadBalancer(lambda: _repo_factory(accounts_repo, usage_repo, sticky_repo))
+    selection = await balancer.select_account(model="gpt-5.4")
+
+    assert selection.account is not None
+    assert selection.account.id == account.id
+    assert selection.error_code is None
+
+
+@pytest.mark.asyncio
+async def test_select_account_treats_promax_as_pro_for_registry_plan_filter(monkeypatch) -> None:
+    account = _make_account("acc-promax-plan-filtered", "promax-plan-filtered@example.com")
+    account.plan_type = "promax"
     now = utcnow()
     now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
     primary_entry = UsageHistory(

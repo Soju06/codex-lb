@@ -546,22 +546,14 @@ class LoadBalancer:
         for runtime in self._runtime.values():
             if not runtime.leases:
                 continue
-            stale = [
-                lease
-                for lease in runtime.leases.values()
-                if lease.is_stale(
-                    now=now,
-                    ttl_seconds=account_lease_stale_ttl_seconds(
-                        lease.kind, settings, routing_tunables=routing_tunables
-                    ),
-                )
-            ]
-            for lease in stale:
-                self._release_account_lease_locked(
-                    lease,
-                    reason="stale",
-                    redact_sensitive_details=redact_sensitive_details,
-                )
+            for lease in list(runtime.leases.values()):
+                ttl_seconds = account_lease_stale_ttl_seconds(lease.kind, settings, routing_tunables=routing_tunables)
+                if lease.is_stale(now=now, ttl_seconds=ttl_seconds):
+                    self._release_account_lease_locked(
+                        lease,
+                        reason="stale",
+                        redact_sensitive_details=redact_sensitive_details,
+                    )
 
     def _detached_runtime_snapshot(self, *, routing_tunables: RoutingTunables) -> dict[str, RuntimeState]:
         """Runtime as ordinary selection would see it, for observations that must not touch it."""

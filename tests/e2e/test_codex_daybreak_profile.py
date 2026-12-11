@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import tomllib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -49,7 +50,10 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         self._capture()
-        self._respond(503)
+        if urlsplit(self.path).path in {"/ordinary/models", "/daybreak/models"}:
+            self._respond(200, b'{"models":[]}')
+        else:
+            self._respond(503)
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         if length := int(self.headers.get("content-length", "0")):
@@ -63,15 +67,29 @@ class _Handler(BaseHTTPRequestHandler):
 
 def _write_config(codex_home: Path, port: int) -> None:
     config = _BASE_CONFIG.read_text(encoding="utf-8")
+    shipped = tomllib.loads(config)
+    assert shipped.get("features", {}).get("api_key_model_discovery") is True
+    providers = shipped["model_providers"]
     for provider, path in (("codex-lb", "ordinary"), ("codex-lb-daybreak-blue", "daybreak")):
+        original_base = providers[provider]["base_url"]
+        assert providers[provider]["model_catalog_url"] == f"{original_base.rstrip('/')}/models", provider
         section = f"[model_providers.{provider}]"
         section_start = config.index(section)
-        base_start = config.index('base_url = "', section_start)
-        base_end = config.index("\n", base_start)
-        config = config[:base_start] + f'base_url = "http://127.0.0.1:{port}/{path}"' + config[base_end:]
+        for key, suffix in (("base_url", ""), ("model_catalog_url", "/models")):
+            value_start = config.index(f'{key} = "', section_start)
+            value_end = config.index("\n", value_start)
+            config = config[:value_start] + f'{key} = "http://127.0.0.1:{port}/{path}{suffix}"' + config[value_end:]
     codex_home.mkdir(parents=True)
     (codex_home / "config.toml").write_text(config, encoding="utf-8")
     shutil.copyfile(_PROFILE, codex_home / "daybreak-blue.config.toml")
+
+
+def test_shipped_catalog_urls_match_provider_bases_before_fixture_rewrite(tmp_path: Path) -> None:
+    codex_home = tmp_path / "codex-home"
+    _write_config(codex_home, port=12345)
+    providers = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))["model_providers"]
+    assert providers["codex-lb"]["model_catalog_url"] == "http://127.0.0.1:12345/ordinary/models"
+    assert providers["codex-lb-daybreak-blue"]["model_catalog_url"] == "http://127.0.0.1:12345/daybreak/models"
 
 
 def _run_codex(
@@ -127,7 +145,17 @@ def test_installed_codex_daybreak_profile_emits_authenticated_capability_before_
         port = server.server_address[1]
         result = _run_codex(codex, sandbox_exec, tmp_path / "configured", port, include_key=True)
         assert server.requests, result.stdout + result.stderr
-        method, path, headers = server.requests[0]
+        catalog_requests = [request for request in server.requests if request[1].endswith("/models")]
+        assert catalog_requests, result.stdout + result.stderr
+        assert all(method == "GET" and path == "/daybreak/models" for method, path, _headers in catalog_requests)
+        assert all(headers["authorization"] == f"Bearer {_API_KEY}" for _method, _path, headers in catalog_requests)
+        assert all(
+            headers["x-codex-lb-required-capability"] == "trusted_cyber" for _method, _path, headers in catalog_requests
+        )
+
+        inference_requests = [request for request in server.requests if not request[1].endswith("/models")]
+        assert inference_requests, result.stdout + result.stderr
+        method, path, headers = inference_requests[0]
         assert (method, path, headers["upgrade"].lower()) == ("GET", "/daybreak/responses", "websocket")
         assert headers["authorization"] == f"Bearer {_API_KEY}"
         assert headers["x-codex-lb-required-capability"] == "trusted_cyber"

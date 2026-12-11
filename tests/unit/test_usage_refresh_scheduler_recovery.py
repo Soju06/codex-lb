@@ -357,6 +357,51 @@ async def test_reconcile_recoverable_account_statuses_keeps_rate_limited_until_r
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("monthly_age", "expected_recovered"), [(1, 0), (120, 1)])
+async def test_paid_recovery_uses_observed_monthly_only_while_current(
+    monkeypatch: pytest.MonkeyPatch, monthly_age: int, expected_recovered: int
+) -> None:
+    now = 1_700_000_000.0
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+    monkeypatch.setattr("app.modules.proxy.load_balancer.utcnow", lambda: _epoch_to_naive_utc(now))
+    account = _make_account(
+        "acc_paid_monthly",
+        status=AccountStatus.RATE_LIMITED,
+        plan_type="team",
+        reset_at=int(now - 120),
+        blocked_at=int(now - 3600),
+    )
+    primary = _make_usage(
+        account.id,
+        window="primary",
+        used_percent=5.0,
+        reset_at=int(now + 3600),
+        recorded_at=_epoch_to_naive_utc(now - 30),
+        window_minutes=300,
+    )
+    monthly = _make_usage(
+        account.id,
+        window="monthly",
+        used_percent=100.0,
+        reset_at=int(now + 24 * 3600),
+        recorded_at=_epoch_to_naive_utc(now - monthly_age),
+        window_minutes=43800,
+    )
+    accounts = StubAccountsRepository([account])
+    usage = StubUsageRepository(primary={account.id: primary}, monthly={account.id: monthly})
+
+    recovered = await refresh_scheduler_module.reconcile_recoverable_account_statuses(
+        accounts_repo=accounts,
+        usage_repo=usage,
+        accounts=[account],
+    )
+
+    assert recovered == expected_recovered
+    assert account.status == (AccountStatus.ACTIVE if expected_recovered else AccountStatus.RATE_LIMITED)
+
+
+@pytest.mark.asyncio
 async def test_reconcile_recovers_free_after_confirmed_monthly_reset_before_legacy_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

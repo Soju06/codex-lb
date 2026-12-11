@@ -914,6 +914,42 @@ def test_goal_followup_keeps_exact_tool_manifest_fences(changed: str) -> None:
             [
                 {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
                 {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "custom_tool_call"},
+            True,
+            id="retained-output-exact-manifest-before-assistant",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {"type": "custom_tool_call", "call_id": "call_2", "name": "shell", "input": "ls"},
+                {"type": "custom_tool_call_output", "call_id": "call_2", "output": "a.py"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "custom_tool_call"},
+            False,
+            id="retained-output-rejects-extra-pair-before-assistant",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
                 {"type": "custom_tool_call", "call_id": "call_2", "name": "shell", "input": "ls"},
                 {"type": "custom_tool_call_output", "call_id": "call_2", "output": "a.py"},
                 {

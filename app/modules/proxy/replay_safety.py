@@ -517,7 +517,7 @@ def _suffix_settles_pending_tool_manifest(
     stored_count: int,
     pending_tool_calls: Mapping[str, str],
 ) -> bool:
-    """Return whether every manifest call is settled before the first assistant boundary."""
+    """Return whether the suffix before the first assistant boundary exactly settles the manifest."""
 
     if not pending_tool_calls:
         return True
@@ -540,10 +540,8 @@ def _suffix_settles_pending_tool_manifest(
                 call_id = item.get("call_id")
                 if isinstance(call_id, str) and call_id:
                     settled_outputs[call_id] = call_type
-    return all(
-        settled_calls.get(call_id) == call_type and settled_outputs.get(call_id) == call_type
-        for call_id, call_type in pending_tool_calls.items()
-    )
+    expected = dict(pending_tool_calls)
+    return settled_calls == expected and settled_outputs == expected
 
 
 def _direct_tool_call_prefix_state(

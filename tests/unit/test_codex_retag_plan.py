@@ -454,3 +454,26 @@ def test_cli_accepts_header_that_reaches_exact_metadata_limit_after_provider_rew
     assert json.loads(rewritten)["model_provider"] == "codex-lb"
     backup = next((tmp_path / "backups" / "provider-retag").glob("*/sessions/boundary-exact.jsonl"))
     assert backup.read_bytes() == header
+
+
+def test_cli_rejects_whitespace_only_fragment_at_metadata_byte_limit(tmp_path):
+    path = tmp_path / "sessions" / "whitespace-boundary.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    first_header = (
+        json.dumps(
+            {"model_provider": "openai", "padding": "x" * 65_479},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+    )
+    assert len(first_header) == 65_520
+    second_header = b" " * 64 + json.dumps({"model_provider": "openai"}).encode("utf-8") + b"\n"
+    original = first_header + second_header
+    path.write_bytes(original)
+
+    for flags in (("--dry-run",), ("--yes",)):
+        with pytest.raises(SystemExit, match="metadata exceeds 65536 bytes"):
+            _run(tmp_path, *flags)
+        assert path.read_bytes() == original
+        assert not (tmp_path / "backups").exists()

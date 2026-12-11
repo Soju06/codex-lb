@@ -39,6 +39,8 @@ def record_provider(record: dict[str, object]) -> str | None:
 
 def _is_opaque_tail_prefix(raw: bytes) -> bool:
     prefix = raw.lstrip()
+    if not prefix:
+        return False
     if not prefix.startswith(b"{"):
         return not prefix.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff", b"\x00"))
     # A canonical non-metadata type identifies a large transcript record

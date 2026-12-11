@@ -31,12 +31,12 @@ and never as a flow that stays `pending` forever.
   and a proxy URL with its password. The exception class in the warning log line is
   what remains for debugging.
 - **Catch the transport error types only.** These are `aiohttp.ClientError`,
-  `asyncio.TimeoutError`, and the `python-socks` `ProxyConnectionError` and
-  `ProxyError`. The shared session dials SOCKS proxies through `aiohttp-socks`, whose
-  connect and negotiation failures are not `aiohttp.ClientError`; its
-  `ProxyTimeoutError` is already a `TimeoutError`. Not `Exception`: a programming
-  error inside the exchange must stay a 500, and `asyncio.CancelledError` (a
-  `BaseException`) must keep propagating.
+  `asyncio.TimeoutError`, and the `aiohttp-socks` public `ProxyConnectionError`,
+  `ProxyError`, and `ProxyTimeoutError`. The shared session dials SOCKS proxies
+  through `aiohttp-socks`, which wraps `python-socks` failures into those public
+  classes; all three derive directly from `Exception` (not `aiohttp.ClientError` or
+  `TimeoutError`). Not `Exception`: a programming error inside the exchange must stay
+  a 500, and `asyncio.CancelledError` (a `BaseException`) must keep propagating.
 - **No new knob.** A timeout already exists (`OAUTH_TIMEOUT_SECONDS`); there is
   nothing for an operator to configure to make an unreachable host reachable.
 

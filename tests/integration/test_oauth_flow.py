@@ -18,8 +18,8 @@ import aiohttp
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.client_reqrep import ConnectionKey
+from aiohttp_socks import ProxyConnectionError, ProxyError, ProxyTimeoutError
 from fastapi.responses import JSONResponse
-from python_socks import ProxyConnectionError, ProxyError
 
 import app.modules.oauth.service as oauth_module
 from app.core.auth import generate_unique_account_id
@@ -2960,7 +2960,7 @@ def _install_oauth_http_boundary(monkeypatch, respond: Callable[[str], Any]) -> 
             id="tls",
         ),
         pytest.param(_UnreadableBodyOAuthPost, "ClientPayloadError", id="body-read"),
-        # SOCKS egress goes through aiohttp-socks, whose errors are not aiohttp.ClientError.
+        # SOCKS egress goes through aiohttp-socks, whose errors are not aiohttp.ClientError or TimeoutError.
         pytest.param(
             lambda: _RaisingOAuthPost(ProxyConnectionError("Could not connect to proxy proxy.invalid:1080")),
             "ProxyConnectionError",
@@ -2970,6 +2970,11 @@ def _install_oauth_http_boundary(monkeypatch, respond: Callable[[str], Any]) -> 
             lambda: _RaisingOAuthPost(ProxyError("Authentication failed", 1)),
             "ProxyError",
             id="socks-negotiation",
+        ),
+        pytest.param(
+            lambda: _RaisingOAuthPost(ProxyTimeoutError("Proxy handshake timed out")),
+            "ProxyTimeoutError",
+            id="socks-timeout",
         ),
     ],
 )

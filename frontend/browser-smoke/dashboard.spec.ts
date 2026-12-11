@@ -67,7 +67,7 @@ async function acceptTelemetryConsent(page: Page, consentDialog: Locator): Promi
     (response) =>
       new URL(response.url()).pathname === "/api/settings/telemetry" && response.request().method() === "PUT",
   );
-  await consentDialog.getByRole("button", { name: "Keep enabled" }).click();
+  await consentDialog.getByRole("button", { name: "Enable telemetry" }).click();
   expect((await consentDecision).ok()).toBe(true);
   await expect(consentDialog).toBeHidden();
 }
@@ -347,7 +347,7 @@ test("the API key create dialog stays inside supported viewports", async ({ page
 
   const consentDialog = page.getByRole("dialog", { name: "Anonymous telemetry" });
   if (await consentDialog.isVisible()) {
-    await consentDialog.getByRole("button", { name: "Keep enabled" }).click();
+    await consentDialog.getByRole("button", { name: "Enable telemetry" }).click();
     await expect(consentDialog).toBeHidden();
   }
 

@@ -1746,7 +1746,11 @@ async def v1_usage(
     async with get_background_session() as session:
         service = ApiKeysService(ApiKeysRepository(session), usage_repository=UsageRepository(session))
         usage = await service.get_key_usage_summary_for_self(api_key.id)
-        aggregate_limits = await _build_aggregate_credit_limits(session) if "upstream_limits" in usage_sections else {}
+        aggregate_limits = (
+            await _build_aggregate_credit_limits(session, clock=REAL_CLOCK)
+            if "upstream_limits" in usage_sections
+            else {}
+        )
         hide_upstream_limits = await _hide_upstream_quota_for_api_key_clients(api_key)
         account_pool_usage = (
             await _build_account_pool_usage(
@@ -2482,35 +2486,38 @@ def _attach_codex_usage_reset_credits(
     return replace(payload, rate_limit_reset_credits=reset_credits)
 
 
-async def _build_aggregate_credit_limits(session: AsyncSession) -> dict[str, V1UsageLimitResponse]:
+async def _build_aggregate_credit_limits(session: AsyncSession, *, clock: Clock) -> dict[str, V1UsageLimitResponse]:
     usage_repository = UsageRepository(session)
     primary_latest = await usage_repository.latest_by_account(window="primary")
     secondary_latest = await usage_repository.latest_by_account(window="secondary")
     monthly_latest = await usage_repository.latest_by_account(window="monthly")
 
-    primary_rows = [usage_history_to_window_row(entry) for entry in primary_latest.values()]
-    secondary_rows = [usage_history_to_window_row(entry) for entry in secondary_latest.values()]
-    monthly_rows = [usage_history_to_window_row(entry) for entry in monthly_latest.values()]
-    primary_rows, secondary_rows = usage_core.normalize_weekly_only_rows(primary_rows, secondary_rows)
-
-    account_ids = (
-        {row.account_id for row in primary_rows}
-        | {row.account_id for row in secondary_rows}
-        | {row.account_id for row in monthly_rows}
-    )
+    account_ids = primary_latest.keys() | secondary_latest.keys() | monthly_latest.keys()
     if not account_ids:
         return {}
 
-    account_map = {account.id: account for account in await _load_accounts_by_id(session, account_ids)}
-    if not account_map:
-        return {}
+    accounts = await _load_accounts_by_id(session, account_ids)
+    account_map = {account.id: account for account in accounts}
+    primary_rows = []
+    secondary_rows = []
+    monthly_rows = []
+    for account in accounts:
+        primary = primary_latest.get(account.id)
+        secondary = secondary_latest.get(account.id)
+        monthly = monthly_latest.get(account.id)
+        if monthly is not None and usage_core.monthly_usage_is_current(account.plan_type, primary, secondary, monthly):
+            monthly_rows.append(usage_history_to_window_row(monthly))
+            primary = usage_core.current_usage_with_long_window(primary, monthly)
+            secondary = usage_core.current_usage_with_long_window(secondary, monthly)
+        if primary is not None:
+            primary_rows.append(usage_history_to_window_row(primary))
+        if secondary is not None:
+            secondary_rows.append(usage_history_to_window_row(secondary))
 
-    active_account_ids = set(account_map)
-    primary_rows = [row for row in primary_rows if row.account_id in active_account_ids]
-    secondary_rows = [row for row in secondary_rows if row.account_id in active_account_ids]
-    monthly_rows = [row for row in monthly_rows if row.account_id in active_account_ids]
+    primary_rows, secondary_rows = usage_core.normalize_weekly_only_rows(primary_rows, secondary_rows)
     limits: dict[str, V1UsageLimitResponse] = {}
 
+    now_epoch = int(clock.time())
     for window_key, rows, label in (
         ("primary", primary_rows, "5h"),
         ("secondary", secondary_rows, "7d"),
@@ -2518,7 +2525,8 @@ async def _build_aggregate_credit_limits(session: AsyncSession) -> dict[str, V1U
     ):
         if not rows:
             continue
-        summary = usage_core.summarize_usage_window(rows, account_map, window_key)
+        current_rows = usage_core.expire_elapsed_window_rows(rows, now_epoch=now_epoch)
+        summary = usage_core.summarize_usage_window(current_rows, account_map, window_key)
         max_value = max(0, int(round(summary.capacity_credits or 0.0)))
         if max_value <= 0:
             continue

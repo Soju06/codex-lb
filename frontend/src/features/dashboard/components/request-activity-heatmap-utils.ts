@@ -66,20 +66,40 @@ export function getTimeZoneDateKey(value = new Date(), timeZone = "UTC"): string
   return formatDateOnly(startOfTimeZoneDayAsUtcDate(value, timeZone));
 }
 
-export function msUntilNextTimeZoneDay(value = new Date(), timeZone = "UTC"): number {
+function timeZoneOffsetMs(value: Date, timeZone: string): number {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone,
     hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
   }).formatToParts(value);
   const values = new Map(parts.map((part) => [part.type, Number(part.value)]));
-  const hour = values.get("hour") ?? 0;
-  const minute = values.get("minute") ?? 0;
-  const second = values.get("second") ?? 0;
-  const elapsedMsToday = ((hour * 60 + minute) * 60 + second) * 1_000 + value.getMilliseconds();
-  return Math.max(1_000, DAY_MS - elapsedMsToday + 50);
+  const localAsUtc = Date.UTC(
+    values.get("year") ?? 0,
+    (values.get("month") ?? 1) - 1,
+    values.get("day") ?? 1,
+    values.get("hour") ?? 0,
+    values.get("minute") ?? 0,
+    values.get("second") ?? 0,
+    value.getMilliseconds(),
+  );
+  return localAsUtc - value.getTime();
+}
+
+export function msUntilNextTimeZoneDay(value = new Date(), timeZone = "UTC"): number {
+  const nextDayNominalMs = addDays(startOfTimeZoneDayAsUtcDate(value, timeZone), 1).getTime();
+  const initialGuessMs = nextDayNominalMs - timeZoneOffsetMs(value, timeZone);
+  let boundaryMs = nextDayNominalMs - timeZoneOffsetMs(new Date(initialGuessMs), timeZone);
+  const nextDateKey = formatDateOnly(new Date(nextDayNominalMs));
+  if (getTimeZoneDateKey(new Date(boundaryMs), timeZone) !== nextDateKey) {
+    // Some timezones spring forward at 00:00 -> 01:00, so midnight itself does not exist.
+    boundaryMs = initialGuessMs;
+  }
+  return Math.max(1_000, boundaryMs - value.getTime() + 50);
 }
 
 export function buildRequestActivityCalendarForDate(

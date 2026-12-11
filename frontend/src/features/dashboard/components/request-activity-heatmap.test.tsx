@@ -2,7 +2,10 @@ import { render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { RequestActivityHeatmap } from "@/features/dashboard/components/request-activity-heatmap";
-import { buildRequestActivityCalendar } from "@/features/dashboard/components/request-activity-heatmap-utils";
+import {
+  buildRequestActivityCalendar,
+  msUntilNextTimeZoneDay,
+} from "@/features/dashboard/components/request-activity-heatmap-utils";
 
 describe("request activity heatmap", () => {
   afterEach(() => {
@@ -81,6 +84,18 @@ describe("request activity heatmap", () => {
 
     expect(cells.at(-1)?.date).toBe("2026-01-01");
     expect(cells.find((cell) => cell?.date === "2026-01-01")).toMatchObject({ requests: 5 });
+  });
+
+  it("computes next-midnight delays across ordinary days and DST transitions", () => {
+    expect(msUntilNextTimeZoneDay(new Date("2026-03-10T04:00:00Z"), "America/New_York")).toBe(
+      86_400_050,
+    );
+    expect(msUntilNextTimeZoneDay(new Date("2026-03-08T05:00:00Z"), "America/New_York")).toBe(
+      82_800_050,
+    );
+    expect(msUntilNextTimeZoneDay(new Date("2026-11-01T04:00:00Z"), "America/New_York")).toBe(
+      90_000_050,
+    );
   });
 
   it("renders localized tooltip content without axis labels", () => {

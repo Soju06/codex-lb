@@ -8,6 +8,7 @@ from app.core import usage as usage_core
 from app.core.balancer import AccountState
 from app.db.models import Account, AccountStatus, AdditionalUsageHistory, UsageHistory
 from app.db.snapshot import clone_row
+from app.modules.proxy._load_balancer.quota_selection import usage_entry_is_recent_enough
 from app.modules.proxy._load_balancer.types import RuntimeState
 from app.modules.usage.mappers import usage_history_to_window_row
 
@@ -21,8 +22,6 @@ def _runtime_quota_recovered(
     *,
     now: float,
 ) -> bool:
-    from app.modules.proxy.load_balancer import _usage_entry_is_recent_enough
-
     if account.status != AccountStatus.ACTIVE or account.blocked_at is not None or runtime.blocked_at is None:
         return False
     observed_after = max(
@@ -44,7 +43,7 @@ def _runtime_quota_recovered(
         and (entry.reset_at is None or entry.reset_at > now)
         and entry.recorded_at is not None
         and entry.recorded_at.replace(tzinfo=timezone.utc).timestamp() > observed_after
-        and _usage_entry_is_recent_enough(entry.recorded_at, now=now)
+        and usage_entry_is_recent_enough(entry.recorded_at, now=now)
         for entry in measured
     )
 

@@ -284,8 +284,10 @@ from app.modules.proxy.helpers import (
 from app.modules.proxy.replay_safety import (
     AccountNeutralReplayProjection,
     project_responses_input_for_account_neutral_fresh_replay,
+    responses_input_suffix_has_response_owned_prefix_settling_output_ids,
     responses_payload_is_account_neutral_fresh_replay,
     responses_replay_projection_retains_required_context,
+    responses_suffix_has_response_owned_prefix_settling_output_ids,
 )
 from app.modules.proxy.request_policy import (
     client_reasoning_effort_for_log,
@@ -516,24 +518,38 @@ class _VerifiedDurableFullResend:
         ):
             return None
         input_items = cast(list[JsonValue], payload.input)
-        replay_projection = project_responses_input_for_account_neutral_fresh_replay(
-            input_items,
-            stored_count=stored_count,
-            # Classification only, mirroring classify_durable_full_resend:
-            # inline Responses-Lite developer IDs must remain visible until
-            # the exact-manifest check rejects response-owned messages.
-            preserve_developer_message_ids=True,
-            hoisted_instruction_positions=payload._codex_lb_hoisted_instruction_positions,
-        )
+        replay_input_items = cast(list[JsonValue], payload.replay_safety_input())
         pending_tool_calls = durable_lookup.latest_pending_tool_calls
-        if replay_projection is None:
-            return None
-        safe_fresh_context = _durable_full_resend_suffix_has_safe_context(
-            replay_projection,
+        raw_prefix_settling_rejected = responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            replay_input_items,
+            stored_count=stored_count,
             pending_tool_calls=pending_tool_calls,
         )
-        if not safe_fresh_context and not retains_owner_bound_tool_context(
-            input_items, stored_count=stored_count, pending_tool_calls=pending_tool_calls
+        safe_fresh_context = False
+        if not raw_prefix_settling_rejected:
+            replay_projection = project_responses_input_for_account_neutral_fresh_replay(
+                input_items,
+                stored_count=stored_count,
+                # Classification only, mirroring classify_durable_full_resend:
+                # inline Responses-Lite developer IDs must remain visible until
+                # the exact-manifest check rejects response-owned messages.
+                preserve_developer_message_ids=True,
+                hoisted_instruction_positions=payload._codex_lb_hoisted_instruction_positions,
+            )
+            if replay_projection is not None:
+                safe_fresh_context = _durable_full_resend_suffix_has_safe_context(
+                    replay_projection,
+                    pending_tool_calls=pending_tool_calls,
+                )
+        if not safe_fresh_context and (
+            responses_suffix_has_response_owned_prefix_settling_output_ids(
+                replay_input_items,
+                stored_count=stored_count,
+                pending_tool_calls=pending_tool_calls,
+            )
+            or not retains_owner_bound_tool_context(
+                input_items, stored_count=stored_count, pending_tool_calls=pending_tool_calls
+            )
         ):
             return None
         return cls(
@@ -1808,6 +1824,10 @@ class _HTTPBridgeStreamingMixin:
         # classifier can report it without re-deriving the conjunction.
         durable_full_resend_context_rejection: _AccountNeutralReplayRejection | None = None
         durable_full_resend_retains_required_context_cache: bool | None = None
+        # Set when the raw response-owned-output guard refused a prefix-settling
+        # suffix. That refusal is authoritative and must survive every
+        # account-crossing recovery path, including owner retirement.
+        durable_full_resend_raw_response_owned_rejection = False
         durable_full_resend_proof = _verify_durable_full_resend(payload, durable_lookup)
         durable_full_resend_fresh_bridge_proof: _VerifiedDurableFullResend | None = None
         force_local_recovery_creation = False
@@ -1841,6 +1861,7 @@ class _HTTPBridgeStreamingMixin:
         def classify_durable_full_resend(
             lookup: DurableBridgeLookup,
         ) -> tuple[int | None, str | None, bool, _AccountNeutralReplayRejection | None]:
+            nonlocal durable_full_resend_raw_response_owned_rejection
             anchor_rejection = _durable_full_resend_anchor_rejection(
                 payload,
                 lookup,
@@ -1849,8 +1870,18 @@ class _HTTPBridgeStreamingMixin:
             stored_count = lookup.latest_input_item_count
             if anchor_rejection is not None or stored_count is None or not isinstance(payload.input, list):
                 return None, None, False, anchor_rejection or "anchor_metadata_missing"
+            raw_input_items = cast(list[JsonValue], payload.input)
+            replay_input_items = cast(list[JsonValue], payload.replay_safety_input())
+            if responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+                replay_input_items,
+                stored_count=stored_count,
+                pending_tool_calls=lookup.latest_pending_tool_calls,
+            ):
+                durable_full_resend_raw_response_owned_rejection = True
+            if durable_full_resend_raw_response_owned_rejection:
+                return stored_count, lookup.latest_input_full_fingerprint, False, None
             replay_projection = project_responses_input_for_account_neutral_fresh_replay(
-                cast(list[JsonValue], payload.input),
+                raw_input_items,
                 stored_count=stored_count,
                 # Classification only: inline Responses-Lite developer IDs
                 # must remain visible until the exact-manifest check rejects
@@ -2444,6 +2475,9 @@ class _HTTPBridgeStreamingMixin:
             if not isinstance(payload.input, list):
                 durable_full_resend_context_rejection = "input_not_itemized"
                 return False
+            if durable_full_resend_raw_response_owned_rejection:
+                durable_full_resend_context_rejection = "account_scoped_input"
+                return False
             if durable_full_resend_retains_required_context_cache is None:
                 eligibility_projection = project_responses_input_for_account_neutral_fresh_replay(
                     cast(list[JsonValue], payload.input),
@@ -2640,6 +2674,11 @@ class _HTTPBridgeStreamingMixin:
                 # ``no_durable_lookup`` shape tracked separately.
                 return False
             if durable_lookup.account_id != retiring_account_id:
+                return False
+            # A raw response-owned-output refusal is authoritative: the body
+            # must not be rebuilt and retried on another account, so the
+            # owner-retirement rebind is closed to it too.
+            if durable_full_resend_raw_response_owned_rejection:
                 return False
             # Releasing the owner also releases its conversation anchor. Only a
             # context-preserving client resend can stand alone on its replacement.
@@ -3201,6 +3240,14 @@ class _HTTPBridgeStreamingMixin:
                                 exc_info=True,
                             )
                         else:
+                            if durable_full_resend_raw_response_owned_rejection and (
+                                durable_lookup is None
+                                or durable_lookup.account_id is None
+                                or fresh_turn_state_lookup is None
+                                or fresh_turn_state_lookup.account_id != durable_lookup.account_id
+                            ):
+                                record_account_neutral_replay_rejection("account_scoped_input")
+                                raise
                             if _http_bridge_durable_lookup_allows_turn_state_takeover(fresh_turn_state_lookup):
                                 durable_lookup = fresh_turn_state_lookup
                                 # The refreshed lookup can name a different required tool batch or prefix.

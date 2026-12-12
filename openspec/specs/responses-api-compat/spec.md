@@ -11828,6 +11828,39 @@ Background HTTP bridge transcript persistence MUST continue processing eligible 
 - **WHEN** the batcher closes
 - **THEN** it cancels and awaits the flusher without starting another batch
 
+### Requirement: Pre-visible HTTP authentication rejection permits verified replay
+
+The Responses streaming retry path MUST distinguish an upstream HTTP 401
+rejection before visible output from an ambiguous failure after dispatch. If
+forced refresh fails permanently or a refreshed credential is rejected with
+HTTP 401, an otherwise unanchored full-history request MAY move to another
+eligible account only after the existing account-neutral projection removes
+known response-owned bookkeeping and the resulting complete wire payload
+passes the shared replay-safety gate. The failed account MUST remain excluded
+from the current request. Original previous-response, file, turn-state, and
+single-account ownership MUST remain enforced. If no safe replay exists, the
+original authentication failure MUST be preserved.
+
+#### Scenario: Full history recovers after permanent refresh failure
+
+- **GIVEN** a movable full-history request with encrypted reasoning bookkeeping
+- **AND** account A rejects the request with HTTP 401 before visible output
+- **WHEN** forced refresh fails permanently and healthy account B is available
+- **THEN** the verified projected request completes on B without reselecting A
+- **AND** no credentials or persisted conversation history are discarded
+
+#### Scenario: Refreshed token still rejected
+
+- **GIVEN** a movable full-history request rejected with HTTP 401 by A
+- **WHEN** forced refresh succeeds but A again rejects with HTTP 401
+- **THEN** safe verified replay may complete on B rather than selecting excluded A
+
+#### Scenario: Hard owner and ambiguous dispatch remain protected
+
+- **GIVEN** original hard account ownership or an unprojectable request body
+- **WHEN** authentication rejection or an ambiguous transport failure occurs
+- **THEN** the proxy does not dispatch the body to another account
+
 ### Requirement: Direct WebSocket full resends can omit response-owned bookkeeping for safe replay
 
 When direct WebSocket continuity verifies a full resend's raw input prefix and injects `previous_response_id`, the proxy SHALL retain the original replay body subject to the existing size guard. Account-switch preparation SHALL project that body when all eligibility predicates hold: its complete input still matches the original client fingerprint, the projected suffix retains a completed prior assistant reply followed by fresh input, and the complete projected payload passes the existing account-neutral replay validator. The projection SHALL use the existing rules for removing response-owned bookkeeping and item IDs, preserving message content and paired tool calls and outputs.

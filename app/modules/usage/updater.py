@@ -18,6 +18,7 @@ from app.core.balancer import (
     RATE_LIMITED_MIN_COOLDOWN_SECONDS,
     account_status_for_permanent_failure,
     plausible_rate_limit_reset_at,
+    reauth_reason_blocks_routing,
 )
 from app.core.clients.usage import UsageFetchError, fetch_usage
 from app.core.crypto import TokenEncryptor
@@ -890,7 +891,7 @@ class UsageUpdater:
         secondary: UsageWindow | None,
         monthly: UsageWindow | None = None,
     ) -> None:
-        if not self._auth_manager:
+        if not self._auth_manager or reauth_reason_blocks_routing(account.deactivation_reason):
             return
         if account.status == AccountStatus.RATE_LIMITED:
             if account.blocked_at is not None:

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Protocol, cast
 
-from app.core.balancer.logic import RATE_LIMITED_MIN_COOLDOWN_SECONDS
+from app.core.balancer.logic import RATE_LIMITED_MIN_COOLDOWN_SECONDS, reauth_reason_blocks_routing
 from app.core.plan_types import normalize_account_plan_type
 from app.core.resilience.toggles import resolve_resilience_toggles
 from app.core.scheduling.leader_election_handle import get_leader_election as _get_leader_election
@@ -417,7 +417,12 @@ async def reconcile_recoverable_account_statuses(
     dashboard toggle exactly like a request-path state build (``None`` = the
     environment layer, for callers without a row).
     """
-    candidates = [account for account in accounts if account.status in _RECOVERABLE_ACCOUNT_STATUSES]
+    candidates = [
+        account
+        for account in accounts
+        if account.status in _RECOVERABLE_ACCOUNT_STATUSES
+        and not reauth_reason_blocks_routing(account.deactivation_reason)
+    ]
     if not candidates:
         return 0
     routing_tunables = effective_routing_tunables(dashboard_settings)

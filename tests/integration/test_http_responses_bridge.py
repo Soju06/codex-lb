@@ -10710,7 +10710,9 @@ async def test_http_bridge_goal_followup_after_complete_tool_batch_leaves_unavai
         previous_response_id=None,
     )
     assert lookup is not None
-    assert lookup.latest_pending_tool_calls == {call["call_id"]: "custom_tool_call"}
+    assert lookup.latest_pending_tool_calls == {
+        call["call_id"]: http_bridge_upstream_events_module.durable_tool_call_identity(call)
+    }
 
     replacement_id = await _import_account(
         async_client, "acc_goal_tool_replacement", "goal-tool-replacement@example.com"

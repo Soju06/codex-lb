@@ -718,6 +718,8 @@ _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR = "http_bridge_pre_submit_failure"
 # anchor the incoming payload does not, making a raw-HTTP replay of the
 # incoming payload continuity-incomplete.
 _HTTP_BRIDGE_PREPARED_ANCHOR_ATTR = "http_bridge_prepared_continuity_anchor"
+# The raw HTTP path cannot enforce the bridge's verified durable owner.
+_HTTP_BRIDGE_OWNER_BOUND_RESEND_ATTR = "http_bridge_owner_bound_full_resend"
 # Provenance for a bridge retry-circuit cooldown suppression proved replay-safe
 # at the pre-dispatch submission gate. It cannot be inferred from the error
 # code: ``_raise_proxy_budget_exhausted`` emits the same
@@ -3611,23 +3613,45 @@ def _http_bridge_should_rollover_after_context_overflow(
     return True
 
 
+def _http_bridge_error_code(exc: ProxyResponseError) -> object:
+    payload = exc.payload
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return None
+    return error.get("code")
+
+
 def _http_bridge_should_attempt_local_bootstrap_rebind(
     exc: ProxyResponseError,
     *,
     key: _HTTPBridgeSessionKey,
     headers: Mapping[str, str],
+    payload: ResponsesRequest,
     previous_response_id: str | None,
+    durable_lookup: DurableBridgeLookup | None,
+    owner_pre_dispatch: bool = False,
 ) -> bool:
-    if key.affinity_kind not in {"session_header", "thread_header"}:
+    if key.affinity_kind not in {"session_header", "thread_header", "turn_state_header"}:
         return False
     if previous_response_id is not None:
         return False
-    if _sticky_key_from_turn_state_header(headers) is not None:
+    turn_state_key = _sticky_key_from_turn_state_header(headers)
+    if owner_pre_dispatch and _http_bridge_error_code(exc) == "bridge_drain_active":
+        if not _http_bridge_allow_durable_takeover(durable_lookup):
+            return False
+        # A turn-state continuation may depend on history not present in this
+        # payload. Size and item count do not prove a complete resend, and a
+        # durable response ID alone is not necessarily attached to the retry.
+        # Preserve the owner's rejection rather than starting an unanchored turn.
+        return turn_state_key is None and key.affinity_kind != "turn_state_header"
+    if turn_state_key is not None:
         return False
-    payload = exc.payload
-    if not isinstance(payload, dict):
+    error_payload = exc.payload
+    if not isinstance(error_payload, dict):
         return False
-    error = payload.get("error")
+    error = error_payload.get("error")
     if not isinstance(error, dict):
         return False
     code = error.get("code")

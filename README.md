@@ -393,6 +393,9 @@ Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/e
     <tr>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/netguy204"><img src="https://avatars.githubusercontent.com/u/66466?v=4?s=100" width="100px;" alt="Brian Taylor"/><br /><sub><b>Brian Taylor</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/issues?q=author%3Anetguy204" title="Bug reports">🐛</a> <a href="https://github.com/Soju06/codex-lb/commits?author=netguy204" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=netguy204" title="Tests">⚠️</a></td>
     </tr>
+    <tr>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/Bigbadboybob"><img src="https://avatars.githubusercontent.com/u/20326866?v=4?s=100" width="100px;" alt="Lucas Klein"/><br /><sub><b>Lucas Klein</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=Bigbadboybob" title="Tests">⚠️</a></td>
+    </tr>
   </tbody>
 </table>
 

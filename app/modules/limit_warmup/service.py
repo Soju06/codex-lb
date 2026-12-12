@@ -411,8 +411,10 @@ class LimitWarmupService:
                         account=account,
                         previous_plan_type=(previous_plan_types or {}).get(account.id),
                         latest_attempt=latest_attempt,
+                        before_secondary=before_secondary,
                         after_secondary=after_secondary,
                         refresh_started_at=refresh_started_at,
+                        exhausted_threshold_percent=settings.limit_warmup_exhausted_threshold_percent,
                     )
                 if (
                     candidate is None
@@ -831,8 +833,10 @@ def _build_initial_free_quota_candidate(
     account: Account,
     previous_plan_type: str | None,
     latest_attempt: AccountLimitWarmup | None,
+    before_secondary: dict[str, UsageHistory],
     after_secondary: dict[str, UsageHistory],
     refresh_started_at: datetime | None,
+    exhausted_threshold_percent: float = 0.0,
 ) -> _WarmupCandidate | None:
     if latest_attempt is not None:
         return None
@@ -849,6 +853,14 @@ def _build_initial_free_quota_candidate(
         return None
     if after.used_percent != 0.0:
         return None
+    if exhausted_threshold_percent > 0.0:
+        before = before_secondary.get(account.id)
+        if (
+            before is not None
+            and before.window == "monthly"
+            and 0.0 < before.used_percent < exhausted_threshold_percent
+        ):
+            return None
     return _WarmupCandidate(
         reset_at=after.reset_at,
         window="monthly",

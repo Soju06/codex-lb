@@ -47,9 +47,17 @@ against schema drift.
 
 #### Scenario: Existing installs remain disabled
 
-- **WHEN** an existing database is migrated
+- **GIVEN** an existing database predates the limit warm-up opt-in fields
+- **WHEN** the initial limit warm-up schema migration is applied
 - **THEN** global warm-up is disabled
 - **AND** all existing accounts remain opted out
+
+#### Scenario: Threshold restoration preserves existing opt-ins
+
+- **GIVEN** an existing database already has global warm-up or account opt-ins configured
+- **WHEN** the threshold activation migration is applied
+- **THEN** existing global warm-up and per-account opt-in values remain unchanged
+- **AND** only the active threshold column and its constraints are updated
 
 #### Scenario: Warm-up request logs remain separable from user traffic
 

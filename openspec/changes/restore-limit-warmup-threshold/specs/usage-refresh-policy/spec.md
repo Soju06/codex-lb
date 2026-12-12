@@ -38,6 +38,20 @@ deduplication gates, and MUST NOT be suppressed by `limit_warmup_cooldown_second
   `used_percent < 100` and a confirmed later `reset_at`
 - **THEN** background usage refresh MUST NOT send warm-up traffic for that
   window
+- **AND** when the account is an already-Free account with no prior warm-up
+  attempt whose monthly usage drops from `15%` to `0%`, the initial-Free
+  fallback MUST preserve this rejection
+
+#### Scenario: Initial unused Free quota remains eligible without prior usage
+
+- **GIVEN** limit warm-up is enabled globally and for an active Free account with
+  no prior warm-up attempt
+- **AND** the account has no prior monthly usage sample or a `0%` prior monthly
+  usage sample
+- **WHEN** the current background refresh writes a `0%` monthly sample with a
+  reset deadline
+- **THEN** the one-time initial-Free warm-up remains eligible even when
+  `limit_warmup_exhausted_threshold_percent` is positive
 
 #### Scenario: Threshold comparison is inclusive
 

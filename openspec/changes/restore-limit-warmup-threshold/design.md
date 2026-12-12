@@ -18,7 +18,8 @@ resets and the paid-to-Free fallback.
 - Use `0.0` as the default and accept it through every settings layer.
 - Preserve confirmed-reset safety gates and durable deduplication.
 - Make the paid-to-Free fallback obey the same operator setting.
-- Migrate the old default without overwriting explicit non-default choices.
+- Initialize existing active thresholds to `0.0` while leaving the legacy
+  threshold column untouched and unused.
 
 **Non-Goals:**
 
@@ -49,6 +50,15 @@ sample. Zero permits the confirmed transition without inventing a comparison;
 positive values require a real prior monthly sample and apply the same
 inclusive comparison. This avoids treating missing evidence as satisfying a
 non-zero operator threshold.
+
+### Preserve below-threshold rejections in the initial-Free fallback
+
+When a positive threshold is configured and an already-Free account with no
+prior warm-up attempt has a non-zero prior monthly sample below the threshold
+(for example, a `15% -> 0%` reset under a `50%` threshold), the initial-Free
+fallback rejects the candidate rather than bypassing the reset threshold. Fresh
+unused Free accounts with no prior monthly sample or `0%` prior usage remain
+eligible for the one-time initial warm-up.
 
 ### Make zero valid in all settings layers
 
@@ -90,3 +100,11 @@ Deploy the compatibility revision first, then apply this activation revision
 during the normal startup migration. Rollback downgrades only the active column
 back to the compatibility revision's nullable shape; the legacy column is never
 rewritten.
+
+Because the legacy and active columns are intentionally independent without
+dual-writes or automatic legacy-to-active synchronization, any threshold edits
+written to the legacy column by a rolled-back application are not copied over a
+non-null active value on reactivation. Operators who modify the threshold while
+rolled back must reconcile it after reactivation via the Settings API or
+dashboard (or clear `limit_warmup_reset_threshold_percent` back to `NULL` before
+re-running activation if re-initialization to `0.0` is desired).

@@ -19,6 +19,7 @@ from app.modules.proxy import service as proxy_service
 from app.modules.proxy import subagent_preference
 from app.modules.proxy.load_balancer import AccountSelection, LoadBalancer
 from app.modules.proxy.sticky_repository import is_reserved_sticky_session_key
+from tests.simulation.virtual_time import VirtualClock, VirtualScheduler
 
 
 def _policy(body: dict[str, Any], *, thread_id: str = "child") -> proxy_affinity._AffinityPolicy:
@@ -127,7 +128,7 @@ async def test_parent_bound_mode_prefers_another_account(monkeypatch: pytest.Mon
     monkeypatch.setattr(subagent_preference, "get_settings_cache", lambda: _SettingsCache("parent_bound_only"))
     result = await proxy_service.ProxyService._select_account_with_budget_compatible(
         _service(sticky, selector),
-        10.0,
+        time.monotonic() + 10.0,
         affinity_policy=policy,
         request_stage="first_turn",
     )
@@ -157,7 +158,7 @@ async def test_preference_falls_back_to_parent_and_records_response_binding(
     monkeypatch.setattr(subagent_preference, "get_settings_cache", lambda: _SettingsCache("parent_bound_only"))
     result = await proxy_service.ProxyService._select_account_with_budget_compatible(
         _service(sticky, selector),
-        10.0,
+        time.monotonic() + 10.0,
         affinity_policy=child,
         request_stage="first_turn",
     )
@@ -171,7 +172,7 @@ async def test_preference_falls_back_to_parent_and_records_response_binding(
     assert parent.response_bound_thread_marker_key is not None
     await proxy_service.ProxyService._select_account_with_budget_compatible(
         _service(sticky, selector),
-        10.0,
+        time.monotonic() + 10.0,
         affinity_policy=parent,
         request_stage="follow_up",
         preferred_account_id="account-parent",
@@ -196,7 +197,7 @@ async def test_off_mode_neither_diversifies_nor_records_response_binding(monkeyp
     monkeypatch.setattr(subagent_preference, "get_settings_cache", lambda: _SettingsCache("off"))
     await proxy_service.ProxyService._select_account_with_budget_compatible(
         _service(sticky, selector),
-        10.0,
+        time.monotonic() + 10.0,
         affinity_policy=child,
         request_stage="first_turn",
     )
@@ -210,7 +211,7 @@ async def test_off_mode_neither_diversifies_nor_records_response_binding(monkeyp
     rows_before = dict(sticky.rows)
     await proxy_service.ProxyService._select_account_with_budget_compatible(
         _service(sticky, selector),
-        10.0,
+        time.monotonic() + 10.0,
         affinity_policy=parent,
         request_stage="follow_up",
         preferred_account_id="account-parent",
@@ -249,7 +250,7 @@ async def test_always_mode_avoids_the_response_bound_parent_owner_first(
     monkeypatch.setattr(subagent_preference, "get_settings_cache", lambda: _SettingsCache("always"))
     await proxy_service.ProxyService._select_account_with_budget_compatible(
         _service(sticky, selector),
-        10.0,
+        time.monotonic() + 10.0,
         affinity_policy=child,
         request_stage="first_turn",
     )
@@ -302,13 +303,154 @@ async def test_marker_write_failure_releases_stream_lease(
     with pytest.raises(error_cls):
         await proxy_service.ProxyService._select_account_with_budget_compatible(
             svc,
-            10.0,
+            time.monotonic() + 10.0,
             affinity_policy=parent,
             request_stage="follow_up",
             preferred_account_id="account-parent",
             preferred_account_is_continuity_owner=True,
         )
 
+    assert released == [lease]
+
+
+@pytest.mark.asyncio
+async def test_marker_write_timeout_cancels_stalled_upsert_and_releases_stream_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = _policy(
+        {"model": "gpt-5.6-sol", "input": "continue", "previous_response_id": "resp_owner"},
+        thread_id="parent",
+    )
+    assert parent.response_bound_thread_marker_key is not None
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = VirtualScheduler(clock)
+    lease = SimpleNamespace(lease_id="lease-timeout")
+    released: list[Any] = []
+    upsert_started = asyncio.Event()
+    upsert_cancelled = asyncio.Event()
+    never_finishes = asyncio.Event()
+
+    class _StalledSticky(_StickyRepository):
+        async def upsert(self, key: str, account_id: str, *, kind: StickySessionKind) -> None:
+            del key, account_id, kind
+            upsert_started.set()
+            try:
+                await never_finishes.wait()
+            except asyncio.CancelledError:
+                upsert_cancelled.set()
+                raise
+
+    async def selector(_deadline: float, **kwargs: object) -> AccountSelection:
+        del kwargs
+        return AccountSelection(
+            account=cast(Any, SimpleNamespace(id="account-parent")),
+            error_message=None,
+            lease=cast(Any, lease),
+        )
+
+    async def release_lease(target_lease: Any) -> None:
+        released.append(target_lease)
+
+    @asynccontextmanager
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
+        yield SimpleNamespace(sticky_sessions=_StalledSticky({}))
+
+    svc = cast(
+        proxy_service.ProxyService,
+        SimpleNamespace(
+            _repo_factory=repo_factory,
+            _select_account_with_budget=selector,
+            _load_balancer=SimpleNamespace(release_account_lease=release_lease),
+            _clock=clock,
+            _scheduler=scheduler,
+            _remaining_budget_seconds=lambda deadline: max(0.0, deadline - clock.monotonic()),
+        ),
+    )
+    monkeypatch.setattr(subagent_preference, "get_settings_cache", lambda: _SettingsCache("parent_bound_only"))
+
+    task = scheduler.create_task(
+        proxy_service.ProxyService._select_account_with_budget_compatible(
+            svc,
+            clock.monotonic() + 5.0,
+            affinity_policy=parent,
+            request_stage="follow_up",
+            preferred_account_id="account-parent",
+            preferred_account_is_continuity_owner=True,
+        )
+    )
+    await scheduler.drain()
+    assert upsert_started.is_set()
+
+    await scheduler.advance(5.0)
+    assert task.done()
+    with pytest.raises(proxy_service.ProxyResponseError) as exc_info:
+        await task
+    assert exc_info.value.status_code == 502
+    assert upsert_cancelled.is_set()
+    assert released == [lease]
+
+
+@pytest.mark.asyncio
+async def test_marker_write_exhausted_budget_releases_stream_lease_before_upsert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = _policy(
+        {"model": "gpt-5.6-sol", "input": "continue", "previous_response_id": "resp_owner"},
+        thread_id="parent",
+    )
+    assert parent.response_bound_thread_marker_key is not None
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = VirtualScheduler(clock)
+    lease = SimpleNamespace(lease_id="lease-exhausted")
+    released: list[Any] = []
+    upsert_called = False
+
+    class _TrackingSticky(_StickyRepository):
+        async def upsert(self, key: str, account_id: str, *, kind: StickySessionKind) -> None:
+            nonlocal upsert_called
+            upsert_called = True
+            await super().upsert(key, account_id, kind=kind)
+
+    async def selector(_deadline: float, **kwargs: object) -> AccountSelection:
+        del kwargs
+        clock.advance(5.0)
+        return AccountSelection(
+            account=cast(Any, SimpleNamespace(id="account-parent")),
+            error_message=None,
+            lease=cast(Any, lease),
+        )
+
+    async def release_lease(target_lease: Any) -> None:
+        released.append(target_lease)
+
+    @asynccontextmanager
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
+        yield SimpleNamespace(sticky_sessions=_TrackingSticky({}))
+
+    svc = cast(
+        proxy_service.ProxyService,
+        SimpleNamespace(
+            _repo_factory=repo_factory,
+            _select_account_with_budget=selector,
+            _load_balancer=SimpleNamespace(release_account_lease=release_lease),
+            _clock=clock,
+            _scheduler=scheduler,
+            _remaining_budget_seconds=lambda deadline: max(0.0, deadline - clock.monotonic()),
+        ),
+    )
+    monkeypatch.setattr(subagent_preference, "get_settings_cache", lambda: _SettingsCache("parent_bound_only"))
+
+    with pytest.raises(proxy_service.ProxyResponseError) as exc_info:
+        await proxy_service.ProxyService._select_account_with_budget_compatible(
+            svc,
+            clock.monotonic() + 5.0,
+            affinity_policy=parent,
+            request_stage="follow_up",
+            preferred_account_id="account-parent",
+            preferred_account_is_continuity_owner=True,
+        )
+    assert exc_info.value.status_code == 502
+    assert upsert_called is False
     assert released == [lease]
 
 
@@ -466,3 +608,77 @@ async def test_streaming_retry_records_response_bound_marker_only_for_resolved_p
     chunks = [chunk async for chunk in service.stream_responses(payload, headers)]
     assert chunks
     assert sticky.rows[(parent.response_bound_thread_marker_key, StickySessionKind.CODEX_SESSION)] == "account-parent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("preference_mode", "preferred_account_id", "expected_recorded"),
+    [
+        pytest.param("parent_bound_only", "account-parent", True, id="parent-bound-records"),
+        pytest.param("off", "account-parent", False, id="off-skips-marker"),
+        pytest.param("parent_bound_only", "account-other", False, id="non-owner-skips-marker"),
+    ],
+)
+async def test_direct_websocket_connect_records_response_bound_marker_for_continuity_owner(
+    monkeypatch: pytest.MonkeyPatch,
+    preference_mode: str,
+    preferred_account_id: str,
+    expected_recorded: bool,
+) -> None:
+    parent = _policy(
+        {"model": "gpt-5.6-sol", "input": "continue", "previous_response_id": "resp_owner"},
+        thread_id="parent",
+    )
+    assert parent.response_bound_thread_marker_key is not None
+    sticky = _StickyRepository({})
+    seen_continuity_flags: list[bool] = []
+
+    async def selector(_deadline: float, **kwargs: object) -> AccountSelection:
+        seen_continuity_flags.append(bool(kwargs.get("preferred_account_is_continuity_owner")))
+        selected_id = cast(str | None, kwargs.get("preferred_account_id")) or "account-parent"
+        return AccountSelection(account=cast(Any, SimpleNamespace(id=selected_id)), error_message=None)
+
+    @asynccontextmanager
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
+        yield SimpleNamespace(sticky_sessions=sticky)
+
+    service = proxy_service.ProxyService(cast(Any, repo_factory))
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="ws_parent_continuation",
+        model="gpt-5.6-sol",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+        request_stage="follow_up",
+        previous_response_id="resp_owner",
+        previous_response_owner_account_id="account-parent",
+        preferred_account_id=preferred_account_id,
+        affinity_policy=parent,
+    )
+    monkeypatch.setattr(subagent_preference, "get_settings_cache", lambda: _SettingsCache(preference_mode))
+    monkeypatch.setattr(service, "_select_account_with_budget", selector)
+
+    account = await service._select_websocket_connect_account(
+        time.monotonic() + 10.0,
+        sticky_key=parent.selection_key,
+        sticky_kind=parent.kind,
+        prefer_earlier_reset=False,
+        prefer_earlier_reset_window="secondary",
+        routing_strategy="usage_weighted",
+        model="gpt-5.6-sol",
+        request_state=request_state,
+        api_key=None,
+        client_send_lock=anyio.Lock(),
+        websocket=cast(WebSocket, SimpleNamespace()),
+        reallocate_sticky=False,
+        sticky_max_age_seconds=parent.max_age_seconds,
+        exclude_account_ids=set(),
+        preferred_account_id=preferred_account_id,
+        require_preferred_account=True,
+    )
+
+    assert account is not None and account.id == preferred_account_id
+    assert seen_continuity_flags == [preferred_account_id == "account-parent"]
+    recorded = sticky.rows.get((parent.response_bound_thread_marker_key, StickySessionKind.CODEX_SESSION))
+    assert recorded == ("account-parent" if expected_recorded else None)

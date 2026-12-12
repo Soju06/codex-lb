@@ -5,7 +5,10 @@ from typing import Any, cast
 
 import anyio
 
+from app.core.clients.proxy import ProxyResponseError
+from app.core.clock import Clock, Scheduler, clock_for, scheduler_for
 from app.core.config.settings_cache import get_settings_cache
+from app.core.errors import openai_error
 from app.db.models import StickySessionKind
 from app.modules.proxy._service.support import _call_with_supported_optional_kwargs
 from app.modules.proxy.affinity import _AffinityPolicy
@@ -13,6 +16,54 @@ from app.modules.proxy.load_balancer import AccountLease, AccountSelection
 from app.modules.proxy.repo_bundle import ProxyRepoFactory
 
 _PREFERENCE_MODES = frozenset({"parent_bound_only", "always"})
+
+
+def _proxy_budget_exhausted_error() -> ProxyResponseError:
+    return ProxyResponseError(
+        502,
+        openai_error("upstream_request_timeout", "Proxy request budget exhausted"),
+    )
+
+
+async def record_response_bound_thread_marker(
+    *,
+    deadline: float,
+    repo_factory: ProxyRepoFactory,
+    affinity_policy: _AffinityPolicy | None,
+    account_id: str,
+    is_continuity_owner: bool,
+    mode: str | None = None,
+    owner: object = None,
+    scheduler: Scheduler | None = None,
+    clock: Clock | None = None,
+    remaining_budget_seconds: Callable[[float], float] | None = None,
+) -> bool:
+    """Record durable response-bound parent lineage evidence within the request budget."""
+    marker_key = affinity_policy.response_bound_thread_marker_key if affinity_policy is not None else None
+    if marker_key is None or not is_continuity_owner:
+        return False
+    effective_mode = mode if mode is not None else await _enabled_preference_mode(affinity_policy)
+    if effective_mode not in _PREFERENCE_MODES:
+        return False
+    active_scheduler = scheduler if scheduler is not None else scheduler_for(owner)
+    active_clock = clock if clock is not None else clock_for(owner)
+    budget_reader = (
+        remaining_budget_seconds
+        if remaining_budget_seconds is not None
+        else getattr(owner, "_remaining_budget_seconds", None)
+    )
+    remaining_budget = (
+        float(budget_reader(deadline)) if callable(budget_reader) else max(0.0, deadline - active_clock.monotonic())
+    )
+    if remaining_budget <= 0:
+        raise _proxy_budget_exhausted_error()
+    try:
+        with active_scheduler.fail_after(remaining_budget):
+            async with repo_factory() as repos:
+                await repos.sticky_sessions.upsert(marker_key, account_id, kind=StickySessionKind.CODEX_SESSION)
+    except TimeoutError as exc:
+        raise _proxy_budget_exhausted_error() from exc
+    return True
 
 
 async def select_account_with_subagent_preference(
@@ -23,6 +74,10 @@ async def select_account_with_subagent_preference(
     kwargs: dict[str, object],
     *,
     release_lease: Callable[[AccountLease | None], Awaitable[None]] | None = None,
+    owner: object = None,
+    scheduler: Scheduler | None = None,
+    clock: Clock | None = None,
+    remaining_budget_seconds: Callable[[float], float] | None = None,
 ) -> AccountSelection:
     """Run one budgeted account selection, steering a fresh subagent off its parent's account.
 
@@ -63,18 +118,26 @@ async def select_account_with_subagent_preference(
             ),
         )
     # With the preference off, no request pays for a marker write.
-    marker_key = affinity_policy.response_bound_thread_marker_key if affinity_policy is not None else None
+    preferred_account_id = kwargs.get("preferred_account_id")
     if (
         mode is not None
         and selection.account is not None
-        and marker_key is not None
         and kwargs.get("preferred_account_is_continuity_owner") is True
+        and (preferred_account_id is None or selection.account.id == preferred_account_id)
     ):
         try:
-            async with repo_factory() as repos:
-                await repos.sticky_sessions.upsert(
-                    marker_key, selection.account.id, kind=StickySessionKind.CODEX_SESSION
-                )
+            await record_response_bound_thread_marker(
+                deadline=deadline,
+                repo_factory=repo_factory,
+                affinity_policy=affinity_policy,
+                account_id=selection.account.id,
+                is_continuity_owner=True,
+                mode=mode,
+                owner=owner,
+                scheduler=scheduler,
+                clock=clock,
+                remaining_budget_seconds=remaining_budget_seconds,
+            )
         except BaseException:
             if selection.lease is not None and release_lease is not None:
                 with anyio.CancelScope(shield=True):

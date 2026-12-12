@@ -114,6 +114,7 @@ from app.modules.proxy.http_continuation import http_continuation_signal
 from app.modules.proxy.load_balancer import AccountLease, AccountSelection
 from app.modules.proxy.replay_safety import (
     project_responses_input_retaining_prior_output,
+    responses_input_suffix_retains_prior_output,
     responses_payload_is_account_neutral_fresh_replay,
 )
 from app.modules.proxy.request_policy import client_reasoning_effort_for_log
@@ -230,7 +231,15 @@ def _project_unanchored_account_neutral_replay(payload: ResponsesRequest) -> Res
     if projection is None:
         return None
     projected = payload.model_copy(update={"input": projection.input_items})
-    if not responses_payload_is_account_neutral_fresh_replay(projected.to_replay_safety_payload()):
+    serialized_payload = projected.to_replay_safety_payload()
+    if not responses_payload_is_account_neutral_fresh_replay(serialized_payload):
+        return None
+    serialized_input = serialized_payload.get("input")
+    if not isinstance(serialized_input, list) or not responses_input_suffix_retains_prior_output(
+        serialized_input,
+        stored_count=projection.stored_prefix_count,
+        canonical_lite_developer_index=projection.canonical_lite_developer_index,
+    ):
         return None
     return projected
 

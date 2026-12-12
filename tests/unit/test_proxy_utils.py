@@ -42759,6 +42759,63 @@ async def test_stream_post_refresh_coded_http_429_unanchored_replay(
         ]
 
 
+def test_project_unanchored_account_neutral_replay_rejects_serialized_poisoned_fallback_removal() -> None:
+    poisoned_payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "test retained output proof after serialization",
+            "input": [
+                {"type": "message", "role": "user", "content": "first question"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "phase": "final_answer",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": openai_requests_module._POISONED_LOCAL_COMPACT_FALLBACK_TEXT,
+                        }
+                    ],
+                },
+                {"type": "reasoning", "id": "rs_owner", "encrypted_content": "owner-bound", "summary": []},
+                {"type": "message", "role": "user", "content": "follow up"},
+            ],
+            "stream": True,
+        }
+    )
+    control_payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "test retained output proof after serialization",
+            "input": [
+                {"type": "message", "role": "user", "content": "first question"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "phase": "final_answer",
+                    "content": [{"type": "output_text", "text": "Normal prior assistant output."}],
+                },
+                {"type": "reasoning", "id": "rs_owner", "encrypted_content": "owner-bound", "summary": []},
+                {"type": "message", "role": "user", "content": "follow up"},
+            ],
+            "stream": True,
+        }
+    )
+
+    assert streaming_retry_module._project_unanchored_account_neutral_replay(poisoned_payload) is None
+    projected_control = streaming_retry_module._project_unanchored_account_neutral_replay(control_payload)
+    assert projected_control is not None
+    serialized_input = projected_control.to_replay_safety_payload().get("input")
+    assert isinstance(serialized_input, list)
+    assert [item.get("role") for item in serialized_input if isinstance(item, dict)] == [
+        "user",
+        "assistant",
+        "user",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_stream_verified_fresh_replay_moves_off_owner_after_refresh_connect_failure(monkeypatch):
     settings = _make_proxy_settings()

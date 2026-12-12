@@ -1208,6 +1208,10 @@ class _WebSocketRequestState:
     # stable across client reconnects with the same parent response and body.
     operation_id: str | None = None
     operation_fingerprint: str | None = None
+    # Pre-normalize-parallel_tool_calls Lite requests left ``parallel_tool_calls``
+    # untouched (omitted or ``True``). Record that original state so retries can
+    # match an unresolved pre-deploy operation row instead of creating a new one.
+    legacy_lite_parallel_tool_calls: Literal["omitted", "true"] | None = None
     operation_parent_response_id: str | None = None
     operation_registered: bool = False
     # Account-neutral durable recovery keeps the original operation identity

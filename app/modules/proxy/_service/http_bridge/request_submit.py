@@ -329,6 +329,37 @@ def _http_bridge_operation_fingerprint(
     )
 
 
+def _http_bridge_legacy_lite_operation_fingerprint(
+    *,
+    api_key_scope: str,
+    request_state: _WebSocketRequestState,
+    text_data: str,
+) -> str | None:
+    """Return the pre-deploy Lite operation fingerprint when ``parallel_tool_calls`` changed."""
+    legacy_mode = getattr(request_state, "legacy_lite_parallel_tool_calls", None)
+    if legacy_mode is None:
+        return None
+    try:
+        payload = json.loads(_text_without_account_installation_id(text_data))
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if legacy_mode == "omitted":
+        if "parallel_tool_calls" not in payload:
+            return None
+        payload.pop("parallel_tool_calls", None)
+    elif legacy_mode == "true":
+        payload["parallel_tool_calls"] = True
+    else:
+        return None
+    legacy_text = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+    return durable_bridge_operation_fingerprint(
+        api_key_scope=api_key_scope,
+        request_text=legacy_text,
+    )
+
+
 def _http_bridge_terminal_hard_turn_response_id(
     request_state: _WebSocketRequestState,
     operation: Any,
@@ -783,12 +814,18 @@ class _HTTPBridgeRequestSubmitMixin:
             upstream_payload["type"] = "response.create"
         if client_metadata:
             upstream_payload["client_metadata"] = client_metadata
+        is_responses_lite = _payload_uses_responses_lite(
+            upstream_payload
+        ) or _payload_has_responses_lite_websocket_marker(upstream_payload)
+        legacy_lite_parallel_tool_calls: Literal["omitted", "true"] | None = None
+        if is_responses_lite:
+            if "parallel_tool_calls" not in upstream_payload:
+                legacy_lite_parallel_tool_calls = "omitted"
+            elif upstream_payload.get("parallel_tool_calls") is True:
+                legacy_lite_parallel_tool_calls = "true"
         _finalize_responses_lite_reasoning_context(
             upstream_payload,
-            responses_lite=(
-                _payload_uses_responses_lite(upstream_payload)
-                or _payload_has_responses_lite_websocket_marker(upstream_payload)
-            ),
+            responses_lite=is_responses_lite,
         )
         forwarded_service_tier = _normalize_service_tier_value(upstream_payload.get("service_tier"))
         input_item_count = 0
@@ -819,6 +856,7 @@ class _HTTPBridgeRequestSubmitMixin:
             thread_affinity_last_touch_at=clock_for(self).monotonic(),
             api_key_reservation_last_touch_at=clock_for(self).monotonic(),
             requested_service_tier=forwarded_service_tier,
+            legacy_lite_parallel_tool_calls=legacy_lite_parallel_tool_calls,
             awaiting_response_created=True,
             event_queue=asyncio.Queue() if attach_event_queue else None,
             transport=transport,
@@ -1330,17 +1368,41 @@ class _HTTPBridgeRequestSubmitMixin:
                 get_operation_by_fingerprint = getattr(self._durable_bridge, "get_operation_by_fingerprint", None)
                 get_operation = getattr(self._durable_bridge, "get_operation", None)
 
-                async def lookup_operation() -> Any:
+                durable_session_id = session.durable_session_id
+
+                async def lookup_operation_by_identity(fingerprint: str, candidate_operation_id: str) -> Any:
                     operation = None
                     if callable(get_operation_by_fingerprint):
                         operation = await _call_with_supported_optional_kwargs(
                             get_operation_by_fingerprint,
                             optional_kwargs={"api_key_scope": api_key_scope},
-                            request_fingerprint=operation_fingerprint,
+                            request_fingerprint=fingerprint,
                         )
                     if operation is None and callable(get_operation):
-                        operation = await get_operation(operation_id=operation_id)
+                        operation = await get_operation(operation_id=candidate_operation_id)
                     return operation
+
+                async def lookup_operation() -> Any:
+                    nonlocal operation_fingerprint, operation_id, operation_tagged_text
+                    operation = await lookup_operation_by_identity(operation_fingerprint, operation_id)
+                    if operation is not None or request_state.operation_rebind_required:
+                        return operation
+                    legacy_fingerprint = _http_bridge_legacy_lite_operation_fingerprint(
+                        api_key_scope=api_key_scope,
+                        request_state=request_state,
+                        text_data=text_data,
+                    )
+                    if legacy_fingerprint is None or legacy_fingerprint == operation_fingerprint:
+                        return None
+                    legacy_operation_id = durable_bridge_operation_id(durable_session_id, legacy_fingerprint)
+                    legacy_operation = await lookup_operation_by_identity(legacy_fingerprint, legacy_operation_id)
+                    if legacy_operation is None:
+                        return None
+                    operation_fingerprint = getattr(legacy_operation, "request_fingerprint", None) or legacy_fingerprint
+                    operation_id = getattr(legacy_operation, "operation_id", None) or legacy_operation_id
+                    operation_tagged_text = _text_with_operation_id(text_data, operation_id)
+                    _enforce_http_bridge_response_create_text_size(request_state, operation_tagged_text)
+                    return legacy_operation
 
                 existing_operation = await lookup_operation()
                 if recovery_attempt_consumed and existing_operation is None:

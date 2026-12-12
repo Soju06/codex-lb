@@ -63,7 +63,7 @@ def _run_server(
         while True:
             assert proc.poll() is None, f"server exited early: {output_path.read_text()}"
             try:
-                if httpx.get(f"http://127.0.0.1:{port}/health", timeout=1).status_code == 200:
+                if httpx.get(f"http://127.0.0.1:{port}/health", timeout=1, trust_env=False).status_code == 200:
                     break
             except httpx.HTTPError:
                 pass
@@ -75,13 +75,13 @@ def _run_server(
             metrics_url = f"http://127.0.0.1:{extra_env['CODEX_LB_METRICS_PORT']}/metrics"
             while True:
                 try:
-                    if httpx.get(metrics_url, timeout=1).status_code == 200:
+                    if httpx.get(metrics_url, timeout=1, trust_env=False).status_code == 200:
                         break
                 except httpx.HTTPError:
                     pass
                 assert time.monotonic() < deadline, "metrics server did not start"
                 time.sleep(0.25)
-        httpx.get(f"http://127.0.0.1:{port}/health?next={_SECRET_URL}", timeout=5)
+        httpx.get(f"http://127.0.0.1:{port}/health?next={_SECRET_URL}", timeout=5, trust_env=False)
         if ws_probe is not None:
             # A real WebSocket handshake with a distinctive header value: uvicorn's
             # DEBUG protocol tracing would echo request headers into the log.

@@ -944,6 +944,7 @@ class _RequestLogFailureMetadata:
 class _HTTPBridgeCompletedDeliveryScope:
     active: bool = False
     terminal_enqueued: bool = False
+    detach_requested: bool = False
 
 
 @dataclass(slots=True)
@@ -1066,6 +1067,17 @@ class _WebSocketRequestState:
     response_id: str | None = None
     awaiting_response_created: bool = False
     event_queue: asyncio.Queue[str | None] | None = None
+    event_queue_revoked: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set once the HTTP stream has reached its downstream queue-consumer loop.
+    # A request can be pending and already have buffered upstream events before
+    # that point; liveness settlement revokes producers but keeps pre-consumer
+    # queues owned until terminal delivery, while an attached consumer retains
+    # ordered backpressure until it detaches.
+    event_queue_consumer_started: bool = False
+    # Set while the HTTP stream generator is alive but has not yet entered its
+    # queue-consumer loop. Liveness finalization retains this queue for that
+    # delayed generator; explicit detachment clears the ownership marker.
+    event_queue_consumer_attaching: bool = False
     transport: str = _REQUEST_TRANSPORT_WEBSOCKET
     upstream_transport: str | None = _REQUEST_TRANSPORT_WEBSOCKET
     enforce_openai_sdk_contract: bool = True
@@ -1351,6 +1363,23 @@ class _WebSocketRequestState:
     account_capacity_wait_retry_after_seconds: float | None = None
     capacity_startup_wait_event: asyncio.Event | None = None
     capacity_startup_ready_event: asyncio.Event | None = None
+
+
+def _revoke_http_bridge_event_queue(request_state: _WebSocketRequestState) -> None:
+    """Stop live-event producers while retaining queued bytes for delivery.
+
+    The queue implementation lives with HTTP-bridge request preparation, but
+    terminal bookkeeping and submission cleanup both need the same revocation
+    operation.  Keep this small ownership hook in the shared request-state
+    module so those paths do not import each other and create a cycle.
+    """
+
+    event_queue = request_state.event_queue
+    revoke = getattr(event_queue, "revoke", None)
+    if callable(revoke):
+        revoke()
+    else:
+        request_state.event_queue_revoked.set()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1717,6 +1746,10 @@ def _pop_websocket_deferred_reasoning_downstream_texts(request_state: _WebSocket
 def _clear_websocket_deferred_reasoning_downstream_texts(request_state: _WebSocketRequestState | None) -> None:
     if request_state is not None:
         request_state.deferred_reasoning_downstream_texts = []
+        event_queue = getattr(request_state, "event_queue", None)
+        release_deferred = getattr(event_queue, "release_deferred_bytes", None)
+        if callable(release_deferred):
+            release_deferred()
 
 
 def _mark_response_create_attempt_observed(

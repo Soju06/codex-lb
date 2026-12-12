@@ -3501,6 +3501,7 @@ class _WebSocketMixin:
             ) or client_full_resend_retry_safe
         if session_anchor is not None:
             request_state.proxy_injected_previous_response_id = True
+            request_state.fresh_upstream_request_stored_input_count = session_anchor.stored_input_item_count
             request_state.input_item_count = original_input_item_count or request_state.input_item_count
             request_state.input_full_fingerprint = original_input_fingerprint
             if original_full_resend_payload is not None:
@@ -6205,34 +6206,29 @@ class _WebSocketMixin:
                     # the bridge's owner-bound anchored retry). The dispatch
                     # binding already requires that owner on the reconnect.
                     _prepare_websocket_request_state_for_account_switch(request_state)
-                if accepted_lifecycle_replay and _websocket_accepted_replay_may_exclude_account(request_state):
-                    # The accepted turn failed on this account; move the
-                    # account-neutral replay to another one like the bridge does.
-                    # A replay still pinned to its owner, or whose Codex session
-                    # may resolve to a hard sticky owner, reconnects there instead.
+                if request_state.previous_response_id is None and _websocket_accepted_replay_may_exclude_account(
+                    request_state
+                ):
+                    # The turn failed before producing output on this account;
+                    # move an anchorless, account-neutral replay to another one
+                    # like the bridge does (including keyed pre-created replays
+                    # whose health write waits for settlement). A replay still
+                    # pinned to its owner, or whose Codex session may resolve to
+                    # a hard sticky owner, reconnects there instead.
                     request_state.excluded_account_ids.add(account.id)
                     request_state.affinity_policy = replace(request_state.affinity_policy, reallocate_sticky=True)
                 upstream_control.suppress_downstream_event = True
                 upstream_control.replay_request_state = request_state
-                if accepted_lifecycle_replay:
-                    # The accepted request still holds its API-key reservation:
-                    # the health write waits for its settlement (bridge parity).
-                    # Pre-created replays keep the immediate write; they are not
-                    # excluded from the reconnect and rely on the penalty to
-                    # steer selection away from this account.
-                    await _record_or_defer_websocket_accepted_replay_health(
-                        proxy,
-                        request_state,
-                        account=account,
-                        error=_websocket_event_upstream_error(event_type, payload),
-                        error_code=retry_error_code,
-                    )
-                else:
-                    await proxy._handle_stream_error(
-                        account,
-                        _websocket_event_upstream_error(event_type, payload),
-                        retry_error_code,
-                    )
+                # Replays keep their reservation open until finalization.
+                # Health writes must wait for settlement, even before created;
+                # the helper writes immediately when the request is unkeyed.
+                await _record_or_defer_websocket_accepted_replay_health(
+                    proxy,
+                    request_state,
+                    account=account,
+                    error=_websocket_event_upstream_error(event_type, payload),
+                    error_code=retry_error_code,
+                )
             if retry_error_code is not None:
                 return downstream_text
 

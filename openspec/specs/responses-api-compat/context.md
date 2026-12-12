@@ -463,6 +463,26 @@ account-selection change, or new event-size policy is involved.
 
 Issue #2149 bounds aggregate detached-session lock waiting during request finalization. A sweep shares five seconds: if its first attempt consumes three seconds, the next receives two, and later attempts stop at expiry. Deferred generations remain tracked for later requests and their lifecycle owners. The deadline does not cancel resource-close owners or replace their existing close timeout.
 
+## Poisoned generated-turn-state fallback
+
+An exact turn-state alias can refer to an older same-account durable record
+while session acquisition falls back to the native thread key (or a legacy
+session key). The retry circuit's poison quarantine or abandonment tombstone
+on that destination must participate in full-resend anchor planning. Otherwise
+planning trims a complete client history against the old anchor and submission
+rejects it on the destination, causing the next full resend to repeat the loop.
+
+For example, old turn-state row T retains a 240-item prefix while thread B has
+abandoned that anchor. A verified 244-item full resend must reach the original
+account with all 244 items, without an injected anchor. A cumulative resend
+whose suffix omits the prior assistant output is not a safe fresh resend: it
+retains the anchor and fails closed rather than silently losing context. A
+delta still needs its prior context; explicit client anchors, sibling keys,
+and other API-key scopes retain their existing behavior. The submit-time fence
+still handles evidence that arrives after planning, including a recently
+cached miss; this change does not remove that final race check or merge
+historical durable records.
+
 ## Routed file transport failover
 
 File operations follow the existing pre-visible unary retry policy. The file client carries typed dispatch provenance through its service adapter so a refused account-proxy connection can retry another eligible account even though credential-safe transport messages omit low-level details. Typed replay eligibility takes precedence over message text: a proxy endpoint named `timeout-primary` must not turn a TLS verification failure into a retry.

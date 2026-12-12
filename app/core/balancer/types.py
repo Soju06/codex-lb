@@ -7,6 +7,7 @@ class UpstreamError(TypedDict, total=False):
     message: str
     resets_at: int | float
     resets_in_seconds: int | float
+    ignore_message_retry_after: bool
 
 
 FailureClass = Literal["rate_limit", "quota", "retryable_transient", "account_unavailable", "non_retryable"]

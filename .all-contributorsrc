@@ -56,6 +56,17 @@
       ]
     },
     {
+      "login": "dakixr",
+      "name": "Daniel",
+      "avatar_url": "https://avatars.githubusercontent.com/u/26521823?v=4",
+      "profile": "https://github.com/dakixr",
+      "contributions": [
+        "code",
+        "test",
+        "bug"
+      ]
+    },
+    {
       "login": "h4zardi",
       "name": "h4zardi",
       "avatar_url": "https://avatars.githubusercontent.com/u/266002614?v=4",
@@ -506,6 +517,15 @@
         "code",
         "test",
         "ideas"
+      ]
+    },
+    {
+      "login": "pkhadson",
+      "name": "Patrick H Bertoldo",
+      "avatar_url": "https://avatars.githubusercontent.com/u/29266096?v=4",
+      "profile": "https://github.com/pkhadson",
+      "contributions": [
+        "code"
       ]
     },
     {
@@ -1832,6 +1852,16 @@
       "profile": "https://github.com/alinne",
       "contributions": [
         "code"
+      ]
+    },
+    {
+      "login": "Kiva007",
+      "name": "Kiva007",
+      "avatar_url": "https://avatars.githubusercontent.com/u/63098305?v=4",
+      "profile": "https://github.com/Kiva007",
+      "contributions": [
+        "code",
+        "test"
       ]
     },
     {

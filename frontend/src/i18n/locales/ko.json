@@ -287,6 +287,7 @@
   "apiKeys.modelSelect.all": "전체",
   "apiKeys.modelSelect.empty": "Model이 없습니다",
   "apiKeys.modelSelect.loading": "불러오는 중",
+  "apiKeys.modelSelect.notInAll": "전체에 미포함",
   "apiKeys.modelSelect.search": "검색",
   "apiKeys.modelSelect.selected": "{{count}}개 Model 선택됨",
   "apiKeys.modelSelect.selected_one": "{{count}}개 Model 선택됨",

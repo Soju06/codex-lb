@@ -287,6 +287,7 @@
   "apiKeys.modelSelect.all": "すべてのモデル",
   "apiKeys.modelSelect.empty": "モデルが見つかりません",
   "apiKeys.modelSelect.loading": "読み込み中",
+  "apiKeys.modelSelect.notInAll": "「すべてのモデル」に含まれない",
   "apiKeys.modelSelect.search": "検索",
   "apiKeys.modelSelect.selected": "{{count}} モデルを選択中",
   "apiKeys.modelSelect.selected_one": "{{count}} モデルを選択中",

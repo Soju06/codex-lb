@@ -287,6 +287,7 @@
   "apiKeys.modelSelect.all": "全部",
   "apiKeys.modelSelect.empty": "未找到 Model",
   "apiKeys.modelSelect.loading": "加载中",
+  "apiKeys.modelSelect.notInAll": "不包含在全部中",
   "apiKeys.modelSelect.search": "搜索",
   "apiKeys.modelSelect.selected": "已选择 {{count}} 个 Model",
   "apiKeys.modelSelect.selected_one": "已选择 {{count}} 个 Model",

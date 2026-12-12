@@ -63,7 +63,7 @@ see [Getting started](https://soju06.github.io/codex-lb/getting-started/).
 Point any OpenAI-compatible client at codex-lb. For Codex CLI, `~/.codex/config.toml`:
 
 ```toml
-model = "gpt-5.6-sol"
+model = "gpt-6-astra"  # requires Codex CLI 0.153.0 or newer
 model_reasoning_effort = "xhigh"
 model_provider = "codex-lb"
 
@@ -388,6 +388,9 @@ Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/e
     </tr>
     <tr>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/glyzinie"><img src="https://avatars.githubusercontent.com/u/149991443?v=4?s=100" width="100px;" alt="Wis"/><br /><sub><b>Wis</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=glyzinie" title="Code">💻</a> <a href="#translation-glyzinie" title="Translation">🌍</a> <a href="https://github.com/Soju06/codex-lb/commits?author=glyzinie" title="Tests">⚠️</a></td>
+    </tr>
+    <tr>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/netguy204"><img src="https://avatars.githubusercontent.com/u/66466?v=4?s=100" width="100px;" alt="Brian Taylor"/><br /><sub><b>Brian Taylor</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/issues?q=author%3Anetguy204" title="Bug reports">🐛</a> <a href="https://github.com/Soju06/codex-lb/commits?author=netguy204" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=netguy204" title="Tests">⚠️</a></td>
     </tr>
   </tbody>
 </table>

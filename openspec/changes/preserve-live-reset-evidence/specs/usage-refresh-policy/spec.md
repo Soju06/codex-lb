@@ -2,7 +2,7 @@
 
 ### Requirement: Persisted current reset evidence survives a skipped poll
 
-A refresh slice MUST recover only a confirmed retained reset after a freshness skip or successful poll. Restart and same-window snapshots MUST preserve it. The reset MUST be unexpired, match the latest snapshot within five seconds, and meet current plan, availability, state and opt-ins. Failed polls and auth cooldown MUST leave the claim open. All claim statuses MUST prevent repeats across workers and restarts. Skips MUST NOT trigger initial-Free, paid-to-Free or staggered-idle warm-ups.
+A refresh slice MUST recover only a confirmed retained reset after a freshness skip or poll. Restart and same-window snapshots MUST preserve it. The reset MUST be unexpired, match the latest snapshot within 59 seconds (shared with attempt claims), and meet current plan, availability, state and opt-ins. Failed polls and auth cooldown MUST leave the claim open. All claims MUST prevent repeats across workers and restarts. Skips MUST NOT trigger initial-Free, paid-to-Free or staggered-idle warm-ups.
 
 #### Scenario: Live ingestion wins the write race
 
@@ -26,8 +26,9 @@ A refresh slice MUST recover only a confirmed retained reset after a freshness s
 #### Scenario: Further live observations preserve the reset pair
 
 - **GIVEN** additional same-window usage snapshots arrive before the scheduler evaluates a confirmed reset
-- **WHEN** the scheduler evaluates the current window
+- **WHEN** the scheduler evaluates the current window, including same-window `reset_at` jitter of 6 to 59 seconds
 - **THEN** it can recover the earlier consecutive pair without relying on a fixed count of newest rows
+- **AND** attempt-claim deduplication applies the same 59-second matching window so later jittered snapshots cannot repeat the warm-up
 
 #### Scenario: Historical evidence does not override current eligibility
 

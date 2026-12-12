@@ -2560,6 +2560,7 @@ async def test_refresh_once_skips_followup_reads_when_warmup_disabled_and_no_wri
 @pytest.mark.asyncio
 async def test_refresh_once_skips_reset_recovery_after_failed_fetch(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """P1: a failed fetch must not create/consume a warm-up attempt from stale usage."""
     account = _make_account("acc_failed_fetch", status=AccountStatus.ACTIVE)
@@ -2589,6 +2590,15 @@ async def test_refresh_once_skips_reset_recovery_after_failed_fetch(
 
         async def list_accounts(self, *, refresh_existing: bool = False) -> list[Account]:
             return [account]
+
+        async def list_accounts_by_ids(
+            self,
+            account_ids: Collection[str],
+            *,
+            refresh_existing: bool = False,
+        ) -> list[Account]:
+            del refresh_existing
+            return [account] if account.id in set(account_ids) else []
 
     class _SettingsRepo:
         def __init__(self, _session: object) -> None:
@@ -2642,6 +2652,7 @@ async def test_refresh_once_skips_reset_recovery_after_failed_fetch(
 
     scheduler = refresh_scheduler_module.UsageRefreshScheduler(interval_seconds=60, enabled=True)
     assert await scheduler._refresh_once() == 60.0
+    assert "Usage refresh loop failed" not in caplog.text
     assert recover_calls == []
     assert warmup_calls == []
     assert open_sessions == 0

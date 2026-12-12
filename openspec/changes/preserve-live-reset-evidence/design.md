@@ -20,7 +20,7 @@ An in-memory baseline would fail on restart or leader change. A separate event q
 
 Busy unconsumed windows can contain many rows. Locating the first matching reset can scan retained history for the selected account/window; the subsequent read starts at that reset observation. Reads stop recurring after the durable claim. Retention that removes the predecessor leaves insufficient proof, so recovery fails closed.
 
-Historical deadlines that drift beyond five seconds of the current identity are not replayed. Existing anchored monthly recovery remains unchanged. A claimed attempt is best effort; a crash after claim does not authorize a duplicate send.
+Historical deadlines that drift by 60 seconds or more from the current identity are not replayed. Existing anchored monthly recovery remains unchanged. A claimed attempt is best effort; a crash after claim does not authorize a duplicate send.
 
 ## Migration Plan
 

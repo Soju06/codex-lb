@@ -456,3 +456,44 @@ async def test_live_snapshot_during_skipped_poll_does_not_enable_non_reset_trigg
             assert await LimitWarmupRepository(session).latest_by_account([account.id]) == {}
     finally:
         await ingestor.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("jitter_seconds", [6, 30, 59])
+async def test_live_reset_survives_same_window_jitter_and_deduplicates_claims(
+    db_setup: bool, monkeypatch: pytest.MonkeyPatch, jitter_seconds: int
+) -> None:
+    account, snapshot, reset_at = await prepare_live_reset("primary")
+    sends = record_warmup_sends(monkeypatch)
+
+    async def fetch_usage(**kwargs: object) -> UsagePayload:
+        pytest.fail("Fresh live quota must skip polling")
+
+    monkeypatch.setattr(updater, "fetch_usage", fetch_usage)
+    ingestor = LiveUsageIngestor(queue_size=8, write_min_interval_seconds=0)
+    ingestor.start()
+    try:
+        await publish_and_wait(ingestor, snapshot, account.id, "primary")
+        assert snapshot.primary is not None
+        jittered = replace(
+            snapshot,
+            primary=replace(snapshot.primary, reset_at=reset_at + jitter_seconds, used_percent=2.0),
+        )
+        await publish_and_wait(ingestor, jittered, account.id, "primary")
+        await run_scheduler_ticks(monkeypatch)
+        assert sends == [account.id]
+
+        # A further same-window jitter write under 60s must reuse the existing claim.
+        further = replace(
+            snapshot,
+            primary=replace(snapshot.primary, reset_at=reset_at + jitter_seconds, used_percent=3.0),
+        )
+        await publish_and_wait(ingestor, further, account.id, "primary")
+        await run_scheduler_ticks(monkeypatch)
+        assert sends == [account.id]
+
+        async with SessionLocal() as session:
+            attempt = (await LimitWarmupRepository(session).latest_by_account([account.id]))[account.id]
+        assert (attempt.window, attempt.reset_at) == ("primary", reset_at)
+    finally:
+        await ingestor.stop()

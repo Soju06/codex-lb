@@ -80,12 +80,11 @@ class _UnexpectedHttpClient:
 
 
 class _FakeConnection:
-    connection_lost_waiter: asyncio.Future[object]
-
     def __init__(self, *, subprotocol: str | None = None) -> None:
         self.sent: list[str | bytes] = []
         self.closed = False
         self.subprotocol = subprotocol
+        self.connection_lost_waiter: asyncio.Future[object] | None = None
 
     async def send(self, data: str | bytes) -> None:
         self.sent.append(data)

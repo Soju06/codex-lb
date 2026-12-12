@@ -157,7 +157,6 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
 from app.modules.proxy._service.http_bridge.session_registry import _HTTPBridgeSessionRegistryMixin
 from app.modules.proxy._service.http_bridge.streaming import _HTTPBridgeStreamingMixin
 from app.modules.proxy._service.http_bridge.upstream_events import _HTTPBridgeUpstreamEventsMixin
-from app.modules.proxy._service.observability import _hash_identifier
 from app.modules.proxy._service.support import (
     _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE,
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
@@ -227,7 +226,6 @@ logger = logging.getLogger("app.modules.proxy.service")
 T = TypeVar("T")
 _REQUEST_TRANSPORT_HTTP = "http"
 _UPSTREAM_CLOSE_CODES_SKIP_SAME_ACCOUNT_RETRY = frozenset({1011})
-_HTTP_BRIDGE_BACKGROUND_CLEANUP_WARN_THRESHOLD = 100
 
 
 class _HTTPBridgeMixin(
@@ -240,26 +238,6 @@ class _HTTPBridgeMixin(
     _HTTPBridgeUpstreamEventsMixin,
     _HTTPBridgeServiceProtocol,
 ):
-    def _schedule_http_bridge_session_closes(
-        self,
-        sessions: list["_HTTPBridgeSession"],
-        *,
-        reason: str,
-    ) -> None:
-        for session in sessions:
-            if len(self._background_cleanup_tasks) >= _HTTP_BRIDGE_BACKGROUND_CLEANUP_WARN_THRESHOLD:
-                logger.warning(
-                    "http_bridge_background_cleanup_backlog action=session_close count=%d threshold=%d reason=%s",
-                    len(self._background_cleanup_tasks),
-                    _HTTP_BRIDGE_BACKGROUND_CLEANUP_WARN_THRESHOLD,
-                    reason,
-                )
-            self._schedule_cancel_safe_cleanup(
-                self._close_http_bridge_session_bounded(session, reason=reason),
-                action="http_bridge_session_close",
-                request_id=_hash_identifier(session.key.affinity_key),
-            )
-
     async def _drain_http_bridge_background_cleanup_tasks(self, *, reason: str) -> bool:
         tasks = [
             task
@@ -354,6 +332,7 @@ class _HTTPBridgeMixin(
         forwarded_affinity_key: str | None = None,
         allow_previous_response_recovery_rebind: bool = False,
         allow_bootstrap_owner_rebind: bool = False,
+        drain_recovery_rebind: bool = False,
         durable_lookup: DurableBridgeLookup | None = None,
         request_stage: str = "first_turn",
         preferred_account_id: str | None = None,
@@ -387,6 +366,7 @@ class _HTTPBridgeMixin(
         forwarded_affinity_key: str | None = None,
         allow_previous_response_recovery_rebind: bool = False,
         allow_bootstrap_owner_rebind: bool = False,
+        drain_recovery_rebind: bool = False,
         durable_lookup: DurableBridgeLookup | None = None,
         request_stage: str = "first_turn",
         preferred_account_id: str | None = None,
@@ -419,6 +399,7 @@ class _HTTPBridgeMixin(
         forwarded_affinity_key: str | None = None,
         allow_previous_response_recovery_rebind: bool = False,
         allow_bootstrap_owner_rebind: bool = False,
+        drain_recovery_rebind: bool = False,
         durable_lookup: DurableBridgeLookup | None = None,
         request_stage: str = "first_turn",
         preferred_account_id: str | None = None,
@@ -805,6 +786,7 @@ class _HTTPBridgeMixin(
                             "HTTP bridge is draining — new sessions not accepted during shutdown",
                             error_type="server_error",
                         ),
+                        local_pre_dispatch_refusal=True,
                     )
                 if shutdown_state.is_bridge_drain_active():
                     _record_bridge_drain_recovery_allowed()
@@ -1536,7 +1518,11 @@ class _HTTPBridgeMixin(
                 created_session = await create_session(key, **create_kwargs)
                 await _raise_if_http_bridge_creation_superseded(self, key, inflight_future=inflight_future)
                 claim_kwargs: dict[str, Any] = {
-                    "allow_takeover": _http_bridge_claim_allows_takeover(
+                    # A drain rebind decided against a routing lookup that may be
+                    # stale: let the durable claim itself refuse a live foreign
+                    # lease. Expired, released and same-owner rows still claim.
+                    "allow_takeover": not drain_recovery_rebind
+                    and _http_bridge_claim_allows_takeover(
                         durable_lookup,
                         force=force_durable_takeover,
                     ),

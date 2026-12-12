@@ -1,5 +1,16 @@
 # Account Routing Context
 
+## Reset drain timing
+
+Reset drain uses whole-hour buckets relative to selection time so that quota
+resetting in 2 hours is consumed before quota resetting in 20 hours. Resets
+5 and 30 minutes away share a bucket and retain remaining-quota preference;
+3599 and 3600 seconds fall in different buckets. Exact timestamp ordering would
+remove that same-bucket preference, while a configurable bucket size would add
+unnecessary setup. Existing eligibility gates, secondary-to-primary reset
+fallback, and unknown-reset handling still apply. The separate earlier-reset
+preference retains its day buckets. See the [reset drain requirement](spec.md#requirement-reset-drain-routing).
+
 ## Purpose
 
 The normative routing contract is in [spec.md](spec.md). This context explains

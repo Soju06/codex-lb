@@ -1303,6 +1303,30 @@ def test_select_account_reset_drain_skips_exhausted_nearest_reset_account():
     assert result.account.account_id == "next"
 
 
+@pytest.mark.parametrize("soon_seconds,later_seconds", [(2 * 3600, 20 * 3600), (3599, 3600)])
+def test_select_account_reset_drain_prefers_earlier_hour_over_more_remaining_quota(soon_seconds, later_seconds):
+    now = 1_700_000_000.0
+    states = [
+        AccountState(
+            "later-high-left",
+            AccountStatus.ACTIVE,
+            used_percent=10.0,
+            secondary_used_percent=10.0,
+            secondary_reset_at=int(now + later_seconds),
+        ),
+        AccountState(
+            "soon-low-left",
+            AccountStatus.ACTIVE,
+            used_percent=90.0,
+            secondary_used_percent=90.0,
+            secondary_reset_at=int(now + soon_seconds),
+        ),
+    ]
+    result = select_account(states, now=now, routing_strategy="reset_drain")
+    assert result.account is not None
+    assert result.account.account_id == "soon-low-left"
+
+
 def test_select_account_reset_drain_drains_highest_remaining_inside_same_reset_bucket():
     now = 1_700_000_000.0
     reset_at = int(now + 300)
@@ -1327,7 +1351,7 @@ def test_select_account_reset_drain_drains_highest_remaining_inside_same_reset_b
     assert result.account.account_id == "high-left"
 
 
-def test_select_account_reset_drain_uses_bucket_before_exact_reset_time():
+def test_select_account_reset_drain_uses_hour_bucket_before_exact_reset_time():
     now = 1_700_000_000.0
     states = [
         AccountState(
@@ -1363,6 +1387,30 @@ def test_select_account_reset_drain_falls_back_to_primary_reset_when_weekly_unkn
     result = select_account(states, now=now, routing_strategy="reset_drain")
     assert result.account is not None
     assert result.account.account_id == "soon-primary"
+
+
+@pytest.mark.parametrize("reset_offset", [None, 0, -1])
+def test_select_account_reset_drain_prefers_future_reset_over_unknown_or_expired_reset(reset_offset):
+    now = 1_700_000_000.0
+    states = [
+        AccountState(
+            "unknown-high-left",
+            AccountStatus.ACTIVE,
+            used_percent=10.0,
+            secondary_used_percent=10.0,
+            secondary_reset_at=None if reset_offset is None else int(now + reset_offset),
+        ),
+        AccountState(
+            "known-low-left",
+            AccountStatus.ACTIVE,
+            used_percent=90.0,
+            secondary_used_percent=90.0,
+            secondary_reset_at=int(now + 20 * 3600),
+        ),
+    ]
+    result = select_account(states, now=now, routing_strategy="reset_drain")
+    assert result.account is not None
+    assert result.account.account_id == "known-low-left"
 
 
 def test_handle_rate_limit_sets_reset_at_from_message(monkeypatch):

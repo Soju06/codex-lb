@@ -3199,8 +3199,15 @@ async def _stream_responses_via_websocket(
             payload_dict,
             protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
         )
-        if not bytes_lease.adjust(payload_size):
-            raise _response_create_in_flight_budget_error(payload_size)
+        # Keep at least the unslimmed reservation while the stream retains
+        # references to the original payload (``payload_dict`` here and
+        # ``http_payload_dict``/``websocket_payload_dict`` in the outer
+        # function). If ``prepare`` grew the payload (e.g. adding ``type``),
+        # charge the larger size; if slimming shrank it, keep holding the
+        # unslimmed bytes until stream exit.
+        retained_bytes = max(bytes_lease.held_bytes, payload_size)
+        if not bytes_lease.adjust(retained_bytes):
+            raise _response_create_in_flight_budget_error(retained_bytes)
     except Exception:
         bytes_lease.release()
         raise

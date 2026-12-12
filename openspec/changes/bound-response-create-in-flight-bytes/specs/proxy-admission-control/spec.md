@@ -4,7 +4,7 @@
 
 ### Requirement: In-flight response.create bytes are capped on the upstream websocket path
 
-The proxy MUST enforce a process-wide cap on serialized `response.create` bytes held in flight across concurrent upstream websocket streams (`RESPONSE_CREATE_IN_FLIGHT_MAX_BYTES` = 4 x `UPSTREAM_RESPONSE_CREATE_MAX_BYTES`), in addition to the per-request cap and count gate. Streams MUST acquire estimated unslimmed bytes before copying payloads and adjust to exact size; single requests exceeding the total cap MUST return 429 advising payload reduction.
+The proxy MUST cap aggregate serialized `response.create` bytes held in flight across upstream websocket streams at `RESPONSE_CREATE_IN_FLIGHT_MAX_BYTES` (`4 * UPSTREAM_RESPONSE_CREATE_MAX_BYTES`). Streams MUST acquire estimated unslimmed bytes before copying payloads, keep at least that reservation until exit while original payload references remain, and adjust upward if needed; single oversized requests MUST return `429`.
 
 #### Scenario: Concurrent large requests are rejected before the copies are made
 
@@ -25,6 +25,13 @@ The proxy MUST enforce a process-wide cap on serialized `response.create` bytes 
 - **WHEN** a `response.create` request arrives whose estimated unslimmed bytes exceed the total budget, even though slimming its historical images would bring it under the per-request cap
 - **THEN** it is rejected with `429` and code `response_create_bytes_budget_exceeded`
 - **AND** the error tells the client the single request exceeds the total budget and to reduce the request instead of retrying it unchanged
+
+#### Scenario: A slimmed stream retains its unslimmed reservation while original payload references remain held
+
+- **GIVEN** forced websocket transport is used and a `response.create` request passes admission and slims its historical images before send
+- **WHEN** the stream remains active with original payload references still retained
+- **THEN** the stream retains at least its unslimmed reservation until stream exit
+- **AND** overlapping requests that exceed the remaining unslimmed budget are rejected with `429` and code `response_create_bytes_budget_exceeded`
 
 ### Requirement: In-flight byte estimation and trace serialization avoid unbudgeted work
 

@@ -84,3 +84,16 @@
   serialization the budget measures (`dumps=_compact_json_dumps`), so
   the ledger no longer undercounts the bytes actually sent; regression
   test asserts the recorded wire text equals the compact dump.
+
+## 6. CodeRabbit review follow-up, round 4 (PR #2792, 2026-12-12)
+
+- [x] 6.1 Retain at least the unslimmed reservation until stream exit while
+  `payload_dict` / `http_payload_dict` / `websocket_payload_dict` still hold
+  original payload references (`max(bytes_lease.held_bytes, payload_size)`);
+  regression test verifies an overlapping forced-websocket request is refused
+  while a slimmed stream is in flight.
+- [x] 6.2 Harden budget/release tests: retain the lease reference through
+  connect-failure assertions, race `parked.wait()` against early task exit and
+  join in `finally`, cancel/join the connect-cancel task in `finally`, record
+  zero balance at the start of socket cleanup and probe release, and spy on
+  `json.dumps` to verify zero serialization calls on refused traced requests.

@@ -11346,9 +11346,20 @@ async def test_stream_responses_via_websocket_sends_compact_json(monkeypatch):
     assert websocket.sent[0] == json.dumps(websocket.sent_json[0], ensure_ascii=True, separators=(",", ":"))
 
 
+@pytest.mark.asyncio
 async def test_stream_responses_via_websocket_releases_in_flight_bytes_on_connect_failure(monkeypatch):
     budget = proxy_module._ResponseCreateInFlightBudget(10_000)
     monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+
+    leases: list[proxy_module._ResponseCreateInFlightLease] = []
+    real_acquire = proxy_module._acquire_response_create_in_flight_bytes
+
+    def spy_acquire(nbytes: int) -> proxy_module._ResponseCreateInFlightLease:
+        lease = real_acquire(nbytes)
+        leases.append(lease)
+        return lease
+
+    monkeypatch.setattr(proxy_module, "_acquire_response_create_in_flight_bytes", spy_acquire)
 
     async def fake_open_upstream_websocket(
         *,
@@ -11379,6 +11390,8 @@ async def test_stream_responses_via_websocket_releases_in_flight_bytes_on_connec
         ):
             pass
 
+    assert len(leases) == 1
+    assert leases[0]._released is True
     assert budget.in_flight_bytes == 0
 
 
@@ -11446,8 +11459,28 @@ async def test_stream_responses_via_websocket_second_request_rejected_while_firs
         }
 
     first = asyncio.create_task(collect(proxy_module._stream_responses_via_websocket(**stream_kwargs())))
+    first_awaited = False
+    events: list[tuple[str, str | None]] | None = None
     try:
-        await asyncio.wait_for(parked.wait(), timeout=5)
+        parked_waiter = asyncio.create_task(parked.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {first, parked_waiter},
+                timeout=5,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if first in done:
+                first_awaited = True
+                await first
+                raise AssertionError("first stream exited before parking")
+            if parked_waiter not in done:
+                raise TimeoutError("first stream neither parked nor exited within 5s")
+        finally:
+            if not parked_waiter.done():
+                parked_waiter.cancel()
+            with suppress(asyncio.CancelledError):
+                await parked_waiter
+
         assert budget.in_flight_bytes == exact_bytes
         with pytest.raises(proxy_module.ProxyResponseError) as excinfo:
             async for _ in proxy_module._stream_responses_via_websocket(**stream_kwargs()):
@@ -11458,8 +11491,10 @@ async def test_stream_responses_via_websocket_second_request_rejected_while_firs
         assert budget.in_flight_bytes == exact_bytes
     finally:
         released.set()
+        if not first_awaited:
+            events = await asyncio.wait_for(first, timeout=5)
 
-    events = await asyncio.wait_for(first, timeout=5)
+    assert events is not None
     assert len(events) == 1
     assert events[0][1] == "response.completed"
     assert budget.in_flight_bytes == 0
@@ -11508,11 +11543,20 @@ async def test_stream_responses_via_websocket_releases_in_flight_bytes_on_connec
             )
         )
     )
-    await asyncio.wait_for(started.wait(), timeout=5)
-    assert budget.in_flight_bytes > 0
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    cancelled_and_joined = False
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert budget.in_flight_bytes > 0
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        cancelled_and_joined = True
+    finally:
+        if not cancelled_and_joined:
+            if not task.done():
+                task.cancel()
+            with suppress(BaseException):
+                await task
     assert budget.in_flight_bytes == 0
     assert "garbage-collected without release()" not in caplog.text
 
@@ -11524,7 +11568,15 @@ async def test_stream_responses_via_websocket_releases_in_flight_bytes_when_clea
     # the bytes came back only via the lease __del__ safety net.
     budget = proxy_module._ResponseCreateInFlightBudget(10_000)
     monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
-    websocket = _WsResponse([])
+    cleanup_balances: list[int] = []
+    probe_balances: list[int] = []
+
+    class _CleanupSpyWsResponse(_WsResponse):
+        async def __aexit__(self, exc_type: object | None, exc: BaseException | None, tb: object | None) -> bool:
+            cleanup_balances.append(budget.in_flight_bytes)
+            return await super().__aexit__(exc_type, exc, tb)
+
+    websocket = _CleanupSpyWsResponse([])
 
     async def fake_open_upstream_websocket(
         *,
@@ -11552,6 +11604,7 @@ async def test_stream_responses_via_websocket_releases_in_flight_bytes_when_clea
 
     async def failing_release_probe(ws):
         del ws
+        probe_balances.append(budget.in_flight_bytes)
         raise RuntimeError("probe release boom")
 
     monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
@@ -11572,6 +11625,8 @@ async def test_stream_responses_via_websocket_releases_in_flight_bytes_when_clea
         ):
             pass
 
+    assert cleanup_balances == [0]
+    assert probe_balances == [0]
     assert budget.in_flight_bytes == 0
     assert "garbage-collected without release()" not in caplog.text
 
@@ -11637,6 +11692,8 @@ async def test_stream_responses_refuses_over_budget_request_without_serializing_
         ],
     )
     assert proxy_module._estimate_response_create_bytes(payload.to_payload()) > 100
+    dumps_spy = MagicMock(wraps=json.dumps)
+    monkeypatch.setattr(proxy_module.json, "dumps", dumps_spy)
 
     with pytest.raises(proxy_module.ProxyResponseError) as excinfo:
         async for _ in proxy_module.stream_responses(
@@ -11651,8 +11708,145 @@ async def test_stream_responses_refuses_over_budget_request_without_serializing_
     assert excinfo.value.status_code == 429
     assert excinfo.value.payload["error"]["code"] == "response_create_bytes_budget_exceeded"
     assert opened == []
+    assert dumps_spy.call_count == 0
     assert budget.in_flight_bytes == 0
     assert "upstream_request_payload" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_keeps_unslimmed_reservation_while_stream_retains_payload(monkeypatch):
+    # CodeRabbit on PR #2792 (round 4): with forced websocket transport, a
+    # request carrying a large historical image slims down to a small wire
+    # payload, while payload_dict / http_payload_dict / websocket_payload_dict
+    # retain the original image until stream exit. The reservation must keep at
+    # least the unslimmed bytes so overlapping large requests cannot bypass the
+    # budget.
+    monkeypatch.setattr(proxy_module, "_UPSTREAM_RESPONSE_CREATE_WARN_BYTES", 64, raising=False)
+    monkeypatch.setattr(proxy_module, "_UPSTREAM_RESPONSE_CREATE_MAX_BYTES", 640, raising=False)
+    _patch_websocket_stream_settings(monkeypatch)
+
+    large_image = "data:image/png;base64," + ("A" * 2000)
+    large_payload = _make_transport_policy_payload(
+        input=[
+            {"role": "user", "content": [{"type": "input_text", "text": "old turn"}]},
+            {"role": "assistant", "content": [{"type": "input_image", "image_url": large_image}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "latest turn"}]},
+        ],
+    )
+    unslimmed_bytes = proxy_module._estimate_response_create_bytes(large_payload.to_payload())
+    assert unslimmed_bytes > 2000
+
+    small_payload = _make_transport_policy_payload(
+        input=[{"role": "user", "content": [{"type": "input_text", "text": "second request " * 20}]}],
+    )
+    small_bytes = proxy_module._estimate_response_create_bytes(small_payload.to_payload())
+    assert 200 < small_bytes < 640
+
+    # Budget fits the unslimmed first request plus a small margin that cannot
+    # fit the second request unless the first stream wrongly shrinks down to its
+    # slimmed wire size (~350 bytes).
+    budget = proxy_module._ResponseCreateInFlightBudget(unslimmed_bytes + 100)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+
+    websocket = _WsResponse([])
+    parked = asyncio.Event()
+    released = asyncio.Event()
+    opened: list[bool] = []
+
+    async def fake_open_upstream_websocket(
+        *,
+        session,
+        url: str,
+        headers,
+        connect_timeout_seconds: float,
+        max_msg_size: int,
+        account_id: str | None = None,
+        hold_half_open_probe: bool = False,
+    ):
+        del session, url, headers, connect_timeout_seconds, max_msg_size, account_id, hold_half_open_probe
+        opened.append(True)
+        return websocket, websocket
+
+    async def fake_stream_websocket_events(
+        websocket_obj,
+        *,
+        idle_timeout_seconds: float,
+        total_timeout_seconds: float | None,
+        max_event_bytes: int,
+        enforce_openai_sdk_contract: bool = True,
+    ):
+        del websocket_obj, idle_timeout_seconds, total_timeout_seconds, max_event_bytes, enforce_openai_sdk_contract
+        parked.set()
+        await released.wait()
+        yield ('data: {"type": "response.completed", "response": {"id": "resp_1"}}\n\n', "response.completed")
+
+    monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
+    monkeypatch.setattr(proxy_module, "_stream_websocket_events", fake_stream_websocket_events)
+
+    async def collect(stream):
+        return [event async for event in stream]
+
+    first = asyncio.create_task(
+        collect(
+            proxy_module.stream_responses(
+                large_payload,
+                {"user-agent": "codex_exec/0.150.1 (Ubuntu; x86_64)", "originator": "codex_exec"},
+                access_token="test-token",
+                account_id="acc_unslimmed_1",
+                session=cast(proxy_module.aiohttp.ClientSession, _SseSession(_SsePostResponse([]))),
+                upstream_stream_transport_override="websocket",
+            )
+        )
+    )
+    first_awaited = False
+    events: list[str] | None = None
+    try:
+        parked_waiter = asyncio.create_task(parked.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {first, parked_waiter},
+                timeout=5,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if first in done:
+                first_awaited = True
+                await first
+                raise AssertionError("first stream exited before parking")
+            if parked_waiter not in done:
+                raise TimeoutError("first stream neither parked nor exited within 5s")
+        finally:
+            if not parked_waiter.done():
+                parked_waiter.cancel()
+            with suppress(asyncio.CancelledError):
+                await parked_waiter
+
+        assert len(websocket.sent_json) == 1
+        assert large_image not in json.dumps(websocket.sent_json[0])
+        assert budget.in_flight_bytes >= unslimmed_bytes
+
+        with pytest.raises(proxy_module.ProxyResponseError) as excinfo:
+            async for _ in proxy_module.stream_responses(
+                small_payload,
+                {"user-agent": "codex_exec/0.150.1 (Ubuntu; x86_64)", "originator": "codex_exec"},
+                access_token="test-token",
+                account_id="acc_unslimmed_2",
+                session=cast(proxy_module.aiohttp.ClientSession, _SseSession(_SsePostResponse([]))),
+                upstream_stream_transport_override="websocket",
+            ):
+                pass
+
+        assert excinfo.value.status_code == 429
+        assert excinfo.value.payload["error"]["code"] == "response_create_bytes_budget_exceeded"
+        assert opened == [True]
+        assert budget.in_flight_bytes >= unslimmed_bytes
+    finally:
+        released.set()
+        if not first_awaited:
+            events = await asyncio.wait_for(first, timeout=5)
+
+    assert events is not None
+    assert len(events) == 1
+    assert budget.in_flight_bytes == 0
 
 
 @pytest.mark.asyncio

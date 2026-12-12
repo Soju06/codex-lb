@@ -84,6 +84,7 @@ function mockAccountsQuery(accounts: AccountSummary[]) {
     limitWarmupMutation: idleMutation(),
     routingPolicyMutation: idleMutation(),
     updateMutation: idleMutation(),
+    redeemAllResetCreditsMutation: idleMutation(),
   } as unknown as ReturnType<typeof useAccounts>);
 }
 

@@ -58,7 +58,7 @@ from app.core.resilience.degradation import get_status as get_degradation_status
 from app.core.resilience.degradation import set_degraded, set_normal
 from app.core.resilience.toggles import resolve_resilience_toggles
 from app.core.usage import select_long_window_entry as _select_long_window_entry
-from app.core.usage.quota import apply_usage_quota
+from app.core.usage.quota import apply_usage_quota, usage_windows_allow_recovery
 from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
 from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import Account, AccountStatus, AdditionalUsageHistory, StickySessionKind, UsageHistory
@@ -100,7 +100,6 @@ from app.modules.proxy._load_balancer.opportunistic_admission import (
 )
 from app.modules.proxy._load_balancer.quota_selection import (
     StandardQuotaWindows,
-    UsageWindowEntry,
     WeeklyQuota,
     WeeklyQuotaDiscovery,
     effective_standard_windows,
@@ -162,6 +161,9 @@ from app.modules.proxy._load_balancer.types import (
 from app.modules.proxy._load_balancer.unbound_selection import (
     UnboundSelectionRequest,
     run_unbound_selection_path,
+)
+from app.modules.proxy._load_balancer.usage_recovery import (
+    _rate_limited_freshness_entry,
 )
 from app.modules.proxy.account_cache import get_account_selection_cache, mark_account_routing_unavailable
 from app.modules.proxy.account_eligibility import (
@@ -357,6 +359,7 @@ class LoadBalancer:
         api_key_id: str | None = None,
         api_key_stream_fair_share_threshold_pct: int = 0,
         routing_tunables: RoutingTunables | None = None,
+        protected_until: float | None = None,
     ) -> AccountLease | None:
         """Acquire a lease pinned to one account, or None on a cap denial.
 
@@ -398,6 +401,7 @@ class LoadBalancer:
                 kind=kind,
                 estimated_tokens=estimated_tokens,
                 api_key_id=api_key_id,
+                protected_until=protected_until,
             )
 
     async def account_pressure_snapshot(self, account_id: str) -> tuple[int, int, float]:
@@ -415,6 +419,7 @@ class LoadBalancer:
         estimated_tokens: float,
         record_selection: bool = True,
         api_key_id: str | None = None,
+        protected_until: float | None = None,
     ) -> AccountLease:
         runtime = self._runtime.setdefault(account_id, RuntimeState())
         lease = AccountLease(
@@ -424,6 +429,7 @@ class LoadBalancer:
             acquired_at=self._clock.monotonic(),
             estimated_tokens=max(0.0, estimated_tokens),
             api_key_id=api_key_id,
+            protected_until=protected_until,
         )
         if runtime.leases is None:
             runtime.leases = {}
@@ -556,18 +562,14 @@ class LoadBalancer:
         for runtime in self._runtime.values():
             if not runtime.leases:
                 continue
-            stale = [
-                lease
-                for lease in runtime.leases.values()
-                if now - lease.acquired_at
-                >= account_lease_stale_ttl_seconds(lease.kind, settings, routing_tunables=routing_tunables)
-            ]
-            for lease in stale:
-                self._release_account_lease_locked(
-                    lease,
-                    reason="stale",
-                    redact_sensitive_details=redact_sensitive_details,
-                )
+            for lease in list(runtime.leases.values()):
+                ttl_seconds = account_lease_stale_ttl_seconds(lease.kind, settings, routing_tunables=routing_tunables)
+                if lease.is_stale(now=now, ttl_seconds=ttl_seconds):
+                    self._release_account_lease_locked(
+                        lease,
+                        reason="stale",
+                        redact_sensitive_details=redact_sensitive_details,
+                    )
 
     def _detached_runtime_snapshot(self, *, routing_tunables: RoutingTunables) -> dict[str, RuntimeState]:
         """Runtime as ordinary selection would see it, for observations that must not touch it."""
@@ -670,6 +672,7 @@ class LoadBalancer:
         secondary_budget_threshold_pct: float = 100.0,
         routing_costs_by_account_id: RoutingCostsByAccount | None = None,
         lease_kind: AccountLeaseKind | None = None,
+        lease_protected_until: float | None = None,
         estimated_lease_tokens: float = 0.0,
         stream_reserve_slots: int = 0,
         traffic_class: TrafficClass = TRAFFIC_CLASS_FOREGROUND,
@@ -912,6 +915,7 @@ class LoadBalancer:
                 secondary_budget_threshold_pct=secondary_budget_threshold_pct,
                 routing_costs_by_account_id=routing_costs_by_account_id,
                 lease_kind=lease_kind,
+                lease_protected_until=lease_protected_until,
                 estimated_lease_tokens=estimated_lease_tokens,
                 stream_reserve_slots=stream_reserve_slots,
                 traffic_class=traffic_class,
@@ -997,6 +1001,7 @@ class LoadBalancer:
                 secondary_budget_threshold_pct=secondary_budget_threshold_pct,
                 routing_costs_by_account_id=routing_costs_by_account_id,
                 lease_kind=lease_kind,
+                lease_protected_until=lease_protected_until,
                 estimated_lease_tokens=estimated_lease_tokens,
                 stream_reserve_slots=stream_reserve_slots,
                 traffic_class=traffic_class,
@@ -2355,9 +2360,12 @@ def _state_from_account(
         primary_entry,
         effective_secondary_entry,
         secondary_entry,
-        recorded_after=effective_blocked_at if account.status == AccountStatus.QUOTA_EXCEEDED else None,
+        recorded_after=(
+            effective_blocked_at
+            if account.status in {AccountStatus.QUOTA_EXCEEDED, AccountStatus.RATE_LIMITED}
+            else None
+        ),
     )
-
     # If the usage window has reset (reset_at is in the past), the last
     # recorded sample describes an expired window at ANY used percentage:
     # upstream may have stopped reporting the window entirely (e.g. the
@@ -2387,11 +2395,31 @@ def _state_from_account(
     if secondary_used is not None and secondary_reset is not None and secondary_reset <= int(now):
         secondary_used = 0.0
         secondary_reset = None
+    quota_primary_used = health_tier_primary_used(plan_type=account.plan_type, primary_used=primary_used)
+    quota_available = usage_windows_allow_recovery(
+        quota_primary_used, secondary_used, credits_has, credits_unlimited, credits_balance
+    )
     ignore_zero_capacity_primary_runtime_reset = False
     status_seed = account.status
-    long_window_quota_available = _usage_entry_is_recent_available(effective_secondary_entry, now=now)
-    # Preserve actual 429 cooldowns (marked by blocked_at) before zero-primary
-    # recovery can rewrite status from fresh long-window usage.
+    long_window_quota_available = (
+        effective_secondary_entry is not None
+        and usage_entry_is_recent_enough(effective_secondary_entry.recorded_at, now=now)
+        and effective_secondary_entry.used_percent is not None
+        and (
+            secondary_used is not None
+            and secondary_used < 100.0
+            or effective_secondary_entry.reset_at is None
+            or float(effective_secondary_entry.reset_at) > now
+        )
+        and quota_available
+    )
+    # An account marked RATE_LIMITED by an actual 429 always carries a
+    # blocked_at marker (stale window-derived RATE_LIMITED rows do not).
+    # Evaluate the persisted cooldown against the ORIGINAL persisted
+    # status/blocked_at/reset_at, before the zero-primary-capacity ACTIVE
+    # rewrite below, so that rewrite cannot erase rate-limit cooldown
+    # semantics: fresh monthly/long-window quota is recovery evidence for
+    # stale window data, not for an upstream 429 whose cooldown is running.
     rate_limited_cooldown_deadline: float | None = None
     if account.status == AccountStatus.RATE_LIMITED and effective_blocked_at is not None:
         persisted_deadline = plausible_rate_limit_reset_at(account.reset_at, now=now) or (
@@ -2413,10 +2441,11 @@ def _state_from_account(
                 long_window_entry=effective_secondary_entry,
                 now=now,
             )
-            if usage_entry_recorded_after_block(early_freshness_entry, effective_blocked_at):
+            if quota_available and usage_entry_recorded_after_block(early_freshness_entry, effective_blocked_at):
                 rate_limited_cooldown_deadline = None
 
-    if usage_core.capacity_for_plan(account.plan_type, "primary") == 0.0 and (
+    primary_capacity = usage_core.capacity_for_plan(account.plan_type, "primary")
+    if primary_capacity == 0.0 and (
         account.status != AccountStatus.RATE_LIMITED
         or (
             rate_limited_cooldown_deadline is None
@@ -2517,8 +2546,24 @@ def _state_from_account(
             )
         else:
             freshness_entry = None
-        if usage_entry_recorded_after_block(freshness_entry, effective_blocked_at):
-            effective_runtime_reset = None
+        recovery_quota_available = account.status != AccountStatus.RATE_LIMITED or quota_available
+        if recovery_quota_available and usage_entry_recorded_after_block(freshness_entry, effective_blocked_at):
+            resolved_status, _, _ = apply_usage_quota(
+                status=status_seed,
+                primary_used=primary_used,
+                primary_reset=primary_reset,
+                primary_window_minutes=primary_window_minutes,
+                runtime_reset=None,
+                secondary_used=secondary_used,
+                secondary_reset=secondary_reset,
+                credits_has=credits_has,
+                credits_unlimited=credits_unlimited,
+                credits_balance=credits_balance,
+                infer_status_from_usage=False,
+                now=now,
+            )
+            if resolved_status == AccountStatus.ACTIVE:
+                effective_runtime_reset = None
 
     rejected_reset_recovery_evidence = False
     if rejected_persisted_rate_limit_reset:
@@ -2528,14 +2573,9 @@ def _state_from_account(
             long_window_entry=effective_secondary_entry,
             now=now,
         )
-        # Recovery requires actual evidence without exhaustion in any applicable window.
-        all_quota_windows_available = (
-            (primary_used is None or float(primary_used) < 100.0)
-            and (secondary_used is None or float(secondary_used) < 100.0)
-            and (primary_used is not None or secondary_used is not None)
-        )
-        rejected_reset_recovery_evidence = all_quota_windows_available and _usage_entry_is_recent_available(
-            rejected_reset_freshness_entry, now=now
+        rejected_reset_recovery_evidence = quota_available and usage_entry_is_recent_enough(
+            rejected_reset_freshness_entry.recorded_at if rejected_reset_freshness_entry else None,
+            now=now,
         )
         if effective_blocked_at is not None:
             # A sample predating the 429 cannot disprove the persisted block.
@@ -2754,10 +2794,32 @@ def background_recovery_state_from_account(
         soft_drain_enabled=soft_drain_enabled,
     )
     if account.status == AccountStatus.RATE_LIMITED:
+        normalized_usage = normalize_usage_inputs(
+            account=account,
+            primary_entry=primary_entry,
+            secondary_entry=secondary_entry,
+            now_epoch=int(now),
+        )
+        credits_has, credits_unlimited, credits_balance = extract_credit_status(
+            primary_entry,
+            normalized_usage.effective_secondary_entry,
+            secondary_entry,
+            recorded_after=blocked_at,
+        )
+        quota_available = usage_windows_allow_recovery(
+            health_tier_primary_used(
+                plan_type=account.plan_type,
+                primary_used=normalized_usage.primary_used,
+            ),
+            normalized_usage.secondary_used,
+            credits_has,
+            credits_unlimited,
+            credits_balance,
+        )
         freshness_entry = _rate_limited_freshness_entry(
             account=account,
             primary_entry=primary_entry,
-            long_window_entry=secondary_entry,
+            long_window_entry=normalized_usage.effective_secondary_entry,
             now=now,
         )
         # Keep elapsed resets intact until _state_from_account evaluates the
@@ -2766,7 +2828,11 @@ def background_recovery_state_from_account(
             minimum_floor_deadline = blocked_at + RATE_LIMITED_MIN_COOLDOWN_SECONDS
             # An early explicit reset does not let scheduler reconciliation
             # bypass the persisted post-429 minimum floor.
-            if now < minimum_floor_deadline or not usage_entry_recorded_after_block(freshness_entry, blocked_at):
+            if (
+                now < minimum_floor_deadline
+                or not quota_available
+                or not usage_entry_recorded_after_block(freshness_entry, blocked_at)
+            ):
                 return replace(
                     state,
                     status=AccountStatus.RATE_LIMITED,
@@ -2775,7 +2841,9 @@ def background_recovery_state_from_account(
                     cooldown_until=max(reset_at, minimum_floor_deadline),
                 )
         elif blocked_at is None and reset_at is not None and reset_at <= now:
-            if not _usage_entry_is_recent_available(freshness_entry, now=now):
+            if not quota_available or not usage_entry_is_recent_enough(
+                getattr(freshness_entry, "recorded_at", None), now=now
+            ):
                 return replace(
                     state,
                     status=AccountStatus.RATE_LIMITED,
@@ -2792,60 +2860,6 @@ def background_recovery_state_from_account(
                 cooldown_until=None,
             )
     return state
-
-
-def _rate_limited_freshness_entry(
-    *,
-    account: Account,
-    primary_entry: UsageWindowEntry | None,
-    long_window_entry: UsageWindowEntry | None,
-    now: float,
-) -> UsageWindowEntry | None:
-    if (
-        long_window_entry is not None
-        and long_window_entry.reset_at is not None
-        and long_window_entry.reset_at <= int(now)
-    ):
-        long_window_entry = None
-    if (
-        long_window_entry is not None
-        and long_window_entry.window == "monthly"
-        and long_window_entry.used_percent is None
-        and usage_core.capacity_for_plan(account.plan_type, "monthly") is None
-    ):
-        long_window_entry = None
-    # Freshness cannot prove recovery while an applicable long window is
-    # still exhausted, even if the primary sample reports available quota.
-    if long_window_entry is not None and not (
-        long_window_entry.used_percent is not None and float(long_window_entry.used_percent) < 100.0
-    ):
-        return None
-    if long_window_entry is not None and long_window_entry.window == "monthly":
-        return long_window_entry
-    if primary_entry is None:
-        return long_window_entry
-    # A newer long-window row can replace primary evidence only after the
-    # primary reset expires. Otherwise the primary sample must itself
-    # report available quota.
-    primary_window_expired = primary_entry.reset_at is not None and float(primary_entry.reset_at) <= now
-    if (
-        primary_window_expired
-        and long_window_entry is not None
-        and long_window_entry.recorded_at > primary_entry.recorded_at
-    ):
-        return long_window_entry
-    if primary_entry.used_percent is not None and float(primary_entry.used_percent) < 100.0:
-        return primary_entry
-    return None
-
-
-def _usage_entry_is_recent_available(entry: UsageWindowEntry | None, *, now: float) -> bool:
-    return (
-        entry is not None
-        and usage_entry_is_recent_enough(entry.recorded_at, now=now)
-        and entry.used_percent is not None
-        and float(entry.used_percent) < 100.0
-    )
 
 
 def _filter_accounts_for_model(

@@ -398,6 +398,7 @@ class StickySelectionOwner(Protocol):
         estimated_tokens: float,
         record_selection: bool = True,
         api_key_id: str | None = None,
+        protected_until: float | None = None,
     ) -> AccountLease: ...
 
     def _api_key_stream_fair_share_denial_locked(
@@ -530,6 +531,7 @@ class StickySelectionRequest(Generic[SelectionInputsT]):
     # owner-lookup session (see load_balancer.select_account). Consumed exactly
     # once; retries re-read fresh ownership evidence through a repo bundle.
     initial_sticky_owner_lookup: StickyOwnerLookup | None = None
+    lease_protected_until: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -727,6 +729,14 @@ async def run_sticky_selection_path(
             # always has, rather than silently bypassing the ambiguous
             # owner check below.
             sticky_continuity_abandoned = sticky_owner_lookup.continuity_abandoned is True
+            if sticky_source == "history_session" and sticky_continuity_abandoned:
+                # An earlier replica can retire this row. A tombstone cannot
+                # justify choosing a replacement for account-local history.
+                return _direct_error(
+                    account=None,
+                    error_message="Hard affinity owner account is unavailable",
+                    error_code="hard_affinity_saturated",
+                )
             # ``isinstance`` for the same test-double reason as above. The
             # deadline is only ever an optimization hint: None always
             # falls back to today's write-on-every-request refresh
@@ -1263,6 +1273,7 @@ async def run_sticky_selection_path(
                             # persistence commits the recovery admission.
                             record_selection=not selected_reserved_probe,
                             api_key_id=api_key_id,
+                            protected_until=request.lease_protected_until,
                         )
 
             if not probe_reservation_invalidated:
@@ -1384,8 +1395,38 @@ async def run_sticky_selection_path(
             selected_account_map = {}
             await asyncio.sleep(0)
             continue
+        claim_history_owner = (
+            sticky_source == "history_session"
+            and sticky_existing_account_id is None
+            and not sticky_continuity_abandoned
+            and selected_snapshot is not None
+        )
+        if claim_history_owner:
+            assert selected_snapshot is not None and sticky_key is not None and sticky_kind is not None
+            try:
+                async with owner._repo_factory() as repos:
+                    claimed_owner = await repos.sticky_sessions.insert_if_absent(
+                        sticky_key, selected_snapshot.id, sticky_kind
+                    )
+            except BaseException:
+                await owner.release_account_lease(selected_lease)
+                async with owner._runtime_lock:
+                    owner._release_due_probe_reservation_locked(probe_reservation)
+                raise
+            if claimed_owner != selected_snapshot.id:
+                # Losing the durable claim cancels the provisional probe.
+                # Selection must admit the durable owner before sending.
+                await owner.release_account_lease(selected_lease)
+                async with owner._runtime_lock:
+                    owner._release_due_probe_reservation_locked(probe_reservation)
+                return _direct_error(
+                    account=None,
+                    error_message="Hard affinity owner account is unavailable",
+                    error_code="hard_affinity_saturated",
+                )
         should_persist_sticky_mutation = (
-            sticky_outcome.mutation is not None
+            not claim_history_owner
+            and sticky_outcome.mutation is not None
             and selection_error_code is None
             and (selected_snapshot is not None or result.account is None)
         )

@@ -2783,6 +2783,72 @@ def test_only_encrypted_account_scoped_state_rejects_unknown_ciphertext_items(
     assert responses_payload_has_only_encrypted_account_scoped_state(payload) is False
 
 
+def test_only_encrypted_account_scoped_state_ignores_function_schema_in_additional_tools() -> None:
+    additional_tools_item: dict[str, JsonValue] = {
+        "type": "additional_tools",
+        "role": "developer",
+        "tools": [
+            {
+                "type": "function",
+                "name": "inspect_payload",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"encrypted_content": {"type": "string"}},
+                },
+            }
+        ],
+    }
+
+    assert (
+        responses_payload_has_only_encrypted_account_scoped_state(
+            {
+                "model": "gpt-5.4",
+                "input": [
+                    additional_tools_item,
+                    {"type": "compaction", "encrypted_content": "ciphertext"},
+                    {"role": "user", "content": "continue"},
+                ],
+            }
+        )
+        is True
+    )
+    assert (
+        responses_payload_has_only_encrypted_account_scoped_state(
+            {
+                "model": "gpt-5.4",
+                "input": [
+                    additional_tools_item,
+                    {"role": "user", "content": "continue"},
+                ],
+            }
+        )
+        is False
+    )
+
+
+def test_only_encrypted_account_scoped_state_rejects_ciphertext_outside_function_schema_in_additional_tools() -> None:
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.4",
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "inspect_payload",
+                        "encrypted_content": "ciphertext",
+                    }
+                ],
+            },
+            {"type": "compaction", "encrypted_content": "ciphertext"},
+            {"role": "user", "content": "continue"},
+        ],
+    }
+
+    assert responses_payload_has_only_encrypted_account_scoped_state(payload) is False
+
+
 @dataclass(frozen=True)
 class _TranscriptOperation:
     request_text: str | None

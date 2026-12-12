@@ -378,6 +378,9 @@ def test_is_account_neutral_request_rejection(
         ("upstream_error", 400, _REASONING_REPLAY_400_MESSAGE, True, True),
         ("invalid_request_error", 400, _REASONING_REPLAY_400_MESSAGE, False, False),
         ("upstream_error", None, _REASONING_REPLAY_400_MESSAGE, True, False),
+        ("quota_exceeded", 400, "Reasoning item quota exceeded.", True, False),
+        ("rate_limit_exceeded", 400, "Reasoning rate limit exceeded.", True, False),
+        ("upstream_error", 400, "You've hit your usage limit for reasoning.", True, False),
     ],
 )
 def test_failover_replay_scopes_account_neutral_rejection(
@@ -834,6 +837,9 @@ async def test_non_usage_limit_stream_errors_do_not_request_usage_refresh(
         ("invalid_request_error", 400, None, False),
         ("invalid_request_error", 400, "", False),
         ("rate_limit_exceeded", 429, "reasoning quota exhausted", False),
+        ("quota_exceeded", 400, "Reasoning item quota exceeded.", False),
+        ("rate_limit_exceeded", 400, "Reasoning rate limit exceeded.", False),
+        ("upstream_error", 400, "You've hit your usage limit for reasoning.", False),
         ("server_error", 500, _REASONING_REPLAY_400_MESSAGE, False),
     ],
 )
@@ -887,6 +893,56 @@ async def test_reasoning_replay_400_without_failover_provenance_penalizes_accoun
     # Outside a cross-account failover replay the payload is not proven bad on
     # a source account, so the 400 keeps its account health write.
     load_balancer.record_error.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_quota_400_mentioning_reasoning_during_failover_replay_records_quota_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counter = MagicMock()
+    monkeypatch.setattr(proxy_observability_module, "PROMETHEUS_AVAILABLE", True)
+    monkeypatch.setattr(proxy_observability_module, "upstream_reasoning_replay_400_total", counter)
+    load_balancer = _stream_error_load_balancer()
+    proxy = SimpleNamespace(_load_balancer=load_balancer, _schedule_cancel_safe_cleanup=MagicMock())
+
+    classified = await streaming_helpers_module._handle_stream_error(
+        proxy,
+        cast(Account, SimpleNamespace(id="acc-1")),
+        {"message": "Reasoning quota exceeded for this account."},
+        "quota_exceeded",
+        400,
+        failover_replay=True,
+    )
+
+    assert classified["failure_class"] == "quota"
+    counter.inc.assert_not_called()
+    load_balancer.mark_quota_exceeded.assert_awaited_once()
+    load_balancer.record_error.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_400_mentioning_reasoning_during_failover_replay_records_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counter = MagicMock()
+    monkeypatch.setattr(proxy_observability_module, "PROMETHEUS_AVAILABLE", True)
+    monkeypatch.setattr(proxy_observability_module, "upstream_reasoning_replay_400_total", counter)
+    load_balancer = _stream_error_load_balancer()
+    proxy = SimpleNamespace(_load_balancer=load_balancer, _schedule_cancel_safe_cleanup=MagicMock())
+
+    classified = await streaming_helpers_module._handle_stream_error(
+        proxy,
+        cast(Account, SimpleNamespace(id="acc-1")),
+        {"message": "Rate limit reached while processing reasoning items."},
+        "rate_limit_exceeded",
+        400,
+        failover_replay=True,
+    )
+
+    assert classified["failure_class"] == "rate_limit"
+    counter.inc.assert_not_called()
+    load_balancer.mark_rate_limit.assert_awaited_once()
+    load_balancer.record_error.assert_not_awaited()
 
 
 def test_code_less_usage_limit_frame_is_decided_by_message_arm() -> None:

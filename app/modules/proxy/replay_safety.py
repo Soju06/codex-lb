@@ -1184,15 +1184,22 @@ def _contains_account_scoped_input_state_matching(value: JsonValue, *, include_e
 
 
 def _contains_encrypted_content(value: JsonValue) -> bool:
-    pending = [value]
+    pending: list[tuple[JsonValue, bool]] = [(value, False)]
     while pending:
-        current = pending.pop()
+        current, is_tool_declaration = pending.pop()
         if isinstance(current, dict):
             if current.get("encrypted_content") not in (None, ""):
                 return True
-            pending.extend(current.values())
+            item_type = current.get("type")
+            for key, nested in current.items():
+                if item_type == "additional_tools" and key == "tools" and isinstance(nested, list):
+                    pending.extend((tool, True) for tool in nested)
+                    continue
+                if is_tool_declaration and item_type == "function" and key == "parameters":
+                    continue
+                pending.append((nested, False))
         elif isinstance(current, list):
-            pending.extend(current)
+            pending.extend((nested, False) for nested in current)
     return False
 
 

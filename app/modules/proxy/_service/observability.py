@@ -26,6 +26,7 @@ from app.modules.proxy.affinity import (
     _prompt_cache_key_from_request_model,
     _sticky_key_from_session_header,
 )
+from app.modules.proxy.helpers import is_explicit_account_failure
 
 logger = logging.getLogger("app.modules.proxy.service")
 
@@ -93,6 +94,8 @@ def _is_reasoning_replay_rejection(
         if code != "invalid_request_error":
             return False
     elif http_status != 400:
+        return False
+    if is_explicit_account_failure(error_code=code, message=message):
         return False
     return "reasoning" in (message or "").lower()
 

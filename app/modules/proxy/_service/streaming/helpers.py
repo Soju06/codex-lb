@@ -416,6 +416,7 @@ from app.modules.proxy.helpers import (
     _normalize_error_code,
     classify_upstream_failure,
     is_account_neutral_safety_policy_rejection,
+    is_explicit_account_failure,
     is_model_scoped_upstream_rejection,
     is_upstream_model_capacity_error,
     is_upstream_usage_limit_rejection,
@@ -1109,6 +1110,8 @@ def _is_account_neutral_request_rejection(
     health write.
     """
     if http_status is not None and http_status != 400:
+        return False
+    if is_explicit_account_failure(error_code=code, message=message):
         return False
     if is_account_neutral_safety_policy_rejection(code=code, http_status=http_status, message=message):
         return True

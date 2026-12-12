@@ -289,6 +289,16 @@ def should_use_weekly_primary(
     return _should_prefer_primary_row(primary_row, secondary_row)
 
 
+def should_prefer_weekly_over_monthly(
+    weekly_row: UsageWindowRow,
+    monthly_row: UsageWindowRow,
+) -> bool:
+    """Return True when a weekly row supersedes an older/tie-broken monthly row."""
+    if not is_weekly_window_minutes(weekly_row.window_minutes):
+        return False
+    return _should_prefer_primary_row(weekly_row, monthly_row, prefer_when_no_reset=False)
+
+
 def expire_elapsed_window_rows(
     rows: Iterable[UsageWindowRow],
     *,
@@ -337,7 +347,7 @@ def _has_real_quota_metadata(row: UsageWindowRow) -> bool:
     return row.window_minutes is not None and row.window_minutes > 0 and row.reset_at is not None
 
 
-def _is_no_data_placeholder(row: UsageWindowRow) -> bool:
+def is_no_data_placeholder(row: UsageWindowRow) -> bool:
     """A no-data placeholder is the absence of a measurement, not 0% used.
 
     Such rows (no positive window duration AND no reset deadline) are written
@@ -351,7 +361,12 @@ def _is_no_data_placeholder(row: UsageWindowRow) -> bool:
     return not has_window and row.reset_at is None
 
 
-def _should_prefer_primary_row(primary_row: UsageWindowRow, secondary_row: UsageWindowRow) -> bool:
+def _should_prefer_primary_row(
+    primary_row: UsageWindowRow,
+    secondary_row: UsageWindowRow,
+    *,
+    prefer_when_no_reset: bool = True,
+) -> bool:
     primary_recorded_at = _normalize_recorded_at(primary_row.recorded_at)
     secondary_recorded_at = _normalize_recorded_at(secondary_row.recorded_at)
 
@@ -379,9 +394,9 @@ def _should_prefer_primary_row(primary_row: UsageWindowRow, secondary_row: Usage
     # 0% used, so it must never displace a real weekly sample (otherwise the
     # dashboard jumps to 100% remaining every refresh).
     primary_has_real = _has_real_quota_metadata(primary_row)
-    if primary_has_real and _is_no_data_placeholder(secondary_row):
+    if primary_has_real and is_no_data_placeholder(secondary_row):
         return True
-    if _has_real_quota_metadata(secondary_row) and _is_no_data_placeholder(primary_row):
+    if _has_real_quota_metadata(secondary_row) and is_no_data_placeholder(primary_row):
         return False
 
     # Both real or both placeholder (same fetch / indeterminate ordering):
@@ -392,6 +407,14 @@ def _should_prefer_primary_row(primary_row: UsageWindowRow, secondary_row: Usage
     elif primary_row.reset_at is not None:
         return True
     elif secondary_row.reset_at is not None:
+        return False
+    elif not prefer_when_no_reset:
+        if (
+            primary_recorded_at is not None
+            and secondary_recorded_at is not None
+            and primary_recorded_at != secondary_recorded_at
+        ):
+            return primary_recorded_at > secondary_recorded_at
         return False
 
     # Keep weekly-only semantics stable when no discriminator is available.

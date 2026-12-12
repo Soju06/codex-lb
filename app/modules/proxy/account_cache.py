@@ -87,7 +87,8 @@ class AccountSelectionCache:
         if propagate:
             poller = get_cache_invalidation_poller()
             if poller is not None:
-                poller.request_bump(NAMESPACE_ACCOUNT_SELECTION)
+                request_bump = getattr(poller, "request_bump_local", poller.request_bump)
+                request_bump(NAMESPACE_ACCOUNT_SELECTION)
 
 
 _ROUTING_UNAVAILABLE_STATUSES = frozenset(

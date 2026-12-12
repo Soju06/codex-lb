@@ -145,6 +145,7 @@ def _raise_walk_error(error: OSError) -> None:
 
 def discover_metadata(home: Path, progress: Progress) -> MetadataPlan:
     jsonl: list[JsonlMetadata] = []
+    seen_jsonl_paths: set[Path] = set()
     rows: list[StateMetadata] = []
     scanned = 0
     for directory in (home / "sessions", home / "archived_sessions"):
@@ -156,8 +157,12 @@ def discover_metadata(home: Path, progress: Progress) -> MetadataPlan:
                 path = Path(root) / name
                 if path.suffix != ".jsonl":
                     continue
-                if path.is_symlink() or not path.resolve().is_relative_to(home):
+                resolved = path.resolve()
+                if path.is_symlink() or not resolved.is_relative_to(home):
                     raise ValueError(f"Session path must stay inside Codex home: {path}")
+                if resolved in seen_jsonl_paths:
+                    continue
+                seen_jsonl_paths.add(resolved)
                 jsonl.append(read_metadata(path))
                 scanned += 1
                 progress("discovery", scanned)

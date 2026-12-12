@@ -26,11 +26,37 @@ from app.codex_session_metadata import (
 )
 
 
+def _dedupe_jsonl_plan(plan: MetadataPlan) -> MetadataPlan:
+    unique_jsonl: list[JsonlMetadata] = []
+    seen_resolved: set[Path] = set()
+    for item in plan.jsonl:
+        resolved = item.path.resolve()
+        if resolved in seen_resolved:
+            continue
+        seen_resolved.add(resolved)
+        unique_jsonl.append(item)
+    if len(unique_jsonl) == len(plan.jsonl):
+        return plan
+    return MetadataPlan(tuple(unique_jsonl), plan.rows)
+
+
+def _report_interrupted_backup(backup: Path) -> None:
+    message = f"Repair interrupted; retained backup at {backup}"
+    for stream in (sys.stderr, sys.__stderr__, sys.stdout):
+        if stream is None:
+            continue
+        try:
+            print(message, file=stream, flush=True)
+            return
+        except (OSError, ValueError):
+            continue
+
+
 def repair_metadata(home: Path, provider: str, session_ids: Sequence[str], progress: Progress) -> Path | None:
     validate_provider(provider)
     if not session_ids:
         raise ValueError("At least one session ID is required")
-    plan = discover_metadata(home, progress).select(session_ids)
+    plan = _dedupe_jsonl_plan(discover_metadata(home, progress).select(session_ids))
     if any(tags - SUPPORTED_PROVIDERS for tags in plan.providers().values()):
         raise ValueError("Selected sessions contain unsupported provider tags")
     changed = MetadataPlan(
@@ -56,7 +82,7 @@ def repair_metadata(home: Path, provider: str, session_ids: Sequence[str], progr
             guards = _check_plan(plan, transactions=transactions, guarded_paths=guarded_paths)
             progress("sqlite", 0)
             for path in sorted({item.path for item in changed.rows}):
-                rows = [item for item in changed.rows if item.path == path]
+                rows = [item for item in plan.rows if item.path == path]
                 if path.is_symlink() or any(file_identity(path)[:2] != item.identity for item in rows):
                     raise ValueError(f"State database changed before update: {path}")
                 _stage_state_updates(transactions, path, rows, provider, progress)
@@ -69,7 +95,7 @@ def repair_metadata(home: Path, provider: str, session_ids: Sequence[str], progr
         _verify(plan, provider, headers, progress)
     except BaseException as exc:
         if not isinstance(exc, Exception):
-            print(f"Repair interrupted; retained backup at {backup}", file=sys.stderr, flush=True)
+            _report_interrupted_backup(backup)
             raise
         raise ValueError(f"Repair failed; retained backup at {backup}: {exc}") from exc
     return backup
@@ -99,13 +125,25 @@ def _stage_state_updates(
 def _execute_state_updates(
     conn: sqlite3.Connection, rows: Sequence[StateMetadata], provider: str, progress: Progress
 ) -> None:
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'threads'").fetchone() is None:
+        raise ValueError("State database threads target must be a table")
     for item in rows:
+        if item.provider == provider:
+            current_rows = conn.execute(
+                "SELECT model_provider FROM threads WHERE id = ?", (item.session_id,)
+            ).fetchall()
+            if current_rows != [(item.provider,)]:
+                raise ValueError(f"Session changed before SQLite update: {item.session_id}")
+            continue
+        before_changes = conn.total_changes
         cursor = conn.execute(
             "UPDATE threads SET model_provider = ? WHERE id = ? AND model_provider = ?",
             (provider, item.session_id, item.provider),
         )
         if cursor.rowcount != 1:
             raise ValueError(f"Session changed before SQLite update: {item.session_id}")
+        if conn.total_changes - before_changes != 1:
+            raise ValueError(f"Unexpected SQLite side effects while updating session: {item.session_id}")
         progress("sqlite", 1)
 
 

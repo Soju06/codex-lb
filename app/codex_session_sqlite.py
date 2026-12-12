@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import shutil
 import signal
@@ -13,7 +14,7 @@ import time
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path, PurePath
-from tempfile import TemporaryDirectory, gettempdir
+from tempfile import TemporaryDirectory, gettempdir, mkdtemp
 from typing import BinaryIO
 from urllib.parse import quote
 
@@ -28,8 +29,18 @@ _BACKUP_BUSY_TIMEOUT_MS = 100
 _BACKUP_PAGES_PER_STEP = 64
 
 
+def _has_sqlite_sidecars(db_path: Path) -> bool:
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            db_path.with_name(db_path.name + suffix).lstat()
+            return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
 def _is_clean_wal_without_sidecars(db_path: Path) -> bool:
-    if any(db_path.with_name(db_path.name + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+    if _has_sqlite_sidecars(db_path):
         return False
     try:
         with db_path.open("rb") as handle:
@@ -43,8 +54,7 @@ def connect_sqlite(db_path: Path, *, read_only: bool = False, immutable: bool = 
     target = str(db_path)
     if read_only:
         quoted_path = _quote_sqlite_uri_path(db_path.resolve())
-        use_immutable = immutable or _is_clean_wal_without_sidecars(db_path)
-        immutable_flag = "&immutable=1" if use_immutable else ""
+        immutable_flag = "&immutable=1" if immutable else ""
         target = f"file:{quoted_path}?mode=ro{immutable_flag}"
     conn = sqlite3.connect(target, timeout=5, uri=read_only)
     conn.execute("PRAGMA busy_timeout=5000")
@@ -149,8 +159,10 @@ def _rollback_copy(
                 yield copy
                 # Prepare the replacement on the original filesystem, even when
                 # SQLite itself can open a journal only in the temporary directory.
-                with TemporaryDirectory(prefix=".codex-state-", dir=path.parent) as staging:
-                    replacement = Path(staging) / path.name
+                staging = Path(mkdtemp(prefix=".codex-state-", dir=path.parent))
+                keep_staging = False
+                try:
+                    replacement = staging / path.name
                     with copy.open("rb") as updated, replacement.open("xb") as target:
                         shutil.copyfileobj(updated, target)
                         target.flush()
@@ -172,17 +184,26 @@ def _rollback_copy(
                     except OSError as exc:
                         try:
                             _exchange_files(replacement, path)
-                        except OSError:
-                            pass
+                        except OSError as rollback_exc:
+                            keep_staging = True
+                            raise ValueError(
+                                f"Cannot verify replaced database {path} and rollback failed; "
+                                f"displaced database retained at {replacement}: {rollback_exc}"
+                            ) from exc
                         raise ValueError(f"Cannot verify replaced database {path}: {exc}") from exc
                     if exchanged[:4] != before[:4] or lease != fcntl.F_WRLCK:
                         try:
                             _exchange_files(replacement, path)
-                        except OSError as exc:
+                        except OSError as rollback_exc:
+                            keep_staging = True
                             raise ValueError(
-                                f"Database changed during replacement and rollback failed: {path}: {exc}"
-                            ) from exc
+                                f"Database changed during replacement and rollback failed; "
+                                f"displaced database retained at {replacement}: {rollback_exc}"
+                            ) from rollback_exc
                         raise ValueError(f"Database changed during replacement: {path}")
+                finally:
+                    if not keep_staging:
+                        shutil.rmtree(staging, ignore_errors=True)
                 return
             if guard_source:
 
@@ -228,10 +249,89 @@ def edit_rollback_copy(path: Path, expected_inode: tuple[int, int]) -> Generator
             yield conn
 
 
+def _rollback_quietly(conn: sqlite3.Connection) -> None:
+    try:
+        if conn.in_transaction:
+            conn.rollback()
+    except sqlite3.Error:
+        pass
+
+
+@contextmanager
+def _read_clean_wal_snapshot(path: Path) -> Generator[sqlite3.Connection]:
+    temp_root = Path(gettempdir()).resolve()
+    if temp_root.is_relative_to(path.parent):
+        raise ValueError(f"Cannot snapshot {path}: temporary directory must be outside Codex home")
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        with TemporaryDirectory(prefix="codex-state-", dir=temp_root) as directory:
+            copy = Path(directory) / path.name
+            with os.fdopen(os.open(path, open_flags), "rb") as source:
+                fd = source.fileno()
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("source must be a regular file")
+                if sys.platform == "linux":
+                    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        if _linux_mount_id(fd) != _linux_mount_id(parent_fd):
+                            raise ValueError("database file mount may hide its SQLite sidecars")
+                    finally:
+                        os.close(parent_fd)
+                lease_acquired = False
+                if sys.platform == "linux":
+                    import fcntl
+
+                    try:
+                        fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
+                        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+                        fcntl.fcntl(fd, fcntl.F_SETOWN, 0)
+                        lease_acquired = True
+                    except OSError as exc:
+                        if exc.errno not in {errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP}:
+                            raise ValueError(f"Cannot obtain read lease for {path}: {exc}") from exc
+                before = _identity(os.fstat(fd))
+                if _has_sqlite_sidecars(path):
+                    raise ValueError(f"SQLite sidecar is present for {path}")
+                header = source.read(100)
+                if len(header) != 100 or not header.startswith(_SQLITE_HEADER_PREFIX) or header[18:20] != b"\x02\x02":
+                    raise ValueError(f"Database changed while snapshotting: {path}")
+                source.seek(0)
+                with copy.open("wb") as target:
+                    shutil.copyfileobj(source, target)
+                if _has_sqlite_sidecars(path) or _identity(path.stat(follow_symlinks=False)) != before:
+                    raise ValueError(f"Database changed while copying: {path}")
+                if lease_acquired:
+                    import fcntl
+
+                    if fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_RDLCK:
+                        raise ValueError(f"Another opener requested write access to {path}")
+            target = f"file:{_quote_sqlite_uri_path(copy.resolve())}?mode=ro&immutable=1"
+            with closing(sqlite3.connect(target, timeout=5, uri=True)) as conn:
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("PRAGMA schema_version").fetchone()
+                yield conn
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise ValueError(f"Cannot snapshot {path}: {exc}") from exc
+
+
 @contextmanager
 def read_state_database(path: Path) -> Generator[sqlite3.Connection]:
     try:
         with ExitStack() as source:
+            if _is_clean_wal_without_sidecars(path):
+                try:
+                    probe = connect_sqlite(path, read_only=True)
+                except sqlite3.OperationalError as exc:
+                    if "unable to open database file" not in str(exc).casefold():
+                        raise
+                    raw_conn = source.enter_context(_read_rollback_snapshot(path, guard_source=False))
+                    assert isinstance(raw_conn, sqlite3.Connection)
+                    yield raw_conn
+                    return
+                probe.close()
+                yield source.enter_context(_read_clean_wal_snapshot(path))
+                return
             try:
                 connection = source.enter_context(closing(connect_sqlite(path, read_only=True)))
                 # SQLite can defer an open failure until the first page read.
@@ -254,18 +354,34 @@ def guard_state_database(path: Path) -> Generator[tuple[sqlite3.Connection, Call
     try:
         with ExitStack() as source:
             try:
-                connection = source.enter_context(closing(connect_sqlite(path, read_only=True)))
+                if path.is_symlink():
+                    raise ValueError(f"State database must not be a symlink: {path}")
+                before_stat = path.stat(follow_symlinks=False)
+                before_identity = (before_stat.st_dev, before_stat.st_ino)
+                connection = source.enter_context(closing(connect_sqlite(path)))
+                source.callback(_rollback_quietly, connection)
+                connection.execute("BEGIN IMMEDIATE")
                 connection.execute("PRAGMA schema_version").fetchone()
-                yield connection, lambda: None
-                return
             except sqlite3.OperationalError as exc:
-                if "unable to open database file" not in str(exc).casefold():
+                message = str(exc).casefold()
+                if "unable to open database file" not in message and "readonly" not in message:
                     raise
                 source.close()
                 guarded = source.enter_context(_read_rollback_snapshot(path, guard_source=True))
                 assert isinstance(guarded, tuple)
                 yield guarded
-    except (sqlite3.Error, ValueError) as exc:
+                return
+
+            def verify_direct_guard() -> None:
+                if path.is_symlink():
+                    raise ValueError(f"State database changed while guarded: {path}")
+                current_stat = path.stat(follow_symlinks=False)
+                if (current_stat.st_dev, current_stat.st_ino) != before_identity:
+                    raise ValueError(f"State database changed while guarded: {path}")
+
+            yield connection, verify_direct_guard
+            verify_direct_guard()
+    except (OSError, sqlite3.Error, ValueError) as exc:
         raise ValueError(f"Cannot read state database {path}: {exc}") from exc
 
 

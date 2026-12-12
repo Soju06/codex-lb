@@ -35,6 +35,15 @@ def snapshot(home: Path) -> dict[str, bytes]:
     return {str(path.relative_to(home)): path.read_bytes() for path in home.rglob("*") if path.is_file()}
 
 
+def _symlink_or_skip(link: Path, target: Path, *, target_is_directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows symlink privilege unavailable")
+        raise
+
+
 def _require_linux_write_lease(tmp_path: Path, *, lease_type: int | None = None) -> None:
     if sys.platform != "linux":
         pytest.skip("Linux write lease required")
@@ -274,7 +283,7 @@ def test_symlink_backup_directory_is_rejected(tmp_path: Path) -> None:
     home.mkdir()
     outside.mkdir()
     make_home(home)
-    (home / "backups").symlink_to(outside, target_is_directory=True)
+    _symlink_or_skip(home / "backups", outside, target_is_directory=True)
     before = snapshot(home)
     with pytest.raises(SystemExit, match="backup"):
         cli.main(repair_args(home, "--provider", "codex-lb", "--session-id", "split", "--yes"))
@@ -433,8 +442,11 @@ def test_directory_traversal_error_fails_closed_before_mutation(
 def test_sqlite_direct_write_rejection_preserves_open_database(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import fcntl
+
     from app import codex_session_sqlite
 
+    _require_linux_write_lease(tmp_path)
     make_home(tmp_path)
     real_connect = codex_session_sqlite.connect_sqlite
     state_path = (tmp_path / "state_5.sqlite").resolve()
@@ -448,12 +460,24 @@ def test_sqlite_direct_write_rejection_preserves_open_database(
     with contextlib.closing(sqlite3.connect(state_path)) as conn, conn:
         conn.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'split'")
         before_rows = dict(conn.execute("SELECT id, model_provider FROM threads"))
+    fd_closed = os.open(state_path, os.O_RDWR)
+    try:
+        fcntl.fcntl(fd_closed, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+        fcntl.fcntl(fd_closed, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+    finally:
+        os.close(fd_closed)
     jsonl_path = tmp_path / "sessions/split.jsonl"
     before_jsonl = jsonl_path.read_bytes()
     # Even an idle connection could start writing later. A replacement would
     # leave that connection attached to the old inode.
     with contextlib.closing(sqlite3.connect(state_path)) as idle:
         idle.execute("SELECT count(*) FROM threads").fetchone()
+        fd_open = os.open(state_path, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.fcntl(fd_open, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+        finally:
+            os.close(fd_open)
         with pytest.raises(SystemExit, match="exclusive access"):
             cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
     assert jsonl_path.read_bytes() == before_jsonl
@@ -767,8 +791,9 @@ def test_preview_uses_only_clean_locked_rollback_snapshot(
             assert snapshot(home) == before
 
 
+@pytest.mark.parametrize("rollback_fails", [False, True])
 def test_mounted_replacement_rolls_back_if_destination_path_was_swapped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rollback_fails: bool
 ) -> None:
     from app import codex_session_sqlite
 
@@ -787,7 +812,7 @@ def test_mounted_replacement_rolls_back_if_destination_path_was_swapped(
 
     connect = codex_session_sqlite.connect_sqlite
     exchange = codex_session_sqlite._exchange_files
-    swapped_in = False
+    calls = 0
 
     def reject_write(path: Path, *, read_only: bool = False):
         if path == database and not read_only:
@@ -795,18 +820,29 @@ def test_mounted_replacement_rolls_back_if_destination_path_was_swapped(
         return connect(path, read_only=read_only)
 
     def swap_newer_db_before_publish(replacement: Path, target: Path) -> None:
-        nonlocal swapped_in
-        if target == database and not swapped_in:
-            swapped_in = True
-            newer_db.replace(database)
+        nonlocal calls
+        if target == database:
+            calls += 1
+            if calls == 1:
+                newer_db.replace(database)
+            elif calls == 2 and rollback_fails:
+                raise OSError("rollback exchange failed")
         exchange(replacement, target)
 
     monkeypatch.setattr(codex_session_sqlite, "connect_sqlite", reject_write)
     monkeypatch.setattr(codex_session_sqlite, "_exchange_files", swap_newer_db_before_publish)
-    with pytest.raises(SystemExit, match="Database changed during replacement"):
+    pattern = "rollback failed" if rollback_fails else "Database changed during replacement"
+    with pytest.raises(SystemExit, match=pattern) as exc_info:
         cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
-    assert swapped_in
-    assert database.read_bytes() == newer_bytes
+    assert calls == 2
+    if rollback_fails:
+        displaced = list(tmp_path.glob(".codex-state-*/state_5.sqlite"))
+        assert len(displaced) == 1
+        assert displaced[0].read_bytes() == newer_bytes
+        assert str(displaced[0]) in str(exc_info.value)
+    else:
+        assert not list(tmp_path.glob(".codex-state-*"))
+        assert database.read_bytes() == newer_bytes
 
 
 def test_mounted_jsonl_only_repair_guards_source_before_jsonl_mutation(
@@ -882,3 +918,172 @@ def test_backup_database_times_out_promptly_on_competing_lock(tmp_path: Path) ->
     finally:
         locker.rollback()
         locker.close()
+
+
+def test_symlinked_sessions_root_deduplicates_jsonl_while_keeping_distinct_files(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    archive = home / "archived_sessions"
+    archive.mkdir()
+    record = {"type": "session_meta", "payload": {"id": "dup", "model_provider": "openai"}}
+    first = archive / "one.jsonl"
+    second = archive / "two.jsonl"
+    first.write_bytes(json.dumps(record).encode() + b"\nbody1\n")
+    second.write_bytes(json.dumps(record).encode() + b"\nbody2\n")
+    _symlink_or_skip(home / "sessions", archive, target_is_directory=True)
+    with contextlib.closing(sqlite3.connect(home / "state_5.sqlite")) as conn, conn:
+        conn.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT)")
+        conn.execute("INSERT INTO threads VALUES ('dup', 'openai')")
+
+    cli.main(repair_args(home, "--provider", "codex-lb", "--session-id", "dup", "--yes"))
+    assert json.loads(first.read_bytes().splitlines()[0])["payload"]["model_provider"] == "codex-lb"
+    assert json.loads(second.read_bytes().splitlines()[0])["payload"]["model_provider"] == "codex-lb"
+    with sqlite3.connect(home / "state_5.sqlite") as conn:
+        assert conn.execute("SELECT model_provider FROM threads WHERE id='dup'").fetchone() == ("codex-lb",)
+
+
+def test_staged_update_rechecks_already_matching_selected_rows_before_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.codex_session_repair as repair
+
+    make_home(tmp_path)
+    state_path = tmp_path / "state_5.sqlite"
+    with contextlib.closing(sqlite3.connect(state_path)) as conn, conn:
+        conn.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'split'")
+        conn.execute("UPDATE threads SET model_provider = 'codex-lb' WHERE id = 'unrelated'")
+        conn.commit()
+    before_split_jsonl = (tmp_path / "sessions/split.jsonl").read_bytes()
+    before_unrelated_jsonl = (tmp_path / "sessions/unrelated.jsonl").read_bytes()
+
+    real_stage = repair._stage_state_updates
+    mutated = False
+
+    def race_before_stage(transactions: Any, path: Path, rows: Any, provider: str, progress: Any) -> None:
+        nonlocal mutated
+        if not mutated:
+            mutated = True
+            with contextlib.closing(sqlite3.connect(state_path)) as raced, raced:
+                raced.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'unrelated'")
+        real_stage(transactions, path, rows, provider, progress)
+
+    monkeypatch.setattr(repair, "_stage_state_updates", race_before_stage)
+    with pytest.raises(SystemExit, match="Session changed before SQLite update: unrelated"):
+        cli.main(
+            repair_args(
+                tmp_path, "--provider", "codex-lb", "--session-id", "split", "--session-id", "unrelated", "--yes"
+            )
+        )
+    assert mutated
+    assert (tmp_path / "sessions/split.jsonl").read_bytes() == before_split_jsonl
+    assert (tmp_path / "sessions/unrelated.jsonl").read_bytes() == before_unrelated_jsonl
+    with sqlite3.connect(state_path) as conn:
+        assert conn.execute("SELECT id, model_provider FROM threads ORDER BY id").fetchall() == [
+            ("split", "openai"),
+            ("unrelated", "openai"),
+        ]
+
+
+def test_interrupt_propagates_when_stderr_broken_pipe(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.codex_session_repair as repair
+
+    make_home(tmp_path)
+    broken = False
+
+    class BrokenStream:
+        def write(self, text: str) -> int:
+            if broken:
+                raise BrokenPipeError("broken stderr")
+            return len(text)
+
+        def flush(self) -> None:
+            if broken:
+                raise BrokenPipeError("broken stderr")
+
+    def interrupted(*args: object, **kwargs: object) -> None:
+        nonlocal broken
+        broken = True
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(repair, "_verify", interrupted)
+    monkeypatch.setattr(sys, "stderr", BrokenStream())
+    monkeypatch.setattr(sys, "__stderr__", None)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
+    backups = list((tmp_path / "backups/session-metadata-repair").glob("repair-*"))
+    assert len(backups) == 1
+    assert f"retained backup at {backups[0]}" in capsys.readouterr().out
+
+
+def test_sqlite_trigger_modifying_unrelated_session_is_rejected(tmp_path: Path) -> None:
+    make_home(tmp_path)
+    state_path = tmp_path / "state_5.sqlite"
+    with contextlib.closing(sqlite3.connect(state_path)) as conn, conn:
+        conn.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'split'")
+        conn.execute(
+            "CREATE TRIGGER side_effect AFTER UPDATE OF model_provider ON threads "
+            "BEGIN UPDATE threads SET title = 'Mutated' WHERE id = 'unrelated'; END"
+        )
+    before_jsonl = (tmp_path / "sessions/split.jsonl").read_bytes()
+    with pytest.raises(SystemExit, match="Unexpected SQLite side effects"):
+        cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
+    assert (tmp_path / "sessions/split.jsonl").read_bytes() == before_jsonl
+    with sqlite3.connect(state_path) as conn:
+        assert conn.execute("SELECT * FROM threads ORDER BY id").fetchall() == [
+            ("split", "openai", "Keep"),
+            ("unrelated", "openai", "Keep"),
+        ]
+
+
+def test_connect_sqlite_reads_wal_commit_before_first_page_read(tmp_path: Path) -> None:
+    from app import codex_session_sqlite
+
+    db_path = tmp_path / "state_5.sqlite"
+    with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT)")
+        conn.execute("INSERT INTO threads VALUES ('s1', 'openai')")
+    assert not (tmp_path / "state_5.sqlite-wal").exists()
+
+    with contextlib.closing(codex_session_sqlite.connect_sqlite(db_path, read_only=True)) as reader:
+        with contextlib.closing(sqlite3.connect(db_path)) as writer, writer:
+            writer.execute("UPDATE threads SET model_provider = 'codex-lb' WHERE id = 's1'")
+        assert reader.execute("SELECT model_provider FROM threads WHERE id = 's1'").fetchone() == ("codex-lb",)
+
+
+def test_wal_jsonl_only_repair_holds_sqlite_write_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.codex_session_repair as repair
+
+    make_home(tmp_path)
+    state_path = tmp_path / "state_5.sqlite"
+    with contextlib.closing(sqlite3.connect(state_path)) as conn, conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    before_jsonl = (tmp_path / "sessions/split.jsonl").read_bytes()
+
+    with contextlib.closing(sqlite3.connect(state_path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            with pytest.raises(SystemExit, match="database is locked"):
+                cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
+        finally:
+            writer.rollback()
+    assert (tmp_path / "sessions/split.jsonl").read_bytes() == before_jsonl
+
+    real_rewrite = repair._rewrite
+    checked_lock = False
+
+    def assert_locked_during_rewrite(item: Any, header: bytes, progress: Any) -> None:
+        nonlocal checked_lock
+        checked_lock = True
+        with contextlib.closing(sqlite3.connect(state_path, timeout=0)) as contender:
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                contender.execute("UPDATE threads SET model_provider = 'openai' WHERE id = 'split'")
+        real_rewrite(item, header, progress)
+
+    monkeypatch.setattr(repair, "_rewrite", assert_locked_during_rewrite)
+    cli.main(repair_args(tmp_path, "--provider", "codex-lb", "--session-id", "split", "--yes"))
+    assert checked_lock
+    rewritten_header = json.loads((tmp_path / "sessions/split.jsonl").read_bytes().splitlines()[0])
+    assert rewritten_header["payload"]["model_provider"] == "codex-lb"

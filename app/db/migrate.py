@@ -92,6 +92,7 @@ _MANUAL_DRIFT_INDEX_REQUIREMENTS: dict[str, frozenset[str]] = {
             "idx_logs_model_effort_time",
             "idx_logs_status_error_time",
             "idx_logs_source_requested_at",
+            "idx_logs_model_source_deleted",
             "idx_logs_dash_usage_covering",
             "idx_logs_missing_cost",
             "idx_logs_live_api_key",

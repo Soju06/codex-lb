@@ -249,6 +249,7 @@ describe("DashboardPage", () => {
         timeframe: "all",
         accountIds: [],
         apiKeyIds: [],
+        upstreams: [],
         modelOptions: [],
         statuses: [],
         limit: 25,
@@ -260,6 +261,7 @@ describe("DashboardPage", () => {
         offset: 0,
         accountIds: [],
         apiKeyIds: [],
+        upstreams: [],
         statuses: [],
         modelOptions: [],
         since: undefined,
@@ -268,6 +270,7 @@ describe("DashboardPage", () => {
         since: undefined,
         accountIds: [],
         apiKeyIds: [],
+        upstreams: [],
         modelOptions: [],
       },
       logsQuery: {
@@ -760,6 +763,7 @@ describe("DashboardPage", () => {
         timeframe: "all",
         accountIds: [],
         apiKeyIds: [],
+        upstreams: [],
         modelOptions: [],
         statuses: ["ok"],
         conversationId: "conv_page_badge",
@@ -816,6 +820,7 @@ describe("DashboardPage", () => {
         timeframe: "24h",
         accountIds: ["acc_primary"],
         apiKeyIds: ["key_1"],
+        upstreams: ["src_vllm", "src_markup", "src_placeholder", "src_not_in_options"],
         modelOptions: ["gpt-5.1:::high"],
         statuses: ["ok"],
         conversationId: "conv_page_summary",
@@ -844,6 +849,12 @@ describe("DashboardPage", () => {
           apiKeys: [{ id: "key_1", name: "Primary Key" }],
           modelOptions: [{ model: "gpt-5.1", reasoningEffort: "high" }],
           statuses: ["ok"],
+          upstreams: [
+            { id: "src_vllm", type: "model_source", displayName: "Local vLLM", modelSourceKind: "openai_compatible", isDeleted: false },
+            // Source names that Trans would otherwise parse as markup or interpolate.
+            { id: "src_markup", type: "model_source", displayName: '<0 style="color:red">x</0> & "q"', modelSourceKind: "openai_compatible", isDeleted: false },
+            { id: "src_placeholder", type: "model_source", displayName: "{{cost}}", modelSourceKind: "openai_compatible", isDeleted: false },
+          ],
         },
         error: null,
       },
@@ -903,12 +914,81 @@ describe("DashboardPage", () => {
     expect(summaryEl.textContent).toMatch(/primary@example\.com/);
     // Uses user-facing API key name, not raw ID
     expect(summaryEl.textContent).toMatch(/Primary Key/);
+    // Lists the upstream selection by label, falling back to the id when options lack it;
+    // markup-like and placeholder-like source names render as literal text, not parsed or interpolated by Trans
+    expect(summaryEl.textContent).toContain('Local vLLM, <0 style="color:red">x</0> & "q", {{cost}}, src_not_in_options');
+    expect(summaryEl.textContent).not.toMatch(/src_vllm/);
     // Uses search value, not raw API key ID
     expect(summaryEl.textContent).toMatch(/"quota"/);
     // No raw IDs or internal encodings leak
     expect(summaryEl.textContent).not.toMatch(/acc_primary/);
     expect(summaryEl.textContent).not.toMatch(/key_1/);
     expect(summaryEl.textContent).not.toMatch(/:::/);
+  });
+
+  it("renders placeholder-like live source names like {{cost}} literally in the conversation summary", () => {
+    mockReadyDashboard();
+
+    useRequestLogsMock.mockReturnValue({
+      filters: {
+        search: "",
+        timeframe: "all",
+        accountIds: [],
+        apiKeyIds: [],
+        upstreams: ["src_cost_literal"],
+        modelOptions: [],
+        statuses: [],
+        conversationId: "conv_cost_literal",
+        limit: 25,
+        offset: 0,
+      },
+      listFilters: { search: undefined, limit: 25, offset: 0, accountIds: [], apiKeyIds: [], statuses: [], modelOptions: [], since: undefined, conversationId: "conv_cost_literal" },
+      facetFilters: { since: undefined, accountIds: [], apiKeyIds: [], modelOptions: [] },
+      logsQuery: {
+        data: {
+          requests: [],
+          total: 0,
+          hasMore: false,
+          conversation: { requestCount: 5, aggregatedCostUsd: 3.14 },
+        },
+        isFetching: false,
+        error: null,
+        isLoading: false,
+        isPending: false,
+        isSuccess: true,
+        refetch: vi.fn(),
+      },
+      optionsQuery: {
+        data: {
+          accountIds: [],
+          apiKeys: [],
+          modelOptions: [],
+          statuses: [],
+          upstreams: [
+            { id: "src_cost_literal", type: "model_source", displayName: "{{cost}}", modelSourceKind: "openai_compatible", isDeleted: false },
+          ],
+        },
+        error: null,
+      },
+      updateFilters: vi.fn(),
+    } as unknown as ReturnType<typeof useRequestLogs>);
+
+    buildDashboardViewMock.mockReturnValue({
+      stats: [],
+      weeklyCreditPace: null,
+      primaryUsageItems: [],
+      secondaryUsageItems: [],
+      primaryTotal: 0,
+      secondaryTotal: 0,
+      safeLinePrimary: null,
+      safeLineSecondary: null,
+      requestLogs: [],
+    } as ReturnType<typeof buildDashboardView>);
+
+    renderWithProviders(<DashboardPage />);
+
+    const summaryEl = screen.getByText((_, el) => el?.tagName === "P" && (el?.textContent?.includes("The conversation conv_cost_literal") ?? false));
+    expect(summaryEl.textContent).toContain("cost = $3.14 — filters: {{cost}}");
   });
 
   it("never exposes raw IDs when option lists are empty or missing", () => {
@@ -921,6 +1001,7 @@ describe("DashboardPage", () => {
         timeframe: "7d",
         accountIds: ["acc_missing"],
         apiKeyIds: ["key_missing"],
+        upstreams: [],
         modelOptions: ["gpt-5.1:::high"],
         statuses: ["error"],
         conversationId: "conv_safety",
@@ -991,6 +1072,7 @@ describe("DashboardPage", () => {
         timeframe: "all",
         accountIds: [],
         apiKeyIds: [],
+        upstreams: [],
         modelOptions: [],
         statuses: [],
         conversationId: "conv_no_suffix",
@@ -1051,6 +1133,7 @@ describe("DashboardPage", () => {
         timeframe: "7d",
         accountIds: ["acc_primary"],
         apiKeyIds: [],
+        upstreams: [],
         modelOptions: [],
         statuses: ["ok"],
         conversationId: "conv_dismiss_preserve",
@@ -1111,6 +1194,7 @@ describe("DashboardPage", () => {
         timeframe: "7d",
         accountIds: ["acc_primary"],
         apiKeyIds: ["key_1"],
+        upstreams: [],
         modelOptions: ["gpt-5.1:::high"],
         statuses: ["ok"],
         conversationId: "conv_reset_all",
@@ -1162,6 +1246,7 @@ describe("DashboardPage", () => {
       timeframe: "all",
       accountIds: [],
       apiKeyIds: [],
+      upstreams: [],
       modelOptions: [],
       statuses: [],
       conversationId: null,

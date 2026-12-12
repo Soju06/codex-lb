@@ -848,7 +848,7 @@
   "dashboard.filters.conversationDismiss": "대화 필터 제거",
   "dashboard.filters.conversationFilterAria": "대화 {{id}}로 필터",
   "dashboard.conversation.summary": "대화 <0>{{id}}</0>에서 <1>{{count}}</1>건의 요청 발생, cost = <2>{{cost}}</2>",
-  "dashboard.conversation.summaryWithFilters": "대화 <0>{{id}}</0>에서 <1>{{count}}</1>건의 요청 발생, cost = <2>{{cost}}</2> — 필터: {{filters}}",
+  "dashboard.conversation.summaryWithFilters": "대화 <0>{{id}}</0>에서 <1>{{count}}</1>건의 요청 발생, cost = <2>{{cost}}</2> — 필터: <3/>",
   "dashboard.usage.fiveHourCredits": "5h credits",
   "dashboard.usage.weeklyCredits": "weekly credits",
   "dashboard.weeklyPace.actual": "실제",

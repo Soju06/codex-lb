@@ -848,7 +848,7 @@
   "dashboard.filters.conversationDismiss": "Remove conversation filter",
   "dashboard.filters.conversationFilterAria": "Filter by conversation {{id}}",
   "dashboard.conversation.summary": "The conversation <0>{{id}}</0> runs <1>{{count}}</1> request(s), cost = <2>{{cost}}</2>",
-  "dashboard.conversation.summaryWithFilters": "The conversation <0>{{id}}</0> runs <1>{{count}}</1> request(s), cost = <2>{{cost}}</2> — filters: {{filters}}",
+  "dashboard.conversation.summaryWithFilters": "The conversation <0>{{id}}</0> runs <1>{{count}}</1> request(s), cost = <2>{{cost}}</2> — filters: <3/>",
   "dashboard.usage.fiveHourCredits": "5-Hour Credits",
   "dashboard.usage.weeklyCredits": "Weekly Credits",
   "dashboard.weeklyPace.actual": "Actual",

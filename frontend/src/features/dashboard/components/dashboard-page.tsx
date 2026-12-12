@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useReducer, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
@@ -395,15 +395,14 @@ export function DashboardPage() {
       return (
         <Trans
           i18nKey="dashboard.conversation.summaryWithFilters"
-          values={{ id: filters.conversationId, count, cost, filters: suffixParts.join(", ") }}
-          // Filter labels include operator-named sources; escape them so Trans
-          // cannot parse a name as component markup, then show them as text.
-          tOptions={{ interpolation: { escapeValue: true } }}
-          shouldUnescape
+          values={{ id: filters.conversationId, count, cost }}
           components={[
             <code key="id" className={codeClass} />,
             <code key="count" className={codeClass} />,
             <code key="cost" className={codeClass} />,
+            // Pass filter text as React text children in a component slot so
+            // operator-named sources like "{{cost}}" or "<0>...</0>" stay literal.
+            <Fragment key="filters">{suffixParts.join(", ")}</Fragment>,
           ]}
         />
       );

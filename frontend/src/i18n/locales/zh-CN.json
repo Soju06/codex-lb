@@ -848,7 +848,7 @@
   "dashboard.filters.conversationDismiss": "移除对话过滤器",
   "dashboard.filters.conversationFilterAria": "按对话 {{id}} 过滤",
   "dashboard.conversation.summary": "对话 <0>{{id}}</0> 运行了 <1>{{count}}</1> 次请求，cost = <2>{{cost}}</2>",
-  "dashboard.conversation.summaryWithFilters": "对话 <0>{{id}}</0> 运行了 <1>{{count}}</1> 次请求，cost = <2>{{cost}}</2> — 过滤器: {{filters}}",
+  "dashboard.conversation.summaryWithFilters": "对话 <0>{{id}}</0> 运行了 <1>{{count}}</1> 次请求，cost = <2>{{cost}}</2> — 过滤器: <3/>",
   "dashboard.usage.fiveHourCredits": "5 小时积分",
   "dashboard.usage.weeklyCredits": "每周积分",
   "dashboard.weeklyPace.actual": "实际",

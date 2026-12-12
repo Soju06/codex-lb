@@ -995,7 +995,7 @@ async def test_request_logs_options_unfiltered_upstream_matches_distinct_path(as
 @pytest.mark.asyncio
 async def test_request_logs_options_subscription_pool_probe_uses_source_index_sqlite(async_client, db_setup):
     """With planner statistics and no NULL-source rows, the subscription-pool
-    probe must still walk idx_logs_model_source_time instead of every live row."""
+    probe must still walk idx_logs_model_source_deleted instead of every live row."""
     from sqlalchemy import event, insert
 
     from app.db.models import RequestLog
@@ -1022,28 +1022,139 @@ async def test_request_logs_options_subscription_pool_probe_uses_source_index_sq
         await session.commit()
     async with engine.begin() as conn:
         await conn.execute(text("ANALYZE"))
-
-    captured: list[tuple[str, tuple[object, ...]]] = []
-
-    def _capture(conn, cursor, statement, parameters, context, executemany):
-        if "model_source_id IS NULL" in statement:
-            captured.append((statement, parameters))
-
-    event.listen(engine.sync_engine, "before_cursor_execute", _capture)
     try:
-        response = await async_client.get("/api/request-logs/options")
-    finally:
-        event.remove(engine.sync_engine, "before_cursor_execute", _capture)
+        captured: list[tuple[str, tuple[object, ...]]] = []
 
-    assert response.status_code == 200
-    assert [option["id"] for option in response.json()["upstreams"]] == ["src_plan_0", "src_plan_1", "src_plan_2"]
-    assert len(captured) == 1
-    statement, parameters = captured[0]
-    async with engine.connect() as conn:
-        plan_rows = (await conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters)).fetchall()
-    details = " | ".join(str(row[-1]) for row in plan_rows)
-    assert "idx_logs_model_source_time" in details, details
-    assert "idx_logs_deleted_at_requested_at_id" not in details, details
+        def _capture(conn, cursor, statement, parameters, context, executemany):
+            if "model_source_id IS NULL" in statement:
+                captured.append((statement, parameters))
+
+        event.listen(engine.sync_engine, "before_cursor_execute", _capture)
+        try:
+            response = await async_client.get("/api/request-logs/options")
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _capture)
+
+        assert response.status_code == 200
+        assert [option["id"] for option in response.json()["upstreams"]] == ["src_plan_0", "src_plan_1", "src_plan_2"]
+        assert len(captured) == 1
+        statement, parameters = captured[0]
+        async with engine.connect() as conn:
+            plan_rows = (await conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters)).fetchall()
+        details = " | ".join(str(row[-1]) for row in plan_rows)
+        assert "idx_logs_model_source_deleted" in details, details
+        assert "idx_logs_deleted_at_requested_at_id" not in details, details
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TABLE IF EXISTS sqlite_stat1"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("live_pool_row", "expected_upstreams"),
+    [
+        (False, ["src_deleted_cohort"]),
+        (True, ["subscription_pool", "src_deleted_cohort"]),
+    ],
+    ids=["no-live-pool-row", "live-pool-row-behind-deleted-cohort"],
+)
+async def test_request_logs_options_subscription_pool_probe_bounded_under_deleted_cohort_sqlite(
+    async_client, db_setup, live_pool_row, expected_upstreams
+):
+    """Probe work stays O(1) as soft-deleted NULL-source history grows."""
+    from sqlalchemy import event, insert
+
+    from app.db.models import RequestLog
+
+    if engine.sync_engine.dialect.name != "sqlite":
+        pytest.skip("SQLite-only query work-bound test")
+
+    now = utcnow()
+    deleted_count = 20_000
+    async with SessionLocal() as session:
+        await session.execute(
+            insert(RequestLog),
+            [
+                {
+                    "request_id": f"req_cohort_src_{index}",
+                    "model": "gpt-5.1",
+                    "status": "success",
+                    "requested_at": now - timedelta(seconds=index),
+                    "model_source_id": "src_deleted_cohort",
+                    "model_source_kind": "openai_compatible",
+                }
+                for index in range(100)
+            ],
+        )
+        await session.execute(
+            insert(RequestLog),
+            [
+                {
+                    "request_id": f"req_cohort_del_{index}",
+                    "model": "gpt-5.1",
+                    "status": "success",
+                    "requested_at": now - timedelta(hours=2, seconds=index),
+                    "deleted_at": now,
+                    "model_source_id": None,
+                }
+                for index in range(deleted_count)
+            ],
+        )
+        if live_pool_row:
+            await _add_upstream_log(
+                RequestLogsRepository(session),
+                "req_cohort_live_pool",
+                source_id=None,
+                requested_at=now - timedelta(minutes=5),
+            )
+        await session.commit()
+    async with engine.begin() as conn:
+        await conn.execute(text("ANALYZE"))
+    try:
+        captured: list[tuple[str, tuple[object, ...]]] = []
+
+        def _capture(conn, cursor, statement, parameters, context, executemany):
+            if "model_source_id IS NULL" in statement:
+                captured.append((statement, parameters))
+
+        event.listen(engine.sync_engine, "before_cursor_execute", _capture)
+        try:
+            response = await async_client.get("/api/request-logs/options")
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _capture)
+
+        assert response.status_code == 200
+        assert [option["id"] for option in response.json()["upstreams"]] == expected_upstreams
+        assert len(captured) == 1
+        statement, parameters = captured[0]
+
+        steps = 0
+
+        def _count_step() -> int:
+            nonlocal steps
+            steps += 1
+            return 0
+
+        async with engine.connect() as conn:
+            raw_conn = await conn.get_raw_connection()
+            driver_conn = raw_conn.driver_connection
+            assert driver_conn is not None
+            await driver_conn.set_progress_handler(_count_step, 1)
+            try:
+                rows = (await conn.exec_driver_sql(statement, parameters)).fetchall()
+            finally:
+                await driver_conn.set_progress_handler(None, 0)
+            plan_rows = (await conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters)).fetchall()
+
+        assert (len(rows) == 1) is live_pool_row
+        details = " | ".join(str(row[-1]) for row in plan_rows)
+        assert "idx_logs_model_source_deleted" in details, details
+        assert 0 < steps < 1000, (
+            f"Probe executed {steps:,} SQLite VM steps for {deleted_count:,} deleted rows ({details})"
+        )
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TABLE IF EXISTS sqlite_stat1"))
 
 
 @pytest.mark.asyncio

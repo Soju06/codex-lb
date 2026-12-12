@@ -1761,13 +1761,18 @@ class RequestLogsRepository:
         Once ANALYZE has run, SQLite can plan the combined predicate as a scan
         of the table or of the deleted_at index, reading every live row when no
         NULL-source row exists.
-        As in `_distinct_skip_scan`, walk `idx_logs_model_source_time` first and
-        check each candidate's visibility with a primary-key probe."""
+        Walk `idx_logs_model_source_deleted` (`model_source_id IS NULL` and
+        `deleted_at IS NULL`) first so soft-deleted history is excluded before
+        checking each candidate's remaining visibility filters via primary key."""
         if self._session.get_bind().dialect.name != "sqlite":
             return select(RequestLog.id).where(*conditions, RequestLog.model_source_id.is_(None)).limit(1)
         candidate = aliased(RequestLog)
         visible = select(RequestLog.id).where(*conditions, RequestLog.id == candidate.id).correlate(candidate).exists()
-        return select(candidate.id).where(candidate.model_source_id.is_(None), visible).limit(1)
+        return (
+            select(candidate.id)
+            .where(candidate.model_source_id.is_(None), candidate.deleted_at.is_(None), visible)
+            .limit(1)
+        )
 
     async def get_model_source_labels(self, source_ids: list[str]) -> dict[str, ModelSourceLabel]:
         """Current name and kind only; base URLs and credentials are never read."""

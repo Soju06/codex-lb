@@ -59254,6 +59254,257 @@ async def test_process_upstream_websocket_text_defers_accepted_replay_health_unt
     assert request_state.api_key_reservation is None
 
 
+@pytest.mark.asyncio
+async def test_process_upstream_websocket_text_defers_precreated_replay_health_until_api_key_settlement(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """P1 (settlement-before-health): a keyed pre-created request keeps its
+    reservation open across a transparent capacity replay. The replay branch
+    must not write the failing account's health while that reservation is
+    unsettled; it queues the penalty for settlement instead of calling
+    ``_handle_stream_error`` immediately."""
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    calls: list[str] = []
+
+    async def handle_stream_error(
+        account: Account, _error: object, code: str, http_status: int | None = None, **_kwargs
+    ) -> None:
+        del http_status
+        calls.append(f"health:{account.id}:{code}")
+
+    monkeypatch.setattr(service, "_handle_stream_error", handle_stream_error)
+    monkeypatch.setattr(service, "_write_request_log", AsyncMock())
+    monkeypatch.setattr(service._load_balancer, "record_success", AsyncMock())
+    api_key = _make_api_key_data("key_ws_precreated_replay_settlement")
+    reservation = proxy_service.ApiKeyUsageReservationData(
+        reservation_id="resv_ws_precreated_replay_settlement",
+        key_id=api_key.id,
+        model="gpt-5.6-sol",
+    )
+    failing_account = _make_account("acc_ws_precreated_keyed_failing")
+    request_state = _accepted_lifecycle_request_state(
+        request_id="ws_req_precreated_keyed_replay",
+        api_key_reservation=reservation,
+        awaiting_response_created=True,
+        response_id=None,
+        response_event_count=0,
+        response_create_gate_acquired=True,
+    )
+    request_state.api_key = api_key
+    pending_requests = deque([request_state])
+    upstream_control = proxy_service._WebSocketUpstreamControl()
+
+    await service._process_upstream_websocket_text(
+        json.dumps(_accepted_capacity_error_payload(), separators=(",", ":")),
+        account=failing_account,
+        account_id_value=failing_account.id,
+        pending_requests=pending_requests,
+        pending_lock=anyio.Lock(),
+        api_key=api_key,
+        upstream_control=upstream_control,
+        response_create_gate=asyncio.Semaphore(0),
+    )
+
+    assert upstream_control.replay_request_state is request_state
+    assert calls == []
+    assert [(penalty.account.id, penalty.code) for penalty in request_state.deferred_keyed_stream_health] == [
+        (failing_account.id, "server_is_overloaded")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "affinity_policy",
+    [
+        pytest.param(
+            proxy_service._AffinityPolicy(
+                key="pck-precreated-soft",
+                kind=StickySessionKind.PROMPT_CACHE,
+                max_age_seconds=300,
+            ),
+            id="prompt_cache_soft_affinity",
+        ),
+        pytest.param(
+            proxy_service._AffinityPolicy(
+                key="sticky-thread-soft",
+                kind=StickySessionKind.STICKY_THREAD,
+                reallocate_sticky=True,
+            ),
+            id="sticky_thread_soft_affinity",
+        ),
+    ],
+)
+async def test_process_upstream_websocket_text_precreated_keyed_soft_affinity_excludes_before_settlement(
+    monkeypatch: pytest.MonkeyPatch,
+    affinity_policy: proxy_service._AffinityPolicy,
+):
+    """Anchorless keyed pre-created soft-affinity replays must exclude the
+    failed account and mark sticky reallocation before reconnect, while keeping
+    the health write deferred until reservation settlement."""
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    calls: list[str] = []
+
+    async def settle_usage(*_args: object, **_kwargs: object) -> bool:
+        calls.append("settle")
+        return True
+
+    async def handle_stream_error(
+        account: Account, _error: object, code: str, http_status: int | None = None, **_kwargs
+    ) -> None:
+        del http_status
+        calls.append(f"health:{account.id}:{code}")
+
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", settle_usage)
+    monkeypatch.setattr(service, "_handle_stream_error", handle_stream_error)
+    monkeypatch.setattr(service, "_write_request_log", AsyncMock())
+    monkeypatch.setattr(service._load_balancer, "record_success", AsyncMock())
+    api_key = _make_api_key_data("key_ws_precreated_soft_affinity")
+    reservation = proxy_service.ApiKeyUsageReservationData(
+        reservation_id="resv_ws_precreated_soft_affinity",
+        key_id=api_key.id,
+        model="gpt-5.6-sol",
+    )
+    failing_account = _make_account("acc_ws_precreated_soft_a")
+    replacement_account = _make_account("acc_ws_precreated_soft_b")
+    request_state = _accepted_lifecycle_request_state(
+        request_id="ws_req_precreated_soft_affinity",
+        api_key_reservation=reservation,
+        awaiting_response_created=True,
+        response_id=None,
+        response_event_count=0,
+        response_create_gate_acquired=True,
+        affinity_policy=affinity_policy,
+    )
+    request_state.api_key = api_key
+    pending_requests = deque([request_state])
+    upstream_control = proxy_service._WebSocketUpstreamControl()
+
+    async def process(account: Account, payload: dict[str, JsonValue]) -> str:
+        return await service._process_upstream_websocket_text(
+            json.dumps(payload, separators=(",", ":")),
+            account=account,
+            account_id_value=account.id,
+            pending_requests=pending_requests,
+            pending_lock=anyio.Lock(),
+            api_key=api_key,
+            upstream_control=upstream_control,
+            response_create_gate=asyncio.Semaphore(0),
+        )
+
+    await process(
+        failing_account,
+        _accepted_capacity_error_payload(code="usage_limit_reached", message="Quota exhausted"),
+    )
+
+    assert upstream_control.reconnect_requested is True
+    assert upstream_control.replay_request_state is request_state
+    assert request_state.excluded_account_ids == {failing_account.id}
+    assert request_state.affinity_policy.reallocate_sticky is True
+    assert calls == []
+    assert [(penalty.account.id, penalty.code) for penalty in request_state.deferred_keyed_stream_health] == [
+        (failing_account.id, "usage_limit_reached")
+    ]
+
+    pending_requests.append(request_state)
+    upstream_control = proxy_service._WebSocketUpstreamControl()
+    request_state.response_create_gate_acquired = True
+    await process(
+        replacement_account, {"type": "response.created", "response": {"id": "resp_b", "status": "in_progress"}}
+    )
+    await process(
+        replacement_account,
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_b",
+                "status": "completed",
+                "output": [
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK"}]}
+                ],
+                "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+            },
+        },
+    )
+
+    assert calls == ["settle", f"health:{failing_account.id}:usage_limit_reached"]
+    assert request_state.deferred_keyed_stream_health == []
+    assert request_state.api_key_reservation is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "control_kind",
+    ["turn_state", "file_pinned"],
+)
+async def test_process_upstream_websocket_text_precreated_keyed_owner_pinned_controls_keep_owner(
+    monkeypatch: pytest.MonkeyPatch,
+    control_kind: str,
+):
+    """Hard-owner (turn_state) and file-pinned pre-created keyed replays must
+    stay on their owner without exclusion or sticky reallocation."""
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    calls: list[str] = []
+
+    async def handle_stream_error(
+        account: Account, _error: object, code: str, http_status: int | None = None, **_kwargs
+    ) -> None:
+        del http_status
+        calls.append(f"health:{account.id}:{code}")
+
+    monkeypatch.setattr(service, "_handle_stream_error", handle_stream_error)
+    monkeypatch.setattr(service, "_write_request_log", AsyncMock())
+    api_key = _make_api_key_data(f"key_ws_precreated_control_{control_kind}")
+    reservation = proxy_service.ApiKeyUsageReservationData(
+        reservation_id=f"resv_ws_precreated_control_{control_kind}",
+        key_id=api_key.id,
+        model="gpt-5.6-sol",
+    )
+    owner = _make_account("acc_ws_precreated_owner")
+    affinity_policy = (
+        _TURN_STATE_SESSION_AFFINITY
+        if control_kind == "turn_state"
+        else proxy_service._AffinityPolicy(key="pck-file", kind=StickySessionKind.PROMPT_CACHE, max_age_seconds=300)
+    )
+    request_state = _accepted_lifecycle_request_state(
+        request_id=f"ws_req_precreated_control_{control_kind}",
+        api_key_reservation=reservation,
+        awaiting_response_created=True,
+        response_id=None,
+        response_event_count=0,
+        response_create_gate_acquired=True,
+        preferred_account_id=owner.id,
+        file_required_preferred_account=(control_kind == "file_pinned"),
+        affinity_policy=affinity_policy,
+    )
+    request_state.api_key = api_key
+    pending_requests = deque([request_state])
+    upstream_control = proxy_service._WebSocketUpstreamControl()
+
+    await service._process_upstream_websocket_text(
+        json.dumps(
+            _accepted_capacity_error_payload(code="usage_limit_reached", message="Quota exhausted"),
+            separators=(",", ":"),
+        ),
+        account=owner,
+        account_id_value=owner.id,
+        pending_requests=pending_requests,
+        pending_lock=anyio.Lock(),
+        api_key=api_key,
+        upstream_control=upstream_control,
+        response_create_gate=asyncio.Semaphore(0),
+    )
+
+    assert upstream_control.reconnect_requested is True
+    assert upstream_control.replay_request_state is request_state
+    assert request_state.excluded_account_ids == set()
+    assert request_state.affinity_policy.reallocate_sticky is False
+    assert request_state.preferred_account_id == owner.id
+    assert calls == []
+    assert [(penalty.account.id, penalty.code) for penalty in request_state.deferred_keyed_stream_health] == [
+        (owner.id, "usage_limit_reached")
+    ]
+
+
 @pytest.mark.parametrize(
     ("replay_downstream_response_id", "expected"),
     [

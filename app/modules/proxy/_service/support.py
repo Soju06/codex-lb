@@ -35,6 +35,7 @@ from app.core.resilience.overload import is_local_overload_error_code
 from app.core.types import JsonValue
 from app.core.upstream_proxy import ResolvedUpstreamRoute
 from app.core.utils.locks import fast_lock
+from app.core.utils.retry import parse_retry_after
 from app.core.utils.sse import sse_event_type_from_block
 from app.db.models import Account, StickySessionKind
 from app.modules.api_keys.service import (
@@ -979,21 +980,28 @@ class _DeferredKeyedStreamHealthPenalty:
 
     def error_at_settlement(self, now: float) -> UpstreamError | None:
         """Keep a quota deadline relative to the original rejection."""
-        if "resets_at" not in self.error and "resets_in_seconds" not in self.error:
-            return self.error
         failure = classify_upstream_failure(
             error_code=self.code, error=self.error, http_status=None, phase="first_event"
         )
         if failure["failure_class"] not in {"rate_limit", "quota"}:
             return self.error
-        deadline = upstream_reset_deadline(self.error, now=self.observed_at)
-        if deadline is not None and deadline <= now:
+        has_metadata = "resets_at" in self.error or "resets_in_seconds" in self.error
+        message_delay = parse_retry_after(self.error.get("message", ""))
+        metadata_deadline = upstream_reset_deadline(self.error, now=self.observed_at) if has_metadata else None
+        deadline = metadata_deadline
+        if deadline is None and failure["failure_class"] == "rate_limit" and message_delay is not None:
+            deadline = upstream_reset_deadline({"resets_in_seconds": message_delay}, now=self.observed_at)
+        if not has_metadata and (failure["failure_class"] != "rate_limit" or message_delay is None):
+            return self.error
+        if metadata_deadline is not None and metadata_deadline <= now:
             return None
         error = self.error.copy()
         error.pop("resets_in_seconds", None)
         error.pop("resets_at", None)
-        if deadline is not None:
+        if deadline is not None and deadline > now:
             error["resets_at"] = deadline
+        if message_delay is not None:
+            error["ignore_message_retry_after"] = True
         return error
 
 
@@ -1201,6 +1209,8 @@ class _WebSocketRequestState:
     # on, and dropping the anchor there would silently turn a continuation into
     # a context-free fresh turn.
     fresh_upstream_request_is_retry_safe: bool = False
+    # Verified prefix boundary before direct-WebSocket anchor injection.
+    fresh_upstream_request_stored_input_count: int | None = None
     # Memo for the account installation-id stamp applied to ``request_text`` /
     # ``fresh_upstream_request_text`` on the HTTP bridge submit path. The stamp
     # is re-applied at several submit and retry sites; these fields remember the

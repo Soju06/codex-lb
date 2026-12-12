@@ -25,6 +25,7 @@ from starlette.responses import JSONResponse
 
 import app.modules.proxy.api as proxy_api_module
 import app.modules.proxy.service as proxy_module
+from app.core.auth import generate_unique_account_id
 from app.core.config.settings import Settings
 from app.core.exceptions import ProxyModelNotAllowed, ProxyRateLimitError
 from app.core.multipart import MultipartPolicy
@@ -51,11 +52,11 @@ def _encode_jwt(payload: dict) -> str:
     return f"header.{body}.sig"
 
 
-def _make_auth_json(account_id: str, email: str) -> dict:
+def _make_auth_json(account_id: str, email: str, *, plan_type: str = "plus") -> dict:
     payload = {
         "email": email,
         "chatgpt_account_id": account_id,
-        "https://api.openai.com/auth": {"chatgpt_plan_type": "plus"},
+        "https://api.openai.com/auth": {"chatgpt_plan_type": plan_type},
     }
     return {
         "tokens": {
@@ -67,11 +68,12 @@ def _make_auth_json(account_id: str, email: str) -> dict:
     }
 
 
-async def _import_account(async_client, account_id: str, email: str) -> None:
-    auth_json = _make_auth_json(account_id, email)
+async def _import_account(async_client, account_id: str, email: str, *, plan_type: str = "plus") -> str:
+    auth_json = _make_auth_json(account_id, email, plan_type=plan_type)
     files = {"auth_json": ("auth.json", json.dumps(auth_json), "application/json")}
     response = await async_client.post("/api/accounts/import", files=files)
     assert response.status_code == 200
+    return generate_unique_account_id(account_id, email)
 
 
 async def _enable_api_key_auth(async_client) -> None:
@@ -2324,3 +2326,234 @@ async def test_transparent_images_propagate_upstream_rejection(async_client, mon
     assert len(calls) == 1
     assert cast(dict[str, Any], calls[0].tools[0])["model"] == "gpt-image-2"
     assert cast(dict[str, Any], calls[0].tools[0])["background"] == "transparent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/images/generations", "/v1/images/edits"])
+async def test_images_routes_select_host_compatible_with_api_key_account_scope(
+    async_client,
+    monkeypatch,
+    route,
+):
+    """Scoped keys must skip pro-only Sol and select 5.5 when scoped to a plus account."""
+    from app.core.openai.model_registry import UpstreamModel, get_model_registry
+
+    await _enable_api_key_auth(async_client)
+    await _import_account(async_client, "acc_img_scope_pro", "img-scope-pro@example.com", plan_type="pro")
+    plus_db_id = await _import_account(
+        async_client, "acc_img_scope_plus", "img-scope-plus@example.com", plan_type="plus"
+    )
+
+    scoped_key_resp = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": f"scoped-plus-{route}",
+            "assignedAccountIds": [plus_db_id],
+        },
+    )
+    assert scoped_key_resp.status_code == 200, scoped_key_resp.text
+    scoped_key = scoped_key_resp.json()["key"]
+
+    unrestricted_key_resp = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": f"unrestricted-{route}",
+        },
+    )
+    assert unrestricted_key_resp.status_code == 200, unrestricted_key_resp.text
+    unrestricted_key = unrestricted_key_resp.json()["key"]
+
+    def _host_model(slug: str, plans: frozenset[str]) -> UpstreamModel:
+        return UpstreamModel(
+            slug=slug,
+            display_name=slug,
+            description=slug,
+            context_window=272_000,
+            input_modalities=("text", "image"),
+            supported_reasoning_levels=(),
+            default_reasoning_level=None,
+            supports_reasoning_summaries=False,
+            support_verbosity=False,
+            default_verbosity=None,
+            prefer_websockets=False,
+            supports_parallel_tool_calls=True,
+            supported_in_api=True,
+            minimal_client_version=None,
+            priority=0,
+            available_in_plans=plans,
+        )
+
+    captured: list[tuple[str, str]] = []
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        del headers, access_token, kwargs
+        captured.append((payload.model, account_id))
+        yield _sse(
+            {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "image_generation_call",
+                    "id": "ig_scoped",
+                    "status": "completed",
+                    "result": "SCOPED_B64",
+                    "size": "1024x1024",
+                    "quality": "low",
+                    "background": "auto",
+                    "output_format": "png",
+                },
+            }
+        )
+        yield _sse({"type": "response.completed", "response": {"id": "resp_scoped"}})
+
+    async def fake_ensure_fresh(self, account, **kwargs):
+        del self, kwargs
+        return account
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh)
+
+    registry = get_model_registry()
+    sol_model = _host_model("gpt-5.6-sol", frozenset({"pro"}))
+    m55_model = _host_model("gpt-5.5", frozenset({"plus", "pro"}))
+    await registry.update(
+        {
+            "pro": [sol_model, m55_model],
+            "plus": [m55_model],
+        }
+    )
+    try:
+
+        async def _post(api_key: str):
+            headers = {"Authorization": f"Bearer {api_key}"}
+            if route == "/v1/images/generations":
+                return await async_client.post(
+                    route,
+                    headers=headers,
+                    json={"model": "gpt-image-2", "prompt": "circle", "size": "1024x1024", "quality": "low"},
+                )
+            return await async_client.post(
+                route,
+                headers=headers,
+                data={"model": "gpt-image-2", "prompt": "circle", "size": "1024x1024", "quality": "low"},
+                files={"image": ("source.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16, "image/png")},
+            )
+
+        scoped_resp = await _post(scoped_key)
+        assert scoped_resp.status_code == 200, scoped_resp.text
+        unrestricted_resp = await _post(unrestricted_key)
+        assert unrestricted_resp.status_code == 200, unrestricted_resp.text
+    finally:
+        await registry.clear()
+
+    assert captured == [
+        ("gpt-5.5", "acc_img_scope_plus"),
+        ("gpt-5.6-sol", "acc_img_scope_pro"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_images_scoped_key_ignores_paused_pro_account_when_selecting_host(async_client, monkeypatch):
+    """A paused pro account in scope must not force Sol over an active plus account on 5.5."""
+    from app.core.openai.model_registry import UpstreamModel, get_model_registry
+
+    await _enable_api_key_auth(async_client)
+    paused_pro_db_id = await _import_account(
+        async_client, "acc_img_paused_pro", "img-paused-pro@example.com", plan_type="pro"
+    )
+    active_plus_db_id = await _import_account(
+        async_client, "acc_img_active_plus", "img-active-plus@example.com", plan_type="plus"
+    )
+
+    pause_resp = await async_client.post(f"/api/accounts/{paused_pro_db_id}/pause")
+    assert pause_resp.status_code == 200, pause_resp.text
+
+    scoped_key_resp = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "scoped-paused-pro-plus",
+            "assignedAccountIds": [paused_pro_db_id, active_plus_db_id],
+        },
+    )
+    assert scoped_key_resp.status_code == 200, scoped_key_resp.text
+    scoped_key = scoped_key_resp.json()["key"]
+
+    captured: list[tuple[str, str]] = []
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        del headers, access_token, kwargs
+        captured.append((payload.model, account_id))
+        yield _sse(
+            {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "image_generation_call",
+                    "id": "ig_paused_scope",
+                    "status": "completed",
+                    "result": "PAUSED_SCOPE_B64",
+                    "size": "1024x1024",
+                    "quality": "low",
+                    "background": "auto",
+                    "output_format": "png",
+                },
+            }
+        )
+        yield _sse({"type": "response.completed", "response": {"id": "resp_paused_scope"}})
+
+    async def fake_ensure_fresh(self, account, **kwargs):
+        del self, kwargs
+        return account
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh)
+
+    registry = get_model_registry()
+    sol_model = UpstreamModel(
+        slug="gpt-5.6-sol",
+        display_name="gpt-5.6-sol",
+        description="gpt-5.6-sol",
+        context_window=272_000,
+        input_modalities=("text", "image"),
+        supported_reasoning_levels=(),
+        default_reasoning_level=None,
+        supports_reasoning_summaries=False,
+        support_verbosity=False,
+        default_verbosity=None,
+        prefer_websockets=False,
+        supports_parallel_tool_calls=True,
+        supported_in_api=True,
+        minimal_client_version=None,
+        priority=0,
+        available_in_plans=frozenset({"pro"}),
+    )
+    m55_model = UpstreamModel(
+        slug="gpt-5.5",
+        display_name="gpt-5.5",
+        description="gpt-5.5",
+        context_window=272_000,
+        input_modalities=("text", "image"),
+        supported_reasoning_levels=(),
+        default_reasoning_level=None,
+        supports_reasoning_summaries=False,
+        support_verbosity=False,
+        default_verbosity=None,
+        prefer_websockets=False,
+        supports_parallel_tool_calls=True,
+        supported_in_api=True,
+        minimal_client_version=None,
+        priority=0,
+        available_in_plans=frozenset({"plus", "pro"}),
+    )
+    await registry.update({"pro": [sol_model, m55_model], "plus": [m55_model]})
+    try:
+        resp = await async_client.post(
+            "/v1/images/generations",
+            headers={"Authorization": f"Bearer {scoped_key}"},
+            json={"model": "gpt-image-2", "prompt": "circle", "size": "1024x1024", "quality": "low"},
+        )
+        assert resp.status_code == 200, resp.text
+    finally:
+        await registry.clear()
+
+    assert captured == [("gpt-5.5", "acc_img_active_plus")]

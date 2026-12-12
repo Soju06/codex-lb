@@ -3354,6 +3354,23 @@ async def _prime_upstream_stream(
     return _replay(), None
 
 
+async def _resolve_image_host_model_for_api_key(api_key: ApiKeyData | None) -> str:
+    if api_key is None or not api_key.account_assignment_scope_enabled:
+        return resolve_image_host_model()
+    assigned_ids = list(dict.fromkeys(account_id for account_id in api_key.assigned_account_ids if account_id))
+    if not assigned_ids:
+        return resolve_image_host_model(scoped_account_plans={})
+    async with get_background_session() as session:
+        accounts = await ApiKeysRepository(session).list_accounts_by_ids(assigned_ids)
+        detach_session_objects(session)
+    scoped_account_plans = {
+        account.id: account.plan_type
+        for account in accounts
+        if account.status not in (AccountStatus.DEACTIVATED, AccountStatus.PAUSED)
+    }
+    return resolve_image_host_model(scoped_account_plans=scoped_account_plans)
+
+
 async def _proxy_images_generation_request(
     *,
     request: Request,
@@ -3416,7 +3433,6 @@ async def _proxy_images_generation_request(
 
     public_model = payload.model
     assert public_model is not None
-    host_model = resolve_image_host_model()
 
     try:
         validate_model_access(api_key, effective_model)
@@ -3430,6 +3446,8 @@ async def _proxy_images_generation_request(
             started_at=started_at,
         )
         raise
+
+    host_model = await _resolve_image_host_model_for_api_key(api_key)
 
     rate_limit_headers = await _rate_limit_headers_for_request(context, api_key)
     try:
@@ -3721,7 +3739,6 @@ async def _proxy_images_edit_request(
 
     public_model = payload.model
     assert public_model is not None
-    host_model = resolve_image_host_model()
 
     try:
         validate_model_access(api_key, effective_model)
@@ -3735,6 +3752,8 @@ async def _proxy_images_edit_request(
             started_at=started_at,
         )
         raise
+
+    host_model = await _resolve_image_host_model_for_api_key(api_key)
 
     rate_limit_headers = await _rate_limit_headers_for_request(context, api_key)
     try:

@@ -127,8 +127,10 @@ keeps `requires_openai_auth = true` does not activate the actor-authorized path.
 ## Internal host compatibility
 
 Images use their own ordered host selection and prefer `gpt-5.6-sol`, then
-`gpt-6-astra`, `gpt-5.6-luna`, and `gpt-5.5`, using registry plan visibility
-and suppression. With no candidate visible, they default to Sol. Default account
-probes retain their separate Luna-then-5.5 selection. Visibility does not
-establish account entitlement. Existing errors are preserved; no host retry is
-performed. Public image models and explicit account-probe models are unchanged.
+`gpt-6-astra` and `gpt-5.5`, using registry plan visibility and suppression.
+For account-scoped API keys, host selection considers only candidates
+compatible with the key's selectable assigned accounts. With no candidate
+visible, they default to Sol. Default account probes retain their separate
+Luna-then-5.5 selection. Visibility does not establish account entitlement.
+Existing errors are preserved; no host retry is performed. Public image models
+and explicit account-probe models are unchanged.

@@ -2226,7 +2226,7 @@ with zero configuration and MUST NOT require an operator setting.
 - **THEN** the recorded observation count reflects both observations rather than one
 
 ### Requirement: Default account probe model selection
-Account probes without an explicit model MUST use the same ordered registry selection as Images: `gpt-5.6-luna`, then `gpt-5.5`, requiring nonempty plan visibility and no suppression, with `gpt-5.6-luna` as fallback. Explicit probe models MUST remain unchanged.
+Account probes without an explicit model MUST use ordered registry selection (`gpt-5.6-luna`, then `gpt-5.5`), separate from Images host selection, requiring nonempty plan visibility and no suppression, with `gpt-5.6-luna` as fallback. Explicit probe models MUST remain unchanged.
 
 #### Scenario: Cold registry prefers the current host
 - **WHEN** the registry uses the bootstrap catalog

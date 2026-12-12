@@ -56,12 +56,12 @@ post-drain cleanup reserve. After cancelling, each stop MUST wait up to the
 plain 2-second grace (using the cleanup reserve if the drain deadline is
 exhausted) before tracking a task that defers cancellation.
 
-#### Scenario: Sequential stops stay within the shutdown budget
+#### Scenario: Sequential stops enforce per-stop grace and post-cancel bounds
 
 - **GIVEN** a committed shutdown with only a fraction of a second left in the shared drain deadline
 - **WHEN** seven wedged background scheduler tasks are stopped one after another
-- **THEN** tasks that honour cancellation promptly are not given 2 seconds of pre-cancellation grace each; their cancellation may complete after the drain deadline, using the post-drain cleanup reserve
-- **AND** any task that defers cancellation is waited on for at most the plain 2-second post-cancellation grace (using the post-drain cleanup reserve if needed) before being logged and tracked so the shutdown is not recorded clean
+- **THEN** each pre-cancellation grace wait is capped by the drain time remaining, so tasks that honour cancellation promptly do not receive 2 seconds of pre-cancellation grace each; their cancellation may complete after the drain deadline, using the post-drain cleanup reserve
+- **AND** any task that defers cancellation is waited on for at most the plain 2-second post-cancellation grace per stop (using the post-drain cleanup reserve if needed) before being logged and tracked so the shutdown is not recorded clean
 
 ### Requirement: Cancelled scheduler tasks are awaited and tracked
 
@@ -82,10 +82,11 @@ NOT be recorded as clean.
 
 ### Requirement: The leader-lease keeper has a single owner during release
 
-The leader-lease keeper is stopped inside `release()` under the release's own
-bounded deadline. Its stop MUST use the plain grace (not the drain-capped one)
-and, after cancelling, MUST wait until the keeper has finished, so exactly one
-owner renews the lease at a time.
+The leader-lease keeper is stopped inside `release()`; the shutdown caller
+stops waiting for `release()` after its 10-second deadline without bounding or
+cancelling `release()` itself. The keeper's stop MUST use the plain grace (not
+the drain-capped one) and, after cancelling, MUST wait until the keeper has
+finished, so exactly one owner renews the lease at a time.
 
 #### Scenario: Leader lease is released on prompt shutdown
 

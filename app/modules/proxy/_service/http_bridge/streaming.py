@@ -286,9 +286,8 @@ from app.modules.proxy.replay_safety import (
     AccountNeutralReplayProjection,
     project_responses_input_for_account_neutral_fresh_replay,
     responses_input_suffix_has_response_owned_prefix_settling_output_ids,
-    responses_input_suffix_matches_pending_tool_calls,
-    responses_input_suffix_retains_prior_output,
     responses_payload_is_account_neutral_fresh_replay,
+    responses_replay_projection_retains_required_context,
     responses_suffix_has_response_owned_prefix_settling_output_ids,
 )
 from app.modules.proxy.request_policy import (
@@ -536,6 +535,7 @@ class _VerifiedDurableFullResend:
                 # inline Responses-Lite developer IDs must remain visible until
                 # the exact-manifest check rejects response-owned messages.
                 preserve_developer_message_ids=True,
+                hoisted_instruction_positions=payload._codex_lb_hoisted_instruction_positions,
             )
             if replay_projection is not None:
                 safe_fresh_context = _durable_full_resend_suffix_has_safe_context(
@@ -570,21 +570,9 @@ def _durable_full_resend_suffix_has_safe_context(
     *,
     pending_tool_calls: Mapping[str, str] | None,
 ) -> bool:
-    if pending_tool_calls:
-        # When the prior turn left pending tool calls, the suffix must settle
-        # that manifest explicitly; retained assistant commentary alone cannot
-        # authorize unanchored replay without those calls and outputs.
-        return responses_input_suffix_matches_pending_tool_calls(
-            replay_projection.input_items,
-            stored_count=replay_projection.stored_prefix_count,
-            pending_tool_calls=pending_tool_calls,
-            canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
-            allow_same_owner_agent_messages=True,
-        )
-    return responses_input_suffix_retains_prior_output(
-        replay_projection.input_items,
-        stored_count=replay_projection.stored_prefix_count,
-        canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+    return responses_replay_projection_retains_required_context(
+        replay_projection,
+        pending_tool_calls=pending_tool_calls,
         allow_same_owner_agent_messages=True,
     )
 
@@ -1844,6 +1832,7 @@ class _HTTPBridgeStreamingMixin:
         durable_full_resend_proof = _verify_durable_full_resend(payload, durable_lookup)
         durable_full_resend_fresh_bridge_proof: _VerifiedDurableFullResend | None = None
         force_local_recovery_creation = False
+        projected_client_history_checkpoint = False
         payload_looks_like_full_resend = _http_bridge_payload_looks_like_full_resend(payload)
         # First-touch circuit load before any anchor planning: an expired
         # at-threshold poison row recorded by another replica arms this
@@ -1900,6 +1889,7 @@ class _HTTPBridgeStreamingMixin:
                 # response-owned messages. Cross-account replay uses the
                 # default ID-stripping projection below.
                 preserve_developer_message_ids=True,
+                hoisted_instruction_positions=payload._codex_lb_hoisted_instruction_positions,
             )
             safe_fresh_context = False
             if replay_projection is not None:
@@ -2494,6 +2484,7 @@ class _HTTPBridgeStreamingMixin:
                     cast(list[JsonValue], payload.input),
                     stored_count=durable_full_resend_anchor_count,
                     preserve_developer_message_ids=True,
+                    hoisted_instruction_positions=payload._codex_lb_hoisted_instruction_positions,
                 )
                 if eligibility_projection is None or durable_lookup is None:
                     # A body the projection cannot rebuild carries state that
@@ -2562,6 +2553,15 @@ class _HTTPBridgeStreamingMixin:
                 model_class=_extract_model_class(payload.model) if payload.model else None,
                 owner_check_applied=True,
             )
+
+        def apply_client_history_checkpoint(state: _WebSocketRequestState) -> None:
+            nonlocal projected_client_history_checkpoint
+
+            if isinstance(payload.input, list) and payload.input:
+                client_items = cast(list[JsonValue], payload.input)
+                state.input_item_count = len(client_items)
+                state.input_full_fingerprint = _fingerprint_input_items(client_items)
+                projected_client_history_checkpoint = True
 
         def switch_model_transition_to_account_neutral_fork(exc: ProxyResponseError) -> bool:
             nonlocal account_neutral_recovery
@@ -2712,6 +2712,7 @@ class _HTTPBridgeStreamingMixin:
             effective_payload = durable_full_resend_fresh_payload
             proxy_injected_previous_response_id = False
             request_state, text_data = prepare_bridge_request(effective_payload)
+            apply_client_history_checkpoint(request_state)
             request_state.enforce_openai_sdk_contract = enforce_openai_sdk_contract
             request_state.affinity_policy = affinity
             request_state.transport = _REQUEST_TRANSPORT_HTTP
@@ -2800,6 +2801,7 @@ class _HTTPBridgeStreamingMixin:
             if fresh_payload is None:
                 raise RuntimeError("account-neutral replay projection missing after eligibility check")
             request_state, text_data = prepare_bridge_request(fresh_payload)
+            apply_client_history_checkpoint(request_state)
             if preserve_operation_identity:
                 request_state.operation_id = prior_operation_id
                 request_state.operation_fingerprint = prior_operation_fingerprint
@@ -3249,6 +3251,7 @@ class _HTTPBridgeStreamingMixin:
                                 raise
                             if _http_bridge_durable_lookup_allows_turn_state_takeover(fresh_turn_state_lookup):
                                 durable_lookup = fresh_turn_state_lookup
+                                # The refreshed lookup can name a different required tool batch or prefix.
                                 durable_full_resend_context_rejection = None
                                 durable_full_resend_retains_required_context_cache = None
                                 durable_full_resend_fresh_payload = None
@@ -3596,6 +3599,8 @@ class _HTTPBridgeStreamingMixin:
                     retry_request_state.preferred_account_id = request_state.preferred_account_id
                     retry_request_state.file_required_preferred_account = file_required_preferred_account
                     retry_request_state.excluded_account_ids.update(request_state.excluded_account_ids)
+                    if projected_client_history_checkpoint and recovery_anchor_input_count is None:
+                        apply_client_history_checkpoint(retry_request_state)
                     if recovery_anchor_input_count is not None:
                         retry_request_state.input_item_count = recovery_anchor_input_count
                         retry_request_state.input_full_fingerprint = recovery_anchor_input_fingerprint
@@ -4740,6 +4745,8 @@ class _HTTPBridgeStreamingMixin:
                     retry_payload,
                     reservation=retry_api_key_reservation,
                 )
+                if projected_client_history_checkpoint:
+                    apply_client_history_checkpoint(retry_request_state)
                 local_previous_response_recovery = recovery_path in {
                     "local_previous_response_error",
                     "local_previous_response_fresh_replay",

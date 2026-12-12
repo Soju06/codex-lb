@@ -11212,7 +11212,7 @@ their unrelated fields do not participate in effort authorization.
 
 An HTTP bridge request MAY move from an unavailable continuity owner to another account only after a typed pre-visible `continuity_owner_unavailable` account-selection result, which the HTTP bridge maps to `previous_response_owner_unavailable`, and positive durable proof that the request contains the complete retained input history. A missing durable owner is not a selector result and MUST fail closed without replay. The durable row MUST provide a positive input-item count and full fingerprint, and the corresponding raw prefix of the incoming list-shaped input MUST match both before any projection occurs.
 
-After the raw prefix proof, the service MUST construct a deterministic plaintext projection by omitting `reasoning`, `web_search_call`, `tool_search_call`, and `tool_search_output` items and removing upstream `id` fields from every retained input item. Retained `internal_chat_message_metadata_passthrough` MUST contain only a nonblank string `turn_id` when present. The projected suffix after the projected prefix MUST contain a completed assistant `output_text` or `refusal` boundary with nonblank content followed by nonblank fresh text or valid fresh file/image input. The suffix MAY contain multiple intervening turns only when every non-final user-input sequence is followed by another completed assistant boundary and the final sequence ends in fresh input. Direct intrinsic calls MAY precede an assistant boundary only when terminal completed or failed outputs settle every represented call in order. A call at the end of the verified raw prefix MAY be settled by its matching output at the start of the suffix. A direct-call/output sequence alone MUST NOT prove completeness because the persisted metadata does not identify omitted parallel calls. A matching prefix followed only by new user input, empty content, tool-call-only output, in-progress or partial retained output, duplicate, unmatched, or unresolved calls, or misordered call output MUST fail closed.
+After the raw prefix proof, the service MUST construct a deterministic plaintext projection by omitting `reasoning`, `web_search_call`, `tool_search_call`, and `tool_search_output` items and removing upstream `id` fields from every retained input item. Retained `internal_chat_message_metadata_passthrough` MUST contain only a nonblank string `turn_id` when present. The projected suffix after the projected prefix MUST contain a completed assistant `output_text` or `refusal` boundary with nonblank content followed by nonblank fresh text or valid fresh file/image input. The suffix MAY contain multiple intervening turns only when every non-final user-input sequence is followed by another completed assistant boundary and the final sequence ends in fresh input. Direct intrinsic calls MAY precede an assistant boundary only when terminal completed or failed outputs settle every represented call in order. A call at the end of the verified raw prefix MAY be settled by its matching output at the start of the suffix. A direct-call/output sequence alone MUST NOT prove completeness because the persisted metadata does not identify omitted parallel calls, unless the suffix without a completed assistant boundary (with or without trailing fresh user input) exactly settles a known durable pending-tool manifest as defined in "Exact tool-manifest replay preserves fresh user follow-up"; an unknown manifest MUST still fail closed and MUST NOT be routed to another account. A matching prefix followed only by new user input, empty content, tool-call-only output, in-progress or partial retained output, duplicate, unmatched, or unresolved calls, or misordered call output MUST fail closed.
 
 The service MUST validate the complete projected request after removing `previous_response_id`; it MUST reject nonblank conversation or prompt handles, remaining encrypted content, compaction, opaque account-scoped file/container/vector handles, nonportable file schemes, hosted, MCP, program-mediated, or unknown call or tool-choice state, unknown top-level fields, unknown or malformed top-level reasoning configuration, malformed message/content shapes, and tool outputs without exactly one matching intrinsic call. Assistant messages MUST contain only supported output parts, while user, system, and developer messages MUST contain only supported input parts. Inline data images and HTTP(S) file/image content MAY remain eligible. Eligible declared tools, tool choices, and retained direct calls MUST be shape-validated, account-neutral, and self-contained. Web-search filters, context size, and approximate location MUST use only the recognized nested fields and value types. An apply-patch call MUST use exactly one representation: a recognized structured `operation` with its exact discriminated fields, a nonblank legacy `patch`, or a nonblank legacy `input`.
 
@@ -11260,7 +11260,7 @@ For an eligible replay, the service MUST remove `previous_response_id`, strip ev
 #### Scenario: Matching input prefix omits the prior response output
 
 - **GIVEN** the incoming input prefix matches the durable count and fingerprint
-- **AND** the suffix contains only a new user message, a direct-call/output sequence without a later completed assistant boundary, partial retained output, or unresolved direct calls
+- **AND** the suffix contains only a new user message, a direct-call/output sequence without a later completed assistant boundary (unless the suffix exactly settles a known durable pending-tool manifest as defined in "Exact tool-manifest replay preserves fresh user follow-up"; an unknown manifest remains fail-closed), partial retained output, or unresolved direct calls
 - **WHEN** the required owner is unavailable
 - **THEN** replay eligibility fails closed with `previous_response_owner_unavailable`
 - **AND** the proxy does not drop the previous-response anchor or send the incomplete transcript to another account
@@ -11284,6 +11284,71 @@ For an eligible replay, the service MUST remove `previous_response_id`, strip ev
 - **WHEN** any part of a response has become downstream-visible
 - **THEN** the service does not replay the request on another account
 - **AND** it terminates through the existing partial-output failure contract
+
+### Requirement: Exact tool-manifest replay preserves fresh user follow-up
+
+A resend with a verified durable prefix MUST allow trailing self-contained user
+input after it exactly settles the previous response's pending-tool manifest.
+Proof MUST match call IDs and types and reject duplicate or orphan results,
+prefix call-ID collisions, interleaved user input, and any call, output, or
+instruction-role message after the fresh-input suffix starts. The bounded
+developer-interleave exception MUST NOT allow trailing input.
+
+#### Scenario: Goal follow-up after completed tool batch can leave exhausted owner
+
+- **GIVEN** the input contains a verified stored prefix and exactly settles its durable pending-tool manifest
+- **AND** a self-contained goal-continuation user message follows the complete tool batch
+- **WHEN** the previous owner is unavailable before dispatch and the complete projected body is account-neutral
+- **THEN** the bridge can use its existing fresh replay path on another eligible account
+- **AND** it retains the calls, results, and goal instruction without the old response anchor
+
+#### Scenario: Fresh input does not conceal a missing parallel result
+
+- **GIVEN** a durable manifest contains multiple calls
+- **WHEN** a resend appends user input after only part of the recorded batch
+- **THEN** context proof fails and cross-account replay remains forbidden
+
+#### Scenario: New input does not relax developer-interleave bounds
+
+- **GIVEN** a suffix uses the existing three-item custom-call/developer/output exception
+- **WHEN** additional user input follows that suffix
+- **THEN** this exception remains ineligible for exact-manifest proof
+
+### Requirement: Tool-complete account switching requires current replay proof
+
+Before changing accounts, the bridge MUST verify the durable prefix and the
+complete projected request against the current manifest and enforce the
+pre-dispatch and account-scope guards. Replay MUST preserve all calls, outputs,
+and fresh input. The proof MUST NOT authorize transfer of encrypted compaction,
+account-owned files, conversation references, or an unverified prefix.
+
+#### Scenario: Turn-state takeover refreshes replay proof
+
+- **GIVEN** a prior lookup verified the resend's projection and pending-tool manifest
+- **WHEN** turn-state takeover refreshes the durable lookup after an owner forward fails
+- **THEN** the bridge MUST derive replay authorization and the projected request from the refreshed lookup
+- **AND** it MUST refuse account switching if the resend does not settle the refreshed manifest
+
+#### Scenario: Projection does not conceal a later tool operation
+
+- **GIVEN** a verified resend settles the pending tool manifest or retains prior assistant output
+- **AND** a completed tool-search or web-search item is omitted from the suffix without a subsequent completed assistant boundary (before or after fresh user input)
+- **WHEN** the continuity owner is unavailable before dispatch
+- **THEN** the bridge does not switch accounts for that resend, including through on-request owner retirement
+
+#### Scenario: Retained assistant output requires full manifest settlement
+
+- **GIVEN** a durable pending-tool manifest names multiple calls
+- **AND** a verified resend includes retained assistant output and fresh user input after settling only part of that manifest
+- **WHEN** the continuity owner is unavailable before dispatch
+- **THEN** context proof fails and the bridge does not switch accounts or retire the owner
+
+#### Scenario: Unverified prefix cannot retire a pending-tool owner
+
+- **GIVEN** a durable row records pending tool calls
+- **AND** a request fails durable prefix verification
+- **WHEN** the continuity owner is unavailable before dispatch
+- **THEN** the bridge does not retire the owner or send the request to another account
 
 ### Requirement: Verified replay continuity remains task-specific and fenced
 

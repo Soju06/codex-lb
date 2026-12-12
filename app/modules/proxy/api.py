@@ -1648,6 +1648,10 @@ async def internal_bridge_responses(
     if internal_error is not None or forwarded_request_context is None:
         assert internal_error is not None
         return _logged_error_json_response(request, internal_error.status_code, internal_error.payload)
+    if forwarded_request_context.context.hoisted_instruction_positions:
+        payload._codex_lb_hoisted_instruction_positions = (
+            forwarded_request_context.context.hoisted_instruction_positions
+        )
     api_key, auth_error = await _validate_internal_bridge_api_key(request)
     if auth_error is not None:
         return auth_error

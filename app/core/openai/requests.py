@@ -354,21 +354,24 @@ def _sanitize_input_items(input_items: list[JsonValue]) -> list[JsonValue]:
     return sanitized_input
 
 
-def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_instructions: bool = False) -> JsonValue:
+def _normalize_responses_input_instructions_with_positions(
+    data: JsonValue, *, keep_json_mode_instructions: bool = False
+) -> tuple[JsonValue, tuple[int, ...]]:
     if not is_json_mapping(data):
-        return data
+        return data, ()
     input_value = data.get("input")
     if not is_json_list(input_value):
-        return data
+        return data, ()
     # Codex deliberately places the Lite tool bundle and base instructions in
     # the input prefix. Keep that wire shape intact instead of lifting its
     # developer message into the top-level ``instructions`` field.
     if responses_input_uses_lite_tools(input_value):
-        return data
+        return data, ()
     keep_json_mentions = keep_json_mode_instructions and _requests_json_object_format(data.get("text"))
 
     instruction_parts: list[str] = []
     input_items: list[JsonValue] = []
+    hoisted_positions: list[int] = []
     changed = False
     for item in input_value:
         item_mapping = _json_mapping_or_none(item)
@@ -401,6 +404,7 @@ def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_i
             input_items.append(kept_item)
             changed = True
             continue
+        hoisted_positions.append(len(input_items))
         if instruction_text:
             instruction_parts.append(instruction_text)
         if preserved_content is not None:
@@ -411,7 +415,7 @@ def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_i
         changed = True
 
     if not changed:
-        return data
+        return data, ()
 
     normalized: MutableJsonObject = dict(data)
     existing_instructions = normalized.get("instructions")
@@ -421,6 +425,13 @@ def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_i
     )
     normalized["instructions"] = merged_instructions
     normalized["input"] = input_items
+    return normalized, tuple(hoisted_positions)
+
+
+def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_instructions: bool = False) -> JsonValue:
+    normalized, _hoisted_positions = _normalize_responses_input_instructions_with_positions(
+        data, keep_json_mode_instructions=keep_json_mode_instructions
+    )
     return normalized
 
 
@@ -696,6 +707,7 @@ class ResponsesRequest(BaseModel):
     _codex_lb_request_reasoning_effort: str | None = PrivateAttr(default=None)
     _codex_lb_configuration_update_effort: str | None = PrivateAttr(default=None)
     _codex_lb_provider_reasoning_effort_materialized: bool = PrivateAttr(default=False)
+    _codex_lb_hoisted_instruction_positions: tuple[int, ...] = PrivateAttr(default=())
     _codex_lb_raw_tool_output_ids: dict[int, JsonValue] = PrivateAttr(default_factory=dict)
     _codex_lb_raw_tool_output_input_ref: list[JsonValue] | None = PrivateAttr(default=None)
 
@@ -708,6 +720,7 @@ class ResponsesRequest(BaseModel):
     ) -> "ResponsesRequest":
         if isinstance(data, cls):
             request = handler(data)
+            request._codex_lb_hoisted_instruction_positions = data._codex_lb_hoisted_instruction_positions
             if (
                 data._codex_lb_raw_tool_output_ids
                 and data.input is data._codex_lb_raw_tool_output_input_ref
@@ -719,13 +732,17 @@ class ResponsesRequest(BaseModel):
             return request
         # Compact requests drop ``text`` before upstream, so only this request
         # type can carry JSON mode.
-        normalized_data = _normalize_responses_input_instructions(data, keep_json_mode_instructions=True)
+        normalized_data, hoisted_positions = _normalize_responses_input_instructions_with_positions(
+            cast(JsonValue, data), keep_json_mode_instructions=True
+        )
         raw_tool_output_ids: dict[int, JsonValue] = {}
         if is_json_mapping(normalized_data):
             input_value = normalized_data.get("input")
             if is_json_list(input_value):
                 raw_tool_output_ids = _extract_non_string_tool_output_ids(input_value)
         request = handler(normalized_data)
+        if hoisted_positions:
+            request._codex_lb_hoisted_instruction_positions = hoisted_positions
         if raw_tool_output_ids and isinstance(request.input, list):
             request._codex_lb_raw_tool_output_ids = raw_tool_output_ids
             request._codex_lb_raw_tool_output_input_ref = request.input

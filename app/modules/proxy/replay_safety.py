@@ -202,12 +202,18 @@ class AccountNeutralReplayProjection:
     developer message look canonical.
     """
 
+    omitted_tool_after_followup: bool = False
+    omitted_tool_in_suffix: bool = False
+    omitted_tool_after_retained_output: bool = False
+    hoisted_instruction_in_suffix: bool = False
+
 
 def project_responses_input_for_account_neutral_fresh_replay(
     input_items: list[JsonValue],
     *,
     stored_count: int,
     preserve_developer_message_ids: bool = False,
+    hoisted_instruction_positions: Sequence[int] = (),
 ) -> AccountNeutralReplayProjection | None:
     """Remove known response-owned bookkeeping after durable prefix proof.
 
@@ -222,12 +228,29 @@ def project_responses_input_for_account_neutral_fresh_replay(
     projected_items: list[JsonValue] = []
     projected_stored_count = 0
     canonical_lite_developer_index: int | None = None
+    fresh_followup_seen = False
+    omitted_tool_after_followup = False
+    omitted_tool_in_suffix = False
+    omitted_tool_after_retained_output = False
     raw_canonical_lite_developer_index = _canonical_lite_developer_index(input_items, stored_count=stored_count)
     for index, item in enumerate(input_items):
         projected_item = _project_account_neutral_replay_item(
             item,
             preserve_developer_message_ids=preserve_developer_message_ids,
         )
+        if index >= stored_count and isinstance(item, dict):
+            if projected_item is None and item.get("type") != "reasoning":
+                omitted_tool_in_suffix = True
+                omitted_tool_after_retained_output = True
+                if fresh_followup_seen:
+                    omitted_tool_after_followup = True
+            elif isinstance(projected_item, dict):
+                if _is_retained_response_message(projected_item):
+                    fresh_followup_seen = False
+                    omitted_tool_after_followup = False
+                    omitted_tool_after_retained_output = False
+                elif _is_fresh_followup_input(projected_item):
+                    fresh_followup_seen = True
         if projected_item is not None:
             projected_items.append(projected_item)
             # The canonical position is the bundle's original immediate
@@ -243,6 +266,10 @@ def project_responses_input_for_account_neutral_fresh_replay(
         input_items=projected_items,
         stored_prefix_count=projected_stored_count,
         canonical_lite_developer_index=canonical_lite_developer_index,
+        omitted_tool_after_followup=omitted_tool_after_followup,
+        omitted_tool_in_suffix=omitted_tool_in_suffix,
+        omitted_tool_after_retained_output=omitted_tool_after_retained_output,
+        hoisted_instruction_in_suffix=any(pos >= stored_count for pos in hoisted_instruction_positions),
     )
 
 
@@ -561,11 +588,14 @@ def responses_input_suffix_matches_pending_tool_calls(
     stored_count: int,
     pending_tool_calls: Mapping[str, str],
     canonical_lite_developer_index: int | None = None,
+    hoisted_instruction_positions: Sequence[int] = (),
     allow_same_owner_agent_messages: bool = False,
 ) -> bool:
     """Prove the suffix exactly settles the durable prior-response call manifest."""
 
     if stored_count <= 0 or len(input_items) <= stored_count or not pending_tool_calls:
+        return False
+    if any(pos >= stored_count for pos in hoisted_instruction_positions):
         return False
     prefix_state = _direct_tool_call_prefix_state(
         input_items[:stored_count],
@@ -597,6 +627,28 @@ def responses_input_suffix_matches_pending_tool_calls(
         and _fresh_developer_interleave_is_bounded(suffix, index=1)
     ):
         suffix = [suffix[0], suffix[2]]
+    # A goal restart or steer can append user input after a fully settled
+    # prior-response tool batch. Prove that batch independently: new input
+    # must not stand in for a missing parallel call or interrupt its results.
+    first_followup = next(
+        (
+            index
+            for index, item in enumerate(suffix)
+            if isinstance(item, dict)
+            and (
+                _is_fresh_followup_input(item)
+                or (allow_same_owner_agent_messages and _is_same_owner_agent_message(item))
+            )
+        ),
+        len(suffix),
+    )
+    if not all(
+        isinstance(item, dict)
+        and (_is_fresh_followup_input(item) or (allow_same_owner_agent_messages and _is_same_owner_agent_message(item)))
+        for item in suffix[first_followup:]
+    ):
+        return False
+    suffix = suffix[:first_followup]
     if not all(
         isinstance(item, dict)
         and isinstance(item.get("type"), str)
@@ -638,6 +690,102 @@ def responses_input_suffix_matches_pending_tool_calls(
     if prefix_pending:
         return not suffix_calls and suffix_output_order == list(prefix_pending_calls)
     return suffix_calls == expected and suffix_outputs == expected
+
+
+def responses_replay_projection_retains_required_context(
+    replay_projection: AccountNeutralReplayProjection,
+    *,
+    pending_tool_calls: Mapping[str, str] | None = None,
+    allow_same_owner_agent_messages: bool = False,
+) -> bool:
+    """Prove a projected suffix retains prior output or settles the pending manifest."""
+
+    if replay_projection.omitted_tool_after_followup or replay_projection.omitted_tool_after_retained_output:
+        return False
+    if pending_tool_calls:
+        if (
+            not replay_projection.hoisted_instruction_in_suffix
+            and not replay_projection.omitted_tool_in_suffix
+            and responses_input_suffix_matches_pending_tool_calls(
+                replay_projection.input_items,
+                stored_count=replay_projection.stored_prefix_count,
+                pending_tool_calls=pending_tool_calls,
+                canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+                allow_same_owner_agent_messages=allow_same_owner_agent_messages,
+            )
+        ):
+            return True
+        return responses_input_suffix_retains_prior_output(
+            replay_projection.input_items,
+            stored_count=replay_projection.stored_prefix_count,
+            canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+            allow_same_owner_agent_messages=allow_same_owner_agent_messages,
+        ) and _suffix_settles_pending_tool_manifest(
+            replay_projection.input_items,
+            stored_count=replay_projection.stored_prefix_count,
+            pending_tool_calls=pending_tool_calls,
+            canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+        )
+    return responses_input_suffix_retains_prior_output(
+        replay_projection.input_items,
+        stored_count=replay_projection.stored_prefix_count,
+        canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+        allow_same_owner_agent_messages=allow_same_owner_agent_messages,
+    )
+
+
+def _suffix_settles_pending_tool_manifest(
+    input_items: list[JsonValue],
+    *,
+    stored_count: int,
+    pending_tool_calls: Mapping[str, str],
+    canonical_lite_developer_index: int | None = None,
+) -> bool:
+    """Return whether the suffix before the first assistant boundary exactly settles the manifest."""
+
+    if not pending_tool_calls:
+        return True
+    if stored_count <= 0 or len(input_items) <= stored_count:
+        return False
+    prefix_state = _direct_tool_call_prefix_state(
+        input_items[:stored_count],
+        allow_historical_developer_interleave=True,
+        canonical_lite_developer_index=canonical_lite_developer_index,
+    )
+    if prefix_state is None:
+        return False
+    prefix_pending_calls, prefix_seen_call_ids = prefix_state
+    expected = {call_id: _manifest_call_type(value) for call_id, value in pending_tool_calls.items()}
+    prefix_pending = {call_id: call_type for call_type, call_id in prefix_pending_calls}
+    if prefix_pending:
+        if not _pending_prefix_matches_manifest(input_items[:stored_count], prefix_pending, pending_tool_calls):
+            return False
+    elif prefix_seen_call_ids & pending_tool_calls.keys():
+        return False
+    settled_calls: dict[str, str] = {}
+    settled_outputs: dict[str, str] = {}
+    settled_output_order: list[tuple[str, str]] = []
+    for item in input_items[stored_count:]:
+        if not isinstance(item, dict):
+            return False
+        item_type = item.get("type")
+        if item_type in (None, "message") and item.get("role") == "assistant":
+            break
+        if isinstance(item_type, str) and item_type in _TOOL_CALL_TYPES:
+            call_id = item.get("call_id")
+            if isinstance(call_id, str) and call_id:
+                settled_calls[call_id] = item_type
+            continue
+        if isinstance(item_type, str):
+            call_type = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE.get(item_type)
+            if call_type is not None:
+                call_id = item.get("call_id")
+                if isinstance(call_id, str) and call_id:
+                    settled_outputs[call_id] = call_type
+                    settled_output_order.append((call_type, call_id))
+    if prefix_pending:
+        return not settled_calls and settled_output_order == list(prefix_pending_calls)
+    return settled_calls == expected and settled_outputs == expected
 
 
 def _suffix_has_response_owned_prefix_settling_output_ids(
@@ -978,6 +1126,12 @@ def _is_host_automation_heartbeat_input(item: Mapping[str, JsonValue]) -> bool:
 
 def _is_fresh_followup_input(item: Mapping[str, JsonValue]) -> bool:
     item_type = item.get("type")
+    if item.get("id") not in (None, ""):
+        return False
+    if not _internal_chat_message_metadata_is_account_neutral(item.get(_INTERNAL_CHAT_MESSAGE_METADATA_FIELD)):
+        return False
+    if not _input_item_has_only_known_fields(item, item_type if isinstance(item_type, str) else None):
+        return False
     if _is_one_of(item_type, _ACCOUNT_NEUTRAL_BARE_INPUT_PART_TYPES):
         return _input_content_part_is_self_contained(item, allow_output=False)
     return (

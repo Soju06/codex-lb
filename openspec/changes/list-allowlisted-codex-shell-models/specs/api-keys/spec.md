@@ -62,5 +62,7 @@ The dashboard `/api/models` endpoint SHALL list every model that the predicate a
 #### Scenario: Consistent model set across endpoints
 
 - **GIVEN** any model registry state
-- **THEN** for the same API key, `/v1/models` and `/backend-api/codex/models.data` expose the same OpenAI-compatible set of models
-- **AND** without an API key allowlist, that set equals the `/api/models` entries with `apiUnsupported: false`
+- **THEN** for the same API key, `/v1/models` and `/backend-api/codex/models.data` expose the same OpenAI-compatible set of models whose Codex catalog visibility is `list`
+- **AND** without an API key allowlist, `/v1/models` equals the `/api/models` entries with `apiUnsupported: false`
+
+`/v1/models` does not filter on visibility, so a model with Codex catalog visibility `hide` can appear there without appearing in `/backend-api/codex/models.data`. This applies to supported models as well.

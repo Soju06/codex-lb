@@ -61,9 +61,7 @@ max_items = 5
 # operator must be able to roll back without a deploy, so it needs a dashboard
 # home; the environment leg exists only so an operator locked out of the
 # dashboard can still pin the mode at boot, and it is a fallback, never a seed).
-# 96 -> 98 homelab fork: codex_auth_share_key and codex_auth_share_emails
-# (opt-in, off by default; nothing to default since the key is a secret).
-max = 98
+max = 96
 
 [root_files]
 # Complete allowlist of tracked repository-root entries (files and

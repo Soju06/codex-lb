@@ -82,7 +82,6 @@ logger = logging.getLogger(__name__)
 
 _SPARKLINE_DAYS = 7
 _DETAIL_BUCKET_SECONDS = 3600  # 1h → 168 points
-_AUTH_SHARE_MIN_TTL = timedelta(days=1)
 
 PROBE_REQUEST_TIMEOUT_SECONDS = 30.0
 PROBE_CONNECT_TIMEOUT_SECONDS = 10.0
@@ -488,41 +487,6 @@ class AccountsService:
             tokens=tokens,
             codex_auth_json=codex_auth_json,
             opencode_auth_json=opencode_auth_json,
-        )
-
-    async def share_codex_auth(self, email: str) -> CodexAuthJson | None:
-        """The account's codex auth.json without its refresh token.
-
-        The pool stays the only holder of the refresh token: ChatGPT rotates it on
-        every refresh, so a second holder refreshing would revoke the pool's login.
-        An access token due within ``_AUTH_SHARE_MIN_TTL`` is refreshed here first,
-        so a caller that re-fetches daily never holds one that lapses before then.
-        """
-        wanted = email.strip().lower()
-        candidates = [
-            account
-            for account in await self._repo.list_accounts()
-            if account.email.strip().lower() == wanted
-            and account.delete_requested_at is None
-            and account.status not in (AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED)
-        ]
-        if not candidates:
-            return None
-        account = max(candidates, key=lambda candidate: candidate.last_refresh)
-        expires_ms = token_expiry_epoch_ms(self._encryptor.decrypt(account.access_token_encrypted)) or 0
-        due_ms = naive_utc_to_epoch(utcnow() + _AUTH_SHARE_MIN_TTL) * 1000
-        if expires_ms < due_ms and self._auth_manager is not None:
-            account = await self._auth_manager.ensure_fresh(account, force=True)
-        return CodexAuthJson(
-            auth_mode="chatgpt",
-            openai_api_key=None,
-            tokens=CodexAuthTokens(
-                id_token=self._encryptor.decrypt(account.id_token_encrypted),
-                access_token=self._encryptor.decrypt(account.access_token_encrypted),
-                refresh_token="",
-                account_id=account.chatgpt_account_id,
-            ),
-            last_refresh=account.last_refresh.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z",
         )
 
     async def import_account(self, raw: bytes) -> AccountImportResponse:

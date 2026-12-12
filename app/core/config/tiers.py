@@ -125,10 +125,6 @@ SETTING_TIERS: Final[dict[str, Tier]] = {
     "dashboard_bootstrap_token": "T0",
     # advertised client-facing address; differs per deployment
     "connect_address": "T1",
-    # homelab fork: per-deployment opt-in to hand the operator's own Codex
-    # installs a pool account's access token (GET /api/codex/auth-share)
-    "codex_auth_share_key": "T1",
-    "codex_auth_share_emails": "T1",
     # per-process asyncio.Semaphore capacity, same class as bulkhead_proxy_limit
     "proxy_response_create_limit": "T1",
     "proxy_account_response_create_limit": "T3",

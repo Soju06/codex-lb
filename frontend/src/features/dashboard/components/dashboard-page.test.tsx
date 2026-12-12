@@ -315,6 +315,22 @@ describe("DashboardPage", () => {
     return overview;
   }
 
+  it.each(["request-logs", "conversations"])("resumes only the selected %s list after leaving full-screen Accounts", async (view) => {
+    window.history.pushState({}, "", `/dashboard?accountsFullscreen=1&view=${view}`);
+    mockReadyDashboard();
+
+    renderWithProviders(<DashboardPage />);
+
+    expect(screen.getByRole("heading", { name: "Accounts" })).toBeInTheDocument();
+    expect(useRequestLogsMock).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: false }));
+    expect(useConversationsMock).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: false }));
+
+    await userEvent.click(screen.getByRole("button", { name: "View accounts full screen" }));
+
+    expect(useRequestLogsMock).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: view === "request-logs" }));
+    expect(useConversationsMock).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: view === "conversations" }));
+  });
+
   it("keeps the page-wide skeleton while overview data is unavailable", () => {
     mockReadyDashboard();
     useDashboardMock.mockReturnValue({

@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -18,16 +19,19 @@ import app.modules.proxy.api as proxy_api_module
 import app.modules.proxy.downstream_delivery as downstream_delivery_module
 import app.modules.proxy.service as proxy_module
 from app.core.auth import generate_unique_account_id
+from app.core.auth.refresh import RefreshError, TokenRefreshResult
 from app.core.clients.http import get_http_client
 from app.core.config.settings import Settings
+from app.core.crypto import TokenEncryptor
 from app.core.http_protocol import HTTP_DISCONNECTED_STATE
 from app.core.openai.models import CompactResponsePayload
 from app.core.openai.requests import ResponsesRequest
 from app.core.types import JsonValue
 from app.core.utils.time import utcnow
-from app.db.models import Account, DashboardSettings, RequestLog, StickySessionKind
+from app.db.models import Account, AccountStatus, DashboardSettings, RequestLog, StickySessionKind
 from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
+from app.modules.accounts import auth_manager as auth_manager_module
 from app.modules.api_keys.service import ApiKeyUsageReservationData
 from app.modules.proxy._service import request_log as request_log_module
 from app.modules.proxy._service.streaming import helpers as streaming_helpers_module
@@ -917,12 +921,89 @@ async def test_backend_responses_preserves_non_message_developer_directive(async
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/backend-api/codex/responses", "/v1/responses"])
+@pytest.mark.parametrize("access_accepted", [True, False], ids=["access-accepted", "access-rejected"])
+async def test_responses_preflight_retains_unexpired_access_after_refresh_failure(
+    async_client, monkeypatch, path, access_accepted
+):
+    auth_manager_module._clear_refresh_singleflight_state()
+    raw_account_id = "acc_preflight_refresh_invalidated"
+    auth_json = _make_auth_json(raw_account_id, "preflight-refresh@example.com")
+    access_token = _encode_jwt({"exp": int(time.time()) + 3600})
+    auth_json["tokens"]["accessToken"] = access_token
+    response = await async_client.post(
+        "/api/accounts/import",
+        files={"auth_json": ("auth.json", json.dumps(auth_json), "application/json")},
+    )
+    assert response.status_code == 200
+
+    async with SessionLocal() as session:
+        account = (await session.execute(select(Account))).scalars().one()
+        account.last_refresh = utcnow() - timedelta(days=9)
+        before = (account.access_token_encrypted, account.refresh_token_encrypted, account.last_refresh)
+        await session.commit()
+
+    refresh_calls = 0
+    dispatched_tokens: list[str] = []
+
+    async def reject_refresh(_token: str, **_kwargs: object) -> TokenRefreshResult:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        raise RefreshError("refresh_token_invalidated", "Refresh token was revoked", True)
+
+    async def accept_access(payload, headers, access_token, account_id, **kwargs):
+        del payload, headers, kwargs
+        assert account_id == raw_account_id
+        dispatched_tokens.append(access_token)
+        if not access_accepted:
+            raise proxy_module.ProxyResponseError(
+                401, {"error": {"code": "invalid_api_key", "message": "Access token rejected"}}
+            )
+        yield (
+            'data: {"type":"response.completed","response":{"id":"resp_retained_access",'
+            '"object":"response","status":"completed","output":[]}}\n\n'
+        )
+
+    monkeypatch.setattr(auth_manager_module, "refresh_access_token", reject_refresh)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", accept_access)
+
+    response = await async_client.post(
+        path,
+        json={"model": "gpt-5.4", "instructions": "hi", "input": [], "stream": True},
+    )
+
+    assert response.status_code == 200
+    assert refresh_calls == 1
+    event = _extract_first_event(response.text.splitlines())
+    assert event["type"] == ("response.completed" if access_accepted else "response.failed")
+    assert dispatched_tokens == [access_token]
+    async with SessionLocal() as session:
+        account = (await session.execute(select(Account))).scalars().one()
+        assert account.status == AccountStatus.REAUTH_REQUIRED
+        assert account.deactivation_reason is not None
+        assert "re-login required" in account.deactivation_reason
+        assert (account.access_token_encrypted, account.refresh_token_encrypted, account.last_refresh) == before
+        assert TokenEncryptor().decrypt(account.access_token_encrypted) == access_token
+
+
+@pytest.mark.asyncio
 async def test_proxy_responses_repeated_401_after_refresh_fails_over(async_client, monkeypatch):
+    refreshed_credentials: dict[str, TokenRefreshResult] = {}
     for raw_account_id, email in (
         ("acc_stream_invalidated_a", "stream-invalidated-a@example.com"),
         ("acc_stream_invalidated_b", "stream-invalidated-b@example.com"),
     ):
         auth_json = _make_auth_json(raw_account_id, email)
+        refresh_token = f"refresh-{raw_account_id}"
+        auth_json["tokens"]["refreshToken"] = refresh_token
+        refreshed_credentials[refresh_token] = TokenRefreshResult(
+            access_token=f"refreshed-{raw_account_id}",
+            refresh_token=refresh_token,
+            id_token=auth_json["tokens"]["idToken"],
+            account_id=raw_account_id,
+            plan_type="plus",
+            email=email,
+        )
         files = {"auth_json": ("auth.json", json.dumps(auth_json), "application/json")}
         response = await async_client.post("/api/accounts/import", files=files)
         assert response.status_code == 200
@@ -930,13 +1011,23 @@ async def test_proxy_responses_repeated_401_after_refresh_fails_over(async_clien
     captured_account_ids: list[str | None] = []
     invalidated_account_id: str | None = None
 
+    refreshed_tokens: list[str] = []
+
+    async def refresh(refresh_token: str, **_kwargs: object) -> TokenRefreshResult:
+        refreshed_tokens.append(refresh_token)
+        return refreshed_credentials[refresh_token]
+
+    monkeypatch.setattr(auth_manager_module, "refresh_access_token", refresh)
+
     async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **kwargs):
-        del payload, headers, access_token, base_url, raise_for_status, kwargs
+        del payload, headers, base_url, raise_for_status, kwargs
         nonlocal invalidated_account_id
         if invalidated_account_id is None:
             invalidated_account_id = account_id
         captured_account_ids.append(account_id)
         if account_id == invalidated_account_id:
+            if len(captured_account_ids) == 2:
+                assert access_token == f"refreshed-{account_id}"
             raise proxy_module.ProxyResponseError(
                 401,
                 {"error": {"code": "invalid_api_key", "message": "token invalidated"}},
@@ -960,7 +1051,10 @@ async def test_proxy_responses_repeated_401_after_refresh_fails_over(async_clien
     assert event["type"] == "response.completed"
     assert event["response"]["id"] == "resp_stream_failover"
     assert captured_account_ids[0] == invalidated_account_id
-    assert captured_account_ids[1] != invalidated_account_id
+    assert refreshed_tokens == [f"refresh-{invalidated_account_id}"]
+    assert captured_account_ids[:2] == [invalidated_account_id, invalidated_account_id]
+    assert len(captured_account_ids) == 3
+    assert captured_account_ids[2] != invalidated_account_id
 
 
 @pytest.mark.asyncio
@@ -1737,10 +1831,8 @@ async def test_proxy_responses_native_codex_shape_preserves_vendor_events(async_
 
 
 @pytest.mark.asyncio
-async def test_proxy_responses_native_codex_openai_shape_aborts_incomplete_transport(
-    async_client,
-    monkeypatch,
-):
+@pytest.mark.parametrize("provenance", ["preframe-eof", "raw-eof", "core-eof", "raised"])
+async def test_proxy_responses_native_codex_transport_terminal(async_client, monkeypatch, provenance):
     email = "backend-native-codex-incomplete@example.com"
     raw_account_id = "acc_backend_native_codex_incomplete"
     auth_json = _make_auth_json(raw_account_id, email)
@@ -1748,14 +1840,25 @@ async def test_proxy_responses_native_codex_openai_shape_aborts_incomplete_trans
     response = await async_client.post("/api/accounts/import", files=files)
     assert response.status_code == 200
 
-    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **_kw):
-        yield (
-            'data: {"type":"response.created","sequence_number":0,'
-            '"response":{"id":"resp_native_codex_incomplete","object":"response","status":"in_progress",'
-            '"output":[]}}\n\n'
-        )
+    created = (
+        'data: {"type":"response.created","sequence_number":0,'
+        '"response":{"id":"resp_native_codex_incomplete","object":"response","status":"in_progress",'
+        '"output":[]}}\n\n'
+    )
 
-    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **_kw):
+        if provenance == "preframe-eof":
+            return
+        yield created
+        if provenance == "raised":
+            raise proxy_client_module.ProxyResponseError(
+                502,
+                {"error": {"code": "stream_incomplete", "message": "Upstream closed stream without completion"}},
+                failure_phase="upstream",
+            )
+
+    if provenance != "core-eof":
+        monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
 
     payload = {
         "model": "gpt-5.1",
@@ -1764,21 +1867,68 @@ async def test_proxy_responses_native_codex_openai_shape_aborts_incomplete_trans
         "stream": True,
         "truncation": "disabled",
     }
-    with pytest.raises(proxy_client_module.ProxyResponseError) as exc_info:
-        async with async_client.stream(
-            "POST",
-            "/backend-api/codex/responses",
-            json=payload,
-            headers={
-                "accept": "text/event-stream",
-                "originator": "codex_exec",
-                "user-agent": "codex_exec/0.150.1 (Ubuntu 24.4.0; x86_64) dumb",
-            },
-        ):
-            pass
+    headers = {
+        "accept": "text/event-stream",
+        "originator": "codex_exec",
+        "user-agent": "codex_exec/0.150.1 (Ubuntu 24.4.0; x86_64) dumb",
+    }
+    if provenance == "core-eof":
+        from aiohttp import web
 
-    assert exc_info.value.status_code == 502
-    assert exc_info.value.payload["error"]["code"] == "stream_incomplete"
+        from app.core.config.settings import get_settings
+
+        hits = 0
+
+        async def upstream(request: web.Request) -> web.StreamResponse:
+            nonlocal hits
+            hits += 1
+            await request.read()
+            stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await stream.prepare(request)
+            await stream.write(created.encode())
+            await stream.write_eof()
+            return stream
+
+        origin = web.Application()
+        origin.router.add_post("/codex/responses", upstream)
+        runner = web.AppRunner(origin)
+        await runner.setup()
+        try:
+            await web.TCPSite(runner, "127.0.0.1", 0).start()
+            dashboard = await proxy_module.get_settings_cache().get()
+            monkeypatch.setattr(dashboard, "upstream_stream_transport", "http")
+            monkeypatch.setattr(proxy_client_module, "discover_native_egress_client", lambda: None)
+            with monkeypatch.context() as origin_env:
+                origin_env.setenv("CODEX_LB_UPSTREAM_BASE_URL", f"http://127.0.0.1:{runner.addresses[0][1]}")
+                get_settings.cache_clear()
+                with pytest.raises(proxy_client_module.ProxyResponseError) as exc_info:
+                    await async_client.post("/backend-api/codex/responses", json=payload, headers=headers)
+            assert hits == 1
+            assert exc_info.value.payload["error"]["code"] == "stream_incomplete"
+        finally:
+            get_settings.cache_clear()
+            await runner.cleanup()
+        return
+
+    if provenance in {"raw-eof", "preframe-eof"}:
+        with pytest.raises(proxy_client_module.ProxyResponseError) as exc_info:
+            await async_client.post("/backend-api/codex/responses", json=payload, headers=headers)
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.payload["error"]["code"] == "stream_incomplete"
+        return
+
+    response = await async_client.post("/backend-api/codex/responses", json=payload, headers=headers)
+    assert response.status_code == 200
+    assert "_codex_lb_synthetic_transport_failure" not in response.text
+    assert "_codex_lb_transport_retry_exhausted" not in response.text
+    assert "[DONE]" not in response.text
+    events = list(_iter_sse_events(response.text.splitlines()))
+    (started,) = [event for event in events if event["type"] == "response.created"]
+    (failed,) = [event for event in events if event["type"] == "response.failed"]
+    assert started["response"]["id"] == "resp_native_codex_incomplete"
+    assert failed["response"]["id"] == started["response"]["id"]
+    assert failed["response"]["error"]["code"] == "stream_incomplete"
+    assert failed["response"]["error"]["message"] == "Upstream closed stream without completion"
 
 
 @pytest.mark.asyncio

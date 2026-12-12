@@ -22,6 +22,12 @@ _SSE_LINE_BOUNDARY = re.compile(r"\r\n|\r|\n")
 SSE_KEEPALIVE_FRAME = ": keepalive\n\n"
 CODEX_KEEPALIVE_FRAME = 'event: codex.keepalive\ndata: {"type":"codex.keepalive"}\n\n'
 
+
+def split_sse_lines(text: str) -> list[str]:
+    """Split on CR, LF, or CRLF without splitting Unicode text."""
+    return _SSE_LINE_BOUNDARY.split(text)
+
+
 # The exact single-event shape ``format_sse_event`` emits (and the upstream
 # Codex backend sends): a leading ``event: <type>`` line, one JSON-object
 # ``data:`` line, LF-only framing, and a blank-line terminator. Blocks that
@@ -234,6 +240,7 @@ def sse_block_with_payload(event_block: str, payload: dict[str, JsonValue] | Non
         payload,
         is_local=isinstance(event_block, ParsedSseBlock) and event_block.is_local,
         response_id_is_local=isinstance(event_block, ParsedSseBlock) and event_block.response_id_is_local,
+        is_upstream_keepalive=isinstance(event_block, ParsedSseBlock) and event_block.is_upstream_keepalive,
     )
 
 
@@ -290,8 +297,8 @@ def parse_sse_data_json(event_block: str) -> dict[str, JsonValue] | None:
 def extract_sse_event_type(event_block: str) -> str | None:
     """Read the effective event field using SSE line and field-value rules."""
     event_type = None
-    for raw_line in _SSE_LINE_BOUNDARY.split(event_block):
-        field, value = _parse_sse_field(raw_line)
+    for raw_line in split_sse_lines(event_block):
+        field, value = parse_sse_field(raw_line)
         if field == "event":
             event_type = value
     return event_type
@@ -311,13 +318,13 @@ def extract_sse_data(event_block: str) -> str | None:
 
 def _extract_sse_data_lines(event_block: str) -> list[str] | None:
     data_lines: list[str] = []
-    for raw_line in _SSE_LINE_BOUNDARY.split(event_block):
+    for raw_line in split_sse_lines(event_block):
         if not raw_line:
             continue
         if raw_line.startswith(":"):
             continue
 
-        field, value = _parse_sse_field(raw_line)
+        field, value = parse_sse_field(raw_line)
         if field == "data":
             data_lines.append(value)
 
@@ -326,7 +333,8 @@ def _extract_sse_data_lines(event_block: str) -> list[str] | None:
     return data_lines
 
 
-def _parse_sse_field(line: str) -> tuple[str, str]:
+def parse_sse_field(line: str) -> tuple[str, str]:
+    """Split an SSE field at the first colon and skip its optional space."""
     if ":" not in line:
         return line, ""
     field, value = line.split(":", 1)

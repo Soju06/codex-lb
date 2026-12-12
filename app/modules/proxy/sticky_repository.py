@@ -25,8 +25,17 @@ from app.modules.sticky_sessions.schemas import StickySessionSortBy, StickySessi
 # bind parameters, which this chunk size also respects.
 _DELETE_ENTRIES_CHUNK_SIZE = 250
 
-_ContinuitySource = Literal["session_header", "thread_header", "turn_state"]
+# Typed provenance of a CODEX_SESSION lookup. This is the single owner of the
+# literal: ``affinity._CodexSessionSource`` aliases it so routing policy and
+# repository lookups cannot drift apart. ``history_session`` is the hard,
+# account-local owner of native history/notes state; it has no legacy raw
+# row and never spills over an account cap.
+_ContinuitySource = Literal["session_header", "thread_header", "turn_state", "history_session"]
 _SESSION_HEADER_ABANDONMENT_SCOPE = "session_header"
+
+# The LF sentinel cannot occur in a raw HTTP header key.
+_CODEX_SELECTION_KEY_PREFIX = "\ncodex-lb-affinity-v1"
+_HISTORY_SESSION_KEY_PREFIX = f"{_CODEX_SELECTION_KEY_PREFIX}:history_session:"
 
 # A same-owner TTL refresh upsert only rewrites ``updated_at``. On hot
 # (key, kind) rows, concurrent requests serialize on that row lock, so the
@@ -699,6 +708,8 @@ class StickySessionsRepository:
            default as a key that was never seen, which is fine this long
            after the fact.
         """
+        # Native history and notes stay on their account even after prolonged downtime.
+        retirable_key = ~StickySession.key.startswith(_HISTORY_SESSION_KEY_PREFIX, autoescape=True)
         now_epoch = naive_utc_to_epoch(to_utc_naive(now))
         unavailable_account_ids = select(Account.id).where(
             Account.status.in_((AccountStatus.PAUSED, AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED)),
@@ -709,6 +720,7 @@ class StickySessionsRepository:
             update(StickySession)
             .where(
                 StickySession.kind == StickySessionKind.CODEX_SESSION,
+                retirable_key,
                 or_(
                     StickySession.continuity_abandoned_at.is_(None),
                     StickySession.continuity_abandonment_scope.is_not(None),
@@ -726,6 +738,7 @@ class StickySessionsRepository:
         )
         delete_stmt = delete(StickySession).where(
             StickySession.kind == StickySessionKind.CODEX_SESSION,
+            retirable_key,
             StickySession.continuity_abandoned_at.is_not(None),
             StickySession.continuity_abandonment_scope.is_(None),
             StickySession.continuity_abandoned_at < cutoff_naive,

@@ -45,7 +45,7 @@ from app.core.openai.parsing import _LIFECYCLE_EVENT_TYPES, parse_sse_event_payl
 from app.core.openai.requests import ResponsesRequest
 from app.core.upstream_proxy import ResolvedUpstreamRoute, UpstreamProxyRouteError
 from app.core.utils.sse import CODEX_KEEPALIVE_FRAME as CODEX_KEEPALIVE_FRAME  # noqa: F401
-from app.core.utils.sse import format_sse_event
+from app.core.utils.sse import ParsedSseBlock, format_sse_event
 from app.core.utils.time import utcnow as utcnow
 from app.db.models import (
     Account,
@@ -630,6 +630,7 @@ class _StreamingMixin(_StreamingRetryMixin):
             response_create_lease.release()
             await proxy._load_balancer.release_account_lease(account_response_create_lease)
             account_response_create_lease = None
+            first_is_local = isinstance(first, ParsedSseBlock) and first.is_local
             frame = latencies.parse_event(first, attempt_started_at, lambda: first_observed_at, ttft_reasoning_deltas)
             first_payload, event_type, _ = frame
             event = parse_sse_event_payload(first_payload) if event_type in _LIFECYCLE_EVENT_TYPES else None
@@ -715,8 +716,10 @@ class _StreamingMixin(_StreamingRetryMixin):
                             failure_phase="upstream", failure_detail="upstream_eof_before_terminal_event"
                         )
                     settlement.account_health_error = _facade()._should_penalize_stream_error(code, error_message)
-                    if allow_retry and code == "stream_idle_timeout":
-                        raise _RetryableStreamError(code, upstream_error, exclude_account=True)
+                    if code == "stream_idle_timeout" and (
+                        allow_retry or (preserve_native_failure_lifecycle and first_is_local)
+                    ):
+                        raise _RetryableStreamError(code, upstream_error, exclude_account=True, is_local=first_is_local)
                     if allow_retry and _facade()._is_security_work_authorization_required_error(code, error_message):
                         error_code = _facade()._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE
                         raise _RetryableStreamError(
@@ -725,10 +728,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                         )
                     if allow_retry and _facade()._should_retry_stream_error(code, error_message):
                         raise _RetryableStreamError(code, upstream_error, exclude_account=True)
-                terminal_stream_error = _TerminalStreamError(
-                    error_code or code,
-                    upstream_error,
-                )
+                terminal_stream_error = _TerminalStreamError(error_code or code, upstream_error)
                 if allow_retry:
                     _facade().logger.info(
                         "Not retrying non-recoverable stream failure request_id=%s account_id=%s code=%s",

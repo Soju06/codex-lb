@@ -1293,11 +1293,15 @@ async def test_http_bridge_second_attachment_lookup_handles_revoked_queue_during
     async def register_turn_state(
         target_session: proxy_service._HTTPBridgeSession,
         turn_state: str,
-    ) -> None:
+        *,
+        synthesized: bool = False,
+    ) -> bool:
+        del synthesized
         assert target_session is session
         assert turn_state == "turn-state"
         registration_started.set()
         await registration_release.wait()
+        return True
 
     detach = AsyncMock(wraps=service._detach_http_bridge_request)
     monkeypatch.setattr(service, "_submit_http_bridge_request", submit_request)
@@ -1385,11 +1389,15 @@ async def test_http_bridge_second_attachment_rechecks_revocation_before_marking_
     async def register_turn_state(
         target_session: proxy_service._HTTPBridgeSession,
         turn_state: str,
-    ) -> None:
+        *,
+        synthesized: bool = False,
+    ) -> bool:
+        del synthesized
         assert target_session is session
         assert turn_state == "turn-state"
         registration_started.set()
         await registration_release.wait()
+        return True
 
     detach = AsyncMock(wraps=service._detach_http_bridge_request)
     monkeypatch.setattr(service, "_submit_http_bridge_request", submit_request)

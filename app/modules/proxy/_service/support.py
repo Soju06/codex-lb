@@ -35,6 +35,7 @@ from app.core.resilience.overload import is_local_overload_error_code
 from app.core.types import JsonValue
 from app.core.upstream_proxy import ResolvedUpstreamRoute
 from app.core.utils.locks import fast_lock
+from app.core.utils.retry import parse_retry_after
 from app.core.utils.sse import sse_event_type_from_block
 from app.db.models import Account, StickySessionKind
 from app.modules.api_keys.service import (
@@ -676,11 +677,19 @@ def _request_log_client_fields(
 
 
 class _RetryableStreamError(Exception):
-    def __init__(self, code: str, error: UpstreamError, *, exclude_account: bool = False) -> None:
+    def __init__(
+        self,
+        code: str,
+        error: UpstreamError,
+        *,
+        exclude_account: bool = False,
+        is_local: bool = False,
+    ) -> None:
         super().__init__(code)
         self.code = code
         self.error = error
         self.exclude_account = exclude_account
+        self.is_local = is_local
 
 
 class _WebSocketConnectFailureEmitted(Exception):
@@ -944,6 +953,7 @@ class _RequestLogFailureMetadata:
 class _HTTPBridgeCompletedDeliveryScope:
     active: bool = False
     terminal_enqueued: bool = False
+    detach_requested: bool = False
 
 
 @dataclass(slots=True)
@@ -970,21 +980,28 @@ class _DeferredKeyedStreamHealthPenalty:
 
     def error_at_settlement(self, now: float) -> UpstreamError | None:
         """Keep a quota deadline relative to the original rejection."""
-        if "resets_at" not in self.error and "resets_in_seconds" not in self.error:
-            return self.error
         failure = classify_upstream_failure(
             error_code=self.code, error=self.error, http_status=None, phase="first_event"
         )
         if failure["failure_class"] not in {"rate_limit", "quota"}:
             return self.error
-        deadline = upstream_reset_deadline(self.error, now=self.observed_at)
-        if deadline is not None and deadline <= now:
+        has_metadata = "resets_at" in self.error or "resets_in_seconds" in self.error
+        message_delay = parse_retry_after(self.error.get("message", ""))
+        metadata_deadline = upstream_reset_deadline(self.error, now=self.observed_at) if has_metadata else None
+        deadline = metadata_deadline
+        if deadline is None and failure["failure_class"] == "rate_limit" and message_delay is not None:
+            deadline = upstream_reset_deadline({"resets_in_seconds": message_delay}, now=self.observed_at)
+        if not has_metadata and (failure["failure_class"] != "rate_limit" or message_delay is None):
+            return self.error
+        if metadata_deadline is not None and metadata_deadline <= now:
             return None
         error = self.error.copy()
         error.pop("resets_in_seconds", None)
         error.pop("resets_at", None)
-        if deadline is not None:
+        if deadline is not None and deadline > now:
             error["resets_at"] = deadline
+        if message_delay is not None:
+            error["ignore_message_retry_after"] = True
         return error
 
 
@@ -1056,6 +1073,7 @@ class _WebSocketRequestState:
     # recovery paths re-prepare request states with a fresh started_at, so
     # budget clamps must use this instead of recomputing from started_at.
     bridge_request_deadline: float | None = None
+    downstream_turn_state_synthesized: bool = False
     prewarm_status: str | None = None
     prewarm_latency_ms: int | None = None
     session_previous_gap_ms: int | None = None
@@ -1066,6 +1084,17 @@ class _WebSocketRequestState:
     response_id: str | None = None
     awaiting_response_created: bool = False
     event_queue: asyncio.Queue[str | None] | None = None
+    event_queue_revoked: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set once the HTTP stream has reached its downstream queue-consumer loop.
+    # A request can be pending and already have buffered upstream events before
+    # that point; liveness settlement revokes producers but keeps pre-consumer
+    # queues owned until terminal delivery, while an attached consumer retains
+    # ordered backpressure until it detaches.
+    event_queue_consumer_started: bool = False
+    # Set while the HTTP stream generator is alive but has not yet entered its
+    # queue-consumer loop. Liveness finalization retains this queue for that
+    # delayed generator; explicit detachment clears the ownership marker.
+    event_queue_consumer_attaching: bool = False
     transport: str = _REQUEST_TRANSPORT_WEBSOCKET
     upstream_transport: str | None = _REQUEST_TRANSPORT_WEBSOCKET
     enforce_openai_sdk_contract: bool = True
@@ -1159,6 +1188,8 @@ class _WebSocketRequestState:
     # on, and dropping the anchor there would silently turn a continuation into
     # a context-free fresh turn.
     fresh_upstream_request_is_retry_safe: bool = False
+    # Verified prefix boundary before direct-WebSocket anchor injection.
+    fresh_upstream_request_stored_input_count: int | None = None
     # Memo for the account installation-id stamp applied to ``request_text`` /
     # ``fresh_upstream_request_text`` on the HTTP bridge submit path. The stamp
     # is re-applied at several submit and retry sites; these fields remember the
@@ -1181,6 +1212,7 @@ class _WebSocketRequestState:
     verified_stale_anchor_retry_circuit_key: _HTTPBridgeSessionKey | None = None
     verified_stale_anchor_retry_circuit_generation: tuple[int, float, int, float, int, float, float] | None = None
     verified_stale_anchor_quarantine_generation: int | None = None
+    verified_stale_anchor_quarantine_local_failure_fence: int | None = None
     # The exact half-open lease this request's admission claimed (0.0 when
     # it claimed none); released by the submit finalizer whenever the probe
     # was never dispatched, so no pre-dispatch exit can strand the lease.
@@ -1208,6 +1240,10 @@ class _WebSocketRequestState:
     # stable across client reconnects with the same parent response and body.
     operation_id: str | None = None
     operation_fingerprint: str | None = None
+    # Pre-normalize-parallel_tool_calls Lite requests left ``parallel_tool_calls``
+    # untouched (omitted or ``True``). Record that original state so retries can
+    # match an unresolved pre-deploy operation row instead of creating a new one.
+    legacy_lite_parallel_tool_calls: Literal["omitted", "true"] | None = None
     operation_parent_response_id: str | None = None
     operation_registered: bool = False
     # Account-neutral durable recovery keeps the original operation identity
@@ -1245,6 +1281,7 @@ class _WebSocketRequestState:
     require_security_work_authorized: bool = False
     durable_capability_lineage_required: bool = False
     file_required_preferred_account: bool = False
+    durable_owner_bound_full_resend: bool = False
     bridge_soft_capacity_reroute_allowed: bool = False
     error_code_override: str | None = None
     error_message_override: str | None = None
@@ -1348,12 +1385,30 @@ class _WebSocketRequestState:
     capacity_startup_ready_event: asyncio.Event | None = None
 
 
+def _revoke_http_bridge_event_queue(request_state: _WebSocketRequestState) -> None:
+    """Stop live-event producers while retaining queued bytes for delivery.
+
+    The queue implementation lives with HTTP-bridge request preparation, but
+    terminal bookkeeping and submission cleanup both need the same revocation
+    operation.  Keep this small ownership hook in the shared request-state
+    module so those paths do not import each other and create a cycle.
+    """
+
+    event_queue = request_state.event_queue
+    revoke = getattr(event_queue, "revoke", None)
+    if callable(revoke):
+        revoke()
+    else:
+        request_state.event_queue_revoked.set()
+
+
 @dataclass(frozen=True, slots=True)
 class _HTTPBridgeSessionKey:
     affinity_kind: str
     affinity_key: str
     api_key_id: str | None
     strength: Literal["hard", "soft"] | None = None
+    synthesized_turn_state: bool = field(default=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
         strength = self.strength
@@ -1369,7 +1424,7 @@ class _HTTPBridgeOwnerForward:
     key: _HTTPBridgeSessionKey
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, weakref_slot=True)
 class _HTTPBridgeSession:
     key: _HTTPBridgeSessionKey
     headers: dict[str, str]
@@ -1401,6 +1456,7 @@ class _HTTPBridgeSession:
     upstream_turn_state: str | None = None
     downstream_turn_state: str | None = None
     downstream_turn_state_aliases: set[str] = field(default_factory=set)
+    synthesized_downstream_turn_state_aliases: set[str] = field(default_factory=set)
     previous_response_ids: set[str] = field(default_factory=set)
     # The live session keeps only its current denial tombstone.  Historical
     # ids remain in the process-local fence ledger while prepared requests pin
@@ -1456,6 +1512,7 @@ class _HTTPBridgeSession:
     account_lease: AccountLease | None = None
     upstream_close_attempted: bool = False
     seen_tool_call_keys: dict[ToolCallDedupeKey, None] = field(default_factory=dict)
+    settled_terminal_response_ids: dict[str, None] = field(default_factory=dict)
     upstream_proxy_route_mode: str | None = None
     upstream_proxy_pool_id: str | None = None
     upstream_proxy_endpoint_id: str | None = None
@@ -1711,6 +1768,10 @@ def _pop_websocket_deferred_reasoning_downstream_texts(request_state: _WebSocket
 def _clear_websocket_deferred_reasoning_downstream_texts(request_state: _WebSocketRequestState | None) -> None:
     if request_state is not None:
         request_state.deferred_reasoning_downstream_texts = []
+        event_queue = getattr(request_state, "event_queue", None)
+        release_deferred = getattr(event_queue, "release_deferred_bytes", None)
+        if callable(release_deferred):
+            release_deferred()
 
 
 def _mark_response_create_attempt_observed(

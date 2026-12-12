@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import timezone
 from typing import cast
 
 from app.core import usage as usage_core
 from app.core.balancer import AccountState
 from app.db.models import Account, AccountStatus, AdditionalUsageHistory, UsageHistory
+from app.db.snapshot import clone_row
 from app.modules.proxy._load_balancer.types import RuntimeState
+from app.modules.usage.mappers import usage_history_to_window_row
 
 _UNSET = object()
 
@@ -94,10 +97,15 @@ def clear_quota_error_history(runtime: RuntimeState) -> None:
     runtime.last_non_quota_error_at = None
 
 
-def sync_quota_error_history(runtime: RuntimeState, state: AccountState) -> None:
+def sync_quota_error_history(
+    runtime: RuntimeState,
+    state: AccountState,
+    *,
+    preserve_block_marker: bool = False,
+) -> None:
     if state.error_count == 0:
         clear_quota_error_history(runtime)
-    elif runtime.blocked_at is not None and state.blocked_at is None:
+    elif not preserve_block_marker and runtime.blocked_at is not None and state.blocked_at is None:
         runtime.quota_error_count = 0
 
 
@@ -108,3 +116,60 @@ def clear_error_history(runtime: RuntimeState, *, bump_versions: bool = False) -
     if bump_versions:
         runtime.version += 1
         runtime.health_version += 1
+
+
+def clone_usage_map(
+    rows: Mapping[str, UsageHistory] | None,
+    *,
+    account_ids: frozenset[str] | None = None,
+) -> dict[str, UsageHistory] | None:
+    if rows is None:
+        return None
+    if account_ids is None:
+        return {account_id: clone_row(entry) for account_id, entry in rows.items()}
+    if not account_ids:
+        return None
+    return {account_id: clone_row(entry) for account_id, entry in rows.items() if account_id in account_ids}
+
+
+def resolve_recovery_inputs(
+    account: Account,
+    primary: UsageHistory | AdditionalUsageHistory | None,
+    effective_secondary: UsageHistory | AdditionalUsageHistory | None,
+    latest_secondary: UsageHistory | AdditionalUsageHistory | None | object,
+    recovery_primary: UsageHistory | None | object,
+    recovery_secondary: UsageHistory | None | object,
+) -> tuple[
+    UsageHistory | AdditionalUsageHistory | None,
+    UsageHistory | AdditionalUsageHistory | None,
+    UsageHistory | AdditionalUsageHistory | None | object,
+]:
+    if recovery_primary is _UNSET and recovery_secondary is _UNSET:
+        return primary, effective_secondary, latest_secondary
+    rec_raw_pri = None if recovery_primary is _UNSET else cast("UsageHistory | None", recovery_primary)
+    rec_sec = None if recovery_secondary is _UNSET else cast("UsageHistory | None", recovery_secondary)
+    rec_pri = usage_core.current_primary_usage(rec_raw_pri, rec_sec)
+    rec_eff_sec: UsageHistory | None = rec_sec
+    if (
+        rec_eff_sec is not None
+        and rec_eff_sec.window == "monthly"
+        and rec_eff_sec.used_percent is None
+        and usage_core.capacity_for_plan(account.plan_type, "monthly") is None
+    ):
+        rec_eff_sec = None
+    pri_row = usage_history_to_window_row(rec_pri) if rec_pri is not None else None
+    sec_row = usage_history_to_window_row(rec_sec) if rec_sec is not None else None
+    if pri_row is not None and usage_core.should_use_weekly_primary(pri_row, sec_row):
+        rec_eff_sec = rec_pri
+    return rec_pri, rec_eff_sec, rec_sec
+
+
+def should_preserve_runtime_block_marker(account: Account, state: AccountState, *, now: float) -> bool:
+    return (
+        state.blocked_at is None
+        and state.status == AccountStatus.ACTIVE
+        and account.status == AccountStatus.ACTIVE
+        and account.blocked_at is None
+        and state.cooldown_until is not None
+        and state.cooldown_until > now
+    )

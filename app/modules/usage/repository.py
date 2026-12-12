@@ -12,6 +12,7 @@ from typing import Any, Callable, Literal, cast
 
 from anyio import to_thread
 from sqlalchemy import (
+    BigInteger,
     Integer,
     String,
     and_,
@@ -19,6 +20,7 @@ from sqlalchemy import (
     column,
     delete,
     func,
+    literal,
     literal_column,
     or_,
     select,
@@ -30,6 +32,7 @@ from sqlalchemy import (
 )
 from sqlalchemy import cast as sqlalchemy_cast
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.core.config.settings import get_settings
 from app.core.usage.types import UsageAggregateRow, UsageTrendBucket
@@ -1069,12 +1072,64 @@ class UsageRepository:
         result = await self._session.execute(stmt)
         return {entry.account_id: entry for entry in result.scalars().all()}
 
-    async def history_since(
-        self,
-        account_id: str,
-        window: str,
-        since: datetime,
-    ) -> list[UsageHistory]:
+    async def reset_transition_candidates(
+        self, latest: UsageHistory, *, tolerance_seconds: int, minimum_reset_jump_seconds: int
+    ) -> list[tuple[UsageHistory, UsageHistory]]:
+        """Read possible consecutive reset pairs through the supplied snapshot."""
+        reset_at = latest.reset_at
+        if reset_at is None:
+            return []
+        scope = (UsageHistory.account_id == latest.account_id, _window_clause(latest.window))
+        reset_range = (reset_at - tolerance_seconds, reset_at + tolerance_seconds)
+        row_order = (UsageHistory.recorded_at, UsageHistory.id)
+        snapshot_end = tuple_(*row_order) <= tuple_(literal(latest.recorded_at), literal(latest.id))
+        first_observation = (
+            select(UsageHistory.recorded_at.label("recorded_at"))
+            .where(*scope, snapshot_end, UsageHistory.reset_at.between(*reset_range))
+            .order_by(*row_order)
+            .limit(1)
+            .cte("first_reset_observation")
+        )
+        since = select(first_observation.c.recorded_at).scalar_subquery()
+        predecessor_time = (
+            select(UsageHistory.recorded_at)
+            .where(*scope, UsageHistory.recorded_at < since)
+            .order_by(UsageHistory.recorded_at.desc(), UsageHistory.id.desc())
+            .limit(1)
+            .scalar_subquery()
+        )
+        # Keep every sample in the interval while forming adjacent pairs. The
+        # predecessor timestamp may tie, so include its peers in ID order.
+        ordered = (
+            select(
+                UsageHistory.id,
+                UsageHistory.recorded_at,
+                UsageHistory.reset_at,
+                func.lag(UsageHistory.id).over(order_by=row_order).label("before_id"),
+                func.lag(UsageHistory.reset_at).over(order_by=row_order).label("before_reset_at"),
+            )
+            .where(*scope, snapshot_end, UsageHistory.recorded_at >= func.coalesce(predecessor_time, since))
+            .subquery()
+        )
+        before = aliased(UsageHistory)
+        after = aliased(UsageHistory)
+        stmt = (
+            select(before, after)
+            .select_from(ordered)
+            .join(before, before.id == ordered.c.before_id)
+            .join(after, after.id == ordered.c.id)
+            .where(
+                ordered.c.recorded_at >= since,
+                ordered.c.reset_at.between(*reset_range),
+                sqlalchemy_cast(ordered.c.reset_at, BigInteger) - ordered.c.before_reset_at
+                >= minimum_reset_jump_seconds,
+            )
+            .order_by(ordered.c.recorded_at.desc(), ordered.c.id.desc())
+        )
+        result = await self._session.execute(stmt)
+        return [(left, right) for left, right in result]
+
+    async def history_since(self, account_id: str, window: str, since: datetime) -> list[UsageHistory]:
         stmt = (
             select(UsageHistory)
             .where(

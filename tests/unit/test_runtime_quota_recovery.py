@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from app.core.balancer import AccountState
 from app.db.models import Account, AccountStatus, UsageHistory
 from app.modules.proxy._load_balancer import quota_recovery
 from app.modules.proxy._load_balancer.types import RuntimeState
@@ -164,3 +165,32 @@ def test_runtime_recovery_uses_latest_secondary_instead_of_monthly_projection(
         now=now,
     )
     assert (result == (None, None, None)) is expected_recovered
+
+
+def test_sync_quota_error_history_preserves_count_when_block_marker_preserved() -> None:
+    now = 1_800_000_000.0
+    account = Account(id="live-cooldown", status=AccountStatus.ACTIVE, blocked_at=None, plan_type="plus")
+    runtime = RuntimeState(blocked_at=now - 20, cooldown_until=now + 120, error_count=2, quota_error_count=2)
+    state = AccountState(
+        account_id=account.id,
+        status=AccountStatus.ACTIVE,
+        used_percent=0.0,
+        blocked_at=None,
+        cooldown_until=now + 120,
+        error_count=2,
+    )
+    assert quota_recovery.should_preserve_runtime_block_marker(account, state, now=now) is True
+    quota_recovery.sync_quota_error_history(runtime, state, preserve_block_marker=True)
+    assert runtime.quota_error_count == 2
+
+    retired_state = AccountState(
+        account_id=account.id,
+        status=AccountStatus.ACTIVE,
+        used_percent=0.0,
+        blocked_at=None,
+        cooldown_until=None,
+        error_count=0,
+    )
+    assert quota_recovery.should_preserve_runtime_block_marker(account, retired_state, now=now) is False
+    quota_recovery.sync_quota_error_history(runtime, retired_state, preserve_block_marker=False)
+    assert runtime.quota_error_count == 0

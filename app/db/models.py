@@ -1402,6 +1402,12 @@ class DashboardSettings(Base):
         server_default=text("'capacity_weighted'"),
         nullable=False,
     )
+    subagent_account_preference: Mapped[str] = mapped_column(
+        String,
+        default="off",
+        server_default=text("'off'"),
+        nullable=False,
+    )
     relative_availability_power: Mapped[float] = mapped_column(
         Float,
         default=2.0,
@@ -1580,10 +1586,18 @@ class DashboardSettings(Base):
         server_default=text("3600"),
         nullable=False,
     )
-    limit_warmup_exhausted_threshold_percent: Mapped[float] = mapped_column(
+    limit_warmup_exhausted_threshold_percent_legacy: Mapped[float] = mapped_column(
+        "limit_warmup_exhausted_threshold_percent",
         Float,
         default=99.0,
         server_default=text("99.0"),
+        nullable=False,
+    )
+    limit_warmup_exhausted_threshold_percent: Mapped[float] = mapped_column(
+        "limit_warmup_reset_threshold_percent",
+        Float,
+        default=0.0,
+        server_default=text("0.0"),
         nullable=False,
     )
     limit_warmup_idle_threshold_percent: Mapped[float] = mapped_column(
@@ -2654,6 +2668,15 @@ class HttpBridgeOperationRecord(Base):
         default=HTTP_BRIDGE_SPOOL_FORMAT_ROWS_V1,
         server_default=text("'rows_v1'"),
     )
+    # Versioned, account-neutral transcript material retained for a later
+    # recovery reader.  This release only expands the durable schema; capture
+    # and replay remain unwired until their gated follow-up releases land.
+    transcript_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    response_output_items_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    response_output_items_complete: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    response_replay_input_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    response_replay_input_complete: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    response_replay_input_turn_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=func.now(), server_default=func.now()
     )
@@ -2674,6 +2697,8 @@ class HttpBridgeOperationRecord(Base):
         ),
         Index("idx_http_bridge_operations_session_parent_state", "session_id", "parent_response_id", "state"),
         Index("idx_http_bridge_operations_parent_state", "parent_response_id", "state", "updated_at"),
+        Index("idx_http_bridge_operations_session_state_created", "session_id", "state", "created_at"),
+        Index("idx_http_bridge_operations_response_state", "response_id", "state"),
         Index("idx_http_bridge_operations_state_updated", "state", "updated_at"),
     )
 

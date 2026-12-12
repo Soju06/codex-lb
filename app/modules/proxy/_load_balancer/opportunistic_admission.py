@@ -65,6 +65,8 @@ class StatesBuilder(Protocol):
         latest_primary: Mapping[str, UsageHistory | AdditionalUsageHistory],
         latest_secondary: Mapping[str, UsageHistory | AdditionalUsageHistory],
         latest_monthly: Mapping[str, UsageHistory],
+        standard_latest_primary: Mapping[str, UsageHistory] | None = None,
+        standard_latest_secondary: Mapping[str, UsageHistory] | None = None,
         runtime: dict[str, RuntimeState],
         now: float | None = None,
         routing_policy_override: str | None = None,
@@ -143,9 +145,8 @@ def detached_runtime_snapshot(
     """Copy the runtime as ordinary selection would see it, without touching the live entries.
 
     Every mutable container is copied so a state build on the snapshot can never
-    write through, and leases older than their stale TTL (``now`` is the monotonic
-    clock the leases were acquired on) are expired on the copy the way the live
-    reclaim expires them before it builds states.
+    write through. Stale eligibility uses the same monotonic clock and lease
+    rule as live reclaim.
     """
     snapshot: dict[str, RuntimeState] = {}
     for account_id, runtime in runtime_by_account.items():
@@ -171,7 +172,7 @@ def detached_runtime_snapshot(
             tps_weights=None if runtime.tps_weights is None else dict(runtime.tps_weights),
         )
         for lease in list((detached.leases or {}).values()):
-            if now - lease.acquired_at >= stale_lease_ttl_seconds(lease.kind):
+            if lease.is_stale(now=now, ttl_seconds=stale_lease_ttl_seconds(lease.kind)):
                 apply_lease_release(detached, lease)
         snapshot[account_id] = detached
     return snapshot
@@ -232,6 +233,8 @@ def _observe_selection_states(
         latest_primary=selection_inputs.latest_primary,
         latest_secondary=selection_inputs.latest_secondary,
         latest_monthly=selection_inputs.latest_monthly,
+        standard_latest_primary=getattr(selection_inputs, "standard_latest_primary", None),
+        standard_latest_secondary=getattr(selection_inputs, "standard_latest_secondary", None),
         runtime=runtime_snapshot,
         now=owner._clock.time(),
         routing_policy_override=selection_inputs.routing_policy_override,

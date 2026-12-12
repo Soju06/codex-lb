@@ -29,6 +29,7 @@ type InheritBadgeProps = {
    * input is empty, so a typed override never sits next to an "inherited" hint.
    */
   fallbackValue?: number;
+  inheritedValue?: number;
   /**
    * When set, the reset action is disabled and the reason is shown next to it
    * (a disabled button cannot show a tooltip): clearing this value would make
@@ -45,6 +46,7 @@ export function InheritBadge({
   busy,
   onSave,
   fallbackValue,
+  inheritedValue,
   resetBlockedReason,
 }: InheritBadgeProps) {
   const { t } = useTranslation();
@@ -83,7 +85,7 @@ export function InheritBadge({
     <Badge variant={provenance.source === "env" ? "outline" : "secondary"} className="text-[10px] font-normal">
       {provenance.source === "env"
         ? t("settings.inherit.environment", { value: formatScalar(provenance.envValue) })
-        : t("settings.inherit.default", { value: formatScalar(provenance.default) })}
+        : t("settings.inherit.default", { value: formatScalar(inheritedValue ?? provenance.default) })}
     </Badge>
   );
 }

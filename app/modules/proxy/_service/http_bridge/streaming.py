@@ -5,7 +5,7 @@ import dataclasses
 import json
 import logging
 import math
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from typing import Any, AsyncIterator, Literal, Mapping, TypeVar, cast, get_args
 from uuid import uuid4
@@ -284,9 +284,11 @@ from app.modules.proxy.helpers import (
 from app.modules.proxy.replay_safety import (
     AccountNeutralReplayProjection,
     project_responses_input_for_account_neutral_fresh_replay,
+    responses_input_suffix_has_response_owned_prefix_settling_output_ids,
     responses_input_suffix_matches_pending_tool_calls,
     responses_input_suffix_retains_prior_output,
     responses_payload_is_account_neutral_fresh_replay,
+    responses_suffix_has_response_owned_prefix_settling_output_ids,
 )
 from app.modules.proxy.request_policy import (
     client_reasoning_effort_for_log,
@@ -517,23 +519,37 @@ class _VerifiedDurableFullResend:
         ):
             return None
         input_items = cast(list[JsonValue], payload.input)
-        replay_projection = project_responses_input_for_account_neutral_fresh_replay(
-            input_items,
-            stored_count=stored_count,
-            # Classification only, mirroring classify_durable_full_resend:
-            # inline Responses-Lite developer IDs must remain visible until
-            # the exact-manifest check rejects response-owned messages.
-            preserve_developer_message_ids=True,
-        )
+        replay_input_items = cast(list[JsonValue], payload.replay_safety_input())
         pending_tool_calls = durable_lookup.latest_pending_tool_calls
-        if replay_projection is None:
-            return None
-        safe_fresh_context = _durable_full_resend_suffix_has_safe_context(
-            replay_projection,
+        raw_prefix_settling_rejected = responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            replay_input_items,
+            stored_count=stored_count,
             pending_tool_calls=pending_tool_calls,
         )
-        if not safe_fresh_context and not retains_owner_bound_tool_context(
-            input_items, stored_count=stored_count, pending_tool_calls=pending_tool_calls
+        safe_fresh_context = False
+        if not raw_prefix_settling_rejected:
+            replay_projection = project_responses_input_for_account_neutral_fresh_replay(
+                input_items,
+                stored_count=stored_count,
+                # Classification only, mirroring classify_durable_full_resend:
+                # inline Responses-Lite developer IDs must remain visible until
+                # the exact-manifest check rejects response-owned messages.
+                preserve_developer_message_ids=True,
+            )
+            if replay_projection is not None:
+                safe_fresh_context = _durable_full_resend_suffix_has_safe_context(
+                    replay_projection,
+                    pending_tool_calls=pending_tool_calls,
+                )
+        if not safe_fresh_context and (
+            responses_suffix_has_response_owned_prefix_settling_output_ids(
+                replay_input_items,
+                stored_count=stored_count,
+                pending_tool_calls=pending_tool_calls,
+            )
+            or not retains_owner_bound_tool_context(
+                input_items, stored_count=stored_count, pending_tool_calls=pending_tool_calls
+            )
         ):
             return None
         return cls(
@@ -1820,6 +1836,10 @@ class _HTTPBridgeStreamingMixin:
         # classifier can report it without re-deriving the conjunction.
         durable_full_resend_context_rejection: _AccountNeutralReplayRejection | None = None
         durable_full_resend_retains_required_context_cache: bool | None = None
+        # Set when the raw response-owned-output guard refused a prefix-settling
+        # suffix. That refusal is authoritative and must survive every
+        # account-crossing recovery path, including owner retirement.
+        durable_full_resend_raw_response_owned_rejection = False
         durable_full_resend_proof = _verify_durable_full_resend(payload, durable_lookup)
         durable_full_resend_fresh_bridge_proof: _VerifiedDurableFullResend | None = None
         force_local_recovery_creation = False
@@ -1852,6 +1872,7 @@ class _HTTPBridgeStreamingMixin:
         def classify_durable_full_resend(
             lookup: DurableBridgeLookup,
         ) -> tuple[int | None, str | None, bool, _AccountNeutralReplayRejection | None]:
+            nonlocal durable_full_resend_raw_response_owned_rejection
             anchor_rejection = _durable_full_resend_anchor_rejection(
                 payload,
                 lookup,
@@ -1860,8 +1881,18 @@ class _HTTPBridgeStreamingMixin:
             stored_count = lookup.latest_input_item_count
             if anchor_rejection is not None or stored_count is None or not isinstance(payload.input, list):
                 return None, None, False, anchor_rejection or "anchor_metadata_missing"
+            raw_input_items = cast(list[JsonValue], payload.input)
+            replay_input_items = cast(list[JsonValue], payload.replay_safety_input())
+            if responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+                replay_input_items,
+                stored_count=stored_count,
+                pending_tool_calls=lookup.latest_pending_tool_calls,
+            ):
+                durable_full_resend_raw_response_owned_rejection = True
+            if durable_full_resend_raw_response_owned_rejection:
+                return stored_count, lookup.latest_input_full_fingerprint, False, None
             replay_projection = project_responses_input_for_account_neutral_fresh_replay(
-                cast(list[JsonValue], payload.input),
+                raw_input_items,
                 stored_count=stored_count,
                 # Classification only: inline Responses-Lite developer IDs
                 # must remain visible until the exact-manifest check rejects
@@ -2454,6 +2485,9 @@ class _HTTPBridgeStreamingMixin:
             if not isinstance(payload.input, list):
                 durable_full_resend_context_rejection = "input_not_itemized"
                 return False
+            if durable_full_resend_raw_response_owned_rejection:
+                durable_full_resend_context_rejection = "account_scoped_input"
+                return False
             if durable_full_resend_retains_required_context_cache is None:
                 eligibility_projection = project_responses_input_for_account_neutral_fresh_replay(
                     cast(list[JsonValue], payload.input),
@@ -2640,6 +2674,11 @@ class _HTTPBridgeStreamingMixin:
                 # ``no_durable_lookup`` shape tracked separately.
                 return False
             if durable_lookup.account_id != retiring_account_id:
+                return False
+            # A raw response-owned-output refusal is authoritative: the body
+            # must not be rebuilt and retried on another account, so the
+            # owner-retirement rebind is closed to it too.
+            if durable_full_resend_raw_response_owned_rejection:
                 return False
             # Releasing the owner also releases its conversation anchor. Only a
             # context-preserving client resend can stand alone on its replacement.
@@ -3199,9 +3238,20 @@ class _HTTPBridgeStreamingMixin:
                                 exc_info=True,
                             )
                         else:
+                            if durable_full_resend_raw_response_owned_rejection and (
+                                durable_lookup is None
+                                or durable_lookup.account_id is None
+                                or fresh_turn_state_lookup is None
+                                or fresh_turn_state_lookup.account_id != durable_lookup.account_id
+                            ):
+                                record_account_neutral_replay_rejection("account_scoped_input")
+                                raise
                             if _http_bridge_durable_lookup_allows_turn_state_takeover(fresh_turn_state_lookup):
                                 durable_lookup = fresh_turn_state_lookup
                                 durable_full_resend_context_rejection = None
+                                durable_full_resend_retains_required_context_cache = None
+                                durable_full_resend_fresh_payload = None
+                                durable_full_resend_is_account_neutral = None
                                 if fresh_turn_state_lookup is None:
                                     durable_full_resend_anchor_count = None
                                     durable_full_resend_anchor_fingerprint = None
@@ -4387,6 +4437,7 @@ class _HTTPBridgeStreamingMixin:
                     session,
                     error_code="stream_incomplete",
                     error_message=_HTTP_BRIDGE_LOCAL_RESET_MESSAGE,
+                    preserve_error=exc,
                 )
                 recovery_path = "context_overflow_fresh_turn"
                 retry_payload = _http_bridge_payload_without_previous_response_id(untrimmed_effective_payload)
@@ -4409,6 +4460,7 @@ class _HTTPBridgeStreamingMixin:
                     session,
                     error_code="stream_incomplete",
                     error_message=_HTTP_BRIDGE_LOCAL_RESET_MESSAGE,
+                    preserve_error=exc,
                 )
                 raise
             elif previous_response_rejected_full_resend:
@@ -4419,6 +4471,14 @@ class _HTTPBridgeStreamingMixin:
                     session,
                     error_code="stream_incomplete",
                     error_message=_HTTP_BRIDGE_LOCAL_RESET_MESSAGE,
+                    probe_owner=request_state,
+                    preserve_error=exc,
+                    # Only a proxy-injected anchor is proxy continuity
+                    # evidence. A client-supplied stale anchor must not
+                    # release the active probe lease or alter circuit state.
+                    proxy_continuity_loss_detail=(
+                        "previous_response_not_found" if request_state.proxy_injected_previous_response_id else None
+                    ),
                 )
                 switch_to_account_neutral_replay(
                     event="previous_response_recover_fresh_resend",
@@ -4468,6 +4528,14 @@ class _HTTPBridgeStreamingMixin:
                     session,
                     error_code="stream_incomplete",
                     error_message=_HTTP_BRIDGE_LOCAL_RESET_MESSAGE,
+                    probe_owner=request_state,
+                    preserve_error=exc,
+                    # Preserve raw/client-supplied rejection provenance. Only
+                    # an anchor injected by this bridge may return a probe as
+                    # proxy-side continuity loss.
+                    proxy_continuity_loss_detail=(
+                        "previous_response_not_found" if request_state.proxy_injected_previous_response_id else None
+                    ),
                 )
                 recovery_path = "local_previous_response_same_owner_fresh_replay"
                 retry_previous_response_id = None
@@ -4495,6 +4563,7 @@ class _HTTPBridgeStreamingMixin:
                     session,
                     error_code="stream_incomplete",
                     error_message=_HTTP_BRIDGE_LOCAL_RESET_MESSAGE,
+                    preserve_error=exc,
                 )
                 recovery_path = "local_previous_response_error"
                 retry_payload = effective_payload
@@ -4845,27 +4914,124 @@ class _HTTPBridgeStreamingMixin:
         error_code: str,
         error_message: str,
         preserve_durable_lease: bool = False,
+        probe_owner: object | None = None,
+        proxy_continuity_loss_detail: str | None = None,
+        preserve_error: BaseException | None = None,
     ) -> None:
-        async with self._http_bridge_lock:
-            # Pending settlement below may block or fail before resource close
-            # starts. Transfer canonical routing into detached lifecycle
-            # ownership first so capacity, invalidation, and shutdown continue
-            # to see the live socket and leases throughout that interval.
-            self._detach_http_bridge_session_locked(session.key, expected_session=session)
-        async with session.pending_lock:
-            session.queued_request_count = 0
-        await self._fail_pending_websocket_requests(
-            account=session.account,
-            account_id_value=session.account.id,
-            pending_requests=session.pending_requests,
-            pending_lock=session.pending_lock,
-            error_code=error_code,
-            error_message=error_message,
-            api_key=None,
-            response_create_gate=session.response_create_gate,
-            penalize_account=False,
+        async def cleanup() -> None:
+            cleanup_error: BaseException | None = None
+
+            async def run_step(label: str, operation: Awaitable[Any]) -> bool:
+                """Keep reset teardown moving after a best-effort step fails."""
+                nonlocal cleanup_error
+                try:
+                    await operation
+                    return True
+                except (asyncio.CancelledError, Exception) as exc:
+                    if cleanup_error is None:
+                        cleanup_error = exc
+                    logger.warning(
+                        "HTTP bridge local reset cleanup step failed step=%s bridge_key=%s",
+                        label,
+                        _hash_identifier(session.key.affinity_key),
+                        exc_info=True,
+                    )
+                    return False
+
+            async def detach_session() -> None:
+                session.closed = True
+                async with self._http_bridge_lock:
+                    # Pending settlement below may block or fail before
+                    # resource close starts. Transfer canonical routing into
+                    # detached lifecycle ownership first so capacity,
+                    # invalidation, and shutdown continue to see the live
+                    # socket and leases throughout that interval.
+                    self._detach_http_bridge_session_locked(session.key, expected_session=session)
+
+            async def disarm_pending() -> None:
+                async with session.pending_lock:
+                    session.queued_request_count = 0
+                    if proxy_continuity_loss_detail is not None:
+                        for pending_request_state in session.pending_requests:
+                            pending_attempt = getattr(pending_request_state, "response_create_attempt", None)
+                            if pending_attempt is not None:
+                                pending_attempt.disarmed = True
+
+            async def release_probe() -> None:
+                await self._release_http_bridge_retry_circuit_half_open(
+                    session,
+                    detail=proxy_continuity_loss_detail or "continuity_reset",
+                    probe_owner=probe_owner,
+                    expected_half_open_until=(
+                        getattr(probe_owner, "claimed_half_open_until", None) if probe_owner is not None else None
+                    ),
+                    expected_half_open_generation=(
+                        getattr(probe_owner, "claimed_half_open_generation", None) if probe_owner is not None else None
+                    ),
+                )
+
+            async def detach_disarm_and_release() -> None:
+                # A submitter may append an attempt until it observes the same
+                # lifecycle state. Keep ownership across detach/disarm/release so
+                # reset cannot leave a late undisarmed send behind. Continue
+                # cleanup after errors, but return the probe only when both
+                # routing detachment and attempt disarming succeeded.
+                async with session.lifecycle_lock:
+                    detached = await run_step("detach", detach_session())
+                    disarmed = await run_step("disarm", disarm_pending())
+                    if detached and disarmed and proxy_continuity_loss_detail is not None:
+                        await run_step("probe_release", release_probe())
+
+            await run_step("lifecycle_transition", detach_disarm_and_release())
+
+            # Settlement and socket close can await user-facing queues and
+            # transport cleanup. They intentionally run after lifecycle
+            # ownership is released, but remain inside this shielded cleanup
+            # task so cancellation cannot strand the detached session or lease.
+            await run_step(
+                "pending_settlement",
+                self._fail_pending_websocket_requests(
+                    account=session.account,
+                    account_id_value=session.account.id,
+                    pending_requests=session.pending_requests,
+                    pending_lock=session.pending_lock,
+                    error_code=error_code,
+                    error_message=error_message,
+                    api_key=None,
+                    response_create_gate=session.response_create_gate,
+                    penalize_account=False,
+                ),
+            )
+            await run_step(
+                "session_close",
+                self._close_http_bridge_session(session, release_durable_session=not preserve_durable_lease),
+            )
+            if cleanup_error is not None:
+                raise cleanup_error
+
+        cleanup_task = scheduler_for(self).create_task(
+            cleanup(),
+            name=f"http-bridge-local-reset-{_hash_identifier(session.key.affinity_key)}",
         )
-        await self._close_http_bridge_session(session, release_durable_session=not preserve_durable_lease)
+        try:
+            _, cancellation = await _await_task_deferring_cancellation(cleanup_task)
+        except BaseException as cleanup_error:
+            if preserve_error is None:
+                raise
+            logger.warning(
+                "HTTP bridge local reset cleanup failed; preserving primary error bridge_key=%s",
+                _hash_identifier(session.key.affinity_key),
+                exc_info=True,
+            )
+            raise preserve_error from cleanup_error
+        if cancellation is not None:
+            if preserve_error is not None:
+                logger.warning(
+                    "HTTP bridge local reset cleanup was cancelled; preserving primary error bridge_key=%s",
+                    _hash_identifier(session.key.affinity_key),
+                )
+                raise preserve_error from cancellation
+            raise cancellation
 
     async def _stream_http_bridge_session_events(
         self: Any,
@@ -4975,16 +5141,12 @@ class _HTTPBridgeStreamingMixin:
             selection: _HTTPBridgeRetryCircuitAttemptSelection | None = None,
         ) -> None:
             if selection is None:
-                consecutive_failures = await self._record_http_bridge_retry_circuit_failure(
-                    session,
-                    detail=_HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL,
-                )
-            else:
-                consecutive_failures = await self._record_http_bridge_retry_circuit_failure_for_attempt_selection(
-                    session,
-                    detail=_HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL,
-                    selection=selection,
-                )
+                selection = _http_bridge_retry_circuit_attempt_selection_for_pending_requests((request_state,))
+            consecutive_failures = await self._record_http_bridge_retry_circuit_failure_for_attempt_selection(
+                session,
+                detail=_HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL,
+                selection=selection,
+            )
             observed_response_events = max(
                 request_state.response_event_count,
                 int(

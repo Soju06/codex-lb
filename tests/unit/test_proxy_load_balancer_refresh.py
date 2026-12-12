@@ -33,8 +33,13 @@ from app.db.models import (
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import ApiKeyData
+from app.modules.proxy._load_balancer.quarantine import quarantine_permanent_failure
 from app.modules.proxy._service.support import _http_bridge_session_supports_service_tier
-from app.modules.proxy.account_cache import is_account_routing_unavailable
+from app.modules.proxy.account_cache import (
+    clear_account_routing_unavailable,
+    is_account_routing_unavailable,
+    mark_account_routing_unavailable,
+)
 from app.modules.proxy.load_balancer import (
     ADDITIONAL_QUOTA_DATA_UNAVAILABLE,
     ADDITIONAL_QUOTA_EXHAUSTED,
@@ -351,6 +356,138 @@ async def _repo_factory(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "should_quarantine"),
+    [
+        (AccountStatus.ACTIVE, True),
+        (AccountStatus.REAUTH_REQUIRED, True),
+        (AccountStatus.RATE_LIMITED, True),
+        (AccountStatus.QUOTA_EXCEEDED, True),
+        (AccountStatus.PAUSED, False),
+        (AccountStatus.DEACTIVATED, False),
+    ],
+)
+async def test_permanent_routing_quarantine_preserves_non_routable_lifecycle(status, should_quarantine) -> None:
+    account = _make_account("acc-quarantine")
+    account.status = status
+    account.deactivation_reason = "Existing reason"
+    account.reset_at = 1_700_001_000
+    account.blocked_at = 1_700_000_000
+    accounts = StubAccountsRepository([account])
+    balancer = LoadBalancer(
+        lambda: _repo_factory(accounts, StubUsageRepository({}, {}), StubStickySessionsRepository())
+    )
+
+    try:
+        assert await quarantine_permanent_failure(balancer, account, "token_revoked") is should_quarantine
+        assert account.status is status
+        assert account.reset_at == 1_700_001_000
+        assert account.blocked_at == 1_700_000_000
+        assert is_account_routing_unavailable(account.id) is should_quarantine
+        if should_quarantine:
+            assert len(accounts.status_updates) == 1
+            assert account.deactivation_reason == "Authentication token revoked - re-login required"
+        else:
+            assert not accounts.status_updates
+            assert account.deactivation_reason == "Existing reason"
+    finally:
+        clear_account_routing_unavailable(account.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED])
+async def test_quarantined_quota_blocked_account_excluded_on_additional_quota_while_preserving_quota_state(
+    status: AccountStatus,
+) -> None:
+    from app.core.usage.refresh_scheduler import reconcile_recoverable_account_statuses
+
+    now = utcnow()
+    future_reset = int(now.replace(tzinfo=timezone.utc).timestamp()) + 1800
+    revoked = _make_account("acc-quota-revoked", "quota-revoked@example.com")
+    revoked.status = status
+    revoked.reset_at = future_reset
+    revoked.blocked_at = future_reset - 1700
+    healthy = _make_account("acc-healthy", "healthy@example.com")
+    accounts = StubAccountsRepository([revoked, healthy])
+    usage = StubUsageRepository(primary={}, secondary={})
+    additional_usage = StubAdditionalUsageRepository(
+        primary={
+            revoked.id: _additional_entry(
+                1,
+                account_id=revoked.id,
+                window="primary",
+                used_percent=5.0,
+                reset_at=future_reset,
+                recorded_at=now,
+            ),
+            healthy.id: _additional_entry(
+                2,
+                account_id=healthy.id,
+                window="primary",
+                used_percent=10.0,
+                reset_at=future_reset,
+                recorded_at=now,
+            ),
+        },
+        secondary={
+            revoked.id: _additional_entry(
+                3,
+                account_id=revoked.id,
+                window="secondary",
+                used_percent=5.0,
+                reset_at=future_reset,
+                recorded_at=now,
+            ),
+            healthy.id: _additional_entry(
+                4,
+                account_id=healthy.id,
+                window="secondary",
+                used_percent=10.0,
+                reset_at=future_reset,
+                recorded_at=now,
+            ),
+        },
+    )
+    balancer = LoadBalancer(lambda: _repo_factory(accounts, usage, StubStickySessionsRepository(), additional_usage))
+
+    try:
+        assert await quarantine_permanent_failure(balancer, revoked, "token_revoked") is True
+        assert revoked.status is status
+        assert revoked.reset_at == future_reset
+        assert revoked.deactivation_reason == "Authentication token revoked - re-login required"
+
+        selection = await balancer.select_account(additional_limit_name="codex_spark")
+        assert selection.account is not None
+        assert selection.account.id == healthy.id
+        assert revoked.status is status
+        assert revoked.reset_at == future_reset
+
+        # Even without the local routing overlay, blocks_routing keeps it excluded.
+        clear_account_routing_unavailable(revoked.id)
+        revoked_only = LoadBalancer(
+            lambda: _repo_factory(
+                StubAccountsRepository([revoked]),
+                usage,
+                StubStickySessionsRepository(),
+                additional_usage,
+            )
+        )
+        assert (await revoked_only.select_account(additional_limit_name="codex_spark")).account is None
+
+        recovered = await reconcile_recoverable_account_statuses(
+            accounts_repo=cast(Any, accounts),
+            usage_repo=cast(Any, usage),
+            accounts=[revoked],
+        )
+        assert recovered == 0
+        assert revoked.status is status
+        assert revoked.reset_at == future_reset
+        assert revoked.deactivation_reason == "Authentication token revoked - re-login required"
+    finally:
+        clear_account_routing_unavailable(revoked.id)
+
+
+@pytest.mark.asyncio
 async def test_select_account_reads_cached_usage_once_per_window() -> None:
     account = _make_account("acc-load-balancer")
     now = utcnow()
@@ -635,6 +772,27 @@ async def test_budget_safe_fallback_still_skips_unavailable_accounts() -> None:
 
     assert selection.account is not None
     assert selection.account.id == available_account.id
+
+
+@pytest.mark.asyncio
+async def test_select_account_skips_process_local_routing_mark() -> None:
+    revoked = _make_account("acc-locally-revoked", "revoked@example.com")
+    healthy = _make_account("acc-healthy", "healthy@example.com")
+    accounts_repo = StubAccountsRepository([revoked, healthy])
+    usage_repo = StubUsageRepository(primary={}, secondary={})
+    sticky_repo = StubStickySessionsRepository()
+    balancer = LoadBalancer(lambda: _repo_factory(accounts_repo, usage_repo, sticky_repo))
+
+    mark_account_routing_unavailable(revoked.id)
+    try:
+        selection = await balancer.select_account(
+            routing_strategy="single_account",
+        )
+    finally:
+        clear_account_routing_unavailable(revoked.id)
+
+    assert selection.account is not None
+    assert selection.account.id == healthy.id
 
 
 @pytest.mark.asyncio

@@ -168,6 +168,7 @@ from app.modules.proxy._service.support import (
     _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _account_capacity_wait_payload,
+    _call_with_supported_optional_kwargs,
     _clear_websocket_deferred_reasoning_downstream_texts,
     _clear_websocket_precreated_replay_fallback,
     _clear_websocket_request_error_overrides,
@@ -227,6 +228,7 @@ from app.modules.proxy.helpers import (
     _normalize_error_code,
     is_upstream_model_capacity_error,
 )
+from app.modules.proxy.replay_safety import durable_tool_call_identity
 from app.modules.proxy.tool_call_dedupe import (
     mark_duplicate_tool_call_downstream_event,
     rewrite_parallel_tool_call_text,
@@ -1092,11 +1094,34 @@ _UNSUPPORTED_DURABLE_TOOL_CALL_ITEM_TYPES = frozenset(
 )
 
 
+def _record_http_bridge_downstream_tool_call_identity(
+    request_state: _WebSocketRequestState,
+    *,
+    event_type: str | None,
+    payload: dict[str, JsonValue] | None,
+) -> None:
+    if event_type != "response.output_item.done" or not isinstance(payload, dict):
+        return
+    item = payload.get("item")
+    if not isinstance(item, dict):
+        return
+    call_id = item.get("call_id")
+    if not isinstance(call_id, str) or not call_id:
+        return
+    upstream_identity = request_state.pending_tool_call_identities.get(call_id)
+    if upstream_identity is None:
+        return
+    downstream_identity = durable_tool_call_identity(item)
+    if downstream_identity is not None and downstream_identity != upstream_identity:
+        request_state.downstream_tool_call_identities[call_id] = downstream_identity
+
+
 def _record_http_bridge_tool_call_lifecycle(
     request_state: _WebSocketRequestState,
     *,
     event_type: str | None,
     payload: dict[str, JsonValue] | None,
+    downstream_payload: dict[str, JsonValue] | None = None,
 ) -> None:
     if event_type not in {"response.output_item.added", "response.output_item.done"}:
         return
@@ -1131,6 +1156,16 @@ def _record_http_bridge_tool_call_lifecycle(
         request_state.tool_call_manifest_invalid = True
         return
     target[call_id] = item_type
+    if event_type == "response.output_item.done":
+        identity = durable_tool_call_identity(item)
+        if identity is not None:
+            request_state.pending_tool_call_identities[call_id] = identity
+        if downstream_payload is not None:
+            _record_http_bridge_downstream_tool_call_identity(
+                request_state,
+                event_type=event_type,
+                payload=downstream_payload,
+            )
 
 
 def _response_completed_tool_call_types(payload: dict[str, JsonValue] | None) -> dict[str, str] | None:
@@ -1170,7 +1205,38 @@ def _durable_pending_tool_call_manifest(
         return None
     if terminal_calls and terminal_calls != request_state.pending_tool_call_types:
         return None
-    return dict(request_state.pending_tool_call_types)
+    response = payload.get("response") if isinstance(payload, dict) else None
+    output = response.get("output") if isinstance(response, dict) else None
+    if isinstance(output, list):
+        for item in output:
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("call_id"), str)
+                and item.get("call_id") in terminal_calls
+            ):
+                call_id = item.get("call_id")
+                if isinstance(call_id, str) and durable_tool_call_identity(item) != (
+                    request_state.pending_tool_call_identities.get(call_id)
+                ):
+                    return None
+    manifest: dict[str, str] = {}
+    for call_id, call_type in request_state.pending_tool_call_types.items():
+        upstream_identity = request_state.pending_tool_call_identities.get(call_id, call_type)
+        downstream_identity = request_state.downstream_tool_call_identities.get(call_id)
+        if downstream_identity is not None and downstream_identity != upstream_identity:
+            upstream_parts = upstream_identity.split(":")
+            downstream_parts = downstream_identity.split(":")
+            if (
+                len(upstream_parts) == 3
+                and len(downstream_parts) == 3
+                and upstream_parts[0] == "v1"
+                and downstream_parts[0] == "v1"
+                and upstream_parts[1] == downstream_parts[1]
+            ):
+                manifest[call_id] = f"{upstream_identity}|{downstream_parts[2]}"
+                continue
+        manifest[call_id] = upstream_identity
+    return manifest
 
 
 _SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE = "security_work_authorization_required"
@@ -2961,6 +3027,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             message=error_message,
         )
         previous_response_id_hint = _previous_response_id_from_not_found_message(error_message)
+        raw_payload = payload
         text, payload, event, event_type, event_block = rewrite_parallel_tool_call_text(
             text,
             payload,
@@ -3032,7 +3099,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                 _record_http_bridge_tool_call_lifecycle(
                     matched_request_state,
                     event_type=event_type,
-                    payload=payload,
+                    payload=raw_payload,
+                    downstream_payload=payload,
                 )
                 completed_tool_call = _response_output_item_done_tool_call(payload)
                 if completed_tool_call is not None:
@@ -3048,6 +3116,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                 ):
                     matched_request_state.suppressed_duplicate_tool_call = True
                     return
+                _record_http_bridge_downstream_tool_call_identity(
+                    matched_request_state,
+                    event_type=event_type,
+                    payload=payload,
+                )
                 if event_type in _TEXT_DELTA_EVENT_TYPES:
                     matched_request_state.downstream_visible = True
                 if event_type == "response.created" and matched_request_state.suppress_next_created_downstream:
@@ -3368,7 +3441,9 @@ class _HTTPBridgeUpstreamEventsMixin:
                     session,
                     detail=grouped_terminal_detail,
                     attempt=grouped_request_state.response_create_attempt,
+                    probe_owner=grouped_request_state,
                     terminal_pre_response_frame=True,
+                    proxy_continuity_provenance=bool(grouped_request_state.proxy_injected_previous_response_id),
                 )
                 # A fan-out carrying two or more eventless requests advances the
                 # circuit through its threshold inside this loop, so the anchor
@@ -4088,6 +4163,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         completion_quarantine_clear_fence: int | None = None
         completion_pre_settle_poison_detail: str | None = None
         completion_settles_onto_tombstone = False
+        completion_expected_episode: tuple[float, int, int, int] | None = None
         if (
             event_type == "response.completed"
             and terminal_request_state is not None
@@ -4121,9 +4197,35 @@ class _HTTPBridgeUpstreamEventsMixin:
                 session, local_failure_fence=completion_local_failure_fence
             )
             completion_quarantine_clear_fence = _http_bridge_quarantine_clear_fence(self, session.key)
+            claimed_half_open_episode = getattr(terminal_request_state, "claimed_half_open_episode", None)
+            claimed_half_open_generation = getattr(terminal_request_state, "claimed_half_open_generation", 0)
+            if (
+                isinstance(claimed_half_open_episode, tuple)
+                and len(claimed_half_open_episode) == 3
+                and isinstance(claimed_half_open_generation, int)
+                and claimed_half_open_generation > 0
+            ):
+                completion_expected_episode = (
+                    claimed_half_open_episode[0],
+                    claimed_half_open_episode[1],
+                    claimed_half_open_episode[2],
+                    claimed_half_open_generation,
+                )
             async with self._http_bridge_retry_circuit_lock:
                 pre_settle_state = self._http_bridge_retry_circuits.get(session.key)
                 if pre_settle_state is not None:
+                    if (
+                        completion_expected_episode is None
+                        and pre_settle_state.half_open_owner_token is terminal_request_state
+                    ):
+                        active_half_open_generation = pre_settle_state.half_open_lease_generation
+                        if active_half_open_generation > 0:
+                            completion_expected_episode = (
+                                pre_settle_state.persisted_updated_at_epoch,
+                                pre_settle_state.consecutive_failures,
+                                pre_settle_state.persisted_admission_generation,
+                                active_half_open_generation,
+                            )
                     completion_pre_settle_poison_detail = (
                         pre_settle_state.last_detail
                         if _http_bridge_anchor_poison_detail(pre_settle_state.last_detail) is not None
@@ -4154,6 +4256,19 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # quarantine, and a full resend gets the dead anchor
                 # injected. Keep the episode unsettled; a completion that
                 # can actually register a fresh anchor settles it.
+                if completion_expected_episode is not None:
+                    probe_release_task = scheduler.create_task(
+                        self._release_http_bridge_retry_circuit_half_open(
+                            session,
+                            detail="response_completed_without_anchor",
+                            probe_owner=terminal_request_state,
+                            expected_half_open_generation=completion_expected_episode[3],
+                        ),
+                        name=f"http-bridge-completed-without-anchor-probe-release-{session.durable_session_id}",
+                    )
+                    _, probe_release_cancellation = await _await_task_deferring_cancellation(probe_release_task)
+                    if probe_release_cancellation is not None:
+                        raise probe_release_cancellation
                 completion_circuit_settlement_failed = True
             elif not terminal_request_state.verified_stale_anchor_replay:
                 # A completion replacing a poison episode settles with the
@@ -4162,14 +4277,19 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # the old poisoned anchor stored while the reset row reads
                 # as disproved. The tombstone is erased once the fresh
                 # anchor commits.
-                circuit_settled = await self._clear_http_bridge_retry_circuit(
+                circuit_settled = await _call_with_supported_optional_kwargs(
+                    self._clear_http_bridge_retry_circuit,
                     session,
-                    local_failure_fence=completion_local_failure_fence,
+                    optional_kwargs={
+                        "probe_owner": terminal_request_state,
+                        "local_failure_fence": completion_local_failure_fence,
+                    },
                     settled_detail=(
                         _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
                         if completion_settles_onto_tombstone
                         else None
                     ),
+                    expected_episode=completion_expected_episode,
                 )
                 if not completion_pre_settle_load_succeeded:
                     # The fence above was captured off a failed durable read;
@@ -4706,7 +4826,9 @@ class _HTTPBridgeUpstreamEventsMixin:
                     session,
                     detail=circuit_error_code,
                     attempt=terminal_request_state.response_create_attempt,
+                    probe_owner=terminal_request_state,
                     terminal_pre_response_frame=True,
+                    proxy_continuity_provenance=bool(terminal_request_state.proxy_injected_previous_response_id),
                 )
                 terminal_poison_detail = await self._http_bridge_effective_anchor_poison_detail(
                     session, circuit_error_code

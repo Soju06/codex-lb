@@ -27,10 +27,10 @@ OLD_TO_NEW_REVISION_MAP: dict[str, str] = {
     ),
     "20260410_020000_restore_import_without_overwrite_default_false": "20260409_020000_fix_http_bridge_last_seen_index",
     "20260525_000000_merge_routing_settings_security_heads": "20260513_000000_add_accounts_alias",
-    # Fork stamps share this upstream parent. The idempotent transcript migration
-    # checks existing columns and indexes before applying any missing DDL.
+    # Pre-merge fork transcript stamp descended from the OIDC head and lacks
+    # the subscription-overflow withdrawal; post-merge fork stamps include it.
     "20260914_000001_merge_scim_and_subscription_heads": "20260918_000000_merge_scim_and_overflow_heads",
-    "20260914_010000_add_http_bridge_transcript_core": "20260918_000000_merge_scim_and_overflow_heads",
+    "20260914_010000_add_http_bridge_transcript_core": "20260913_000000_add_oidc_provider_flow",
     "20260924_000000_merge_transcript_and_main_heads": "20260918_000000_merge_scim_and_overflow_heads",
 }
 

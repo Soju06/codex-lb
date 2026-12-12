@@ -3468,6 +3468,157 @@ async def test_http_bridge_transcript_core_migration_upgrade_and_downgrade(tmp_p
         await engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_legacy_79ee944f_transcript_core_upgrade_drops_obsolete_overflow_schema(tmp_path):
+    """A database stamped at legacy 79ee944f runs the guarded overflow withdrawal on upgrade."""
+    from sqlalchemy import inspect as sa_inspect
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'legacy-79ee944f-transcript.sqlite'}"
+    pre_withdrawal_revision = "20260913_000000_add_oidc_provider_flow"
+    transcript_columns = (
+        "transcript_version",
+        "response_output_items_json",
+        "response_output_items_complete",
+        "response_replay_input_json",
+        "response_replay_input_complete",
+        "response_replay_input_turn_count",
+    )
+    transcript_indexes = (
+        "idx_http_bridge_operations_session_state_created",
+        "idx_http_bridge_operations_response_state",
+    )
+
+    assert OLD_TO_NEW_REVISION_MAP["20260914_010000_add_http_bridge_transcript_core"] == pre_withdrawal_revision
+    assert (
+        OLD_TO_NEW_REVISION_MAP["20260914_000001_merge_scim_and_subscription_heads"]
+        == "20260918_000000_merge_scim_and_overflow_heads"
+    )
+    assert (
+        OLD_TO_NEW_REVISION_MAP["20260924_000000_merge_transcript_and_main_heads"]
+        == "20260918_000000_merge_scim_and_overflow_heads"
+    )
+
+    await to_thread.run_sync(lambda: run_upgrade(db_url, pre_withdrawal_revision, bootstrap_legacy=False))
+    engine = create_async_engine(db_url, future=True)
+    try:
+        # Simulate legacy 79ee944f having upgraded from OIDC directly to
+        # 20260914_010000_add_http_bridge_transcript_core without crossing the
+        # subscription-overflow withdrawal or SCIM revisions.
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("ALTER TABLE http_bridge_operations ADD COLUMN transcript_version INTEGER NOT NULL DEFAULT 0")
+            )
+            await conn.execute(text("ALTER TABLE http_bridge_operations ADD COLUMN response_output_items_json TEXT"))
+            await conn.execute(
+                text(
+                    "ALTER TABLE http_bridge_operations "
+                    "ADD COLUMN response_output_items_complete BOOLEAN NOT NULL DEFAULT false"
+                )
+            )
+            await conn.execute(text("ALTER TABLE http_bridge_operations ADD COLUMN response_replay_input_json TEXT"))
+            await conn.execute(
+                text(
+                    "ALTER TABLE http_bridge_operations "
+                    "ADD COLUMN response_replay_input_complete BOOLEAN NOT NULL DEFAULT false"
+                )
+            )
+            await conn.execute(
+                text(
+                    "ALTER TABLE http_bridge_operations "
+                    "ADD COLUMN response_replay_input_turn_count INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX idx_http_bridge_operations_session_state_created "
+                    "ON http_bridge_operations (session_id, state, created_at)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX idx_http_bridge_operations_response_state "
+                    "ON http_bridge_operations (response_id, state)"
+                )
+            )
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO http_bridge_sessions (
+                        id, session_key_kind, session_key_value, session_key_hash,
+                        api_key_scope, owner_instance_id, owner_epoch, state,
+                        created_at, updated_at, last_seen_at
+                    ) VALUES (
+                        'legacy-79ee944f-session', 'conversation', 'legacy-79ee944f-conversation',
+                        'legacy-79ee944f-hash', 'legacy-79ee944f-scope', 'legacy-79ee944f-instance',
+                        1, 'active', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO http_bridge_operations (
+                        operation_id, session_id, request_fingerprint, state,
+                        event_bytes, event_spool_complete, spool_format,
+                        transcript_version, created_at, updated_at
+                    ) VALUES (
+                        'legacy-79ee944f-operation', 'legacy-79ee944f-session',
+                        'legacy-79ee944f-fingerprint', 'completed',
+                        0, 1, 'rows_v1', 7, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text("UPDATE alembic_version SET version_num = '20260914_010000_add_http_bridge_transcript_core'")
+            )
+
+        def _snapshot(sync_conn):
+            inspector = sa_inspect(sync_conn)
+            return {
+                "has_pins": inspector.has_table("model_source_pins"),
+                "has_scim_tokens": inspector.has_table("dashboard_scim_tokens"),
+                "settings_columns": {col["name"] for col in inspector.get_columns("dashboard_settings")},
+                "identity_columns": {col["name"] for col in inspector.get_columns("dashboard_identities")},
+                "op_columns": {col["name"] for col in inspector.get_columns("http_bridge_operations")},
+                "op_indexes": {idx["name"] for idx in inspector.get_indexes("http_bridge_operations")},
+            }
+
+        async with engine.connect() as conn:
+            before = await conn.run_sync(_snapshot)
+        assert before["has_pins"] is True
+        assert {"subscription_overflow_source_id", "subscription_overflow_drain_until"} <= before["settings_columns"]
+        assert all(col in before["op_columns"] for col in transcript_columns)
+        assert all(idx in before["op_indexes"] for idx in transcript_indexes)
+
+        upgraded = await to_thread.run_sync(lambda: run_upgrade(db_url, "head", bootstrap_legacy=False))
+        assert upgraded.current_revision == _HEAD_REVISION
+
+        async with engine.connect() as conn:
+            after = await conn.run_sync(_snapshot)
+            preserved_version = (
+                await conn.execute(
+                    text(
+                        "SELECT transcript_version FROM http_bridge_operations "
+                        "WHERE operation_id = 'legacy-79ee944f-operation'"
+                    )
+                )
+            ).scalar_one()
+
+        assert after["has_pins"] is False
+        assert "subscription_overflow_source_id" not in after["settings_columns"]
+        assert "subscription_overflow_drain_until" not in after["settings_columns"]
+        assert after["has_scim_tokens"] is True
+        assert "user_name" in after["identity_columns"]
+        assert all(col in after["op_columns"] for col in transcript_columns)
+        assert all(idx in after["op_indexes"] for idx in transcript_indexes)
+        assert preserved_version == 7
+        assert not await to_thread.run_sync(lambda: check_schema_drift(db_url))
+    finally:
+        await engine.dispose()
+
+
 # begin bridge continuity abandonment
 
 

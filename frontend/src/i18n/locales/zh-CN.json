@@ -2087,7 +2087,5 @@
   "organisation.automaticAccounts.secret.copy": "复制凭据",
   "organisation.errors.scim_token_not_found": "该凭据已不存在。",
   "accounts.importDialog.selectedFiles": "已选择的文件",
-  "readSnapshot": {
-    "delayed": "更新延迟。正在显示上次准备的数据。"
-  }
+  "readSnapshot.delayed": "更新延迟。正在显示上次准备的数据。"
 }

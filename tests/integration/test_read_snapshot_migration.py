@@ -29,8 +29,8 @@ from tests.integration.test_affinity_identity_migration import migration_url  # 
 
 pytestmark = pytest.mark.integration
 
-_PARENT = "20261211_000000_merge_cache_write_and_model_source_heads"
-_REVISION = "20261211_010000_add_read_snapshots"
+_PARENT = "20261212_060000_add_request_logs_model_source_deleted_index"
+_REVISION = "20261212_070000_add_read_snapshots"
 
 
 def test_read_snapshots_upgrade_downgrade_preserves_accounting(migration_url):  # noqa: F811 - imported pytest fixture

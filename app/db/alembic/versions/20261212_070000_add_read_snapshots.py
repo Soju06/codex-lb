@@ -7,8 +7,8 @@ import re
 import sqlalchemy as sa
 from alembic import op
 
-revision = "20261211_010000_add_read_snapshots"
-down_revision = "20261211_000000_merge_cache_write_and_model_source_heads"
+revision = "20261212_070000_add_read_snapshots"
+down_revision = "20261212_060000_add_request_logs_model_source_deleted_index"
 branch_labels = None
 depends_on = None
 

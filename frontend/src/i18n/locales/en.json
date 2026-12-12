@@ -2087,7 +2087,5 @@
   "organisation.automaticAccounts.secret.copy": "Copy credential",
   "organisation.errors.scim_token_not_found": "That credential no longer exists.",
   "accounts.importDialog.selectedFiles": "Selected files",
-  "readSnapshot": {
-    "delayed": "Updates are delayed. Showing the last prepared data."
-  }
+  "readSnapshot.delayed": "Updates are delayed. Showing the last prepared data."
 }

@@ -5,11 +5,16 @@ import copy
 import json
 import logging
 import re
+import threading
 import time
+import traceback
 from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
 from urllib.parse import unquote_plus
+from weakref import WeakKeyDictionary
 
 from fastapi import Request
 from uvicorn.config import LOGGING_CONFIG
@@ -245,30 +250,68 @@ class _RedactedErrorLogField(str):
     """A quoted error field already masked before the record reaches handlers."""
 
 
-def _render_redacted_record(record: logging.LogRecord, render: Callable[[logging.LogRecord], str]) -> str:
-    if record.msg is not _ERROR_LOG_MESSAGE or not isinstance(record.args, tuple):
-        return _redact_record_text(record, render(record))
+def _get_loop_protected_spans(record: logging.LogRecord) -> tuple[tuple[int, int], ...]:
+    with _LOOP_PROTECTED_SPANS_LOCK:
+        return _LOOP_PROTECTED_SPANS.get(record, ())
 
-    # Keep these pre-redacted arguments opaque to the final pass. The record
-    # prefix, other arguments, and any exception or stack text still go through it.
-    protected = {}
-    args = []
-    for index, value in enumerate(record.args):
-        if isinstance(value, _RedactedErrorLogField):
-            marker = f"__clb_safe_field_{id(record):x}_{index}__"
-            protected[marker] = value
-            args.append(marker)
-        else:
-            args.append(value)
-    rendered_record = copy.copy(record)
-    rendered_record.args = tuple(args)
+
+def _render_with_protected_markers(
+    record: logging.LogRecord,
+    rendered_record: logging.LogRecord,
+    protected: dict[str, str],
+    render: Callable[[logging.LogRecord], str],
+) -> str:
     rendered = render(rendered_record)
     if any(rendered.count(marker) != 1 for marker in protected):
         return _redact_record_text(record, render(record))
     redacted = _redact_record_text(record, rendered)
+    if any(redacted.count(marker) != 1 for marker in protected):
+        return _redact_record_text(record, render(record))
     for marker, value in protected.items():
         redacted = redacted.replace(marker, value, 1)
     return redacted
+
+
+def _render_redacted_record(record: logging.LogRecord, render: Callable[[logging.LogRecord], str]) -> str:
+    if record.msg is _ERROR_LOG_MESSAGE and isinstance(record.args, tuple):
+        # Keep these pre-redacted arguments opaque to the final pass. The record
+        # prefix, other arguments, and any exception or stack text still go through it.
+        protected: dict[str, str] = {}
+        args: list[object] = []
+        for index, value in enumerate(record.args):
+            if isinstance(value, _RedactedErrorLogField):
+                marker = f"__clb_safe_field_{id(record):x}_{index}__"
+                protected[marker] = value
+                args.append(marker)
+            else:
+                args.append(value)
+        if not protected:
+            return _redact_record_text(record, render(record))
+        rendered_record = copy.copy(record)
+        rendered_record.args = tuple(args)
+        return _render_with_protected_markers(record, rendered_record, protected, render)
+
+    spans = _get_loop_protected_spans(record)
+    if not spans or not isinstance(record.msg, str) or record.args:
+        return _redact_record_text(record, render(record))
+
+    protected = {}
+    parts: list[str] = []
+    cursor = 0
+    for index, (start, end) in enumerate(spans):
+        if start < cursor or end > len(record.msg):
+            return _redact_record_text(record, render(record))
+        marker = f"__clb_safe_loop_{id(record):x}_{index}__"
+        if marker in record.msg:
+            return _redact_record_text(record, render(record))
+        parts.append(record.msg[cursor:start])
+        parts.append(marker)
+        protected[marker] = record.msg[start:end]
+        cursor = end
+    parts.append(record.msg[cursor:])
+    rendered_record = copy.copy(record)
+    rendered_record.msg = "".join(parts)
+    return _render_with_protected_markers(record, rendered_record, protected, render)
 
 
 def _redact_path_secret(match: re.Match[str]) -> str:
@@ -563,6 +606,103 @@ _REDACTING_LOOP_HANDLER_MARKER = "_codex_lb_redacting_loop_handler"
 _LOOP_CONTEXT_REDACTION_FAILED = "[REDACTED: loop context redaction failed]"
 
 
+@dataclass(frozen=True, slots=True)
+class _ActiveLoopContextState:
+    context: dict[str, Any]
+    rendered_entries: dict[str, str]
+    protected_keys: frozenset[str]
+
+
+_ACTIVE_LOOP_CONTEXT_STATE: ContextVar[_ActiveLoopContextState | None] = ContextVar(
+    "_ACTIVE_LOOP_CONTEXT_STATE", default=None
+)
+_LOOP_PROTECTED_SPANS_LOCK = threading.Lock()
+_LOOP_PROTECTED_SPANS: WeakKeyDictionary[logging.LogRecord, tuple[tuple[int, int], ...]] = WeakKeyDictionary()
+
+
+def _skip_injected_handle_traceback(msg: str, pos: int) -> int | None:
+    prefix = "\nhandle_traceback: Handle created at (most recent call last):"
+    if not msg.startswith(prefix, pos):
+        return None
+    pos += len(prefix)
+    # ``traceback.format_list`` indents every frame and source line by at least two spaces.
+    while msg.startswith("\n  ", pos):
+        next_break = msg.find("\n", pos + 1)
+        pos = len(msg) if next_break == -1 else next_break
+    return pos
+
+
+def _extract_loop_protected_spans(msg: str, state: _ActiveLoopContextState) -> tuple[tuple[int, int], ...]:
+    message = state.context.get("message") or "Unhandled exception in event loop"
+    if not isinstance(message, str) or not msg.startswith(message):
+        return ()
+    pos = len(message)
+    spans: list[tuple[int, int]] = []
+    handle_tb_checked = "handle_traceback" in state.context or "source_traceback" in state.context
+
+    for key in sorted(state.context):
+        if key in {"message", "exception"}:
+            continue
+        if not handle_tb_checked and key > "handle_traceback":
+            skipped = _skip_injected_handle_traceback(msg, pos)
+            if skipped is not None:
+                pos = skipped
+            handle_tb_checked = True
+        if key in {"source_traceback", "handle_traceback"}:
+            label = "Object" if key == "source_traceback" else "Handle"
+            tb_text = "".join(traceback.format_list(state.context[key])).rstrip()
+            expected = f"\n{key}: {label} created at (most recent call last):\n{tb_text}"
+            if not msg.startswith(expected, pos):
+                return ()
+            pos += len(expected)
+            continue
+        value_text = state.rendered_entries.get(key)
+        if value_text is None:
+            return ()
+        prefix = f"\n{key}: "
+        expected = f"{prefix}{value_text}"
+        if not msg.startswith(expected, pos):
+            return ()
+        if key in state.protected_keys:
+            spans.append((pos + len(prefix), pos + len(expected)))
+        pos += len(expected)
+
+    if not handle_tb_checked:
+        skipped = _skip_injected_handle_traceback(msg, pos)
+        if skipped is not None:
+            pos = skipped
+    if pos != len(msg):
+        return ()
+    return tuple(spans)
+
+
+class _LoopLogRecordFilter(logging.Filter):
+    """Attach pre-redacted context spans from the loop handler to asyncio records."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        state = _ACTIVE_LOOP_CONTEXT_STATE.get()
+        if state is None or record.name != "asyncio" or not isinstance(record.msg, str) or record.args:
+            return True
+        try:
+            spans = _extract_loop_protected_spans(record.msg, state)
+        except Exception:
+            spans = ()
+        if spans:
+            with _LOOP_PROTECTED_SPANS_LOCK:
+                _LOOP_PROTECTED_SPANS[record] = spans
+        return True
+
+
+_LOOP_LOG_RECORD_FILTER = _LoopLogRecordFilter()
+
+
+def _ensure_loop_log_filter() -> None:
+    logger = logging.getLogger("asyncio")
+    with _LOOP_PROTECTED_SPANS_LOCK:
+        if _LOOP_LOG_RECORD_FILTER not in logger.filters:
+            logger.addFilter(_LOOP_LOG_RECORD_FILTER)
+
+
 def _fail_closed_loop_context(context: dict[str, Any]) -> dict[str, Any]:
     """Keep the textual entries and replace every object value with an opaque stand-in."""
     try:
@@ -587,6 +727,7 @@ def install_redacting_loop_exception_handler(loop: asyncio.AbstractEventLoop) ->
     whose object values are all stand-ins, so the report is still emitted but
     no unredacted value ever reaches the delegate.
     """
+    _ensure_loop_log_filter()
     previous = loop.get_exception_handler()
     if previous is not None and getattr(previous, _REDACTING_LOOP_HANDLER_MARKER, False):
         return
@@ -598,6 +739,8 @@ def install_redacting_loop_exception_handler(loop: asyncio.AbstractEventLoop) ->
             previous(target_loop, context)
 
     def _handler(target_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        protected_keys: set[str] = set()
+        rendered_entries: dict[str, str] = {}
         try:
             safe_context = dict(context)
             for key, value in context.items():
@@ -608,14 +751,33 @@ def install_redacting_loop_exception_handler(loop: asyncio.AbstractEventLoop) ->
                 except Exception as exc:
                     # The default handler would call repr() again and lose the
                     # whole report; an opaque stand-in keeps the message line.
-                    safe_context[key] = _RedactedRepr(f"<{type(value).__name__} repr failed: {type(exc).__name__}>")
+                    stand_in = f"<{type(value).__name__} repr failed: {type(exc).__name__}>"
+                    safe_context[key] = _RedactedRepr(stand_in)
+                    rendered_entries[key] = stand_in
                     continue
                 redacted = redact_rendered_log_text(rendered)
                 if redacted != rendered:
                     safe_context[key] = _RedactedRepr(redacted)
+                    protected_keys.add(key)
+                    rendered_entries[key] = redacted
+                else:
+                    rendered_entries[key] = rendered
         except Exception:
             safe_context = _fail_closed_loop_context(context)
-        _delegate(target_loop, safe_context)
+            protected_keys.clear()
+        if protected_keys:
+            state = _ActiveLoopContextState(
+                context=safe_context,
+                rendered_entries=rendered_entries,
+                protected_keys=frozenset(protected_keys),
+            )
+            token = _ACTIVE_LOOP_CONTEXT_STATE.set(state)
+            try:
+                _delegate(target_loop, safe_context)
+            finally:
+                _ACTIVE_LOOP_CONTEXT_STATE.reset(token)
+        else:
+            _delegate(target_loop, safe_context)
 
     setattr(_handler, _REDACTING_LOOP_HANDLER_MARKER, True)
     loop.set_exception_handler(_handler)

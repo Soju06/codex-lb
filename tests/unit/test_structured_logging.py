@@ -626,6 +626,76 @@ def test_error_response_logging_preserves_basic_context(request, formatter_fixtu
         assert "Authorization: [REDACTED]" in output
 
 
+@pytest.mark.parametrize("formatter_fixture", ["text_formatter", "json_formatter"])
+@pytest.mark.parametrize("loop_kind", ["asyncio", "uvloop"])
+def test_loop_handler_error_log_preserves_basic_context_and_fails_closed_on_literal_redacted(
+    request, formatter_fixture, loop_kind
+):
+    import asyncio
+
+    import uvloop
+
+    class _BasicHeaderContext:
+        def __repr__(self) -> str:
+            return "Connection(headers='Authorization: Basic dXNlcjpwYXNz, status=failed')"
+
+    formatter = request.getfixturevalue(formatter_fixture)
+    sink = io.StringIO()
+    handler = logging.StreamHandler(sink)
+    handler.setFormatter(formatter)
+    asyncio_logger = logging.getLogger("asyncio")
+    previous_level = asyncio_logger.level
+    previous_propagate = asyncio_logger.propagate
+    asyncio_logger.addHandler(handler)
+    asyncio_logger.setLevel(logging.ERROR)
+    asyncio_logger.propagate = False
+    loop = asyncio.new_event_loop() if loop_kind == "asyncio" else uvloop.new_event_loop()
+    try:
+        runtime_logging.install_redacting_loop_exception_handler(loop)
+        try:
+            raise RuntimeError("Authorization: [REDACTED], secret=bar")
+        except RuntimeError as exc:
+            loop.call_exception_handler(
+                {
+                    "message": "Authorization: [REDACTED], secret=foo",
+                    "client_connection": _BasicHeaderContext(),
+                    "exception": exc,
+                }
+            )
+    finally:
+        loop.close()
+        asyncio_logger.removeHandler(handler)
+        asyncio_logger.setLevel(previous_level)
+        asyncio_logger.propagate = previous_propagate
+
+    formatted = sink.getvalue()
+    assert "dXNlcjpwYXNz" not in formatted
+    assert "secret=foo" not in formatted
+    assert "secret=bar" not in formatted
+    if formatter_fixture == "json_formatter":
+        parsed = json.loads(formatted)
+        assert parsed["message"] == (
+            "Authorization: [REDACTED]\n"
+            "client_connection: Connection(headers='Authorization: [REDACTED], status=failed')"
+        )
+        assert "RuntimeError: Authorization: [REDACTED]" in parsed["exception"]
+    else:
+        assert "Authorization: [REDACTED]\n" in formatted
+        assert "client_connection: Connection(headers='Authorization: [REDACTED], status=failed')" in formatted
+        assert "RuntimeError: Authorization: [REDACTED]\n" in formatted
+
+
+@pytest.mark.parametrize("formatter_fixture", ["text_formatter", "json_formatter"])
+def test_literal_redacted_authorization_with_trailing_context_still_fails_closed(request, formatter_fixture):
+    formatter = request.getfixturevalue(formatter_fixture)
+    output = _render(formatter, _record("Authorization: [REDACTED], secret=foo", level=logging.ERROR))
+    rendered = json.loads(output)["message"] if formatter_fixture == "json_formatter" else output
+
+    assert "secret=foo" not in rendered
+    assert "secret=" not in rendered
+    assert rendered.rstrip("\n").endswith("Authorization: [REDACTED]")
+
+
 def test_authorization_followed_by_long_whitespace_run_redacts_in_linear_time():
     import time
 

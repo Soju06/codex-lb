@@ -5304,6 +5304,143 @@ async def test_http_bridge_malformed_tool_lifecycle_persists_unknown_manifest(
     assert registration.kwargs["pending_tool_calls"] is None
 
 
+@pytest.mark.asyncio
+async def test_http_bridge_parallel_tool_call_rewrite_preserves_manifest_and_fail_closed_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    register_previous = AsyncMock(return_value=True)
+    monkeypatch.setattr(service, "_register_http_bridge_previous_response_id", register_previous)
+    monkeypatch.setattr(service, "_finalize_websocket_request_state", AsyncMock())
+
+    repeated_args = json.dumps(
+        {
+            "tool_uses": [
+                {"recipient_name": "functions.exec_command", "parameters": {"cmd": "echo hi"}},
+                {"recipient_name": "functions.exec_command", "parameters": {"cmd": "echo hi"}},
+            ]
+        },
+        separators=(",", ":"),
+    )
+    deduped_args = json.dumps(
+        {
+            "tool_uses": [
+                {"recipient_name": "functions.exec_command", "parameters": {"cmd": "echo hi"}},
+            ]
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    upstream_item: dict[str, proxy_service.JsonValue] = {
+        "type": "function_call",
+        "call_id": "call_par",
+        "name": "multi_tool_use.parallel",
+        "arguments": repeated_args,
+    }
+    downstream_item: dict[str, proxy_service.JsonValue] = {
+        **upstream_item,
+        "arguments": deduped_args,
+    }
+
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-parallel-rewrite",
+        response_id="resp_parallel_rewrite",
+        model="gpt-5.6-sol",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=1.0,
+        transport="http",
+        skip_request_log=True,
+        event_queue=asyncio.Queue(),
+    )
+    session = _make_bridge_session(
+        key_value="bridge-parallel-rewrite",
+        pending_requests=deque([request_state]),
+        queued_request_count=1,
+    )
+    for event in (
+        {"type": "response.output_item.added", "response_id": "resp_parallel_rewrite", "item": upstream_item},
+        {"type": "response.output_item.done", "response_id": "resp_parallel_rewrite", "item": upstream_item},
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_parallel_rewrite",
+                "object": "response",
+                "status": "completed",
+                "output": [upstream_item],
+            },
+        },
+    ):
+        await service._process_http_bridge_upstream_text(session, json.dumps(event, separators=(",", ":")))
+
+    registration = register_previous.await_args
+    assert registration is not None
+    manifest = registration.kwargs["pending_tool_calls"]
+    assert manifest is not None
+    assert set(manifest) == {"call_par"}
+
+    from app.modules.proxy.replay_safety import responses_input_suffix_matches_pending_tool_calls
+
+    output_item: proxy_service.JsonValue = {"type": "function_call_output", "call_id": "call_par", "output": "ok"}
+    # Both the rewritten downstream echo and original upstream item satisfy the manifest.
+    assert responses_input_suffix_matches_pending_tool_calls(
+        [downstream_item, output_item], stored_count=1, pending_tool_calls=manifest
+    )
+    assert responses_input_suffix_matches_pending_tool_calls(
+        [upstream_item, output_item], stored_count=1, pending_tool_calls=manifest
+    )
+    # Genuine argument mismatch in replay or between upstream done and completed stays fail-closed.
+    tampered_item: dict[str, proxy_service.JsonValue] = {
+        **downstream_item,
+        "arguments": json.dumps(
+            {"tool_uses": [{"recipient_name": "functions.exec_command", "parameters": {"cmd": "rm -rf /"}}]},
+            separators=(",", ":"),
+        ),
+    }
+    assert not responses_input_suffix_matches_pending_tool_calls(
+        [tampered_item, output_item], stored_count=1, pending_tool_calls=manifest
+    )
+
+    mismatch_register = AsyncMock(return_value=True)
+    monkeypatch.setattr(service, "_register_http_bridge_previous_response_id", mismatch_register)
+    mismatch_state = proxy_service._WebSocketRequestState(
+        request_id="req-parallel-mismatch",
+        response_id="resp_parallel_mismatch",
+        model="gpt-5.6-sol",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=1.0,
+        transport="http",
+        skip_request_log=True,
+        event_queue=asyncio.Queue(),
+    )
+    mismatch_session = _make_bridge_session(
+        key_value="bridge-parallel-mismatch",
+        pending_requests=deque([mismatch_state]),
+        queued_request_count=1,
+    )
+    for event in (
+        {"type": "response.output_item.added", "response_id": "resp_parallel_mismatch", "item": upstream_item},
+        {"type": "response.output_item.done", "response_id": "resp_parallel_mismatch", "item": upstream_item},
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_parallel_mismatch",
+                "object": "response",
+                "status": "completed",
+                "output": [tampered_item],
+            },
+        },
+    ):
+        await service._process_http_bridge_upstream_text(mismatch_session, json.dumps(event, separators=(",", ":")))
+
+    mismatch_registration = mismatch_register.await_args
+    assert mismatch_registration is not None
+    assert mismatch_registration.kwargs["pending_tool_calls"] is None
+
+
 @pytest.mark.parametrize(
     ("upstream_code", "expected_retry_error_code"),
     [
@@ -17429,6 +17566,7 @@ async def test_stream_via_http_bridge_proves_fallback_owner_key_before_legacy_fo
         pytest.param(True, False, True, "acc-1", False, False, id="owner-forward-unsafe-resend"),
         pytest.param(True, False, True, "acc-2", False, False, id="owner-forward-refreshed-account"),
         pytest.param(True, False, True, "acc-2", False, True, id="owner-forward-refreshed-account-raw-output"),
+        pytest.param(True, False, True, None, False, True, id="owner-forward-missing-row-raw-output"),
         pytest.param(True, False, True, "acc-1", False, True, id="owner-forward-same-account-raw-output"),
         pytest.param(True, False, False, "acc-1", False, False, id="owner-forward-refreshed-prefix-mismatch"),
         pytest.param(True, True, True, "acc-1", True, False, id="owner-forward-refreshed-prefix-rejects-stale-cache"),
@@ -17439,7 +17577,7 @@ async def test_stream_via_http_bridge_preserves_context_after_owner_unavailable(
     forward_to_active_owner: bool,
     retains_prior_output: bool,
     takeover_context_matches: bool,
-    takeover_account_id: str,
+    takeover_account_id: str | None,
     refresh_prefix: bool,
     raw_response_owned_output: bool,
 ) -> None:
@@ -17621,16 +17759,20 @@ async def test_stream_via_http_bridge_preserves_context_after_owner_unavailable(
         )
     elif refresh_prefix:
         takeover_prefix_items.append(cast(proxy_service.JsonValue, retained_output))
-    takeover_lookup = replace(
-        durable_lookup,
-        account_id=takeover_account_id,
-        owner_instance_id=None,
-        lease_expires_at=None,
-        latest_input_item_count=len(takeover_prefix_items),
-        latest_input_full_fingerprint=(
-            proxy_service._fingerprint_input_items(takeover_prefix_items) if takeover_context_matches else "f" * 64
-        ),
-        latest_pending_tool_calls=None,
+    takeover_lookup = (
+        None
+        if takeover_account_id is None
+        else replace(
+            durable_lookup,
+            account_id=takeover_account_id,
+            owner_instance_id=None,
+            lease_expires_at=None,
+            latest_input_item_count=len(takeover_prefix_items),
+            latest_input_full_fingerprint=(
+                proxy_service._fingerprint_input_items(takeover_prefix_items) if takeover_context_matches else "f" * 64
+            ),
+            latest_pending_tool_calls=None,
+        )
     )
     monkeypatch.setattr(
         service._durable_bridge,
@@ -17659,6 +17801,8 @@ async def test_stream_via_http_bridge_preserves_context_after_owner_unavailable(
     monkeypatch.setattr(service, "_get_or_create_http_bridge_session", fake_get_or_create_http_bridge_session)
     monkeypatch.setattr(service, "_forward_http_bridge_request_to_owner", fake_forward_http_bridge_request_to_owner)
     monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_http_bridge_session_events)
+    rejected_metric = Mock()
+    monkeypatch.setattr(http_bridge_streaming_module, "_record_continuity_replay_rejected", rejected_metric)
 
     async def collect_chunks() -> list[str]:
         return [
@@ -17690,6 +17834,7 @@ async def test_stream_via_http_bridge_preserves_context_after_owner_unavailable(
         if raw_response_owned_output:
             assert prepared_previous_response_ids == [None]
             assert forwarded_payloads == [payload]
+            rejected_metric.assert_called_once_with(surface="http_bridge", reason="account_scoped_input")
         return
 
     if refresh_prefix:
@@ -17699,6 +17844,8 @@ async def test_stream_via_http_bridge_preserves_context_after_owner_unavailable(
         assert get_or_create_calls == 2
         return
     chunks = await collect_chunks()
+    if raw_response_owned_output:
+        rejected_metric.assert_not_called()
 
     assert chunks == []
     if forward_to_active_owner and retains_prior_output:
@@ -28954,12 +29101,12 @@ async def test_stream_via_http_bridge_projects_plaintext_durable_full_resend_whe
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pending_tool_calls", [{"call_old": "function_call"}, None], ids=["manifest", "no-manifest"])
-@pytest.mark.parametrize("tool_role", [False, True])
+@pytest.mark.parametrize("tool_role_mode", ["function_call_output", "tool_role_string_id", "tool_role_numeric_id"])
 async def test_stream_via_http_bridge_raw_response_owned_rejection_blocks_owner_retirement(
     db_setup: bool,
     monkeypatch: pytest.MonkeyPatch,
     pending_tool_calls: dict[str, str] | None,
-    tool_role: bool,
+    tool_role_mode: str,
 ) -> None:
     """A raw response-owned-output refusal must not retire and retry another account."""
 
@@ -28981,23 +29128,35 @@ async def test_stream_via_http_bridge_raw_response_owned_rejection_blocks_owner_
             "internal_chat_message_metadata_passthrough": owner_metadata,
         },
     ]
+    if tool_role_mode == "tool_role_string_id":
+        tool_output_item: proxy_service.JsonValue = {
+            "role": "tool",
+            "tool_call_id": "call_old",
+            "id": "fc_owner_output",
+            "content": "old output",
+        }
+    elif tool_role_mode == "tool_role_numeric_id":
+        tool_output_item = {
+            "role": "tool",
+            "tool_call_id": "call_old",
+            "id": 123,
+            "content": "old output",
+        }
+    else:
+        tool_output_item = {
+            "type": "function_call_output",
+            "id": "fc_owner_output",
+            "call_id": "call_old",
+            "output": "old output",
+            "internal_chat_message_metadata_passthrough": owner_metadata,
+        }
     payload = proxy_service.ResponsesRequest.model_validate(
         {
             "model": "gpt-5.4",
             "instructions": "hi",
             "input": [
                 *historical_input,
-                (
-                    {"role": "tool", "tool_call_id": "call_old", "id": "fc_owner_output", "content": "old output"}
-                    if tool_role
-                    else {
-                        "type": "function_call_output",
-                        "id": "fc_owner_output",
-                        "call_id": "call_old",
-                        "output": "old output",
-                        "internal_chat_message_metadata_passthrough": owner_metadata,
-                    }
-                ),
+                tool_output_item,
                 {
                     "role": "user",
                     "content": [{"type": "input_text", "text": "next question"}],
@@ -29006,6 +29165,11 @@ async def test_stream_via_http_bridge_raw_response_owned_rejection_blocks_owner_
             ],
         }
     )
+    outbound_input = cast(list[dict[str, Any]], payload.to_payload()["input"])
+    if tool_role_mode == "tool_role_numeric_id":
+        assert "id" not in outbound_input[2]
+    elif tool_role_mode == "tool_role_string_id":
+        assert outbound_input[2]["id"] == "fc_owner_output"
     durable_lookup = proxy_service.DurableBridgeLookup(
         session_id="durable-raw-response-owned-retirement",
         canonical_kind="session_header",

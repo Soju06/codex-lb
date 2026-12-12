@@ -909,11 +909,34 @@ _UNSUPPORTED_DURABLE_TOOL_CALL_ITEM_TYPES = frozenset(
 )
 
 
+def _record_http_bridge_downstream_tool_call_identity(
+    request_state: _WebSocketRequestState,
+    *,
+    event_type: str | None,
+    payload: dict[str, JsonValue] | None,
+) -> None:
+    if event_type != "response.output_item.done" or not isinstance(payload, dict):
+        return
+    item = payload.get("item")
+    if not isinstance(item, dict):
+        return
+    call_id = item.get("call_id")
+    if not isinstance(call_id, str) or not call_id:
+        return
+    upstream_identity = request_state.pending_tool_call_identities.get(call_id)
+    if upstream_identity is None:
+        return
+    downstream_identity = durable_tool_call_identity(item)
+    if downstream_identity is not None and downstream_identity != upstream_identity:
+        request_state.downstream_tool_call_identities[call_id] = downstream_identity
+
+
 def _record_http_bridge_tool_call_lifecycle(
     request_state: _WebSocketRequestState,
     *,
     event_type: str | None,
     payload: dict[str, JsonValue] | None,
+    downstream_payload: dict[str, JsonValue] | None = None,
 ) -> None:
     if event_type not in {"response.output_item.added", "response.output_item.done"}:
         return
@@ -952,6 +975,12 @@ def _record_http_bridge_tool_call_lifecycle(
         identity = durable_tool_call_identity(item)
         if identity is not None:
             request_state.pending_tool_call_identities[call_id] = identity
+        if downstream_payload is not None:
+            _record_http_bridge_downstream_tool_call_identity(
+                request_state,
+                event_type=event_type,
+                payload=downstream_payload,
+            )
 
 
 def _response_completed_tool_call_types(payload: dict[str, JsonValue] | None) -> dict[str, str] | None:
@@ -1005,10 +1034,24 @@ def _durable_pending_tool_call_manifest(
                     request_state.pending_tool_call_identities.get(call_id)
                 ):
                     return None
-    return {
-        call_id: request_state.pending_tool_call_identities.get(call_id, call_type)
-        for call_id, call_type in request_state.pending_tool_call_types.items()
-    }
+    manifest: dict[str, str] = {}
+    for call_id, call_type in request_state.pending_tool_call_types.items():
+        upstream_identity = request_state.pending_tool_call_identities.get(call_id, call_type)
+        downstream_identity = request_state.downstream_tool_call_identities.get(call_id)
+        if downstream_identity is not None and downstream_identity != upstream_identity:
+            upstream_parts = upstream_identity.split(":")
+            downstream_parts = downstream_identity.split(":")
+            if (
+                len(upstream_parts) == 3
+                and len(downstream_parts) == 3
+                and upstream_parts[0] == "v1"
+                and downstream_parts[0] == "v1"
+                and upstream_parts[1] == downstream_parts[1]
+            ):
+                manifest[call_id] = f"{upstream_identity}|{downstream_parts[2]}"
+                continue
+        manifest[call_id] = upstream_identity
+    return manifest
 
 
 _SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE = "security_work_authorization_required"
@@ -2731,6 +2774,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             message=error_message,
         )
         previous_response_id_hint = _previous_response_id_from_not_found_message(error_message)
+        raw_payload = payload
         text, payload, event, event_type, event_block = rewrite_parallel_tool_call_text(
             text,
             payload,
@@ -2800,7 +2844,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                 _record_http_bridge_tool_call_lifecycle(
                     matched_request_state,
                     event_type=event_type,
-                    payload=payload,
+                    payload=raw_payload,
+                    downstream_payload=payload,
                 )
                 completed_tool_call = _response_output_item_done_tool_call(payload)
                 if completed_tool_call is not None:
@@ -2816,6 +2861,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                 ):
                     matched_request_state.suppressed_duplicate_tool_call = True
                     return
+                _record_http_bridge_downstream_tool_call_identity(
+                    matched_request_state,
+                    event_type=event_type,
+                    payload=payload,
+                )
                 if event_type in _TEXT_DELTA_EVENT_TYPES:
                     matched_request_state.downstream_visible = True
                 if event_type == "response.created" and matched_request_state.suppress_next_created_downstream:

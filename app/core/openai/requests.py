@@ -4,12 +4,13 @@ import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ModelWrapValidatorHandler,
     PrivateAttr,
     SerializeAsAny,
     SkipValidation,
@@ -315,6 +316,26 @@ def _is_preserved_non_message_directive(item: Mapping[str, JsonValue]) -> bool:
     return item_type is not None and item_type != "message"
 
 
+def _extract_non_string_tool_output_ids(input_items: list[JsonValue]) -> dict[int, JsonValue]:
+    raw_ids: dict[int, JsonValue] = {}
+    sanitized_index = 0
+    for item in input_items:
+        item_mapping = _json_mapping_or_none(item)
+        if item_mapping is not None and _is_preserved_non_message_directive(item_mapping):
+            sanitized_index += 1
+            continue
+        sanitized_item = _sanitize_interleaved_reasoning_input_item(item)
+        if sanitized_item is None:
+            continue
+        sanitized_mapping = _json_mapping_or_none(sanitized_item)
+        if sanitized_mapping is not None and sanitized_mapping.get("role") == "tool" and "id" in sanitized_mapping:
+            item_id = sanitized_mapping["id"]
+            if not isinstance(item_id, str):
+                raw_ids[sanitized_index] = item_id
+        sanitized_index += 1
+    return raw_ids
+
+
 def _sanitize_input_items(input_items: list[JsonValue]) -> list[JsonValue]:
     sanitized_input: list[JsonValue] = []
     for item in input_items:
@@ -555,8 +576,9 @@ def _normalize_tool_input_item(value: Mapping[str, JsonValue]) -> JsonValue:
         "call_id": resolved_call_id,
         "output": _normalize_tool_output_value(output_value),
     }
-    if "id" in value:
-        normalized["id"] = value["id"]
+    item_id = value.get("id")
+    if isinstance(item_id, str):
+        normalized["id"] = item_id
     return normalized
 
 
@@ -674,13 +696,40 @@ class ResponsesRequest(BaseModel):
     _codex_lb_request_reasoning_effort: str | None = PrivateAttr(default=None)
     _codex_lb_configuration_update_effort: str | None = PrivateAttr(default=None)
     _codex_lb_provider_reasoning_effort_materialized: bool = PrivateAttr(default=False)
+    _codex_lb_raw_tool_output_ids: dict[int, JsonValue] = PrivateAttr(default_factory=dict)
+    _codex_lb_raw_tool_output_input_ref: list[JsonValue] | None = PrivateAttr(default=None)
 
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def _move_input_instruction_messages(cls, data: JsonValue) -> JsonValue:
+    def _move_input_instruction_messages(
+        cls,
+        data: Any,
+        handler: ModelWrapValidatorHandler["ResponsesRequest"],
+    ) -> "ResponsesRequest":
+        if isinstance(data, cls):
+            request = handler(data)
+            if (
+                data._codex_lb_raw_tool_output_ids
+                and data.input is data._codex_lb_raw_tool_output_input_ref
+                and isinstance(request.input, list)
+                and len(request.input) == len(data.input)
+            ):
+                request._codex_lb_raw_tool_output_ids = dict(data._codex_lb_raw_tool_output_ids)
+                request._codex_lb_raw_tool_output_input_ref = request.input
+            return request
         # Compact requests drop ``text`` before upstream, so only this request
         # type can carry JSON mode.
-        return _normalize_responses_input_instructions(data, keep_json_mode_instructions=True)
+        normalized_data = _normalize_responses_input_instructions(data, keep_json_mode_instructions=True)
+        raw_tool_output_ids: dict[int, JsonValue] = {}
+        if is_json_mapping(normalized_data):
+            input_value = normalized_data.get("input")
+            if is_json_list(input_value):
+                raw_tool_output_ids = _extract_non_string_tool_output_ids(input_value)
+        request = handler(normalized_data)
+        if raw_tool_output_ids and isinstance(request.input, list):
+            request._codex_lb_raw_tool_output_ids = raw_tool_output_ids
+            request._codex_lb_raw_tool_output_input_ref = request.input
+        return request
 
     model: str = Field(min_length=1)
     instructions: str
@@ -801,8 +850,36 @@ class ResponsesRequest(BaseModel):
         _normalize_compaction_trigger_singleton(payload)
         return payload
 
+    def replay_safety_input(self) -> JsonValue:
+        """Return ``input`` with raw non-string tool-role ``id`` evidence restored for replay guards."""
+        if (
+            not self._codex_lb_raw_tool_output_ids
+            or not isinstance(self.input, list)
+            or self.input is not self._codex_lb_raw_tool_output_input_ref
+        ):
+            return self.input
+        items = list(self.input)
+        for index, raw_id in self._codex_lb_raw_tool_output_ids.items():
+            if 0 <= index < len(items):
+                item_mapping = _json_mapping_or_none(items[index])
+                if item_mapping is not None:
+                    updated = dict(item_mapping)
+                    updated["id"] = raw_id
+                    items[index] = updated
+        return items
+
     def to_replay_safety_payload(self) -> JsonObject:
-        return _strip_unsupported_fields(self.model_dump_for_forwarding(), strip_replayed_tool_call_namespaces=False)
+        payload = _strip_unsupported_fields(
+            self.model_dump_for_forwarding(),
+            strip_replayed_tool_call_namespaces=False,
+        )
+        if (
+            self._codex_lb_raw_tool_output_ids
+            and isinstance(self.input, list)
+            and self.input is self._codex_lb_raw_tool_output_input_ref
+        ):
+            payload["input"] = self.replay_safety_input()
+        return payload
 
 
 class ResponsesCompactRequest(BaseModel):

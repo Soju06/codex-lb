@@ -460,6 +460,20 @@ def _manifest_call_type(value: str) -> str:
     return parts[1] if len(parts) == 3 and parts[0] == "v1" else value
 
 
+def _manifest_identity_matches(expected: str, actual: str | None) -> bool:
+    if actual is None:
+        return False
+    if actual == expected:
+        return True
+    parts = expected.split(":")
+    if len(parts) != 3 or parts[0] != "v1":
+        return False
+    item_type, digest_field = parts[1], parts[2]
+    if "|" not in digest_field:
+        return False
+    return any(f"v1:{item_type}:{candidate}" == actual for candidate in digest_field.split("|") if candidate)
+
+
 def _pending_prefix_matches_manifest(
     prefix: list[JsonValue],
     pending: Mapping[str, str],
@@ -482,7 +496,9 @@ def _pending_prefix_matches_manifest(
         expected = manifest[call_id]
         if allow_legacy_types and expected == pending[call_id]:
             continue
-        if durable_tool_call_identity(item) != expected or not _caller_is_self_contained(item):
+        if not _manifest_identity_matches(expected, durable_tool_call_identity(item)) or not _caller_is_self_contained(
+            item
+        ):
             return False
     return True
 

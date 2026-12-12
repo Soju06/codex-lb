@@ -863,7 +863,7 @@ def test_settled_historical_nondirect_call_does_not_block_retained_answer() -> N
 
 
 def test_tool_role_normalization_preserves_id_evidence() -> None:
-    request = ResponsesRequest.model_validate(
+    string_request = ResponsesRequest.model_validate(
         {
             "model": "test",
             "instructions": "",
@@ -872,8 +872,75 @@ def test_tool_role_normalization_preserves_id_evidence() -> None:
             ],
         }
     )
+    assert isinstance(string_request.input, list)
+    assert string_request.input[0] == {"type": "function_call_output", "call_id": "c", "output": "ok", "id": "item"}
+    assert string_request.to_payload()["input"] == [
+        {"type": "function_call_output", "call_id": "c", "output": "ok", "id": "item"}
+    ]
+    assert string_request.to_replay_safety_payload()["input"] == [
+        {"type": "function_call_output", "call_id": "c", "output": "ok", "id": "item"}
+    ]
+
+
+@pytest.mark.parametrize("raw_id", [123, None, True, {"raw": 1}])
+def test_tool_role_normalization_omits_non_string_id_outbound_while_preserving_replay_guard(
+    raw_id: JsonValue,
+) -> None:
+    stored_call: dict[str, JsonValue] = {
+        "type": "function_call",
+        "call_id": "c",
+        "name": "lookup",
+        "arguments": "{}",
+    }
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "test",
+            "instructions": "",
+            "input": [
+                {"role": "user", "content": "first question"},
+                stored_call,
+                {"role": "tool", "tool_call_id": "c", "content": "ok", "id": raw_id},
+            ],
+        }
+    )
+    expected_outbound_output = {"type": "function_call_output", "call_id": "c", "output": "ok"}
     assert isinstance(request.input, list)
-    assert request.input[0] == {"type": "function_call_output", "call_id": "c", "output": "ok", "id": "item"}
+    assert request.input[2] == expected_outbound_output
+    assert request.model_dump_for_forwarding()["input"] == [
+        {"role": "user", "content": "first question"},
+        stored_call,
+        expected_outbound_output,
+    ]
+    assert request.to_payload()["input"] == [
+        {"role": "user", "content": "first question"},
+        stored_call,
+        expected_outbound_output,
+    ]
+    expected_replay_output = {"type": "function_call_output", "call_id": "c", "output": "ok", "id": raw_id}
+    replay_payload = request.to_replay_safety_payload()
+    assert replay_payload["input"] == [
+        {"role": "user", "content": "first question"},
+        stored_call,
+        expected_replay_output,
+    ]
+    if raw_id is not None:
+        assert responses_payload_is_account_neutral_fresh_replay(replay_payload) is False
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            cast(list[JsonValue], request.replay_safety_input()),
+            stored_count=2,
+            pending_tool_calls={"c": cast(str, durable_tool_call_identity(stored_call))},
+        )
+        is True
+    )
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            cast(list[JsonValue], request.replay_safety_input()),
+            stored_count=2,
+            pending_tool_calls={"c": cast(str, durable_tool_call_identity(stored_call))},
+        )
+        is False
+    )
 
 
 @pytest.mark.parametrize(
@@ -890,20 +957,31 @@ def test_full_resend_prefix_pending_call_requires_self_contained_shape(field: st
         "name": "lookup",
         "arguments": "{}",
     }
-    stored_call[field] = value
-    stored_input: list[JsonValue] = [
-        {"role": "user", "content": "first question"},
-        stored_call,
-    ]
+    manifest = {"call_current": cast(str, durable_tool_call_identity(stored_call))}
     suffix: list[JsonValue] = [
         {"type": "function_call_output", "call_id": "call_current", "output": "result"},
+    ]
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            [{"role": "user", "content": "first question"}, stored_call, *suffix],
+            stored_count=2,
+            pending_tool_calls=manifest,
+        )
+        is True
+    )
+
+    mutated_call = dict(stored_call)
+    mutated_call[field] = value
+    stored_input: list[JsonValue] = [
+        {"role": "user", "content": "first question"},
+        mutated_call,
     ]
 
     assert (
         responses_input_suffix_matches_pending_tool_calls(
             [*stored_input, *suffix],
             stored_count=len(stored_input),
-            pending_tool_calls={"call_current": "function_call"},
+            pending_tool_calls=manifest,
         )
         is False
     )
@@ -915,6 +993,22 @@ def test_full_resend_suffix_rejects_out_of_order_prefix_settling_outputs() -> No
         {"type": "function_call", "call_id": "call_a", "name": "lookup", "arguments": "{}"},
         {"type": "function_call", "call_id": "call_b", "name": "lookup", "arguments": "{}"},
     ]
+    manifest = {
+        "call_a": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[1]))),
+        "call_b": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[2]))),
+    }
+    in_order_suffix: list[JsonValue] = [
+        {"type": "function_call_output", "call_id": "call_a", "output": "result a"},
+        {"type": "function_call_output", "call_id": "call_b", "output": "result b"},
+    ]
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            [*stored_input, *in_order_suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls=manifest,
+        )
+        is True
+    )
     suffix: list[JsonValue] = [
         {"type": "function_call_output", "call_id": "call_b", "output": "result b"},
         {"type": "function_call_output", "call_id": "call_a", "output": "result a"},
@@ -924,7 +1018,7 @@ def test_full_resend_suffix_rejects_out_of_order_prefix_settling_outputs() -> No
         responses_input_suffix_matches_pending_tool_calls(
             [*stored_input, *suffix],
             stored_count=len(stored_input),
-            pending_tool_calls={"call_a": "function_call", "call_b": "function_call"},
+            pending_tool_calls=manifest,
         )
         is False
     )
@@ -1002,12 +1096,23 @@ def test_full_resend_suffix_validates_prefix_settling_outputs(suffix: list[JsonV
             "arguments": "{}",
         },
     ]
+    manifest = {
+        "call_current": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[1]))),
+    }
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            [*stored_input, {"type": "function_call_output", "call_id": "call_current", "output": "result"}],
+            stored_count=len(stored_input),
+            pending_tool_calls=manifest,
+        )
+        is True
+    )
 
     assert (
         responses_input_suffix_matches_pending_tool_calls(
             [*stored_input, *suffix],
             stored_count=len(stored_input),
-            pending_tool_calls={"call_current": "function_call"},
+            pending_tool_calls=manifest,
         )
         is False
     )

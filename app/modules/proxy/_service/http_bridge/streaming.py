@@ -460,9 +460,10 @@ class _VerifiedDurableFullResend:
         ):
             return None
         input_items = cast(list[JsonValue], payload.input)
+        replay_input_items = cast(list[JsonValue], payload.replay_safety_input())
         pending_tool_calls = durable_lookup.latest_pending_tool_calls
         if responses_input_suffix_has_response_owned_prefix_settling_output_ids(
-            input_items,
+            replay_input_items,
             stored_count=stored_count,
             pending_tool_calls=pending_tool_calls,
         ):
@@ -1641,8 +1642,9 @@ class _HTTPBridgeStreamingMixin:
             if anchor_rejection is not None or stored_count is None or not isinstance(payload.input, list):
                 return None, None, False, anchor_rejection or "anchor_metadata_missing"
             raw_input_items = cast(list[JsonValue], payload.input)
+            replay_input_items = cast(list[JsonValue], payload.replay_safety_input())
             if responses_input_suffix_has_response_owned_prefix_settling_output_ids(
-                raw_input_items,
+                replay_input_items,
                 stored_count=stored_count,
                 pending_tool_calls=lookup.latest_pending_tool_calls,
             ):
@@ -2751,6 +2753,7 @@ class _HTTPBridgeStreamingMixin:
                                 or fresh_turn_state_lookup is None
                                 or fresh_turn_state_lookup.account_id != durable_lookup.account_id
                             ):
+                                record_account_neutral_replay_rejection("account_scoped_input")
                                 raise
                             if _http_bridge_durable_lookup_allows_turn_state_takeover(fresh_turn_state_lookup):
                                 durable_lookup = fresh_turn_state_lookup

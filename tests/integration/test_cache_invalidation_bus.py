@@ -314,6 +314,35 @@ async def test_selection_cache_invalidation_propagates_to_peer(db_setup, poller_
 
 
 @pytest.mark.asyncio
+async def test_selection_cache_invalidation_does_not_self_echo_on_source_poller(db_setup, poller_slot) -> None:
+    """Coalesced selection-cache invalidation must propagate to peers without self-echoing locally."""
+    a_cache = AccountSelectionCache(ttl_seconds=5)
+    b_cache = AccountSelectionCache(ttl_seconds=5)
+
+    poller_a = CacheInvalidationPoller(SessionLocal)
+    poller_a.on_invalidation(NAMESPACE_ACCOUNT_SELECTION, lambda: a_cache.invalidate(propagate=False))
+    set_cache_invalidation_poller(poller_a)
+    poller_b = CacheInvalidationPoller(SessionLocal)
+    poller_b.on_invalidation(NAMESPACE_ACCOUNT_SELECTION, lambda: b_cache.invalidate(propagate=False))
+
+    await poller_a._poll_once()
+    await poller_b._poll_once()
+
+    sentinel_b = cast("SelectionInputs", object())
+    await b_cache.set(sentinel_b)
+    gen_after_local = a_cache.generation
+    a_cache.invalidate()
+    assert a_cache.generation == gen_after_local + 1
+    gen_before_poll = a_cache.generation
+
+    await poller_a._poll_once()
+    assert a_cache.generation == gen_before_poll
+
+    await poller_b._poll_once()
+    assert await b_cache.get() is None
+
+
+@pytest.mark.asyncio
 async def test_password_setup_propagates_settings_to_peer(async_client, db_setup) -> None:
     """First-run setup clears the bootstrap token, and replica B sees that after one poll.
 

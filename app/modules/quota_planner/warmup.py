@@ -761,9 +761,6 @@ class QuotaWarmupService:
         access_token = self._encryptor.decrypt(account.access_token_encrypted)
         upstream_account_id = account.chatgpt_account_id
         usage = WarmupUsage(input_tokens=0, output_tokens=0, cached_input_tokens=0, reasoning_tokens=None)
-        # C2-3 resilience toggles: background probe, no request snapshot to
-        # inherit; take one here so the breaker gate follows the dashboard.
-        bind_resilience_toggles(await get_settings_cache().get())
         async with get_background_session() as session:
             route = await resolve_upstream_route(
                 session,

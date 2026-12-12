@@ -68,6 +68,7 @@ class CacheInvalidationPoller:
         self._known_versions: dict[str, int] = {}
         self._callbacks: dict[str, list[InvalidationCallback]] = {}
         self._pending_bumps: set[str] = set()
+        self._pending_local_bumps: set[str] = set()
         self._consecutive_poll_failures = 0
         self._poll_initialized = False
         self._task: asyncio.Task[None] | None = None
@@ -167,6 +168,17 @@ class CacheInvalidationPoller:
         """
         self._pending_bumps.add(namespace)
 
+    def request_bump_local(self, namespace: str) -> None:
+        """Enqueue a coalesced bump for a namespace already invalidated locally."""
+        self._pending_bumps.add(namespace)
+        self._pending_local_bumps.add(namespace)
+
+    def _requeue_bump(self, namespace: str, *, local: bool) -> None:
+        if local:
+            self.request_bump_local(namespace)
+        else:
+            self.request_bump(namespace)
+
     async def bump(self, namespace: str) -> bool:
         """Publish now, retaining unfinished work for a later poll cycle.
 
@@ -175,7 +187,9 @@ class CacheInvalidationPoller:
         interrupted write may already have committed; a redundant retry is
         safe, while losing its invalidation is not.
         """
+        requeue_local = namespace in self._pending_local_bumps
         self._pending_bumps.discard(namespace)
+        self._pending_local_bumps.discard(namespace)
         succeeded = False
         try:
             for attempt in range(_BUMP_RETRY_ATTEMPTS):
@@ -196,7 +210,7 @@ class CacheInvalidationPoller:
             # Synchronous cleanup also covers cancellation during retry backoff
             # and session cleanup without swallowing the cancellation.
             if not succeeded:
-                self.request_bump(namespace)
+                self._requeue_bump(namespace, local=requeue_local)
 
     async def bump_local(self, namespace: str) -> bool:
         """Bump a namespace this replica has ALREADY invalidated locally.
@@ -296,16 +310,20 @@ class CacheInvalidationPoller:
 
     async def _flush_pending_bumps(self) -> None:
         for namespace in sorted(self._pending_bumps):
+            is_local = namespace in self._pending_local_bumps
             try:
-                await self.bump(namespace)
+                if is_local:
+                    await self.bump_local(namespace)
+                else:
+                    await self.bump(namespace)
             except asyncio.CancelledError:
                 # Defensive if bump() is replaced: cancellation still retains
                 # the current namespace and propagates to the flush owner.
-                self.request_bump(namespace)
+                self._requeue_bump(namespace, local=is_local)
                 raise
             except Exception:
                 # An abnormal raise must not starve later namespaces.
-                self.request_bump(namespace)
+                self._requeue_bump(namespace, local=is_local)
                 logger.warning(
                     "cache_invalidation flush bump raised for namespace %s; kept pending",
                     _NAMESPACE_LOG_LABELS.get(namespace, "unknown"),

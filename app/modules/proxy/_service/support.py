@@ -1488,6 +1488,9 @@ class _HTTPBridgeSession:
     # instead of losing capacity accounting.
     pending_account_lease_releases: list[AccountLease] = field(default_factory=list)
     pending_durable_session_release: bool = False
+    pending_durable_session_release_request_states: list[_WebSocketRequestState] = field(default_factory=list)
+    durable_session_release_in_progress: bool = False
+    durable_session_release_task: asyncio.Task[None] | None = None
     upstream_close_attempted: bool = False
     seen_tool_call_keys: dict[ToolCallDedupeKey, None] = field(default_factory=dict)
     upstream_proxy_route_mode: str | None = None

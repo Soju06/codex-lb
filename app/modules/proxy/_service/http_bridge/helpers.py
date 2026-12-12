@@ -350,6 +350,31 @@ async def _abandon_http_bridge_model_replacement_after_probe(
         raise cancellation
 
 
+def _record_pending_durable_session_release(
+    session: "_HTTPBridgeSession",
+    request_state: "_WebSocketRequestState",
+) -> None:
+    session.pending_durable_session_release = True
+    pending_owners = getattr(session, "pending_durable_session_release_request_states", None)
+    if pending_owners is not None and request_state not in pending_owners:
+        pending_owners.append(request_state)
+
+
+def _clear_pending_durable_session_release_owner(
+    session: "_HTTPBridgeSession",
+    request_state: "_WebSocketRequestState | None",
+) -> None:
+    if request_state is None:
+        return
+    pending_owners = getattr(session, "pending_durable_session_release_request_states", None)
+    if pending_owners is not None:
+        pending_owners[:] = [owner for owner in pending_owners if owner is not request_state]
+
+
+def _has_pending_durable_session_release_owners(session: "_HTTPBridgeSession") -> bool:
+    return bool(getattr(session, "pending_durable_session_release_request_states", None))
+
+
 async def _fail_http_bridge_owner_unavailable_after_probe(
     service: _HTTPBridgeServiceProtocol,
     session: "_HTTPBridgeSession",
@@ -458,7 +483,7 @@ async def _fail_http_bridge_owner_unavailable_after_probe(
                     # may return while the detached session is still tracked
                     # in the background.
                     if defer_durable_release:
-                        session.pending_durable_session_release = True
+                        _record_pending_durable_session_release(session, request_state)
                         await _call_with_supported_optional_kwargs(
                             service._close_http_bridge_session,
                             session,
@@ -473,7 +498,7 @@ async def _fail_http_bridge_owner_unavailable_after_probe(
                 # to the caller.
                 await settle_pending_owner_unavailable()
                 if defer_durable_release:
-                    session.pending_durable_session_release = True
+                    _record_pending_durable_session_release(session, request_state)
                     await _call_with_supported_optional_kwargs(
                         service._close_http_bridge_session,
                         session,
@@ -1959,23 +1984,33 @@ async def _settle_failed_http_bridge_creation(
 async def _release_http_bridge_session_durable_lease_resources(
     service: Any,
     session: "_HTTPBridgeSession",
-) -> None:
+) -> bool:
     durable_session_id = getattr(session, "durable_session_id", None)
     durable_owner_epoch = getattr(session, "durable_owner_epoch", None)
     durable_release_allowed = _http_bridge_durable_release_allowed(service, session)
     durable_release_succeeded = durable_owner_epoch is None
+    durable_release_confirmed_unowned = durable_session_id is None or durable_owner_epoch is None
     if durable_release_allowed:
+        instance_id = _service_get_settings().http_responses_session_bridge_instance_id
         try:
             released = await service._durable_bridge.release_live_session(
                 session_id=durable_session_id,
-                instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                instance_id=instance_id,
                 owner_epoch=durable_owner_epoch,
                 draining=shutdown_state.is_bridge_drain_active(),
             )
             # Fenced releases return the current owner snapshot, while a
             # missing row returns None. Only an ownerless snapshot (or a
-            # missing row) means this generation no longer owns a durable lease.
-            durable_release_succeeded = released is None or getattr(released, "owner_instance_id", None) is None
+            # missing row) means this generation no longer owns a durable lease
+            # for fence retirement; a successor-owned snapshot also confirms
+            # this generation cannot release the row on retry.
+            released_owner_instance_id = getattr(released, "owner_instance_id", None)
+            released_owner_epoch = getattr(released, "owner_epoch", None)
+            durable_release_succeeded = released is None or released_owner_instance_id is None
+            durable_release_confirmed_unowned = durable_release_succeeded or (
+                released_owner_instance_id != instance_id
+                or (released_owner_epoch is not None and released_owner_epoch != durable_owner_epoch)
+            )
         except (asyncio.CancelledError, Exception):
             logger.warning("Failed to release durable HTTP bridge session", exc_info=True)
     # Closing a generation retires its process-local denial slot as well as
@@ -1998,33 +2033,55 @@ async def _release_http_bridge_session_durable_lease_resources(
             owner_epoch=durable_owner_epoch,
             preserve_response_ids=pending_denied_response_ids,
         )
+    return durable_release_confirmed_unowned
 
 
 async def _release_http_bridge_session_durable_lease(
     service: Any,
     session: "_HTTPBridgeSession",
+    *,
+    request_state: "_WebSocketRequestState | None" = None,
 ) -> None:
     """Release a deferred durable session lease after pre-dispatch rollback."""
-    if not getattr(session, "pending_durable_session_release", False):
-        return
-    session.pending_durable_session_release = False
 
     async def release() -> None:
-        await _release_http_bridge_session_durable_lease_resources(service, session)
-        async with service._http_bridge_lock:
-            close_task = getattr(session, "resource_close_task", None)
-            if (
-                service._http_bridge_detached_sessions.get(id(session)) is session
-                and (close_task is None or close_task.done())
-                and not _http_bridge_session_has_account_lease_releases(session)
-                and not getattr(session, "pending_durable_session_release", False)
-            ):
-                service._http_bridge_detached_sessions.pop(id(session), None)
+        released_unowned = False
+        try:
+            released_unowned = await _release_http_bridge_session_durable_lease_resources(service, session)
+        finally:
+            async with service._http_bridge_lock:
+                session.durable_session_release_in_progress = False
+                if getattr(session, "durable_session_release_task", None) is asyncio.current_task():
+                    session.durable_session_release_task = None
+                if released_unowned and not _has_pending_durable_session_release_owners(session):
+                    session.pending_durable_session_release = False
+                close_task = getattr(session, "resource_close_task", None)
+                if (
+                    service._http_bridge_detached_sessions.get(id(session)) is session
+                    and (close_task is None or close_task.done())
+                    and not getattr(session, "durable_session_release_in_progress", False)
+                    and not _http_bridge_session_has_account_lease_releases(session)
+                    and not getattr(session, "pending_durable_session_release", False)
+                    and not _has_pending_durable_session_release_owners(session)
+                ):
+                    service._http_bridge_detached_sessions.pop(id(session), None)
 
-    release_task = scheduler_for(service).create_task(
-        release(),
-        name=f"http-bridge-durable-lease-release-{_hash_identifier(session.key.affinity_key)}",
-    )
+    async with service._http_bridge_lock:
+        _clear_pending_durable_session_release_owner(session, request_state)
+        if not getattr(session, "pending_durable_session_release", False):
+            return
+        if _has_pending_durable_session_release_owners(session):
+            return
+        existing_release = getattr(session, "durable_session_release_task", None)
+        if existing_release is not None and not existing_release.done():
+            release_task = existing_release
+        else:
+            session.durable_session_release_in_progress = True
+            release_task = scheduler_for(service).create_task(
+                release(),
+                name=f"http-bridge-durable-lease-release-{_hash_identifier(session.key.affinity_key)}",
+            )
+            session.durable_session_release_task = release_task
     _, cancellation = await _await_task_deferring_cancellation(release_task)
     if cancellation is not None:
         raise cancellation
@@ -2053,10 +2110,17 @@ async def _close_http_bridge_session_resources(
         attempted_lease_ids,
         failed_account_leases,
     ) = await _release_current_http_bridge_session_account_lease(service, session)
-    if release_durable_session:
-        if getattr(session, "pending_durable_session_release", False):
-            session.pending_durable_session_release = False
-        await _release_http_bridge_session_durable_lease_resources(service, session)
+    if release_durable_session and not _has_pending_durable_session_release_owners(session):
+        if hasattr(session, "durable_session_release_in_progress"):
+            session.durable_session_release_in_progress = True
+        try:
+            released_unowned = await _release_http_bridge_session_durable_lease_resources(service, session)
+        finally:
+            if hasattr(session, "durable_session_release_in_progress"):
+                session.durable_session_release_in_progress = False
+        if released_unowned and not _has_pending_durable_session_release_owners(session):
+            if hasattr(session, "pending_durable_session_release"):
+                session.pending_durable_session_release = False
     upstream_reader = session.upstream_reader
     if upstream_reader is not None:
         if upstream_reader is asyncio.current_task():
@@ -2138,12 +2202,34 @@ async def _close_http_bridge_session(
                 )
                 session.resource_close_task = created
                 return created
-            if release_durable_session and getattr(session, "pending_durable_session_release", False):
-                session.pending_durable_session_release = False
+            if (
+                release_durable_session
+                and getattr(session, "pending_durable_session_release", False)
+                and not _has_pending_durable_session_release_owners(session)
+            ):
+                existing_release = getattr(session, "durable_session_release_task", None)
+                if existing_release is not None and not existing_release.done():
+                    session.resource_close_task = existing_release
+                    return existing_release
+
+                async def retry_durable_release() -> None:
+                    released_unowned = False
+                    try:
+                        released_unowned = await _release_http_bridge_session_durable_lease_resources(service, session)
+                    finally:
+                        async with service._http_bridge_lock:
+                            session.durable_session_release_in_progress = False
+                            if getattr(session, "durable_session_release_task", None) is asyncio.current_task():
+                                session.durable_session_release_task = None
+                            if released_unowned and not _has_pending_durable_session_release_owners(session):
+                                session.pending_durable_session_release = False
+
+                session.durable_session_release_in_progress = True
                 created = scheduler_for(service).create_task(
-                    _release_http_bridge_session_durable_lease_resources(service, session),
+                    retry_durable_release(),
                     name=f"http-bridge-durable-lease-retry-{_hash_identifier(session.key.affinity_key)}",
                 )
+                session.durable_session_release_task = created
                 session.resource_close_task = created
                 return created
             return existing
@@ -2178,8 +2264,10 @@ async def _close_http_bridge_session(
             if (
                 service._http_bridge_detached_sessions.get(id(session)) is session
                 and session.resource_close_task is close_task
+                and not getattr(session, "durable_session_release_in_progress", False)
                 and not _http_bridge_session_has_account_lease_releases(session)
                 and not getattr(session, "pending_durable_session_release", False)
+                and not _has_pending_durable_session_release_owners(session)
             ):
                 service._http_bridge_detached_sessions.pop(id(session), None)
         else:
@@ -2187,8 +2275,10 @@ async def _close_http_bridge_session(
                 if (
                     service._http_bridge_detached_sessions.get(id(session)) is session
                     and session.resource_close_task is close_task
+                    and not getattr(session, "durable_session_release_in_progress", False)
                     and not _http_bridge_session_has_account_lease_releases(session)
                     and not getattr(session, "pending_durable_session_release", False)
+                    and not _has_pending_durable_session_release_owners(session)
                 ):
                     service._http_bridge_detached_sessions.pop(id(session), None)
 

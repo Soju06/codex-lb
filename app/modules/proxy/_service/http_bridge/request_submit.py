@@ -2830,8 +2830,10 @@ class _HTTPBridgeRequestSubmitMixin:
                             request_state.operation_fingerprint = None
                             request_state.operation_parent_response_id = None
         finally:
-            if getattr(session, "pending_durable_session_release", False):
-                await _release_http_bridge_session_durable_lease(self, session)
+            if getattr(session, "pending_durable_session_release", False) or request_state in getattr(
+                session, "pending_durable_session_release_request_states", ()
+            ):
+                await _release_http_bridge_session_durable_lease(self, session, request_state=request_state)
         self._cancel_request_state_api_key_reservation_heartbeat(request_state)
         if request_state.response_create_gate is not None:
             if gate_acquired or request_state.response_create_gate_acquired:

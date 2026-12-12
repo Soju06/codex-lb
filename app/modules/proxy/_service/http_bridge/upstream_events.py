@@ -3854,12 +3854,18 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # injected. Keep the episode unsettled; a completion that
                 # can actually register a fresh anchor settles it.
                 if completion_expected_episode is not None:
-                    await self._release_http_bridge_retry_circuit_half_open(
-                        session,
-                        detail="response_completed_without_anchor",
-                        probe_owner=terminal_request_state,
-                        expected_half_open_generation=completion_expected_episode[3],
+                    probe_release_task = scheduler.create_task(
+                        self._release_http_bridge_retry_circuit_half_open(
+                            session,
+                            detail="response_completed_without_anchor",
+                            probe_owner=terminal_request_state,
+                            expected_half_open_generation=completion_expected_episode[3],
+                        ),
+                        name=f"http-bridge-completed-without-anchor-probe-release-{session.durable_session_id}",
                     )
+                    _, probe_release_cancellation = await _await_task_deferring_cancellation(probe_release_task)
+                    if probe_release_cancellation is not None:
+                        raise probe_release_cancellation
                 completion_circuit_settlement_failed = True
             elif not terminal_request_state.verified_stale_anchor_replay:
                 # A completion replacing a poison episode settles with the

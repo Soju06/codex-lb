@@ -151,6 +151,17 @@ def _http_bridge_retry_circuit_suppression_message(block_reason: str, retry_afte
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _DeferredDurableRetryCircuitSnapshot:
+    consecutive_failures: int
+    cooldown_until: float
+    last_detail: str | None
+    updated_at_epoch: float
+    admission_generation: int
+    elapsed_cooldown_pending: bool
+    is_reset: bool
+
+
 @dataclass(slots=True)
 class _HTTPBridgeRetryCircuitState:
     consecutive_failures: int = 0
@@ -192,6 +203,12 @@ class _HTTPBridgeRetryCircuitState:
     # separate from ``persisted_admission_generation``, which versions a
     # durable replay claim and may be shared by another replica.
     half_open_lease_generation: int = 0
+    # Deferred weaker durable snapshot (e.g. a remote reset) observed while a
+    # local half-open probe still owns the key. Kept separate from the local
+    # lease fence so sibling suppression stays intact while live, and so the
+    # probe owner's next eligible failure writes once against the reset base
+    # without carrying over the retired episode's count or cooldown.
+    deferred_durable_snapshot: _DeferredDurableRetryCircuitSnapshot | None = None
 
     @property
     def half_open_return_pending(self) -> bool:
@@ -999,7 +1016,23 @@ class _HTTPBridgeRetryCircuitMixin:
                 state,
                 now=now_monotonic,
             )
-            defer_durable_snapshot = False
+            durable_reset = (
+                max(0, persisted.consecutive_failures) == 0
+                and persisted_cooldown_until == 0.0
+                and persisted.last_detail is None
+            )
+            # A weaker durable row must not consume its version while the
+            # local probe is still the owner of the in-flight episode.
+            # Once that owner settles (including a neutral return), the
+            # next load needs to see the same row as newer so its reset or
+            # lower failure count can replace the stale local state.
+            defer_durable_snapshot = active_local_probe and (
+                durable_reset
+                or (
+                    persisted.updated_at_epoch > state.persisted_updated_at_epoch
+                    and max(0, persisted.consecutive_failures) < state.consecutive_failures
+                )
+            )
             if not local_failure_is_newer:
                 # No local strike is waiting on its durable write, so the row
                 # is strictly newer knowledge and is adopted wholesale.
@@ -1007,21 +1040,6 @@ class _HTTPBridgeRetryCircuitMixin:
                 # lagging replica clock still replaces the local episode
                 # instead of leaving a settled key suppressed for the rest
                 # of its stale cooldown with a base that no longer exists.
-                durable_reset = (
-                    max(0, persisted.consecutive_failures) == 0
-                    and persisted_cooldown_until == 0.0
-                    and persisted.last_detail is None
-                )
-                # A weaker durable row must not consume its version while the
-                # local probe is still the owner of the in-flight episode.
-                # Once that owner settles (including a neutral return), the
-                # next load needs to see the same row as newer so its reset or
-                # lower failure count can replace the stale local state.
-                defer_durable_snapshot = (
-                    persisted.updated_at_epoch > state.persisted_updated_at_epoch
-                    and active_local_probe
-                    and (durable_reset or max(0, persisted.consecutive_failures) < state.consecutive_failures)
-                )
                 returned_local_probe = state.half_open_return_pending
                 if episode_replaced:
                     # A write this worker did not produce: either the same
@@ -1119,7 +1137,21 @@ class _HTTPBridgeRetryCircuitMixin:
                 state.half_open_owner_session = None
                 state.half_open_owner_token = None
                 state.half_open_lease_generation = 0
-            if not defer_durable_snapshot:
+            if defer_durable_snapshot:
+                state.deferred_durable_snapshot = _DeferredDurableRetryCircuitSnapshot(
+                    consecutive_failures=max(0, persisted.consecutive_failures),
+                    cooldown_until=persisted_cooldown_until,
+                    last_detail=persisted.last_detail,
+                    updated_at_epoch=persisted.updated_at_epoch,
+                    admission_generation=getattr(persisted, "admission_generation", 0),
+                    elapsed_cooldown_pending=bool(
+                        positive_durable_cooldown_elapsed
+                        and max(0, persisted.consecutive_failures) >= _HTTP_BRIDGE_RETRY_CIRCUIT_FAILURE_THRESHOLD
+                    ),
+                    is_reset=durable_reset,
+                )
+            else:
+                state.deferred_durable_snapshot = None
                 if durable_snapshot_is_new:
                     state.elapsed_durable_cooldown_pending = bool(
                         positive_durable_cooldown_elapsed
@@ -1466,7 +1498,21 @@ class _HTTPBridgeRetryCircuitMixin:
                             state.half_open_owner_session = None
                             state.half_open_owner_token = None
                             state.half_open_lease_generation = 0
-                        if not defer_durable_snapshot:
+                        if defer_durable_snapshot:
+                            state.deferred_durable_snapshot = _DeferredDurableRetryCircuitSnapshot(
+                                consecutive_failures=max(0, persisted.consecutive_failures),
+                                cooldown_until=persisted_cooldown_until,
+                                last_detail=persisted.last_detail,
+                                updated_at_epoch=persisted.updated_at_epoch,
+                                admission_generation=getattr(persisted, "admission_generation", 0),
+                                elapsed_cooldown_pending=bool(
+                                    positive_durable_cooldown_elapsed
+                                    and max(0, persisted.consecutive_failures) >= threshold
+                                ),
+                                is_reset=durable_reset,
+                            )
+                        else:
+                            state.deferred_durable_snapshot = None
                             if episode_replaced or session.key not in self._http_bridge_retry_circuit_loaded_keys:
                                 # Persist consumes this snapshot just like load.
                                 # Keep its one-shot transition, without rearming
@@ -2056,6 +2102,8 @@ class _HTTPBridgeRetryCircuitMixin:
         poison_class_failure = _http_bridge_anchor_poison_detail(detail) is not None
         quarantine_poisoned_anchor = False
         quarantine_cooldown_remaining = 0.0
+        revoke_retired_poison_quarantine = False
+        retired_quarantine_generation: int | None = None
         recorded_failures: int | None = None
         # The registry mutation and its durable write hold the key lock
         # together: a settle for this key either completes before the strike
@@ -2111,6 +2159,34 @@ class _HTTPBridgeRetryCircuitMixin:
                     )
                     state.last_touched_monotonic = now
                     state.last_failure_monotonic = now
+                    if claimed_probe is not None and state.deferred_durable_snapshot is not None:
+                        deferred = state.deferred_durable_snapshot
+                        state.deferred_durable_snapshot = None
+                        reset_changed_local_episode = (
+                            deferred.is_reset
+                            and self._http_bridge_reset_changes_local_episode(state, episode_replaced=True)
+                        )
+                        state.consecutive_failures = deferred.consecutive_failures
+                        state.cooldown_until = deferred.cooldown_until
+                        state.last_detail = deferred.last_detail
+                        state.elapsed_durable_cooldown_pending = deferred.elapsed_cooldown_pending
+                        state.persisted_updated_at_epoch = deferred.updated_at_epoch
+                        state.persisted_admission_generation = deferred.admission_generation
+                        state.poison_anchor_cleared = False
+                        state.owed_poison_detail = (
+                            deferred.last_detail
+                            if _http_bridge_anchor_poison_detail(deferred.last_detail) is not None
+                            else None
+                        )
+                        if deferred.is_reset:
+                            state.consumed_half_open_return_generation = state.half_open_return_generation
+                            if reset_changed_local_episode:
+                                state.durable_reset_generation += 1
+                            if not poison_class_failure and _http_bridge_session_key_poison_quarantined(
+                                self, session.key
+                            ):
+                                revoke_retired_poison_quarantine = True
+                                retired_quarantine_generation = _http_bridge_quarantine_clear_fence(self, session.key)
                     if claimed_probe is not None or not (
                         self._http_bridge_retry_circuit_has_active_half_open_lease(state, now=now)
                     ):
@@ -2197,6 +2273,12 @@ class _HTTPBridgeRetryCircuitMixin:
                     # Captured so a lost cross-replica race can revoke exactly
                     # this speculative arm and nothing re-armed after it.
                     armed_quarantine_generation = _http_bridge_quarantine_generation(self, session.key)
+                elif revoke_retired_poison_quarantine:
+                    _revoke_http_bridge_poison_quarantine(
+                        self,
+                        session.key,
+                        generation=retired_quarantine_generation,
+                    )
                 recorded_failures = await self._record_http_bridge_retry_circuit_failure_locked(
                     session,
                     state,
@@ -2755,26 +2837,26 @@ class _HTTPBridgeRetryCircuitMixin:
         released_refused_owner_failures: int | None = None
         async with self._http_bridge_retry_circuit_lock:
             fenced_state = self._http_bridge_retry_circuits.get(key)
-            if expected_episode is None:
-                if (
-                    fenced_state is not None
-                    and self._http_bridge_retry_circuit_has_active_half_open_lease(fenced_state, now=now_monotonic)
-                    and (
-                        fenced_state.half_open_owner_session is not session
-                        or (
-                            probe_owner is not None
-                            and fenced_state.half_open_owner_token is not None
-                            and fenced_state.half_open_owner_token is not probe_owner
-                        )
-                        or (
-                            probe_owner is None
-                            and fenced_state.half_open_owner_token is not None
-                            and hasattr(fenced_state.half_open_owner_token, "request_id")
-                        )
+            if (
+                (expected_episode is None or len(expected_episode) <= 3)
+                and fenced_state is not None
+                and self._http_bridge_retry_circuit_has_active_half_open_lease(fenced_state, now=now_monotonic)
+                and (
+                    fenced_state.half_open_owner_session is not session
+                    or (
+                        probe_owner is not None
+                        and fenced_state.half_open_owner_token is not None
+                        and fenced_state.half_open_owner_token is not probe_owner
                     )
-                ):
-                    return False
-            else:
+                    or (
+                        probe_owner is None
+                        and fenced_state.half_open_owner_token is not None
+                        and hasattr(fenced_state.half_open_owner_token, "request_id")
+                    )
+                )
+            ):
+                return False
+            if expected_episode is not None:
                 if len(expected_episode) > 3 and (
                     fenced_state is None or fenced_state.half_open_lease_generation != expected_episode[3]
                 ):

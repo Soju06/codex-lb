@@ -1207,14 +1207,21 @@ async def responses(
         error = openai_client_payload_error(exc)
         return _logged_error_json_response(request, 400, error)
     compaction_continuity_suppressed = False
-    if compaction_requested and responses_payload.previous_response_id is not None:
+    if (
+        compaction_requested
+        and responses_payload.previous_response_id is not None
+        and not _source_probe_is_guaranteed_miss(
+            api_key,
+            responses_payload.model,
+            raw_model=raw_source_model,
+        )
+    ):
         try:
-            _, compaction_continuity_suppressed = await _select_responses_model_source_with_continuity(
+            compaction_continuity_suppressed = await _has_recorded_subscription_previous_response_owner(
                 request,
                 responses_payload,
                 context,
                 api_key,
-                raw_model=raw_source_model,
             )
         except ProxyResponseError as exc:
             return _logged_error_json_response(request, exc.status_code, exc.payload)
@@ -4862,6 +4869,24 @@ async def _select_responses_model_source(
     )
 
 
+async def _has_recorded_subscription_previous_response_owner(
+    request: Request,
+    payload: ResponsesRequest,
+    context: ProxyContext,
+    api_key: ApiKeyData | None,
+) -> bool:
+    """Return whether ``payload.previous_response_id`` has a recorded subscription owner."""
+    if payload.previous_response_id is None:
+        return False
+    owner_account_id = await context.service._resolve_websocket_previous_response_owner(
+        previous_response_id=payload.previous_response_id,
+        api_key=api_key,
+        session_id=proxy_affinity_module._owner_lookup_session_id_from_headers(request.headers),
+        surface="http_source_route",
+    )
+    return owner_account_id is not None
+
+
 async def _select_responses_model_source_with_continuity(
     request: Request,
     payload: ResponsesRequest,
@@ -4889,13 +4914,7 @@ async def _select_responses_model_source_with_continuity(
     )
     if source_selection is None or payload.previous_response_id is None:
         return source_selection, False
-    owner_account_id = await context.service._resolve_websocket_previous_response_owner(
-        previous_response_id=payload.previous_response_id,
-        api_key=api_key,
-        session_id=proxy_affinity_module._owner_lookup_session_id_from_headers(request.headers),
-        surface="http_source_route",
-    )
-    if owner_account_id is not None:
+    if await _has_recorded_subscription_previous_response_owner(request, payload, context, api_key):
         return None, True
     return source_selection, False
 

@@ -701,6 +701,7 @@ async def test_dashboard_overview_counts_promax_capacity(async_client, db_setup)
             recorded_at=now - timedelta(minutes=1),
         )
 
+    await prepare_read_snapshot("/api/dashboard/overview")
     response = await async_client.get("/api/dashboard/overview")
     assert response.status_code == 200
     payload = response.json()

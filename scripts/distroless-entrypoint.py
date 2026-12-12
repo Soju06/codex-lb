@@ -10,12 +10,13 @@ from types import FrameType
 class SupervisionState:
     """Mutable because signal handlers and the main wait path share evolving child state."""
 
-    __slots__ = ("child", "first_signal", "pending_signals")
+    __slots__ = ("abort_on_signal", "child", "first_signal", "pending_signals")
 
     def __init__(self) -> None:
         self.first_signal: int | None = None
         self.pending_signals: list[int] = []
         self.child: subprocess.Popen[bytes] | None = None
+        self.abort_on_signal: bool = False
 
 
 def _signal_child(child: subprocess.Popen[bytes], signum: int) -> None:
@@ -44,6 +45,8 @@ def run_migration(
     def forward_signal(signum: int, _frame: FrameType | None) -> None:
         if state.first_signal is None:
             state.first_signal = signum
+        if state.abort_on_signal:
+            raise SystemExit(128 + state.first_signal)
         if state.child is None:
             state.pending_signals.append(signum)
             return
@@ -98,6 +101,7 @@ def main() -> int:
     if migration_status != 0:
         return migration_status
     os.environ["CODEX_LB_DATABASE_MIGRATE_ON_STARTUP"] = "false"
+    state.abort_on_signal = True
     if state.first_signal is not None:
         return _migration_status(state.first_signal, 0)
     # app.cli, not `fastapi run`: the CLI wires ws_max_size (websocket ingress

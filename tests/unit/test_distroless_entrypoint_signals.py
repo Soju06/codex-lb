@@ -8,7 +8,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from types import FrameType
+from types import FrameType, FunctionType
 from typing import Final, Protocol, runtime_checkable
 
 import pytest
@@ -355,3 +355,96 @@ def test_main_keeps_recording_handlers_until_execv_and_aborts_on_late_signal(
     finally:
         os.environ.clear()
         os.environ.update(original_environ)
+
+
+def _setup_main_harness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[
+    dict[str, object],
+    dict[int, ParentSignalHandler | signal.Handlers],
+    list[tuple[str, list[str]]],
+    Callable[[str, list[str]], None],
+]:
+    namespace = runpy.run_path(str(ENTRYPOINT), run_name="distroless_entrypoint_under_test")
+    current_handlers: dict[int, ParentSignalHandler | signal.Handlers] = {
+        signal.SIGTERM: signal.SIG_DFL,
+        signal.SIGINT: signal.SIG_DFL,
+    }
+    exec_calls: list[tuple[str, list[str]]] = []
+
+    class CompletedChild:
+        pid = CHILD_PID
+
+        def wait(self) -> int:
+            return 0
+
+    def fake_signal(
+        signum: int,
+        handler: ParentSignalHandler | signal.Handlers,
+    ) -> ParentSignalHandler | signal.Handlers:
+        previous = current_handlers.get(signum, signal.SIG_DFL)
+        current_handlers[signum] = handler
+        return previous
+
+    def fake_execv(path: str, argv: list[str]) -> None:
+        exec_calls.append((path, argv))
+
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setattr(signal, "signal", fake_signal)
+    monkeypatch.setattr(signal, "sigpending", set)
+    monkeypatch.setattr(signal, "pthread_sigmask", lambda _how, _mask: set())
+    monkeypatch.setattr(subprocess, "Popen", lambda _cmd: CompletedChild())
+    monkeypatch.setattr(os, "waitid", lambda *_args: WaitObservation(si_pid=CHILD_PID))
+    monkeypatch.setattr(os, "execv", fake_execv)
+    return namespace, current_handlers, exec_calls, fake_execv
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["sigterm", "sigint"])
+def test_main_aborts_when_signal_arrives_after_state_check_before_execv(
+    monkeypatch: pytest.MonkeyPatch,
+    signum: signal.Signals,
+) -> None:
+    namespace, current_handlers, exec_calls, fake_execv = _setup_main_harness(monkeypatch)
+    main_fn = namespace["main"]
+    assert isinstance(main_fn, FunctionType)
+
+    class HandoffSignalOsProxy:
+        def __getattr__(self, name: str) -> object:
+            return getattr(os, name)
+
+        @property
+        def execv(self) -> Callable[[str, list[str]], None]:
+            assert os.environ.get("CODEX_LB_DATABASE_MIGRATE_ON_STARTUP") == "false"
+            handler = current_handlers[signum]
+            assert callable(handler)
+            handler(signum, None)
+            return fake_execv
+
+    monkeypatch.setitem(main_fn.__globals__, "os", HandoffSignalOsProxy())
+
+    with pytest.raises(SystemExit) as exc_info:
+        main_fn()
+
+    assert exc_info.value.code == 128 + signum
+    assert exec_calls == []
+
+
+def test_main_aborts_when_signal_arrives_before_abort_mode_armed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    namespace, current_handlers, exec_calls, _fake_execv = _setup_main_harness(monkeypatch)
+    main_fn = namespace["main"]
+    assert callable(main_fn)
+
+    class SignalOnEnvWrite(dict[str, str]):
+        def __setitem__(self, key: str, value: str) -> None:
+            super().__setitem__(key, value)
+            if key == "CODEX_LB_DATABASE_MIGRATE_ON_STARTUP":
+                handler = current_handlers[signal.SIGTERM]
+                assert callable(handler)
+                handler(signal.SIGTERM, None)
+
+    monkeypatch.setattr(os, "environ", SignalOnEnvWrite(os.environ))
+
+    assert main_fn() == 143
+    assert exec_calls == []

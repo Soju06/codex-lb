@@ -718,6 +718,8 @@ _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR = "http_bridge_pre_submit_failure"
 # anchor the incoming payload does not, making a raw-HTTP replay of the
 # incoming payload continuity-incomplete.
 _HTTP_BRIDGE_PREPARED_ANCHOR_ATTR = "http_bridge_prepared_continuity_anchor"
+# The raw HTTP path cannot enforce the bridge's verified durable owner.
+_HTTP_BRIDGE_OWNER_BOUND_RESEND_ATTR = "http_bridge_owner_bound_full_resend"
 # Provenance for a bridge retry-circuit cooldown suppression proved replay-safe
 # at the pre-dispatch submission gate. It cannot be inferred from the error
 # code: ``_raise_proxy_budget_exhausted`` emits the same

@@ -1249,6 +1249,7 @@ class _WebSocketRequestState:
     require_security_work_authorized: bool = False
     durable_capability_lineage_required: bool = False
     file_required_preferred_account: bool = False
+    durable_owner_bound_full_resend: bool = False
     bridge_soft_capacity_reroute_allowed: bool = False
     error_code_override: str | None = None
     error_message_override: str | None = None

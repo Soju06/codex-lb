@@ -2086,5 +2086,6 @@
   "organisation.automaticAccounts.secret.warning": "今すぐコピーしてください。表示は一度だけで、後から確認することはできません。紛失した場合は認証情報を再発行してください。",
   "organisation.automaticAccounts.secret.copy": "認証情報をコピー",
   "organisation.errors.scim_token_not_found": "この認証情報は存在しません。",
-  "accounts.importDialog.selectedFiles": "選択したファイル"
+  "accounts.importDialog.selectedFiles": "選択したファイル",
+  "readSnapshot.delayed": "更新が遅延しています。最後に準備されたデータを表示しています。"
 }

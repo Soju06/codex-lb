@@ -175,6 +175,17 @@
       ]
     },
     {
+      "login": "officialasishkumar",
+      "name": "Asish Kumar",
+      "avatar_url": "https://avatars.githubusercontent.com/u/87874775?v=4",
+      "profile": "https://github.com/officialasishkumar",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
+    },
+    {
       "login": "dwnmf",
       "name": "LYA⚚CAP⚚OCEAN",
       "avatar_url": "https://avatars.githubusercontent.com/u/56194792?v=4",
@@ -396,6 +407,15 @@
       ]
     },
     {
+      "login": "leojkwan",
+      "name": "Leo Kwan",
+      "avatar_url": "https://avatars.githubusercontent.com/u/10264891?v=4",
+      "profile": "https://github.com/leojkwan",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
       "login": "Daeroni",
       "name": "Teemu Koskinen",
       "avatar_url": "https://avatars.githubusercontent.com/u/1648961?v=4",
@@ -565,6 +585,15 @@
       ]
     },
     {
+      "login": "neikop",
+      "name": "Khac Kien",
+      "avatar_url": "https://avatars.githubusercontent.com/u/20613437?v=4",
+      "profile": "https://github.com/neikop",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
       "login": "JeffKandt",
       "name": "JeffKandt",
       "avatar_url": "https://avatars.githubusercontent.com/u/31992445?v=4",
@@ -602,6 +631,17 @@
       "avatar_url": "https://avatars.githubusercontent.com/u/9126?v=4",
       "profile": "https://pgflow.dev",
       "contributions": [
+        "test"
+      ]
+    },
+    {
+      "login": "glyzinie",
+      "name": "Wis",
+      "avatar_url": "https://avatars.githubusercontent.com/u/149991443?v=4",
+      "profile": "https://github.com/glyzinie",
+      "contributions": [
+        "code",
+        "translation",
         "test"
       ]
     },
@@ -1796,6 +1836,15 @@
       ]
     },
     {
+      "login": "Irvinwop",
+      "name": "int63",
+      "avatar_url": "https://avatars.githubusercontent.com/u/74438277?v=4",
+      "profile": "https://github.com/Irvinwop",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
       "login": "mgoulart",
       "name": "Micah Goulart",
       "avatar_url": "https://avatars.githubusercontent.com/u/1581297?v=4",
@@ -1821,6 +1870,17 @@
       "name": "husan42",
       "avatar_url": "https://avatars.githubusercontent.com/u/9379637?v=4",
       "profile": "https://github.com/husan42",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
+    },
+    {
+      "login": "anhnt256",
+      "name": "Nguyễn Tuấn Anh",
+      "avatar_url": "https://avatars.githubusercontent.com/u/19179293?v=4",
+      "profile": "https://github.com/anhnt256",
       "contributions": [
         "code",
         "test",

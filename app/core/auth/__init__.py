@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import uuid4
@@ -189,10 +190,21 @@ def claims_from_auth(auth: AuthFile) -> AccountClaims:
 def token_expiry_epoch_ms(token: str) -> int | None:
     claims = extract_id_token_claims(token)
     exp = claims.exp
+    if isinstance(exp, bool):
+        return None
     if isinstance(exp, (int, float)):
-        return max(0, int(float(exp) * 1000))
-    if isinstance(exp, str) and exp.isdigit():
-        return max(0, int(exp) * 1000)
+        try:
+            exp_float = float(exp)
+            if not math.isfinite(exp_float):
+                return None
+            return max(0, int(exp_float * 1000))
+        except (OverflowError, ValueError):
+            return None
+    if isinstance(exp, str) and exp.isascii() and exp.isdigit():
+        try:
+            return max(0, int(exp) * 1000)
+        except ValueError:
+            return None
     return None
 
 

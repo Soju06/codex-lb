@@ -30,6 +30,7 @@ from app.core.clients.thread_cache_identity import (
 from app.core.clients.thread_cache_identity import (
     effective_thread_cache_identity_mode as _effective_thread_cache_identity_mode,
 )
+from app.core.clock import Clock, Scheduler
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import get_settings
 from app.core.config.settings_cache import get_settings_cache
@@ -82,8 +83,7 @@ from app.modules.proxy.load_balancer import (
     effective_account_concurrency_caps,
 )
 from app.modules.proxy.replay_safety import (
-    project_responses_input_for_account_neutral_fresh_replay,
-    responses_input_suffix_retains_prior_output,
+    project_responses_input_retaining_prior_output,
     responses_payload_is_account_neutral_fresh_replay,
 )
 from app.modules.proxy.request_policy import client_reasoning_effort_for_log
@@ -110,6 +110,11 @@ def _compact_turn_state_session_identity(session_key: object | None, session: ob
 
 
 class _CompactServiceProtocol(Protocol):
+    _clock: Clock
+    _scheduler: Scheduler
+
+    def _remaining_budget_seconds(self, deadline: float) -> float: ...
+
     _encryptor: Any
     _load_balancer: Any
     _repo_factory: Any
@@ -140,7 +145,13 @@ class _CompactServiceProtocol(Protocol):
     ) -> str | None: ...
 
     async def _acquire_account_response_create_lease_or_overload(
-        self, *, account_id: str, request_id: str, surface: str, concurrency_caps: AccountConcurrencyCaps
+        self,
+        *,
+        account_id: str,
+        request_id: str,
+        surface: str,
+        concurrency_caps: AccountConcurrencyCaps,
+        protected_until: float | None = None,
     ) -> AccountLease: ...
 
     async def _resolve_upstream_route_for_account(
@@ -220,10 +231,6 @@ def _service_get_settings_cache() -> Any:
     return _service_global_or("get_settings_cache", get_settings_cache)()
 
 
-def _service_time() -> Any:
-    return _service_global_or("time", time)
-
-
 def _service_core_compact_responses() -> _CompactResponses:
     return _service_global_or("core_compact_responses", core_compact_responses)
 
@@ -264,8 +271,8 @@ def _request_kind_from_headers(headers: Mapping[str, str]) -> str:
     return "normal"
 
 
-def _remaining_budget_seconds(deadline: float) -> float:
-    return cast(Callable[[float], float], _service_global("_remaining_budget_seconds"))(deadline)
+def _remaining_budget_seconds(proxy: _CompactServiceProtocol, deadline: float) -> float:
+    return proxy._remaining_budget_seconds(deadline)
 
 
 def _compact_upstream_call_budget_reserve_seconds(remaining_budget: float) -> float:
@@ -549,34 +556,7 @@ def _compact_replay_history_retains_prior_output(input_items: list[JsonValue]) -
     transcript walk can actually refute.
     """
 
-    last_assistant_index: int | None = None
-    for index in range(len(input_items) - 1, -1, -1):
-        item = input_items[index]
-        if isinstance(item, dict) and item.get("type") in (None, "message") and item.get("role") == "assistant":
-            last_assistant_index = index
-            break
-    # ``responses_input_suffix_retains_prior_output`` requires a non-empty
-    # stored prefix, so a history that opens with (or lacks) assistant output
-    # cannot be proven and stays owner-bound.
-    if last_assistant_index is None or last_assistant_index == 0:
-        return False
-    # The projection is an identity transform for input that already passed
-    # the account-neutral fresh-replay gate (no server-assigned ids, no
-    # reasoning or omitted bookkeeping types survive that gate), but it is the
-    # shared authority for recognizing the canonical Responses-Lite developer
-    # instruction behind an ``additional_tools`` bundle — without that index
-    # the suffix walk would reject every Lite full resend.
-    projection = project_responses_input_for_account_neutral_fresh_replay(
-        input_items,
-        stored_count=last_assistant_index,
-    )
-    if projection is None:
-        return False
-    return responses_input_suffix_retains_prior_output(
-        projection.input_items,
-        stored_count=projection.stored_prefix_count,
-        canonical_lite_developer_index=projection.canonical_lite_developer_index,
-    )
+    return project_responses_input_retaining_prior_output(input_items) is not None
 
 
 def _compact_account_neutral_replay_payload(
@@ -792,7 +772,7 @@ class _CompactMixin:
         useragent, useragent_group, conversation_id = _request_log_client_fields(headers)
         request_kind = _request_kind_from_headers(headers)
         request_id = get_request_id() or ensure_request_id(None)
-        start = _service_time().monotonic()
+        start = proxy._clock.monotonic()
         base_settings = _service_get_settings()
         deadline = start + base_settings.compact_request_budget_seconds
         account_id_value: str | None = None
@@ -1139,29 +1119,30 @@ class _CompactMixin:
                 account_response_create_lease: AccountLease | None = None,
             ) -> CompactResponsePayload:
                 nonlocal route_fallback_used, route_mode, route_pool_id, route_endpoint_id
-                access_token = proxy._encryptor.decrypt(target.access_token_encrypted)
-                account_id = _header_account_id(target.chatgpt_account_id)
-                remaining_budget = _remaining_budget_seconds(deadline)
-                if remaining_budget <= 0:
-                    logger.warning(
-                        "Compact request budget exhausted before upstream call request_id=%s account_id=%s",
-                        request_id,
-                        target.id,
-                    )
-                    _raise_proxy_budget_exhausted()
                 create_lease: AdmissionLease | None = None
                 timeout_tokens: Any | None = None
                 try:
+                    access_token = proxy._encryptor.decrypt(target.access_token_encrypted)
+                    account_id = _header_account_id(target.chatgpt_account_id)
+                    remaining_budget = _remaining_budget_seconds(proxy, deadline)
+                    if remaining_budget <= 0:
+                        logger.warning(
+                            "Compact request budget exhausted before upstream call request_id=%s account_id=%s",
+                            request_id,
+                            target.id,
+                        )
+                        _raise_proxy_budget_exhausted()
                     if account_response_create_lease is None:
                         account_response_create_lease = await proxy._acquire_account_response_create_lease_or_overload(
                             account_id=target.id,
                             request_id=request_id,
                             surface="compact",
                             concurrency_caps=concurrency_caps,
+                            protected_until=deadline,
                         )
                     create_lease = await proxy._get_work_admission().acquire_response_create(compact=True)
                     route = await proxy._resolve_upstream_route_for_account(target, operation="compact")
-                    remaining_budget = _remaining_budget_seconds(deadline)
+                    remaining_budget = _remaining_budget_seconds(proxy, deadline)
                     if remaining_budget <= 0:
                         logger.warning(
                             "Compact request budget exhausted after admission waits request_id=%s account_id=%s",
@@ -1196,7 +1177,7 @@ class _CompactMixin:
                             upstream_budget,
                             remaining_budget,
                         )
-                        response = await asyncio.wait_for(
+                        response = await proxy._scheduler.wait_for(
                             _call_with_supported_optional_kwargs(
                                 _service_core_compact_responses(),
                                 payload,
@@ -1497,7 +1478,7 @@ class _CompactMixin:
                 assert account is not None
                 account_id_value = account.id
                 selected_account_response_create_lease = selection.lease
-                remaining_budget = _remaining_budget_seconds(deadline)
+                remaining_budget = _remaining_budget_seconds(proxy, deadline)
                 if remaining_budget <= 0:
                     logger.warning("Compact request budget exhausted before freshness check request_id=%s", request_id)
                     await proxy._load_balancer.release_account_lease(selected_account_response_create_lease)
@@ -1681,7 +1662,7 @@ class _CompactMixin:
                     await proxy._load_balancer.release_account_lease(selected_account_response_create_lease)
                     selected_account_response_create_lease = None
                     raise
-                remaining_budget = _remaining_budget_seconds(deadline)
+                remaining_budget = _remaining_budget_seconds(proxy, deadline)
                 if remaining_budget <= 0:
                     logger.warning(
                         "Compact request budget exhausted after freshness check request_id=%s account_id=%s",
@@ -1756,7 +1737,7 @@ class _CompactMixin:
                                 transient_exhausted = True
                                 break
                             try:
-                                remaining_budget = _remaining_budget_seconds(deadline)
+                                remaining_budget = _remaining_budget_seconds(proxy, deadline)
                                 if remaining_budget <= 0:
                                     logger.warning(
                                         "Compact request budget exhausted before forced refresh retry request_id=%s "
@@ -1927,7 +1908,7 @@ class _CompactMixin:
                             transient_retries += 1
                             if (
                                 transient_retries < _max_transient_same_account_retries()
-                                and _remaining_budget_seconds(deadline) > 0
+                                and _remaining_budget_seconds(proxy, deadline) > 0
                             ):
                                 delay = backoff_seconds(transient_retries)
                                 logger.info(
@@ -1970,7 +1951,8 @@ class _CompactMixin:
                         recovery_decision = await network_recovery.wait(
                             error_code=code,
                             retryable_same_contract=exc.retryable_same_contract,
-                            deadline=deadline,
+                            # ProcessNetworkRecovery uses the process clock.
+                            deadline=time.monotonic() + proxy._remaining_budget_seconds(deadline),
                             rotate_shared_client=True,
                             failed_session=exc.failed_session,
                         )
@@ -2175,7 +2157,7 @@ class _CompactMixin:
                 api_key=api_key,
                 request_id=request_id,
                 model=payload.model,
-                latency_ms=int((_service_time().monotonic() - start) * 1000),
+                latency_ms=int((proxy._clock.monotonic() - start) * 1000),
                 status=log_status,
                 error_code=log_error_code,
                 error_message=log_error_message,

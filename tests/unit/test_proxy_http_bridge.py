@@ -53,7 +53,7 @@ from app.core.errors import HTTP_BRIDGE_EVENTLESS_TIMEOUT_CODE, openai_error
 from app.core.openai.models import OpenAIError, OpenAIResponsePayload
 from app.core.openai.requests import ResponsesRequest
 from app.core.utils.request_id import get_request_id, reset_request_scope_id, set_request_scope_id
-from app.db.models import Account, AccountStatus, Base, DashboardSettings, HttpBridgeSessionState
+from app.db.models import Account, AccountStatus, Base, DashboardSettings, HttpBridgeSessionState, StickySessionKind
 from app.modules.proxy import affinity as proxy_affinity
 from app.modules.proxy import api as proxy_api
 from app.modules.proxy import http_bridge_forwarding as http_bridge_forwarding_module
@@ -11594,6 +11594,111 @@ async def test_get_or_create_http_bridge_session_replaces_routing_unavailable_ac
     assert service._http_bridge_sessions[key] is replacement_session
     assert stale_session.closed is True
     await _wait_for_close_await(close_session, stale_session)
+
+
+@pytest.mark.asyncio
+async def test_get_or_create_http_bridge_session_drains_visible_requests_when_account_routing_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    key = proxy_service._HTTPBridgeSessionKey("turn_state_header", "bridge-drain-revoked", None)
+    visible_request = proxy_service._WebSocketRequestState(
+        request_id="req-visible",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+        response_id="resp-visible",
+        awaiting_response_created=False,
+        event_queue=asyncio.Queue(),
+    )
+    stale_session = proxy_service._HTTPBridgeSession(
+        key=key,
+        headers={},
+        affinity=proxy_service._AffinityPolicy(key="bridge-drain-revoked", kind=StickySessionKind.CODEX_SESSION),
+        request_model="gpt-5.4",
+        account=cast(Any, SimpleNamespace(id="acc-unavailable-drain", status=AccountStatus.ACTIVE, plan_type="plus")),
+        upstream=cast(UpstreamWebSocket, SimpleNamespace(close=AsyncMock())),
+        upstream_control=proxy_service._WebSocketUpstreamControl(),
+        pending_requests=deque([visible_request]),
+        pending_lock=anyio.Lock(),
+        response_create_gate=asyncio.Semaphore(1),
+        queued_request_count=1,
+        last_used_at=1.0,
+        idle_ttl_seconds=120.0,
+    )
+    replacement_session = proxy_service._HTTPBridgeSession(
+        key=key,
+        headers={},
+        affinity=proxy_service._AffinityPolicy(key="bridge-drain-revoked", kind=StickySessionKind.CODEX_SESSION),
+        request_model="gpt-5.4",
+        account=cast(Any, SimpleNamespace(id="acc-fresh", status=AccountStatus.ACTIVE, plan_type="plus")),
+        upstream=cast(UpstreamWebSocket, SimpleNamespace(close=AsyncMock())),
+        upstream_control=proxy_service._WebSocketUpstreamControl(),
+        pending_requests=deque(),
+        pending_lock=anyio.Lock(),
+        response_create_gate=asyncio.Semaphore(1),
+        queued_request_count=0,
+        last_used_at=2.0,
+        idle_ttl_seconds=120.0,
+    )
+    service._http_bridge_sessions[key] = stale_session
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", Mock(return_value=[]))
+    monkeypatch.setattr(service, "_create_http_bridge_session", AsyncMock(return_value=replacement_session))
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", AsyncMock())
+    close_session = AsyncMock()
+    close_bounded = AsyncMock()
+    monkeypatch.setattr(service, "_close_http_bridge_session", close_session)
+    monkeypatch.setattr(service, "_close_http_bridge_session_bounded", close_bounded)
+    settings = _make_app_settings()
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        proxy_service,
+        "_http_bridge_owner_instance",
+        AsyncMock(return_value=settings.http_responses_session_bridge_instance_id),
+    )
+    monkeypatch.setattr(
+        http_bridge_mixin_module,
+        "_http_bridge_owner_instance",
+        AsyncMock(return_value=settings.http_responses_session_bridge_instance_id),
+    )
+    monkeypatch.setattr(http_bridge_mixin_module, "_http_bridge_owner_check_required", lambda *args, **kwargs: False)
+
+    mark_account_routing_unavailable("acc-unavailable-drain")
+    try:
+        reused = await service._get_or_create_http_bridge_session(
+            key,
+            headers={"x-codex-turn-state": "bridge-drain-revoked"},
+            affinity=proxy_service._AffinityPolicy(key="bridge-drain-revoked", kind=StickySessionKind.CODEX_SESSION),
+            api_key=None,
+            request_model="gpt-5.4",
+            idle_ttl_seconds=120.0,
+            max_sessions=8,
+        )
+    finally:
+        clear_account_routing_unavailable("acc-unavailable-drain")
+
+    assert reused is replacement_session
+    assert service._http_bridge_sessions[key] is replacement_session
+    assert id(stale_session) in service._http_bridge_detached_sessions
+    assert stale_session.upstream_control.retire_after_drain is True
+    assert stale_session.upstream_control.reconnect_requested is True
+    assert stale_session.closed is False
+    close_session.assert_not_awaited()
+    close_bounded.assert_not_awaited()
+    assert not proxy_service._http_bridge_session_reusable_for_request(
+        session=stale_session,
+        key=key,
+        incoming_turn_state="bridge-drain-revoked",
+        previous_response_id=None,
+    )
+
+    # Once owned visible requests complete, drain retirement closes the detached bridge.
+    stale_session.pending_requests.clear()
+    stale_session.queued_request_count = 0
+    assert await service._retire_http_bridge_after_drain_if_ready(stale_session) is True
+    close_bounded.assert_awaited_once_with(stale_session, reason="retire_after_drain")
 
 
 @pytest.mark.asyncio

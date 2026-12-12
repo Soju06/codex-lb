@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 import anyio
 
 from app.core import shutdown as shutdown_state
+from app.core.balancer import reauth_reason_blocks_routing
 from app.core.balancer.rendezvous_hash import select_node
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
 from app.core.clients.files import finalize_file as core_finalize_file  # noqa: F401
@@ -187,7 +188,7 @@ from app.modules.proxy._service.warmup import (
     _WarmupUsageSnapshot as _WarmupUsageSnapshot,
 )
 from app.modules.proxy.account_cache import is_account_routing_unavailable
-from app.modules.proxy.account_eligibility import reauth_access_token_is_expired
+from app.modules.proxy.account_eligibility import reauth_account_is_routing_blocked
 from app.modules.proxy.affinity import (
     _AffinityPolicy,
     _codex_backend_identity,
@@ -3199,6 +3200,16 @@ def _http_bridge_session_retiring_with_visible_requests(session: "_HTTPBridgeSes
     )
 
 
+def _http_bridge_retiring_on_detach(session: "_HTTPBridgeSession") -> bool:
+    """Flag an inactive bridge with owned work to drain before closure."""
+    if not _http_bridge_session_account_active(session) and (
+        _http_bridge_session_has_visible_requests(session) or session.unanchored_reservation_id is not None
+    ):
+        session.upstream_control.reconnect_requested = True
+        session.upstream_control.retire_after_drain = True
+    return _http_bridge_session_retiring_with_visible_requests(session)
+
+
 def _http_bridge_payload_looks_like_full_resend(payload: ResponsesRequest) -> bool:
     input_value = payload.input
     if isinstance(input_value, str):
@@ -3308,10 +3319,13 @@ def _http_bridge_session_account_active(session: "_HTTPBridgeSession") -> bool:
     # per-request database reads). Cross-replica freshness comes from the
     # `account_routing` cache-invalidation namespace refreshing the routing
     # availability snapshot behind is_account_routing_unavailable().
+    deactivation_reason = getattr(session.account, "deactivation_reason", None)
     return (
         session.account.status in (AccountStatus.ACTIVE, AccountStatus.REAUTH_REQUIRED)
-        and not reauth_access_token_is_expired(
+        and not reauth_reason_blocks_routing(deactivation_reason)
+        and not reauth_account_is_routing_blocked(
             session.account.status,
+            deactivation_reason,
             session.access_token_expires_at,
         )
         and not is_account_routing_unavailable(session.account.id)
@@ -5068,6 +5082,7 @@ for _helper_name in (
     "_http_bridge_request_counts_against_queue",
     "_http_bridge_session_has_visible_requests",
     "_http_bridge_session_retiring_with_visible_requests",
+    "_http_bridge_retiring_on_detach",
     "_http_bridge_payload_looks_like_full_resend",
     "_preferred_http_bridge_reconnect_turn_state",
     "_http_bridge_reconnect_turn_state",

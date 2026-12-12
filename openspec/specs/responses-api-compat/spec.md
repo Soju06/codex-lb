@@ -5122,6 +5122,82 @@ those paths.
   `model=gpt-4o-mini`
 - **THEN** the proxy returns the existing unsupported transcription model error
 
+### Requirement: Explicit compact requests route to Responses model sources
+
+On `/v1/responses/compact` and `/backend-api/codex/responses/compact`, the proxy MUST forward to the selected Responses source's `/responses/compact` if its matched model declares boolean `supports_compaction: true`. Existing API-key scope, model enforcement and registry precedence MUST apply. Native continuity and uploaded-file ownership MUST take precedence. With no native owner, a disabled source MUST produce the existing error without subscription fallback.
+
+#### Scenario: External compact works without subscription accounts
+- **GIVEN** an enabled Responses source serves an external model that declares compact support and no subscription accounts exist
+- **WHEN** the client posts a compact request for that model on either explicit compact route
+- **THEN** the source receives the compact request authenticated with its configured source credential
+- **AND** the client receives its compact result without a subscription account lookup failure
+
+#### Scenario: Native continuity remains native
+- **GIVEN** a compact request includes a subscription-owned previous response, turn-state alias or uploaded file
+- **WHEN** a Responses source also claims the requested model
+- **THEN** the source receives no request
+- **AND** the existing subscription compact reconciliation determines the result
+
+#### Scenario: A selected source lacks declared compact support
+- **WHEN** either explicit compact route selects a Responses source model without a boolean `supports_compaction: true` declaration
+- **THEN** the client receives HTTP 400 `invalid_request_error` with code `compaction_unsupported`
+- **AND** the proxy performs neither source nor subscription admission and makes no upstream request
+
+#### Scenario: A disabled source does not fall through
+- **WHEN** a compact request has no native owner and resolves to a disabled source or source model
+- **THEN** the client receives `503 model_source_disabled`
+- **AND** neither source nor subscription upstream receives the request
+
+### Requirement: External compact preserves source protocol and dispatch ownership
+
+Source compact MUST preserve history and opaque state. Before admission it MUST apply API-key policy, strip telemetry, resolve wire reasoning effort, apply source overrides, then filter tools by the model's declared capabilities as for regular Responses. Admission MUST use the outgoing payload. Authentication, bounded transport, settlement and cancellation MUST apply. Errors MUST return without fallback. The SDK MUST retain the source envelope and the Codex route MUST normalize output.
+
+#### Scenario: Source compact history is retained
+- **WHEN** external compact input contains messages, completed tool pairs and opaque source compaction state
+- **THEN** the source receives that history without silent removal
+- **AND** source compaction content is returned unchanged within the applicable public envelope
+
+#### Scenario: Hosted tool definitions follow the selected model's capabilities
+- **WHEN** the compact payload after source overrides includes supported and unsupported hosted tools
+- **THEN** the source receives the supported definitions and function tools
+- **AND** the proxy omits unsupported definitions and their dependent choice and include entries as in regular source Responses
+- **AND** completed tool history and function call namespaces remain intact
+
+#### Scenario: Limited-key compact usage settles
+- **WHEN** a source compact response reports usage for a limited API key
+- **THEN** the source dispatch settles the reservation using that usage before reporting success
+- **AND** a later request can acquire the released source admission capacity
+
+#### Scenario: Preserved definitions count toward admission
+- **WHEN** a compact request's retained tool definitions fill the key's remaining bounded reservation budget
+- **THEN** that budget remains reserved until the request settles
+- **AND** a concurrent request cannot consume the same remaining quota
+
+#### Scenario: A source declares compact support but lacks the endpoint
+- **WHEN** the selected source returns HTTP 404 or 405 for `/responses/compact`
+- **THEN** the client receives HTTP 400 `invalid_request_error` with code `compaction_unsupported` and no `Retry-After`
+- **AND** the proxy settles the failed attempt and releases its reservation without subscription fallback
+
+#### Scenario: Other source compact errors retain their status
+- **WHEN** the selected source returns a rate limit or server error for `/responses/compact`
+- **THEN** the client receives the source error with credential redaction and applicable retry metadata
+- **AND** no subscription fallback occurs
+
+#### Scenario: Cancellation releases source ownership
+- **WHEN** the client disconnects or compact dispatch is cancelled
+- **THEN** the source dispatcher releases its connection, admission claim and reservation through its existing cleanup lifecycle
+
+### Requirement: Source compact retains enforced tier attribution
+
+Explicit compact requests selected for a Responses model source MUST retain their enforced service tier for source admission and requested-tier attribution. Subscription model tier fallback MUST run only when the request follows subscription-account routing.
+
+#### Scenario: Assigned source shares a native model without the enforced tier
+- **GIVEN** an API key assigns a Responses source and enforces priority
+- **AND** the source model also exists in an authoritative subscription catalog that advertises only default
+- **WHEN** either explicit compact endpoint selects that source
+- **THEN** the request log records requested service tier priority
+- **AND** the direct source receives the priority tier
+
 ### Requirement: Previous-response source routing follows proven ownership
 
 When a Responses request targets a configured Responses-compatible model source and carries `previous_response_id`, the proxy MUST use recorded subscription-account ownership as the veto for model-source routing. The proxy MUST NOT infer ownership from the response identifier's syntax. A recorded subscription owner MUST keep the request on subscription routing. When no subscription owner is recorded, the configured model source MUST remain authoritative, including when the identifier uses the canonical OpenAI `resp_` hexadecimal shape.
@@ -6306,7 +6382,7 @@ owner MAY discard the queue and release unread-byte reservations.
 
 ### Requirement: Replayed tool-call namespace metadata is local-only on upstream input
 
-For standard and compact Responses requests, the proxy MUST omit `namespace` from every replayed `input` item whose `type` is `function_call`, `custom_tool_call`, or `apply_patch_call` before forwarding the request upstream. The proxy MUST preserve all other fields on that item, MUST retain the original namespace metadata for local call-identity and replay-deduplication processing, and MUST NOT alter client-provided top-level tool entries as part of this normalization.
+For standard Responses and subscription-routed Compact requests, the proxy MUST omit `namespace` from every replayed `input` item whose `type` is `function_call`, `custom_tool_call`, or `apply_patch_call` before forwarding the request upstream. The proxy MUST preserve all other fields on that item, MUST retain the original namespace metadata for local call-identity and replay-deduplication processing, and MUST NOT alter client-provided top-level tool entries as part of this normalization.
 
 #### Scenario: Standard Responses replay omits tool-call namespaces upstream
 
@@ -6315,9 +6391,9 @@ For standard and compact Responses requests, the proxy MUST omit `namespace` fro
 - **AND** preserves their remaining call fields
 - **AND** the local request input retains the namespace metadata
 
-#### Scenario: Compact Responses replay omits tool-call namespace upstream
+#### Scenario: Subscription-routed Compact replay omits tool-call namespace upstream
 
-- **WHEN** `/v1/responses/compact` replays a recognized tool-call input item with a namespace
+- **WHEN** `/v1/responses/compact` replays a recognized tool-call input item with a namespace to a subscription account
 - **THEN** its upstream payload omits the input item's `namespace`
 - **AND** preserves the remaining tool-call fields
 

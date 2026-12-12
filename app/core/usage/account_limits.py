@@ -132,7 +132,7 @@ def _relevant_standard_rows(
             effective_primary is None
             and effective_secondary is not None
             and usage_core.is_weekly_window_minutes(effective_secondary.window_minutes)
-            and usage_core.should_use_weekly_primary(effective_secondary, monthly)
+            and usage_core.should_prefer_weekly_over_monthly(effective_secondary, monthly)
         ):
             return (effective_secondary,)
         return (monthly,)

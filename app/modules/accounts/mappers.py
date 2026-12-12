@@ -153,10 +153,12 @@ def _account_to_summary(
     # Match policy evaluation when a weekly-only plan replaces its monthly window.
     if (
         monthly_usage is not None
+        and usage_core.capacity_for_plan(plan_type, "monthly") is not None
         and effective_primary_usage is None
         and effective_secondary_usage is not None
-        and usage_core.should_use_weekly_primary(
-            usage_history_to_window_row(effective_secondary_usage), usage_history_to_window_row(monthly_usage)
+        and usage_core.should_prefer_weekly_over_monthly(
+            usage_history_to_window_row(effective_secondary_usage),
+            usage_history_to_window_row(monthly_usage),
         )
     ):
         monthly_usage = None

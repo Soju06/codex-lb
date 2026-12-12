@@ -337,3 +337,25 @@ def test_monthly_only_shape_does_not_require_window_override_samples():
         )
         is AccountUsageLimitState.AVAILABLE
     )
+
+
+def test_newer_monthly_row_without_reset_is_not_displaced_by_older_secondary():
+    assert (
+        _evaluate(
+            plan_type="free",
+            limit_percent=50,
+            secondary=_row(
+                10.0,
+                recorded_at=NOW - timedelta(milliseconds=1),
+                reset_delta=None,
+                window_minutes=10080,
+            ),
+            monthly=_row(
+                60.0,
+                recorded_at=NOW,
+                reset_delta=None,
+                window_minutes=43200,
+            ),
+        )
+        is AccountUsageLimitState.REACHED
+    )

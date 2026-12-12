@@ -19,8 +19,8 @@ from app.modules.limit_warmup import service as limit_warmup_service
 from app.modules.limit_warmup.repository import LimitWarmupRepository
 from app.modules.limit_warmup.reset_evidence import recover_current_reset_evidence
 from app.modules.settings.repository import SettingsRepository
+from app.modules.usage import live_ingest, updater
 from app.modules.usage import repository as usage_repository
-from app.modules.usage import updater
 from app.modules.usage.live_ingest import LiveUsageIngestor
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
 from tests.integration.live_reset_helpers import (
@@ -395,6 +395,7 @@ async def test_live_reset_survives_a_late_restart_before_its_delayed_deadline(
         late_now = utcnow() + timedelta(seconds=604_810)
         _advance_reset_clocks(monkeypatch, late_now)
         # Advance the persistence clock as well, so this is an actual fresh live write.
+        monkeypatch.setattr(live_ingest, "utcnow", lambda: late_now)
         monkeypatch.setattr(usage_repository, "utcnow", lambda: late_now)
         snapshot = replace(snapshot, primary=LiveUsageWindow(0.0, 300, int(naive_utc_to_epoch(late_now)) + 18_000))
         await publish_and_wait(ingestor, snapshot, account.id, "secondary")

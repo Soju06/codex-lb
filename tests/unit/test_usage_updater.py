@@ -1215,6 +1215,7 @@ async def test_force_refresh_bypasses_fresh_usage_cache(monkeypatch: pytest.Monk
         account,
         usage_account_id=account.chatgpt_account_id,
         access_token_override=None,
+        reset_credit_redemption=None,
     )
     sync_account.assert_awaited_once_with(account)
 
@@ -1265,6 +1266,7 @@ async def test_force_refresh_does_not_join_stale_refresh_singleflight(monkeypatc
         account,
         usage_account_id=account.chatgpt_account_id,
         access_token_override=None,
+        reset_credit_redemption=None,
     )
     assert sync_account.await_count == 2
     sync_account.assert_awaited_with(account)
@@ -1335,6 +1337,7 @@ async def test_force_refresh_bypasses_auth_failure_cooldown(monkeypatch: pytest.
         account,
         usage_account_id=account.chatgpt_account_id,
         access_token_override=None,
+        reset_credit_redemption=None,
     )
     sync_account.assert_awaited_once_with(account)
     assert usage_updater_module._is_usage_refresh_in_cooldown(account.id) is False
@@ -2927,6 +2930,7 @@ class StubAccountsRepository:
         expected_reset_at: int | None = None,
         expected_blocked_at: int | None = None,
         expected_refresh_token_encrypted: bytes | None = None,
+        expected_usage_snapshot: tuple[datetime, tuple[int, ...]] | None = None,
     ) -> bool:
         account = self.accounts_by_id.get(account_id)
         if (
@@ -3300,6 +3304,45 @@ async def test_usage_updater_retry_keeps_account_active_on_bare_404(
     assert accounts_repo.status_updates == []
     assert routing_unavailable_calls == []
     assert "Usage fetch failed (404)" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("http_retries", [False, True])
+async def test_successful_401_retry_records_its_own_fetch_start(monkeypatch, http_retries) -> None:
+    from app.core.clients.usage import UsageFetchError
+
+    initial_start = datetime(2026, 11, 30, 12)
+    retry_start = initial_start + timedelta(seconds=2)
+    request_started_at = retry_start + timedelta(seconds=1) if http_retries else None
+    now = initial_start
+    account = _make_account("acc_retry_timestamp", "workspace_retry_timestamp")
+    usage_repo = StubUsageRepository(return_rows=True)
+    updater = UsageUpdater(usage_repo, accounts_repo=StubAccountsRepository())
+    assert updater._auth_manager is not None
+    first = True
+
+    async def fetch(**_kwargs):
+        nonlocal first
+        if first:
+            first = False
+            raise UsageFetchError(401, "Unauthorized")
+        return usage_client_module._usage_payload_or_raise(
+            {"rate_limit": {"primary_window": {"used_percent": 1}}}, 200, request_started_at=request_started_at
+        )
+
+    async def refresh_token(*_args, **_kwargs):
+        nonlocal now
+        now = retry_start
+        return account
+
+    persist = AsyncMock(wraps=usage_repo.add_account_snapshot)
+    monkeypatch.setattr(usage_repo, "add_account_snapshot", persist)
+    monkeypatch.setattr(updater._auth_manager, "ensure_fresh", refresh_token)
+    monkeypatch.setattr(usage_updater_module, "utcnow", lambda: now)
+    monkeypatch.setattr(usage_updater_module, "fetch_usage", fetch)
+    assert await updater.force_refresh(account)
+    assert persist.await_args is not None
+    assert persist.await_args.kwargs["recorded_at"] == (request_started_at or retry_start)
 
 
 @pytest.mark.asyncio
@@ -5445,6 +5488,104 @@ async def test_requested_refresh_registers_owned_lane_before_first_suspension(
     await requested
     assert lookups == [stored_account.id]
     assert usage_updater_module._USAGE_REFRESH_SINGLEFLIGHT._inflight == {}
+
+
+@pytest.mark.parametrize("with_reset_credit", [True, False])
+@pytest.mark.asyncio
+async def test_expired_cooldown_reset_poll_retains_snapshot_fence(
+    monkeypatch: pytest.MonkeyPatch,
+    with_reset_credit: bool,
+) -> None:
+    from app.core.usage.models import RateLimitPayload, UsageWindow
+    from app.modules.usage.updater import ResetCreditRedemption
+
+    now = int(time.time())
+    old_deadline = now - 60
+    acc = _make_account("acc_expired_fence", "workspace_expired_fence")
+    acc.plan_type = "pro"
+    acc.status = AccountStatus.RATE_LIMITED
+    acc.reset_at = old_deadline
+    acc.blocked_at = now - 3600
+
+    recorded_snapshots: list[tuple[datetime, tuple[int, ...]] | None] = []
+
+    class RecordingAccountsRepository(StubAccountsRepository):
+        async def update_status_if_current(
+            self,
+            account_id: str,
+            status: AccountStatus,
+            deactivation_reason: str | None = None,
+            reset_at: int | None = None,
+            blocked_at: int | None = None,
+            *,
+            expected_status: AccountStatus,
+            expected_deactivation_reason: str | None = None,
+            expected_reset_at: int | None = None,
+            expected_blocked_at: int | None = None,
+            expected_refresh_token_encrypted: bytes | None = None,
+            expected_usage_snapshot: tuple[datetime, tuple[int, ...]] | None = None,
+        ) -> bool:
+            recorded_snapshots.append(expected_usage_snapshot)
+            return await super().update_status_if_current(
+                account_id,
+                status,
+                deactivation_reason,
+                reset_at,
+                blocked_at,
+                expected_status=expected_status,
+                expected_deactivation_reason=expected_deactivation_reason,
+                expected_reset_at=expected_reset_at,
+                expected_blocked_at=expected_blocked_at,
+                expected_refresh_token_encrypted=expected_refresh_token_encrypted,
+                expected_usage_snapshot=expected_usage_snapshot,
+            )
+
+    accounts_repo = RecordingAccountsRepository()
+    accounts_repo.accounts_by_id[acc.id] = acc
+    usage_repo = StubUsageRepository(return_rows=True)
+    updater = UsageUpdater(usage_repo, accounts_repo=accounts_repo)
+
+    async def stub_fetch_usage(**_: Any) -> UsagePayload:
+        return UsagePayload(
+            plan_type="pro",
+            rate_limit=RateLimitPayload(
+                primary_window=UsageWindow(
+                    used_percent=0.0,
+                    reset_at=now + 7 * 24 * 3600,
+                    limit_window_seconds=604_800,
+                )
+            ),
+        )
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", stub_fetch_usage)
+
+    redemption = (
+        ResetCreditRedemption(
+            started_at=float(now - 5),
+            baseline_reset_at=(
+                UsageHistory(
+                    account_id=acc.id,
+                    window="primary",
+                    used_percent=100.0,
+                    reset_at=old_deadline,
+                    reset_at_is_absolute=True,
+                    window_minutes=10_080,
+                ),
+            ),
+        )
+        if with_reset_credit
+        else None
+    )
+
+    refreshed = await updater.force_refresh(acc, reset_credit_redemption=redemption)
+
+    assert refreshed is True
+    assert acc.status == AccountStatus.ACTIVE
+    assert len(recorded_snapshots) == 1
+    if with_reset_credit:
+        assert recorded_snapshots[0] is not None
+    else:
+        assert recorded_snapshots[0] is None
 
 
 @pytest.mark.asyncio

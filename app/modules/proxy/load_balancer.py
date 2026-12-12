@@ -63,6 +63,7 @@ from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
 from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import Account, AccountStatus, AdditionalUsageHistory, StickySessionKind, UsageHistory
 from app.db.snapshot import clone_row
+from app.modules.proxy._load_balancer import quota_recovery
 from app.modules.proxy._load_balancer.error_rate import (
     ErrorRateWeightingPolicy,
     error_rate_weight_multiplier,
@@ -259,6 +260,8 @@ class _SelectionInputs(SelectionInputsProtocol):
     # C2-3 resilience toggles: resolved once per selection from the dashboard
     # snapshot passed to ``select_account``; None = inherit the env alias.
     soft_drain_enabled: bool | None = None
+    standard_latest_primary: dict[str, UsageHistory] | None = None
+    standard_latest_secondary: dict[str, UsageHistory] | None = None
 
     # Standard quota stays independent of model-specific usage windows.
     standard_windows: StandardQuotaWindows = field(default_factory=dict)
@@ -606,6 +609,8 @@ class LoadBalancer:
                 latest_primary=selection_inputs.latest_primary,
                 latest_secondary=selection_inputs.latest_secondary,
                 latest_monthly=selection_inputs.latest_monthly,
+                standard_latest_primary=selection_inputs.standard_latest_primary,
+                standard_latest_secondary=selection_inputs.standard_latest_secondary,
                 runtime=runtime_snapshot,
                 now=now,
                 routing_policy_override=selection_inputs.routing_policy_override,
@@ -1496,6 +1501,12 @@ class LoadBalancer:
                 persist_standard_quota_status=True,
                 routing_policy_override=routing_policy_override,
                 quota_admitted_catalog_omission_account_ids=quota_admitted_catalog_omission_account_ids,
+                standard_latest_primary=quota_recovery.clone_usage_map(
+                    standard_latest_primary, account_ids=ignore_standard_quota_account_ids
+                ),
+                standard_latest_secondary=quota_recovery.clone_usage_map(
+                    standard_latest_secondary, account_ids=ignore_standard_quota_account_ids
+                ),
             )
             await self._selection_inputs_cache.set(
                 _clone_selection_inputs(selection_inputs), key=cache_key, generation=load_generation
@@ -1782,8 +1793,10 @@ class LoadBalancer:
         lock = await self._get_account_lock(account.id)
         async with lock:
             state = self._state_for(account)
+            quota_recovery.preserve_non_quota_error(self._runtime[account.id], state)
             handle_rate_limit(state, error)
             self._sync_runtime_state(account, state)
+            self._runtime[account.id].quota_error_count += 1
             async with self._repo_factory() as repos:
                 await self._persist_state(repos.accounts, account, state)
             self._selection_inputs_cache.invalidate()
@@ -1859,6 +1872,7 @@ class LoadBalancer:
             state.error_count = max(state.error_count + count, minimum_error_count)
             state.last_error_at = self._clock.time()
             self._sync_runtime_state(account, state)
+            quota_recovery.record_non_quota_error(self._runtime[account.id], state, minimum_error_count)
             runtime = self._runtime.get(account.id)
             record_outcome_locked(self._runtime[account.id], state.last_error_at, success=False, count=count)
             if runtime and runtime.health_tier == HEALTH_TIER_PROBING:
@@ -1873,10 +1887,7 @@ class LoadBalancer:
             runtime = self._runtime.setdefault(account.id, RuntimeState())
             record_outcome_locked(runtime, self._clock.time(), success=True)
             if runtime and runtime.error_count > 0:
-                runtime.error_count = 0
-                runtime.last_error_at = None
-                runtime.version += 1
-                runtime.health_version += 1
+                quota_recovery.clear_error_history(runtime, bump_versions=True)
             if runtime and runtime.health_tier == HEALTH_TIER_PROBING:
                 runtime.probe_success_streak += 1
                 runtime.version += 1
@@ -1926,9 +1937,8 @@ class LoadBalancer:
             # loaded snapshots for normalization after the session has closed.
             account = _clone_account(account)
             primary_entry = clone_row(primary_entry) if primary_entry is not None else None
-            effective_secondary_entry = (
-                clone_row(effective_secondary_entry) if effective_secondary_entry is not None else None
-            )
+            secondary_entry = clone_row(secondary_entry) if secondary_entry is not None else None
+            effective_secondary_entry = clone_row(effective_secondary_entry) if effective_secondary_entry else None
             now = self._clock.time()
             normalized_usage = normalize_usage_inputs(
                 account=account,
@@ -1958,6 +1968,7 @@ class LoadBalancer:
                 account=account,
                 primary_entry=primary_entry,
                 secondary_entry=effective_secondary_entry,
+                latest_secondary_entry=secondary_entry,
                 runtime=replace(runtime),
                 routing_tunables=tunables,
                 now=now,
@@ -1969,10 +1980,7 @@ class LoadBalancer:
 
             was_probe_eligible = runtime.health_tier == HEALTH_TIER_PROBING
             if was_probe_eligible and (runtime.error_count > 0 or runtime.last_error_at is not None):
-                runtime.error_count = 0
-                runtime.last_error_at = None
-                runtime.version += 1
-                runtime.health_version += 1
+                quota_recovery.clear_error_history(runtime, bump_versions=True)
 
             _sync_runtime_health_tier(
                 account_id=account_id,
@@ -1987,10 +1995,7 @@ class LoadBalancer:
             if runtime.health_tier != HEALTH_TIER_PROBING:
                 return
             if not was_probe_eligible and (runtime.error_count > 0 or runtime.last_error_at is not None):
-                runtime.error_count = 0
-                runtime.last_error_at = None
-                runtime.version += 1
-                runtime.health_version += 1
+                quota_recovery.clear_error_history(runtime, bump_versions=True)
 
             runtime.probe_success_streak += 1
             runtime.version += 1
@@ -2045,14 +2050,19 @@ class LoadBalancer:
             return False
 
         dirty = False
+        keep_runtime_block_marker = quota_recovery.should_preserve_runtime_block_marker(
+            account, state, now=self._clock.time()
+        )
+        next_runtime_blocked_at = runtime.blocked_at if keep_runtime_block_marker else state.blocked_at
+        quota_recovery.sync_quota_error_history(runtime, state, preserve_block_marker=keep_runtime_block_marker)
         if runtime.reset_at != state.reset_at:
             runtime.reset_at = state.reset_at
             dirty = True
         if runtime.cooldown_until != state.cooldown_until:
             runtime.cooldown_until = state.cooldown_until
             dirty = True
-        if runtime.blocked_at != state.blocked_at:
-            runtime.blocked_at = state.blocked_at
+        if runtime.blocked_at != next_runtime_blocked_at:
+            runtime.blocked_at = next_runtime_blocked_at
             dirty = True
         if runtime.last_error_at != state.last_error_at:
             runtime.last_error_at = state.last_error_at
@@ -2169,6 +2179,8 @@ def _build_states(
     latest_primary: Mapping[str, UsageHistory | AdditionalUsageHistory],
     latest_secondary: Mapping[str, UsageHistory | AdditionalUsageHistory],
     latest_monthly: Mapping[str, UsageHistory],
+    standard_latest_primary: Mapping[str, UsageHistory] | None = None,
+    standard_latest_secondary: Mapping[str, UsageHistory] | None = None,
     runtime: dict[str, RuntimeState],
     now: float | None = None,
     routing_policy_override: str | None = None,
@@ -2184,20 +2196,32 @@ def _build_states(
     tunables = routing_tunables or effective_routing_tunables()
     states: list[AccountState] = []
     account_map: dict[str, Account] = {}
+    has_standard_recovery_inputs = standard_latest_primary is not None or standard_latest_secondary is not None
 
     for account in accounts:
-        secondary_entry: UsageHistory | AdditionalUsageHistory | None = latest_secondary.get(account.id)
+        raw_secondary_entry = latest_secondary.get(account.id)
+        secondary_entry: UsageHistory | AdditionalUsageHistory | None = raw_secondary_entry
         if account.id not in ignore_standard_quota_account_ids:
             secondary_entry = _select_long_window_entry(
                 account=account,
                 monthly_entry=latest_monthly.get(account.id),
-                secondary_entry=secondary_entry,
+                secondary_entry=raw_secondary_entry,
                 primary_entry=latest_primary.get(account.id),
+            )
+        recovery_primary: UsageHistory | None | object = quota_recovery._UNSET
+        recovery_secondary: UsageHistory | None | object = quota_recovery._UNSET
+        if account.id in ignore_standard_quota_account_ids and has_standard_recovery_inputs:
+            recovery_primary = standard_latest_primary.get(account.id) if standard_latest_primary is not None else None
+            recovery_secondary = (
+                standard_latest_secondary.get(account.id) if standard_latest_secondary is not None else None
             )
         state = _state_from_account(
             account=account,
             primary_entry=latest_primary.get(account.id),
             secondary_entry=secondary_entry,
+            latest_secondary_entry=raw_secondary_entry,
+            recovery_primary_entry=recovery_primary,
+            recovery_secondary_entry=recovery_secondary,
             runtime=runtime.setdefault(account.id, RuntimeState()),
             access_token_expires_at=(
                 account_access_token_expires_at(account, encryptor)
@@ -2333,6 +2357,9 @@ def _state_from_account(
     account: Account,
     primary_entry: UsageHistory | AdditionalUsageHistory | None,
     secondary_entry: UsageHistory | AdditionalUsageHistory | None,
+    latest_secondary_entry: UsageHistory | AdditionalUsageHistory | None | object = quota_recovery._UNSET,
+    recovery_primary_entry: UsageHistory | None | object = quota_recovery._UNSET,
+    recovery_secondary_entry: UsageHistory | None | object = quota_recovery._UNSET,
     runtime: RuntimeState,
     access_token_expires_at: float | None = None,
     now: float | None = None,
@@ -2355,7 +2382,24 @@ def _state_from_account(
     effective_secondary_entry = normalized_usage.effective_secondary_entry
     secondary_used = normalized_usage.secondary_used
     secondary_reset = normalized_usage.secondary_reset
-    effective_blocked_at = float(account.blocked_at) if account.blocked_at is not None else runtime.blocked_at
+    rec_primary, rec_eff_sec, rec_latest_sec = quota_recovery.resolve_recovery_inputs(
+        account,
+        primary_entry,
+        effective_secondary_entry,
+        latest_secondary_entry,
+        recovery_primary_entry,
+        recovery_secondary_entry,
+    )
+    runtime_reset_at, runtime_blocked_at, runtime_cooldown_until = quota_recovery.recovered_runtime_holds(
+        account,
+        runtime,
+        rec_primary,
+        primary_window_minutes,
+        rec_eff_sec,
+        latest_secondary=rec_latest_sec,
+        now=now,
+    )
+    effective_blocked_at = float(account.blocked_at) if account.blocked_at is not None else runtime_blocked_at
     credits_has, credits_unlimited, credits_balance = extract_credit_status(
         primary_entry,
         effective_secondary_entry,
@@ -2366,35 +2410,6 @@ def _state_from_account(
             else None
         ),
     )
-    # If the usage window has reset (reset_at is in the past), the last
-    # recorded sample describes an expired window at ANY used percentage:
-    # upstream may have stopped reporting the window entirely (e.g. the
-    # temporary 5h-limit removal), in which case the row is never rewritten
-    # and a frozen sub-100% sample would otherwise hold drain tiers and
-    # budget pressure forever. Zero the derived locals — not the stored
-    # rows — so the account is not incorrectly blocked or deprioritised
-    # while waiting for the next usage refresh. Expired samples map to 0.0
-    # rather than None because usage-derived status recovery only evaluates
-    # non-None percentages.
-    if primary_used is not None and primary_reset is not None and primary_reset <= int(now):
-        primary_used = 0.0
-        primary_reset = None
-    # A strictly newer long-window row proves a later fetch no longer
-    # reported the short window: drop the stale duration — whether or not
-    # the stale row's reset has elapsed — so phase planning stops treating
-    # the account as having a short phase window.
-    if (
-        primary_window_minutes is not None
-        and primary_entry is not None
-        and effective_secondary_entry is not None
-        and effective_secondary_entry is not primary_entry
-        and (effective_secondary_entry.recorded_at - primary_entry.recorded_at).total_seconds()
-        > usage_core.SIBLING_FETCH_MARGIN_SECONDS
-    ):
-        primary_window_minutes = None
-    if secondary_used is not None and secondary_reset is not None and secondary_reset <= int(now):
-        secondary_used = 0.0
-        secondary_reset = None
     quota_primary_used = health_tier_primary_used(plan_type=account.plan_type, primary_used=primary_used)
     quota_available = usage_windows_allow_recovery(
         quota_primary_used, secondary_used, credits_has, credits_unlimited, credits_balance
@@ -2429,10 +2444,10 @@ def _state_from_account(
             rate_limited_cooldown_deadline = persisted_deadline
         if (
             rate_limited_cooldown_deadline is not None
-            and runtime.cooldown_until is not None
-            and runtime.cooldown_until <= now
-            and runtime.blocked_at is not None
-            and runtime.blocked_at >= effective_blocked_at
+            and runtime_cooldown_until is not None
+            and runtime_cooldown_until <= now
+            and runtime_blocked_at is not None
+            and runtime_blocked_at >= effective_blocked_at
         ):
             # Only the replica that observed this block may recover before its persisted deadline.
             early_freshness_entry = _rate_limited_freshness_entry(
@@ -2472,7 +2487,6 @@ def _state_from_account(
     # Use account.reset_at from DB as the authoritative source for runtime reset
     # and to survive process restarts.
     persisted_reset_at = float(account.reset_at) if account.reset_at is not None else None
-    runtime_reset_at = runtime.reset_at
     # Validate only future RATE_LIMITED hints. Elapsed deadlines must still
     # reach apply_usage_quota's ordinary expiry transition, and QUOTA_EXCEEDED
     # deadlines have separate recovery semantics.
@@ -2488,7 +2502,7 @@ def _state_from_account(
         and account.reset_at > now
     )
     db_reset_at = None if ignore_zero_capacity_primary_runtime_reset else persisted_reset_at
-    if status_seed in (AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED) or runtime.blocked_at is not None:
+    if status_seed in (AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED) or runtime_blocked_at is not None:
         effective_runtime_reset = db_reset_at or runtime_reset_at
     else:
         effective_runtime_reset = None
@@ -2518,19 +2532,18 @@ def _state_from_account(
 
     # Post-block evidence clears resets after debounce. Quota recovery uses persisted
     # markers; early rate-limit recovery requires this replica's runtime block evidence.
-    cooldown_ready = False
     if account.status == AccountStatus.QUOTA_EXCEEDED:
         cooldown_ready = (
             effective_blocked_at is not None and now >= effective_blocked_at + QUOTA_EXCEEDED_COOLDOWN_SECONDS
         )
-    elif (
-        runtime.cooldown_until is not None
-        and runtime.cooldown_until <= now
-        and runtime.blocked_at is not None
-        and effective_blocked_at is not None
-        and runtime.blocked_at >= effective_blocked_at
-    ):
-        cooldown_ready = True
+    else:
+        cooldown_ready = (
+            runtime_cooldown_until is not None
+            and runtime_cooldown_until <= now
+            and runtime_blocked_at is not None
+            and effective_blocked_at is not None
+            and runtime_blocked_at >= effective_blocked_at
+        )
 
     if cooldown_ready and effective_blocked_at is not None:
         if account.status == AccountStatus.QUOTA_EXCEEDED:
@@ -2591,7 +2604,7 @@ def _state_from_account(
     # it. Evidence-gated clearing above always starts from a persisted or
     # runtime reset, so this only matches the truly resetless case.
     resetless_rate_limit_without_evidence = (
-        status_seed == AccountStatus.RATE_LIMITED and account.reset_at is None and runtime.reset_at is None
+        status_seed == AccountStatus.RATE_LIMITED and account.reset_at is None and runtime_reset_at is None
     )
 
     quota_secondary_used = secondary_used
@@ -2675,7 +2688,7 @@ def _state_from_account(
         primary_reset_at=primary_reset,
         primary_window_minutes=primary_window_minutes,
         blocked_at=next_blocked_at,
-        cooldown_until=runtime.cooldown_until,
+        cooldown_until=runtime_cooldown_until,
         secondary_used_percent=effective_secondary_used_percent,
         persisted_used_percent=used_percent,
         persisted_secondary_used_percent=secondary_used,
@@ -2948,6 +2961,8 @@ def _clone_selection_inputs(selection_inputs: SelectionInputs) -> SelectionInput
         quota_admitted_catalog_omission_account_ids=frozenset(
             selection_inputs.quota_admitted_catalog_omission_account_ids
         ),
+        standard_latest_primary=quota_recovery.clone_usage_map(selection_inputs.standard_latest_primary),
+        standard_latest_secondary=quota_recovery.clone_usage_map(selection_inputs.standard_latest_secondary),
     )
 
 

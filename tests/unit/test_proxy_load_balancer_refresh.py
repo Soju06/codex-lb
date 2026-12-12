@@ -147,6 +147,7 @@ class StubAccountsRepository(AccountsRepository):
         expected_reset_at: int | None = None,
         expected_blocked_at: int | None | object = _UNSET,
         expected_refresh_token_encrypted: bytes | None = None,
+        expected_usage_snapshot: tuple[datetime, tuple[int, ...]] | None = None,
     ) -> bool:
         account = self._find_account(account_id)
         if account is None:
@@ -4575,3 +4576,204 @@ async def test_api_key_enforced_priority_tier_still_routes_a_model_without_prior
     assert selection.error_code is None
     assert selection.account is not None
     assert selection.account.id == account.id
+
+
+@pytest.mark.parametrize(
+    ("weekly_used", "monthly_used", "monthly_reset_offset", "expected_selected"),
+    [
+        (0.0, 0.0, None, True),
+        (100.0, 0.0, 86400, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_select_account_runtime_recovery_evaluates_latest_secondary_over_monthly_projection(
+    weekly_used: float,
+    monthly_used: float,
+    monthly_reset_offset: int | None,
+    expected_selected: bool,
+) -> None:
+    account = _make_account("acc-weekly-monthly-recovery", "weekly-monthly@example.com")
+    now = time.time()
+    now_epoch = int(now)
+    weekly_recorded = datetime.fromtimestamp(now - 1, tz=timezone.utc).replace(tzinfo=None)
+    monthly_recorded = datetime.fromtimestamp(now - 2, tz=timezone.utc).replace(tzinfo=None)
+
+    secondary = {
+        account.id: UsageHistory(
+            id=1,
+            account_id=account.id,
+            recorded_at=weekly_recorded,
+            window="secondary",
+            used_percent=weekly_used,
+            reset_at=now_epoch + 86400,
+            window_minutes=10080,
+        )
+    }
+    monthly = {
+        account.id: UsageHistory(
+            id=2,
+            account_id=account.id,
+            recorded_at=monthly_recorded,
+            window="monthly",
+            used_percent=monthly_used,
+            reset_at=None if monthly_reset_offset is None else now_epoch + monthly_reset_offset,
+            window_minutes=43200,
+        )
+    }
+    accounts_repo = StubAccountsRepository([account])
+    usage_repo = StubUsageRepository(primary={}, secondary=secondary, monthly=monthly)
+    sticky_repo = StubStickySessionsRepository()
+
+    balancer = LoadBalancer(lambda: _repo_factory(accounts_repo, usage_repo, sticky_repo))
+    balancer._runtime[account.id] = RuntimeState(
+        blocked_at=now - 20.0,
+        reset_at=now + 3600.0,
+        cooldown_until=now + 300.0,
+    )
+
+    selection = await balancer.select_account()
+
+    if expected_selected:
+        assert selection.account is not None
+        assert selection.account.id == account.id
+        assert balancer._runtime[account.id].cooldown_until is None
+        assert balancer._runtime[account.id].blocked_at is None
+    else:
+        assert selection.account is None
+        assert balancer._runtime[account.id].cooldown_until is not None
+
+
+@pytest.mark.parametrize(
+    ("standard_used", "expected_selected"),
+    [
+        (0.0, True),
+        (100.0, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_additional_limit_selection_uses_standard_usage_for_runtime_recovery(
+    standard_used: float,
+    expected_selected: bool,
+) -> None:
+    account = _make_account("acc-additional-recovery", "additional-recovery@example.com")
+    now = time.time()
+    now_epoch = int(now)
+    recent = datetime.fromtimestamp(now - 1, tz=timezone.utc).replace(tzinfo=None)
+
+    usage_repo = StubUsageRepository(
+        primary={
+            account.id: UsageHistory(
+                id=1,
+                account_id=account.id,
+                recorded_at=recent,
+                window="primary",
+                used_percent=standard_used,
+                reset_at=now_epoch + 18000,
+                window_minutes=300,
+            )
+        },
+        secondary={},
+    )
+    additional_usage_repo = StubAdditionalUsageRepository(
+        primary={
+            account.id: _additional_entry(
+                11,
+                account_id=account.id,
+                window="primary",
+                used_percent=10.0,
+                recorded_at=recent,
+                reset_at=None,
+            )
+        }
+    )
+    accounts_repo = StubAccountsRepository([account])
+    sticky_repo = StubStickySessionsRepository()
+
+    balancer = LoadBalancer(
+        lambda: _repo_factory(
+            accounts_repo,
+            usage_repo,
+            sticky_repo,
+            additional_usage_repo,
+        )
+    )
+    balancer._runtime[account.id] = RuntimeState(
+        blocked_at=now - 20.0,
+        reset_at=now + 3600.0,
+        cooldown_until=now + 300.0,
+    )
+
+    selection = await balancer.select_account(
+        additional_limit_name="codex_spark",
+        routing_strategy="usage_weighted",
+    )
+
+    if expected_selected:
+        assert selection.account is not None
+        assert selection.account.id == account.id
+        assert balancer._runtime[account.id].cooldown_until is None
+        assert balancer._runtime[account.id].blocked_at is None
+    else:
+        assert selection.account is None
+        assert balancer._runtime[account.id].cooldown_until is not None
+
+
+@pytest.mark.asyncio
+async def test_runtime_block_marker_preserved_while_cooldown_live_and_retired_on_recovery() -> None:
+    account = _make_account("acc-live-cooldown-marker", "live-cooldown@example.com")
+    now = time.time()
+    now_epoch = int(now)
+    pre_block_recorded = datetime.fromtimestamp(now - 60, tz=timezone.utc).replace(tzinfo=None)
+    post_block_recorded = datetime.fromtimestamp(now - 1, tz=timezone.utc).replace(tzinfo=None)
+
+    primary = {
+        account.id: UsageHistory(
+            id=1,
+            account_id=account.id,
+            recorded_at=pre_block_recorded,
+            window="primary",
+            used_percent=0.0,
+            reset_at=now_epoch + 18000,
+            window_minutes=300,
+        )
+    }
+    accounts_repo = StubAccountsRepository([account])
+    usage_repo = StubUsageRepository(primary=primary, secondary={})
+    sticky_repo = StubStickySessionsRepository()
+
+    balancer = LoadBalancer(lambda: _repo_factory(accounts_repo, usage_repo, sticky_repo))
+    balancer._runtime[account.id] = RuntimeState(
+        blocked_at=now - 20.0,
+        reset_at=None,
+        cooldown_until=now + 300.0,
+        error_count=2,
+        quota_error_count=2,
+        last_error_at=now - 20.0,
+    )
+
+    first_selection = await balancer.select_account()
+    assert first_selection.account is None
+    assert balancer._runtime[account.id].cooldown_until is not None
+    assert balancer._runtime[account.id].blocked_at == pytest.approx(now - 20.0)
+    assert balancer._runtime[account.id].quota_error_count == 2
+    assert account.blocked_at is None
+    assert accounts_repo.status_updates == []
+
+    primary[account.id] = UsageHistory(
+        id=2,
+        account_id=account.id,
+        recorded_at=post_block_recorded,
+        window="primary",
+        used_percent=0.0,
+        reset_at=now_epoch + 18000,
+        window_minutes=300,
+    )
+    balancer._selection_inputs_cache.invalidate()
+
+    second_selection = await balancer.select_account()
+    assert second_selection.account is not None
+    assert second_selection.account.id == account.id
+    assert balancer._runtime[account.id].cooldown_until is None
+    assert balancer._runtime[account.id].blocked_at is None
+    assert balancer._runtime[account.id].quota_error_count == 0
+    assert account.blocked_at is None

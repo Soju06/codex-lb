@@ -54,6 +54,8 @@ async def has_selectable_account_for_image_host(
             latest_primary=selection_inputs.latest_primary,
             latest_secondary=selection_inputs.latest_secondary,
             latest_monthly=selection_inputs.latest_monthly,
+            standard_latest_primary=getattr(selection_inputs, "standard_latest_primary", None),
+            standard_latest_secondary=getattr(selection_inputs, "standard_latest_secondary", None),
             runtime=runtime_copy,
             now=now,
             routing_policy_override=selection_inputs.routing_policy_override,

@@ -44,6 +44,7 @@ from app.modules.rate_limit_reset_credits.api import (
     serialize_reset_credit_redeem,
 )
 from app.modules.rate_limit_reset_credits.store import RateLimitResetCreditsStore
+from app.modules.usage.updater import ResetCreditRedemption
 
 pytestmark = pytest.mark.unit
 _ADMIN_PRINCIPAL = admin_principal(auth_mode=DashboardAuthMode.STANDARD, auth_method="local_bootstrap")
@@ -833,8 +834,9 @@ async def test_redeem_selects_soonest_calls_upstream_and_invalidates_cache() -> 
             }
         )
 
-    async def refresh_usage(account: Account) -> None:
+    async def refresh_usage(account: Account, reset_credit_redemption: ResetCreditRedemption | None) -> None:
         refreshed.append(account.id)
+        assert reset_credit_redemption is not None
 
     result = await _redeem_soonest_reset_credit(
         account=_account(),
@@ -898,7 +900,11 @@ async def test_redeem_restores_snapshot_when_usage_refresh_fails() -> None:
             }
         )
 
-    async def refresh_usage(account: Account) -> None:
+    refresh_redemptions: list[ResetCreditRedemption | None] = []
+
+    async def refresh_usage(account: Account, reset_credit_redemption: ResetCreditRedemption | None) -> None:
+        del account
+        refresh_redemptions.append(reset_credit_redemption)
         raise RuntimeError("usage refresh failed")
 
     await _redeem_soonest_reset_credit(
@@ -911,6 +917,8 @@ async def test_redeem_restores_snapshot_when_usage_refresh_fails() -> None:
     )
 
     restored = store.get("acc_1")
+    assert len(refresh_redemptions) == 1
+    assert refresh_redemptions[0] is not None
     assert fetch_calls == 2
     assert restored is not None
     assert restored.available_count == 0
@@ -946,8 +954,13 @@ async def test_redeem_restores_snapshot_when_force_refresh_returns_false(
         )
 
     class _UsageUpdater:
-        async def force_refresh(self, account: Account) -> bool:
-            assert account.id == "acc_1"
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, ResetCreditRedemption | None]] = []
+
+        async def force_refresh(
+            self, account: Account, *, reset_credit_redemption: ResetCreditRedemption | None = None
+        ) -> bool:
+            self.calls.append((account.id, reset_credit_redemption))
             return False
 
     class _SelectionCache:
@@ -958,9 +971,10 @@ async def test_redeem_restores_snapshot_when_force_refresh_returns_false(
             self.invalidated += 1
 
     selection_cache = _SelectionCache()
+    usage_updater = _UsageUpdater()
     monkeypatch.setattr(reset_credits_api, "get_account_selection_cache", lambda: selection_cache)
     refresh_usage = _build_refresh_usage_callback(
-        cast(Any, SimpleNamespace(service=SimpleNamespace(_usage_updater=_UsageUpdater())))
+        cast(Any, SimpleNamespace(service=SimpleNamespace(_usage_updater=usage_updater)))
     )
 
     await _redeem_soonest_reset_credit(
@@ -973,6 +987,9 @@ async def test_redeem_restores_snapshot_when_force_refresh_returns_false(
     )
 
     restored = store.get("acc_1")
+    assert len(usage_updater.calls) == 1
+    assert usage_updater.calls[0][0] == "acc_1"
+    assert usage_updater.calls[0][1] is not None
     assert fetch_calls == 2
     assert restored is not None
     assert restored.available_count == 0

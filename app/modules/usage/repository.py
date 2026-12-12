@@ -70,6 +70,7 @@ class UsageWindowWrite:
     credits_has: bool | None = None
     credits_unlimited: bool | None = None
     credits_balance: float | None = None
+    reset_at_is_absolute: bool | None = None
 
 
 class LiveSnapshotOwnerIdentityRelockError(RuntimeError):
@@ -91,6 +92,7 @@ def _account_snapshot_entries(
             output_tokens=None,
             window=window.window,
             reset_at=window.reset_at,
+            reset_at_is_absolute=window.reset_at_is_absolute,
             window_minutes=window.window_minutes,
             credits_has=window.credits_has,
             credits_unlimited=window.credits_unlimited,
@@ -697,6 +699,16 @@ class UsageRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    async def latest_account_snapshot(self, account_id: str) -> list[UsageHistory]:
+        windows = (UsageHistory.window.in_(("primary", "secondary", "monthly"))) | UsageHistory.window.is_(None)
+        newest = select(func.max(UsageHistory.recorded_at)).where(UsageHistory.account_id == account_id, windows)
+        rows = await self._session.scalars(
+            select(UsageHistory).where(
+                UsageHistory.account_id == account_id, windows, UsageHistory.recorded_at == newest.scalar_subquery()
+            )
+        )
+        return list(rows)
+
     async def latest_entry_for_account(
         self,
         account_id: str,
@@ -844,7 +856,8 @@ class UsageRepository:
         account_id: str | None,
         chatgpt_account_id: str | None,
         windows: Collection[UsageWindowWrite],
-        should_skip: Callable[[str], bool],
+        coalesce_since: Callable[[str], datetime | None] | None = None,
+        recorded_at: datetime | None = None,
     ) -> str | None:
         """Resolve a live snapshot owner and atomically persist its windows."""
         if not windows:
@@ -883,11 +896,30 @@ class UsageRepository:
                         chatgpt_account_id,
                     )
 
-                if resolved_account_id is None or should_skip(resolved_account_id):
+                if resolved_account_id is None:
                     await self._session.rollback()
                     return None
 
-                entries = _account_snapshot_entries(resolved_account_id, windows)
+                previous_at = coalesce_since(resolved_account_id) if coalesce_since is not None else None
+                # An older poll can still be in flight; preserve the newer exhaustion in history.
+                newer_exhaustion = (
+                    previous_at is not None
+                    and recorded_at is not None
+                    and recorded_at > previous_at
+                    and any(window.used_percent >= 100 for window in windows)
+                )
+                if previous_at is not None and not newer_exhaustion:
+                    # A poll or another live writer can supersede the cached fingerprint.
+                    newer = await self._session.scalar(
+                        select(UsageHistory.id)
+                        .where(UsageHistory.account_id == resolved_account_id, UsageHistory.recorded_at > previous_at)
+                        .limit(1)
+                    )
+                    if newer is None:
+                        await self._session.rollback()
+                        return None
+
+                entries = _account_snapshot_entries(resolved_account_id, windows, recorded_at=recorded_at)
                 # Telemetry write: this transaction only locks the owner and
                 # appends usage-history rows, so it may skip synchronous WAL
                 # flush just like add_account_snapshot().

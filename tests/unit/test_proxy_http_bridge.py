@@ -53083,7 +53083,10 @@ async def test_process_http_bridge_upstream_text_fast_path_only_frames_text_that
     assert _relay_parity_parallel_patch_inputs(downstream_blocks[-1]) == ["C"]
     assert "response.output_text.delta" in fast_path_event_types
     assert "response.reasoning_summary_text.delta" in fast_path_event_types
-    assert "response.output_item.done" not in fast_path_event_types
+    # The original tool frame is valid at ingress. Once deduplication rewrites
+    # its arguments, the downstream block must carry the new serialization.
+    assert upstream_texts[-1] not in downstream_blocks[-1]
+    assert downstream_blocks[-1].splitlines()[0] == "event: response.output_item.done"
 
 
 @pytest.mark.asyncio

@@ -6161,11 +6161,15 @@ class _WebSocketMixin:
                     # the bridge's owner-bound anchored retry). The dispatch
                     # binding already requires that owner on the reconnect.
                     _prepare_websocket_request_state_for_account_switch(request_state)
-                if accepted_lifecycle_replay and _websocket_accepted_replay_may_exclude_account(request_state):
-                    # The accepted turn failed on this account; move the
-                    # account-neutral replay to another one like the bridge does.
-                    # A replay still pinned to its owner, or whose Codex session
-                    # may resolve to a hard sticky owner, reconnects there instead.
+                if request_state.previous_response_id is None and _websocket_accepted_replay_may_exclude_account(
+                    request_state
+                ):
+                    # The turn failed before producing output on this account;
+                    # move an anchorless, account-neutral replay to another one
+                    # like the bridge does (including keyed pre-created replays
+                    # whose health write waits for settlement). A replay still
+                    # pinned to its owner, or whose Codex session may resolve to
+                    # a hard sticky owner, reconnects there instead.
                     request_state.excluded_account_ids.add(account.id)
                     request_state.affinity_policy = replace(request_state.affinity_policy, reallocate_sticky=True)
                 upstream_control.suppress_downstream_event = True

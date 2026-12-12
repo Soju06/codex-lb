@@ -672,19 +672,18 @@ def _websocket_affinity_may_resolve_hard_owner(affinity_policy: _AffinityPolicy)
 
 
 def _websocket_accepted_replay_may_exclude_account(request_state: "_WebSocketRequestState") -> bool:
-    """Return whether an accepted replay may exclude the account that accepted it.
+    """Return whether a pre-output replay may exclude the account that failed it.
 
-    The exclusion is what moves an account-neutral accepted replay to another
-    account (bridge parity). It is refused when a request-state pin requires
-    the owner (``_websocket_accepted_replay_can_switch_account``) and when the
-    request's affinity may resolve to a hard owner the state does not carry
+    The exclusion is what moves an account-neutral replay (accepted or
+    anchorless pre-created, including keyed requests whose health write waits
+    for settlement) to another account (bridge parity). It is refused when a
+    request-state pin requires the owner
+    (``_websocket_accepted_replay_can_switch_account``) and when the request's
+    affinity may resolve to a hard owner the state does not carry
     (``_websocket_affinity_may_resolve_hard_owner``). In both cases the replay
-    reconnects without an exclusion, as the created-only transport-close replay
-    did before accepted replays existed: sticky selection then re-resolves the
-    owner, or moves a soft row through the health penalty the failing account
-    receives. Only accepted lifecycles decide with this predicate; the
-    pre-created owner-switch branch keeps the pin-only predicate it already
-    used.
+    reconnects without an exclusion: sticky selection then re-resolves the
+    owner, or leaves the pre-created owner-switch branch to its pin-only
+    predicate.
     """
     if _websocket_affinity_may_resolve_hard_owner(request_state.affinity_policy):
         return False

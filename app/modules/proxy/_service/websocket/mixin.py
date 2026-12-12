@@ -525,6 +525,7 @@ from app.modules.proxy.request_policy import (
     validate_top_level_compaction_trigger_input_shape,
 )
 from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED, selection_failure_response
+from app.modules.proxy.subagent_preference import record_response_bound_thread_marker
 from app.modules.proxy.tool_call_dedupe import (
     mark_duplicate_tool_call_downstream_event,
     rewrite_parallel_tool_call_text,
@@ -2440,6 +2441,10 @@ class _WebSocketMixin:
                         affinity_policy=request_state.affinity_policy,
                         model=request_state.model,
                         preferred_account_id=account.id,
+                        preferred_account_is_continuity_owner=(
+                            request_state.previous_response_owner_account_id is not None
+                            and request_state.previous_response_owner_account_id == account.id
+                        ),
                         require_security_work_authorized=request_state.require_security_work_authorized,
                         fallback_on_preferred_account_unavailable=False,
                     )
@@ -2609,6 +2614,7 @@ class _WebSocketMixin:
                                 if key.lower() != "x-codex-turn-state"
                             }
 
+                reused_upstream = upstream is not None
                 if upstream is None:
                     if request_state is None:
                         async with client_send_lock:
@@ -2759,6 +2765,42 @@ class _WebSocketMixin:
                             request_state.fresh_upstream_request_text = fresh_upstream_request_text
                         request_state.request_text = text_data
                         _facade()._enforce_response_create_size_limit(request_state)
+                        if (
+                            reused_upstream
+                            and not (upstream_control is not None and upstream_control.reconnect_requested)
+                            and request_state.previous_response_owner_account_id is not None
+                            and request_state.previous_response_owner_account_id == account.id
+                            and (
+                                request_state.preferred_account_id is None
+                                or request_state.preferred_account_id == account.id
+                            )
+                            and (
+                                request_state.replay_required_account_id is None
+                                or request_state.replay_required_account_id == account.id
+                            )
+                        ):
+                            # Record lineage evidence before the final reconnect
+                            # boundary so an upstream close during this await still
+                            # transfers the unsent turn cleanly instead of failing
+                            # send_text on a retired socket.
+                            await record_response_bound_thread_marker(
+                                deadline=_websocket_connect_deadline(
+                                    request_state,
+                                    _facade()._stream_request_budget_seconds(
+                                        runtime_settings,
+                                        request_transport="websocket",
+                                    ),
+                                    now=clock.monotonic(),
+                                ),
+                                repo_factory=proxy._repo_factory,
+                                affinity_policy=request_state.affinity_policy,
+                                account_id=account.id,
+                                is_continuity_owner=True,
+                                owner=proxy,
+                                scheduler=scheduler_for(proxy),
+                                clock=clock,
+                                remaining_budget_seconds=proxy._remaining_budget_seconds,
+                            )
                     if (
                         first_send_on_upstream
                         and text_data is not None
@@ -4062,6 +4104,16 @@ class _WebSocketMixin:
     ) -> Account | None:
         proxy = cast(_WebSocketServiceProtocol, self)
         _ = proxy
+        affinity_overrides: dict[str, Any] = {
+            "kind": sticky_kind,
+            "reallocate_sticky": reallocate_sticky,
+            "max_age_seconds": sticky_max_age_seconds,
+        }
+        if sticky_key != request_state.affinity_policy.selection_key:
+            affinity_overrides["key"] = sticky_key
+            if request_state.affinity_policy.codex_session_source == "session_header":
+                affinity_overrides["codex_session_source"] = None
+        effective_affinity_policy = replace(request_state.affinity_policy, **affinity_overrides)
         while True:
             try:
                 selection = await proxy._select_account_with_budget_compatible(
@@ -4069,18 +4121,7 @@ class _WebSocketMixin:
                     request_id=request_state.request_log_id or request_state.request_id,
                     kind="websocket",
                     api_key=api_key,
-                    sticky_key=sticky_key,
-                    sticky_kind=sticky_kind,
-                    reallocate_sticky=reallocate_sticky,
-                    sticky_source=request_state.affinity_policy.codex_session_source,
-                    legacy_sticky_key=request_state.affinity_policy.legacy_selection_key,
-                    legacy_continuity_source=request_state.affinity_policy.legacy_continuity_source,
-                    sticky_seed_key=request_state.affinity_policy.seed_selection_key,
-                    sticky_seed_kind=request_state.affinity_policy.seed_selection_kind,
-                    spill_bare_session_on_account_cap=request_state.affinity_policy.spill_on_account_cap,
-                    abandon_unavailable_legacy_owner=(request_state.affinity_policy.abandon_unavailable_legacy_owner),
-                    require_unambiguous_account=request_state.affinity_policy.require_unambiguous_account,
-                    sticky_max_age_seconds=sticky_max_age_seconds,
+                    affinity_policy=effective_affinity_policy,
                     prefer_earlier_reset_accounts=prefer_earlier_reset,
                     prefer_earlier_reset_window=prefer_earlier_reset_window,
                     routing_strategy=routing_strategy,
@@ -4088,6 +4129,10 @@ class _WebSocketMixin:
                     service_tier=request_state.requested_service_tier,
                     exclude_account_ids=exclude_account_ids,
                     preferred_account_id=preferred_account_id,
+                    preferred_account_is_continuity_owner=(
+                        request_state.previous_response_owner_account_id is not None
+                        and preferred_account_id == request_state.previous_response_owner_account_id
+                    ),
                     require_security_work_authorized=require_security_work_authorized,
                     lease_kind="stream",
                     request_stage=request_state.request_stage,

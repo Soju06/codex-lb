@@ -17,6 +17,16 @@ For low-volume, policy-compliant personal use, start with **Capacity weighted** 
 
 Change the strategy live in the dashboard under **Settings → Routing** — no restart required.
 
+## Subagent account preference
+
+**Settings → Routing → Subagent account preference** can keep a fresh Codex subagent from initially consuming the same account as its parent:
+
+- **Off** preserves normal routing (the default after upgrade).
+- **Only when parent uses previous response IDs** activates the preference only after codex-lb has positively observed that exact parent thread route through account-owned `previous_response_id` continuity. A shared process session or parent header alone is not enough.
+- **Always for fresh subagents** applies whenever the exact parent account can be resolved.
+
+This is a first-placement preference, not per-request alternation. Once the child selects an account, its exact thread remains independently sticky. If no other account satisfies the normal model, API-key, security, quota, health, and concurrency gates, selection falls back to the parent's account. Child requests carrying their own response, conversation, turn-state, file, bridge, or source ownership are never moved by this setting.
+
 ## Inspect affinity decisions
 
 Request logs record `sticky_key_source`, `sticky_kind`, and `sticky_key_hash` for Responses and compact traffic without enabling trace logs. Callers with `conversations:read` permission can read them as `stickyKeySource`, `stickyKind`, and `stickyKeyHash` through `GET /api/request-logs`. Responses without that permission hide these fields.
@@ -65,6 +75,27 @@ Each signal needs at least eight samples on at least three accounts (per model, 
 ### Limit warm-up
 
 Limit warm-up sends **one small real request** (using the configured warm-up model and prompt) to an opted-in account when one of its quota windows is confirmed to have newly reset, verifying that the account responds. It consumes a small amount of quota. The optional staggered idle mode additionally pre-starts the 5h window of idle opted-in accounts before traffic arrives; the configured cooldown applies to these staggered idle probes, while ordinary reset-confirmed probes fire once per confirmed reset. Accounts opt in individually (`Enable warm-up` in account actions); the last attempt's result, model, and time are shown on the account list entry.
+
+## Direct model-source compaction
+
+For an external model served by an enabled Responses source, set the model's
+`rawMetadataJson` in the model-source management API to include
+`{"supports_compaction": true}` after confirming the provider implements
+`/responses/compact` for that model. Existing metadata keys can stay in the
+same JSON object.
+
+Explicit requests to `/v1/responses/compact` and
+`/backend-api/codex/responses/compact` forward to that source's compact
+endpoint using its configured credential. Native continuation and uploaded-file
+ownership still take precedence. A selected Responses source without the
+capability returns HTTP 400 `compaction_unsupported` before admission. If an
+opted-in source responds with HTTP 404 or 405, the client receives the same
+refusal and the request log records the provider's status. Other provider errors
+retain their status and applicable retry headers. The proxy does not retry on a
+subscription account. The source receives conversation history and the tool definitions
+allowed by the same model capabilities as regular Responses. Terminal
+`compaction_trigger` behavior is unchanged. Owning spec:
+[responses-api-compat](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/responses-api-compat).
 
 ---
 

@@ -1551,6 +1551,7 @@ class _StreamingRetryMixin:
             # settlement/release. Preflight failures before this boundary are
             # still owned by the originating API startup guard.
             _signal_propagated_responses_service_cleanup_ready()
+            previous_response_owner_account_id: str | None = None
             if payload.previous_response_id is not None:
                 previous_response_lookup_session_id = _owner_lookup_session_id_from_headers(headers)
                 preferred_account_id = await proxy._resolve_websocket_previous_response_owner(
@@ -1559,6 +1560,7 @@ class _StreamingRetryMixin:
                     session_id=previous_response_lookup_session_id,
                     surface="http_stream",
                 )
+                previous_response_owner_account_id = preferred_account_id
                 require_preferred_account = preferred_account_id is not None
                 # `previous_response_id` is a stored-object continuation, so it
                 # remains hard owner-bound even when the request also carries a
@@ -1675,6 +1677,10 @@ class _StreamingRetryMixin:
                             service_tier=payload.service_tier,
                             exclude_account_ids=excluded_account_ids,
                             preferred_account_id=effective_preferred_account_id,
+                            preferred_account_is_continuity_owner=(
+                                previous_response_owner_account_id is not None
+                                and effective_preferred_account_id == previous_response_owner_account_id
+                            ),
                             require_security_work_authorized=require_security_work_authorized,
                             lease_kind="stream",
                             estimated_lease_tokens=estimated_lease_tokens,

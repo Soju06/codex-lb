@@ -234,7 +234,7 @@ async def test_budget_compatibility_requires_security_flag_support() -> None:
 
     service = cast(
         proxy_service.ProxyService,
-        SimpleNamespace(_select_account_with_budget=narrow_selector),
+        SimpleNamespace(_select_account_with_budget=narrow_selector, _repo_factory=None),
     )
 
     ordinary_result = await proxy_service.ProxyService._select_account_with_budget_compatible(
@@ -49520,6 +49520,64 @@ async def test_responses_file_owner_resolution_batches_one_durable_lookup(monkey
 
 
 @pytest.mark.asyncio
+async def test_responses_file_owner_resolution_untrimmed_compact_probes_without_to_payload(monkeypatch):
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    lookup_batches: list[set[str]] = []
+
+    async def get_live_account_ids(_repository, file_ids) -> dict[str, str]:
+        lookup_batches.append(set(file_ids))
+        return {"file_trimmed_owner": "acc_compact_owner"}
+
+    monkeypatch.setattr(
+        proxy_file_ops.FileAccountPinRepository,
+        "get_live_account_ids",
+        get_live_account_ids,
+    )
+    trimmed_payload = ResponsesCompactRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "Compact",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "0" * 120_000}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "1" * 120_000},
+                        {"type": "input_file", "file_id": "file_trimmed_owner"},
+                    ],
+                },
+                {"role": "user", "content": [{"type": "input_text", "text": "2" * 120_000}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "3" * 120_000}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "4" * 120_000}]},
+            ],
+        }
+    )
+    assert await service._resolve_file_account_for_responses(trimmed_payload, {}, trim_compact_input=True) is None
+
+    def fail_to_payload(_self):
+        raise AssertionError("untrimmed file ownership probe must not call to_payload()")
+
+    monkeypatch.setattr(ResponsesCompactRequest, "to_payload", fail_to_payload)
+    assert (
+        await service._resolve_file_account_for_responses(trimmed_payload, {}, trim_compact_input=False)
+        == "acc_compact_owner"
+    )
+    assert lookup_batches == [{"file_trimmed_owner"}]
+
+    oversized_compaction_payload = ResponsesCompactRequest.model_validate(
+        {
+            "model": "external-compact-model",
+            "instructions": "Compact",
+            "input": [{"type": "compaction", "encrypted_content": "A" * 400_001}],
+        }
+    )
+    assert (
+        await service._resolve_file_account_for_responses(oversized_compaction_payload, {}, trim_compact_input=False)
+        is None
+    )
+
+
+@pytest.mark.asyncio
 async def test_finalize_file_database_lookup_failure_stops_before_upstream(monkeypatch):
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
@@ -55778,6 +55836,7 @@ async def test_retry_http_bridge_precreated_request_fails_closed_when_file_owner
     }
     original_text = json.dumps(original_payload, separators=(",", ":"))
     fresh_text = json.dumps(fresh_payload, separators=(",", ":"))
+    event_queue: asyncio.Queue[str | None] = asyncio.Queue()
     request_state = proxy_service._WebSocketRequestState(
         request_id="req_bridge_file_owner_required",
         model="gpt-5.1",
@@ -55795,6 +55854,7 @@ async def test_retry_http_bridge_precreated_request_fails_closed_when_file_owner
         fresh_upstream_request_is_retry_safe=True,
         input_item_count=1,
         input_full_fingerprint=proxy_service._fingerprint_input_items(original_input),
+        event_queue=event_queue,
     )
     owner_lease = proxy_service.AccountLease(
         lease_id="lease_existing_file_owner_stream",
@@ -55821,6 +55881,8 @@ async def test_retry_http_bridge_precreated_request_fails_closed_when_file_owner
         account_lease=owner_lease,
     )
     selection_calls: list[dict[str, object]] = []
+    release_account_lease = AsyncMock()
+    handle_stream_error = AsyncMock()
 
     async def select_account(_deadline: float, **kwargs: object) -> AccountSelection:
         selection_calls.append(dict(kwargs))
@@ -55837,9 +55899,11 @@ async def test_retry_http_bridge_precreated_request_fails_closed_when_file_owner
 
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
-    monkeypatch.setattr(time, "monotonic", lambda: 10.0)
+    monkeypatch.setattr(service, "_clock", SimpleNamespace(monotonic=lambda: 10.0))
     monkeypatch.setattr(service, "_select_account_with_budget_for_stream", select_account)
     monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=replacement_account))
+    monkeypatch.setattr(service, "_handle_stream_error", handle_stream_error)
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", release_account_lease)
     monkeypatch.setattr(
         service,
         "_open_upstream_websocket_with_budget",
@@ -55858,12 +55922,30 @@ async def test_retry_http_bridge_precreated_request_fails_closed_when_file_owner
     assert len(selection_calls) == 1
     wrong_send_text.assert_not_awaited()
     assert session.account is owner_account
-    assert session.account_lease is owner_lease
+    # Owner loss retires the detached bridge before surfacing the typed
+    # continuity error. Its resource-close owner must release the old stream
+    # lease rather than leaving a closed session holding capacity.
+    assert session.account_lease is None
+    assert session.closed is True
+    assert session.pending_requests == deque()
+    assert session.queued_request_count == 0
+    release_account_lease.assert_awaited_once_with(owner_lease)
     assert request_state.request_text == original_text
     assert request_state.previous_response_id == "resp_file_anchor"
     assert request_state.preferred_account_id == owner_account.id
     assert request_state.excluded_account_ids == set()
     assert request_state.error_code_override == "previous_response_owner_unavailable"
+    event_block = await asyncio.wait_for(event_queue.get(), timeout=1.0)
+    assert event_block is not None
+    assert await asyncio.wait_for(event_queue.get(), timeout=1.0) is None
+    payload = parse_sse_data_json(event_block)
+    assert isinstance(payload, dict)
+    response = payload["response"]
+    assert isinstance(response, dict)
+    error = response["error"]
+    assert isinstance(error, dict)
+    assert error["code"] == "previous_response_owner_unavailable"
+    handle_stream_error.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -57624,7 +57706,7 @@ async def test_stream_with_retry_relays_unmodified_canonical_delta_frames_verbat
     # relayed with upstream bytes (raw UTF-8, upstream spacing) and are never
     # JSON-parsed; usage settlement from the parsed terminal frame is
     # unchanged.
-    from app.modules.proxy._service.streaming import mixin as streaming_mixin_module
+    from app.modules.proxy._service.streaming import helpers as streaming_helpers_module
 
     settings = _make_proxy_settings()
     request_logs = _RequestLogsRecorder()
@@ -57639,8 +57721,8 @@ async def test_stream_with_retry_relays_unmodified_canonical_delta_frames_verbat
         AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
     )
     monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=account))
-    mixin_parse = MagicMock(wraps=streaming_mixin_module.parse_sse_data_json)
-    monkeypatch.setattr(streaming_mixin_module, "parse_sse_data_json", mixin_parse)
+    stream_parse = MagicMock(wraps=streaming_helpers_module.parse_sse_data_json)
+    monkeypatch.setattr(streaming_helpers_module, "parse_sse_data_json", stream_parse)
 
     verbatim_delta = (
         'event: response.output_text.delta\ndata: {"type": "response.output_text.delta", "delta": "안녕 upstream"}\n\n'
@@ -57677,7 +57759,7 @@ async def test_stream_with_retry_relays_unmodified_canonical_delta_frames_verbat
     # created (lifecycle), the first delta (TTFT window still open), and
     # completed (lifecycle) are parsed; the settled second delta is relayed
     # without any JSON parse.
-    assert mixin_parse.call_count == 3
+    assert stream_parse.call_count == 3
     # Upstream bytes are preserved exactly: raw UTF-8 and upstream key
     # spacing, not the ensure_ascii canonical re-encode.
     assert chunks[2] == verbatim_delta

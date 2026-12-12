@@ -255,6 +255,37 @@ retry once with full local history. If the original request already contained a
 self-contained full resend, codex-lb instead reconnects and replays that body
 without the rejected anchor.
 
+## Direct external compact forwarding
+
+Explicit compact requests use the configured Responses source when native
+continuity or an uploaded file does not pin the request to subscription accounts,
+provided the selected model declares `supports_compaction: true` (missing
+`supports_compaction: true` returns `400 compaction_unsupported` without
+contacting the source). Once forwarded, if the source lacks `/responses/compact`
+(returning 404 or 405), the proxy also translates that response into
+`400 compaction_unsupported` without fallback.
+For example, `/v1/responses/compact` for an external model can succeed with no
+subscription accounts when the model declares compact support and the source
+endpoint succeeds.
+
+The source receives conversation history, opaque compaction state, and tool
+definitions that survive the regular Responses capability filter. For example,
+`supports_search_tool: true` allows the current web-search tool definition.
+A completed web-search call in history remains available for compaction
+regardless of that flag. Admission uses the filtered outgoing payload. The
+existing source dispatcher owns concurrency, disconnect handling, settlement
+and redaction. Native compact ownership and serialization stay in the native
+service.
+
+Responses capability does not guarantee provider compact support. Source
+responses with status 404 or 405 are translated by the proxy into a `400
+compaction_unsupported` response without fallback, rather than returned as
+source errors. This feature covers explicit compact endpoints; terminal-trigger
+and overflow-pinned compaction retain their existing behavior. It supplies no
+provider history store or tool translator.
+See issue [#2318](https://github.com/Soju06/codex-lb/issues/2318) and the requirements
+in [spec.md](spec.md).
+
 ## Subagent messages after HTTP bridge replacement
 
 Codex can append an `agent_message` when a subagent interrupts generation.

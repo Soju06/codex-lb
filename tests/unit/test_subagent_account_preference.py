@@ -682,3 +682,205 @@ async def test_direct_websocket_connect_records_response_bound_marker_for_contin
     assert seen_continuity_flags == [preferred_account_id == "account-parent"]
     recorded = sticky.rows.get((parent.response_bound_thread_marker_key, StickySessionKind.CODEX_SESSION))
     assert recorded == ("account-parent" if expected_recorded else None)
+
+
+@pytest.mark.asyncio
+async def test_marker_write_settings_cache_stall_is_bounded_by_remaining_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = _policy(
+        {"model": "gpt-5.6-sol", "input": "continue", "previous_response_id": "resp_owner"},
+        thread_id="parent",
+    )
+    assert parent.response_bound_thread_marker_key is not None
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = VirtualScheduler(clock)
+    settings_started = asyncio.Event()
+    settings_cancelled = asyncio.Event()
+    never_finishes = asyncio.Event()
+    upsert_called = False
+
+    class _StalledSettingsCache:
+        async def get(self) -> SimpleNamespace:
+            settings_started.set()
+            try:
+                await never_finishes.wait()
+            except asyncio.CancelledError:
+                settings_cancelled.set()
+                raise
+            raise AssertionError("unreachable")
+
+    class _TrackingSticky(_StickyRepository):
+        async def upsert(self, key: str, account_id: str, *, kind: StickySessionKind) -> None:
+            nonlocal upsert_called
+            upsert_called = True
+            await super().upsert(key, account_id, kind=kind)
+
+    @asynccontextmanager
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
+        yield SimpleNamespace(sticky_sessions=_TrackingSticky({}))
+
+    monkeypatch.setattr(subagent_preference, "get_settings_cache", lambda: _StalledSettingsCache())
+
+    task = scheduler.create_task(
+        subagent_preference.record_response_bound_thread_marker(
+            deadline=clock.monotonic() + 5.0,
+            repo_factory=cast(Any, repo_factory),
+            affinity_policy=parent,
+            account_id="account-parent",
+            is_continuity_owner=True,
+            scheduler=scheduler,
+            clock=clock,
+        )
+    )
+    await scheduler.drain()
+    assert settings_started.is_set()
+
+    await scheduler.advance(5.0)
+    assert task.done()
+    with pytest.raises(proxy_service.ProxyResponseError) as exc_info:
+        await task
+    assert exc_info.value.status_code == 502
+    assert settings_cancelled.is_set()
+    assert upsert_called is False
+
+
+@pytest.mark.asyncio
+async def test_marker_write_settings_delay_shares_deadline_with_upsert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = _policy(
+        {"model": "gpt-5.6-sol", "input": "continue", "previous_response_id": "resp_owner"},
+        thread_id="parent",
+    )
+    assert parent.response_bound_thread_marker_key is not None
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = VirtualScheduler(clock)
+    upsert_started = asyncio.Event()
+    upsert_cancelled = asyncio.Event()
+    never_finishes = asyncio.Event()
+
+    class _SlowSettingsCache:
+        async def get(self) -> SimpleNamespace:
+            await scheduler.sleep(3.0)
+            return SimpleNamespace(subagent_account_preference="parent_bound_only")
+
+    class _StalledSticky(_StickyRepository):
+        async def upsert(self, key: str, account_id: str, *, kind: StickySessionKind) -> None:
+            del key, account_id, kind
+            upsert_started.set()
+            try:
+                await never_finishes.wait()
+            except asyncio.CancelledError:
+                upsert_cancelled.set()
+                raise
+
+    @asynccontextmanager
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
+        yield SimpleNamespace(sticky_sessions=_StalledSticky({}))
+
+    monkeypatch.setattr(subagent_preference, "get_settings_cache", lambda: _SlowSettingsCache())
+
+    task = scheduler.create_task(
+        subagent_preference.record_response_bound_thread_marker(
+            deadline=clock.monotonic() + 5.0,
+            repo_factory=cast(Any, repo_factory),
+            affinity_policy=parent,
+            account_id="account-parent",
+            is_continuity_owner=True,
+            scheduler=scheduler,
+            clock=clock,
+        )
+    )
+    await scheduler.drain()
+    assert not upsert_started.is_set()
+
+    await scheduler.advance(3.0)
+    assert upsert_started.is_set()
+    assert not task.done()
+
+    await scheduler.advance(2.0)
+    assert task.done()
+    with pytest.raises(proxy_service.ProxyResponseError) as exc_info:
+        await task
+    assert exc_info.value.status_code == 502
+    assert upsert_cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_marker_write_exhausted_budget_skips_settings_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = _policy(
+        {"model": "gpt-5.6-sol", "input": "continue", "previous_response_id": "resp_owner"},
+        thread_id="parent",
+    )
+    clock = VirtualClock(monotonic_value=105.0)
+    scheduler = VirtualScheduler(clock)
+    settings_called = False
+    upsert_called = False
+
+    class _TrackingSettingsCache:
+        async def get(self) -> SimpleNamespace:
+            nonlocal settings_called
+            settings_called = True
+            return SimpleNamespace(subagent_account_preference="parent_bound_only")
+
+    class _TrackingSticky(_StickyRepository):
+        async def upsert(self, key: str, account_id: str, *, kind: StickySessionKind) -> None:
+            nonlocal upsert_called
+            upsert_called = True
+            await super().upsert(key, account_id, kind=kind)
+
+    @asynccontextmanager
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
+        yield SimpleNamespace(sticky_sessions=_TrackingSticky({}))
+
+    monkeypatch.setattr(subagent_preference, "get_settings_cache", lambda: _TrackingSettingsCache())
+
+    with pytest.raises(proxy_service.ProxyResponseError) as exc_info:
+        await subagent_preference.record_response_bound_thread_marker(
+            deadline=105.0,
+            repo_factory=cast(Any, repo_factory),
+            affinity_policy=parent,
+            account_id="account-parent",
+            is_continuity_owner=True,
+            scheduler=scheduler,
+            clock=clock,
+        )
+    assert exc_info.value.status_code == 502
+    assert settings_called is False
+    assert upsert_called is False
+
+
+@pytest.mark.asyncio
+async def test_marker_write_unspecified_mode_off_skips_upsert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = _policy(
+        {"model": "gpt-5.6-sol", "input": "continue", "previous_response_id": "resp_owner"},
+        thread_id="parent",
+    )
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = VirtualScheduler(clock)
+    repo_opened = False
+
+    @asynccontextmanager
+    async def repo_factory() -> AsyncGenerator[SimpleNamespace]:
+        nonlocal repo_opened
+        repo_opened = True
+        yield SimpleNamespace(sticky_sessions=_StickyRepository({}))
+
+    monkeypatch.setattr(subagent_preference, "get_settings_cache", lambda: _SettingsCache("off"))
+
+    recorded = await subagent_preference.record_response_bound_thread_marker(
+        deadline=clock.monotonic() + 5.0,
+        repo_factory=cast(Any, repo_factory),
+        affinity_policy=parent,
+        account_id="account-parent",
+        is_continuity_owner=True,
+        scheduler=scheduler,
+        clock=clock,
+    )
+    assert recorded is False
+    assert repo_opened is False

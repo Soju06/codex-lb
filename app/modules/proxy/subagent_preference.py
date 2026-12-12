@@ -42,8 +42,7 @@ async def record_response_bound_thread_marker(
     marker_key = affinity_policy.response_bound_thread_marker_key if affinity_policy is not None else None
     if marker_key is None or not is_continuity_owner:
         return False
-    effective_mode = mode if mode is not None else await _enabled_preference_mode(affinity_policy)
-    if effective_mode not in _PREFERENCE_MODES:
+    if mode is not None and mode not in _PREFERENCE_MODES:
         return False
     active_scheduler = scheduler if scheduler is not None else scheduler_for(owner)
     active_clock = clock if clock is not None else clock_for(owner)
@@ -59,6 +58,9 @@ async def record_response_bound_thread_marker(
         raise _proxy_budget_exhausted_error()
     try:
         with active_scheduler.fail_after(remaining_budget):
+            effective_mode = mode if mode is not None else await _enabled_preference_mode(affinity_policy)
+            if effective_mode not in _PREFERENCE_MODES:
+                return False
             async with repo_factory() as repos:
                 await repos.sticky_sessions.upsert(marker_key, account_id, kind=StickySessionKind.CODEX_SESSION)
     except TimeoutError as exc:

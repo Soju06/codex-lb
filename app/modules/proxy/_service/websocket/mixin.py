@@ -2757,6 +2757,42 @@ class _WebSocketMixin:
                             request_state.fresh_upstream_request_text = fresh_upstream_request_text
                         request_state.request_text = text_data
                         _facade()._enforce_response_create_size_limit(request_state)
+                        if (
+                            reused_upstream
+                            and not (upstream_control is not None and upstream_control.reconnect_requested)
+                            and request_state.previous_response_owner_account_id is not None
+                            and request_state.previous_response_owner_account_id == account.id
+                            and (
+                                request_state.preferred_account_id is None
+                                or request_state.preferred_account_id == account.id
+                            )
+                            and (
+                                request_state.replay_required_account_id is None
+                                or request_state.replay_required_account_id == account.id
+                            )
+                        ):
+                            # Record lineage evidence before the final reconnect
+                            # boundary so an upstream close during this await still
+                            # transfers the unsent turn cleanly instead of failing
+                            # send_text on a retired socket.
+                            await record_response_bound_thread_marker(
+                                deadline=_websocket_connect_deadline(
+                                    request_state,
+                                    _facade()._stream_request_budget_seconds(
+                                        runtime_settings,
+                                        request_transport="websocket",
+                                    ),
+                                    now=clock.monotonic(),
+                                ),
+                                repo_factory=proxy._repo_factory,
+                                affinity_policy=request_state.affinity_policy,
+                                account_id=account.id,
+                                is_continuity_owner=True,
+                                owner=proxy,
+                                scheduler=scheduler_for(proxy),
+                                clock=clock,
+                                remaining_budget_seconds=proxy._remaining_budget_seconds,
+                            )
                     if (
                         text_data is not None
                         and request_state is not None
@@ -2853,33 +2889,6 @@ class _WebSocketMixin:
                                         "Request payload owner account is unavailable; retry later.",
                                         error_type="server_error",
                                     ),
-                                )
-                            if (
-                                reused_upstream
-                                and request_state.previous_response_owner_account_id is not None
-                                and request_state.previous_response_owner_account_id == account.id
-                                and (
-                                    request_state.preferred_account_id is None
-                                    or request_state.preferred_account_id == account.id
-                                )
-                            ):
-                                await record_response_bound_thread_marker(
-                                    deadline=_websocket_connect_deadline(
-                                        request_state,
-                                        _facade()._stream_request_budget_seconds(
-                                            runtime_settings,
-                                            request_transport="websocket",
-                                        ),
-                                        now=clock.monotonic(),
-                                    ),
-                                    repo_factory=proxy._repo_factory,
-                                    affinity_policy=request_state.affinity_policy,
-                                    account_id=account.id,
-                                    is_continuity_owner=True,
-                                    owner=proxy,
-                                    scheduler=scheduler_for(proxy),
-                                    clock=clock,
-                                    remaining_budget_seconds=proxy._remaining_budget_seconds,
                                 )
                             request_state.response_create_sent_at = clock.monotonic()
                         with _websocket_archive_request_context(archive_request_id):

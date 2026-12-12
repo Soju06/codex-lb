@@ -65,12 +65,16 @@ def parse_websocket_event_payload(text: str) -> dict[str, JsonValue] | None:
 
 def websocket_event_payload_has_finite_numbers(value: JsonValue) -> bool:
     """Apply opaque-parser number rules to an already-decoded native object."""
-    if isinstance(value, float):
-        return math.isfinite(value)
-    if isinstance(value, list):
-        return all(websocket_event_payload_has_finite_numbers(child) for child in value)
-    if isinstance(value, Mapping):
-        return all(websocket_event_payload_has_finite_numbers(child) for child in value.values())
+    pending: list[object] = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                return False
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, Mapping):
+            pending.extend(item.values())
     return True
 
 

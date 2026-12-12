@@ -2519,7 +2519,12 @@ class _HTTPBridgeUpstreamEventsMixin:
         # A websocket text frame is one JSON document, including pretty JSON.
         # SSE data-line extraction would discard its unprefixed continuation lines.
         if message is not None and message.responses_interpreted and message.payload is not None:
-            payload = message.payload if websocket_event_payload_has_finite_numbers(message.payload) else None
+            if message.payload_has_finite_numbers is False:
+                payload = None
+            elif message.payload_has_finite_numbers is True:
+                payload = message.payload
+            else:
+                payload = message.payload if websocket_event_payload_has_finite_numbers(message.payload) else None
             event_type = message.event_type
             routing = message.routing
         else:

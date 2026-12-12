@@ -25,14 +25,16 @@ from sqlalchemy import select, update
 import app.core.middleware.dashboard_overrides as dashboard_overrides_middleware_module
 import app.modules.proxy.load_balancer as load_balancer_module
 import app.modules.proxy.service as proxy_module
+from app.core.clients.proxy import ProxyResponseError
 from app.core.clients.proxy_websocket import (
     UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
     UpstreamWebSocketTransportError,
 )
 from app.core.clients.proxy_websocket import UpstreamWebSocketMessage as _FakeUpstreamMessage
-from app.core.clock import REAL_CLOCK, REAL_SCHEDULER
+from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, RealScheduler
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import Settings
+from app.core.errors import openai_error
 from app.core.openai.model_registry import ModelRegistry
 from app.core.utils.request_id import (
     reset_request_id,
@@ -4558,8 +4560,10 @@ async def test_v1_responses_http_bridge_reconnect_fails_when_reader_cancel_times
     blocking_reader = asyncio.create_task(blocking_reader_task())
     bridge_session.upstream_reader = blocking_reader
 
-    async def fake_await_cancelled_task(task, *, timeout_seconds=1.0, label, cleanup_tasks=None, scheduler):
-        del task, timeout_seconds, label, cleanup_tasks
+    async def fake_await_cancelled_task(
+        task, *, timeout_seconds=1.0, label, cleanup_tasks=None, scheduler, cancel=True
+    ):
+        del task, timeout_seconds, label, cleanup_tasks, cancel
         assert scheduler is service._scheduler
         return False
 
@@ -7073,8 +7077,8 @@ async def test_backend_responses_goal_restart_authority_does_not_leak_to_reused_
         timeout=_TEST_SYNC_TIMEOUT_SECONDS,
     )
 
-    assert ordinary_response.status_code == 502
-    assert ordinary_response.json()["error"]["code"] == "upstream_unavailable"
+    assert ordinary_response.status_code == 503
+    assert ordinary_response.json()["error"]["code"] == "hard_affinity_saturated"
     assert connected_account_ids == [owner_chatgpt_account_id]
     assert len(owner_upstream.sent_text) == 2
     assert replacement_upstream.sent_text == []
@@ -14996,7 +15000,7 @@ async def test_v1_responses_http_bridge_prunes_idle_session_before_reuse(app_ins
             ["response.created", "response.failed"],
             0,
             1,
-            2,
+            1,
         ),
         (
             _ReasoningThenAbruptCloseUpstreamWebSocket,
@@ -20811,6 +20815,7 @@ def _install_two_account_bridge_failover(
     first_account: Account,
     second_account: Account,
     upstreams: list[_FakeBridgeUpstreamWebSocket],
+    selection_preferences: list[str | None] | None = None,
 ) -> tuple[list[str | None], list[frozenset[str]]]:
     """Route selection to ``first_account`` until it is excluded, then to
     ``second_account``; hand out ``upstreams`` in connect order.
@@ -20857,8 +20862,9 @@ def _install_two_account_bridge_failover(
             model,
             additional_limit_name,
             api_key,
-            preferred_account_id,
         )
+        if selection_preferences is not None:
+            selection_preferences.append(preferred_account_id)
         excluded = frozenset(exclude_account_ids or ())
         selection_exclusions.append(excluded)
         chosen = second_account if first_account.id in excluded else first_account
@@ -20976,14 +20982,11 @@ async def test_backend_responses_http_bridge_retries_accepted_output_free_capaci
 
 
 @pytest.mark.asyncio
-async def test_backend_responses_http_bridge_retries_accepted_output_free_abrupt_close_on_another_account(
+async def test_backend_responses_http_bridge_does_not_replay_after_accepted_abrupt_close(
     async_client,
     monkeypatch,
 ):
-    """#1384 (narrowed scope): upstream accepts the turn (``response.created``
-    + ``response.in_progress``) and then the transport closes abruptly before
-    any output. Unanchored first turn only: anchored (``previous_response_id``)
-    replay without an idempotency proof is out of scope."""
+    """A transport loss after lifecycle events must fail without a new send."""
     _install_bridge_settings(monkeypatch, enabled=True)
     first_account_id = await _import_account(
         async_client,
@@ -21018,13 +21021,13 @@ async def test_backend_responses_http_bridge_retries_accepted_output_free_abrupt
         },
     )
 
-    _assert_single_response_lifecycle_completed(events)
-    assert connect_account_ids == ["acc_http_bridge_accepted_close_a", "acc_http_bridge_accepted_close_b"]
-    assert first_account.id in selection_exclusions[-1]
-    assert second_account.id not in selection_exclusions[-1]
+    assert [event["type"] for event in events] == ["response.created", "response.in_progress", "response.failed"]
+    assert [event["response"]["id"] for event in events] == ["resp_accepted_abrupt_closed_1"] * 3
+    assert events[-1]["response"]["error"]["code"] == "stream_incomplete"
+    assert connect_account_ids == ["acc_http_bridge_accepted_close_a"]
+    assert selection_exclusions == [frozenset()]
     assert len(failing_upstream.sent_text) == 1
-    assert len(retry_upstream.sent_text) == 1
-    assert json.loads(retry_upstream.sent_text[0])["input"] == json.loads(failing_upstream.sent_text[0])["input"]
+    assert retry_upstream.sent_text == []
 
 
 def _install_two_account_bridge_failover_with_hard_owner(
@@ -21184,6 +21187,15 @@ async def test_backend_responses_http_bridge_re_sends_a_bare_session_accepted_fa
         },
         headers={"session_id": legacy_session_key},
     )
+
+    if isinstance(failing_upstream, _AcceptedOutputFreeAbruptCloseUpstreamWebSocket):
+        assert [event["type"] for event in events] == ["response.created", "response.in_progress", "response.failed"]
+        assert [event["response"]["id"] for event in events] == ["resp_accepted_abrupt_closed_1"] * 3
+        assert events[-1]["response"]["error"]["code"] == "stream_incomplete"
+        assert connect_account_ids == ["acc_http_bridge_bare_session_owner"]
+        assert owner_recovered_upstream.sent_text == []
+        assert other_account_upstream.sent_text == []
+        return
 
     _assert_single_response_lifecycle_completed(events)
     # Re-sent to the SAME owner: the replacement selection consulted the raw row
@@ -21416,6 +21428,17 @@ async def test_backend_responses_http_bridge_fails_a_self_excluded_hard_owner_re
     )
     body = response.text
     elapsed_seconds = time.monotonic() - started_at
+
+    if shape == "created_only":
+        events = [
+            json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: ") and line[6:] != "[DONE]"
+        ]
+        _assert_single_response_lifecycle_completed(events)
+        assert connect_account_ids == [f"acc_self_excluded_owner_{shape}"] * 2
+        assert all(owner.id not in excluded for excluded in selection_exclusions)
+        assert len(owner_second_upstream.sent_text) == 1
+        assert alternate_upstream.sent_text == []
+        return
 
     # The bound: ONE saturated re-selection, not one per recovery sleep until
     # the request budget. 5s is two orders of magnitude below the 15s budget
@@ -21986,6 +22009,618 @@ async def test_smart_single_turn_stays_http_before_history_promotes(async_client
     assert len(upstreams) == 1
     assert "reason=smart_single_turn" in caplog.text
     assert "reason=smart_history" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "clean",
+        "transient",
+        "transport",
+        "transport_exception",
+        "classified",
+        "classified_exception",
+        "second_classified_exception",
+        "second_transport_exception",
+        "second",
+        "events",
+        "anchor",
+        "reconnect",
+        "admission",
+        "reconnect_error",
+    ],
+)
+@pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
+async def test_http_bridge_zero_event_replay(async_client, monkeypatch, case, path, caplog):
+    _install_bridge_settings_with_limits(monkeypatch, enabled=True, instance_id=socket.gethostname())
+    account_id = await _import_account(async_client, "zero-event-replay", "zero-event@example.com")
+    account = await _get_account(account_id)
+    first = _PrecreatedCloseUpstreamWebSocket(close_code=1000 if case != "transient" else 1011)
+    if case == "events":
+        first = _CreatedThenCloseUpstreamWebSocket()
+    elif case == "anchor":
+        first = _CompleteThenPrecreatedCloseUpstreamWebSocket()
+    elif case in {"transport", "transport_exception", "classified", "classified_exception"}:
+
+        class TransportDrop(_FakeBridgeUpstreamWebSocket):
+            async def send_text(self, text):
+                self.sent_text.append(text)
+                code = "upstream_keepalive_timeout" if case == "classified" else None
+                await self._messages.put(
+                    _FakeUpstreamMessage("error", error="connection reset", error_code=code, transport_ended=True)
+                )
+
+        if case in {"transport_exception", "classified_exception"}:
+
+            class RaisedTransportDrop(TransportDrop):
+                async def receive(self):
+                    await super().receive()
+                    code = "upstream_keepalive_timeout" if case == "classified_exception" else "upstream_unavailable"
+                    raise UpstreamWebSocketTransportError("connection reset", error_code=code)
+
+            first = RaisedTransportDrop()
+        else:
+            first = TransportDrop()
+    second = _PrecreatedCloseUpstreamWebSocket(close_code=1000) if case == "second" else _FakeBridgeUpstreamWebSocket()
+    if case in {"second_classified_exception", "second_transport_exception"}:
+
+        class ReplacementTransportError(_FakeBridgeUpstreamWebSocket):
+            async def receive(self):
+                await super().receive()
+                if case == "second_classified_exception":
+                    raise UpstreamWebSocketTransportError(
+                        "replacement keepalive expired", error_code="upstream_keepalive_timeout"
+                    )
+                raise UpstreamWebSocketTransportError("replacement connection reset", error_code="upstream_unavailable")
+
+        second = ReplacementTransportError()
+    fallback_account_id = await _import_account(async_client, "zero-event-fallback", "zero-event-fallback@example.com")
+    fallback_account = await _get_account(fallback_account_id)
+    selection_preferences: list[str | None] = []
+    connects, exclusions = _install_two_account_bridge_failover(
+        monkeypatch,
+        first_account=account,
+        second_account=fallback_account,
+        upstreams=[first, second],
+        selection_preferences=selection_preferences,
+    )
+    if case == "reconnect_error":
+
+        async def failing_reconnect(self, session, *, request_state, **kwargs):
+            raise ProxyResponseError(503, openai_error("upstream_unavailable", "reconnect failed"))
+
+        monkeypatch.setattr(proxy_module.ProxyService, "_reconnect_http_bridge_session", failing_reconnect)
+    reacquired_account_ids: list[str] = []
+    if case in {"reconnect", "admission"}:
+        reconnect = proxy_module.ProxyService._reconnect_http_bridge_session
+        acquire_lease = proxy_module.ProxyService._acquire_account_response_create_lease_or_overload
+
+        async def reconnect_with_expiry(self, session, *, request_state, **kwargs):
+            await reconnect(self, session, request_state=request_state, **kwargs)
+            deadline = request_state.bridge_request_deadline
+            assert deadline is not None and self._clock.monotonic() < deadline
+            assert not request_state.response_create_admission_reacquire_required
+            if case == "reconnect":
+                monkeypatch.setattr(self._clock, "monotonic", lambda: deadline)
+            else:
+                await self._release_request_state_account_response_create_lease(request_state)
+
+                async def acquire_with_expiry(**lease_kwargs):
+                    lease = await acquire_lease(self, **lease_kwargs)
+                    reacquired_account_ids.append(lease.account_id)
+                    monkeypatch.setattr(self._clock, "monotonic", lambda: deadline)
+                    return lease
+
+                monkeypatch.setattr(self, "_acquire_account_response_create_lease_or_overload", acquire_with_expiry)
+
+        monkeypatch.setattr(proxy_module.ProxyService, "_reconnect_http_bridge_session", reconnect_with_expiry)
+    payload = {
+        "model": "gpt-5.1",
+        "instructions": "Return OK",
+        "input": "hello",
+        "stream": True,
+        "prompt_cache_key": f"zero-event-{account_id}",
+    }
+    if case == "anchor":
+        prime = await async_client.post(path, json=payload)
+        prime_events = [
+            json.loads(line[6:])
+            for line in prime.text.splitlines()
+            if line.startswith("data: ") and line[6:] != "[DONE]"
+        ]
+        payload["previous_response_id"] = _assert_single_response_lifecycle_completed(prime_events)
+    with caplog.at_level("INFO", logger="app.modules.proxy.service"):
+        response = await async_client.post(path, json=payload)
+    events = [
+        json.loads(line[6:])
+        for line in response.text.splitlines()
+        if line.startswith("data: ") and line[6:] != "[DONE]"
+    ]
+    if case in {"clean", "transient", "transport", "transport_exception"}:
+        assert response.status_code == 200
+        _assert_single_response_lifecycle_completed(events)
+        assert len(connects) == 2
+        assert connects[0] == connects[1] == account.chatgpt_account_id
+        assert fallback_account.chatgpt_account_id not in connects
+        # The reconnect selection must ask for the original account.
+        assert selection_preferences[-1] == account.id
+        assert first.closed
+        assert len(first.sent_text) == len(second.sent_text) == 1
+        assert json.loads(first.sent_text[0]) == json.loads(second.sent_text[0])
+        assert "event=zero_event_replay" in caplog.text
+        assert "detail=resent" in caplog.text
+    elif case in {"classified", "classified_exception"}:
+        assert len(connects) == 1
+        assert len(first.sent_text) == 1
+        assert second.sent_text == []
+        if path == "/v1/responses":
+            assert response.status_code == 502
+            assert response.json()["error"]["code"] == "upstream_keepalive_timeout"
+        else:
+            assert events[-1]["type"] == "response.failed"
+            assert events[-1]["response"]["error"]["code"] == "upstream_keepalive_timeout"
+    elif case == "second_classified_exception":
+        assert len(connects) == 2
+        assert len(first.sent_text) == len(second.sent_text) == 1
+        if path == "/v1/responses":
+            assert response.status_code == 502
+            error = response.json()["error"]
+        else:
+            assert events[-1]["type"] == "response.failed"
+            error = events[-1]["response"]["error"]
+        assert error["code"] == "upstream_keepalive_timeout"
+        assert error["message"] == "replacement keepalive expired"
+    elif case in {"reconnect", "admission"}:
+        assert reacquired_account_ids == ([account.id] if case == "admission" else [])
+        assert len(connects) == 2
+        assert len(first.sent_text) == 1
+        assert second.sent_text == []
+        if path == "/v1/responses":
+            assert response.status_code == 502
+            assert response.json()["error"]["code"] == "request_timeout"
+        else:
+            assert events[-1]["type"] == "response.failed"
+            assert events[-1]["response"]["error"]["code"] == "request_timeout"
+        assert "event=zero_event_replay" in caplog.text
+        assert "detail=refused" in caplog.text
+        assert "detail=stream_incomplete" in caplog.text
+    elif case == "reconnect_error":
+        assert len(connects) == 1
+        assert len(first.sent_text) == 1
+        assert second.sent_text == []
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "upstream_unavailable"
+        assert "event=zero_event_replay" in caplog.text
+        assert "detail=failed" in caplog.text
+        assert "detail=refused" not in caplog.text
+    else:
+        if events:
+            assert events[-1]["type"] == "response.failed"
+            error = events[-1]["response"]["error"]
+        else:
+            assert response.status_code == 502
+            error = response.json()["error"]
+        assert error["code"] == "stream_incomplete"
+        replacement_sent = case in {"second", "second_transport_exception"}
+        assert len(connects) == (2 if replacement_sent else 1)
+        assert len(first.sent_text) == (2 if case == "anchor" else 1)
+        assert len(second.sent_text) == (1 if replacement_sent else 0)
+        if case == "second_transport_exception":
+            assert error["message"] == "replacement connection reset"
+    assert all(account_id not in excluded for excluded in exclusions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("progress", ["queued", "buffered", "acknowledged"])
+async def test_http_bridge_idle_lookup_preserves_reader_progress(async_client, app_instance, monkeypatch, progress):
+    _install_bridge_settings_with_limits(monkeypatch, enabled=True, instance_id=socket.gethostname())
+    account_id = await _import_account(async_client, "idle-progress", "idle-progress@example.com")
+    account = await _get_account(account_id)
+    service = get_proxy_service_for_app(app_instance)
+
+    class PendingUpstream(_SilentUpstreamWebSocket):
+        async def send_text(self, text):
+            await super().send_text(text)
+            session = next(iter(service._http_bridge_sessions.values()))
+            session.pending_requests[0].operation_id = "idle-progress-operation"
+
+    upstream = PendingUpstream()
+    connects, _ = _install_two_account_bridge_failover(
+        monkeypatch, first_account=account, second_account=account, upstreams=[upstream]
+    )
+    lookup_called = False
+    lookup_release = asyncio.Event()
+    lookup_cancelled = asyncio.Event()
+    lookup_cleaned_up = asyncio.Event()
+    buffered_resumed = False
+
+    async def emit(event):
+        await upstream._messages.put(_FakeUpstreamMessage("text", text=json.dumps(event)))
+
+    async def complete_response():
+        await emit(
+            {
+                "type": "response.created",
+                "response": {"id": "resp_idle_progress", "object": "response", "status": "in_progress"},
+            }
+        )
+        await emit(
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_idle_progress",
+                    "object": "response",
+                    "status": "completed",
+                    "output": [],
+                },
+            }
+        )
+
+    async def lookup(*, operation_id):
+        nonlocal lookup_called
+        assert operation_id == "idle-progress-operation"
+        lookup_called = True
+        if progress == "acknowledged":
+            return SimpleNamespace(state="acknowledged")
+        if progress == "queued":
+            await complete_response()
+        else:
+            await emit(
+                {
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": {"id": "rs_idle_progress", "type": "reasoning", "summary": []},
+                }
+            )
+        try:
+            await lookup_release.wait()
+        finally:
+            lookup_cancelled.set()
+            await lookup_release.wait()
+            lookup_cleaned_up.set()
+
+    scheduler = RealScheduler()
+    forced_idle = False
+
+    @contextlib.asynccontextmanager
+    async def timeout_for_idle(delay: float):
+        nonlocal forced_idle, buffered_resumed
+        if not forced_idle:
+            forced_idle = True
+            raise TimeoutError
+        if progress == "buffered" and not buffered_resumed:
+            buffered_resumed = True
+            await _wait_for_event(lookup_cancelled)
+            session = next(iter(service._http_bridge_sessions.values()))
+            state = session.pending_requests[0]
+            assert state.response_event_count == 0
+            assert state.deferred_reasoning_downstream_texts
+            assert state.event_queue is not None and state.event_queue.empty()
+            await complete_response()
+        async with asyncio.timeout(delay) as cm:
+            yield cm
+
+    monkeypatch.setattr(scheduler, "timeout", timeout_for_idle)
+    monkeypatch.setattr(http_bridge_streaming_module, "scheduler_for", lambda _: scheduler)
+    monkeypatch.setattr(http_bridge_streaming_module, "_http_bridge_eventless_max_keepalive_count", lambda *a, **k: 1)
+    monkeypatch.setattr(service._durable_bridge, "get_operation", lookup)
+
+    try:
+        events = await asyncio.wait_for(
+            _collect_sse_events(
+                async_client,
+                "/backend-api/codex/responses",
+                json_body={"model": "gpt-5.1", "instructions": "Return OK", "input": "hello", "stream": True},
+                headers={"x-codex-session-id": "idle-progress"},
+            ),
+            timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+        )
+        if progress != "acknowledged":
+            await _wait_for_event(lookup_cancelled)
+            assert not lookup_cleaned_up.is_set()
+            assert any(not task.done() for task in service._background_cleanup_tasks)
+    finally:
+        lookup_release.set()
+        if lookup_called and progress != "acknowledged":
+            await _wait_for_event(lookup_cleaned_up)
+    assert forced_idle and lookup_called
+    assert len(connects) == len(upstream.sent_text) == 1
+    if progress != "acknowledged":
+        assert not upstream.closed
+        event_types = [event["type"] for event in events]
+        assert event_types.count("response.created") == event_types.count("response.completed") == 1
+        assert event_types[-1] == "response.completed"
+        if progress == "buffered":
+            assert buffered_resumed
+            assert event_types.count("response.output_item.added") == 1
+        else:
+            assert event_types == ["response.created", "response.completed"]
+    else:
+        assert events[-1]["type"] == "response.failed"
+        assert events[-1]["response"]["error"]["code"] == "bridge_eventless_timeout"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["idle-race", "lookup-error"])
+async def test_http_bridge_durable_clean_close_replay(async_client, app_instance, monkeypatch, case):
+    instance_id = socket.gethostname()
+    _install_bridge_settings_with_limits(monkeypatch, enabled=True, instance_id=instance_id)
+    account_id = await _import_account(async_client, "durable-clean-close", "durable-close@example.com")
+    account = await _get_account(account_id)
+    service = get_proxy_service_for_app(app_instance)
+    operation_id = "durable-clean-close-operation"
+    second_retry_entered = asyncio.Event()
+    idle_checked = asyncio.Event()
+    idle_results: list[bool] = []
+
+    class DurablePrecreatedClose(_PrecreatedCloseUpstreamWebSocket):
+        async def send_text(self, text):
+            # Seed a submitted durable operation without introducing a continuity anchor.
+            session = next(iter(service._http_bridge_sessions.values()))
+            assert session.durable_session_id is not None and session.durable_owner_epoch is not None
+            operation = await service._durable_bridge.record_operation(
+                operation_id=operation_id,
+                session_id=session.durable_session_id,
+                owner_epoch=session.durable_owner_epoch,
+                instance_id=instance_id,
+                request_fingerprint=operation_id,
+                account_id=account_id,
+                model="gpt-5.1",
+                parent_response_id=None,
+            )
+            assert operation is not None and operation.state == "submitted"
+            session.pending_requests[0].operation_id = operation_id
+            await super().send_text(text)
+
+    first = DurablePrecreatedClose(close_code=1000)
+    second = _PrecreatedCloseUpstreamWebSocket(close_code=1000)
+    third = _FakeBridgeUpstreamWebSocket()
+    connects, _ = _install_two_account_bridge_failover(
+        monkeypatch, first_account=account, second_account=account, upstreams=[first, second, third]
+    )
+    lookup_failed = False
+    if case == "lookup-error":
+        get_operation = service._durable_bridge.get_operation
+
+        async def lookup(*, operation_id):
+            nonlocal lookup_failed
+            if not lookup_failed:
+                lookup_failed = True
+                raise RuntimeError("local durable lookup failed")
+            return await get_operation(operation_id=operation_id)
+
+        monkeypatch.setattr(service._durable_bridge, "get_operation", lookup)
+    settle = AsyncMock(wraps=service._fail_http_bridge_reader_and_maybe_retire)
+    monkeypatch.setattr(service, "_fail_http_bridge_reader_and_maybe_retire", settle)
+
+    if case == "idle-race":
+        retry = service._retry_http_bridge_precreated_request
+
+        async def synchronize_retry(session, **kwargs):
+            if not kwargs.get("restart_reader"):
+                if kwargs.get("zero_event_replay") and second.sent_text:
+                    # Pause before the replay-count guard, which skips the durable lookup.
+                    second_retry_entered.set()
+                    await _wait_for_event(idle_checked)
+                return await retry(session, **kwargs)
+            assert second_retry_entered.is_set() and not idle_checked.is_set()
+            assert session.last_upstream_close_code == 1000
+            try:
+                retried = await retry(session, **kwargs)
+                idle_results.append(retried)
+                return retried
+            finally:
+                idle_checked.set()
+
+        @contextlib.asynccontextmanager
+        async def timeout_for_idle(delay: float):
+            if not idle_checked.is_set():
+                await _wait_for_event(second_retry_entered)
+                raise TimeoutError
+            async with asyncio.timeout(delay) as cm:
+                yield cm
+
+        scheduler = RealScheduler()
+        monkeypatch.setattr(scheduler, "timeout", timeout_for_idle)
+        monkeypatch.setattr(http_bridge_streaming_module, "scheduler_for", lambda _: scheduler)
+        monkeypatch.setattr(
+            http_bridge_streaming_module, "_http_bridge_eventless_max_keepalive_count", lambda *a, **k: 1
+        )
+        monkeypatch.setattr(service, "_http_bridge_clean_close_retry_max_count", lambda: 1)
+        monkeypatch.setattr(service, "_http_bridge_clean_close_retry_jitter_seconds", lambda: 0.0)
+        monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", synchronize_retry)
+
+    events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.1", "instructions": "Return OK", "input": "hello", "stream": True},
+        headers={"x-codex-session-id": "durable-clean-close"},
+    )
+    assert len(first.sent_text) == 1
+    assert third.sent_text == []
+    assert events[-1]["type"] == "response.failed"
+    assert events[-1]["response"]["error"]["code"] == "stream_incomplete"
+    if case == "idle-race":
+        assert second_retry_entered.is_set()
+        assert idle_results == [False]
+        assert len(connects) == 2
+        assert len(second.sent_text) == 1
+    else:
+        assert lookup_failed
+        assert len(connects) == 1
+        assert second.sent_text == []
+        settle.assert_awaited_once()
+        assert settle.await_args is not None
+        assert settle.await_args.kwargs["upstream_close_code"] == 1000
+        assert settle.await_args.kwargs["transport_classification"] == "websocket_close_clean"
+        assert settle.await_args.kwargs["penalize_account"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["reader", "idle"])
+async def test_http_bridge_shared_admission_refuses_acknowledged_operation(app_instance, path):
+    service = get_proxy_service_for_app(app_instance)
+    request_state = proxy_module._WebSocketRequestState(
+        request_id="req-acknowledged-op",
+        model="gpt-5.1",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        awaiting_response_created=True,
+        request_text=json.dumps({"type": "response.create", "model": "gpt-5.1", "input": []}),
+        response_create_sent_at=time.monotonic(),
+        operation_id="acknowledged-op",
+        event_queue=asyncio.Queue(),
+    )
+    session = SimpleNamespace(
+        pending_lock=asyncio.Lock(),
+        pending_requests=deque([request_state]),
+        liveness_settlement_owner=None,
+        last_upstream_close_code=None,
+        key=SimpleNamespace(affinity_kind="session_header", affinity_key="k", strength="soft"),
+        account=SimpleNamespace(id="acct"),
+        request_model="gpt-5.1",
+    )
+    lookups: list[str] = []
+
+    async def get_operation(*, operation_id):
+        lookups.append(operation_id)
+        return SimpleNamespace(state="completed")
+
+    admitted = AsyncMock(return_value=True)
+    fake_service = SimpleNamespace(
+        _durable_bridge=SimpleNamespace(get_operation=get_operation),
+        _retry_http_bridge_precreated_request_admitted=admitted,
+    )
+    retried = await type(service)._retry_http_bridge_precreated_request(
+        fake_service, cast(Any, session), zero_event_replay=path == "reader", restart_reader=path == "idle"
+    )
+    assert retried is False
+    assert lookups == ["acknowledged-op"]
+    admitted.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_zero_event_replay_waits_for_briefly_saturated_file_owner(async_client, monkeypatch):
+    _install_bridge_settings_with_limits(monkeypatch, enabled=True, instance_id=socket.gethostname())
+    monkeypatch.setattr(proxy_support, "_HARD_AFFINITY_RECOVERY_SLEEP_SECONDS", 0.01)
+    account_id = await _import_account(async_client, "zero-event-file-owner", "zero-event-file-owner@example.com")
+    account = await _get_account(account_id)
+    service = get_proxy_service_for_app(async_client._transport.app)
+    await service._pin_file_account("file_zero_event_owner", account.id)
+    first = _PrecreatedCloseUpstreamWebSocket(close_code=1000)
+    second = _FakeBridgeUpstreamWebSocket()
+    upstreams = [first, second]
+    connects: list[str | None] = []
+    selection_calls: list[dict[str, object]] = []
+
+    async def fake_select_account(**kwargs: object) -> AccountSelection:
+        selection_calls.append(dict(kwargs))
+        # Initial selection succeeds; the first reconnect selection finds the
+        # required owner briefly saturated; the retry succeeds.
+        if len(selection_calls) == 2:
+            return AccountSelection(
+                account=None,
+                error_message="Hard affinity owner account is unavailable",
+                error_code="hard_affinity_saturated",
+            )
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        connects.append(account_id_header)
+        return upstreams.pop(0)
+
+    monkeypatch.setattr(service._load_balancer, "select_account", fake_select_account)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Read the file."},
+                        {"type": "input_file", "file_id": "file_zero_event_owner"},
+                    ],
+                }
+            ],
+            "prompt_cache_key": "zero-event-file-owner-key",
+            "stream": True,
+        },
+    )
+
+    _assert_single_response_lifecycle_completed(events)
+    assert len(selection_calls) == 3
+    assert all(call["required_account_id"] == account.id for call in selection_calls)
+    assert connects == [account.chatgpt_account_id, account.chatgpt_account_id]
+    assert len(first.sent_text) == len(second.sent_text) == 1
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_zero_event_replay_respects_active_retry_circuit_cooldown(
+    async_client, app_instance, monkeypatch, caplog
+):
+    _install_bridge_settings_with_limits(monkeypatch, enabled=True, instance_id=socket.gethostname())
+    account_id = await _import_account(async_client, "zero-event-cooldown", "zero-event-cooldown@example.com")
+    account = await _get_account(account_id)
+    service = get_proxy_service_for_app(app_instance)
+    monkeypatch.setattr(service, "_load_http_bridge_retry_circuit", AsyncMock(return_value=True))
+
+    class DropIntoCooldown(_FakeBridgeUpstreamWebSocket):
+        async def send_text(self, text):
+            self.sent_text.append(text)
+            session = next(iter(service._http_bridge_sessions.values()))
+            assert session.key.strength == "hard"
+            cast(Any, service)._http_bridge_retry_circuits[session.key] = (
+                http_bridge_retry_circuit_module._HTTPBridgeRetryCircuitState(
+                    consecutive_failures=2,
+                    cooldown_until=time.monotonic() + 60.0,
+                    last_detail="stream_incomplete",
+                    last_touched_monotonic=time.monotonic(),
+                    persisted_updated_at_epoch=0.0,
+                )
+            )
+            await self._messages.put(_FakeUpstreamMessage("error", error="connection reset", transport_ended=True))
+
+    first = DropIntoCooldown()
+    second = _FakeBridgeUpstreamWebSocket()
+    connects, _ = _install_two_account_bridge_failover(
+        monkeypatch,
+        first_account=account,
+        second_account=account,
+        upstreams=[first, second],
+    )
+    with caplog.at_level("INFO"):
+        events = await _collect_sse_events(
+            async_client,
+            "/backend-api/codex/responses",
+            json_body={"model": "gpt-5.1", "instructions": "Return OK", "input": "hello", "stream": True},
+            headers={"x-codex-session-id": "zero-event-cooldown-session"},
+        )
+    assert events[-1]["type"] == "response.failed"
+    assert len(connects) == 1
+    assert len(first.sent_text) == 1
+    assert second.sent_text == []
+    assert "event=suppressed" in caplog.text
 
 
 @pytest.mark.asyncio

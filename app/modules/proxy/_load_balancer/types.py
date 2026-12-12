@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from app.core.balancer import AccountState
 
 AccountLeaseKind = Literal["response_create", "stream"]
 
@@ -99,3 +103,27 @@ class AccountConcurrencyCaps:
     configured_response_create_limit: int | None = None
     configured_stream_limit: int | None = None
     replica_count: int = 1
+
+
+def filter_states_for_account_caps(
+    states: Iterable[AccountState],
+    *,
+    lease_kind: AccountLeaseKind | None,
+    caps: AccountConcurrencyCaps,
+    stream_reserve_slots: int = 0,
+) -> list[AccountState]:
+    if lease_kind is None:
+        return list(states)
+    filtered: list[AccountState] = []
+    for state in states:
+        if lease_kind == "response_create":
+            cap = caps.response_create_limit
+            if cap > 0 and state.inflight_response_creates >= cap:
+                continue
+        else:
+            cap = caps.stream_limit
+            effective_cap = max(1, cap - max(0, stream_reserve_slots))
+            if cap > 0 and state.inflight_streams >= effective_cap:
+                continue
+        filtered.append(state)
+    return filtered

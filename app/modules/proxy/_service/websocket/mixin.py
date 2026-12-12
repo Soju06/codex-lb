@@ -300,7 +300,6 @@ from app.modules.proxy._service.http_bridge.request_submit import (
 )
 from app.modules.proxy._service.http_bridge.upstream_events import (
     _enqueue_http_bridge_event,
-    _enqueue_http_bridge_terminal_event,
 )
 from app.modules.proxy._service.observability import (
     _hash_identifier as _hash_identifier,
@@ -2423,40 +2422,62 @@ class _WebSocketMixin:
                                 if key.lower() != "x-codex-turn-state"
                             }
 
-                if (
-                    request_state is not None
-                    and upstream is not None
-                    and account is not None
-                    and request_state.affinity_policy.require_unambiguous_account
-                ):
-                    # Socket reuse bypasses connect-time selection. Re-run the
-                    # ownership-only check for every conversation frame; the
-                    # existing socket account is a route, not owner proof.
-                    ownership_selection = await proxy._select_account_with_budget_compatible(
-                        request_state.started_at + runtime_settings.proxy_request_budget_seconds,
-                        request_id=request_state.request_log_id or request_state.request_id,
-                        kind="websocket",
-                        request_stage=request_state.request_stage,
-                        api_key=request_state.api_key or api_key,
-                        affinity_policy=request_state.affinity_policy,
-                        model=request_state.model,
-                        preferred_account_id=account.id,
-                        preferred_account_is_continuity_owner=(
-                            request_state.previous_response_owner_account_id is not None
-                            and request_state.previous_response_owner_account_id == account.id
-                        ),
-                        require_security_work_authorized=request_state.require_security_work_authorized,
-                        fallback_on_preferred_account_unavailable=False,
-                    )
-                    if ownership_selection.account is None:
+                weekly_reselection = False
+                if request_state is not None and upstream is not None and account is not None:
+                    ownership_selection = None
+                    try:
+                        routing_strategy = _facade()._routing_strategy(await _facade().get_settings_cache().get())
+                        # Account-bound continuations (including tool outputs on the
+                        # existing socket) need a funding check before socket reuse.
+                        frame_owner = request_state.replay_required_account_id or request_state.preferred_account_id
+                        weekly_socket_owner = (
+                            routing_strategy == "weekly_first"
+                            and frame_owner in (None, account.id)
+                            and not _websocket_accepted_replay_can_switch_account(request_state)
+                        )
+                        weekly_reselection = routing_strategy == "weekly_first" and not weekly_socket_owner
+                        if request_state.affinity_policy.require_unambiguous_account or weekly_socket_owner:
+                            # Socket reuse bypasses connect-time selection. Re-run the
+                            # ownership-only check for every conversation frame; the
+                            # existing socket account is a route, not owner proof.
+                            ownership_selection = await proxy._select_account_with_budget_compatible(
+                                request_state.started_at + runtime_settings.proxy_request_budget_seconds,
+                                request_id=request_state.request_log_id or request_state.request_id,
+                                kind="websocket",
+                                request_stage=request_state.request_stage,
+                                api_key=request_state.api_key or api_key,
+                                affinity_policy=request_state.affinity_policy,
+                                model=request_state.model,
+                                service_tier=request_state.requested_service_tier,
+                                preferred_account_id=account.id,
+                                preferred_account_is_continuity_owner=(
+                                    request_state.previous_response_owner_account_id is not None
+                                    and request_state.previous_response_owner_account_id == account.id
+                                ),
+                                require_security_work_authorized=request_state.require_security_work_authorized,
+                                fallback_on_preferred_account_unavailable=False,
+                            )
+                    except (Exception, asyncio.CancelledError):
+                        if not request_state_registered:
+                            await proxy._release_websocket_request_state_reservation(request_state)
+                        raise
+                    if ownership_selection is not None and ownership_selection.account is None:
                         await proxy._release_websocket_request_state_reservation(request_state)
+                        error_code = ownership_selection.error_code or "conversation_owner_unavailable"
+                        error_message = ownership_selection.error_message or "Conversation owner account is unavailable"
+                        await proxy._write_websocket_connect_failure(
+                            account_id=account.id,
+                            api_key=request_state.api_key or api_key,
+                            request_state=request_state,
+                            error_code=error_code,
+                            error_message=error_message,
+                        )
                         await proxy._emit_websocket_terminal_error(
                             websocket,
                             client_send_lock=client_send_lock,
                             request_state=request_state,
-                            error_code=ownership_selection.error_code or "conversation_owner_unavailable",
-                            error_message=ownership_selection.error_message
-                            or "Conversation owner account is unavailable",
+                            error_code=error_code,
+                            error_message=error_message,
                             error_type="server_error",
                             downstream_activity=downstream_activity,
                         )
@@ -2576,7 +2597,7 @@ class _WebSocketMixin:
                     and account is not None
                 ):
                     required_owner_id = request_state.preferred_account_id
-                    if required_owner_id is not None and required_owner_id != account.id:
+                    if weekly_reselection or (required_owner_id is not None and required_owner_id != account.id):
                         async with pending_lock:
                             owner_switch_blocked = _websocket_owner_switch_has_other_pending_requests(
                                 request_state, pending_requests
@@ -7341,15 +7362,19 @@ class _WebSocketMixin:
                             discard()
 
             # Attached queues retain their buffered events for the active
-            # consumer. Publish terminal failure out of band so a full queue
-            # cannot hold lifecycle ownership until that consumer reads. The
-            # live queue drains before its terminal sequence, preserving order.
+            # consumer. Route terminal failure through _enqueue_http_bridge_event
+            # so a full queue still publishes out of band without blocking
+            # lifecycle ownership while an expired deadline turns into
+            # request_timeout just like pre-consumer queues.
             if event_queue is not None and event_queue_consumer_started:
                 try:
-                    _enqueue_http_bridge_terminal_event(
+                    await _enqueue_http_bridge_event(
                         request_state,
                         event_queue,
                         terminal_event,
+                        terminal=True,
+                        scheduler=scheduler_for(self),
+                        clock=clock_for(self),
                     )
                 except Exception:
                     _facade().logger.warning(

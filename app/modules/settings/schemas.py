@@ -92,7 +92,7 @@ class DashboardSettingsResponse(DashboardModel):
     auto_redeem_reset_credits_before_expiry: bool
     show_reset_credit_expiry_badge: bool
     routing_strategy: str = Field(
-        pattern=r"^(usage_weighted|round_robin|capacity_weighted|relative_availability|fill_first|sequential_drain|reset_drain|single_account)$"
+        pattern=r"^(usage_weighted|round_robin|capacity_weighted|weekly_first|relative_availability|fill_first|sequential_drain|reset_drain|single_account)$"
     )
     subagent_account_preference: str = Field(pattern=r"^(off|parent_bound_only|always)$")
     relative_availability_power: float = Field(gt=0.0)
@@ -270,7 +270,7 @@ class DashboardSettingsUpdateRequest(DashboardModel):
     show_reset_credit_expiry_badge: bool | None = None
     routing_strategy: str | None = Field(
         default=None,
-        pattern=r"^(usage_weighted|round_robin|capacity_weighted|relative_availability|fill_first|sequential_drain|reset_drain|single_account)$",
+        pattern=r"^(usage_weighted|round_robin|capacity_weighted|weekly_first|relative_availability|fill_first|sequential_drain|reset_drain|single_account)$",
     )
     subagent_account_preference: str | None = Field(
         default=None,

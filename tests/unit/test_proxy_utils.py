@@ -41150,10 +41150,14 @@ async def test_direct_websocket_drops_retired_socket_turn_state_before_bare_sess
 
 
 @pytest.mark.asyncio
-async def test_direct_websocket_preserves_client_turn_state_when_switching_to_resolved_owner(
+@pytest.mark.parametrize("weekly_movable", [False, True])
+async def test_direct_websocket_reselects_for_owner_change_or_weekly_first(
     monkeypatch: pytest.MonkeyPatch,
+    weekly_movable: bool,
 ) -> None:
     settings = _make_proxy_settings()
+    if weekly_movable:
+        settings.routing_strategy = "weekly_first"
     settings.stream_idle_timeout_seconds = 300.0
     settings.proxy_downstream_websocket_idle_timeout_seconds = 120.0
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
@@ -41261,7 +41265,7 @@ async def test_direct_websocket_preserves_client_turn_state_when_switching_to_re
         nonlocal prepared_count
         prepared_count += 1
         request_text = json.dumps(payload, separators=(",", ":"))
-        if prepared_count == 1:
+        if prepared_count == 1 or weekly_movable:
             affinity = proxy_service._AffinityPolicy(
                 key="initial-session",
                 kind=proxy_service.StickySessionKind.CODEX_SESSION,
@@ -41321,25 +41325,29 @@ async def test_direct_websocket_preserves_client_turn_state_when_switching_to_re
 
     await service.proxy_responses_websocket(
         cast(WebSocket, downstream),
-        {"x-codex-turn-state": client_turn_state},
+        {} if weekly_movable else {"x-codex-turn-state": client_turn_state},
         codex_session_affinity=True,
         openai_cache_affinity=False,
         api_key=None,
     )
 
     assert connect_accounts == [first_account.id, resolved_owner.id]
-    assert connect_headers[1]["x-codex-turn-state"] == client_turn_state
+    assert connect_headers[1].get("x-codex-turn-state") == (None if weekly_movable else client_turn_state)
     assert first_upstream.close_seen.is_set()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("selection_failure", [None, RuntimeError, asyncio.CancelledError])
 async def test_reused_direct_websocket_revalidates_conversation_ownership(
     monkeypatch: pytest.MonkeyPatch,
+    selection_failure: type[BaseException] | None,
 ) -> None:
     settings = _make_proxy_settings()
     settings.stream_idle_timeout_seconds = 300.0
     settings.proxy_downstream_websocket_idle_timeout_seconds = 120.0
-    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    settings.routing_strategy = "weekly_first"
+    logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(logs))
     socket_account = _make_account("acc-ws-existing-socket")
 
     def upstream_text(payload: dict[str, object]) -> SimpleNamespace:
@@ -41443,6 +41451,161 @@ async def test_reused_direct_websocket_revalidates_conversation_ownership(
     )
     downstream = _ConversationDownstream(first_request, conversation_request)
 
+    run = service.proxy_responses_websocket(
+        cast(WebSocket, downstream),
+        {},
+        codex_session_affinity=False,
+        openai_cache_affinity=False,
+        api_key=None,
+    )
+
+    if selection_failure is not None:
+        ownership_check.side_effect = selection_failure()
+        release = AsyncMock(wraps=service._release_websocket_request_state_reservation)
+        monkeypatch.setattr(service, "_release_websocket_request_state_reservation", release)
+        with pytest.raises(selection_failure):
+            await run
+        ownership_check.assert_awaited_once()
+        releases = [
+            call.args[0] for call in release.await_args_list if call.args[0].affinity_policy.require_unambiguous_account
+        ]
+        assert len(releases) == 1
+        return
+
+    await run
+    connect.assert_awaited_once()
+    ownership_check.assert_awaited_once()
+    assert ownership_check.await_args is not None
+    affinity = cast(proxy_service._AffinityPolicy, ownership_check.await_args.kwargs["affinity_policy"])
+    assert affinity.require_unambiguous_account is True
+    assert ownership_check.await_args.kwargs["preferred_account_id"] == socket_account.id
+    assert len(upstream.sent_text) == 1
+    rejected = [row for row in logs.calls if row["error_code"] == "conversation_owner_unavailable"]
+    assert len(rejected) == 1
+    assert rejected[0]["account_id"] == socket_account.id
+    assert rejected[0]["status"] == "error"
+    assert rejected[0]["error_message"] == "Conversation owner account is ambiguous"
+
+
+@pytest.mark.asyncio
+async def test_reused_direct_websocket_weekly_funding_check_forwards_requested_service_tier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_proxy_settings()
+    settings.stream_idle_timeout_seconds = 300.0
+    settings.proxy_downstream_websocket_idle_timeout_seconds = 120.0
+    settings.routing_strategy = "weekly_first"
+    logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(logs))
+    socket_account = _make_account("acc-ws-existing-priority")
+
+    def upstream_text(payload: dict[str, object]) -> SimpleNamespace:
+        return SimpleNamespace(
+            kind="text",
+            text=json.dumps(payload, separators=(",", ":")),
+            data=None,
+            close_code=None,
+            error=None,
+            error_code=None,
+        )
+
+    upstream = _QueuedTestUpstreamWebSocket(
+        [
+            upstream_text(
+                {"type": "response.created", "response": {"id": "resp-before-tier", "status": "in_progress"}}
+            ),
+            upstream_text(
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp-before-tier",
+                        "status": "completed",
+                        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                    },
+                }
+            ),
+            upstream_text({"type": "response.created", "response": {"id": "resp-after-tier", "status": "in_progress"}}),
+            upstream_text(
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp-after-tier",
+                        "status": "completed",
+                        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                    },
+                }
+            ),
+        ]
+    )
+    first_completed = asyncio.Event()
+    second_completed = asyncio.Event()
+
+    class _TieredDownstream:
+        def __init__(self, first_text: str, second_text: str) -> None:
+            self._texts = (first_text, second_text)
+            self._step = 0
+            self.sent_text: list[str] = []
+
+        async def receive(self) -> dict[str, object]:
+            if self._step == 0:
+                self._step = 1
+                return {"type": "websocket.receive", "text": self._texts[0]}
+            if self._step == 1:
+                await first_completed.wait()
+                self._step = 2
+                return {"type": "websocket.receive", "text": self._texts[1]}
+            await second_completed.wait()
+            return {"type": "websocket.disconnect"}
+
+        async def send_text(self, text: str) -> None:
+            self.sent_text.append(text)
+            event = json.loads(text)
+            if event.get("type") != "response.completed":
+                return
+            if not first_completed.is_set():
+                first_completed.set()
+            else:
+                second_completed.set()
+
+        async def send_bytes(self, _data: bytes) -> None:
+            return None
+
+        async def close(self, code: int = 1000, reason: str | None = None) -> None:
+            del code, reason
+            second_completed.set()
+
+    connect = AsyncMock(return_value=(socket_account, upstream))
+    funding_check = AsyncMock(return_value=AccountSelection(account=socket_account, error_message=None))
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service, "_connect_proxy_websocket", connect)
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", funding_check)
+
+    first_request = json.dumps(
+        {
+            "type": "response.create",
+            "model": "gpt-5.4",
+            "service_tier": "priority",
+            "instructions": "",
+            "input": [{"role": "user", "content": "first"}],
+            "stream": True,
+        },
+        separators=(",", ":"),
+    )
+    second_request = json.dumps(
+        {
+            "type": "response.create",
+            "model": "gpt-5.4",
+            "service_tier": "priority",
+            "instructions": "",
+            "input": [{"role": "user", "content": "second"}],
+            "conversation": "conv-priority-tier",
+            "stream": True,
+        },
+        separators=(",", ":"),
+    )
+    downstream = _TieredDownstream(first_request, second_request)
+
     await service.proxy_responses_websocket(
         cast(WebSocket, downstream),
         {},
@@ -41452,12 +41615,9 @@ async def test_reused_direct_websocket_revalidates_conversation_ownership(
     )
 
     connect.assert_awaited_once()
-    ownership_check.assert_awaited_once()
-    assert ownership_check.await_args is not None
-    affinity = cast(proxy_service._AffinityPolicy, ownership_check.await_args.kwargs["affinity_policy"])
-    assert affinity.require_unambiguous_account is True
-    assert ownership_check.await_args.kwargs["preferred_account_id"] == socket_account.id
-    assert len(upstream.sent_text) == 1
+    funding_check.assert_awaited_once()
+    assert funding_check.await_args is not None
+    assert funding_check.await_args.kwargs["service_tier"] == "priority"
 
 
 @pytest.mark.asyncio
@@ -55264,10 +55424,11 @@ async def test_retry_http_bridge_precreated_request_propagates_reader_restart(mo
         service_tier=None,
         reasoning_effort=None,
         api_key_reservation=None,
-        started_at=0.0,
+        started_at=time.monotonic(),
         awaiting_response_created=True,
         request_text='{"type":"response.create"}',
         transport="http",
+        event_queue=asyncio.Queue(),
     )
     session = proxy_service._HTTPBridgeSession(
         key=proxy_service._HTTPBridgeSessionKey("prompt_cache", "bridge-external-idle-retry", None),

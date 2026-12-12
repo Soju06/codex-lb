@@ -240,7 +240,6 @@ from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED, selection_fa
 logger = logging.getLogger("app.modules.proxy.service")
 T = TypeVar("T")
 _REQUEST_TRANSPORT_HTTP = "http"
-_UPSTREAM_CLOSE_CODES_SKIP_SAME_ACCOUNT_RETRY = frozenset({1011})
 
 
 class _HTTPBridgeMixin(
@@ -1951,8 +1950,10 @@ class _HTTPBridgeMixin(
         *,
         request_state: _WebSocketRequestState,
         restart_reader: bool = False,
+        release_account_response_create_lease: bool = False,
         require_security_work_authorized: bool = False,
         require_same_account: bool = False,
+        prefer_same_account: bool = False,
         require_preferred_account: bool = False,
         owner_rebind_affinity: _AffinityPolicy | None = None,
         selection_affinity: _AffinityPolicy | None = None,
@@ -2028,6 +2029,8 @@ class _HTTPBridgeMixin(
             now=clock_for(self).monotonic(),
         )
         try:
+            if release_account_response_create_lease:
+                await self._release_request_state_account_response_create_lease(request_state)
             # Reconnect callers holding prewarm_lock pass the settings row in
             # to avoid a DB read under the process-global refresh lock
             # while inside the critical section (#1971/#1972).
@@ -2044,7 +2047,7 @@ class _HTTPBridgeMixin(
                 ("requested reconnect owner", requested_preferred_account_id),
                 ("account-neutral recovery", session.account.id if account_neutral_recovery else None),
             )
-            close_skips_account = session.last_upstream_close_code in _UPSTREAM_CLOSE_CODES_SKIP_SAME_ACCOUNT_RETRY
+            close_skips_account = not prefer_same_account and session.last_upstream_close_code == 1011
             hard_close_account_bound = session.key.strength == "hard" and (close_skips_account or require_same_account)
             skip_same_account = (
                 session.key.strength != "hard" and close_skips_account and required_preferred_account_id is None
@@ -2131,7 +2134,8 @@ class _HTTPBridgeMixin(
                 raise
 
         while True:
-            reuse_current_account_lease = preferred_candidate_id == session.account.id and bool(session.account_lease)
+            reuse_lease = preferred_candidate_id == session.account.id and bool(session.account_lease)
+            lease_preference = reuse_lease and not (hard_close_account_bound or required_preferred_account_id)
             try:
                 selection = await self._select_account_with_budget_for_stream(
                     deadline,
@@ -2147,17 +2151,16 @@ class _HTTPBridgeMixin(
                     service_tier=session.request_service_tier,
                     exclude_account_ids=excluded_account_ids,
                     preferred_account_id=preferred_candidate_id,
+                    preferred_account_is_lease_reuse=lease_preference,
                     preferred_account_is_continuity_owner=account_neutral_recovery or file_owner,
                     preferred_account_overrides_single_account_routing=file_owner,
                     require_security_work_authorized=require_security_work_authorized,
-                    lease_kind=None if reuse_current_account_lease else "stream",
+                    lease_kind=None if reuse_lease else "stream",
                     estimated_lease_tokens=_estimated_lease_tokens_from_request_usage_budget(
                         request_state.request_usage_budget
                     ),
-                    fallback_on_preferred_account_unavailable=(
-                        not reuse_current_account_lease
-                        and not hard_close_account_bound
-                        and required_preferred_account_id is None
+                    fallback_on_preferred_account_unavailable=not (
+                        reuse_lease or hard_close_account_bound or required_preferred_account_id
                     ),
                 )
             except BaseException:
@@ -2174,16 +2177,15 @@ class _HTTPBridgeMixin(
                     await fail_owner_unavailable_after_probe(CONTINUITY_OWNER_UNAVAILABLE)
                     raise _http_bridge_previous_response_owner_unavailable_error()
                 if (
-                    reuse_current_account_lease
+                    reuse_lease
                     and not hard_close_account_bound
                     and required_preferred_account_id is None
                     and self._remaining_budget_seconds(deadline) > 0
                 ):
                     preferred_candidate_id = None
                     continue
-                if selection.error_code in {USAGE_LIMIT_REACHED, CONTINUITY_OWNER_UNAVAILABLE} and (
-                    required_preferred_account_id is not None or hard_close_account_bound
-                ):
+                bound_account = required_preferred_account_id is not None or hard_close_account_bound
+                if selection.error_code in {USAGE_LIMIT_REACHED, CONTINUITY_OWNER_UNAVAILABLE} and bound_account:
                     await fail_owner_unavailable_after_probe()
                     raise _http_bridge_previous_response_owner_unavailable_error()
                 if selection.error_code == USAGE_LIMIT_REACHED:
@@ -2192,7 +2194,8 @@ class _HTTPBridgeMixin(
                     complete_failed_handoff()
                     raise ProxyResponseError(status_code, error_payload)
                 try:
-                    should_retry_selection = await _sleep_for_account_selection_recovery(
+                    may_wait = bound_account or not prefer_same_account
+                    should_retry_selection = may_wait and await _sleep_for_account_selection_recovery(
                         selection,
                         request_id=request_state.request_log_id or request_state.request_id,
                         kind="http_bridge",
@@ -2230,9 +2233,7 @@ class _HTTPBridgeMixin(
                 await fail_owner_unavailable_after_probe(release_account_lease=True)
                 raise _http_bridge_previous_response_owner_unavailable_error()
             selected_account_lease = (
-                session.account_lease
-                if reuse_current_account_lease and account.id == session.account.id
-                else selection.lease
+                session.account_lease if reuse_lease and account.id == session.account.id else selection.lease
             )
             selected_account_model_replacement = (
                 request_state.precreated_replay_reason == _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE

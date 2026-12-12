@@ -44,10 +44,10 @@ async def test_late_failed_probe_preserves_replacement_and_terminal_cleanup(
     monkeypatch.setattr(service, "_finalize_websocket_request_state", finalize)
     for owner in (request, new_request):
         owner.started_at = clock.monotonic()
-        owner.bridge_request_deadline = clock.monotonic() + 600.0
         owner.awaiting_response_created = True
         owner.response_create_attempt_count = 1
         owner.response_create_sent_at = clock.monotonic()
+    new_request.bridge_request_deadline = clock.monotonic() + 600.0
     session.account.chatgpt_account_id = "diagnostic-workspace"
     circuit = retry_circuit._HTTPBridgeRetryCircuitState(
         consecutive_failures=2,

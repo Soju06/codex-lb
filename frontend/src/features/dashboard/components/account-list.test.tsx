@@ -146,7 +146,26 @@ describe("AccountList", () => {
     await user.click(screen.getByRole("button", { name: "Account, sorted ascending" }));
 
     expect(rowNames()).toEqual(["Charlie Account", "Beta Account", "Alpha Account"]);
-    expect(screen.getByRole("button", { name: "Account, sorted descending" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Account, sorted descending" }));
+    expect(rowNames()).toEqual(["Alpha Account", "Beta Account", "Charlie Account"]);
+  });
+
+  it("sorts every compact row before dividing the columns", async () => {
+    const user = userEvent.setup();
+    render(
+      <AccountList compact accounts={[
+        createAccountSummary({ accountId: "acc-d", displayName: "Delta Account" }),
+        createAccountSummary({ accountId: "acc-a", displayName: "Alpha Account" }),
+        createAccountSummary({ accountId: "acc-c", displayName: "Charlie Account" }),
+        createAccountSummary({ accountId: "acc-b", displayName: "Beta Account" }),
+      ]} />,
+    );
+
+    await user.click(screen.getAllByRole("button", { name: "Account" })[0]);
+
+    expect(screen.getAllByTestId("account-compact-row").map((row) =>
+      within(row).getByText(/ Account$/).textContent,
+    )).toEqual(["Alpha Account", "Beta Account", "Charlie Account", "Delta Account"]);
   });
 
   it("uses controlled sort state and reports the next header sort", async () => {

@@ -20,7 +20,7 @@ from app.core.config.inheritable import InheritableValue as InheritableValue
 from app.core.config.inheritable import SettingScalar as SettingScalar
 from app.core.config.inheritable import SettingSource as SettingSource
 from app.core.config.inheritable import resolve_inheritable as resolve_inheritable
-from app.core.config.settings import Settings, get_settings
+from app.core.config.settings import Settings, get_settings, inherited_compact_budget_seconds
 from app.core.config.spool_retention import OPERATION_SPOOL_RETENTION_SETTING
 from app.core.conversation_archive import CONVERSATION_ARCHIVE_SETTING
 from app.core.resilience.toggles import RESILIENCE_TOGGLE_SETTINGS
@@ -137,6 +137,7 @@ class DashboardSettingsData:
     upstream_connect_timeout_seconds: float
     proxy_request_budget_seconds: float
     compact_request_budget_seconds: float
+    compact_request_budget_inherited_seconds: float
     transcription_request_budget_seconds: float
     stream_idle_timeout_seconds: float
     proxy_downstream_websocket_idle_timeout_seconds: float
@@ -543,9 +544,17 @@ _RETENTION_DISABLED_DAYS = 0
 
 def _resolve_environment_inheritable(row: DashboardSettings, name: str) -> InheritableValue[Any]:
     default = Settings.model_fields[name].default
+    startup = get_settings()
+    # Startup may derive the compact budget from the lease TTL. That value is not an env input.
+    if (
+        name == "compact_request_budget_seconds"
+        and isinstance(startup, Settings)
+        and name not in startup.model_fields_set
+    ):
+        return resolve_inheritable(row.compact_request_budget_seconds, default, default)
     # ``Settings`` always carries every field; startup-settings fakes in tests
     # may carry only the fields they exercise, so fall back to the code default.
-    return resolve_inheritable(getattr(row, name), getattr(get_settings(), name, default), default)
+    return resolve_inheritable(getattr(row, name), getattr(startup, name, default), default)
 
 
 def _resolve_environment_toggle(row: DashboardSettings, name: str) -> InheritableValue[bool]:
@@ -593,6 +602,15 @@ def _resolve_inheritable_settings(
     resolved: dict[str, InheritableValue[Any]] = {
         name: _resolve_environment_inheritable(row, name) for name in _ENVIRONMENT_INHERITABLE_SETTINGS
     }
+    startup = get_settings()
+    compact = resolved["compact_request_budget_seconds"]
+    if row.compact_request_budget_seconds is None and (
+        isinstance(startup, Settings) and "compact_request_budget_seconds" not in startup.model_fields_set
+    ):
+        budget = inherited_compact_budget_seconds(resolved["proxy_account_lease_ttl_seconds"].value)
+        resolved["compact_request_budget_seconds"] = InheritableValue(
+            budget, "default", compact.env_value, compact.default
+        )
     # A stale or hand-edited column value is not a valid decision, so it is
     # normalized away before it can reach the pattern-constrained settings
     # response and fail ``GET /api/settings`` for every setting at once. A
@@ -618,6 +636,15 @@ def _resolve_inheritable_settings(
 
 def _settings_data(row: DashboardSettings, totp: TotpEnrollmentSummary) -> DashboardSettingsData:
     resolved = _resolve_inheritable_settings(row)
+    startup = get_settings()
+    compact = resolved["compact_request_budget_seconds"]
+    compact_inherited = (
+        inherited_compact_budget_seconds(resolved["proxy_account_lease_ttl_seconds"].value)
+        if isinstance(startup, Settings) and "compact_request_budget_seconds" not in startup.model_fields_set
+        else compact.env_value
+        if compact.env_value is not None
+        else compact.default
+    )
     return DashboardSettingsData(
         sticky_threads_enabled=row.sticky_threads_enabled,
         upstream_stream_transport=row.upstream_stream_transport,
@@ -722,6 +749,7 @@ def _settings_data(row: DashboardSettings, totp: TotpEnrollmentSummary) -> Dashb
         upstream_connect_timeout_seconds=float(resolved["upstream_connect_timeout_seconds"].value),
         proxy_request_budget_seconds=float(resolved["proxy_request_budget_seconds"].value),
         compact_request_budget_seconds=float(resolved["compact_request_budget_seconds"].value),
+        compact_request_budget_inherited_seconds=float(compact_inherited),
         transcription_request_budget_seconds=float(resolved["transcription_request_budget_seconds"].value),
         stream_idle_timeout_seconds=float(resolved["stream_idle_timeout_seconds"].value),
         proxy_downstream_websocket_idle_timeout_seconds=float(

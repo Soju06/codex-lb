@@ -160,10 +160,10 @@ export const DashboardSettingsSchema = z
     limitWarmupCooldownSeconds: z.number().int().min(60).optional().default(3600),
     limitWarmupExhaustedThresholdPercent: z
       .number()
-      .positive()
+      .nonnegative()
       .max(100)
       .optional()
-      .default(99),
+      .default(0),
     limitWarmupIdleThresholdPercent: z
       .number()
       .positive()
@@ -193,6 +193,7 @@ export const DashboardSettingsSchema = z
     upstreamConnectTimeoutSeconds: z.number().optional().default(8),
     proxyRequestBudgetSeconds: z.number().optional().default(600),
     compactRequestBudgetSeconds: z.number().optional().default(180),
+    compactRequestBudgetInheritedSeconds: z.number().optional(),
     transcriptionRequestBudgetSeconds: z.number().optional().default(120),
     streamIdleTimeoutSeconds: z.number().optional().default(7200),
     proxyDownstreamWebsocketIdleTimeoutSeconds: z.number().optional().default(120),
@@ -310,7 +311,7 @@ export const SettingsUpdateRequestSchema = z
     limitWarmupModel: LimitWarmupModelSchema.optional(),
     limitWarmupPrompt: LimitWarmupPromptSchema.optional(),
     limitWarmupCooldownSeconds: z.number().int().min(60).optional(),
-    limitWarmupExhaustedThresholdPercent: z.number().positive().max(100).optional(),
+    limitWarmupExhaustedThresholdPercent: z.number().nonnegative().max(100).optional(),
     limitWarmupIdleThresholdPercent: z.number().positive().max(100).optional(),
     limitWarmupMinAvailablePercent: z.number().positive().max(100).optional(),
     weeklyPaceWorkingDays: WeeklyPaceWorkingDaysValueSchema.optional(),

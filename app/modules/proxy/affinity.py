@@ -12,7 +12,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from typing import Literal, TypedDict
+from typing import TypedDict
 from uuid import uuid4
 
 from app.core.metrics.prometheus import (
@@ -28,7 +28,12 @@ from app.core.openai.requests import (
 from app.db.models import StickySessionKind
 from app.modules.api_keys.service import ApiKeyData
 from app.modules.proxy.replay_safety import responses_payload_is_account_neutral_fresh_replay
-from app.modules.proxy.sticky_repository import SUBAGENT_LINEAGE_STICKY_SESSION_KEY_PREFIX
+from app.modules.proxy.sticky_repository import (
+    _CODEX_SELECTION_KEY_PREFIX,
+    _HISTORY_SESSION_KEY_PREFIX,
+    SUBAGENT_LINEAGE_STICKY_SESSION_KEY_PREFIX,
+    _ContinuitySource,
+)
 from app.modules.proxy.thread_anchors import (
     build_thread_window,
     get_thread_anchor_index,
@@ -37,12 +42,9 @@ from app.modules.proxy.thread_anchors import (
 
 # This typed provenance is a routing capability: callers must never recover it
 # from key text, because a client-controlled turn state can mimic any prefix.
-_CodexSessionSource = Literal["session_header", "thread_header", "turn_state"]
-# Request headers are stripped and HTTP forbids CR/LF, while PostgreSQL/SQLite
-# text keys can safely retain LF. This sentinel makes the internal namespace
-# structurally unreachable by every legacy raw header, even if its digest is
-# disclosed.
-_CODEX_SELECTION_KEY_PREFIX = "\ncodex-lb-affinity-v1"
+# The literal is owned by the sticky repository so the lookup parameter type
+# and this policy type can never disagree.
+_CodexSessionSource = _ContinuitySource
 
 
 class _AffinitySelectionKwargs(TypedDict):
@@ -112,7 +114,11 @@ class _AffinityPolicy:
 
     @property
     def selection_key(self) -> str | None:
-        if self.key is None or self.codex_session_source != "session_header":
+        if self.key is None:
+            return self.key
+        if self.codex_session_source == "history_session":
+            return _history_session_selection_key(self.key)
+        if self.codex_session_source != "session_header":
             return self.key
         # CODEX_SESSION historically mixed raw session and turn-state values.
         # Namespace only the newly soft source; raw legacy rows stay hard so a
@@ -204,6 +210,19 @@ def _codex_session_selection_key(key: str) -> str:
 def _response_bound_thread_marker_key(thread_selection_key: str) -> str:
     digest = sha256(thread_selection_key.encode()).hexdigest()
     return f"{SUBAGENT_LINEAGE_STICKY_SESSION_KEY_PREFIX}response_bound_thread:{digest}"
+
+
+def _history_session_selection_key(key: str) -> str:
+    """Return the dedicated hard owner key for history/notes sessions.
+
+    A history session is account-local state, rather than the soft process
+    locality represented by a regular Responses ``session_id``. Keep it in a
+    separate opaque namespace so it cannot collide with legacy raw rows or
+    acquire their migration and spillover behavior.
+    """
+
+    digest = sha256(key.encode()).hexdigest()
+    return f"{_HISTORY_SESSION_KEY_PREFIX}{digest}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -598,11 +617,41 @@ def _affinity_with_payload_continuity(
     return replace(policy, require_unambiguous_account=True)
 
 
+def _is_utf8_encodable(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _sticky_key_for_codex_control_request(
     headers: Mapping[str, str],
     *,
     codex_session_affinity: bool,
+    body_session_id: str | None = None,
 ) -> _AffinityPolicy:
+    if (
+        codex_session_affinity
+        and isinstance(body_session_id, str)
+        and (session_id := body_session_id.strip())
+        and _is_utf8_encodable(session_id)
+    ):
+        # Native history/notes requests carry no session header; their body
+        # ``context.session_id`` is the Codex process session whose history
+        # and notes live on exactly one upstream account. Pin them in a
+        # dedicated hard namespace: no legacy raw row, no cap spillover, and
+        # no failover once an owner exists. The first call seeds from the
+        # soft process-session owner so notes land where that session's
+        # Responses traffic currently runs, without changing how Responses
+        # themselves are routed. The forwarded request is left unchanged.
+        return _AffinityPolicy(
+            key=session_id,
+            kind=StickySessionKind.CODEX_SESSION,
+            codex_session_source="history_session",
+            seed_selection_key=_codex_session_selection_key(session_id),
+            seed_selection_kind=StickySessionKind.CODEX_SESSION,
+        )
     turn_state_key = _sticky_key_from_turn_state_header(headers)
     if turn_state_key:
         return _AffinityPolicy(

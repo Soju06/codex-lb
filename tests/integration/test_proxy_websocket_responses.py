@@ -865,12 +865,13 @@ async def _create_profile_authorization(name: str) -> str:
 
 
 @pytest.mark.parametrize(
-    ("profile_name", "expected_provider_id", "expected_security_requirement"),
+    ("profile_name", "expected_provider_id", "expected_model", "model_override", "expected_security_requirement"),
     [
-        (None, "codex-lb", False),
-        ("daybreak-blue", "codex-lb-daybreak-blue", True),
+        (None, "codex-lb", "gpt-6-astra", None, False),
+        (None, "codex-lb", "gpt-6-astra", "gpt-5.6-sol", False),
+        ("daybreak-blue", "codex-lb-daybreak-blue", "gpt-5.6-sol", None, True),
     ],
-    ids=["ordinary", "daybreak-blue"],
+    ids=["ordinary", "ordinary-with-sol", "daybreak-blue"],
 )
 @pytest.mark.parametrize(
     "path",
@@ -886,6 +887,8 @@ def test_codex_provider_profiles_route_before_first_account_attempt(
     path,
     profile_name,
     expected_provider_id,
+    expected_model,
+    model_override,
     expected_security_requirement,
 ):
     provider_id, model, provider = _codex_profile_provider(profile_name)
@@ -893,7 +896,7 @@ def test_codex_provider_profiles_route_before_first_account_attempt(
     normalized_provider_headers = {name.lower(): value for name, value in provider_headers.items()}
 
     assert provider_id == expected_provider_id
-    assert model == "gpt-5.6-sol"
+    assert model == expected_model
     assert provider["name"] == "openai"
     assert provider["base_url"].endswith("/backend-api/codex")
     assert provider["wire_api"] == "responses"
@@ -990,7 +993,7 @@ def test_codex_provider_profiles_route_before_first_account_attempt(
     )
 
     response_create = _websocket_response_create("inert profile routing check")
-    response_create["model"] = model
+    response_create["model"] = model_override or model
 
     with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
         assert client.portal is not None
@@ -2665,6 +2668,7 @@ def test_backend_responses_websocket_proxies_and_persists_conversation_id(
                     {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
                 ],
                 "reasoning": {"effort": "high", "context": "all_turns"},
+                "parallel_tool_calls": False,
                 "client_metadata": {
                     "x-codex-turn-metadata": (
                         '{"installation_id":"account-installation","turn_id":"turn_123","sandbox":"workspace-write"}'
@@ -3032,6 +3036,7 @@ def test_backend_responses_websocket_lite_marker_requires_previous_response_link
     lite_request = {
         "type": "response.create",
         "model": "gpt-5.6-sol",
+        "parallel_tool_calls": True,
         "instructions": "",
         "input": [
             {
@@ -3048,6 +3053,7 @@ def test_backend_responses_websocket_lite_marker_requires_previous_response_link
         request: dict[str, object] = {
             "type": "response.create",
             "model": "gpt-5.6-sol",
+            "parallel_tool_calls": True,
             "instructions": "",
             "input": [{"role": "user", "content": [{"type": "input_text", "text": "continue"}]}],
             "client_metadata": {marker: "true"},
@@ -3088,6 +3094,7 @@ def test_backend_responses_websocket_lite_marker_requires_previous_response_link
 
     sent_payloads = [json.loads(text) for text in fake_upstream.sent_text]
     assert len(sent_payloads) == 5
+    assert [sent["parallel_tool_calls"] for sent in sent_payloads] == [False, False, True, True, False]
     assert cast(dict[str, object], sent_payloads[0]["client_metadata"])[marker] == "true"
     assert sent_payloads[0]["reasoning"] == {"context": "all_turns"}
     assert cast(dict[str, object], sent_payloads[1]["client_metadata"])[marker] == "true"

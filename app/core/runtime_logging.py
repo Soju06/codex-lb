@@ -761,6 +761,10 @@ def install_redacting_loop_exception_handler(loop: asyncio.AbstractEventLoop) ->
                     protected_keys.add(key)
                     rendered_entries[key] = redacted
                 else:
+                    if previous is None:
+                        # Default-handler delegation only reads repr(value); freeze the
+                        # snapshot here so a changing repr() cannot desync span matching.
+                        safe_context[key] = _RedactedRepr(rendered)
                     rendered_entries[key] = rendered
         except Exception:
             safe_context = _fail_closed_loop_context(context)

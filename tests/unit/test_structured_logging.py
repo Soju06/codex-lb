@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
 import re
+from collections.abc import Callable
 
 import pytest
 from starlette.requests import Request
@@ -626,20 +628,20 @@ def test_error_response_logging_preserves_basic_context(request, formatter_fixtu
         assert "Authorization: [REDACTED]" in output
 
 
-@pytest.mark.parametrize("formatter_fixture", ["text_formatter", "json_formatter"])
-@pytest.mark.parametrize("loop_kind", ["asyncio", "uvloop"])
-def test_loop_handler_error_log_preserves_basic_context_and_fails_closed_on_literal_redacted(
-    request, formatter_fixture, loop_kind
-):
-    import asyncio
+def _loop_factory_for(loop_kind: str) -> Callable[[], asyncio.AbstractEventLoop]:
+    if loop_kind == "uvloop":
+        return pytest.importorskip("uvloop").new_event_loop
+    return asyncio.new_event_loop
 
-    import uvloop
 
-    class _BasicHeaderContext:
-        def __repr__(self) -> str:
-            return "Connection(headers='Authorization: Basic dXNlcjpwYXNz, status=failed')"
-
-    formatter = request.getfixturevalue(formatter_fixture)
+def _capture_loop_handler_output(
+    loop_kind: str,
+    formatter: logging.Formatter,
+    context_factory: Callable[[], dict[str, object]],
+    *,
+    previous_handler: Callable[[asyncio.AbstractEventLoop, dict[str, object]], None] | None = None,
+) -> str:
+    loop_factory = _loop_factory_for(loop_kind)
     sink = io.StringIO()
     handler = logging.StreamHandler(sink)
     handler.setFormatter(formatter)
@@ -649,26 +651,42 @@ def test_loop_handler_error_log_preserves_basic_context_and_fails_closed_on_lite
     asyncio_logger.addHandler(handler)
     asyncio_logger.setLevel(logging.ERROR)
     asyncio_logger.propagate = False
-    loop = asyncio.new_event_loop() if loop_kind == "asyncio" else uvloop.new_event_loop()
+    loop = loop_factory()
     try:
+        if previous_handler is not None:
+            loop.set_exception_handler(previous_handler)
         runtime_logging.install_redacting_loop_exception_handler(loop)
-        try:
-            raise RuntimeError("Authorization: [REDACTED], secret=bar")
-        except RuntimeError as exc:
-            loop.call_exception_handler(
-                {
-                    "message": "Authorization: [REDACTED], secret=foo",
-                    "client_connection": _BasicHeaderContext(),
-                    "exception": exc,
-                }
-            )
+        loop.call_exception_handler(context_factory())
     finally:
         loop.close()
         asyncio_logger.removeHandler(handler)
         asyncio_logger.setLevel(previous_level)
         asyncio_logger.propagate = previous_propagate
+    return sink.getvalue()
 
-    formatted = sink.getvalue()
+
+@pytest.mark.parametrize("formatter_fixture", ["text_formatter", "json_formatter"])
+@pytest.mark.parametrize("loop_kind", ["asyncio", "uvloop"])
+def test_loop_handler_error_log_preserves_basic_context_and_fails_closed_on_literal_redacted(
+    request, formatter_fixture, loop_kind
+):
+    class _BasicHeaderContext:
+        def __repr__(self) -> str:
+            return "Connection(headers='Authorization: Basic dXNlcjpwYXNz, status=failed')"
+
+    formatter = request.getfixturevalue(formatter_fixture)
+
+    def _build_context() -> dict[str, object]:
+        try:
+            raise RuntimeError("Authorization: [REDACTED], secret=bar")
+        except RuntimeError as exc:
+            return {
+                "message": "Authorization: [REDACTED], secret=foo",
+                "client_connection": _BasicHeaderContext(),
+                "exception": exc,
+            }
+
+    formatted = _capture_loop_handler_output(loop_kind, formatter, _build_context)
     assert "dXNlcjpwYXNz" not in formatted
     assert "secret=foo" not in formatted
     assert "secret=bar" not in formatted
@@ -683,6 +701,88 @@ def test_loop_handler_error_log_preserves_basic_context_and_fails_closed_on_lite
         assert "Authorization: [REDACTED]\n" in formatted
         assert "client_connection: Connection(headers='Authorization: [REDACTED], status=failed')" in formatted
         assert "RuntimeError: Authorization: [REDACTED]\n" in formatted
+
+
+@pytest.mark.parametrize("formatter_fixture", ["text_formatter", "json_formatter"])
+@pytest.mark.parametrize("loop_kind", ["asyncio", "uvloop"])
+def test_loop_handler_default_delegation_preserves_basic_context_when_unrelated_repr_changes(
+    request, formatter_fixture, loop_kind
+):
+    class _BasicHeaderContext:
+        def __repr__(self) -> str:
+            return "Connection(headers='Authorization: Basic dXNlcjpwYXNz, status=failed')"
+
+    class _MutableRepr:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __repr__(self) -> str:
+            self.calls += 1
+            return f"attempt={self.calls}"
+
+    formatter = request.getfixturevalue(formatter_fixture)
+    mutable = _MutableRepr()
+    formatted = _capture_loop_handler_output(
+        loop_kind,
+        formatter,
+        lambda: {
+            "message": "Unhandled error",
+            "attempt": mutable,
+            "client_connection": _BasicHeaderContext(),
+        },
+    )
+    rendered = json.loads(formatted)["message"] if formatter_fixture == "json_formatter" else formatted
+
+    assert mutable.calls == 1
+    assert "dXNlcjpwYXNz" not in formatted
+    assert "attempt=1" in rendered
+    assert "attempt=2" not in rendered
+    assert "client_connection: Connection(headers='Authorization: [REDACTED], status=failed')" in rendered
+
+
+@pytest.mark.parametrize("formatter_fixture", ["text_formatter", "json_formatter"])
+@pytest.mark.parametrize("loop_kind", ["asyncio", "uvloop"])
+def test_loop_handler_custom_delegate_keeps_original_objects_and_fails_closed_on_repr_mismatch(
+    request, formatter_fixture, loop_kind
+):
+    class _BasicHeaderContext:
+        def __repr__(self) -> str:
+            return "Connection(headers='Authorization: Basic dXNlcjpwYXNz, status=failed')"
+
+    class _MutableRepr:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __repr__(self) -> str:
+            self.calls += 1
+            return f"attempt={self.calls}"
+
+    formatter = request.getfixturevalue(formatter_fixture)
+    mutable = _MutableRepr()
+    seen: list[dict[str, object]] = []
+
+    def _custom_handler(target_loop: asyncio.AbstractEventLoop, context: dict[str, object]) -> None:
+        seen.append(dict(context))
+        target_loop.default_exception_handler(context)
+
+    formatted = _capture_loop_handler_output(
+        loop_kind,
+        formatter,
+        lambda: {
+            "message": "Unhandled error",
+            "attempt": mutable,
+            "client_connection": _BasicHeaderContext(),
+        },
+        previous_handler=_custom_handler,
+    )
+    rendered = json.loads(formatted)["message"] if formatter_fixture == "json_formatter" else formatted
+
+    assert len(seen) == 1
+    assert seen[0]["attempt"] is mutable
+    assert "dXNlcjpwYXNz" not in formatted
+    assert "attempt=2" in rendered
+    assert "Authorization: [REDACTED]" in rendered
+    assert "status=failed" not in rendered
 
 
 @pytest.mark.parametrize("formatter_fixture", ["text_formatter", "json_formatter"])

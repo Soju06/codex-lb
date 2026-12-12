@@ -1788,6 +1788,7 @@ class DurableBridgeRepository:
         recovery_attempt_owner_epoch: int | None = None,
         recovery_attempt_fingerprint: str | None = None,
         recovery_attempt_consumed: bool = False,
+        on_new_attempt: Callable[[str], None] | None = None,
     ) -> DurableBridgeOperationSnapshot | None:
         """Create a fenced operation identity, or return the existing one."""
         async with sqlite_writer_section():
@@ -1940,6 +1941,11 @@ class DurableBridgeRepository:
                     rebound_from_model=rebound_from_model,
                     rebound_from_parent_response_id=rebound_from_parent_response_id,
                 )
+                if rebound and on_new_attempt is not None:
+                    # Bump the in-process attempt generation before releasing
+                    # the row lock so any in-flight terminal append from a
+                    # prior attempt observes the reset before committing.
+                    on_new_attempt(operation.operation_id)
                 await self._session.commit()
                 return snapshot
             operation = HttpBridgeOperationRecord(
@@ -2190,6 +2196,7 @@ class DurableBridgeRepository:
         session_id: str,
         instance_id: str,
         owner_epoch: int,
+        on_new_attempt: Callable[[str], None] | None = None,
     ) -> bool:
         """Start a fresh transcript for a server-owned ambiguous retry."""
         async with sqlite_writer_section():
@@ -2223,6 +2230,8 @@ class DurableBridgeRepository:
             operation.terminal_append_phase = HTTP_BRIDGE_TERMINAL_APPEND_PHASE_PENDING
             operation.spool_format = HTTP_BRIDGE_SPOOL_FORMAT_ROWS_V1
             operation.updated_at = utcnow()
+            if on_new_attempt is not None:
+                on_new_attempt(operation_id)
             await self._session.commit()
         return True
 
@@ -2234,6 +2243,7 @@ class DurableBridgeRepository:
         instance_id: str,
         owner_epoch: int,
         max_recovery_dispatches: int | None = None,
+        on_new_attempt: Callable[[str], None] | None = None,
     ) -> bool:
         """Atomically claim an UNKNOWN operation for one recovery attempt.
 
@@ -2276,6 +2286,8 @@ class DurableBridgeRepository:
             operation.event_spool_complete = False
             operation.spool_format = HTTP_BRIDGE_SPOOL_FORMAT_ROWS_V1
             operation.updated_at = utcnow()
+            if on_new_attempt is not None:
+                on_new_attempt(operation_id)
             await self._session.commit()
         return True
 
@@ -2701,8 +2713,11 @@ class DurableBridgeRepository:
         expected_recovery_dispatch_count: int | None = None,
         response_id: str | None = None,
         complete_spool: bool = True,
+        attempt_guard: Callable[[], bool] | None = None,
     ) -> bool:
         """Append a terminal v2 chunk and expose its outcome atomically."""
+        if attempt_guard is not None and not attempt_guard():
+            return False
         event_bytes = len(event_text.encode("utf-8"))
         preflight_allows_encoding = await self._chunk_append_preflight_allows_encoding(
             operation_id=operation_id,
@@ -2730,6 +2745,9 @@ class DurableBridgeRepository:
                 expected_recovery_dispatch_count=expected_recovery_dispatch_count,
             )
             if locked_operation is None:
+                return False
+            if attempt_guard is not None and not attempt_guard():
+                await self._session.rollback()
                 return False
             operation, append_allowed = locked_operation
             if not append_allowed:
@@ -2860,6 +2878,7 @@ class DurableBridgeRepository:
         expected_recovery_dispatch_count: int | None = None,
         response_id: str | None = None,
         complete_spool: bool = True,
+        attempt_guard: Callable[[], bool] | None = None,
     ) -> bool:
         """Append a terminal event and expose its operation state atomically."""
         async with sqlite_writer_section():
@@ -2888,6 +2907,9 @@ class DurableBridgeRepository:
                 )
             operation = await self._session.scalar(terminal_event_statement.with_for_update())
             if owner_exists is None or operation is None or operation.state == "abandoned":
+                await self._session.rollback()
+                return False
+            if attempt_guard is not None and not attempt_guard():
                 await self._session.rollback()
                 return False
             # Scoped to rows whose terminal outcome is already recorded: an

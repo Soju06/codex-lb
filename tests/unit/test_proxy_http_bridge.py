@@ -9489,15 +9489,16 @@ async def test_stalled_terminal_spool_does_not_block_downstream_delivery() -> No
     session.durable_session_id = "durable-stalled-terminal-spool"
     session.durable_owner_epoch = 4
     append_cancelled = asyncio.Event()
+    release_append = asyncio.Event()
 
     async def append_terminal_operation_event(**kwargs: Any) -> bool:
         del kwargs
         try:
-            await asyncio.Future()
+            await release_append.wait()
         except asyncio.CancelledError:
             append_cancelled.set()
             raise
-        raise AssertionError("stalled terminal append unexpectedly resumed")
+        return False
 
     settlement_started = asyncio.Event()
     release_settlement = asyncio.Event()
@@ -9535,12 +9536,15 @@ async def test_stalled_terminal_spool_does_not_block_downstream_delivery() -> No
     )
 
     await asyncio.wait_for(settlement_started.wait(), timeout=1.0)
-    assert append_cancelled.is_set()
+    # The stalled append is left running at the bound (issue #1981).
+    assert not append_cancelled.is_set()
     assert await asyncio.wait_for(event_queue.get(), timeout=1.0) == event_block
     assert await asyncio.wait_for(event_queue.get(), timeout=1.0) is None
     assert persist_task.done() is False
     release_settlement.set()
     assert await asyncio.wait_for(persist_task, timeout=1.0) is True
+    release_append.set()
+    await service._http_bridge_operation_event_batcher.close()
 
 
 @pytest.mark.asyncio
@@ -17945,6 +17949,195 @@ def test_verified_durable_full_resend_rejects_omitted_tools_and_partial_manifest
     )
 
     assert http_bridge_streaming_module._verify_durable_full_resend(payload, durable_lookup) is None
+
+
+def test_verified_durable_full_resend_rejects_commentary_and_agent_message_when_manifest_nonempty() -> None:
+    stored_input_items: list[proxy_service.JsonValue] = [
+        {"role": "user", "content": "check workspace"},
+    ]
+    omitted_call_input: list[proxy_service.JsonValue] = [
+        *stored_input_items,
+        {
+            "type": "message",
+            "role": "assistant",
+            "phase": "commentary",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Checking workspace now."}],
+        },
+        {
+            "type": "agent_message",
+            "id": "amsg_worker",
+            "author": "/root/worker",
+            "recipient": "/root",
+            "content": [
+                {"type": "input_text", "text": "Worker completed."},
+                {"type": "encrypted_content", "encrypted_content": "opaque-agent-content"},
+            ],
+        },
+    ]
+    omitted_payload = proxy_service.ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": omitted_call_input,
+        }
+    )
+    durable_lookup = proxy_service.DurableBridgeLookup(
+        session_id="sess-commentary-manifest",
+        canonical_kind="session_header",
+        canonical_key="sid-commentary-manifest",
+        api_key_scope="__anonymous__",
+        account_id="acc-proof",
+        owner_instance_id=None,
+        owner_epoch=3,
+        lease_expires_at=None,
+        state=HttpBridgeSessionState.CLOSED,
+        latest_turn_state="http_turn_commentary_manifest",
+        latest_response_id="resp-commentary-manifest",
+        latest_input_item_count=len(stored_input_items),
+        latest_input_full_fingerprint=proxy_service._fingerprint_input_items(stored_input_items),
+        model="gpt-5.4",
+        latest_pending_tool_calls={"call-1": "custom_tool_call"},
+    )
+    assert http_bridge_streaming_module._verify_durable_full_resend(omitted_payload, durable_lookup) is None
+    projection = http_bridge_streaming_module.project_responses_input_for_account_neutral_fresh_replay(
+        omitted_call_input,
+        stored_count=len(stored_input_items),
+        preserve_developer_message_ids=True,
+    )
+    assert projection is not None
+    assert (
+        http_bridge_streaming_module._durable_full_resend_suffix_has_safe_context(
+            projection,
+            pending_tool_calls=durable_lookup.latest_pending_tool_calls,
+        )
+        is False
+    )
+
+    settled_tool_input: list[proxy_service.JsonValue] = [
+        *stored_input_items,
+        {"type": "custom_tool_call", "call_id": "call-1", "name": "shell", "input": "pwd"},
+        {"type": "custom_tool_call_output", "call_id": "call-1", "output": "/workspace"},
+        omitted_call_input[-1],
+    ]
+    settled_payload = proxy_service.ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": settled_tool_input,
+        }
+    )
+    assert http_bridge_streaming_module._verify_durable_full_resend(settled_payload, durable_lookup) is not None
+
+
+@pytest.mark.asyncio
+async def test_stream_via_http_bridge_model_change_keeps_agent_message_proof_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    stored_input_items: list[proxy_service.JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "Run the check."}]},
+    ]
+    full_input: list[proxy_service.JsonValue] = [
+        *stored_input_items,
+        {
+            "type": "message",
+            "role": "assistant",
+            "phase": "final_answer",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Done."}],
+        },
+        {
+            "type": "agent_message",
+            "id": "amsg_worker",
+            "author": "/root/worker",
+            "recipient": "/root",
+            "content": [
+                {"type": "input_text", "text": "Worker completed."},
+                {"type": "encrypted_content", "encrypted_content": "opaque-agent-content"},
+            ],
+        },
+    ]
+    payload = proxy_service.ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": full_input,
+            "prompt_cache_key": "agent-soft-model-change",
+        }
+    )
+    durable_lookup = proxy_service.DurableBridgeLookup(
+        session_id="sess-model-change",
+        canonical_kind="prompt_cache",
+        canonical_key="agent-soft-model-change",
+        api_key_scope="__anonymous__",
+        account_id="acc-proof-owner",
+        owner_instance_id="instance-a",
+        owner_epoch=1,
+        lease_expires_at=datetime.now(timezone.utc),
+        state=HttpBridgeSessionState.CLOSED,
+        latest_turn_state="http_turn_prev_model",
+        latest_response_id="resp_prev_model",
+        latest_input_item_count=len(stored_input_items),
+        latest_input_full_fingerprint=proxy_service._fingerprint_input_items(stored_input_items),
+        model="gpt-5.1",
+        latest_pending_tool_calls=None,
+    )
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: cast(
+            Any,
+            SimpleNamespace(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(
+                        sticky_threads_enabled=False,
+                        openai_cache_affinity_max_age_seconds=1800,
+                        http_responses_session_bridge_prompt_cache_idle_ttl_seconds=3600,
+                        http_responses_session_bridge_gateway_safe_mode=False,
+                    )
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(
+        service._durable_bridge,
+        "lookup_request_targets",
+        AsyncMock(return_value=durable_lookup),
+    )
+    captured_session_kwargs: list[dict[str, object]] = []
+
+    async def fake_get_or_create(*_args: object, **kwargs: object):
+        captured_session_kwargs.append(dict(kwargs))
+        raise proxy_service.ProxyResponseError(
+            503,
+            proxy_service.openai_error("continuity_owner_unavailable", "Owner unavailable"),
+        )
+
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", fake_get_or_create)
+    with pytest.raises(proxy_service.ProxyResponseError) as exc_info:
+        async for _ in service._stream_via_http_bridge(
+            payload,
+            {},
+            codex_session_affinity=False,
+            propagate_http_errors=True,
+            openai_cache_affinity=True,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            idle_ttl_seconds=120.0,
+            codex_idle_ttl_seconds=120.0,
+            max_sessions=10,
+            queue_limit=10,
+        ):
+            pass
+    assert exc_info.value.status_code == 503
+    assert len(captured_session_kwargs) == 1
+    assert captured_session_kwargs[0]["preferred_account_id"] == "acc-proof-owner"
+    assert captured_session_kwargs[0]["preferred_account_has_continuity_provenance"] is False
+    assert captured_session_kwargs[0]["fallback_on_preferred_account_unavailable"] is False
+    assert captured_session_kwargs[0]["durable_lookup"] is None
 
 
 @pytest.mark.parametrize("heartbeat_before_tool_pair", [True, False])
@@ -33493,6 +33686,9 @@ async def test_stream_via_http_bridge_projects_plaintext_durable_full_resend_whe
     )
     monkeypatch.setattr(http_bridge_streaming_module, "_ACCOUNT_SELECTION_RECOVERY_HEARTBEAT_SECONDS", 0.001)
     monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=durable_lookup))
+    monkeypatch.setattr(
+        service._durable_bridge, "retire_continuity_owner_if_unavailable", AsyncMock(return_value=False)
+    )
     monkeypatch.setattr(service, "_http_bridge_has_live_local_session", AsyncMock(return_value=False))
     monkeypatch.setattr(service, "_http_bridge_can_forward_to_active_owner", AsyncMock(return_value=False))
     monkeypatch.setattr(service, "_resolve_file_account_for_responses", AsyncMock(return_value=None))

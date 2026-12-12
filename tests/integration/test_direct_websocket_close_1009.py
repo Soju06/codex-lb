@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from app.dependencies import get_proxy_service_for_app
 from app.modules.proxy import api as proxy_api
 from app.modules.proxy import service as proxy_service
+from app.modules.proxy._service.websocket import mixin as websocket_mixin_module
 from tests.integration.test_proxy_websocket_responses import (
     _FakeUpstreamMessage,
     _SequencedUpstreamWebSocket,
@@ -77,6 +78,7 @@ def test_direct_close_1009_is_terminal_without_replay_or_account_penalty(
     monkeypatch.setattr(proxy_service.ProxyService, "_connect_proxy_websocket", connect)
     monkeypatch.setattr(proxy_service.ProxyService, "_handle_stream_error", health)
     monkeypatch.setattr(proxy_service.ProxyService, "_write_request_log", logs)
+    monkeypatch.setattr(websocket_mixin_module, "is_account_routing_unavailable", lambda _account_id: False)
     body = {
         "type": "response.create",
         "model": "gpt-5.4",

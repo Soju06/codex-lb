@@ -1582,10 +1582,8 @@ async def test_proxy_responses_native_codex_shape_preserves_vendor_events(async_
 
 
 @pytest.mark.asyncio
-async def test_proxy_responses_native_codex_openai_shape_aborts_incomplete_transport(
-    async_client,
-    monkeypatch,
-):
+@pytest.mark.parametrize("provenance", ["preframe-eof", "raw-eof", "core-eof", "raised"])
+async def test_proxy_responses_native_codex_transport_terminal(async_client, monkeypatch, provenance):
     email = "backend-native-codex-incomplete@example.com"
     raw_account_id = "acc_backend_native_codex_incomplete"
     auth_json = _make_auth_json(raw_account_id, email)
@@ -1593,14 +1591,25 @@ async def test_proxy_responses_native_codex_openai_shape_aborts_incomplete_trans
     response = await async_client.post("/api/accounts/import", files=files)
     assert response.status_code == 200
 
-    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **_kw):
-        yield (
-            'data: {"type":"response.created","sequence_number":0,'
-            '"response":{"id":"resp_native_codex_incomplete","object":"response","status":"in_progress",'
-            '"output":[]}}\n\n'
-        )
+    created = (
+        'data: {"type":"response.created","sequence_number":0,'
+        '"response":{"id":"resp_native_codex_incomplete","object":"response","status":"in_progress",'
+        '"output":[]}}\n\n'
+    )
 
-    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **_kw):
+        if provenance == "preframe-eof":
+            return
+        yield created
+        if provenance == "raised":
+            raise proxy_client_module.ProxyResponseError(
+                502,
+                {"error": {"code": "stream_incomplete", "message": "Upstream closed stream without completion"}},
+                failure_phase="upstream",
+            )
+
+    if provenance != "core-eof":
+        monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
 
     payload = {
         "model": "gpt-5.1",
@@ -1609,21 +1618,68 @@ async def test_proxy_responses_native_codex_openai_shape_aborts_incomplete_trans
         "stream": True,
         "truncation": "disabled",
     }
-    with pytest.raises(proxy_client_module.ProxyResponseError) as exc_info:
-        async with async_client.stream(
-            "POST",
-            "/backend-api/codex/responses",
-            json=payload,
-            headers={
-                "accept": "text/event-stream",
-                "originator": "codex_exec",
-                "user-agent": "codex_exec/0.150.1 (Ubuntu 24.4.0; x86_64) dumb",
-            },
-        ):
-            pass
+    headers = {
+        "accept": "text/event-stream",
+        "originator": "codex_exec",
+        "user-agent": "codex_exec/0.150.1 (Ubuntu 24.4.0; x86_64) dumb",
+    }
+    if provenance == "core-eof":
+        from aiohttp import web
 
-    assert exc_info.value.status_code == 502
-    assert exc_info.value.payload["error"]["code"] == "stream_incomplete"
+        from app.core.config.settings import get_settings
+
+        hits = 0
+
+        async def upstream(request: web.Request) -> web.StreamResponse:
+            nonlocal hits
+            hits += 1
+            await request.read()
+            stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await stream.prepare(request)
+            await stream.write(created.encode())
+            await stream.write_eof()
+            return stream
+
+        origin = web.Application()
+        origin.router.add_post("/codex/responses", upstream)
+        runner = web.AppRunner(origin)
+        await runner.setup()
+        try:
+            await web.TCPSite(runner, "127.0.0.1", 0).start()
+            dashboard = await proxy_module.get_settings_cache().get()
+            monkeypatch.setattr(dashboard, "upstream_stream_transport", "http")
+            monkeypatch.setattr(proxy_client_module, "discover_native_egress_client", lambda: None)
+            with monkeypatch.context() as origin_env:
+                origin_env.setenv("CODEX_LB_UPSTREAM_BASE_URL", f"http://127.0.0.1:{runner.addresses[0][1]}")
+                get_settings.cache_clear()
+                with pytest.raises(proxy_client_module.ProxyResponseError) as exc_info:
+                    await async_client.post("/backend-api/codex/responses", json=payload, headers=headers)
+            assert hits == 1
+            assert exc_info.value.payload["error"]["code"] == "stream_incomplete"
+        finally:
+            get_settings.cache_clear()
+            await runner.cleanup()
+        return
+
+    if provenance in {"raw-eof", "preframe-eof"}:
+        with pytest.raises(proxy_client_module.ProxyResponseError) as exc_info:
+            await async_client.post("/backend-api/codex/responses", json=payload, headers=headers)
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.payload["error"]["code"] == "stream_incomplete"
+        return
+
+    response = await async_client.post("/backend-api/codex/responses", json=payload, headers=headers)
+    assert response.status_code == 200
+    assert "_codex_lb_synthetic_transport_failure" not in response.text
+    assert "_codex_lb_transport_retry_exhausted" not in response.text
+    assert "[DONE]" not in response.text
+    events = list(_iter_sse_events(response.text.splitlines()))
+    (started,) = [event for event in events if event["type"] == "response.created"]
+    (failed,) = [event for event in events if event["type"] == "response.failed"]
+    assert started["response"]["id"] == "resp_native_codex_incomplete"
+    assert failed["response"]["id"] == started["response"]["id"]
+    assert failed["response"]["error"]["code"] == "stream_incomplete"
+    assert failed["response"]["error"]["message"] == "Upstream closed stream without completion"
 
 
 @pytest.mark.asyncio

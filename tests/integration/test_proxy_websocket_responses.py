@@ -58,6 +58,14 @@ _CODEX_CLIENT_CONFIG = Path(__file__).resolve().parents[2] / "docs/examples/code
 _CODEX_DAYBREAK_PROFILE = Path(__file__).resolve().parents[2] / "docs/examples/codex/daybreak-blue.config.toml"
 
 
+@pytest.fixture(autouse=True)
+def _mock_selected_accounts_are_available(monkeypatch):
+    # These transport tests select invented accounts without persisting them.
+    # Real pause/deletion visibility is exercised with the database and routing
+    # cache in test_websocket_paused_account.py and test_cache_invalidation_bus.py.
+    monkeypatch.setattr(websocket_mixin_module, "is_account_routing_unavailable", lambda _account_id: False)
+
+
 @pytest.mark.asyncio
 async def test_real_websockets_keepalive_expiry_preserves_liveness_classification() -> None:
     async def accept_without_answering_frames(
@@ -855,12 +863,13 @@ async def _create_profile_authorization(name: str) -> str:
 
 
 @pytest.mark.parametrize(
-    ("profile_name", "expected_provider_id", "expected_security_requirement"),
+    ("profile_name", "expected_provider_id", "expected_model", "model_override", "expected_security_requirement"),
     [
-        (None, "codex-lb", False),
-        ("daybreak-blue", "codex-lb-daybreak-blue", True),
+        (None, "codex-lb", "gpt-6-astra", None, False),
+        (None, "codex-lb", "gpt-6-astra", "gpt-5.6-sol", False),
+        ("daybreak-blue", "codex-lb-daybreak-blue", "gpt-5.6-sol", None, True),
     ],
-    ids=["ordinary", "daybreak-blue"],
+    ids=["ordinary", "ordinary-with-sol", "daybreak-blue"],
 )
 @pytest.mark.parametrize(
     "path",
@@ -876,6 +885,8 @@ def test_codex_provider_profiles_route_before_first_account_attempt(
     path,
     profile_name,
     expected_provider_id,
+    expected_model,
+    model_override,
     expected_security_requirement,
 ):
     provider_id, model, provider = _codex_profile_provider(profile_name)
@@ -883,7 +894,7 @@ def test_codex_provider_profiles_route_before_first_account_attempt(
     normalized_provider_headers = {name.lower(): value for name, value in provider_headers.items()}
 
     assert provider_id == expected_provider_id
-    assert model == "gpt-5.6-sol"
+    assert model == expected_model
     assert provider["name"] == "openai"
     assert provider["base_url"].endswith("/backend-api/codex")
     assert provider["wire_api"] == "responses"
@@ -980,7 +991,7 @@ def test_codex_provider_profiles_route_before_first_account_attempt(
     )
 
     response_create = _websocket_response_create("inert profile routing check")
-    response_create["model"] = model
+    response_create["model"] = model_override or model
 
     with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
         assert client.portal is not None

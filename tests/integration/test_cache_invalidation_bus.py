@@ -725,6 +725,62 @@ async def test_local_mark_during_inflight_refresh_survives(db_setup, poller_slot
     assert cache.is_unavailable(account_id) is False
 
 
+@pytest.mark.asyncio
+async def test_account_import_observations_follow_an_older_routing_refresh(db_setup) -> None:
+    account_id = "acct-bus-import-miss"
+    refresh_read = asyncio.Event()
+    release_refresh = asyncio.Event()
+    observations_started = asyncio.Event()
+    block_refresh = False
+    attempts = 0
+    point_reads = 0
+
+    class OrderedSession:
+        def __init__(self):
+            self.session = SessionLocal()
+
+        async def execute(self, statement):
+            result = await self.session.execute(statement)
+            if block_refresh:
+                refresh_read.set()
+                await release_refresh.wait()
+            return result
+
+        async def scalar(self, statement):
+            nonlocal point_reads
+            point_reads += 1
+            return await self.session.scalar(statement)
+
+        def __getattr__(self, name):
+            return getattr(self.session, name)
+
+    cache = RoutingAvailabilityCache(lambda: cast(AsyncSession, OrderedSession()))
+    await cache.refresh_from_db()
+    block_refresh = True
+
+    async def observe():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            observations_started.set()
+        await cache.observe_missing_status(account_id)
+
+    async with asyncio.TaskGroup() as group:
+        group.create_task(cache.refresh_from_db())
+        await refresh_read.wait()
+        try:
+            await _insert_account(account_id)
+            group.create_task(observe())
+            group.create_task(observe())
+            await observations_started.wait()
+            assert point_reads == 0
+        finally:
+            release_refresh.set()
+
+    assert point_reads == 1
+    assert not cache.is_unavailable(account_id)
+
+
 class _BrokenSession:
     def in_transaction(self) -> bool:
         return False

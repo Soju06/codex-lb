@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Collection
 from typing import Any
 
-from app.core.balancer import PERMANENT_FAILURE_CODES
+from app.core.balancer import PERMANENT_FAILURE_CODES, reauth_reason_blocks_routing
 from app.db.models import Account, AccountStatus
 from app.modules.proxy.account_cache import (
     is_account_locally_routing_unavailable,
@@ -20,7 +20,19 @@ def apply_local_routing_quarantine(excluded_ids: set[str], accounts: Collection[
 async def quarantine_permanent_failure(load_balancer: Any, account: Account, error_code: str) -> bool:
     """Publish a guarded routing quarantine before keyed-stream settlement."""
     reason = PERMANENT_FAILURE_CODES.get(error_code)
-    if reason is None or account.status not in (AccountStatus.ACTIVE, AccountStatus.REAUTH_REQUIRED):
+    if reason is None:
+        return False
+    allowed_statuses = (
+        (
+            AccountStatus.ACTIVE,
+            AccountStatus.REAUTH_REQUIRED,
+            AccountStatus.RATE_LIMITED,
+            AccountStatus.QUOTA_EXCEEDED,
+        )
+        if reauth_reason_blocks_routing(reason)
+        else (AccountStatus.ACTIVE, AccountStatus.REAUTH_REQUIRED)
+    )
+    if account.status not in allowed_statuses:
         return False
     lock = await load_balancer._get_account_lock(account.id)
     async with lock:
@@ -39,7 +51,11 @@ async def quarantine_permanent_failure(load_balancer: Any, account: Account, err
             )
         if quarantined:
             account.deactivation_reason = reason
-            mark_account_routing_unavailable_pending_persist(account.id)
+            mark_account_routing_unavailable_pending_persist(
+                account.id,
+                refresh_token_encrypted=getattr(account, "refresh_token_encrypted", None),
+                access_token_encrypted=getattr(account, "access_token_encrypted", None),
+            )
             load_balancer._selection_inputs_cache.invalidate()
             await propagate_account_routing_change()
         return quarantined

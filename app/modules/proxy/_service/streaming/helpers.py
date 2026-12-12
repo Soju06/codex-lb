@@ -7,7 +7,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from typing import Any, AsyncIterator, Literal, Mapping, cast
 
-from app.core.balancer import PERMANENT_FAILURE_CODES
+from app.core.balancer import PERMANENT_FAILURE_CODES, reauth_reason_blocks_routing
 from app.core.balancer.types import ClassifiedFailure, UpstreamError
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
 from app.core.clients.files import finalize_file as core_finalize_file  # noqa: F401
@@ -1153,6 +1153,56 @@ def _request_usage_refresh(proxy: Any, account_id: str) -> None:
     schedule(refresh, action="request_usage_refresh", request_id=get_request_id() or "unknown")
 
 
+def _credential_rotated(encryptor: Any, previous: bytes | None, current: bytes | None) -> bool:
+    if not previous or not current:
+        return False
+    if encryptor is not None:
+        try:
+            return encryptor.decrypt(previous) != encryptor.decrypt(current)
+        except Exception:
+            pass
+    return previous != current
+
+
+async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account) -> None:
+    from app.modules.proxy.account_cache import (
+        clear_account_routing_unavailable,
+        mark_account_routing_unavailable,
+    )
+
+    repo_factory = getattr(proxy._load_balancer, "_repo_factory", None)
+    if repo_factory is None:
+        return
+    async with repo_factory() as repos:
+        accounts_repo = repos.accounts
+        get_fresh = getattr(accounts_repo, "get_by_id_fresh", None) or accounts_repo.get_by_id
+        latest = await get_fresh(account.id)
+    if latest is None or getattr(latest, "delete_requested_at", None) is not None:
+        return
+    if latest.status in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED) or reauth_reason_blocks_routing(
+        getattr(latest, "deactivation_reason", None)
+    ):
+        mark_account_routing_unavailable(account.id)
+        return
+    if (
+        latest.status not in (AccountStatus.ACTIVE, AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED)
+        or getattr(latest, "deactivation_reason", None) is not None
+    ):
+        return
+    encryptor = getattr(proxy, "_encryptor", None) or getattr(proxy._load_balancer, "_encryptor", None)
+    repaired_credentials = _credential_rotated(
+        encryptor,
+        getattr(account, "refresh_token_encrypted", None),
+        getattr(latest, "refresh_token_encrypted", None),
+    ) or _credential_rotated(
+        encryptor,
+        getattr(account, "access_token_encrypted", None),
+        getattr(latest, "access_token_encrypted", None),
+    )
+    if repaired_credentials:
+        clear_account_routing_unavailable(account.id)
+
+
 async def _handle_stream_error(
     proxy: Any,
     account: Account,
@@ -1233,11 +1283,7 @@ async def _handle_stream_error(
     elif code in PERMANENT_FAILURE_CODES:
         downgraded = await proxy._load_balancer.mark_permanent_failure(account, code)
         if code == "token_revoked" and not downgraded:
-            # A concurrent re-auth won the guarded write. Do not leave the
-            # pre-settlement local quarantine wedged on the repaired account.
-            from app.modules.proxy.account_cache import clear_account_routing_unavailable
-
-            clear_account_routing_unavailable(account.id)
+            await _clear_revoked_routing_block_if_repaired(proxy, account)
     else:
         await proxy._load_balancer.record_error(account)
         _facade().logger.info(

@@ -2006,7 +2006,7 @@ class LoadBalancer:
     ) -> set[str]:
         stale_account_ids: set[str] = set()
         for state in states:
-            if state.ignore_standard_quota:
+            if state.ignore_standard_quota or state.blocks_routing:
                 continue
             account = account_map.get(state.account_id)
             if account is not None:

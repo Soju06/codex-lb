@@ -649,7 +649,8 @@ def select_account(
         in_error_backoff_ids = {state.account_id for state in in_error_backoff}
         hard_blocked_exists = any(
             (
-                state.status
+                state.blocks_routing
+                or state.status
                 in (
                     AccountStatus.PAUSED,
                     AccountStatus.DEACTIVATED,

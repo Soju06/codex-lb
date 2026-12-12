@@ -25,7 +25,7 @@ from app.core.balancer import (
     plausible_rate_limit_reset_at,
     select_account,
 )
-from app.core.balancer.logic import DRAIN_PRIMARY_THRESHOLD_PCT, PROBE_QUIET_SECONDS
+from app.core.balancer.logic import DRAIN_PRIMARY_THRESHOLD_PCT, ERROR_BACKOFF_THRESHOLD, PROBE_QUIET_SECONDS
 from app.core.usage.quota import apply_usage_quota
 from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
 from app.db.models import Account, AccountStatus, UsageHistory
@@ -1824,6 +1824,28 @@ def test_select_account_skips_reauth_account_with_revoked_access_token():
 
     assert result.account is not None
     assert result.account.account_id == "healthy"
+
+
+def test_select_account_admits_backoff_fallback_when_other_account_is_reason_blocked():
+    now = 1_700_000_000.0
+    revoked_active = AccountState(
+        "revoked-active",
+        AccountStatus.ACTIVE,
+        deactivation_reason="Authentication token revoked - re-login required",
+    )
+    backed_off = AccountState(
+        "backed-off",
+        AccountStatus.ACTIVE,
+        error_count=ERROR_BACKOFF_THRESHOLD,
+        last_error_at=now - 5.0,
+    )
+
+    assert select_account([revoked_active], now=now).account is None
+
+    result = select_account([revoked_active, backed_off], now=now)
+
+    assert result.account is not None
+    assert result.account.account_id == "backed-off"
 
 
 def test_select_account_keeps_reauth_account_with_only_revoked_refresh_token():

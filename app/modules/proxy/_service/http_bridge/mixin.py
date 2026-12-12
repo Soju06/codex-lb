@@ -102,12 +102,12 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_reconnect_turn_state,
     _http_bridge_request_budget_seconds,
     _http_bridge_request_needs_unanchored_handoff,
+    _http_bridge_retiring_on_detach,
     _http_bridge_session_account_active,
     _http_bridge_session_allows_api_key,
     _http_bridge_session_generation_count,
     _http_bridge_session_has_admission_waiter,
     _http_bridge_session_matches_preferred_account,
-    _http_bridge_session_retiring_with_visible_requests,
     _http_bridge_session_reusable_for_lookup,
     _http_bridge_session_reusable_for_request,
     _http_bridge_should_wait_for_registration,
@@ -775,7 +775,7 @@ class _HTTPBridgeMixin(
                     or (not existing.closed and existing.account.status in ROUTABLE_STATUSES)
                 ):
                     old_account_id = existing.account.id
-                    retiring_with_visible_requests = _http_bridge_session_retiring_with_visible_requests(existing)
+                    retiring_with_visible_requests = _http_bridge_retiring_on_detach(existing)
                     detached = self._detach_http_bridge_session_locked(
                         key,
                         expected_session=existing,
@@ -1469,7 +1469,7 @@ class _HTTPBridgeMixin(
                     not session.closed and session.account.status in ROUTABLE_STATUSES
                 ):
                     old_account_id = session.account.id
-                    retiring_with_visible_requests = _http_bridge_session_retiring_with_visible_requests(session)
+                    retiring_with_visible_requests = _http_bridge_retiring_on_detach(session)
                     async with self._http_bridge_lock:
                         detached = self._detach_http_bridge_session_locked(
                             key,

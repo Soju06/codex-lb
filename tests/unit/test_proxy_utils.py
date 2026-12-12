@@ -569,19 +569,93 @@ async def test_rate_limit_still_marks_rate_limit(code: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_revoked_token_downgrade_miss_clears_pending_routing_mark(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_revoked_token_downgrade_miss_clears_pending_routing_mark_only_on_verified_repair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @asynccontextmanager
+    async def _repo_factory(latest_account: Account | None):
+        yield SimpleNamespace(accounts=SimpleNamespace(get_by_id_fresh=AsyncMock(return_value=latest_account)))
+
+    failed_account = cast(
+        Account,
+        SimpleNamespace(
+            id="acc-reauth-race",
+            refresh_token_encrypted=b"old-rt",
+            access_token_encrypted=b"old-at",
+        ),
+    )
+
+    for latest in (
+        SimpleNamespace(
+            id="acc-reauth-race",
+            status=AccountStatus.REAUTH_REQUIRED,
+            deactivation_reason="Authentication token revoked - re-login required",
+            refresh_token_encrypted=b"old-rt",
+            access_token_encrypted=b"old-at",
+            delete_requested_at=None,
+        ),
+        SimpleNamespace(
+            id="acc-reauth-race",
+            status=AccountStatus.PAUSED,
+            deactivation_reason=None,
+            refresh_token_encrypted=b"old-rt",
+            access_token_encrypted=b"old-at",
+            delete_requested_at=None,
+        ),
+        SimpleNamespace(
+            id="acc-reauth-race",
+            status=AccountStatus.ACTIVE,
+            deactivation_reason=None,
+            refresh_token_encrypted=b"old-rt",
+            access_token_encrypted=b"old-at",
+            delete_requested_at=None,
+        ),
+    ):
+        load_balancer = SimpleNamespace(
+            record_error=AsyncMock(),
+            mark_rate_limit=AsyncMock(),
+            mark_quota_exceeded=AsyncMock(),
+            mark_permanent_failure=AsyncMock(return_value=False),
+            _repo_factory=lambda row=latest: _repo_factory(cast(Account, row)),
+        )
+        clear_routing_mark = MagicMock()
+        mark_routing_unavailable = MagicMock()
+        monkeypatch.setattr(account_cache_module, "clear_account_routing_unavailable", clear_routing_mark)
+        monkeypatch.setattr(account_cache_module, "mark_account_routing_unavailable", mark_routing_unavailable)
+
+        await streaming_helpers_module._handle_stream_error(
+            SimpleNamespace(_load_balancer=load_balancer),
+            failed_account,
+            {"message": "Authentication token revoked"},
+            "token_revoked",
+            401,
+        )
+        clear_routing_mark.assert_not_called()
+
+    repaired_latest = cast(
+        Account,
+        SimpleNamespace(
+            id="acc-reauth-race",
+            status=AccountStatus.ACTIVE,
+            deactivation_reason=None,
+            refresh_token_encrypted=b"new-rt",
+            access_token_encrypted=b"new-at",
+            delete_requested_at=None,
+        ),
+    )
     load_balancer = SimpleNamespace(
         record_error=AsyncMock(),
         mark_rate_limit=AsyncMock(),
         mark_quota_exceeded=AsyncMock(),
         mark_permanent_failure=AsyncMock(return_value=False),
+        _repo_factory=lambda: _repo_factory(repaired_latest),
     )
     clear_routing_mark = MagicMock()
     monkeypatch.setattr(account_cache_module, "clear_account_routing_unavailable", clear_routing_mark)
 
     await streaming_helpers_module._handle_stream_error(
         SimpleNamespace(_load_balancer=load_balancer),
-        cast(Account, SimpleNamespace(id="acc-reauth-race")),
+        failed_account,
         {"message": "Authentication token revoked"},
         "token_revoked",
         401,

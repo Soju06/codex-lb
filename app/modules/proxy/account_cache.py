@@ -118,8 +118,13 @@ class RoutingAvailabilityCache:
     def __init__(self, session_factory: Callable[[], AsyncSession] | None = None) -> None:
         self._session_factory = session_factory
         self._snapshot: dict[str, tuple[AccountStatus, str | None]] | None = None
+        self._snapshot_credentials: dict[str, tuple[bytes | None, bytes | None]] = {}
         self._local_marks: set[str] = set()
-        self._pending_persist_marks: set[str] = set()
+        self._local_mark_generations: dict[str, int] = {}
+        self._pending_persist_marks: dict[str, tuple[bytes | None, bytes | None] | None] = {}
+
+    def _bump_mark_generation(self, account_id: str) -> None:
+        self._local_mark_generations[account_id] = self._local_mark_generations.get(account_id, 0) + 1
 
     @property
     def seeded(self) -> bool:
@@ -127,17 +132,36 @@ class RoutingAvailabilityCache:
 
     def mark_unavailable(self, account_id: str) -> None:
         self._local_marks.add(account_id)
+        self._bump_mark_generation(account_id)
+        # Durable persistence has landed; retire any pending quarantine marker so
+        # a subsequent remote repair cannot stay masked by it.
+        self._pending_persist_marks.pop(account_id, None)
         _request_account_routing_bump()
 
-    def mark_unavailable_pending_persist(self, account_id: str) -> None:
-        """Keep a local routing block until its durable status is observed."""
+    def mark_unavailable_pending_persist(
+        self,
+        account_id: str,
+        *,
+        refresh_token_encrypted: bytes | None = None,
+        access_token_encrypted: bytes | None = None,
+    ) -> None:
+        """Keep a local routing block until its durable status or repair is observed."""
         self._local_marks.add(account_id)
-        self._pending_persist_marks.add(account_id)
+        self._bump_mark_generation(account_id)
+        if refresh_token_encrypted is not None or access_token_encrypted is not None:
+            expected_credentials: tuple[bytes | None, bytes | None] | None = (
+                refresh_token_encrypted,
+                access_token_encrypted,
+            )
+        else:
+            expected_credentials = self._snapshot_credentials.get(account_id)
+        self._pending_persist_marks[account_id] = expected_credentials
         _request_account_routing_bump()
 
     def clear_unavailable(self, account_id: str) -> None:
         self._local_marks.discard(account_id)
-        self._pending_persist_marks.discard(account_id)
+        self._bump_mark_generation(account_id)
+        self._pending_persist_marks.pop(account_id, None)
         if self._snapshot is not None:
             self._snapshot[account_id] = (AccountStatus.ACTIVE, None)
         _request_account_routing_bump()
@@ -177,29 +201,49 @@ class RoutingAvailabilityCache:
         a transient failure cannot make a replica permanently miss a pause,
         deletion, or deactivation.
         """
-        marks_before_refresh = frozenset(self._local_marks)
+        mark_generations_before_refresh = dict(self._local_mark_generations)
         factory = self._session_factory or SessionLocal
         session = factory()
         try:
-            result = await session.execute(select(Account.id, Account.status, Account.deactivation_reason))
-            snapshot: dict[str, tuple[AccountStatus, str | None]] = {
-                account_id: (status, reason) for account_id, status, reason in result.all()
-            }
+            result = await session.execute(
+                select(
+                    Account.id,
+                    Account.status,
+                    Account.deactivation_reason,
+                    Account.refresh_token_encrypted,
+                    Account.access_token_encrypted,
+                )
+            )
+            snapshot: dict[str, tuple[AccountStatus, str | None]] = {}
+            snapshot_credentials: dict[str, tuple[bytes | None, bytes | None]] = {}
+            for account_id, status, reason, refresh_token_encrypted, access_token_encrypted in result.all():
+                snapshot[account_id] = (status, reason)
+                snapshot_credentials[account_id] = (refresh_token_encrypted, access_token_encrypted)
         finally:
             await close_session(session)
         self._snapshot = snapshot
-        self._pending_persist_marks = {
-            account_id
-            for account_id in self._pending_persist_marks
-            if (status := snapshot.get(account_id)) is not None
-            and status[0] not in _ROUTING_UNAVAILABLE_STATUSES
-            and not reauth_reason_blocks_routing(status[1])
-        }
+        self._snapshot_credentials = snapshot_credentials
+        next_pending_persist_marks: dict[str, tuple[bytes | None, bytes | None] | None] = {}
+        for account_id, expected_credentials in self._pending_persist_marks.items():
+            if self._local_mark_generations.get(account_id) != mark_generations_before_refresh.get(account_id):
+                next_pending_persist_marks[account_id] = expected_credentials
+                continue
+            status_entry = snapshot.get(account_id)
+            if status_entry is None:
+                continue
+            if status_entry[0] in _ROUTING_UNAVAILABLE_STATUSES or reauth_reason_blocks_routing(status_entry[1]):
+                continue
+            observed_credentials = snapshot_credentials.get(account_id)
+            if expected_credentials is None:
+                next_pending_persist_marks[account_id] = observed_credentials
+            elif observed_credentials == expected_credentials:
+                next_pending_persist_marks[account_id] = expected_credentials
+        self._pending_persist_marks = next_pending_persist_marks
         self._local_marks = {
             account_id
             for account_id in self._local_marks
             if account_id in self._pending_persist_marks
-            or account_id not in marks_before_refresh
+            or self._local_mark_generations.get(account_id) != mark_generations_before_refresh.get(account_id)
             or (status := snapshot.get(account_id)) is None
             or status[0] in _ROUTING_UNAVAILABLE_STATUSES
             or reauth_reason_blocks_routing(status[1])
@@ -209,7 +253,9 @@ class RoutingAvailabilityCache:
     def reset(self) -> None:
         """Drop all state (snapshot back to unseeded). Test isolation helper."""
         self._snapshot = None
+        self._snapshot_credentials.clear()
         self._local_marks.clear()
+        self._local_mark_generations.clear()
         self._pending_persist_marks.clear()
 
 
@@ -248,8 +294,17 @@ def mark_account_routing_unavailable(account_id: str) -> None:
     _routing_availability_cache.mark_unavailable(account_id)
 
 
-def mark_account_routing_unavailable_pending_persist(account_id: str) -> None:
-    _routing_availability_cache.mark_unavailable_pending_persist(account_id)
+def mark_account_routing_unavailable_pending_persist(
+    account_id: str,
+    *,
+    refresh_token_encrypted: bytes | None = None,
+    access_token_encrypted: bytes | None = None,
+) -> None:
+    _routing_availability_cache.mark_unavailable_pending_persist(
+        account_id,
+        refresh_token_encrypted=refresh_token_encrypted,
+        access_token_encrypted=access_token_encrypted,
+    )
 
 
 def clear_account_routing_unavailable(account_id: str) -> None:

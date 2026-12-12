@@ -284,6 +284,60 @@ async def test_active_snapshot_does_not_clear_revoked_token_routing_mark(db_setu
 
 
 @pytest.mark.asyncio
+async def test_remote_reauth_clears_pending_persist_mark_before_blocking_row_observed(db_setup) -> None:
+    account_id = "acct-bus-remote-reauth-pending"
+    await _insert_account(account_id)
+    routing_cache = RoutingAvailabilityCache(SessionLocal)
+    await routing_cache.refresh_from_db()
+
+    # Pre-quarantine snapshot with unchanged credentials keeps the quarantine active.
+    routing_cache.mark_unavailable_pending_persist(
+        account_id,
+        refresh_token_encrypted=b"refresh",
+        access_token_encrypted=b"access",
+    )
+    await routing_cache.refresh_from_db()
+    assert routing_cache.is_unavailable(account_id) is True
+
+    # Remote reauthentication rotates credentials while status remains ACTIVE;
+    # this replica must clear the completed quarantine without ever seeing REAUTH_REQUIRED.
+    async with SessionLocal() as session:
+        await session.execute(
+            update(Account)
+            .where(Account.id == account_id)
+            .values(
+                status=AccountStatus.ACTIVE,
+                deactivation_reason=None,
+                refresh_token_encrypted=b"reauth-refresh",
+                access_token_encrypted=b"reauth-access",
+            )
+        )
+        await session.commit()
+
+    await routing_cache.refresh_from_db()
+    assert routing_cache.is_unavailable(account_id) is False
+
+
+@pytest.mark.asyncio
+async def test_mark_unavailable_retires_pending_persist_mark_for_remote_repair(db_setup) -> None:
+    account_id = "acct-bus-retire-pending-on-persist"
+    await _insert_account(account_id)
+    routing_cache = RoutingAvailabilityCache(SessionLocal)
+    await routing_cache.refresh_from_db()
+
+    routing_cache.mark_unavailable_pending_persist(
+        account_id,
+        refresh_token_encrypted=b"refresh",
+        access_token_encrypted=b"access",
+    )
+    routing_cache.mark_unavailable(account_id)
+    assert routing_cache.is_unavailable(account_id) is True
+
+    await routing_cache.refresh_from_db()
+    assert routing_cache.is_unavailable(account_id) is False
+
+
+@pytest.mark.asyncio
 async def test_reauth_reason_controls_peer_routing_availability(db_setup, poller_slot) -> None:
     account_id = "acct-bus-reauth-reason"
     await _insert_account(account_id)

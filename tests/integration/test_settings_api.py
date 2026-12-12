@@ -10,6 +10,7 @@ from sqlalchemy import text
 
 import app.modules.settings.api as settings_api_module
 from app.core.auth import generate_unique_account_id
+from app.core.config.settings import Settings
 from app.core.config.settings_cache import get_settings_cache
 from app.db.models import Account, AccountStatus, DashboardSettings, ProxyEndpoint
 from app.db.session import SessionLocal
@@ -94,13 +95,12 @@ async def test_settings_api_get_and_update(async_client):
     assert payload["limitWarmupModel"] == "auto"
     assert payload["limitWarmupPrompt"] == "Say OK."
     assert payload["limitWarmupCooldownSeconds"] == 3600
-    assert payload["limitWarmupExhaustedThresholdPercent"] == 99.0
+    assert payload["limitWarmupExhaustedThresholdPercent"] == 0.0
     assert payload["limitWarmupIdleThresholdPercent"] == 1.0
     assert payload["limitWarmupMinAvailablePercent"] == 100.0
     assert payload["weeklyPaceWorkingDays"] == "0,1,2,3,4,5,6"
     assert payload["weeklyPaceSmoothingMinutes"] == 30
     assert payload["limitWarmupStaggeredIdleEnabled"] is False
-
     response = await async_client.put(
         "/api/settings",
         json={
@@ -242,6 +242,53 @@ async def test_settings_api_get_and_update(async_client):
     assert payload["limitWarmupMinAvailablePercent"] == 99.0
     assert payload["weeklyPaceWorkingDays"] == "0,1,2,3,4"
     assert payload["weeklyPaceSmoothingMinutes"] == 120
+
+
+@pytest.mark.asyncio
+async def test_settings_api_accepts_zero_limit_warmup_threshold(async_client):
+    configured_response = await async_client.put(
+        "/api/settings",
+        json={"limitWarmupExhaustedThresholdPercent": 50},
+    )
+
+    assert configured_response.status_code == 200
+    assert configured_response.json()["limitWarmupExhaustedThresholdPercent"] == 50.0
+
+    async with SessionLocal() as session:
+        configured_legacy_value, configured_active_value = (
+            await session.execute(
+                text(
+                    "SELECT limit_warmup_exhausted_threshold_percent, "
+                    "limit_warmup_reset_threshold_percent "
+                    "FROM dashboard_settings WHERE id = 1"
+                )
+            )
+        ).one()
+
+    assert configured_legacy_value == 99.0
+    assert configured_active_value == 50.0
+
+    response = await async_client.put(
+        "/api/settings",
+        json={"limitWarmupExhaustedThresholdPercent": 0},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["limitWarmupExhaustedThresholdPercent"] == 0.0
+
+    async with SessionLocal() as session:
+        legacy_value, active_value = (
+            await session.execute(
+                text(
+                    "SELECT limit_warmup_exhausted_threshold_percent, "
+                    "limit_warmup_reset_threshold_percent "
+                    "FROM dashboard_settings WHERE id = 1"
+                )
+            )
+        ).one()
+
+    assert legacy_value == 99.0
+    assert active_value == 0.0
 
 
 @pytest.mark.asyncio
@@ -794,6 +841,20 @@ async def test_settings_api_accepts_fill_first_routing_strategy(async_client):
     response = await async_client.get("/api/settings")
     assert response.status_code == 200
     assert response.json()["routingStrategy"] == "fill_first"
+
+
+@pytest.mark.asyncio
+async def test_settings_api_persists_subagent_account_preference(async_client):
+    response = await async_client.put(
+        "/api/settings",
+        json={"subagentAccountPreference": "parent_bound_only"},
+    )
+    assert response.status_code == 200
+    assert response.json()["subagentAccountPreference"] == "parent_bound_only"
+
+    response = await async_client.get("/api/settings")
+    assert response.status_code == 200
+    assert response.json()["subagentAccountPreference"] == "parent_bound_only"
 
 
 @pytest.mark.asyncio
@@ -2148,11 +2209,13 @@ async def test_dashboard_overload_isolation_window_controls_the_balancer_without
 async def test_settings_api_rejects_dashboard_lease_ttl_below_request_budgets(async_client):
     """The dashboard lease TTL is held to the ``account-lease-ttl-covers-*`` invariants.
 
-    With the default 600 s proxy and 180 s compact request budgets a 120 s TTL
+    With the 600 s proxy budget and an explicit 900 s compact budget, a 120 s TTL
     would let stale reclaim take a response-create lease away from a healthy
     request, so the write is rejected by the same PUT-time check the C2-1
     timeouts use and nothing is stored.
     """
+    configured = await async_client.put("/api/settings", json={"compactRequestBudgetSeconds": 900})
+    assert configured.status_code == 200
     response = await async_client.put("/api/settings", json={"proxyAccountLeaseTtlSeconds": 120})
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "timeout_invariant_violation"
@@ -2162,9 +2225,95 @@ async def test_settings_api_rejects_dashboard_lease_ttl_below_request_budgets(as
     current = await async_client.get("/api/settings")
     assert current.json()["provenance"]["proxy_account_lease_ttl_seconds"]["source"] == "default"
 
-    accepted = await async_client.put("/api/settings", json={"proxyAccountLeaseTtlSeconds": 600})
+    accepted = await async_client.put("/api/settings", json={"proxyAccountLeaseTtlSeconds": 900})
     assert accepted.status_code == 200
-    assert accepted.json()["proxyAccountLeaseTtlSeconds"] == 600.0
+    assert accepted.json()["proxyAccountLeaseTtlSeconds"] == 900.0
+
+
+@pytest.mark.asyncio
+async def test_settings_api_inherits_compact_budget_with_a_shorter_lease(async_client):
+    response = await async_client.put("/api/settings", json={"proxyAccountLeaseTtlSeconds": 600})
+    assert response.status_code == 200
+    persisted = (await async_client.get("/api/settings")).json()
+    assert persisted["proxyAccountLeaseTtlSeconds"] == 600
+    assert persisted["compactRequestBudgetSeconds"] == 600
+    assert persisted["provenance"]["compact_request_budget_seconds"]["source"] == "default"
+    assert persisted["compactRequestBudgetInheritedSeconds"] == 600
+    assert persisted["provenance"]["compact_request_budget_seconds"]["default"] == 900
+
+    override = await async_client.put("/api/settings", json={"compactRequestBudgetSeconds": 500})
+    assert override.status_code == 200
+    assert override.json()["compactRequestBudgetInheritedSeconds"] == 600
+    assert override.json()["provenance"]["compact_request_budget_seconds"]["source"] == "dashboard"
+    cleared = await async_client.put("/api/settings", json={"compactRequestBudgetSeconds": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["compactRequestBudgetSeconds"] == 600
+
+
+@pytest.mark.asyncio
+async def test_compact_inherited_budget_respects_explicit_environment(async_client, monkeypatch):
+    from app.modules.settings import service as settings_service
+
+    startup = settings_service.get_settings().model_copy(update={"compact_request_budget_seconds": 700.0})
+    monkeypatch.setattr(settings_service, "get_settings", lambda: startup)
+    monkeypatch.setattr(settings_api_module, "get_app_settings", lambda: startup)
+    response = await async_client.put("/api/settings", json={"compactRequestBudgetSeconds": 800})
+    assert response.status_code == 200
+    assert response.json()["compactRequestBudgetInheritedSeconds"] == 700
+    assert response.json()["provenance"]["compact_request_budget_seconds"]["envValue"] == 700
+    cleared = await async_client.put("/api/settings", json={"compactRequestBudgetSeconds": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["compactRequestBudgetSeconds"] == 700
+
+
+@pytest.mark.asyncio
+async def test_compact_inherited_budget_uses_dashboard_lease_above_startup(async_client, monkeypatch):
+    from app.modules.settings import service as settings_service
+
+    monkeypatch.delenv("CODEX_LB_COMPACT_REQUEST_BUDGET_SECONDS", raising=False)
+    startup = Settings(_env_file=None, proxy_account_lease_ttl_seconds=600.0)
+    monkeypatch.setattr(settings_service, "get_settings", lambda: startup)
+    monkeypatch.setattr(settings_api_module, "get_app_settings", lambda: startup)
+    initial = await async_client.get("/api/settings")
+    assert initial.status_code == 200
+    assert initial.json()["compactRequestBudgetSeconds"] == 600
+    assert initial.json()["compactRequestBudgetInheritedSeconds"] == 600
+    initial_provenance = initial.json()["provenance"]["compact_request_budget_seconds"]
+    assert initial_provenance == {
+        "source": "default",
+        "envValue": 900,
+        "default": 900,
+    }
+
+    override = await async_client.put("/api/settings", json={"compactRequestBudgetSeconds": 500})
+    assert override.status_code == 200
+    assert override.json()["compactRequestBudgetSeconds"] == 500
+    assert override.json()["compactRequestBudgetInheritedSeconds"] == 600
+    assert override.json()["provenance"]["compact_request_budget_seconds"] == {
+        "source": "dashboard",
+        "envValue": 900,
+        "default": 900,
+    }
+    cleared = await async_client.put("/api/settings", json={"compactRequestBudgetSeconds": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["compactRequestBudgetSeconds"] == 600
+    assert cleared.json()["compactRequestBudgetInheritedSeconds"] == 600
+    assert cleared.json()["provenance"]["compact_request_budget_seconds"] == initial_provenance
+
+    configured = await async_client.put(
+        "/api/settings",
+        json={
+            "proxyAccountLeaseTtlSeconds": 900,
+            "proxyRequestBudgetSeconds": 900,
+            "transcriptionRequestBudgetSeconds": 900,
+        },
+    )
+    assert configured.status_code == 200
+    assert configured.json()["compactRequestBudgetInheritedSeconds"] == 900
+    accepted = await async_client.put("/api/settings", json={"upstreamConnectTimeoutSeconds": 700})
+    assert accepted.status_code == 200
+    rejected = await async_client.put("/api/settings", json={"upstreamConnectTimeoutSeconds": 901})
+    assert rejected.status_code == 400
 
 
 @pytest.mark.asyncio
@@ -2223,7 +2372,7 @@ async def test_settings_api_lease_ttl_and_request_budgets_are_checked_on_effecti
     assert response.status_code == 400
     assert "account-lease-ttl-covers-compact-budget" in response.json()["error"]["message"]
 
-    # Clearing the compact budget first (back to env 180) lets the TTL inherit again.
+    # Clearing the compact budget first (back to the 900 s default) lets the TTL inherit again.
     response = await async_client.put("/api/settings", json={"compactRequestBudgetSeconds": None})
     assert response.status_code == 200
     response = await async_client.put("/api/settings", json={"proxyAccountLeaseTtlSeconds": None})

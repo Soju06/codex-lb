@@ -5,6 +5,8 @@ repo_url: https://github.com/Soju06/codex-lb
 repo_name: Soju06/codex-lb
 edit_uri: edit/main/docs/
 docs_dir: docs
+exclude_docs: |
+  /reviews/
 
 theme:
   name: material
@@ -59,6 +61,7 @@ nav:
   - Client Setup: client-setup.md
   - Live Voice: live-voice.md
   - Conversations: conversations.md
+  - Session Metadata Repair: session-metadata.md
   - Usage Reporting: usage-reporting.md
   - Configuration: configuration.md
   - Anonymous Telemetry: telemetry.md

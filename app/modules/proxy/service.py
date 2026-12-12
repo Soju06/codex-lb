@@ -147,6 +147,7 @@ from app.modules.api_keys.service import (
 from app.modules.api_keys.service import (
     ApiKeysService as ApiKeysService,
 )
+from app.modules.proxy._load_balancer.tunables import routing_strategy as _routing_strategy
 from app.modules.proxy._service.api_key_usage import (
     _API_KEY_RESERVATION_HEARTBEAT_SECONDS as _API_KEY_RESERVATION_HEARTBEAT_SECONDS,
 )
@@ -390,12 +391,8 @@ from app.modules.proxy._service.rate_limit import (
     _RateLimitMixin,
 )
 from app.modules.proxy._service.realtime_live import LiveWebSocketConnector, _RealtimeLiveMixin
-from app.modules.proxy._service.refresh import (
-    ensure_fresh_with_auth_error,
-)
-from app.modules.proxy._service.refresh import (
-    ensure_fresh_with_budget as _recover_fresh_account,
-)
+from app.modules.proxy._service.refresh import ensure_fresh_with_auth_error
+from app.modules.proxy._service.refresh import ensure_fresh_with_budget as _recover_fresh_account
 from app.modules.proxy._service.request_log import (
     _normalize_session_id as _normalize_session_id,
 )
@@ -444,6 +441,7 @@ from app.modules.proxy._service.response_create import (
 from app.modules.proxy._service.response_create import (
     _input_image_request_requires_http_upstream,  # noqa: F401
     _responses_request_contains_input_image,  # noqa: F401
+    _responses_request_requires_image_bridge_bypass,  # noqa: F401
     _responses_request_uses_image_generation,  # noqa: F401
 )
 from app.modules.proxy._service.response_create import (
@@ -563,7 +561,7 @@ from app.modules.proxy._service.support import (
     _WEBSOCKET_FULL_REPLAY_WAIT_MIN_ITEMS,  # noqa: F401
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _ApiKeyReservationTouchState,  # noqa: F401
-    _call_with_supported_optional_kwargs,
+    _call_with_supported_optional_kwargs,  # noqa: F401
     _clear_websocket_request_error_overrides,  # noqa: F401
     _DownstreamWebSocketActivity,  # noqa: F401
     _event_type_from_payload,  # noqa: F401
@@ -770,6 +768,7 @@ from app.modules.proxy.ring_membership import (
     RingMembershipService,
 )
 from app.modules.proxy.selection_errors import selection_failure_response
+from app.modules.proxy.subagent_preference import select_account_with_subagent_preference
 from app.modules.proxy.work_admission import (
     ADMISSION_WAIT_TIMEOUT_SECONDS,
     COMPACT_RESPONSE_CREATE_LIMIT,
@@ -942,7 +941,7 @@ class ProxyService(
         self._repo_factory = repo_factory
         self._clock, self._scheduler = clock, scheduler
         self._encryptor = TokenEncryptor()
-        self._load_balancer = LoadBalancer(repo_factory, encryptor=self._encryptor, clock=clock)
+        self._load_balancer = LoadBalancer(repo_factory, encryptor=self._encryptor, clock=clock, scheduler=scheduler)
         self._capability_router = CapabilityRouter(repo_factory)
         self._live_websocket_connector = live_websocket_connector
         self._ring_membership = RingMembershipService(SessionLocal)
@@ -1295,15 +1294,8 @@ class ProxyService(
         request_state.response_create_gate = response_create_gate
         request_state.response_create_gate_wait_started_at = self._clock.monotonic()
         if account_id is not None:
-            # One cached snapshot for this lease operation. A caller that
-            # already resolved the row for the same turn passes it in, and then
-            # this helper awaits nothing here at all -- which the prewarm path
-            # needs: it admits its warm-up while holding the session's
-            # ``prewarm_lock``, and a cache refresh behind this read runs a DB
-            # query under a process-global lock, so one stalled refresh would
-            # suspend that critical section (issues #1971/#1972 wedged every
-            # keyed submit on exactly this pattern). Tunables resolved by the
-            # caller (bridge submit) still override the snapshot's.
+            # Reuse the caller's snapshot to avoid awaiting a DB refresh under prewarm_lock (#1971/#1972).
+            # Caller-provided tunables still override the snapshot.
             settings = dashboard_settings if dashboard_settings is not None else await get_settings_cache().get()
             request_state.account_response_create_lease = await self._acquire_account_response_create_lease_or_overload(
                 account_id=account_id,
@@ -1445,16 +1437,16 @@ class ProxyService(
         if isinstance(affinity_policy, _AffinityPolicy):
             # Expand once at the compatibility edge so transport callers cannot drift.
             kwargs.update(affinity_policy.selection_kwargs())
-        required_capability_kwargs = {}
-        if kwargs.get("require_security_work_authorized") is True:
-            required_capability_kwargs["require_security_work_authorized"] = kwargs.pop(
-                "require_security_work_authorized"
-            )
-        return await _call_with_supported_optional_kwargs(
+        else:
+            affinity_policy = None
+        return await select_account_with_subagent_preference(
             self._select_account_with_budget,
             deadline,
-            optional_kwargs=kwargs,
-            **required_capability_kwargs,
+            self._repo_factory,
+            affinity_policy,
+            kwargs,
+            release_lease=getattr(getattr(self, "_load_balancer", None), "release_account_lease", None),
+            owner=self,
         )
 
     @asynccontextmanager
@@ -1746,6 +1738,7 @@ class ProxyService(
         exclude_account_ids: Collection[str] | None = None,
         preferred_account_id: str | None = None,
         preferred_account_is_continuity_owner: bool = False,
+        preferred_account_is_lease_reuse: bool = False,
         preferred_account_overrides_single_account_routing: bool = False,
         require_security_work_authorized: bool = False,
         lease_kind: Literal["response_create", "stream"] | None = None,
@@ -1771,6 +1764,7 @@ class ProxyService(
             else traffic_class
         )
         excluded_account_ids_set = set(exclude_account_ids or ())
+        lease_protected_until = deadline if kind == "compact" and lease_kind == "response_create" else None
 
         def log_account_id(account_id: str | None) -> str | None:
             return "<redacted>" if redact_sensitive_details and account_id is not None else account_id
@@ -1800,6 +1794,8 @@ class ProxyService(
         try:
             with self._scheduler.fail_after(remaining_budget):
                 settings = await get_settings_cache().get()
+                if _routing_strategy(settings) == "weekly_first":
+                    routing_strategy = "weekly_first"
                 concurrency_caps = effective_account_concurrency_caps(settings)
                 routing_tunables = effective_routing_tunables(settings)  # C2-2 routing/overload
                 stream_reserve_slots = (
@@ -1815,9 +1811,8 @@ class ProxyService(
                     settings, lease_kind=lease_kind, request_stage=request_stage
                 )
                 api_key_id = api_key.id if api_key is not None else None
-                required_preferred_account = (
-                    preferred_account_id is not None and not fallback_on_preferred_account_unavailable
-                )
+                fallback_or_reuse = fallback_on_preferred_account_unavailable or preferred_account_is_lease_reuse
+                required_preferred_account = preferred_account_id is not None and not fallback_or_reuse
                 required_continuity = required_preferred_account and preferred_account_is_continuity_owner
                 single_account_routing_id: str | None = None
                 if _routing_strategy(settings) == "single_account" and (
@@ -1876,7 +1871,7 @@ class ProxyService(
                             error_message="Preferred account is not available",
                             error_code="preferred_account_unavailable",
                         )
-                if preferred_eligible:
+                if preferred_eligible and (required_preferred_account or routing_strategy != "weekly_first"):
                     preferred_sticky_inputs = _AffinityPolicy.preferred_owner_sticky_inputs(
                         sticky_key,
                         sticky_kind,
@@ -1894,8 +1889,7 @@ class ProxyService(
                         sticky_source=preferred_sticky_inputs[4],
                         legacy_sticky_key=preferred_sticky_inputs[5],
                         legacy_continuity_source=legacy_continuity_source,
-                        # Exact ownership chooses the account; a first-ever thread
-                        # still seeds atomically without overwriting a process default.
+                        # Exact ownership chooses the account; first-ever threads still seed atomically.
                         sticky_seed_key=sticky_seed_key,
                         sticky_seed_kind=sticky_seed_kind,
                         abandon_unavailable_legacy_owner=abandon_unavailable_legacy_owner,
@@ -1914,13 +1908,15 @@ class ProxyService(
                             else scoped_account_ids
                         ),
                         required_account_id=preferred_account_id,
-                        required_account_is_ownership_constraint=required_preferred_account,
+                        required_account_is_ownership_constraint=required_preferred_account
+                        or preferred_account_is_lease_reuse,
                         required_continuity_owner=required_continuity,
                         require_unambiguous_account=require_unambiguous_account,
                         require_security_work_authorized=require_security_work_authorized,
                         budget_threshold_pct=_sticky_reallocation_primary_budget_threshold_pct(settings),
                         secondary_budget_threshold_pct=_sticky_reallocation_secondary_budget_threshold_pct(settings),
                         lease_kind=lease_kind,
+                        lease_protected_until=lease_protected_until,
                         estimated_lease_tokens=estimated_lease_tokens,
                         stream_reserve_slots=stream_reserve_slots,
                         traffic_class=effective_traffic_class,
@@ -1984,6 +1980,7 @@ class ProxyService(
                     budget_threshold_pct=_sticky_reallocation_primary_budget_threshold_pct(settings),
                     secondary_budget_threshold_pct=_sticky_reallocation_secondary_budget_threshold_pct(settings),
                     lease_kind=lease_kind,
+                    lease_protected_until=lease_protected_until,
                     estimated_lease_tokens=estimated_lease_tokens,
                     stream_reserve_slots=stream_reserve_slots,
                     traffic_class=effective_traffic_class,
@@ -2034,12 +2031,14 @@ class ProxyService(
         surface: str,
         concurrency_caps: AccountConcurrencyCaps,
         routing_tunables: RoutingTunables | None = None,
+        protected_until: float | None = None,
     ) -> AccountLease:
         lease = await self._load_balancer.acquire_account_lease(
             account_id,
             kind="response_create",
             concurrency_caps=concurrency_caps,
             routing_tunables=routing_tunables,
+            protected_until=protected_until,
         )
         if lease is not None:
             return lease
@@ -2324,25 +2323,6 @@ def _partial_output_proxy_error_event_block(
     )
     _apply_error_metadata(event["response"]["error"], error)
     return format_sse_event(event)
-
-
-def _routing_strategy(settings: DashboardSettings) -> RoutingStrategy:
-    value = getattr(settings, "routing_strategy", None) or "capacity_weighted"
-    if value == "single_account":
-        return "single_account"
-    if value == "sequential_drain":
-        return "sequential_drain"
-    if value == "reset_drain":
-        return "reset_drain"
-    if value == "round_robin":
-        return "round_robin"
-    if value == "usage_weighted":
-        return "usage_weighted"
-    if value == "relative_availability":
-        return "relative_availability"
-    if value == "fill_first":
-        return "fill_first"
-    return "capacity_weighted"
 
 
 def _relative_availability_power(settings: DashboardSettings) -> float:

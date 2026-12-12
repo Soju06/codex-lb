@@ -10,7 +10,7 @@ export const DASHBOARD_DISPLAY_MODE_STORAGE_KEY = "codex-lb-dashboard-display-mo
 
 export type DashboardRefreshSeconds = 5 | 15 | 30 | 60;
 
-export type DashboardAccountViewMode = "cards" | "list";
+export type DashboardAccountViewMode = "cards" | "list" | "compact";
 
 export type DashboardDisplayMode = "weeklyPace" | "requestHeatmap";
 
@@ -62,7 +62,7 @@ function readStoredAccountViewMode(): DashboardAccountViewMode | null {
     return null;
   }
   const stored = window.localStorage.getItem(ACCOUNT_VIEW_MODE_STORAGE_KEY);
-  return stored === "cards" || stored === "list" ? stored : null;
+  return stored === "cards" || stored === "list" || stored === "compact" ? stored : null;
 }
 
 function readStoredAccountListSort(): AccountListSort {

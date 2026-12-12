@@ -87,7 +87,10 @@ def reset_credit_cleared_block(
     if account.blocked_at >= math.floor(started_at):
         return False
     tolerance = BLOCK_RESET_MATCH_TOLERANCE_SECONDS
-    if any(row.recorded_at.replace(tzinfo=timezone.utc).timestamp() > started_at for row in baseline):
+    if any(
+        row.recorded_at is not None and row.recorded_at.replace(tzinfo=timezone.utc).timestamp() > started_at
+        for row in baseline
+    ):
         return False
     matching = [
         row for row in baseline if row.reset_at is not None and abs(row.reset_at - account.reset_at) <= tolerance

@@ -30,6 +30,8 @@ When the proxy resolves or fails closed a continuity-sensitive follow-up request
 
 The proxy MUST provide an opt-in durable archive of Codex-to-upstream conversation traffic. The archive MUST be enabled by the dashboard setting `conversation_archive_enabled` (the `dashboard_settings` column of that name): a NULL column MUST inherit the deprecated `CODEX_LB_CONVERSATION_ARCHIVE_ENABLED` environment variable and then the code default (off), a non-NULL column MUST win over both, and the effective value and its provenance MUST be reported by the settings API through the single `configuration-tiers` resolver. The archive writer MUST resolve the toggle at its single `archive_enabled()` gate from the last loaded dashboard-settings snapshot (`SettingsCache.cached_row()`, the environment layer before the first load); it MUST NOT read the database or await for it, and the `archive_*` call sites in the upstream HTTP and WebSocket clients MUST NOT resolve the toggle themselves. Once a snapshot has been loaded, invalidating the settings cache MUST NOT return the gate to the environment layer: the last loaded row keeps deciding until a newer one replaces it. The settings cache MUST be refreshed from the cache-invalidation bus rather than only expired, so a dashboard change reaches every replica — including one that is carrying nothing but already-open streams and therefore never pulls a snapshot in on a request — within the invalidation poll interval and without a restart. When enabled, the archive MUST write gzip-compressed newline-delimited JSON records for upstream request payloads, streamed Responses events, compact response payloads, and websocket text or binary frames without performing gzip file I/O in the request event loop during normal operation. The archive writer queue MUST be bounded and MUST apply synchronous write backpressure instead of growing without limit when the background writer is saturated. Archive records MUST include request id, timestamp, direction, traffic kind, transport, account id when known, upstream target metadata, redacted headers, and the full payload or frame body. Credential-bearing headers such as authorization, cookies, proxy authorization, token headers, and API key headers MUST be redacted before persistence. JSON records MUST preserve non-ASCII payload text as UTF-8 rather than Unicode escape sequences. When disabled, no archive file MUST be created by the archive writer. The archive directory (`CODEX_LB_CONVERSATION_ARCHIVE_DIR`) remains environment-only: each replica writes its own local shard, and the dashboard MUST show the directory read-only with that limitation stated. The settings API MUST report the directory to admin principals only and MUST NOT accept it as a write. Admin request-log API rows MUST expose an `archiveRequestId` lookup key when the persisted log id can differ from the archive record request id; guest rows MUST redact that key.
 
+On a shared archive filesystem that supports file locks, only one process MUST seal at a time per directory. Each attempt MUST use unique staging and at most two compression worker threads. The final switch MUST exclude concurrent appends, and a process exit during a switch MUST NOT lose or re-merge archived records.
+
 #### Scenario: operator enables archive for audit
 
 - **WHEN** an operator confirms enabling the conversation archive in the dashboard (or `CODEX_LB_CONVERSATION_ARCHIVE_ENABLED=true` is set while the dashboard value is unset)
@@ -73,7 +75,7 @@ The proxy MUST provide an opt-in durable archive of Codex-to-upstream conversati
 
 #### Scenario: operator views archived traffic
 
-- **GIVEN** conversation archive files exist as `.jsonl.gz` or legacy `.jsonl`
+- **GIVEN** conversation archive files exist as `.jsonl.gz`, `.jsonl.zst` or legacy `.jsonl`
 - **WHEN** an authenticated dashboard admin opens an existing request log detail
 - **THEN** the dashboard can find matching archive records by request id across archive files and display payload plus metadata for that request
 
@@ -457,6 +459,8 @@ shared background task registries.
 ### Requirement: TTFT phase timings are persisted and exported
 The proxy MUST persist nullable low-cardinality request-log fields for TTFT phase analysis and MUST export equivalent Prometheus phase latency observations without labels containing raw API keys, raw session ids, raw affinity keys, request ids, or prompt text.
 
+HTTP Responses attempts MUST also populate the existing nullable `latency_first_upstream_event_ms` and `latency_response_created_ms` fields from actual upstream observations, measured from the same current attempt anchor as `latency_first_token_ms` and `latency_ms`. Pre-attempt selection/admission time MUST remain in `latency_queue_ms`. The first upstream data event and first `response.created` MUST be measured independently from first token-bearing output. Unobserved phases MUST remain null; legitimate zero-millisecond observations MUST be retained. Local heartbeat/comment/sentinel output MUST NOT create an upstream-event timestamp. Upstream `codex.keepalive` events MUST NOT establish either upstream phase timestamp, whether identified by the SSE event field or JSON payload type. This exclusion MUST preserve the payload classification and downstream forwarding behavior. Original observation eligibility MUST survive normalization. An observed first token MUST NOT bypass a pending upstream phase observation on the next eligible frame. A pending created timestamp MUST follow the JSON payload type even when its SSE header differs. Capturing these values MUST preserve existing lazy/verbatim SSE forwarding and the existing persistence/export owner.
+
 #### Scenario: HTTP bridge request records phase timing
 - **WHEN** a visible HTTP bridge request waits for session response-create admission and then receives upstream `response.created`
 - **THEN** the request log includes integer millisecond timing for response-create gate wait and upstream response-created latency
@@ -465,6 +469,43 @@ The proxy MUST persist nullable low-cardinality request-log fields for TTFT phas
 #### Scenario: First upstream event is distinct from first token
 - **WHEN** the upstream bridge reader receives an upstream event before text delta output
 - **THEN** the request log can record first upstream event latency separately from first downstream token latency
+
+#### Scenario: HTTP created precedes content
+- **WHEN** an HTTP attempt observes an upstream data event, `response.created`, and first token-bearing output at distinct controlled times
+- **THEN** the persisted first-event, created and first-token fields retain those distinct offsets from the existing attempt anchor
+- **AND** existing queue and total latency semantics are unchanged
+
+#### Scenario: Missing and immediate HTTP phases remain distinguishable
+- **WHEN** an HTTP attempt observes an event at its timing origin but never observes `response.created`
+- **THEN** first-upstream-event latency is zero and response-created latency is null
+- **AND** no terminal event or TTFT fallback invents a created timestamp
+
+#### Scenario: HTTP timing preserves the token fast path
+- **WHEN** later SSE token events qualify for existing verbatim relay
+- **THEN** phase timing preserves lazy parsing when the frame cannot contain a pending lifecycle observation
+- **AND** observing a possible pending lifecycle payload does not change its existing relay decision or re-serialize it
+- **AND** the downstream event bytes and existing TTFT classification remain unchanged
+
+#### Scenario: HTTP keepalives do not establish phase timestamps
+- **WHEN** an HTTP attempt receives a keepalive identified only by its SSE event field before a real response event
+- **THEN** persisted and exported phase timings reflect the real response event rather than the keepalive
+- **AND** equivalent supported SSE field ordering, optional field-value space, and line boundaries preserve this exclusion
+
+#### Scenario: HTTP timing remains pending after a token-bearing keepalive
+- **WHEN** a header-identified keepalive has a token-bearing payload and is followed by an eligible token frame
+- **THEN** first-upstream timing records the eligible token frame independently of the preserved TTFT
+- **AND** later qualifying token frames retain lazy verbatim relay
+
+#### Scenario: Normalization preserves excluded upstream provenance
+- **WHEN** normalization rewrites a header- or payload-identified keepalive into an error event
+- **THEN** neither upstream phase is established by that rewritten keepalive
+- **AND** a genuine upstream error still establishes first-upstream timing
+
+#### Scenario: Created payload differs from its relay header
+- **WHEN** first token and first upstream timing are settled and a later canonical token-header frame has a `response.created` JSON payload
+- **THEN** the pending created timestamp records that frame
+- **AND** equivalent escaped JSON keys or values preserve that observation and the original relay decision
+
 
 ### Requirement: Codex prewarm canary outcomes are observable
 

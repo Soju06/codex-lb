@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -8,13 +10,18 @@ from typing import TYPE_CHECKING
 
 import anyio
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
+from app.core.balancer import reauth_reason_blocks_routing
 from app.core.cache.invalidation import (
     NAMESPACE_ACCOUNT_ROUTING,
     NAMESPACE_ACCOUNT_SELECTION,
     get_cache_invalidation_poller,
 )
+from app.core.clock import REAL_SCHEDULER, Scheduler, scheduler_for
 from app.core.metrics.prometheus import PROMETHEUS_AVAILABLE, accounts_total
+from app.core.shutdown import wait_for_tasks_to_drain
+from app.core.utils.shared_future import wait_on_shared_future
 from app.db.models import Account, AccountStatus
 from app.db.session import SessionLocal, close_session
 
@@ -22,6 +29,8 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from app.modules.proxy.load_balancer import SelectionInputs
+
+logger = logging.getLogger(__name__)
 
 _AssignedAccountsKey = tuple[str, ...] | None
 _CacheKey = tuple[str | None, str | None, str | None, str, _AssignedAccountsKey]
@@ -96,15 +105,17 @@ _ROUTING_UNAVAILABLE_STATUSES = frozenset(
         AccountStatus.DEACTIVATED,
     }
 )
+_OBSERVE_MISSING_STATUS_TIMEOUT_SECONDS = 1.0
 
 
 class RoutingAvailabilityCache:
     """Cluster-coherent view of which accounts are unavailable for routing.
 
     The cache keeps a snapshot of committed account statuses (``{account_id: status}``)
+    along with deactivation reasons and credential fingerprints,
     seeded at poller start and rebuilt on every ``account_routing`` bump. An account is
-    routing-unavailable when its committed status is PAUSED / DEACTIVATED, or the id
-    is absent from the snapshot (deleted), or a local mark
+    routing-unavailable when its committed status is PAUSED / DEACTIVATED, its
+    deactivation reason blocks routing, the id is absent from the snapshot, or a local mark
     overlay entry exists (covering the same-replica window between a mark and the
     snapshot rebuild). RATE_LIMITED and QUOTA_EXCEEDED deliberately do NOT map to
     unavailable, preserving cooldown-state bridge-session reuse.
@@ -113,23 +124,62 @@ class RoutingAvailabilityCache:
     to the historical process-local set semantics.
     """
 
-    def __init__(self, session_factory: Callable[[], AsyncSession] | None = None) -> None:
+    def __init__(
+        self,
+        session_factory: Callable[[], AsyncSession] | None = None,
+        *,
+        scheduler: Scheduler | None = None,
+    ) -> None:
         self._session_factory = session_factory
+        self._scheduler = scheduler or REAL_SCHEDULER
         self._snapshot: dict[str, AccountStatus] | None = None
-        self._local_marks: set[str] = set()
+        self._snapshot_reasons: dict[str, str | None] = {}
+        self._snapshot_credentials: dict[str, tuple[bytes | None, bytes | None]] = {}
+        self._local_marks: dict[str, object] = {}
+        self._local_clears: dict[str, object] = {}
+        self._pending_persist_marks: dict[str, tuple[bytes | None, bytes | None] | None] = {}
+        self._refresh_lock = anyio.Lock()
+        self._cleanup_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def seeded(self) -> bool:
         return self._snapshot is not None
 
     def mark_unavailable(self, account_id: str) -> None:
-        self._local_marks.add(account_id)
+        self._local_clears.pop(account_id, None)
+        self._local_marks[account_id] = object()
+        # Durable persistence has landed; retire any pending quarantine marker so
+        # a subsequent remote repair cannot stay masked by it.
+        self._pending_persist_marks.pop(account_id, None)
+        _request_account_routing_bump()
+
+    def mark_unavailable_pending_persist(
+        self,
+        account_id: str,
+        *,
+        refresh_token_encrypted: bytes | None = None,
+        access_token_encrypted: bytes | None = None,
+    ) -> None:
+        """Keep a local routing block until its durable status or repair is observed."""
+        self._local_clears.pop(account_id, None)
+        self._local_marks[account_id] = object()
+        if refresh_token_encrypted is not None or access_token_encrypted is not None:
+            expected_credentials: tuple[bytes | None, bytes | None] | None = (
+                refresh_token_encrypted,
+                access_token_encrypted,
+            )
+        else:
+            expected_credentials = self._snapshot_credentials.get(account_id)
+        self._pending_persist_marks[account_id] = expected_credentials
         _request_account_routing_bump()
 
     def clear_unavailable(self, account_id: str) -> None:
-        self._local_marks.discard(account_id)
+        self._local_marks.pop(account_id, None)
+        self._pending_persist_marks.pop(account_id, None)
+        self._local_clears[account_id] = object()
         if self._snapshot is not None:
             self._snapshot[account_id] = AccountStatus.ACTIVE
+            self._snapshot_reasons.pop(account_id, None)
         _request_account_routing_bump()
 
     def is_unavailable(self, account_id: str) -> bool:
@@ -139,7 +189,96 @@ class RoutingAvailabilityCache:
         if snapshot is None:
             return False
         status = snapshot.get(account_id)
-        return status is None or status in _ROUTING_UNAVAILABLE_STATUSES
+        if status is None:
+            return True
+        reason = self._snapshot_reasons.get(account_id)
+        return status in _ROUTING_UNAVAILABLE_STATUSES or reauth_reason_blocks_routing(reason)
+
+    def is_locally_unavailable(self, account_id: str) -> bool:
+        return account_id in self._local_marks
+
+    def _start_session_close(
+        self,
+        session: AsyncSession,
+        *,
+        scheduler: Scheduler,
+    ) -> asyncio.Task[None]:
+        task = scheduler.create_task(
+            self._close_session(session),
+            name="routing-availability-cache-session-close",
+        )
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._finish_cleanup_task)
+        return task
+
+    async def _close_session(self, session: AsyncSession) -> None:
+        await close_session(session)
+
+    def _finish_cleanup_task(self, task: asyncio.Task[None]) -> None:
+        try:
+            if task.cancelled():
+                return
+            exc = task.exception()
+            if exc is not None:
+                logger.warning("Routing availability cache session cleanup failed", exc_info=exc)
+        finally:
+            self._cleanup_tasks.discard(task)
+
+    async def drain_cleanup_tasks(self, timeout_seconds: float) -> bool:
+        """Wait for deferred session cleanup tasks to finish before shutdown."""
+        pending = await wait_for_tasks_to_drain(self._cleanup_tasks, timeout_seconds)
+        for task in sorted(pending, key=lambda pending_task: pending_task.get_name()):
+            logger.warning(
+                "Routing availability cache cleanup task did not drain before shutdown: %s",
+                task.get_name(),
+            )
+        return not pending
+
+    async def observe_missing_status(self, account_id: str) -> None:
+        """Fill a seeded snapshot miss for a newly connected WebSocket."""
+        snapshot = self._snapshot
+        if snapshot is None or account_id in snapshot or account_id in self._local_marks:
+            return
+        scheduler = scheduler_for(self)
+        try:
+            with scheduler.fail_after(_OBSERVE_MISSING_STATUS_TIMEOUT_SECONDS):
+                sql_error: SQLAlchemyError | None = None
+                async with self._refresh_lock:
+                    snapshot = self._snapshot
+                    if snapshot is None or account_id in snapshot or account_id in self._local_marks:
+                        return
+                    factory = self._session_factory or SessionLocal
+                    session = factory()
+                    status: AccountStatus | None = None
+                    reason: str | None = None
+                    try:
+                        status = await session.scalar(select(Account.status).where(Account.id == account_id))
+                        if status == AccountStatus.REAUTH_REQUIRED:
+                            reason = await session.scalar(
+                                select(Account.deactivation_reason).where(Account.id == account_id)
+                            )
+                    except SQLAlchemyError as exc:
+                        sql_error = exc
+                    finally:
+                        close_task = self._start_session_close(session, scheduler=scheduler)
+                    if sql_error is None:
+                        await wait_on_shared_future(close_task)
+                        # A pause or deletion may have been marked while the read
+                        # was in flight. The local mark stays authoritative.
+                        if (
+                            status is not None
+                            and snapshot is self._snapshot
+                            and account_id not in snapshot
+                            and account_id not in self._local_marks
+                        ):
+                            snapshot[account_id] = status
+                            self._snapshot_reasons[account_id] = reason
+                            _publish_account_status_counts(snapshot)
+                if sql_error is not None:
+                    await wait_on_shared_future(close_task)
+                    raise sql_error
+        except (SQLAlchemyError, TimeoutError):
+            logger.warning("Could not observe missing WebSocket account status", exc_info=True)
 
     async def refresh_from_db(self) -> None:
         """Rebuild the snapshot from committed account statuses.
@@ -147,11 +286,12 @@ class RoutingAvailabilityCache:
         Local overlay marks whose committed status became routable again are dropped —
         this is what lets a reactivation or re-authentication served by another replica
         clear this replica's marker without a restart. Only marks that already existed
-        when this refresh started are eligible to be dropped: a mark added while the
-        SELECT is in flight may not be reflected in the rows it read (the status commit
-        can land after the read), so filtering it against that snapshot would silently
-        lose the mark. Such marks are preserved and re-evaluated by the next refresh,
-        which the mark's own queued ``account_routing`` bump guarantees.
+        when this refresh started are eligible to be dropped. A mark added or renewed
+        while the SELECT is in flight may reflect a status committed after the read.
+        Such marks are preserved and re-evaluated by the next refresh,
+        which the mark's own queued ``account_routing`` bump guarantees. Marks created
+        while a keyed stream's durable health write is pending remain until a refresh
+        observes the committed blocking status or rotated credentials.
 
         Database errors propagate to the caller: when invoked as an
         ``account_routing`` invalidation callback the poller then leaves the
@@ -159,28 +299,84 @@ class RoutingAvailabilityCache:
         a transient failure cannot make a replica permanently miss a pause,
         deletion, or deactivation.
         """
-        marks_before_refresh = frozenset(self._local_marks)
-        factory = self._session_factory or SessionLocal
-        session = factory()
-        try:
-            result = await session.execute(select(Account.id, Account.status))
-            snapshot: dict[str, AccountStatus] = {account_id: status for account_id, status in result.all()}
-        finally:
-            await close_session(session)
-        self._snapshot = snapshot
-        self._local_marks = {
-            account_id
-            for account_id in self._local_marks
-            if account_id not in marks_before_refresh
-            or (status := snapshot.get(account_id)) is None
-            or status in _ROUTING_UNAVAILABLE_STATUSES
-        }
-        _publish_account_status_counts(snapshot)
+        # A full refresh and a point observation publish in read order.
+        async with self._refresh_lock:
+            marks_before_refresh = self._local_marks.copy()
+            clears_before_refresh = self._local_clears.copy()
+            factory = self._session_factory or SessionLocal
+            session = factory()
+            try:
+                result = await session.execute(
+                    select(
+                        Account.id,
+                        Account.status,
+                        Account.deactivation_reason,
+                        Account.refresh_token_encrypted,
+                        Account.access_token_encrypted,
+                    )
+                )
+                snapshot: dict[str, AccountStatus] = {}
+                snapshot_reasons: dict[str, str | None] = {}
+                snapshot_credentials: dict[str, tuple[bytes | None, bytes | None]] = {}
+                for row in result.all():
+                    if len(row) == 2:
+                        account_id, status = row[0], row[1]
+                        reason = None
+                        refresh_token_encrypted = None
+                        access_token_encrypted = None
+                    else:
+                        account_id, status, reason, refresh_token_encrypted, access_token_encrypted = row
+                    snapshot[account_id] = status
+                    snapshot_reasons[account_id] = reason
+                    snapshot_credentials[account_id] = (refresh_token_encrypted, access_token_encrypted)
+            finally:
+                await close_session(session)
+            # Preserve local reactivations/clears made after this refresh began so an
+            # older PAUSED/DEACTIVATED read cannot overwrite an intervening reactivation.
+            for account_id, clear in self._local_clears.items():
+                if clear is not clears_before_refresh.get(account_id):
+                    snapshot[account_id] = AccountStatus.ACTIVE
+                    snapshot_reasons.pop(account_id, None)
+            self._local_clears.clear()
+            self._snapshot = snapshot
+            self._snapshot_reasons = snapshot_reasons
+            self._snapshot_credentials = snapshot_credentials
+            next_pending_persist_marks: dict[str, tuple[bytes | None, bytes | None] | None] = {}
+            for account_id, expected_credentials in self._pending_persist_marks.items():
+                if self._local_marks.get(account_id) is not marks_before_refresh.get(account_id):
+                    next_pending_persist_marks[account_id] = expected_credentials
+                    continue
+                status = snapshot.get(account_id)
+                if status is None:
+                    continue
+                reason = snapshot_reasons.get(account_id)
+                if status in _ROUTING_UNAVAILABLE_STATUSES or reauth_reason_blocks_routing(reason):
+                    continue
+                observed_credentials = snapshot_credentials.get(account_id)
+                if expected_credentials is None:
+                    next_pending_persist_marks[account_id] = observed_credentials
+                elif observed_credentials == expected_credentials:
+                    next_pending_persist_marks[account_id] = expected_credentials
+            self._pending_persist_marks = next_pending_persist_marks
+            self._local_marks = {
+                account_id: mark
+                for account_id, mark in self._local_marks.items()
+                if account_id in self._pending_persist_marks
+                or mark is not marks_before_refresh.get(account_id)
+                or (status := snapshot.get(account_id)) is None
+                or status in _ROUTING_UNAVAILABLE_STATUSES
+                or reauth_reason_blocks_routing(snapshot_reasons.get(account_id))
+            }
+            _publish_account_status_counts(snapshot)
 
     def reset(self) -> None:
         """Drop all state (snapshot back to unseeded). Test isolation helper."""
         self._snapshot = None
+        self._snapshot_reasons.clear()
+        self._snapshot_credentials.clear()
         self._local_marks.clear()
+        self._local_clears.clear()
+        self._pending_persist_marks.clear()
 
 
 def _publish_account_status_counts(snapshot: Mapping[str, AccountStatus]) -> None:
@@ -218,6 +414,19 @@ def mark_account_routing_unavailable(account_id: str) -> None:
     _routing_availability_cache.mark_unavailable(account_id)
 
 
+def mark_account_routing_unavailable_pending_persist(
+    account_id: str,
+    *,
+    refresh_token_encrypted: bytes | None = None,
+    access_token_encrypted: bytes | None = None,
+) -> None:
+    _routing_availability_cache.mark_unavailable_pending_persist(
+        account_id,
+        refresh_token_encrypted=refresh_token_encrypted,
+        access_token_encrypted=access_token_encrypted,
+    )
+
+
 def clear_account_routing_unavailable(account_id: str) -> None:
     _routing_availability_cache.clear_unavailable(account_id)
 
@@ -228,6 +437,10 @@ def clear_all_account_routing_unavailable() -> None:
 
 def is_account_routing_unavailable(account_id: str) -> bool:
     return _routing_availability_cache.is_unavailable(account_id)
+
+
+def is_account_locally_routing_unavailable(account_id: str) -> bool:
+    return _routing_availability_cache.is_locally_unavailable(account_id)
 
 
 async def propagate_account_routing_change() -> bool:

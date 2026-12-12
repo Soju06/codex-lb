@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import timezone
+from typing import cast
 
 from app.core import usage as usage_core
 from app.core.balancer import AccountState
 from app.db.models import Account, AccountStatus, AdditionalUsageHistory, UsageHistory
+from app.db.snapshot import clone_row
+from app.modules.proxy._load_balancer.quota_selection import usage_entry_is_recent_enough
 from app.modules.proxy._load_balancer.types import RuntimeState
 from app.modules.usage.additional_quota_keys import canonicalize_additional_quota_key
+from app.modules.usage.mappers import usage_history_to_window_row
 
 STANDARD_QUOTA_POOL = "standard"
+_UNSET = object()
 
 
 def quota_pool_for_limit_name(limit_name: str | None) -> str:
@@ -47,8 +53,6 @@ def _runtime_quota_recovered(
     *,
     now: float,
 ) -> bool:
-    from app.modules.proxy.load_balancer import _usage_entry_is_recent_enough
-
     if account.status != AccountStatus.ACTIVE or account.blocked_at is not None or runtime.blocked_at is None:
         return False
     hold_pool = runtime_hold_pool(runtime)
@@ -74,7 +78,7 @@ def _runtime_quota_recovered(
         and (entry.reset_at is None or entry.reset_at > now)
         and entry.recorded_at is not None
         and entry.recorded_at.replace(tzinfo=timezone.utc).timestamp() > observed_after
-        and _usage_entry_is_recent_enough(entry.recorded_at, now=now)
+        and usage_entry_is_recent_enough(entry.recorded_at, now=now)
         for entry in measured
     )
 
@@ -86,9 +90,17 @@ def recovered_runtime_holds(
     primary_window_minutes: int | None,
     secondary: UsageHistory | AdditionalUsageHistory | None,
     *,
+    latest_secondary: UsageHistory | AdditionalUsageHistory | None | object = _UNSET,
     now: float,
 ) -> tuple[float | None, float | None, float | None]:
     """Retire proven old quota holds without replacing leases or non-quota errors."""
+    # Evaluate recovery against the newest committed standard snapshot rather than
+    # a monthly projection that may lack a reset deadline or hide an exhausted
+    # weekly window; keep weekly-primary remapping intact.
+    if latest_secondary is not _UNSET:
+        secondary = (
+            primary if secondary is primary else cast("UsageHistory | AdditionalUsageHistory | None", latest_secondary)
+        )
     # A missing duration is not an absent primary window. The caller already
     # remaps weekly-primary rows into secondary; do not count that row twice.
     if primary is secondary or usage_core.capacity_for_plan(account.plan_type, "primary") == 0.0:
@@ -130,9 +142,18 @@ def recovered_runtime_holds_for_entries(
     primary_window_minutes: int | None,
     secondary: UsageHistory | AdditionalUsageHistory | None,
     *,
+    latest_secondary: UsageHistory | AdditionalUsageHistory | None | object = _UNSET,
     now: float,
 ) -> tuple[float | None, float | None, float | None]:
-    holds = recovered_runtime_holds(account, runtime, primary, primary_window_minutes, secondary, now=now)
+    holds = recovered_runtime_holds(
+        account,
+        runtime,
+        primary,
+        primary_window_minutes,
+        secondary,
+        latest_secondary=latest_secondary,
+        now=now,
+    )
     return effective_runtime_holds_for_entries(runtime, (primary, secondary), holds)
 
 
@@ -143,6 +164,7 @@ def sync_runtime_hold_state(
     account: Account | None = None,
     selected_at: float | None = None,
     quota_hold_pool: str | None = None,
+    now: float | None = None,
 ) -> bool:
     hold_pool = runtime_hold_pool(runtime)
     live_cooldown_active = (
@@ -150,6 +172,10 @@ def sync_runtime_hold_state(
         and runtime.blocked_at is not None
         and state.blocked_at is None
         and state.cooldown_until is not None
+        and (now is None or state.cooldown_until > now)
+        and (account is None or account.blocked_at is None)
+        and state.status == AccountStatus.ACTIVE
+        and (account is None or account.status == AccountStatus.ACTIVE)
     )
     preserve_hold = (
         quota_hold_pool is None
@@ -219,17 +245,86 @@ def clear_quota_error_history(runtime: RuntimeState) -> None:
     runtime.last_non_quota_error_at = None
 
 
-def sync_quota_error_history(runtime: RuntimeState, state: AccountState) -> None:
+def sync_quota_error_history(
+    runtime: RuntimeState,
+    state: AccountState,
+    *,
+    preserve_block_marker: bool = False,
+) -> None:
     if state.error_count == 0:
         clear_quota_error_history(runtime)
-    elif runtime.blocked_at is not None and state.blocked_at is None:
+    elif not preserve_block_marker and runtime.blocked_at is not None and state.blocked_at is None:
         runtime.quota_error_count = 0
 
 
-def clear_error_history(runtime: RuntimeState) -> None:
+def clear_error_history(runtime: RuntimeState, *, bump_versions: bool = False) -> None:
     runtime.error_count = 0
     runtime.last_error_at = None
     clear_quota_error_history(runtime)
+    if bump_versions:
+        runtime.version += 1
+        runtime.health_version += 1
+
+
+def clone_usage_map(
+    rows: Mapping[str, UsageHistory] | None,
+    *,
+    account_ids: frozenset[str] | None = None,
+) -> dict[str, UsageHistory] | None:
+    if rows is None:
+        return None
+    if account_ids is None:
+        return {account_id: clone_row(entry) for account_id, entry in rows.items()}
+    if not account_ids:
+        return None
+    return {account_id: clone_row(entry) for account_id, entry in rows.items() if account_id in account_ids}
+
+
+def resolve_recovery_inputs(
+    account: Account,
+    primary: UsageHistory | AdditionalUsageHistory | None,
+    effective_secondary: UsageHistory | AdditionalUsageHistory | None,
+    latest_secondary: UsageHistory | AdditionalUsageHistory | None | object,
+    recovery_primary: UsageHistory | None | object,
+    recovery_secondary: UsageHistory | None | object,
+    *,
+    runtime: RuntimeState | None = None,
+) -> tuple[
+    UsageHistory | AdditionalUsageHistory | None,
+    UsageHistory | AdditionalUsageHistory | None,
+    UsageHistory | AdditionalUsageHistory | None | object,
+]:
+    if (recovery_primary is _UNSET and recovery_secondary is _UNSET) or (
+        runtime is not None and runtime_hold_pool(runtime) != STANDARD_QUOTA_POOL
+    ):
+        return primary, effective_secondary, latest_secondary
+    rec_raw_pri = None if recovery_primary is _UNSET else cast("UsageHistory | None", recovery_primary)
+    rec_sec = None if recovery_secondary is _UNSET else cast("UsageHistory | None", recovery_secondary)
+    rec_pri = usage_core.current_primary_usage(rec_raw_pri, rec_sec)
+    rec_eff_sec: UsageHistory | None = rec_sec
+    if (
+        rec_eff_sec is not None
+        and rec_eff_sec.window == "monthly"
+        and rec_eff_sec.used_percent is None
+        and usage_core.capacity_for_plan(account.plan_type, "monthly") is None
+    ):
+        rec_eff_sec = None
+    pri_row = usage_history_to_window_row(rec_pri) if rec_pri is not None else None
+    sec_row = usage_history_to_window_row(rec_sec) if rec_sec is not None else None
+    if pri_row is not None and usage_core.should_use_weekly_primary(pri_row, sec_row):
+        rec_eff_sec = rec_pri
+    return rec_pri, rec_eff_sec, rec_sec
+
+
+def should_preserve_runtime_block_marker(account: Account, state: AccountState, *, now: float) -> bool:
+    return (
+        state.blocked_at is None
+        and state.status == AccountStatus.ACTIVE
+        and account.status == AccountStatus.ACTIVE
+        and account.blocked_at is None
+        and state.cooldown_until is not None
+        and state.cooldown_until > now
+    )
 
 
 def standard_quota_status_from_account(
@@ -252,6 +347,7 @@ def standard_quota_status_from_account(
             secondary_entry=secondary_entry,
             monthly_entry=monthly_entry,
         ),
+        latest_secondary_entry=secondary_entry,
         runtime=replace(runtime) if runtime is not None else RuntimeState(),
         now=now,
     )

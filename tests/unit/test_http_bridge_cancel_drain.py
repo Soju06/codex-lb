@@ -14,6 +14,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.clients.proxy_websocket import UpstreamWebSocket
+from app.core.clock import REAL_CLOCK
 from app.db.models import AccountStatus, Base
 from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
 from app.modules.proxy import service as proxy_service
@@ -66,7 +67,10 @@ def _make_request_state(
         service_tier=None,
         reasoning_effort=None,
         api_key_reservation=None,
-        started_at=1.0,
+        # Keep the synthetic request inside the bounded delivery window used
+        # by the production enqueue path. A fixed historical timestamp makes
+        # terminal delivery look expired before the stream is even attached.
+        started_at=REAL_CLOCK.monotonic(),
         response_id=response_id,
         awaiting_response_created=awaiting_response_created,
         event_queue=event_queue,
@@ -548,9 +552,9 @@ async def test_http_bridge_stream_waits_only_while_completed_delivery_is_active(
     queue_waiting = asyncio.Event()
     terminal_claimed = asyncio.Event()
     release_terminal = asyncio.Event()
-    parse_websocket_json_text = Mock(wraps=http_bridge_upstream_events.parse_websocket_json_text)
+    parse_websocket_event_payload = Mock(wraps=http_bridge_upstream_events.parse_websocket_event_payload)
     parse_sse_event_payload = Mock(wraps=http_bridge_upstream_events.parse_sse_event_payload)
-    monkeypatch.setattr(http_bridge_upstream_events, "parse_websocket_json_text", parse_websocket_json_text)
+    monkeypatch.setattr(http_bridge_upstream_events, "parse_websocket_event_payload", parse_websocket_event_payload)
     monkeypatch.setattr(http_bridge_upstream_events, "parse_sse_event_payload", parse_sse_event_payload)
 
     class ObservedQueue(asyncio.Queue[str | None]):
@@ -624,7 +628,10 @@ async def test_http_bridge_stream_waits_only_while_completed_delivery_is_active(
     assert request_state.completed_delivery_scope is not None
     assert request_state.completed_delivery_scope.active is True
     assert await service._detach_http_bridge_request(session, request_state=request_state) is False
-    assert request_state.event_queue is None
+    # A terminal delivery that already claimed the request retains its queue
+    # until the producer's continuation finishes; detaching must not revoke
+    # the consumer's only path to the terminal event.
+    assert request_state.event_queue is event_queue
     await asyncio.sleep(0.02)
     assert not stream_task.done()
 
@@ -635,6 +642,8 @@ async def test_http_bridge_stream_waits_only_while_completed_delivery_is_active(
         with pytest.raises(RuntimeError, match="terminal persistence failed"):
             await asyncio.wait_for(terminal_task, timeout=1.0)
     event_blocks = await asyncio.wait_for(stream_task, timeout=1.0)
+
+    assert request_state.event_queue is None
 
     event_types = [
         payload["type"]
@@ -652,7 +661,7 @@ async def test_http_bridge_stream_waits_only_while_completed_delivery_is_active(
         finalize_request.assert_not_awaited()
     assert request_state.completed_delivery_scope is not None
     assert request_state.completed_delivery_scope.active is False
-    assert parse_websocket_json_text.call_count == 1
+    assert parse_websocket_event_payload.call_count == 1
     assert parse_sse_event_payload.call_count == 1
     suppression_messages = [
         record.getMessage()

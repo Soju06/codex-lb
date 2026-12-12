@@ -49,6 +49,10 @@ _await_result_deferring_cancellation = "scheduler"
 _cancel_and_track_cancelled_task = "scheduler"
 _cancel_http_bridge_reader_child = "scheduler_owner"
 _create_first_stream_probe_task = "scheduler"
+_HTTPBridgeLiveEventQueue = "scheduler"
+_enqueue_http_bridge_event = ["scheduler", "clock"]
+_enqueue_http_bridge_deferred_event = ["scheduler", "clock"]
+_next_http_bridge_event_block = "scheduler"
 _iter_account_capacity_recovery_wait = ["scheduler", "clock"]
 _iter_account_capacity_wait_sse = ["scheduler", "clock"]
 _iter_sse_event_blocks = ["scheduler", "clock"]
@@ -64,17 +68,18 @@ _wait_for_websocket_continuity_gap = ["scheduler", "clock"]
 
 [allowances.timing]  # per-rule counts of raw-sleep + raw-timeout + raw-task-spawn + missing-scheduler-kwarg; unlisted modules and rules = 0
 "app/core/utils/shared_future.py" = { raw-task-spawn = 1 }
-"app/modules/proxy/_service/compact.py" = { raw-sleep = 1, raw-timeout = 1, raw-task-spawn = 1 }
+"app/modules/proxy/_service/compact.py" = { raw-sleep = 1, raw-task-spawn = 1 }
 "app/modules/proxy/_service/http_bridge/mixin.py" = { raw-timeout = 1 }
 "app/modules/proxy/_service/realtime_live.py" = { raw-timeout = 2, raw-task-spawn = 3 }
 "app/modules/proxy/_service/request_log.py" = { raw-timeout = 1 }
 "app/modules/proxy/api.py" = { missing-scheduler-kwarg = 19 }
 "app/modules/proxy/http_bridge_event_batcher.py" = { raw-timeout = 3, raw-task-spawn = 3 }
+"app/modules/proxy/ring_lifecycle.py" = { raw-timeout = 2, raw-task-spawn = 1 }
 
 [allowances.clock]  # raw-clock-read; unlisted modules = 0
 "app/modules/proxy/_service/clock_budget.py" = 1
 "app/modules/proxy/_service/codex_control.py" = 2
-"app/modules/proxy/_service/compact.py" = 6
+"app/modules/proxy/_service/compact.py" = 5
 "app/modules/proxy/_service/file_ops.py" = 2
 "app/modules/proxy/_service/http_bridge/helpers.py" = 1
 "app/modules/proxy/_service/rate_limit.py" = 2
@@ -92,6 +97,7 @@ _wait_for_websocket_continuity_gap = ["scheduler", "clock"]
 "app/modules/proxy/images_service.py" = 2
 "app/modules/proxy/load_balancer.py" = 3
 "app/modules/proxy/rate_limit_cache.py" = 2
+"app/modules/proxy/ring_lifecycle.py" = 6
 ```
 <!-- proxy-timing-seams:end -->
 

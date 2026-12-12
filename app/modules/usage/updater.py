@@ -20,6 +20,7 @@ from app.core.balancer import (
     RATE_LIMITED_MIN_COOLDOWN_SECONDS,
     account_status_for_permanent_failure,
     plausible_rate_limit_reset_at,
+    reauth_reason_blocks_routing,
 )
 from app.core.clients.usage import UsageFetchError, fetch_usage
 from app.core.clients.usage_probe import send_usage_probe
@@ -319,8 +320,13 @@ class UsageUpdater:
         *,
         own_singleflight_sessions: bool = False,
         join_existing: bool | None = None,
-    ) -> bool:
-        """Refresh usage for all accounts. Returns True if usage rows were written.
+    ) -> AccountRefreshResult:
+        """Refresh usage for all accounts.
+
+        Returns an aggregate :class:`AccountRefreshResult`: ``usage_written``
+        is True when any account wrote usage rows; ``fetch_succeeded`` is
+        False when an upstream fetch failed or auth cooldown prevented it.
+        Freshness and REAUTH/DEACTIVATED skips leave it True.
 
         ``own_singleflight_sessions`` makes each detached singleflight refresh
         acquire and release its own DB session instead of using this updater's
@@ -334,6 +340,7 @@ class UsageUpdater:
             join_existing = not own_singleflight_sessions
 
         refreshed = False
+        fetch_succeeded = True
         now = utcnow()
         interval = USAGE_REFRESH_INTERVAL_SECONDS
         _prune_usage_refresh_auth_cooldowns()
@@ -341,6 +348,7 @@ class UsageUpdater:
             if account.status in (AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED):
                 continue
             if _is_usage_refresh_in_cooldown(account.id):
+                fetch_succeeded = False
                 continue
             latest = await self._freshness_usage_entry(account, latest_usage.get(account.id))
             bypass_freshness = _quota_recovery_should_bypass_freshness(account, latest=latest)
@@ -405,6 +413,8 @@ class UsageUpdater:
                 if join_existing:
                     await self._sync_account_from_repo(account)
                 refreshed = refreshed or result.usage_written
+                if not result.fetch_succeeded:
+                    fetch_succeeded = False
                 # Only cache when the upstream fetch actually succeeded.
                 # Transient errors (401 retry failure, 5xx, etc.) must not
                 # suppress retries within the interval.
@@ -420,8 +430,9 @@ class UsageUpdater:
                     exc_info=True,
                 )
                 # swallow per-account failures so the whole refresh loop keeps going
+                fetch_succeeded = False
                 continue
-        return refreshed
+        return AccountRefreshResult(usage_written=refreshed, fetch_succeeded=fetch_succeeded)
 
     async def force_refresh(
         self,
@@ -577,7 +588,12 @@ class UsageUpdater:
             return AccountRefreshResult(usage_written=False, fetch_succeeded=False)
 
     @staticmethod
-    def request_refresh(account_id: str) -> Coroutine[Any, Any, None] | None:
+    def last_requested_refresh_at(account_id: str) -> float:
+        """Return the last on-demand refresh start on the monotonic time scale."""
+        return _usage_request_refresh_deadlines.get(account_id, float("-inf")) - _REQUEST_REFRESH_DEBOUNCE_SECONDS
+
+    @staticmethod
+    def request_refresh(account_id: str, *, join_inflight: bool = False) -> Coroutine[Any, Any, None] | None:
         """Return an immediate background refresh for ``account_id``, or ``None`` when suppressed.
 
         The caller schedules the coroutine as a tracked task. It loads the
@@ -586,8 +602,11 @@ class UsageUpdater:
         either singleflight lane (the scheduler's caller-session key or the
         owned-session key) instead of fetching again. Repeats within
         ``_REQUEST_REFRESH_DEBOUNCE_SECONDS`` are dropped, as are accounts in
-        auth cooldown.
+        auth cooldown. A routing waiter may join an active fetch even while
+        another request owns the debounce window.
         """
+        if join_inflight and (active := _requested_refresh_inflight(account_id)) is not None:
+            return _wait_for_requested_refresh(account_id, active)
         if _is_usage_refresh_in_cooldown(account_id):
             return None
         now = time.monotonic()
@@ -595,7 +614,7 @@ class UsageUpdater:
         if deadline is not None and deadline > now:
             return None
         _usage_request_refresh_deadlines[account_id] = now + _REQUEST_REFRESH_DEBOUNCE_SECONDS
-        return _run_requested_refresh(account_id)
+        return _run_requested_refresh(account_id, record_on_completion=join_inflight)
 
     async def _refresh_account_if_stale(
         self,
@@ -794,7 +813,6 @@ class UsageUpdater:
 
         if payload is None:
             return AccountRefreshResult(usage_written=False, fetch_succeeded=False)
-
         received_at = utcnow()
         fetch_started_at = payload.request_started_at or fetch_started_at
         if await _payload_mismatches_account_slot(account, payload):
@@ -846,6 +864,7 @@ class UsageUpdater:
                             used_percent=merged_window.used_percent,
                             reset_at=merged_window.reset_at,
                             window_minutes=merged_window.window_minutes,
+                            recorded_at=fetch_started_at,
                         )
                 current_quota_keys = {name for name, _ in current_entries}
                 existing_quota_keys = await _list_additional_usage_quota_keys(
@@ -895,6 +914,7 @@ class UsageUpdater:
             return AccountRefreshResult(usage_written=additional_synced)
         credits_has, credits_unlimited, credits_balance = _credits_snapshot(payload)
         snapshot_windows: list[UsageWindowWrite] = []
+        primary_written = bool(primary and primary.used_percent is not None)
 
         if primary and primary.used_percent is not None:
             snapshot_windows.append(
@@ -902,8 +922,8 @@ class UsageUpdater:
                     window="primary",
                     used_percent=float(primary.used_percent),
                     reset_at=_reset_at(primary.reset_at, primary.reset_after_seconds, now_epoch),
-                    window_minutes=_window_minutes(primary.limit_window_seconds),
                     reset_at_is_absolute=primary.reset_at is not None,
+                    window_minutes=_window_minutes(primary.limit_window_seconds),
                     response_received_at=received_at,
                     credits_has=credits_has,
                     credits_unlimited=credits_unlimited,
@@ -912,14 +932,21 @@ class UsageUpdater:
             )
 
         if secondary and secondary.used_percent is not None:
+            # Mirror live ingestion: credits normally ride the primary row. A
+            # secondary-only snapshot must still carry fresh credit state so a
+            # negative report overrides any older primary balance.
+            secondary_carries_credits = not primary_written
             snapshot_windows.append(
                 UsageWindowWrite(
                     window="secondary",
                     used_percent=float(secondary.used_percent),
                     reset_at=_reset_at(secondary.reset_at, secondary.reset_after_seconds, now_epoch),
-                    window_minutes=_window_minutes(secondary.limit_window_seconds),
                     reset_at_is_absolute=secondary.reset_at is not None,
+                    window_minutes=_window_minutes(secondary.limit_window_seconds),
                     response_received_at=received_at,
+                    credits_has=credits_has if secondary_carries_credits else None,
+                    credits_unlimited=credits_unlimited if secondary_carries_credits else None,
+                    credits_balance=credits_balance if secondary_carries_credits else None,
                 )
             )
 
@@ -929,8 +956,8 @@ class UsageUpdater:
                     window="monthly",
                     used_percent=float(monthly.used_percent),
                     reset_at=_reset_at(monthly.reset_at, monthly.reset_after_seconds, now_epoch),
-                    window_minutes=_window_minutes(monthly.limit_window_seconds),
                     reset_at_is_absolute=monthly.reset_at is not None,
+                    window_minutes=_window_minutes(monthly.limit_window_seconds),
                     response_received_at=received_at,
                     credits_has=credits_has,
                     credits_unlimited=credits_unlimited,
@@ -944,6 +971,10 @@ class UsageUpdater:
             recorded_at=fetch_started_at,
         )
         usage_written = any(_usage_entry_written(entry) for entry in entries)
+        if usage_written:
+            # The committed snapshot must be visible even if status recovery fails.
+            # The refresh caller still owns cross-replica invalidation.
+            get_account_selection_cache().invalidate(propagate=False)
         confirmed = False
         if _block_marker(account) == original_block and not _block_may_postdate(
             account, naive_utc_to_epoch(fetch_started_at)
@@ -1089,7 +1120,7 @@ class UsageUpdater:
         reset_credit_snapshot: tuple[datetime, tuple[int, ...]] | None = None,
         can_override_quota_cooldown: bool = False,
     ) -> bool:
-        if not self._auth_manager:
+        if not self._auth_manager or reauth_reason_blocks_routing(account.deactivation_reason):
             return False
         expected_usage_snapshot = reset_credit_snapshot
         confirmed_redemption = reset_credit_snapshot is not None and can_override_quota_cooldown
@@ -1206,13 +1237,34 @@ class UsageUpdater:
         return True
 
 
-async def _run_requested_refresh(account_id: str) -> None:
+def _requested_refresh_inflight(account_id: str) -> asyncio.Task[AccountRefreshResult] | None:
+    return _USAGE_REFRESH_SINGLEFLIGHT.inflight(
+        _usage_refresh_singleflight_key(account_id)
+    ) or _USAGE_REFRESH_SINGLEFLIGHT.inflight(
+        _usage_refresh_singleflight_key(account_id, own_singleflight_session=True)
+    )
+
+
+async def _wait_for_requested_refresh(account_id: str, task: asyncio.Task[AccountRefreshResult]) -> None:
+    try:
+        result = await wait_on_shared_future(task)
+    except Exception:
+        logger.warning("Requested usage refresh failed account_id=%s", account_id, exc_info=True)
+        return
+    _record_requested_refresh(account_id, result)
+
+
+async def _run_requested_refresh(account_id: str, *, record_on_completion: bool = False) -> None:
     async def refresh_factory() -> AccountRefreshResult:
         loaded = await UsageUpdater._load_owned_session_updater(account_id)
         if loaded is None:
             return AccountRefreshResult(usage_written=False, fetch_succeeded=False)
         updater, account = loaded
-        return await updater._refresh_account(account, usage_account_id=account.chatgpt_account_id)
+        result = await updater._refresh_account(account, usage_account_id=account.chatgpt_account_id)
+        # The shared fetch can finish after its routing waiter times out.
+        if record_on_completion:
+            _record_requested_refresh(account_id, result)
+        return result
 
     try:
         # Two singleflight lanes exist per account: the scheduler (and
@@ -1222,15 +1274,17 @@ async def _run_requested_refresh(account_id: str) -> None:
         # concurrent fetch, so it joins a scheduler refresh already in flight
         # and otherwise runs on the owned-session key, where ``join_existing``
         # never queues a successor fetch.
-        scheduler_refresh = _USAGE_REFRESH_SINGLEFLIGHT.inflight(_usage_refresh_singleflight_key(account_id))
-        if scheduler_refresh is not None:
-            result = await wait_on_shared_future(scheduler_refresh)
+        active = _requested_refresh_inflight(account_id)
+        if active is not None:
+            await _wait_for_requested_refresh(account_id, active)
         else:
             result = await _USAGE_REFRESH_SINGLEFLIGHT.run(
                 _usage_refresh_singleflight_key(account_id, own_singleflight_session=True),
                 refresh_factory,
                 join_existing=True,
             )
+            if not record_on_completion:
+                _record_requested_refresh(account_id, result)
     except Exception as exc:
         logger.warning(
             "Requested usage refresh failed account_id=%s request_id=%s error=%s",
@@ -1240,6 +1294,9 @@ async def _run_requested_refresh(account_id: str) -> None:
             exc_info=True,
         )
         return
+
+
+def _record_requested_refresh(account_id: str, result: AccountRefreshResult) -> None:
     if result.fetch_succeeded:
         _last_successful_refresh[account_id] = utcnow()
         _clear_usage_refresh_auth_cooldown(account_id)
@@ -1531,6 +1588,7 @@ async def _add_additional_usage_entry(
     used_percent: float,
     reset_at: int | None,
     window_minutes: int | None,
+    recorded_at: datetime | None = None,
 ) -> None:
     await repo.add_entry(
         account_id=account_id,
@@ -1541,6 +1599,7 @@ async def _add_additional_usage_entry(
         used_percent=used_percent,
         reset_at=reset_at,
         window_minutes=window_minutes,
+        recorded_at=recorded_at,
     )
 
 

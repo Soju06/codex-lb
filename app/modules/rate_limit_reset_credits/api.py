@@ -402,11 +402,11 @@ async def _redeem_soonest_reset_credit_locked(
         # leaves a durable pin any replica can reuse.
         credit_id = await pin_redeem_request(account.id, redeem_request_id, credit.id)
 
-    reset_credit_baseline = await capture_reset_credit_baseline(BackgroundUsageRepository(), redeem_account.id)
     # Captured before the consume request: a 429 recorded after this point may
     # postdate the reset, and a refresh recorded after it may already carry the
     # post-reset deadline, so neither can count as evidence.
     redeem_started_at = time.time()
+    reset_credit_baseline = await capture_reset_credit_baseline(BackgroundUsageRepository(), redeem_account.id)
     try:
         result = await effective_consume_fn(
             access_token,

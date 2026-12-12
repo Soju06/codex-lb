@@ -32,9 +32,13 @@ from app.core.balancer import (
     ResetPreferenceWindow,
     RoutingStrategy,
 )
-from app.core.clock import Clock
+from app.core.clock import Clock, Scheduler
 from app.core.crypto import TokenEncryptor
 from app.db.models import Account, AdditionalUsageHistory, UsageHistory
+from app.modules.proxy._load_balancer.quota_selection import (
+    WeeklyQuotaDiscovery,
+    effective_standard_windows,
+)
 from app.modules.proxy._load_balancer.sticky_selection import (
     SelectionInputsProtocol,
     _account_cap_error_code,
@@ -65,6 +69,8 @@ class StatesBuilder(Protocol):
         latest_primary: Mapping[str, UsageHistory | AdditionalUsageHistory],
         latest_secondary: Mapping[str, UsageHistory | AdditionalUsageHistory],
         latest_monthly: Mapping[str, UsageHistory],
+        standard_latest_primary: Mapping[str, UsageHistory] | None = None,
+        standard_latest_secondary: Mapping[str, UsageHistory] | None = None,
         runtime: dict[str, RuntimeState],
         now: float | None = None,
         routing_policy_override: str | None = None,
@@ -79,6 +85,7 @@ class StatesBuilder(Protocol):
 
 class OpportunisticAdmissionOwner(Protocol):
     _clock: Clock
+    _scheduler: Scheduler
     _encryptor: TokenEncryptor
     _runtime: dict[str, RuntimeState]
     _runtime_lock: asyncio.Lock
@@ -143,9 +150,8 @@ def detached_runtime_snapshot(
     """Copy the runtime as ordinary selection would see it, without touching the live entries.
 
     Every mutable container is copied so a state build on the snapshot can never
-    write through, and leases older than their stale TTL (``now`` is the monotonic
-    clock the leases were acquired on) are expired on the copy the way the live
-    reclaim expires them before it builds states.
+    write through. Stale eligibility uses the same monotonic clock and lease
+    rule as live reclaim.
     """
     snapshot: dict[str, RuntimeState] = {}
     for account_id, runtime in runtime_by_account.items():
@@ -171,7 +177,7 @@ def detached_runtime_snapshot(
             tps_weights=None if runtime.tps_weights is None else dict(runtime.tps_weights),
         )
         for lease in list((detached.leases or {}).values()):
-            if now - lease.acquired_at >= stale_lease_ttl_seconds(lease.kind):
+            if lease.is_stale(now=now, ttl_seconds=stale_lease_ttl_seconds(lease.kind)):
                 apply_lease_release(detached, lease)
         snapshot[account_id] = detached
     return snapshot
@@ -227,11 +233,13 @@ def _observe_selection_states(
     answer — are identical to a live build.
     """
     runtime_snapshot = owner.account_runtime_snapshot(routing_tunables=routing_tunables)
-    return build_states(
+    states, account_map = build_states(
         accounts=selection_inputs.accounts,
         latest_primary=selection_inputs.latest_primary,
         latest_secondary=selection_inputs.latest_secondary,
         latest_monthly=selection_inputs.latest_monthly,
+        standard_latest_primary=getattr(selection_inputs, "standard_latest_primary", None),
+        standard_latest_secondary=getattr(selection_inputs, "standard_latest_secondary", None),
         runtime=runtime_snapshot,
         now=owner._clock.time(),
         routing_policy_override=selection_inputs.routing_policy_override,
@@ -244,6 +252,9 @@ def _observe_selection_states(
         # would repeat the transition on the next live build.
         log_weight_transitions=False,
     )
+    for state in states:
+        state.weekly_subscription_used = selection_inputs.weekly_used(state.account_id)
+    return states, account_map
 
 
 def _account_cap_closed(
@@ -278,17 +289,75 @@ async def run_opportunistic_admission(
     *,
     request: OpportunisticAdmissionRequest,
 ) -> OpportunisticAdmissionOutcome:
-    selection_inputs = await owner._load_selection_inputs(
-        model=request.model,
-        service_tier=request.service_tier,
-        account_ids=request.account_ids,
+    weekly_quota_discovery = (
+        WeeklyQuotaDiscovery(scheduler=owner._scheduler) if request.routing_strategy == "weekly_first" else None
     )
-    if selection_inputs.error_code is not None and not selection_inputs.accounts:
-        return OpportunisticAdmissionOutcome(
-            account=None,
-            error_message=selection_inputs.error_message,
-            error_code=selection_inputs.error_code,
+
+    async def _load_inputs() -> tuple[SelectionInputsProtocol, OpportunisticAdmissionOutcome | None]:
+        if weekly_quota_discovery is not None:
+            weekly_quota_discovery.reset_candidates()
+        selection_inputs = await owner._load_selection_inputs(
+            model=request.model,
+            service_tier=request.service_tier,
+            account_ids=request.account_ids,
         )
+        if selection_inputs.error_code is not None and not selection_inputs.accounts:
+            return selection_inputs, OpportunisticAdmissionOutcome(
+                account=None,
+                error_message=selection_inputs.error_message,
+                error_code=selection_inputs.error_code,
+            )
+        if weekly_quota_discovery is not None and selection_inputs.accounts:
+            now = owner._clock.time()
+            probe_states: list[AccountState] | None = None
+            if not request.observe_only:
+                async with owner._runtime_lock:
+                    probe_states, _ = _observe_selection_states(
+                        owner,
+                        selection_inputs,
+                        build_states=request.build_states,
+                        routing_tunables=request.routing_tunables,
+                        soft_drain_enabled=request.soft_drain_enabled,
+                        model=request.model,
+                    )
+            candidates, weekly_quota = weekly_quota_discovery.evaluate(
+                selection_inputs.accounts,
+                effective_standard_windows(
+                    accounts=selection_inputs.accounts,
+                    standard_windows=selection_inputs.standard_windows,
+                    latest_primary=selection_inputs.latest_primary,
+                    latest_secondary=selection_inputs.latest_secondary,
+                    ignore_standard_quota_status=selection_inputs.ignore_standard_quota_status,
+                ),
+                monthly_windows=selection_inputs.latest_monthly,
+                excluded_ids=set(),
+                required_account_id=None,
+                now_epoch=int(now),
+                states=probe_states,
+                now=now,
+                lease_kind=request.lease_kind,
+                caps=request.concurrency_caps,
+                stream_reserve_slots=request.stream_reserve_slots,
+                traffic_class=TRAFFIC_CLASS_OPPORTUNISTIC,
+            )
+            if (
+                not request.observe_only
+                and weekly_quota_discovery.should_refresh_before_selection
+                and await weekly_quota_discovery.refresh()
+            ):
+                return await _load_inputs()
+            selection_inputs = selection_inputs.with_weekly_quota(accounts=candidates, weekly_quota=weekly_quota)
+            if not candidates:
+                return selection_inputs, OpportunisticAdmissionOutcome(
+                    account=None,
+                    error_message="No confirmed subscription quota or eligible purchased credits",
+                    error_code=OPPORTUNISTIC_BURN_WINDOW_CLOSED,
+                )
+        return selection_inputs, None
+
+    selection_inputs, error_outcome = await _load_inputs()
+    if error_outcome is not None:
+        return error_outcome
     if request.observe_only:
         states, account_map = _observe_selection_states(
             owner,
@@ -302,18 +371,25 @@ async def run_opportunistic_admission(
         if cap_closed is not None:
             return cap_closed
     else:
-        async with owner._runtime_lock:
-            states, account_map = owner._prepare_sticky_selection_states(
-                selection_inputs,
-                required_account_id=None,
-                redact_sensitive_details=False,
-                routing_tunables=request.routing_tunables,
-                soft_drain_enabled=request.soft_drain_enabled,
-                model=request.model,
-            )
-            selection_states, cap_closed = _account_cap_closed(request, states)
-            if cap_closed is not None:
-                return cap_closed
+        while True:
+            async with owner._runtime_lock:
+                states, account_map = owner._prepare_sticky_selection_states(
+                    selection_inputs,
+                    required_account_id=None,
+                    redact_sensitive_details=False,
+                    routing_tunables=request.routing_tunables,
+                    soft_drain_enabled=request.soft_drain_enabled,
+                    model=request.model,
+                )
+                selection_states, cap_closed = _account_cap_closed(request, states)
+            if cap_closed is None:
+                break
+            if weekly_quota_discovery is not None and await weekly_quota_discovery.refresh():
+                selection_inputs, error_outcome = await _load_inputs()
+                if error_outcome is not None:
+                    return error_outcome
+                continue
+            return cap_closed
     result = _select_account_preferring_budget_safe(
         selection_states,
         prefer_earlier_reset=request.prefer_earlier_reset_accounts,
@@ -326,6 +402,7 @@ async def run_opportunistic_admission(
         traffic_class=TRAFFIC_CLASS_OPPORTUNISTIC,
         ignore_standard_quota=False,
         usage_exhaustion_states=states,
+        now=owner._clock.time(),
     )
     if result.account is None:
         if result.error_code == USAGE_LIMIT_REACHED:

@@ -9,7 +9,7 @@ import math
 import os
 import shutil
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Protocol, cast
@@ -213,6 +213,7 @@ class NativeWebSocketMessage:
     payload: dict[str, JsonValue] | None = None
     routing: NativeWebSocketRoutingMetadata | None = None
     close_frame_received: bool = False
+    payload_has_finite_numbers: bool | None = field(default=None, compare=False)
 
 
 def _websocket_message_payload_size(item: NativeWebSocketMessage | BaseException) -> int:
@@ -629,6 +630,7 @@ class NativeEgressWebSocket:
                     payload = item.get("payload")
                     response_id = item.get("payload_response_id")
                     sequence = item.get("sequence_number")
+                    payload_has_finite_numbers = item.get("payload_has_finite_numbers")
                     if (
                         not isinstance(text, str)
                         or "event_type" not in item
@@ -638,6 +640,7 @@ class NativeEgressWebSocket:
                         or (response_id is not None and not isinstance(response_id, str))
                         or "sequence_number" not in item
                         or (sequence is not None and type(sequence) is not int)
+                        or (payload_has_finite_numbers is not None and type(payload_has_finite_numbers) is not bool)
                     ):
                         raise NativeEgressProtocolError("native Responses websocket event is invalid")
                     self._queue_message(
@@ -648,6 +651,7 @@ class NativeEgressWebSocket:
                             event_type=kind,
                             payload=cast(dict[str, JsonValue], payload),
                             routing=NativeWebSocketRoutingMetadata(response_id, sequence),
+                            payload_has_finite_numbers=payload_has_finite_numbers,
                         )
                     )
                     continue
@@ -1334,17 +1338,49 @@ def _websocket_error_from_event(event: Mapping[str, object]) -> NativeEgressErro
     )
 
 
+_NON_FINITE_JSON_CONSTANTS = {
+    "NaN": math.nan,
+    "Infinity": math.inf,
+    "-Infinity": -math.inf,
+}
+
+
 async def _read_event(stdout: asyncio.StreamReader) -> dict[str, object]:
     line = await stdout.readline()
     if not line:
         raise NativeEgressProtocolError("native helper closed its stream unexpectedly")
+    non_finite_number = False
     try:
-        value = json.loads(line)
+        if b'"websocket_responses_text"' in line:
+            # Inspect every float token before duplicate keys collapse while
+            # leaving other IPC event types on the unhooked fast path.
+            def _track_float(raw: str) -> float:
+                nonlocal non_finite_number
+                parsed = float(raw)
+                if not math.isfinite(parsed):
+                    non_finite_number = True
+                return parsed
+
+            def _track_constant(raw: str) -> float:
+                nonlocal non_finite_number
+                non_finite_number = True
+                return _NON_FINITE_JSON_CONSTANTS[raw]
+
+            value = json.loads(
+                line,
+                parse_float=_track_float,
+                parse_constant=_track_constant,
+            )
+        else:
+            value = json.loads(line)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise NativeEgressProtocolError("native helper emitted invalid JSON") from exc
     if not isinstance(value, dict):
         raise NativeEgressProtocolError("native helper event must be a JSON object")
-    return cast(dict[str, object], value)
+    result = cast(dict[str, object], value)
+    if result.get("type") == "websocket_responses_text":
+        result["payload_has_finite_numbers"] = not non_finite_number
+    return result
 
 
 async def _stop_process(process: asyncio.subprocess.Process) -> None:

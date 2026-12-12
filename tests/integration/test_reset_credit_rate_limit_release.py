@@ -927,12 +927,27 @@ async def test_omitted_exhausted_secondary_after_credit(async_client, monkeypatc
         await _assert_rate_limited(account_id)
 
 
+@pytest.mark.parametrize("cooldown_expired", [False, True], ids=["active-cooldown", "expired-cooldown"])
 @pytest.mark.asyncio
-async def test_newer_exhausted_live_usage_blocks_older_reset_poll(async_client, monkeypatch) -> None:
+async def test_newer_exhausted_live_usage_blocks_older_reset_poll(
+    async_client, monkeypatch, cooldown_expired: bool
+) -> None:
     from app.modules.usage.repository import UsageRepository, UsageWindowWrite
 
-    account_id = await _blocked_account(async_client, "newer-live-usage")
+    account_id = await _blocked_account(async_client, f"newer-live-usage-{cooldown_expired}")
     fetch_started = utcnow() - timedelta(seconds=2)
+    if cooldown_expired:
+        expired_now = int(utcnow().replace(tzinfo=timezone.utc).timestamp())
+        async with SessionLocal() as session:
+            await session.execute(
+                update(Account)
+                .where(Account.id == account_id)
+                .values(reset_at=expired_now - 60, blocked_at=expired_now - 3600)
+            )
+            await session.execute(
+                update(UsageHistory).where(UsageHistory.account_id == account_id).values(reset_at=expired_now - 60)
+            )
+            await session.commit()
 
     async def fetch(**_kwargs):
         async with SessionLocal() as session:
@@ -1000,11 +1015,14 @@ async def test_identical_live_exhaustion_during_poll_keeps_reset_block(async_cli
         await ingestor.stop()
 
 
+@pytest.mark.parametrize("reset_offset", [-60, 60])
 @pytest.mark.asyncio
-async def test_relative_baseline_cannot_prove_reset_of_blocked_window(async_client, monkeypatch) -> None:
+async def test_relative_baseline_cannot_prove_reset_of_blocked_window(
+    async_client, monkeypatch, reset_offset: int
+) -> None:
     from app.modules.usage.updater import UsageUpdater
 
-    account_id = await _blocked_account(async_client, "relative-baseline")
+    account_id = await _blocked_account(async_client, f"relative-baseline-{reset_offset}")
     async with SessionLocal() as session:
         account = await session.get(Account, account_id)
         assert account is not None and account.reset_at is not None
@@ -1028,7 +1046,7 @@ async def test_relative_baseline_cannot_prove_reset_of_blocked_window(async_clie
         assert await UsageUpdater(BackgroundUsageRepository()).force_refresh(account)
 
     async def fetch_absolute(**_kwargs):
-        return await _fresh_weekly_usage(reset_at=deadline + 60)
+        return await _fresh_weekly_usage(reset_at=deadline + reset_offset)
 
     monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch_absolute)
     await _patch_dashboard_redeem(monkeypatch, code="reset", windows_reset=1)

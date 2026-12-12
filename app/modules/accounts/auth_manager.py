@@ -26,7 +26,11 @@ from app.core.auth.refresh import (
     refresh_access_token,
     should_refresh,
 )
-from app.core.balancer import PERMANENT_FAILURE_CODES, account_status_for_permanent_failure
+from app.core.balancer import (
+    PERMANENT_FAILURE_CODES,
+    account_status_for_permanent_failure,
+    reauth_reason_blocks_routing,
+)
 from app.core.crypto import TokenEncryptor
 from app.core.plan_types import coerce_account_plan_type
 from app.core.upstream_proxy import UpstreamProxyRouteError, resolve_upstream_route
@@ -36,6 +40,7 @@ from app.db.models import Account, AccountProxyBinding, AccountStatus
 from app.db.session import get_background_session
 from app.modules.accounts.refresh_claims import RefreshClaimCoordinatorPort, get_refresh_claim_coordinator
 from app.modules.proxy.account_cache import get_account_selection_cache, mark_account_routing_unavailable
+from app.modules.proxy.account_eligibility import account_access_token_expires_at
 from app.modules.proxy.work_admission import ADMISSION_WAIT_TIMEOUT_SECONDS
 
 
@@ -183,6 +188,27 @@ def _token_refresh_claim_ttl_seconds() -> float:
 # token; it must fail closed and surface the terminal state instead.
 _TERMINAL_REFRESH_STATUSES = frozenset({AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED})
 
+# These describe the refresh credential, not an upstream rejection of the
+# access token or termination of the account/session. Only ordinary preflight
+# callers may try a still-unexpired access token after these failures.
+_REFRESH_CREDENTIAL_FAILURE_CODES = frozenset(
+    {
+        "refresh_token_expired",
+        "refresh_token_reused",
+        "refresh_token_invalidated",
+        "invalid_refresh_token",
+        "invalid_grant",
+    }
+)
+
+
+# Preserve the committed diagnosis when an overlapping OAuth exchange reports
+# only a refresh-credential failure. The two session-ended codes share a reason.
+_SESSION_INVALIDATION_CODE_BY_REASON = {
+    PERMANENT_FAILURE_CODES[code]: code
+    for code in ("token_invalidated", "token_expired", "app_session_terminated", "account_auth_invalidated")
+}
+
 
 _RefreshSingleflightKey: TypeAlias = tuple[str, str]
 
@@ -307,10 +333,39 @@ class AuthManager:
 
     async def ensure_fresh(self, account: Account, *, force: bool = False) -> Account:
         if force or (account.status != AccountStatus.REAUTH_REQUIRED and should_refresh(account.last_refresh)):
-            account = await _REFRESH_SINGLEFLIGHT.run(
-                _refresh_singleflight_key(self._encryptor, account),
-                lambda: self._run_refresh(account),
-            )
+            ordinary_active_preflight = not force and account.status == AccountStatus.ACTIVE
+            try:
+                account = await _REFRESH_SINGLEFLIGHT.run(
+                    _refresh_singleflight_key(self._encryptor, account),
+                    lambda: self._run_refresh(account),
+                )
+                if ordinary_active_preflight and account.status == AccountStatus.PAUSED:
+                    raise RefreshError("account_paused", f"Account {account.id} is paused", False)
+            except RefreshError as exc:
+                if (
+                    not ordinary_active_preflight
+                    or not exc.is_permanent
+                    or exc.code not in _REFRESH_CREDENTIAL_FAILURE_CODES
+                ):
+                    raise
+                # Keep recovery outside singleflight: a forced caller sharing
+                # this exchange must still fail after an upstream auth rejection.
+                # Re-read because the owned refresh task (or a peer) may have
+                # updated a different ORM instance. Never clear its warning.
+                latest = await self._repo.get_by_id_fresh(account.id)
+                if (
+                    latest is None
+                    or latest.status != AccountStatus.REAUTH_REQUIRED
+                    or latest.deactivation_reason != PERMANENT_FAILURE_CODES[exc.code]
+                ):
+                    raise
+                try:
+                    expires_at = account_access_token_expires_at(latest, self._encryptor)
+                except (OverflowError, ValueError):
+                    expires_at = None
+                if expires_at is None or expires_at <= time.time():
+                    raise
+                account = _adopt_account_row(account, latest)
         return await self._ensure_chatgpt_account_id(account)
 
     async def _run_refresh(self, account: Account) -> Account:
@@ -1030,8 +1085,8 @@ class AuthManager:
         adopted as a peer rotation.
         """
         latest = await self._repo.get_by_id_fresh(account.id)
-        if latest is None:
-            # Account row is gone; nothing to downgrade.
+        if latest is None or latest.status == AccountStatus.PAUSED:
+            # Account row is gone or paused; never downgrade a paused account.
             return None
         if (
             _refresh_token_material_fingerprint(self._encryptor, latest.refresh_token_encrypted)
@@ -1041,6 +1096,13 @@ class AuthManager:
         reason = PERMANENT_FAILURE_CODES.get(exc.code, exc.message)
         status = account_status_for_permanent_failure(exc.code)
         for attempt in range(_TOKEN_CAS_MAX_ATTEMPTS):
+            if latest.status == AccountStatus.PAUSED:
+                return None
+            if exc.code in _REFRESH_CREDENTIAL_FAILURE_CODES and latest.status == AccountStatus.REAUTH_REQUIRED:
+                peer_reason = latest.deactivation_reason
+                peer_code = _SESSION_INVALIDATION_CODE_BY_REASON.get(peer_reason) if peer_reason is not None else None
+                if peer_code is not None and peer_reason is not None:
+                    raise RefreshError(peer_code, peer_reason, True) from exc
             # The FIRST status CAS always runs so a genuine permanent failure is
             # persisted best-effort. The RETRIES are additionally bounded by the
             # claim/caller deadline (not just the attempt count): the status
@@ -1080,14 +1142,16 @@ class AuthManager:
             if applied:
                 account.status = status
                 account.deactivation_reason = reason
-                if status == AccountStatus.DEACTIVATED:
+                if status == AccountStatus.DEACTIVATED or (
+                    status == AccountStatus.REAUTH_REQUIRED and reauth_reason_blocks_routing(reason)
+                ):
                     mark_account_routing_unavailable(account.id)
                 get_account_selection_cache().invalidate()
                 return None
             # CAS missed: the freshly observed account state changed between the
             # re-read and the write. Re-read to decide why.
             latest = await self._repo.get_by_id_fresh(account.id)
-            if latest is None:
+            if latest is None or latest.status == AccountStatus.PAUSED:
                 return None
             if (
                 _refresh_token_material_fingerprint(self._encryptor, latest.refresh_token_encrypted)

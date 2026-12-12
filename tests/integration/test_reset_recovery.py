@@ -622,7 +622,8 @@ async def test_account_badge_uses_same_replica_runtime_before_selection(async_cl
         pytest.param("plus", 300, 4, "rate_limited", id="expired-primary-newer-than-weekly"),
         pytest.param("plus", 300, 1, "active", id="weekly-newer-than-expired-primary"),
         pytest.param("free", 10080, None, "active", id="weekly-only-primary-row"),
-        pytest.param("free", 300, 4, "rate_limited", id="zero-capacity-primary-evidence"),
+        pytest.param("free", 300, 4, "active", id="zero-capacity-post-block-weekly"),
+        pytest.param("free", 300, 20, "rate_limited", id="zero-capacity-primary-evidence"),
     ],
 )
 async def test_account_badge_and_routing_agree_on_primary_evidence(

@@ -6,6 +6,7 @@ const RoutingStrategySchema = z.enum([
   "usage_weighted",
   "round_robin",
   "capacity_weighted",
+  "weekly_first",
   "sequential_drain",
   "reset_drain",
   "single_account",
@@ -79,6 +80,7 @@ export const DashboardSettingsSchema = z
     autoRedeemResetCreditsBeforeExpiry: z.boolean().optional().default(false),
     showResetCreditExpiryBadge: z.boolean().optional().default(true),
     routingStrategy: RoutingStrategySchema.optional().default("usage_weighted"),
+    subagentAccountPreference: z.enum(["off", "parent_bound_only", "always"]).optional().default("off"),
     relativeAvailabilityPower: z.number().positive().optional().default(2),
     relativeAvailabilityTopK: z
       .number()
@@ -159,10 +161,10 @@ export const DashboardSettingsSchema = z
     limitWarmupCooldownSeconds: z.number().int().min(60).optional().default(3600),
     limitWarmupExhaustedThresholdPercent: z
       .number()
-      .positive()
+      .nonnegative()
       .max(100)
       .optional()
-      .default(99),
+      .default(0),
     limitWarmupIdleThresholdPercent: z
       .number()
       .positive()
@@ -192,6 +194,7 @@ export const DashboardSettingsSchema = z
     upstreamConnectTimeoutSeconds: z.number().optional().default(8),
     proxyRequestBudgetSeconds: z.number().optional().default(600),
     compactRequestBudgetSeconds: z.number().optional().default(180),
+    compactRequestBudgetInheritedSeconds: z.number().optional(),
     transcriptionRequestBudgetSeconds: z.number().optional().default(120),
     streamIdleTimeoutSeconds: z.number().optional().default(7200),
     proxyDownstreamWebsocketIdleTimeoutSeconds: z.number().optional().default(120),
@@ -271,6 +274,7 @@ export const SettingsUpdateRequestSchema = z
     autoRedeemResetCreditsBeforeExpiry: z.boolean().optional(),
     showResetCreditExpiryBadge: z.boolean().optional(),
     routingStrategy: RoutingStrategySchema.optional(),
+    subagentAccountPreference: z.enum(["off", "parent_bound_only", "always"]).optional(),
     relativeAvailabilityPower: z.number().positive().optional(),
     relativeAvailabilityTopK: z.number().int().min(1).max(20).optional(),
     singleAccountId: z.string().nullable().optional(),
@@ -308,7 +312,7 @@ export const SettingsUpdateRequestSchema = z
     limitWarmupModel: LimitWarmupModelSchema.optional(),
     limitWarmupPrompt: LimitWarmupPromptSchema.optional(),
     limitWarmupCooldownSeconds: z.number().int().min(60).optional(),
-    limitWarmupExhaustedThresholdPercent: z.number().positive().max(100).optional(),
+    limitWarmupExhaustedThresholdPercent: z.number().nonnegative().max(100).optional(),
     limitWarmupIdleThresholdPercent: z.number().positive().max(100).optional(),
     limitWarmupMinAvailablePercent: z.number().positive().max(100).optional(),
     weeklyPaceWorkingDays: WeeklyPaceWorkingDaysValueSchema.optional(),

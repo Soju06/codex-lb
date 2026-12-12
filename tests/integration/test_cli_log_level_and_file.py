@@ -7,7 +7,6 @@ start and cannot be observed through an in-process ASGI client.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import re
@@ -85,13 +84,14 @@ def _run_server(
         if ws_probe is not None:
             # A real WebSocket handshake with a distinctive header value: uvicorn's
             # DEBUG protocol tracing would echo request headers into the log.
-            with contextlib.suppress(Exception):
-                with ws_connect(
-                    f"ws://127.0.0.1:{port}/backend-api/codex/responses",
-                    additional_headers={"X-Codex-LB-Test-Probe": ws_probe},
-                    open_timeout=5,
-                ):
-                    pass
+            with ws_connect(
+                f"ws://127.0.0.1:{port}/backend-api/codex/responses",
+                additional_headers={"X-Codex-LB-Test-Probe": ws_probe},
+                open_timeout=5,
+                proxy=None,
+            ) as ws:
+                assert ws.response is not None
+                assert ws.response.status_code == 101
     finally:
         proc.terminate()
         try:

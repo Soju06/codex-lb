@@ -105,6 +105,10 @@ from app.core.resilience.network_recovery import (
     is_proxy_endpoint_failure,
     process_network_error_code,
 )
+from app.core.resilience.overload import (
+    LOCAL_OVERLOAD_RETRY_AFTER_SECONDS,
+    local_overload_error,
+)
 from app.core.resilience.toggles import current_resilience_toggles
 from app.core.types import JsonObject, JsonValue
 from app.core.upstream_proxy import ResolvedUpstreamRoute
@@ -238,6 +242,250 @@ UPSTREAM_RESPONSE_CREATE_MAX_BYTES: Final[int] = MAX_SSE_EVENT_BYTES - 1 * 1024 
 _BLOCKED_LITERAL_HOSTS = {"localhost", "localhost.localdomain"}
 _UPSTREAM_RESPONSE_CREATE_MAX_BYTES = UPSTREAM_RESPONSE_CREATE_MAX_BYTES
 _UPSTREAM_RESPONSE_CREATE_WARN_BYTES = int(_UPSTREAM_RESPONSE_CREATE_MAX_BYTES * 0.8)
+# Aggregate cap on serialized ``response.create`` bytes held in flight across
+# concurrent upstream websocket streams (issue #2688). The per-request cap
+# above bounds one request at 15 MiB, but with ``backpressure`` off the proxy
+# admits any number of them, so memory still grows as request size x
+# concurrent requests x retries. Four max-size requests (60 MiB) leaves room
+# for the transient copies one prepare makes while keeping one
+# screenshot-heavy client from OOM-killing the proxy.
+RESPONSE_CREATE_IN_FLIGHT_MAX_BYTES: Final[int] = 4 * UPSTREAM_RESPONSE_CREATE_MAX_BYTES
+RESPONSE_CREATE_IN_FLIGHT_BUDGET_CODE = "response_create_bytes_budget_exceeded"
+
+
+class _ResponseCreateInFlightBudget:
+    """Process-wide ledger of serialized ``response.create`` bytes in flight.
+
+    Methods are synchronous and contain no awaits, so check-and-update is
+    atomic on the event loop without a lock. A lease is held from before the
+    payload copies are made until the upstream stream ends, so the aggregate
+    stays bounded even while many large requests overlap.
+    """
+
+    def __init__(self, max_bytes: int) -> None:
+        self._max_bytes = max_bytes
+        self._in_flight_bytes = 0
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
+    @property
+    def in_flight_bytes(self) -> int:
+        return self._in_flight_bytes
+
+    def try_acquire(self, nbytes: int) -> bool:
+        if nbytes < 0:
+            raise ValueError("nbytes must be non-negative")
+        if self._in_flight_bytes + nbytes > self._max_bytes:
+            return False
+        self._in_flight_bytes += nbytes
+        return True
+
+    def adjust(self, old_bytes: int, new_bytes: int) -> bool:
+        """Move a held reservation from ``old_bytes`` to ``new_bytes``.
+
+        Shrinking always succeeds; growing fails (without changing the held
+        amount) when the growth would exceed the budget.
+        """
+        if new_bytes <= old_bytes:
+            self._in_flight_bytes -= old_bytes - new_bytes
+            return True
+        return self.try_acquire(new_bytes - old_bytes)
+
+    def release(self, nbytes: int) -> None:
+        self._in_flight_bytes = max(0, self._in_flight_bytes - nbytes)
+
+
+_RESPONSE_CREATE_IN_FLIGHT_BUDGET = _ResponseCreateInFlightBudget(RESPONSE_CREATE_IN_FLIGHT_MAX_BYTES)
+
+
+class _ResponseCreateInFlightLease:
+    """Holds ``nbytes`` of the in-flight budget until released.
+
+    Mirrors ``AdmissionLease``: release is idempotent, and a lease dropped
+    without release frees its bytes (with a warning) instead of leaking the
+    budget for the life of the process.
+    """
+
+    __slots__ = ("_bytes", "_released")
+
+    def __init__(self, nbytes: int) -> None:
+        self._bytes = nbytes
+        self._released = False
+
+    @property
+    def held_bytes(self) -> int:
+        return self._bytes
+
+    def adjust(self, nbytes: int) -> bool:
+        if self._released:
+            return False
+        if _RESPONSE_CREATE_IN_FLIGHT_BUDGET.adjust(self._bytes, nbytes):
+            self._bytes = nbytes
+            return True
+        return False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        _RESPONSE_CREATE_IN_FLIGHT_BUDGET.release(self._bytes)
+
+    def __del__(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        _RESPONSE_CREATE_IN_FLIGHT_BUDGET.release(self._bytes)
+        logger.warning(
+            "ResponseCreateInFlightLease was garbage-collected without release() — "
+            "this indicates a bug in the caller request_id=%s held_bytes=%s",
+            get_request_id(),
+            self._bytes,
+        )
+
+
+# Runs of characters ``json.dumps(..., ensure_ascii=True)`` emits verbatim
+# (1 byte each): printable ASCII except the two characters that must be
+# escaped (``"`` and ``\\``). Scanning them with the C regex engine keeps
+# the estimator allocation-free without a per-character Python loop over
+# large ASCII payloads.
+_JSON_SAFE_ASCII_RUN = re.compile(r"[\x20-\x21\x23-\x5b\x5d-\x7e]+")
+
+
+def _estimate_json_escaped_char_bytes(char: str) -> int:
+    """Escaped byte length of one character under ``ensure_ascii=True``."""
+    code = ord(char)
+    if code == 0x22 or code == 0x5C:  # " \
+        return 2
+    if code in (0x08, 0x09, 0x0A, 0x0C, 0x0D):  # \b \t \n \f \r
+        return 2
+    if 0x20 <= code <= 0x7E:
+        return 1
+    if code <= 0xFFFF:
+        return 6
+    return 12
+
+
+def _estimate_json_string_bytes(value: str) -> int:
+    """Escaped byte length of ``value`` under ``json.dumps(..., ensure_ascii=True)``.
+
+    Counts what the encoder emits per character, without building the
+    string: printable ASCII passes through (1 byte); ``"``, ``\\`` and the
+    short escapes (``\\b \\t \\n \\f \\r``) take 2 bytes; every other
+    character outside the printable-ASCII range becomes ``\\uXXXX``
+    (6 bytes), except astral characters, which become a 12-byte surrogate
+    pair. A flat per-character bound would over-reserve ordinary ASCII
+    image payloads ~12x, so the count follows the actual escaping rules.
+
+    Ordinary ASCII runs are scanned with the C regex engine instead of a
+    per-character Python loop: a 13 MiB base64 image passes through this
+    estimator twice per request (transport selection, then admission), and
+    the loop held the event loop for ~3 s per pass. Only the characters
+    between the safe runs still go through the per-character count.
+    Unsafe spans are traversed by index, never sliced, so a large
+    non-ASCII prefix is never copied into a second string before
+    admission decides the request.
+    """
+    total = 0
+    cursor = 0
+    for match in _JSON_SAFE_ASCII_RUN.finditer(value):
+        total += match.end() - match.start()
+        for i in range(cursor, match.start()):
+            total += _estimate_json_escaped_char_bytes(value[i])
+        cursor = match.end()
+    for i in range(cursor, len(value)):
+        total += _estimate_json_escaped_char_bytes(value[i])
+    return total
+
+
+def _estimate_response_create_bytes(payload: JsonValue) -> int:
+    """Estimate serialized JSON bytes without building the string.
+
+    Exact for JSON-shaped payloads: string values and dict keys count the
+    bytes ``json.dumps(..., ensure_ascii=True)`` produces, including
+    escaping of non-ASCII characters, quotes, backslashes, control
+    characters, and DEL. Transport selection
+    (``_stream_responses_with_session``) relies on this exactness when it
+    sizes the websocket payload instead of serializing it, and the exact
+    size measured by ``_prepare_websocket_response_create_payload`` still
+    corrects the reservation right after.
+    """
+    if isinstance(payload, str):
+        return _estimate_json_string_bytes(payload) + 2  # surrounding quotes
+    if isinstance(payload, Mapping):
+        total = 2  # braces
+        for key, value in payload.items():
+            if isinstance(key, str):
+                key_bytes = _estimate_json_string_bytes(key) + 2  # surrounding quotes
+            else:  # json quotes non-string keys after rendering the scalar
+                key_bytes = len(json.dumps(key, ensure_ascii=True)) + 2
+            total += key_bytes + 1 + _estimate_response_create_bytes(value)  # colon
+        if payload:
+            total += len(payload) - 1  # commas between members
+        return total
+    if isinstance(payload, (list, tuple)):
+        total = 2  # brackets
+        for value in payload:
+            total += _estimate_response_create_bytes(value)
+        if payload:
+            total += len(payload) - 1  # commas between items
+        return total
+    if payload is None:
+        return 4
+    if payload is True:
+        return 4
+    if payload is False:
+        return 5
+    if isinstance(payload, (int, float)):
+        # json renders each number on its own (Infinity/NaN included), so
+        # measure it the same way instead of str(), which differs for those.
+        return len(json.dumps(payload))
+    return len(str(payload))
+
+
+def _acquire_response_create_in_flight_bytes(estimated_bytes: int) -> _ResponseCreateInFlightLease:
+    if _RESPONSE_CREATE_IN_FLIGHT_BUDGET.try_acquire(estimated_bytes):
+        return _ResponseCreateInFlightLease(estimated_bytes)
+    raise _response_create_in_flight_budget_error(estimated_bytes)
+
+
+def _response_create_in_flight_budget_error(requested_bytes: int) -> ProxyResponseError:
+    budget = _RESPONSE_CREATE_IN_FLIGHT_BUDGET
+    if requested_bytes > budget.max_bytes:
+        # A retry of the same request cannot succeed: the budget is
+        # evaluated on the unslimmed estimate, so tell the client to shrink
+        # the request instead of retrying it unchanged.
+        guidance = (
+            " This single request exceeds the total in-flight budget; reduce the "
+            "request (compact the thread or drop historical images) instead of "
+            "retrying it unchanged."
+        )
+    else:
+        guidance = " Retry later or reduce concurrent large requests."
+    message = (
+        "codex-lb is temporarily overloaded: too many response.create bytes in flight "
+        f"(request ~{requested_bytes} bytes, {budget.in_flight_bytes} bytes in flight, "
+        f"limit {budget.max_bytes} bytes).{guidance}"
+    )
+    logger.warning(
+        "proxy_admission_rejected request_id=%s stage=response_create_bytes_budget status=429 "
+        "requested_bytes=%s in_flight_bytes=%s limit_bytes=%s",
+        get_request_id(),
+        requested_bytes,
+        budget.in_flight_bytes,
+        budget.max_bytes,
+    )
+    return ProxyResponseError(
+        429,
+        local_overload_error(message, code=RESPONSE_CREATE_IN_FLIGHT_BUDGET_CODE),
+        failure_phase="validation",
+        failure_detail="response_create_in_flight_bytes_budget",
+        retry_after_seconds=int(LOCAL_OVERLOAD_RETRY_AFTER_SECONDS),
+        local_pre_dispatch_refusal=True,
+    )
+
+
 _RESPONSE_CREATE_TOOL_OUTPUT_OMISSION_NOTICE = (
     "[codex-lb omitted historical tool output ({bytes} bytes) to fit upstream websocket budget]"
 )
@@ -417,8 +665,14 @@ async def _service_circuit_breaker_context(
     *,
     settings: Settings | None = None,
     account_id: str | None = None,
+    deadline: asyncio.Timeout | None = None,
 ) -> AsyncGenerator[aiohttp.ClientResponse]:
-    """Wrap an async context manager with circuit breaker protection."""
+    """Wrap an async context manager with circuit breaker protection.
+
+    ``deadline`` is an enclosing ``asyncio.timeout`` scope. It cancels this
+    block before it converts to ``TimeoutError``, so an expired scope is
+    recorded here as a timeout; any other cancellation stays neutral.
+    """
     effective_settings = settings or get_settings()
     cb = _account_circuit_breaker(account_id, effective_settings)
     is_probe = False
@@ -441,6 +695,10 @@ async def _service_circuit_breaker_context(
             else:
                 await cb._record_success()
     except CircuitBreakerOpenError:
+        raise
+    except asyncio.CancelledError:
+        if cb is not None and deadline is not None and deadline.expired():
+            await _record_account_circuit_breaker_failure(cb, asyncio.TimeoutError("Request to upstream timed out"))
         raise
     except Exception as e:
         if cb is not None:
@@ -1298,13 +1556,36 @@ def _maybe_log_upstream_request_start(
             payload_summary,
         )
     if "upstream_payload" in trace_channels and payload_json is not None:
-        logger.info(
-            "upstream_request_payload request_id=%s kind=%s target=%s payload=%s",
-            request_id,
-            kind,
-            target,
-            payload_json,
+        _maybe_log_upstream_request_payload(
+            kind=kind,
+            url=url,
+            payload_json=payload_json,
+            privacy_policy=privacy_policy,
         )
+
+
+def _maybe_log_upstream_request_payload(
+    *,
+    kind: str,
+    url: str,
+    payload_json: str | None,
+    privacy_policy: CodexControlRequestPrivacyPolicy = CodexControlRequestPrivacyPolicy.STANDARD,
+) -> None:
+    """Log the full upstream request payload line.
+
+    Callers decide whether the payload may be serialized yet: the
+    websocket path calls this only after the in-flight byte budget admits
+    the request, so a refused request never pays for the serialization.
+    """
+    if payload_json is None or privacy_policy.redacts_sensitive_details:
+        return
+    logger.info(
+        "upstream_request_payload request_id=%s kind=%s target=%s payload=%s",
+        get_request_id(),
+        kind,
+        _summarize_upstream_target(url),
+        payload_json,
+    )
 
 
 def _maybe_log_upstream_request_complete(
@@ -1396,11 +1677,15 @@ def _effective_compact_connect_timeout(configured_timeout_seconds: float) -> flo
     return max(0.001, min(configured_timeout_seconds, override))
 
 
-def _effective_compact_total_timeout() -> float | None:
-    # Override-only: the dashboard ``compact_request_budget_seconds`` (pushed by
-    # the compact service as a per-request override) is the sole total cap.
+def _effective_compact_total_timeout(configured_timeout_seconds: float | None) -> float | None:
+    # The per-request compact budget bounds the main path. An explicit upstream
+    # cap remains an operator escape hatch and can only shorten that budget.
     override = _COMPACT_TOTAL_TIMEOUT_OVERRIDE.get()
-    return None if override is None else max(0.001, override)
+    if configured_timeout_seconds is None:
+        return None if override is None else max(0.001, override)
+    if override is None:
+        return configured_timeout_seconds
+    return max(0.001, min(configured_timeout_seconds, override))
 
 
 def _effective_transcribe_connect_timeout(configured_timeout_seconds: float) -> float:
@@ -2375,6 +2660,9 @@ def _finalize_responses_lite_reasoning_context(
 ) -> None:
     if not responses_lite:
         return
+    # Lite requires both all-turns reasoning and serialized tool calls.
+    # Apply this only after the existing body/trusted-marker classification.
+    payload["parallel_tool_calls"] = False
     raw_reasoning = payload.get("reasoning")
     if raw_reasoning is not None and not is_json_mapping(raw_reasoning):
         return
@@ -2870,6 +3158,17 @@ async def _close_unmanaged_websocket(websocket: Any | None) -> None:
         await result
 
 
+def _compact_json_dumps(obj: JsonValue) -> str:
+    """Serialize exactly what the in-flight byte budget measures.
+
+    The estimator and ``_prepare_websocket_response_create_payload`` both
+    measure compact JSON (``ensure_ascii=True``, no separator spaces); the
+    send path must use the same representation or the ledger undercounts
+    the bytes actually sent.
+    """
+    return json.dumps(obj, ensure_ascii=True, separators=(",", ":"))
+
+
 async def _stream_responses_via_websocket(
     *,
     payload_dict: JsonObject,
@@ -2888,14 +3187,47 @@ async def _stream_responses_via_websocket(
     route_trace: UpstreamProxyRouteTrace | None = None,
     allow_direct_egress: bool = True,
     enforce_openai_sdk_contract: bool = True,
-) -> AsyncIterator[tuple[str, str | None]]:
+    log_upstream_payload: bool = False,
+) -> AsyncGenerator[tuple[str, str | None], None]:
     """Yield ``(sse_block, event_type)`` pairs from the upstream websocket."""
     websocket_url = _to_websocket_upstream_url(url)
     request_started_at = time.monotonic()
-    request_payload = _prepare_websocket_response_create_payload(
-        payload_dict,
-        protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
-    )
+    # Bound aggregate in-flight bytes before the payload copies are made
+    # (issue #2688): the per-request cap alone still lets N concurrent large
+    # requests OOM the proxy. The lease is released synchronously on every
+    # exit: the prepare/connect handlers below (including cancellation,
+    # which is not an Exception) and the stream cleanup ``finally``, which
+    # releases before any awaited cleanup runs. A lease dropped without
+    # release frees its bytes on garbage collection instead.
+    bytes_lease = _acquire_response_create_in_flight_bytes(_estimate_response_create_bytes(payload_dict))
+    try:
+        if log_upstream_payload:
+            # The trace copy is made only once the request is admitted, so a
+            # refused request never pays for a full serialization here: the
+            # outer function no longer serializes the websocket payload
+            # upfront for tracing. A failure here releases the lease in the
+            # handler below instead of holding it until garbage collection.
+            _maybe_log_upstream_request_payload(
+                kind="responses",
+                url=url,
+                payload_json=json.dumps(payload_dict, ensure_ascii=True, separators=(",", ":")),
+            )
+        request_payload, payload_size = _prepare_websocket_response_create_payload(
+            payload_dict,
+            protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
+        )
+        # Keep at least the unslimmed reservation while the stream retains
+        # references to the original payload (``payload_dict`` here and
+        # ``http_payload_dict``/``websocket_payload_dict`` in the outer
+        # function). If ``prepare`` grew the payload (e.g. adding ``type``),
+        # charge the larger size; if slimming shrank it, keep holding the
+        # unslimmed bytes until stream exit.
+        retained_bytes = max(bytes_lease.held_bytes, payload_size)
+        if not bytes_lease.adjust(retained_bytes):
+            raise _response_create_in_flight_budget_error(retained_bytes)
+    except Exception:
+        bytes_lease.release()
+        raise
     websocket_cm: AsyncContextManager[aiohttp.ClientWebSocketResponse] | None = None
     websocket: aiohttp.ClientWebSocketResponse | None = None
     circuit_breaker = None
@@ -2965,6 +3297,7 @@ async def _stream_responses_via_websocket(
                 if not hasattr(websocket_context, "__aenter__"):
                     websocket_context = None
         except Exception as exc:
+            bytes_lease.release()
             await _record_lifecycle_failure(exc)
             if owns_codex_client:
                 await active_codex_client.close()
@@ -2987,6 +3320,11 @@ async def _stream_responses_via_websocket(
                     retryable_same_contract=True,
                 ) from exc
             raise
+        except BaseException:
+            # CancelledError is not an Exception: without this the lease
+            # would stay held until the lease is garbage-collected.
+            bytes_lease.release()
+            raise
     else:
         try:
             websocket_cm, websocket = await _open_upstream_websocket(
@@ -2999,6 +3337,7 @@ async def _stream_responses_via_websocket(
                 hold_half_open_probe=True,
             )
         except Exception as exc:
+            bytes_lease.release()
             error_code = process_network_error_code(
                 exc,
                 fallback="upstream_unavailable",
@@ -3010,6 +3349,11 @@ async def _stream_responses_via_websocket(
                     error_code=error_code,
                     retryable_same_contract=True,
                 ) from exc
+            raise
+        except BaseException:
+            # CancelledError is not an Exception: without this the lease
+            # would stay held until the lease is garbage-collected.
+            bytes_lease.release()
             raise
 
     try:
@@ -3031,8 +3375,11 @@ async def _stream_responses_via_websocket(
             extra={"frame_type": "text"},
         )
         if callable(send_json):
+            # Send exactly the compact serialization the budget measures:
+            # aiohttp's default json.dumps adds separator spaces, so the
+            # ledger would undercount the bytes actually sent.
             await asyncio.wait_for(
-                cast(Callable[[JsonObject], Awaitable[None]], send_json)(request_payload),
+                cast(Callable[..., Awaitable[None]], send_json)(request_payload, dumps=_compact_json_dumps),
                 timeout=remaining_total_timeout,
             )
         elif route is not None:
@@ -3099,6 +3446,10 @@ async def _stream_responses_via_websocket(
         await _record_lifecycle_failure(exc)
         raise
     finally:
+        # Release synchronously first: the bytes are no longer held once
+        # the stream is over, and the awaited socket/client cleanup below
+        # can raise or be cancelled without stranding the reservation.
+        bytes_lease.release()
         try:
             if websocket_context is not None:
                 await websocket_context.__aexit__(None, None, None)
@@ -3124,7 +3475,12 @@ def _prepare_websocket_response_create_payload(
     payload_dict: JsonObject,
     *,
     protected_agent_control_output_occurrences: Mapping[tuple[str, str], tuple[bool, ...]] | None = None,
-) -> JsonObject:
+) -> tuple[JsonObject, int]:
+    """Build the upstream payload and return it with its exact serialized size.
+
+    The size is measured here so callers do not re-serialize the payload to
+    account its bytes.
+    """
     request_payload = _build_websocket_response_create_payload(payload_dict)
     payload_text = json.dumps(request_payload, ensure_ascii=True, separators=(",", ":"))
     payload_size = len(payload_text.encode("utf-8"))
@@ -3160,7 +3516,7 @@ def _prepare_websocket_response_create_payload(
             previous_response_id if isinstance(previous_response_id, str) else None,
         )
     if payload_size <= _UPSTREAM_RESPONSE_CREATE_MAX_BYTES:
-        return request_payload
+        return request_payload, payload_size
     # 400, not 413: the Codex client surfaces 400 immediately as a non-retryable
     # invalid request, while 413 burns five full-payload retries and then pins the
     # session to HTTP transport.
@@ -3658,7 +4014,7 @@ async def stream_responses(
     native_egress_client: NativeEgressClient | None = None,
     synthesize_routing_hint: bool = False,
     thread_cache_identity: ThreadCacheIdentity | None = None,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str, None]:
     effective_allow_direct_egress = allow_direct_egress or (route is None and session is not None)
     # aclosing() at every hop lets a consumer's aclose() reach the upstream
     # response teardown synchronously instead of via the asyncgen finalizer.
@@ -3803,9 +4159,12 @@ async def _stream_responses_with_session(
     has_image_generation_tool = _payload_uses_image_generation_tool(payload_dict)
     payload_size_estimate_bytes = None
     if transport_mode != "http" and not (transport_mode == "auto" and has_image_generation_tool):
-        payload_size_estimate_bytes = len(
-            json.dumps(websocket_payload_dict, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
-        )
+        # Size the websocket payload with the estimator instead of
+        # serializing it: the estimator is exact for JSON payloads (see
+        # _estimate_response_create_bytes), so transport selection is
+        # unchanged, and a request the in-flight byte budget later refuses
+        # never pays for a full serialized copy here.
+        payload_size_estimate_bytes = _estimate_response_create_bytes(websocket_payload_dict)
     transport = (
         "http"
         if non_streaming_http
@@ -3824,7 +4183,8 @@ async def _stream_responses_with_session(
     )
     payload_json = (
         json.dumps(payload_dict, ensure_ascii=True, separators=(",", ":"))
-        if active_native_egress_client is not None or "upstream_payload" in settings.trace_channels
+        if active_native_egress_client is not None
+        or ("upstream_payload" in settings.trace_channels and transport != "websocket")
         else None
     )
     if transport == "websocket":
@@ -4313,31 +4673,35 @@ async def _stream_responses_with_session(
     try:
         if transport == "websocket":
             try:
-                async for event_block, event_type in _stream_responses_via_websocket(
-                    payload_dict=payload_dict,
-                    protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
-                    url=url,
-                    headers=upstream_headers,
-                    client_session=client_session,
-                    effective_total_timeout=(remaining_request_timeout or settings.proxy_request_budget_seconds),
-                    effective_connect_timeout=effective_connect_timeout,
-                    effective_idle_timeout=effective_idle_timeout,
-                    max_event_bytes=MAX_SSE_EVENT_BYTES,
-                    raise_for_status=raise_for_status,
-                    account_id=account_id,
-                    route=route,
-                    codex_client=codex_client,
-                    route_trace=route_trace,
-                    enforce_openai_sdk_contract=enforce_openai_sdk_contract,
-                ):
-                    if status_code is None:
-                        status_code = 101
-                    if event_type is not None and _is_response_stream_terminal_event_type(
-                        event_type,
+                async with contextlib.aclosing(
+                    _stream_responses_via_websocket(
+                        payload_dict=payload_dict,
+                        protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
+                        url=url,
+                        headers=upstream_headers,
+                        client_session=client_session,
+                        effective_total_timeout=(remaining_request_timeout or settings.proxy_request_budget_seconds),
+                        effective_connect_timeout=effective_connect_timeout,
+                        effective_idle_timeout=effective_idle_timeout,
+                        max_event_bytes=MAX_SSE_EVENT_BYTES,
+                        raise_for_status=raise_for_status,
+                        account_id=account_id,
+                        route=route,
+                        codex_client=codex_client,
+                        route_trace=route_trace,
                         enforce_openai_sdk_contract=enforce_openai_sdk_contract,
-                    ):
-                        seen_terminal = True
-                    yield event_block
+                        log_upstream_payload="upstream_payload" in settings.trace_channels,
+                    )
+                ) as ws_events:
+                    async for event_block, event_type in ws_events:
+                        if status_code is None:
+                            status_code = 101
+                        if event_type is not None and _is_response_stream_terminal_event_type(
+                            event_type,
+                            enforce_openai_sdk_contract=enforce_openai_sdk_contract,
+                        ):
+                            seen_terminal = True
+                        yield event_block
             except aiohttp.WSServerHandshakeError as exc:
                 if not _should_fallback_to_http_after_websocket_handshake_error(transport_mode, exc):
                     error_payload = _error_payload_from_websocket_handshake_error(exc)
@@ -4885,7 +5249,8 @@ class _CompactCommandTransport:
             replace=_replace_header_preserving_position,
         )
         pre_request_started_at = time.monotonic()
-        compact_timeout_seconds = _effective_compact_total_timeout()
+        compact_timeout_seconds = _effective_compact_total_timeout(settings.compact_request_budget_seconds)
+        compact_idle_timeout_seconds = _effective_compact_total_timeout(None) or settings.stream_idle_timeout_seconds
         effective_connect_timeout = _effective_compact_connect_timeout(settings.upstream_connect_timeout_seconds)
         payload_dict = _responses_compact_payload_for_responses_endpoint(self.payload)
         payload_dict["store"] = False
@@ -4969,7 +5334,7 @@ class _CompactCommandTransport:
             headers=upstream_headers,
         )
         sse_options = NativeSseOptions(
-            compact_timeout_seconds or settings.stream_idle_timeout_seconds,
+            compact_idle_timeout_seconds,
             MAX_SSE_EVENT_BYTES,
             content_type_aware=True,
             collect_compact=True,
@@ -5004,6 +5369,8 @@ class _CompactCommandTransport:
             ) as python_response:
                 yield python_response
 
+        compact_deadline = asyncio.timeout(compact_timeout_seconds)
+
         @asynccontextmanager
         async def _response_context() -> AsyncGenerator[
             aiohttp.ClientResponse | NativeEgressResponse | _CodexSSEResponse
@@ -5013,6 +5380,7 @@ class _CompactCommandTransport:
                     cast(AsyncContextManager[aiohttp.ClientResponse], _direct_response_context()),
                     settings=settings,
                     account_id=self.account_id,
+                    deadline=compact_deadline,
                 ) as response:
                     yield response
                 return
@@ -5057,7 +5425,8 @@ class _CompactCommandTransport:
                             raise cancellation
 
         try:
-            async with _response_context() as resp:
+            # Native-to-aiohttp and routed fallback must share the budget with response reads.
+            async with compact_deadline, _response_context() as resp:
                 status_code = resp.status
                 if resp.status >= 400:
                     if self.route is not None:
@@ -5092,7 +5461,7 @@ class _CompactCommandTransport:
                 try:
                     data = await _compact_response_payload_from_success_response(
                         resp,
-                        idle_timeout_seconds=compact_timeout_seconds or settings.stream_idle_timeout_seconds,
+                        idle_timeout_seconds=compact_idle_timeout_seconds,
                         max_event_bytes=MAX_SSE_EVENT_BYTES,
                     )
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
@@ -5252,8 +5621,11 @@ class _CompactCommandTransport:
                 include_permanent_dns=not is_proxy_endpoint_failure(exc),
             )
             error_message = message
-            retryable_same_contract = is_pre_dispatch_connection_failure(exc)
-            failure_phase = "connect" if retryable_same_contract else "request"
+            retryable_same_contract = status_code is None and is_pre_dispatch_connection_failure(exc)
+            if status_code is not None:
+                failure_phase = "body_read"
+            else:
+                failure_phase = "connect" if retryable_same_contract else "request"
             failure_detail = message
             failure_exception_type = type(exc).__name__
             raise ProxyResponseError(
@@ -5263,6 +5635,7 @@ class _CompactCommandTransport:
                 retryable_same_contract=retryable_same_contract,
                 failure_detail=failure_detail,
                 failure_exception_type=failure_exception_type,
+                upstream_status_code=status_code,
                 failed_session=_failed_shared_session_for_process_network_error(error_code, self.session),
             ) from exc
         except OSError as exc:

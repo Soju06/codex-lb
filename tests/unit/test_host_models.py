@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from app.core.balancer import AccountState
 from app.core.openai import host_models
+from app.db.models import AccountStatus
 
 
 def test_image_host_prefers_image_capable_current_model(monkeypatch) -> None:
@@ -106,3 +108,137 @@ def test_image_host_falls_back_to_sol_when_scoped_accounts_have_no_eligible_host
 
     assert host_models.resolve_image_host_model(scoped_account_plans={"acc_plus": "plus"}) == "gpt-5.6-sol"
     assert host_models.resolve_image_host_model(scoped_account_plans={}) == "gpt-5.6-sol"
+
+
+def _sol_and_55_registry() -> SimpleNamespace:
+    return SimpleNamespace(
+        plan_types_for_model=lambda model: {
+            "gpt-5.6-sol": frozenset({"pro"}),
+            "gpt-5.5": frozenset({"plus", "pro"}),
+        }.get(model, frozenset()),
+        is_suppressed_model=lambda model: False,
+    )
+
+
+def test_image_host_skips_unrecoverable_quota_and_rate_limited_accounts(monkeypatch) -> None:
+    monkeypatch.setattr(host_models, "get_model_registry", _sol_and_55_registry)
+    now = 1_700_000_000.0
+    for blocked_status in (AccountStatus.QUOTA_EXCEEDED, AccountStatus.RATE_LIMITED):
+        states = [
+            AccountState(
+                account_id="acc_pro",
+                status=blocked_status,
+                reset_at=now + 600.0,
+                plan_type="pro",
+            ),
+            AccountState(
+                account_id="acc_plus",
+                status=AccountStatus.ACTIVE,
+                plan_type="plus",
+            ),
+        ]
+        assert host_models.resolve_image_host_model(scoped_account_states=states, now=now) == "gpt-5.5"
+
+
+def test_image_host_retains_quota_and_rate_limited_accounts_when_reset_at_passed(monkeypatch) -> None:
+    monkeypatch.setattr(host_models, "get_model_registry", _sol_and_55_registry)
+    now = 1_700_000_000.0
+    for blocked_status in (AccountStatus.QUOTA_EXCEEDED, AccountStatus.RATE_LIMITED):
+        states = [
+            AccountState(
+                account_id="acc_pro",
+                status=blocked_status,
+                reset_at=now - 1.0,
+                plan_type="pro",
+            ),
+            AccountState(
+                account_id="acc_plus",
+                status=AccountStatus.ACTIVE,
+                plan_type="plus",
+            ),
+        ]
+        assert host_models.resolve_image_host_model(scoped_account_states=states, now=now) == "gpt-5.6-sol"
+
+
+def test_image_host_retains_blocked_account_when_admitted_by_quota_bypass(monkeypatch) -> None:
+    monkeypatch.setattr(host_models, "get_model_registry", _sol_and_55_registry)
+    now = 1_700_000_000.0
+    for blocked_status in (AccountStatus.QUOTA_EXCEEDED, AccountStatus.RATE_LIMITED):
+        base_states = [
+            AccountState(
+                account_id="acc_pro",
+                status=blocked_status,
+                reset_at=now + 600.0,
+                plan_type="pro",
+            ),
+            AccountState(
+                account_id="acc_plus",
+                status=AccountStatus.ACTIVE,
+                plan_type="plus",
+            ),
+        ]
+        assert (
+            host_models.resolve_image_host_model(
+                scoped_account_states=base_states,
+                now=now,
+                bypass_quota_exceeded=True,
+            )
+            == "gpt-5.6-sol"
+        )
+        assert (
+            host_models.resolve_image_host_model(
+                scoped_account_states=base_states,
+                now=now,
+                bypass_quota_exceeded_account_ids={"acc_pro"},
+            )
+            == "gpt-5.6-sol"
+        )
+        state_bypass = [
+            AccountState(
+                account_id="acc_pro",
+                status=blocked_status,
+                reset_at=now + 600.0,
+                plan_type="pro",
+                ignore_standard_quota=True,
+            ),
+            AccountState(
+                account_id="acc_plus",
+                status=AccountStatus.ACTIVE,
+                plan_type="plus",
+            ),
+        ]
+        assert host_models.resolve_image_host_model(scoped_account_states=state_bypass, now=now) == "gpt-5.6-sol"
+
+
+def test_image_host_excludes_expired_reauth_and_cooldown_accounts(monkeypatch) -> None:
+    monkeypatch.setattr(host_models, "get_model_registry", _sol_and_55_registry)
+    now = 1_700_000_000.0
+    expired_reauth_states = [
+        AccountState(
+            account_id="acc_pro",
+            status=AccountStatus.REAUTH_REQUIRED,
+            access_token_expires_at=now - 10.0,
+            plan_type="pro",
+        ),
+        AccountState(
+            account_id="acc_plus",
+            status=AccountStatus.ACTIVE,
+            plan_type="plus",
+        ),
+    ]
+    assert host_models.resolve_image_host_model(scoped_account_states=expired_reauth_states, now=now) == "gpt-5.5"
+
+    cooldown_states = [
+        AccountState(
+            account_id="acc_pro",
+            status=AccountStatus.ACTIVE,
+            cooldown_until=now + 60.0,
+            plan_type="pro",
+        ),
+        AccountState(
+            account_id="acc_plus",
+            status=AccountStatus.ACTIVE,
+            plan_type="plus",
+        ),
+    ]
+    assert host_models.resolve_image_host_model(scoped_account_states=cooldown_states, now=now) == "gpt-5.5"

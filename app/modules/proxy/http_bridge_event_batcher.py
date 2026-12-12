@@ -292,16 +292,20 @@ class HttpBridgeOperationEventBatcher:
     ) -> TerminalOperationEventAppendResult:
         """Drain queued events and atomically append the terminal outcome."""
         async with self._lock:
-            self._contexts.setdefault(
-                operation_id,
-                _PendingOperationEvent(
+            existing_context = self._contexts.get(operation_id)
+            if (
+                existing_context is None
+                or existing_context.session_id != session_id
+                or existing_context.instance_id != instance_id
+                or existing_context.owner_epoch != owner_epoch
+            ):
+                self._contexts[operation_id] = _PendingOperationEvent(
                     operation_id=operation_id,
                     session_id=session_id,
                     instance_id=instance_id,
                     owner_epoch=owner_epoch,
                     event_text=event_text,
-                ),
-            )
+                )
             self._closing_operations.add(operation_id)
             self._attempt_counter += 1
             attempt = self._attempt_counter
@@ -326,7 +330,6 @@ class HttpBridgeOperationEventBatcher:
                 timeout=max(self._terminal_append_timeout_seconds, 0.0),
             )
         except asyncio.CancelledError:
-            append_task.cancel()
             await self._clear_operation(operation_id, attempt=attempt)
             raise
         if append_task in done:
@@ -347,7 +350,13 @@ class HttpBridgeOperationEventBatcher:
                 )
             return append_result
 
-        append_task.cancel()
+        # Leave the append running; ``_terminal_append_tasks`` owns it until it
+        # commits or fails under busy_timeout. Cancelling it here lands inside
+        # a statement or commit under ``sqlite_writer_section()``: SQLAlchemy
+        # invalidates the connection mid-statement and the aiosqlite handle can
+        # keep its write transaction open, so every later writer fails with
+        # ``database is locked`` (issue #1981). Fallback settlement refuses or
+        # overwrites a late commit through ``terminal_append_phase``.
         await self._clear_operation(operation_id, attempt=attempt)
         logger.info(
             "Timed out persisting HTTP bridge terminal transcript operation_id=%s timeout_seconds=%.1f",
@@ -371,8 +380,13 @@ class HttpBridgeOperationEventBatcher:
         attempt: int,
     ) -> TerminalOperationEventAppendResult:
         try:
+            async with self._lock:
+                if self._operation_attempts.get(operation_id) != attempt:
+                    return TerminalOperationEventAppendResult(persisted=False, settlement_required=True)
             await self.flush_pending_operation(operation_id=operation_id)
             async with self._lock:
+                if self._operation_attempts.get(operation_id) != attempt:
+                    return TerminalOperationEventAppendResult(persisted=False, settlement_required=True)
                 context = self._contexts.get(operation_id)
                 dropped = operation_id in self._dropped_operations
             if context is None:
@@ -594,18 +608,14 @@ class HttpBridgeOperationEventBatcher:
     async def _drain_terminal_tasks(self, tasks: tuple[asyncio.Task[Any], ...], *, kind: str) -> None:
         if not tasks:
             return
-        for task in tasks:
-            task.cancel()
+        if kind == "finalize":
+            for task in tasks:
+                task.cancel()
         _, pending = await asyncio.wait(tasks, timeout=max(self._terminal_append_timeout_seconds, 0.0))
         if not pending:
             return
-        # A cancelled append/finalize whose session rollback/close is shielded
-        # behind the SQLite writer absorbs the cancellation and keeps owning an
-        # AsyncSession until the durable layer's own bounded teardown returns.
-        # Dropping it from the tracking set here would leave a live task to be
-        # destroyed with the event loop; own it to completion instead, as the
-        # pre-batcher handler did when it awaited the write directly. The
-        # durable layer bounds a wedged SQLite teardown, so this cannot hang.
+        # Keep owning unfinished writes before database teardown. The first wait
+        # sets the warning threshold; it does not cancel an in-flight append.
         logger.warning(
             "HTTP bridge terminal %s tasks still pending after close bound; awaiting completion "
             "count=%d timeout_seconds=%.1f task_names=%s",
@@ -614,4 +624,4 @@ class HttpBridgeOperationEventBatcher:
             self._terminal_append_timeout_seconds,
             sorted(task.get_name() for task in pending),
         )
-        await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.wait(pending)

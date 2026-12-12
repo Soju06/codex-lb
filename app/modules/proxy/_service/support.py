@@ -944,6 +944,7 @@ class _RequestLogFailureMetadata:
 class _HTTPBridgeCompletedDeliveryScope:
     active: bool = False
     terminal_enqueued: bool = False
+    detach_requested: bool = False
 
 
 @dataclass(slots=True)
@@ -1056,6 +1057,7 @@ class _WebSocketRequestState:
     # recovery paths re-prepare request states with a fresh started_at, so
     # budget clamps must use this instead of recomputing from started_at.
     bridge_request_deadline: float | None = None
+    downstream_turn_state_synthesized: bool = False
     prewarm_status: str | None = None
     prewarm_latency_ms: int | None = None
     session_previous_gap_ms: int | None = None
@@ -1066,6 +1068,17 @@ class _WebSocketRequestState:
     response_id: str | None = None
     awaiting_response_created: bool = False
     event_queue: asyncio.Queue[str | None] | None = None
+    event_queue_revoked: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set once the HTTP stream has reached its downstream queue-consumer loop.
+    # A request can be pending and already have buffered upstream events before
+    # that point; liveness settlement revokes producers but keeps pre-consumer
+    # queues owned until terminal delivery, while an attached consumer retains
+    # ordered backpressure until it detaches.
+    event_queue_consumer_started: bool = False
+    # Set while the HTTP stream generator is alive but has not yet entered its
+    # queue-consumer loop. Liveness finalization retains this queue for that
+    # delayed generator; explicit detachment clears the ownership marker.
+    event_queue_consumer_attaching: bool = False
     transport: str = _REQUEST_TRANSPORT_WEBSOCKET
     upstream_transport: str | None = _REQUEST_TRANSPORT_WEBSOCKET
     enforce_openai_sdk_contract: bool = True
@@ -1182,6 +1195,7 @@ class _WebSocketRequestState:
     verified_stale_anchor_retry_circuit_key: _HTTPBridgeSessionKey | None = None
     verified_stale_anchor_retry_circuit_generation: tuple[int, float, int, float, int, float, float] | None = None
     verified_stale_anchor_quarantine_generation: int | None = None
+    verified_stale_anchor_quarantine_local_failure_fence: int | None = None
     # The exact half-open lease this request's admission claimed (0.0 when
     # it claimed none); released by the submit finalizer whenever the probe
     # was never dispatched, so no pre-dispatch exit can strand the lease.
@@ -1209,6 +1223,10 @@ class _WebSocketRequestState:
     # stable across client reconnects with the same parent response and body.
     operation_id: str | None = None
     operation_fingerprint: str | None = None
+    # Pre-normalize-parallel_tool_calls Lite requests left ``parallel_tool_calls``
+    # untouched (omitted or ``True``). Record that original state so retries can
+    # match an unresolved pre-deploy operation row instead of creating a new one.
+    legacy_lite_parallel_tool_calls: Literal["omitted", "true"] | None = None
     operation_parent_response_id: str | None = None
     operation_registered: bool = False
     # Account-neutral durable recovery keeps the original operation identity
@@ -1246,6 +1264,7 @@ class _WebSocketRequestState:
     require_security_work_authorized: bool = False
     durable_capability_lineage_required: bool = False
     file_required_preferred_account: bool = False
+    durable_owner_bound_full_resend: bool = False
     bridge_soft_capacity_reroute_allowed: bool = False
     error_code_override: str | None = None
     error_message_override: str | None = None
@@ -1349,12 +1368,30 @@ class _WebSocketRequestState:
     capacity_startup_ready_event: asyncio.Event | None = None
 
 
+def _revoke_http_bridge_event_queue(request_state: _WebSocketRequestState) -> None:
+    """Stop live-event producers while retaining queued bytes for delivery.
+
+    The queue implementation lives with HTTP-bridge request preparation, but
+    terminal bookkeeping and submission cleanup both need the same revocation
+    operation.  Keep this small ownership hook in the shared request-state
+    module so those paths do not import each other and create a cycle.
+    """
+
+    event_queue = request_state.event_queue
+    revoke = getattr(event_queue, "revoke", None)
+    if callable(revoke):
+        revoke()
+    else:
+        request_state.event_queue_revoked.set()
+
+
 @dataclass(frozen=True, slots=True)
 class _HTTPBridgeSessionKey:
     affinity_kind: str
     affinity_key: str
     api_key_id: str | None
     strength: Literal["hard", "soft"] | None = None
+    synthesized_turn_state: bool = field(default=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
         strength = self.strength
@@ -1370,7 +1407,7 @@ class _HTTPBridgeOwnerForward:
     key: _HTTPBridgeSessionKey
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, weakref_slot=True)
 class _HTTPBridgeSession:
     key: _HTTPBridgeSessionKey
     headers: dict[str, str]
@@ -1402,6 +1439,7 @@ class _HTTPBridgeSession:
     upstream_turn_state: str | None = None
     downstream_turn_state: str | None = None
     downstream_turn_state_aliases: set[str] = field(default_factory=set)
+    synthesized_downstream_turn_state_aliases: set[str] = field(default_factory=set)
     previous_response_ids: set[str] = field(default_factory=set)
     # The live session keeps only its current denial tombstone.  Historical
     # ids remain in the process-local fence ledger while prepared requests pin
@@ -1457,6 +1495,7 @@ class _HTTPBridgeSession:
     account_lease: AccountLease | None = None
     upstream_close_attempted: bool = False
     seen_tool_call_keys: dict[ToolCallDedupeKey, None] = field(default_factory=dict)
+    settled_terminal_response_ids: dict[str, None] = field(default_factory=dict)
     upstream_proxy_route_mode: str | None = None
     upstream_proxy_pool_id: str | None = None
     upstream_proxy_endpoint_id: str | None = None
@@ -1712,6 +1751,10 @@ def _pop_websocket_deferred_reasoning_downstream_texts(request_state: _WebSocket
 def _clear_websocket_deferred_reasoning_downstream_texts(request_state: _WebSocketRequestState | None) -> None:
     if request_state is not None:
         request_state.deferred_reasoning_downstream_texts = []
+        event_queue = getattr(request_state, "event_queue", None)
+        release_deferred = getattr(event_queue, "release_deferred_bytes", None)
+        if callable(release_deferred):
+            release_deferred()
 
 
 def _mark_response_create_attempt_observed(

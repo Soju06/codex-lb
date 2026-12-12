@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import json
 import logging
@@ -72,7 +73,11 @@ from app.core.openai.requests import (
 from app.core.resilience.overload import local_overload_error
 from app.core.types import JsonValue
 from app.core.utils.request_id import get_request_id
-from app.core.utils.shared_future import _await_task_deferring_cancellation, wait_on_shared_future
+from app.core.utils.shared_future import (
+    _await_cleanup_deferring_cancellation,
+    _await_task_deferring_cancellation,
+    wait_on_shared_future,
+)
 from app.core.utils.sse import format_sse_event, parse_sse_data_json
 from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import (
@@ -710,6 +715,12 @@ _HTTP_BRIDGE_LOCAL_RESET_MESSAGE = HTTP_BRIDGE_LOCAL_RESET_MESSAGE
 T = TypeVar("T")
 
 _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR = "_codex_lb_started_at"
+_HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR = "_codex_lb_teardown_started_at"
+_HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR = "_codex_lb_owner_task"
+_HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR = "_codex_lb_abort_error"
+_HTTP_BRIDGE_INFLIGHT_RELEASED_ATTR = "_codex_lb_released"
+_HTTP_BRIDGE_INFLIGHT_OWNER_OR_RELEASE_ATTR = "_codex_lb_owner_or_release"
+_HTTP_BRIDGE_INFLIGHT_OWNER_CANCELLED_ATTR = "_codex_lb_owner_cancelled_by_abort"
 # Provenance marker for bridge failures raised strictly before the current
 # request dispatched upstream. Only exceptions carrying this attribute are
 # safe for the streaming wrapper's raw-HTTP replay.
@@ -718,6 +729,8 @@ _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR = "http_bridge_pre_submit_failure"
 # anchor the incoming payload does not, making a raw-HTTP replay of the
 # incoming payload continuity-incomplete.
 _HTTP_BRIDGE_PREPARED_ANCHOR_ATTR = "http_bridge_prepared_continuity_anchor"
+# The raw HTTP path cannot enforce the bridge's verified durable owner.
+_HTTP_BRIDGE_OWNER_BOUND_RESEND_ATTR = "http_bridge_owner_bound_full_resend"
 # Provenance for a bridge retry-circuit cooldown suppression proved replay-safe
 # at the pre-dispatch submission gate. It cannot be inferred from the error
 # code: ``_raise_proxy_budget_exhausted`` emits the same
@@ -808,6 +821,403 @@ def _http_bridge_stale_inflight_seconds() -> float:
     )
 
 
+def _http_bridge_inflight_age_seconds(future: Any, now: float) -> float:
+    started_at = getattr(future, _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR, None)
+    return max(0.0, now - started_at) if isinstance(started_at, (int, float)) else 0.0
+
+
+def _http_bridge_inflight_future_is_stale(
+    future: Any,
+    *,
+    now: float,
+    stale_after_seconds: float,
+) -> bool:
+    started_at = getattr(future, _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR, None)
+    return isinstance(started_at, (int, float)) and now - started_at >= stale_after_seconds
+
+
+def _mark_http_bridge_inflight_creation_owner(future: Any, *, started_at: float) -> None:
+    owner_task = asyncio.current_task()
+    assert owner_task is not None
+    setattr(future, _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR, started_at)
+    setattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+    setattr(future, _HTTP_BRIDGE_INFLIGHT_RELEASED_ATTR, asyncio.get_running_loop().create_future())
+
+
+def _signal_http_bridge_inflight_marker_released(future: Any) -> None:
+    released = getattr(future, _HTTP_BRIDGE_INFLIGHT_RELEASED_ATTR, None)
+    if isinstance(released, asyncio.Future) and not released.done():
+        released.set_result(None)
+
+
+def _pop_http_bridge_inflight_marker_locked(service: Any, key: "_HTTPBridgeSessionKey") -> Any | None:
+    """Unregister a marker and tell its capacity observers the slot is free."""
+
+    future = service._http_bridge_inflight_sessions.pop(key, None)
+    if future is not None:
+        _signal_http_bridge_inflight_marker_released(future)
+    return future
+
+
+def _http_bridge_inflight_owner_running(future: Any) -> bool:
+    owner_task = getattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, None)
+    return isinstance(owner_task, asyncio.Task) and not owner_task.done()
+
+
+def _http_bridge_key_is_synthesized_turn_state(key: "_HTTPBridgeSessionKey") -> bool:
+    return key.affinity_kind == "turn_state_header" and key.synthesized_turn_state
+
+
+def _http_bridge_session_knows_synthesized_turn_state(
+    session: "_HTTPBridgeSession",
+    turn_state: str,
+) -> bool:
+    return turn_state in session.synthesized_downstream_turn_state_aliases or (
+        session.key.affinity_key == turn_state and _http_bridge_key_is_synthesized_turn_state(session.key)
+    )
+
+
+def _http_bridge_local_turn_state_alias_is_synthesized_locked(
+    service: Any,
+    turn_state: str,
+    api_key_id: str | None,
+) -> bool:
+    alias_key = _http_bridge_turn_state_alias_key(turn_state, api_key_id)
+    session_key = service._http_bridge_turn_state_index.get(alias_key)
+    if session_key is None:
+        return False
+    session = service._http_bridge_sessions.get(session_key)
+    if _http_bridge_alias_target_is_stale(session):
+        return False
+    return _http_bridge_session_knows_synthesized_turn_state(session, turn_state)
+
+
+def _http_bridge_canonical_inflight_key_locked(
+    service: Any,
+    key: "_HTTPBridgeSessionKey",
+) -> "_HTTPBridgeSessionKey":
+    future = service._http_bridge_inflight_sessions.get(key)
+    if future is None:
+        return key
+    return next(
+        (
+            candidate_key
+            for candidate_key, candidate_future in service._http_bridge_inflight_sessions.items()
+            if candidate_future is future and candidate_key == key
+        ),
+        key,
+    )
+
+
+def _abort_http_bridge_inflight_creation_locked(
+    service: Any,
+    key: "_HTTPBridgeSessionKey",
+    future: Any,
+    exc: BaseException,
+) -> bool:
+    if service._http_bridge_inflight_sessions.get(key) is not future:
+        return False
+    if getattr(future, "_http_bridge_handoff", False):
+        return False
+
+    owner_task = getattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, None)
+    caller_is_owner = isinstance(owner_task, asyncio.Task) and owner_task is asyncio.current_task()
+    owner_running = isinstance(owner_task, asyncio.Task) and not owner_task.done()
+    owner_finished = isinstance(owner_task, asyncio.Task) and owner_task.done()
+    abort_was_signalled = hasattr(future, _HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR)
+    future_was_pending = not future.done()
+
+    if future_was_pending:
+        setattr(future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, clock_for(service).monotonic())
+        _fail_http_bridge_inflight_marker_for_waiters(future, exc)
+
+    if caller_is_owner or owner_finished or not isinstance(owner_task, asyncio.Task):
+        _pop_http_bridge_inflight_marker_locked(service, key)
+    elif owner_running and future_was_pending and not abort_was_signalled:
+        setattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_CANCELLED_ATTR, True)
+        owner_task.cancel()
+    return True
+
+
+def _abort_http_bridge_inflight_creation_by_future_locked(
+    service: Any,
+    future: Any,
+    exc: BaseException,
+) -> "_HTTPBridgeSessionKey | None":
+    key = next(
+        (key for key, candidate in service._http_bridge_inflight_sessions.items() if candidate is future),
+        None,
+    )
+    if key is None:
+        return None
+    return key if _abort_http_bridge_inflight_creation_locked(service, key, future, exc) else None
+
+
+async def _wait_for_http_bridge_aborted_owner(
+    future: Any,
+    *,
+    timeout: float,
+    scheduler: Scheduler = REAL_SCHEDULER,
+) -> bool:
+    abort_error = getattr(future, _HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR, None)
+    if abort_error is None:
+        return False
+    return await _wait_for_http_bridge_retained_owner(future, timeout=timeout, scheduler=scheduler)
+
+
+async def _wait_for_http_bridge_retained_owner(
+    future: Any,
+    *,
+    timeout: float,
+    scheduler: Scheduler = REAL_SCHEDULER,
+) -> bool:
+    owner_task = getattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, None)
+    if not isinstance(owner_task, asyncio.Task):
+        return False
+    if owner_task.done():
+        return True
+    # The slot is free once the exact marker is released, even while the
+    # creator's request task keeps running (for example a raw-HTTP fallback).
+    released = getattr(future, _HTTP_BRIDGE_INFLIGHT_RELEASED_ATTR, None)
+    shared: asyncio.Future[Any] = owner_task
+    if isinstance(released, asyncio.Future):
+        owner_or_release: asyncio.Future[None] | None = getattr(
+            future, _HTTP_BRIDGE_INFLIGHT_OWNER_OR_RELEASE_ATTR, None
+        )
+        if owner_or_release is None:
+            notification: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+            # Detach the other source at completion, not on each observer's exit.
+            def _signal_first(done: asyncio.Future[Any]) -> None:
+                if not notification.done():
+                    other = released if done is owner_task else owner_task
+                    other.remove_done_callback(_signal_first)
+                    notification.set_result(None)
+
+            owner_task.add_done_callback(_signal_first)
+            released.add_done_callback(_signal_first)
+            setattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_OR_RELEASE_ATTR, notification)
+            owner_or_release = notification
+        shared = owner_or_release
+    try:
+        await wait_on_shared_future(shared, timeout=timeout, scheduler=scheduler)
+    except TimeoutError:
+        if owner_task.done():
+            return True
+        return False
+    except asyncio.CancelledError:
+        current_task = asyncio.current_task()
+        if isinstance(current_task, asyncio.Task) and current_task.cancelling():
+            raise
+        if owner_task.done():
+            return True
+        raise
+    except BaseException:
+        return True
+    return True
+
+
+def _http_bridge_inflight_marker_is_settled(future: Any) -> bool:
+    """Return whether a registered in-flight marker already carries a terminal failure.
+
+    Aborted, failed, and cancelled creations keep their marker registered while
+    the exact owner task finalizes so the socket it still holds stays capacity
+    owned. Such a marker is a placeholder, never an awaitable creation result:
+    its failure belongs to the creator alone. A marker that resolved to a
+    session is a finished creation and stays awaitable.
+    """
+
+    return future.done() and (future.cancelled() or future.exception() is not None)
+
+
+def _fail_http_bridge_inflight_marker_for_waiters(future: Any, exc: BaseException) -> None:
+    """Settle a pending marker with an admission-side error every waiter must adopt.
+
+    Timeouts, the stale sweeper and shutdown speak for the whole admission
+    queue, unlike a creator's own failure, so the error is also recorded as the
+    marker's abort error for ``_http_bridge_inflight_abort_error``.
+    """
+
+    setattr(future, _HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR, exc)
+    if future.done():
+        return
+    if isinstance(exc, asyncio.CancelledError):
+        future.cancel()
+        return
+    future.set_exception(exc)
+    future.exception()
+
+
+def _http_bridge_capacity_wait_future_locked(service: Any) -> Any | None:
+    """Pick the in-flight marker a capacity waiter should observe.
+
+    A pending creation is preferred because its completion is the event that
+    frees or fills the slot. When only settled markers remain, return one so
+    the waiter observes its owner instead of racing a replacement creation;
+    the caller must never await a settled marker's result.
+    """
+
+    settled_future: Any | None = None
+    for future in service._http_bridge_inflight_sessions.values():
+        if getattr(future, "_http_bridge_handoff", False):
+            continue
+        if not _http_bridge_inflight_marker_is_settled(future):
+            return future
+        if settled_future is None:
+            settled_future = future
+    return settled_future
+
+
+async def _observe_http_bridge_retained_inflight_marker(
+    service: Any,
+    future: Any,
+    timeout: float,
+    request_deadline: float | None = None,
+    *,
+    max_sessions: int | None = None,
+) -> None:
+    """Wait for a settled marker's exact owner to finalize, then reclaim the marker.
+
+    The marker's own result is never adopted here: a creator's 402 or
+    cancellation is the creator's outcome, not the observing request's. If the
+    owner is still running once the bounded observation ends, raise the
+    structured capacity 429 and leave the owner-held marker registered.
+    """
+
+    error = _http_bridge_startup_wait_timeout_error(
+        "http_bridge_capacity",
+        code="capacity_exhausted_active_sessions",
+    )
+    timeout = _http_bridge_owner_observation_timeout_seconds(service, timeout, request_deadline)
+    retained_owner_finished = False
+    if timeout > 0:
+        retained_owner_finished = await _wait_for_http_bridge_retained_owner(
+            future,
+            timeout=timeout,
+            scheduler=scheduler_for(service),
+        )
+    if _http_bridge_inflight_owner_running(future) and not retained_owner_finished:
+        if request_deadline is None:
+            await service._http_bridge_lock.acquire()
+        else:
+            remaining = max(0.0, request_deadline - clock_for(service).monotonic())
+            if remaining > 0.0:
+                try:
+                    await scheduler_for(service).wait_for(
+                        service._http_bridge_lock.acquire(),
+                        timeout=remaining,
+                    )
+                except TimeoutError:
+                    raise error from None
+            elif getattr(service._http_bridge_lock, "locked", lambda: False)():
+                raise error
+            else:
+                await service._http_bridge_lock.acquire()
+        try:
+            marker_still_registered = any(
+                candidate is future for candidate in service._http_bridge_inflight_sessions.values()
+            )
+            if marker_still_registered and (
+                max_sessions is None or _http_bridge_capacity_generation_count(service) >= max_sessions
+            ):
+                raise error
+        finally:
+            service._http_bridge_lock.release()
+        # An unrelated waiter may also use a different released slot.
+        return
+    await service._evict_http_bridge_inflight_waiter(future, error)
+
+
+def _http_bridge_owner_observation_timeout_seconds(
+    service: object, wait_timeout_seconds: float, request_deadline: float | None
+) -> float:
+    if request_deadline is None:
+        return max(0.0, wait_timeout_seconds)
+    return max(0.0, min(wait_timeout_seconds, request_deadline - clock_for(service).monotonic()))
+
+
+async def _wait_for_http_bridge_aborted_owner_within_budget(
+    service: object,
+    future: Any,
+    wait_timeout_seconds: float,
+    request_deadline: float | None,
+) -> bool:
+    timeout_seconds = _http_bridge_owner_observation_timeout_seconds(service, wait_timeout_seconds, request_deadline)
+    return timeout_seconds > 0 and await _wait_for_http_bridge_aborted_owner(
+        future,
+        timeout=timeout_seconds,
+        scheduler=scheduler_for(service),
+    )
+
+
+def _http_bridge_turn_state_session_key(
+    turn_state: str,
+    api_key_id: str | None,
+    *,
+    synthesized: bool = False,
+) -> _HTTPBridgeSessionKey:
+    return _HTTPBridgeSessionKey(
+        "turn_state_header",
+        turn_state,
+        api_key_id,
+        synthesized_turn_state=synthesized,
+    )
+
+
+def _http_bridge_turn_state_key_from(
+    source_key: _HTTPBridgeSessionKey,
+    turn_state: str,
+    api_key_id: str | None,
+    *,
+    synthesized: bool = False,
+) -> _HTTPBridgeSessionKey:
+    return _http_bridge_turn_state_session_key(
+        turn_state,
+        api_key_id,
+        synthesized=synthesized
+        or (_http_bridge_key_is_synthesized_turn_state(source_key) and source_key.affinity_key == turn_state),
+    )
+
+
+def _http_bridge_inflight_creation_can_register(future: Any) -> bool:
+    return not hasattr(future, _HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR)
+
+
+def _http_bridge_inflight_abort_error(future: Any) -> BaseException | None:
+    """Return the admission-side error that aborted this marker, if any.
+
+    Only eviction errors recorded by a timing-out waiter or the stale sweeper
+    live here; a creator's own failure never does, which lets waiters tell an
+    overload verdict that applies to them apart from a rejection that does not.
+    """
+
+    abort_error = getattr(future, _HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR, None)
+    return abort_error if isinstance(abort_error, BaseException) else None
+
+
+def _http_bridge_admission_cancellation_error(future: Any, exc: BaseException) -> BaseException | None:
+    """Translate an admission-triggered owner cancel into the recorded abort error.
+
+    The creator is a client request task, so ``_abort_http_bridge_inflight_creation_locked``
+    cancels it to stop creation. Only that cancel is translated; a genuine client
+    cancellation (another pending cancel request) keeps propagating.
+    """
+
+    if not isinstance(exc, asyncio.CancelledError) or not getattr(
+        future, _HTTP_BRIDGE_INFLIGHT_OWNER_CANCELLED_ATTR, False
+    ):
+        return None
+    abort_error = _http_bridge_inflight_abort_error(future)
+    task = asyncio.current_task()
+    if abort_error is None or isinstance(abort_error, asyncio.CancelledError) or task is None:
+        return None
+    if task.cancelling() > 1:
+        return None
+    setattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_CANCELLED_ATTR, False)
+    task.uncancel()
+    return abort_error
+
+
 def _normalize_responses_request_payload_for_bridge(payload: ResponsesRequest) -> ResponsesRequest:
     return cast(
         Callable[[ResponsesRequest], ResponsesRequest],
@@ -896,10 +1306,11 @@ def _cleanup_http_bridge_inflight_sessions_nowait(service: Any) -> dict[str, int
         if type(exc).__name__ not in {"WouldBlock", "RuntimeError"}:
             raise
         for future in service._http_bridge_inflight_sessions.values():
-            started_at = getattr(future, _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR, None)
-            age_seconds = max(0.0, now - started_at) if isinstance(started_at, (int, float)) else 0.0
+            age_seconds = _http_bridge_inflight_age_seconds(future, now)
             oldest_age_seconds = max(oldest_age_seconds, int(age_seconds))
-            if isinstance(started_at, (int, float)) and age_seconds >= stale_after_seconds:
+            if _http_bridge_inflight_future_is_stale(
+                future, now=now, stale_after_seconds=stale_after_seconds
+            ) and not getattr(future, "_http_bridge_handoff", False):
                 stale += 1
         return {
             "cleaned": 0,
@@ -911,18 +1322,45 @@ def _cleanup_http_bridge_inflight_sessions_nowait(service: Any) -> dict[str, int
             current_future = service._http_bridge_inflight_sessions.get(key)
             if current_future is not future:
                 continue
-            started_at = getattr(future, _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR, None)
-            age_seconds = max(0.0, now - started_at) if isinstance(started_at, (int, float)) else 0.0
+            age_seconds = _http_bridge_inflight_age_seconds(future, now)
             oldest_age_seconds = max(oldest_age_seconds, int(age_seconds))
             cleanup_reason: str | None = None
-            is_stale = isinstance(started_at, (int, float)) and age_seconds >= stale_after_seconds
-            if is_stale:
+            is_stale = _http_bridge_inflight_future_is_stale(
+                future,
+                now=now,
+                stale_after_seconds=stale_after_seconds,
+            )
+            if is_stale and not getattr(future, "_http_bridge_handoff", False):
                 stale += 1
+            owner_task = getattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, None)
+            owner_running = isinstance(owner_task, asyncio.Task) and not owner_task.done()
             if future.done():
-                cleanup_reason = "done"
+                # A settled marker stays registered while its exact owner
+                # finalizes the socket it still holds. Once that close exceeds
+                # the stale threshold the owner is wedged; reclaim the marker so
+                # it cannot pin capacity forever.
+                if owner_running:
+                    teardown_started_at = getattr(future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, None)
+                    if teardown_started_at is None:
+                        teardown_started_at = now
+                        setattr(future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, now)
+                    if now - teardown_started_at < stale_after_seconds:
+                        continue
+                cleanup_reason = "owner_wedged" if owner_running else "done"
+            else:
+                if isinstance(owner_task, asyncio.Task) and owner_task.done():
+                    cleanup_reason = "owner_done"
             if cleanup_reason is None:
                 continue
-            service._http_bridge_inflight_sessions.pop(key, None)
+            if cleanup_reason == "owner_done" and not future.done():
+                _fail_http_bridge_inflight_marker_for_waiters(
+                    future,
+                    _http_bridge_startup_wait_timeout_error(
+                        "http_bridge_session_create",
+                        code="capacity_exhausted_active_sessions",
+                    ),
+                )
+            _pop_http_bridge_inflight_marker_locked(service, key)
             cleaned += 1
             if future.done() and not future.cancelled():
                 try:
@@ -1289,7 +1727,14 @@ def _http_bridge_idle_replay_has_progress(state: _WebSocketRequestState) -> bool
         any(_http_bridge_replay_progress(state))
         or state.latency_response_created_ms is not None
         or bool(state.replay_downstream_response_id or state.deferred_reasoning_downstream_texts)
-        or (state.event_queue is not None and not state.event_queue.empty())
+        or (
+            state.event_queue is not None
+            and (
+                not state.event_queue.empty()
+                or bool(getattr(state.event_queue, "terminal_pending", False))
+                or bool(getattr(state.event_queue, "terminal_budget_exceeded", False))
+            )
+        )
     )
 
 
@@ -1504,6 +1949,30 @@ def _http_bridge_session_has_visible_requests(session: "_HTTPBridgeSession") -> 
     )
 
 
+_HTTP_BRIDGE_CLAIM_OWNER_CHECK_VAR: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.ContextVar(
+    "http_bridge_claim_owner_check", default=None
+)
+
+
+async def _claim_durable_http_bridge_session_for_marker(
+    service: Any,
+    key: "_HTTPBridgeSessionKey",
+    inflight_future: Any,
+    created_session: "_HTTPBridgeSession",
+    **claim_kwargs: Any,
+) -> None:
+    owner_check = (
+        None
+        if inflight_future is None
+        else (lambda: service._http_bridge_inflight_sessions.get(key) is inflight_future)
+    )
+    token = _HTTP_BRIDGE_CLAIM_OWNER_CHECK_VAR.set(owner_check)
+    try:
+        await service._claim_durable_http_bridge_session(created_session, **claim_kwargs)
+    finally:
+        _HTTP_BRIDGE_CLAIM_OWNER_CHECK_VAR.reset(token)
+
+
 async def _raise_if_http_bridge_creation_superseded(
     service: Any,
     key: "_HTTPBridgeSessionKey",
@@ -1519,8 +1988,10 @@ async def _raise_if_http_bridge_creation_superseded(
     closes this session without releasing the winner's row.
     """
     async with service._http_bridge_lock:
-        superseded = service._http_bridge_inflight_sessions.get(key) is not inflight_future
-    if superseded:
+        current_future = service._http_bridge_inflight_sessions.get(key)
+        superseded = current_future is not inflight_future
+        aborted = current_future is inflight_future and not _http_bridge_inflight_creation_can_register(inflight_future)
+    if superseded or aborted:
         raise _http_bridge_startup_wait_timeout_error(
             "http_bridge_session_registration",
             code="capacity_exhausted_active_sessions",
@@ -1534,6 +2005,7 @@ async def _settle_failed_http_bridge_creation(
     inflight_future: Any,
     created_session: "_HTTPBridgeSession | None",
     exc: BaseException,
+    retain_current_marker: bool = False,
 ) -> bool:
     """Retire a failed creation and report whether another session replaced it.
 
@@ -1545,14 +2017,17 @@ async def _settle_failed_http_bridge_creation(
     async with service._http_bridge_lock:
         current_future = service._http_bridge_inflight_sessions.get(key)
         replacement_in_flight = current_future is not None and current_future is not inflight_future
-        if current_future is inflight_future:
-            service._http_bridge_inflight_sessions.pop(key, None)
-            if inflight_future is not None and not inflight_future.done():
+        if current_future is not None and current_future is inflight_future:
+            if retain_current_marker and not hasattr(inflight_future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR):
+                setattr(inflight_future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, clock_for(service).monotonic())
+            if not inflight_future.done():
                 if isinstance(exc, asyncio.CancelledError):
                     inflight_future.cancel()
                 else:
                     inflight_future.set_exception(exc)
                     inflight_future.exception()
+            if not retain_current_marker:
+                _pop_http_bridge_inflight_marker_locked(service, key)
         registered_session = service._http_bridge_sessions.get(key)
         # A replacement that has claimed but not yet published its session is
         # just as much the winner as a registered one: releasing here would
@@ -1595,6 +2070,46 @@ async def _settle_failed_http_bridge_creation(
             ):
                 registered_session.durable_owner_epoch = claimed_epoch
         return superseded
+
+
+async def _release_failed_http_bridge_creation_marker(
+    service: Any,
+    key: "_HTTPBridgeSessionKey",
+    *,
+    inflight_future: Any,
+) -> None:
+    async with service._http_bridge_lock:
+        if service._http_bridge_inflight_sessions.get(key) is inflight_future:
+            _pop_http_bridge_inflight_marker_locked(service, key)
+
+
+async def _settle_and_close_failed_http_bridge_creation(
+    service: Any,
+    key: "_HTTPBridgeSessionKey",
+    *,
+    inflight_future: Any,
+    created_session: "_HTTPBridgeSession | None",
+    session_registered: bool,
+    exc: BaseException,
+) -> asyncio.CancelledError | None:
+    async def settle_and_close() -> None:
+        retain_marker = created_session is not None and not session_registered
+        superseded = await _settle_failed_http_bridge_creation(
+            service,
+            key,
+            inflight_future=inflight_future,
+            created_session=created_session,
+            exc=exc,
+            retain_current_marker=retain_marker,
+        )
+        try:
+            if retain_marker:
+                await service._close_http_bridge_session(created_session, release_durable_session=not superseded)
+        finally:
+            if retain_marker:
+                await _release_failed_http_bridge_creation_marker(service, key, inflight_future=inflight_future)
+
+    return await _await_cleanup_deferring_cancellation(settle_and_close(), scheduler=scheduler_for(service))
 
 
 async def _close_http_bridge_session_resources(
@@ -1849,6 +2364,43 @@ async def _close_http_bridge_session_bounded(
             session.request_model,
             exc_info=True,
         )
+
+
+def _prune_http_bridge_sessions_locked(service: Any) -> list["_HTTPBridgeSession"]:
+    now = clock_for(service).monotonic()
+    stale_keys: list[_HTTPBridgeSessionKey] = []
+    for key, session in service._http_bridge_sessions.items():
+        if _http_bridge_session_has_admission_waiter(session):
+            continue
+        if session.handoff_in_progress:
+            continue
+        if session.closed:
+            stale_keys.append(key)
+            continue
+        if getattr(session, "unanchored_reservation_id", None) is not None:
+            continue
+        pending_count = service._http_bridge_pending_count_nowait(session, context="idle_prune")
+        if pending_count is None:
+            continue
+        if pending_count:
+            continue
+        if now - session.last_used_at < session.idle_ttl_seconds:
+            continue
+        stale_keys.append(key)
+    sessions_to_close: list[_HTTPBridgeSession] = []
+    for key in stale_keys:
+        session = service._detach_http_bridge_session_locked(key)
+        if session is not None:
+            _log_http_bridge_event(
+                "evict_idle",
+                key,
+                account_id=session.account.id,
+                model=session.request_model,
+                cache_key_family=key.affinity_kind,
+                model_class=_extract_model_class(session.request_model) if session.request_model else None,
+            )
+            sessions_to_close.append(session)
+    return sessions_to_close
 
 
 def _http_bridge_models_compatible(existing_model: str | None, request_model: str | None) -> bool:
@@ -2440,6 +2992,7 @@ def _make_http_bridge_session_key(
     allow_forwarded_affinity_headers: bool = False,
     forwarded_affinity_kind: str | None = None,
     forwarded_affinity_key: str | None = None,
+    synthesized_turn_state: str | None = None,
 ) -> _HTTPBridgeSessionKey:
     forwarded_key = (
         _forwarded_http_bridge_session_key(
@@ -2452,12 +3005,21 @@ def _make_http_bridge_session_key(
         else None
     )
     if forwarded_key is not None:
+        if (
+            synthesized_turn_state is not None
+            and forwarded_key.affinity_kind == "turn_state_header"
+            and forwarded_key.affinity_key == synthesized_turn_state
+        ):
+            # Signed provenance from the origin flags the receiver's key too;
+            # otherwise the generated-turn-state guards never see it.
+            return replace(forwarded_key, synthesized_turn_state=True)
         return forwarded_key
     turn_state_key = _sticky_key_from_turn_state_header(headers)
     if turn_state_key is not None:
         affinity_key = turn_state_key
         affinity_kind = "turn_state_header"
         strength: Literal["hard", "soft"] = "hard"
+        key_synthesized_turn_state = turn_state_key == synthesized_turn_state
     elif (thread_key := _codex_backend_identity(headers).thread_selection_key) is not None:
         # prompt_cache_key is intentionally shared by current Codex root trees.
         # The thread key is canonical identity; once a bridge exists it is hard
@@ -2465,6 +3027,7 @@ def _make_http_bridge_session_key(
         affinity_key = thread_key
         affinity_kind = "thread_header"
         strength = "hard"
+        key_synthesized_turn_state = False
     else:
         session_key = _sticky_key_from_session_header(headers)
         if session_key is not None:
@@ -2480,6 +3043,7 @@ def _make_http_bridge_session_key(
             affinity_key = session_header_key.affinity_key
             affinity_kind = "session_header"
             strength = "hard"
+            key_synthesized_turn_state = False
         else:
             inferred_key = (
                 inferred_http_bridge_key(payload) if payload.conversation or explicit_prompt_cache_key is None else None
@@ -2489,11 +3053,13 @@ def _make_http_bridge_session_key(
                 "prompt_cache" if inferred_key else affinity.kind.value if affinity.kind is not None else "request"
             )
             strength = "soft"
+            key_synthesized_turn_state = False
     return _HTTPBridgeSessionKey(
         affinity_kind=affinity_kind,
         affinity_key=affinity_key,
         api_key_id=api_key.id if api_key is not None else None,
         strength=strength,
+        synthesized_turn_state=key_synthesized_turn_state,
     )
 
 
@@ -2950,6 +3516,7 @@ async def _persist_http_bridge_turn_state_alias(
             async with service._http_bridge_lock:
                 if session.turn_state_alias_registration_generations.get(turn_state) == registration_generation:
                     session.turn_state_alias_registration_generations.pop(turn_state, None)
+                    session.synthesized_downstream_turn_state_aliases.discard(turn_state)
         return None, None
     if registered == DurableBridgeAliasRegistration.REGISTERED:
         return registered, receipt
@@ -2959,6 +3526,7 @@ async def _persist_http_bridge_turn_state_alias(
         if session.turn_state_alias_registration_generations.get(turn_state) != registration_generation:
             return None, receipt
         session.turn_state_alias_registration_generations.pop(turn_state, None)
+        session.synthesized_downstream_turn_state_aliases.discard(turn_state)
         if local_alias_was_published:
             session.downstream_turn_state_aliases.discard(turn_state)
             if session.downstream_turn_state == turn_state:
@@ -3655,23 +4223,45 @@ def _http_bridge_should_rollover_after_context_overflow(
     return True
 
 
+def _http_bridge_error_code(exc: ProxyResponseError) -> object:
+    payload = exc.payload
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return None
+    return error.get("code")
+
+
 def _http_bridge_should_attempt_local_bootstrap_rebind(
     exc: ProxyResponseError,
     *,
     key: _HTTPBridgeSessionKey,
     headers: Mapping[str, str],
+    payload: ResponsesRequest,
     previous_response_id: str | None,
+    durable_lookup: DurableBridgeLookup | None,
+    owner_pre_dispatch: bool = False,
 ) -> bool:
-    if key.affinity_kind not in {"session_header", "thread_header"}:
+    if key.affinity_kind not in {"session_header", "thread_header", "turn_state_header"}:
         return False
     if previous_response_id is not None:
         return False
-    if _sticky_key_from_turn_state_header(headers) is not None:
+    turn_state_key = _sticky_key_from_turn_state_header(headers)
+    if owner_pre_dispatch and _http_bridge_error_code(exc) == "bridge_drain_active":
+        if not _http_bridge_allow_durable_takeover(durable_lookup):
+            return False
+        # A turn-state continuation may depend on history not present in this
+        # payload. Size and item count do not prove a complete resend, and a
+        # durable response ID alone is not necessarily attached to the retry.
+        # Preserve the owner's rejection rather than starting an unanchored turn.
+        return turn_state_key is None and key.affinity_kind != "turn_state_header"
+    if turn_state_key is not None:
         return False
-    payload = exc.payload
-    if not isinstance(payload, dict):
+    error_payload = exc.payload
+    if not isinstance(error_payload, dict):
         return False
-    error = payload.get("error")
+    error = error_payload.get("error")
     if not isinstance(error, dict):
         return False
     code = error.get("code")
@@ -3960,6 +4550,9 @@ for _helper_name in (
     "_http_bridge_reconnect_turn_state",
     "_http_bridge_turn_state_alias_key",
     "_http_bridge_previous_response_alias_key",
+    "_http_bridge_session_knows_synthesized_turn_state",
+    "_http_bridge_local_turn_state_alias_is_synthesized_locked",
+    "_http_bridge_canonical_inflight_key_locked",
     "_http_bridge_session_allows_api_key",
     "_http_bridge_session_account_active",
     "_http_bridge_session_reusable_for_request",

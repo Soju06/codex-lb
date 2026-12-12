@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -145,33 +145,6 @@ def test_live_hub_is_inert_until_registered() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ingestor_throttles_identical_snapshots(monkeypatch: pytest.MonkeyPatch) -> None:
-    ingestor = live_ingest.LiveUsageIngestor(queue_size=8, write_min_interval_seconds=60.0)
-    writes: list[tuple[str, LiveRateLimitSnapshot]] = []
-
-    async def fake_ingest(item: live_ingest._QueuedSnapshot) -> None:
-        assert item.account_id is not None
-        writes.append((item.account_id, item.snapshot))
-        ingestor._last_write[item.account_id] = (live_ingest._fingerprint(item.snapshot), time.monotonic())
-
-    monkeypatch.setattr(ingestor, "_ingest", fake_ingest)
-    ingestor.start()
-    try:
-        ingestor.publish(_snapshot(), account_id="acc-throttle")
-        await asyncio.sleep(0.05)
-        # Identical snapshot inside the interval is coalesced.
-        ingestor.publish(_snapshot(), account_id="acc-throttle")
-        await asyncio.sleep(0.05)
-        # A changed snapshot writes promptly despite the interval.
-        ingestor.publish(_snapshot(primary_used=90.0), account_id="acc-throttle")
-        await asyncio.sleep(0.05)
-    finally:
-        await ingestor.stop()
-
-    assert [snap.primary.used_percent for _, snap in writes if snap.primary is not None] == [25.0, 90.0]
-
-
-@pytest.mark.asyncio
 async def test_ingestor_queue_overflow_drops_oldest() -> None:
     ingestor = live_ingest.LiveUsageIngestor(queue_size=2, write_min_interval_seconds=60.0)
     # Consumer not started: queue fills up.
@@ -189,6 +162,25 @@ async def test_ingestor_queue_overflow_drops_oldest() -> None:
     assert [item.snapshot.primary.used_percent for item in remaining if item.snapshot.primary is not None] == [
         2.0,
         3.0,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_tail_does_not_evict_another_account_when_queue_is_full(monkeypatch) -> None:
+    ingestor = live_ingest.LiveUsageIngestor(queue_size=2, write_min_interval_seconds=60.0)
+    first = datetime(2026, 11, 30, 12)
+    latest = datetime(2026, 11, 30, 12, 0, 2)
+    times = iter([first, datetime(2026, 11, 30, 12, 0, 1), latest])
+    monkeypatch.setattr(live_ingest, "utcnow", lambda: next(times))
+    ingestor.publish(_snapshot(primary_used=1.0), account_id="acc-a")
+    repeated = _snapshot(primary_used=2.0)
+    ingestor.publish(repeated, account_id="acc-b", chatgpt_account_id="workspace-b")
+    ingestor.publish(repeated, account_id="acc-b", chatgpt_account_id="workspace-b")
+
+    queued = [ingestor._queue.get_nowait(), ingestor._queue.get_nowait()]
+    assert [(item.account_id, item.recorded_at) for item in queued] == [
+        ("acc-a", first),
+        ("acc-b", latest),
     ]
 
 

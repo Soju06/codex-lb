@@ -717,6 +717,7 @@ class AutomationsService:
         if not resolve_background_job_toggle(await get_settings_cache().get(), "automations_scheduler_enabled"):
             raise AutomationsPausedError()
         now = now_utc or utcnow()
+        clock = (now, time.monotonic())
         cycle_id = uuid4().hex
         cycle_key = _manual_cycle_key(job.id, cycle_id)
         account_ids = await self._resolve_job_account_ids_for_dispatch(job)
@@ -753,7 +754,7 @@ class AutomationsService:
         if not cycle.accounts:
             if not claims:
                 raise RuntimeError("Failed to claim manual automation run")
-            return await self._execute_claimed_run(job, claims[0])
+            return await self._execute_claimed_run(job, claims[0], clock=clock)
 
         representative_claim: AutomationRunRecord | None = None
         has_delayed_dispatches = any(cycle_account.scheduled_for > now for cycle_account in cycle.accounts)
@@ -761,7 +762,7 @@ class AutomationsService:
             if representative_claim is None or not has_delayed_dispatches:
                 representative_claim = claim
         if representative_claim is not None:
-            await self._run_due_manual_runs(now_utc=now, cycle_key=cycle_key)
+            await self._run_due_manual_runs(now_utc=now, cycle_key=cycle_key, clock=clock)
             representative_run = await self._repository.get_run(representative_claim.id)
             if representative_run is None:
                 representative_run = representative_claim
@@ -795,7 +796,8 @@ class AutomationsService:
 
     async def _run_due_jobs(self, *, now_utc: datetime | None = None) -> int:
         now = now_utc or utcnow()
-        executed = await self._run_due_manual_runs(now_utc=now)
+        clock = (now, time.monotonic())
+        executed = await self._run_due_manual_runs(now_utc=now, clock=clock)
         jobs_by_id = {job.id: job for job in await self._repository.list_enabled_jobs()}
         due_cycle_job_ids = await self._repository.list_due_scheduled_run_cycle_job_ids(now_utc=now)
         missing_due_cycle_job_ids = [job_id for job_id in due_cycle_job_ids if job_id not in jobs_by_id]
@@ -832,6 +834,7 @@ class AutomationsService:
                     cycle=cycle,
                     due_slot=cycle_due_slot,
                     now_utc=now,
+                    clock=clock,
                 )
         return executed
 
@@ -842,6 +845,7 @@ class AutomationsService:
         cycle: AutomationRunCycleRecord,
         due_slot: datetime,
         now_utc: datetime,
+        clock: tuple[datetime, float],
     ) -> int:
         cycle_key = cycle.cycle_key
         existing_cycle_runs = await self._repository.list_runs_for_cycle_key(cycle_key=cycle_key)
@@ -893,7 +897,7 @@ class AutomationsService:
             )
             if claim is None:
                 return 0
-            await self._execute_claimed_run(job, claim)
+            await self._execute_claimed_run(job, claim, clock=clock)
             return 1
         cycle_account_id_by_slot_key = {
             _scheduled_slot_key(
@@ -968,6 +972,7 @@ class AutomationsService:
                 )
                 executed += 1
                 continue
+            claimed_started_at = max(_claim_time_utc(clock), cycle_account.scheduled_for + timedelta(microseconds=1))
             if existing_cycle_run is not None:
                 existing_run_is_stale = _is_reclaimable_running_claim(
                     existing_cycle_run,
@@ -979,7 +984,7 @@ class AutomationsService:
                 claim = await self._repository.claim_scheduled_cycle_run_execution(
                     run_id=existing_cycle_run.id,
                     observed_started_at=existing_cycle_run.started_at,
-                    claimed_started_at=now_utc,
+                    claimed_started_at=claimed_started_at,
                     stale_started_before=_run_stale_started_before(
                         existing_cycle_run,
                         now_utc=now_utc,
@@ -989,7 +994,6 @@ class AutomationsService:
                 if claim is None:
                     continue
             else:
-                claimed_started_at = max(now_utc, cycle_account.scheduled_for + timedelta(microseconds=1))
                 claim_result = await self._repository.claim_scheduled_cycle_account_run(
                     job_id=job.id,
                     trigger=AUTOMATION_RUN_TRIGGER_SCHEDULED,
@@ -1010,11 +1014,13 @@ class AutomationsService:
                         cycle_expected_accounts = max(0, cycle_expected_accounts - 1)
                     continue
                 claim = claim_result.run
-            await self._execute_claimed_run(job, claim, forced_account_id=cycle_account.account_id)
+            await self._execute_claimed_run(job, claim, forced_account_id=cycle_account.account_id, clock=clock)
             executed += 1
         return executed
 
-    async def _run_due_manual_runs(self, *, now_utc: datetime, cycle_key: str | None = None) -> int:
+    async def _run_due_manual_runs(
+        self, *, now_utc: datetime, clock: tuple[datetime, float], cycle_key: str | None = None
+    ) -> int:
         due_runs = await self._repository.list_due_manual_runs(now_utc=now_utc, cycle_key=cycle_key)
         if not due_runs:
             return 0
@@ -1056,7 +1062,7 @@ class AutomationsService:
                     )
                 continue
             claimed_started_at = max(
-                utcnow(),
+                _claim_time_utc(clock),
                 run.started_at + timedelta(microseconds=1),
                 run.scheduled_for + timedelta(microseconds=1),
             )
@@ -1072,7 +1078,7 @@ class AutomationsService:
             )
             if claimed_run is None:
                 continue
-            await self._execute_claimed_run(job, claimed_run, forced_account_id=claimed_run.account_id)
+            await self._execute_claimed_run(job, claimed_run, forced_account_id=claimed_run.account_id, clock=clock)
             executed += 1
         return executed
 
@@ -1133,8 +1139,12 @@ class AutomationsService:
         job: AutomationJobRecord,
         run: AutomationRunRecord,
         *,
+        clock: tuple[datetime, float],
         forced_account_id: str | None = None,
     ) -> AutomationRunData:
+        deadline = (
+            clock[1] + (run.started_at - clock[0]).total_seconds() + _automation_compact_request_timeout_seconds(run)
+        )
         attempt_count = 0
         last_error_code: str | None = "no_available_accounts"
         last_error_message: str | None = "No available accounts configured for automation job"
@@ -1176,7 +1186,11 @@ class AutomationsService:
         )
         run_prompt = run.prompt or job.prompt
 
+        claim_expired = ("automation_claim_expired", "Automation claim budget expired before dispatch")
         for account_id in account_ids_to_try:
+            if time.monotonic() >= deadline:
+                last_error_code, last_error_message = claim_expired
+                break
             request_started_at: float | None = None
             if cached_accounts_by_id is None:
                 account = await self._accounts_repository.get_by_id(account_id)
@@ -1192,10 +1206,20 @@ class AutomationsService:
             ):
                 continue
 
+            request_status = account.status
+            request_deactivation_reason = account.deactivation_reason
+            request_reset_at = account.reset_at
+            request_blocked_at = account.blocked_at
+            request_refresh_token_encrypted = account.refresh_token_encrypted
             try:
                 attempt_count += 1
                 last_attempted_account_id = account_id
                 account = await self._auth_manager.ensure_fresh(account)
+                request_status = account.status
+                request_deactivation_reason = account.deactivation_reason
+                request_reset_at = account.reset_at
+                request_blocked_at = account.blocked_at
+                request_refresh_token_encrypted = account.refresh_token_encrypted
                 access_token = self._encryptor.decrypt(account.access_token_encrypted)
                 route = await _resolve_upstream_route_for_account(
                     account,
@@ -1207,10 +1231,15 @@ class AutomationsService:
                     instructions="Automation ping",
                     reasoning=ResponsesReasoning(effort=wire_reasoning_effort) if wire_reasoning_effort else None,
                 )
-                request_started_at = time.monotonic()
                 # C2-3 resilience toggles: background job, no request snapshot
                 # to inherit; take one so the breaker gate follows the dashboard.
                 bind_resilience_toggles(await get_settings_cache().get())
+                dispatch_started_at = time.monotonic()
+                remaining = deadline - dispatch_started_at
+                if remaining <= 0:
+                    last_error_code, last_error_message = claim_expired
+                    break
+                request_started_at = dispatch_started_at
                 compact_response = await asyncio.wait_for(
                     core_compact_responses(
                         ping_request,
@@ -1220,7 +1249,7 @@ class AutomationsService:
                         route=route,
                         allow_direct_egress=route is None,
                     ),
-                    timeout=_automation_compact_request_timeout_seconds(run),
+                    timeout=remaining,
                 )
                 latency_ms = _elapsed_ms(request_started_at)
                 request_id = _automation_request_id(getattr(compact_response, "id", None), run.id, attempt_count)
@@ -1257,6 +1286,9 @@ class AutomationsService:
                 )
                 return self._to_run_data(completed)
             except RefreshError as exc:
+                if request_started_at is None and time.monotonic() >= deadline:
+                    last_error_code, last_error_message = claim_expired
+                    break
                 last_error_code = exc.code or "authentication_error"
                 last_error_message = exc.message
                 if self._is_retryable_account_failure(last_error_code):
@@ -1276,11 +1308,22 @@ class AutomationsService:
                     error_code=error_code,
                     error_message=error_message,
                 )
-                await self._mark_permanent_account_failure(account, error_code)
+                await self._mark_permanent_account_failure(
+                    account,
+                    error_code,
+                    expected_status=request_status,
+                    expected_deactivation_reason=request_deactivation_reason,
+                    expected_reset_at=request_reset_at,
+                    expected_blocked_at=request_blocked_at,
+                    expected_refresh_token_encrypted=request_refresh_token_encrypted,
+                )
                 if self._is_retryable_account_failure(error_code):
                     continue
                 break
             except Exception as exc:
+                if request_started_at is None and time.monotonic() >= deadline:
+                    last_error_code, last_error_message = claim_expired
+                    break
                 last_error_code = "automation_ping_failed"
                 last_error_message = str(exc) or "Automation ping failed"
                 if request_started_at is not None:
@@ -1294,6 +1337,8 @@ class AutomationsService:
                         error_code=last_error_code,
                         error_message=last_error_message,
                     )
+                if time.monotonic() >= deadline:
+                    break
                 continue
 
         completed = await self._repository.complete_run(
@@ -2139,12 +2184,40 @@ class AutomationsService:
                 exc_info=True,
             )
 
-    async def _mark_permanent_account_failure(self, account: Account, error_code: str | None) -> None:
+    async def _mark_permanent_account_failure(
+        self,
+        account: Account,
+        error_code: str | None,
+        *,
+        expected_status: AccountStatus | None = None,
+        expected_deactivation_reason: str | None = None,
+        expected_reset_at: int | None = None,
+        expected_blocked_at: int | None = None,
+        expected_refresh_token_encrypted: bytes | None = None,
+    ) -> None:
         if error_code not in PERMANENT_FAILURE_CODES:
             return
         status = account_status_for_permanent_failure(error_code)
         reason = PERMANENT_FAILURE_CODES[error_code]
-        updated = await self._accounts_repository.update_status(account.id, status, reason)
+        if expected_status is None:
+            expected_status = account.status
+            expected_deactivation_reason = account.deactivation_reason
+            expected_reset_at = account.reset_at
+            expected_blocked_at = account.blocked_at
+        if expected_refresh_token_encrypted is None:
+            expected_refresh_token_encrypted = account.refresh_token_encrypted
+        updated = await self._accounts_repository.update_status_if_current(
+            account.id,
+            status,
+            reason,
+            None,
+            blocked_at=None,
+            expected_status=expected_status,
+            expected_deactivation_reason=expected_deactivation_reason,
+            expected_reset_at=expected_reset_at,
+            expected_blocked_at=expected_blocked_at,
+            expected_refresh_token_encrypted=expected_refresh_token_encrypted,
+        )
         if not updated:
             return
         account.status = status
@@ -2479,12 +2552,13 @@ def _automation_request_id(response_id: str | None, run_id: str, attempt_count: 
     return f"automation-{run_id}-attempt-{attempt_count}"
 
 
-def _automation_compact_request_timeout_seconds(run: AutomationRunRecord) -> float:
-    """The compact budget the run was claimed under; the current budget for legacy rows.
+def _claim_time_utc(clock: tuple[datetime, float]) -> datetime:
+    tick_started_at, tick_monotonic = clock
+    return tick_started_at + timedelta(seconds=time.monotonic() - tick_monotonic)
 
-    The reclaim window is derived from the same value, so a run can never be
-    reclaimed while its own compact request may still be in flight.
-    """
+
+def _automation_compact_request_timeout_seconds(run: AutomationRunRecord) -> float:
+    """Return the captured claim budget, or the current budget for legacy rows."""
     if run.claim_budget_seconds is not None:
         return run.claim_budget_seconds
     return effective_compact_request_budget_seconds()

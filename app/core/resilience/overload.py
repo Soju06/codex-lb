@@ -16,6 +16,7 @@ LOCAL_OVERLOAD_CODES = frozenset(
         "account_stream_cap",
         "api_key_stream_fair_share",
         "bridge_queue_full",
+        "response_create_bytes_budget_exceeded",
         "response_create_gate_timeout",
         "global_admission_timeout",
         "capacity_exhausted_active_sessions",

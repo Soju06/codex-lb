@@ -30,17 +30,12 @@ counts MUST remain available for admission and later recovery decisions.
 
 ### Requirement: Half-open retry probes are exclusive within their owning process
 
-After a hard-key cooldown expires, the proxy MUST admit exactly one local
-half-open probe until it settles, except under bounded retirement when the
-owning request remains pending after both its local lease window and
-`bridge_request_deadline` have elapsed (or the owner session closes, enters
-terminal settlement, or leaves pending tracking), in which case the owner is
-treated as non-live and admission MAY install a replacement probe without
-waiting for terminal settlement. Its lease MUST identify the owning bridge
-session, token, deadline, and local generation. A return MUST match all four,
-leave the durable failure count unchanged, and mark an elapsed local cooldown
-so the next admission can acquire a fresh lease. The durable row MUST provide
-the replica-wide count and future cooldown. The lease MUST remain process-local.
+After a hard-key cooldown expires, the proxy MUST admit one process-local
+half-open probe until it settles or becomes non-live. Its lease MUST identify
+the owning bridge session, token, deadline, and local generation. A return MUST
+match all four, leave the durable failure count unchanged, and mark an elapsed
+local cooldown for one fresh lease. The durable row MUST provide the
+replica-wide count and future cooldown while the lease remains process-local.
 
 #### Scenario: A returned probe remains exclusive without a clock advance
 
@@ -72,6 +67,31 @@ the replica-wide count and future cooldown. The lease MUST remain process-local.
 - **AND** the failure count, last upstream failure detail, and durable row are
   unchanged
 - **AND** the next local admission acquires one fresh half-open lease
+
+#### Scenario: Replica-wide durable state and local lease state stay distinct
+
+- **GIVEN** two proxy processes load the same future durable cooldown
+- **WHEN** either process asks for admission
+- **THEN** both honor the durable cooldown
+- **AND** after the durable deadline has elapsed, each process may manage only
+  its own process-local half-open lease
+
+#### Scenario: Reloading durable state does not supersede an active probe
+
+- **GIVEN** a local half-open probe is active
+- **WHEN** a newer durable reset or lower failure count arrives
+- **THEN** the local lease and failure fence MUST remain active until the probe settles
+- **AND** a newer durable reset MUST clear stale local detail only with no active local probe
+
+### Requirement: Bounded retirement replaces non-live half-open probes
+
+When an owning request stays pending after both its local lease window and
+`bridge_request_deadline` elapse (or its session closes, enters terminal
+settlement, or leaves pending tracking), the owner is treated as non-live and
+admission MAY install a replacement probe without waiting for terminal
+settlement. Live pending probes MUST remain exclusive and renew through
+`bridge_request_deadline`, and stale probe generations MUST NOT mutate
+replacement probe state.
 
 #### Scenario: A live probe outlives the default lease window
 
@@ -105,21 +125,6 @@ the replica-wide count and future cooldown. The lease MUST remain process-local.
   settlement
 - **AND** any subsequent settlement from the retired owner MUST still carry its
   captured generation and leave the replacement probe intact
-
-#### Scenario: Replica-wide durable state and local lease state stay distinct
-
-- **GIVEN** two proxy processes load the same future durable cooldown
-- **WHEN** either process asks for admission
-- **THEN** both honor the durable cooldown
-- **AND** after the durable deadline has elapsed, each process may manage only
-  its own process-local half-open lease
-
-#### Scenario: Reloading durable state does not supersede an active probe
-
-- **GIVEN** a local half-open probe is active
-- **WHEN** a newer durable reset or lower failure count arrives
-- **THEN** the local lease and failure fence MUST remain active until the probe settles
-- **AND** a newer durable reset MUST clear stale local detail only with no active local probe
 
 ## MODIFIED Requirements
 

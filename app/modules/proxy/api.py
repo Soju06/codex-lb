@@ -11,6 +11,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Collection,
     Coroutine,
     Generator,
     Iterable,
@@ -21,7 +22,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
 from json import JSONDecodeError
-from typing import Any, Final, Literal, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast
 from uuid import uuid4
 
 import anyio
@@ -55,6 +56,7 @@ from app.core.auth.dependencies import (
     validate_usage_api_key,
 )
 from app.core.auth.refresh import RefreshError
+from app.core.balancer import TRAFFIC_CLASS_FOREGROUND, AccountState, TrafficClass
 from app.core.cache.invalidation import NAMESPACE_RESET_CREDITS, bump_cache_invalidation_local
 from app.core.clients.files import FileProxyError
 from app.core.clients.proxy import (
@@ -147,7 +149,7 @@ from app.core.openai.chat_responses import (
     stream_chat_chunks,
 )
 from app.core.openai.exceptions import ClientPayloadError
-from app.core.openai.host_models import resolve_default_host_model
+from app.core.openai.host_models import resolve_image_host_model, resolve_image_host_model_async
 from app.core.openai.images import (
     DEFAULT_PUBLIC_IMAGE_MODEL,
     V1ImageResponse,
@@ -170,6 +172,7 @@ from app.core.openai.parsing import classify_event_type, parse_response_payload
 from app.core.openai.requests import (
     ResponsesCompactRequest,
     ResponsesRequest,
+    normalize_tool_choice,
     normalize_tool_type,
     responses_request_has_explicit_prompt_cache_controls,
     strip_replayed_tool_call_namespaces_from_payload,
@@ -229,6 +232,7 @@ from app.modules.model_sources.catalog import (
     source_model_cost_usd,
     source_model_request_overrides,
     source_model_supported_tool_types,
+    source_model_supports_compaction,
     source_model_supports_reasoning,
     source_models_to_upstream_models,
 )
@@ -240,6 +244,7 @@ from app.modules.model_sources.forwarding import (
     SourceUsage,
     SourceUsageHolder,
     forward_chat_completion,
+    forward_compact_responses,
 )
 from app.modules.model_sources.forwarding import (
     empty_stream_error as source_empty_stream_error,
@@ -275,6 +280,7 @@ from app.modules.model_sources.selection import (
 from app.modules.proxy import affinity as proxy_affinity_module
 from app.modules.proxy import images_service as images_service_module
 from app.modules.proxy import service as proxy_service_module
+from app.modules.proxy._load_balancer.image_host import has_selectable_account_for_image_host
 from app.modules.proxy._service.observability import record_http_bridge_routing
 from app.modules.proxy._service.support import (
     _bind_propagated_capacity_startup_ready,
@@ -294,6 +300,7 @@ from app.modules.proxy._service.support import (
     _strip_blank_html_comment_lines,
 )
 from app.modules.proxy.account_cache import get_account_selection_cache
+from app.modules.proxy.account_eligibility import account_access_token_expires_at
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
 from app.modules.proxy.capability_routing import required_capability_metadata_values
 from app.modules.proxy.downstream_delivery import DeliveryTracedStreamingResponse
@@ -388,6 +395,9 @@ from app.modules.request_logs.repository import RequestLogsRepository
 from app.modules.usage.mappers import usage_history_to_window_row
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
 from app.modules.usage.updater import UsageUpdater
+
+if TYPE_CHECKING:
+    from app.modules.proxy.load_balancer import LoadBalancer
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -3490,6 +3500,65 @@ async def _prime_upstream_stream(
     return _replay(), None
 
 
+async def _resolve_image_host_model_for_api_key(
+    api_key: ApiKeyData | None,
+    *,
+    load_balancer: LoadBalancer | None = None,
+    ignore_standard_quota: bool = False,
+    bypass_quota_exceeded: bool = False,
+    bypass_quota_exceeded_account_ids: Collection[str] | None = None,
+) -> str:
+    if api_key is None or not api_key.account_assignment_scope_enabled:
+        return resolve_image_host_model()
+    assigned_ids = list(dict.fromkeys(account_id for account_id in api_key.assigned_account_ids if account_id))
+    if not assigned_ids:
+        return resolve_image_host_model(scoped_account_plans={})
+    traffic_class: TrafficClass = (
+        TRAFFIC_CLASS_OPPORTUNISTIC
+        if api_key.traffic_class == TRAFFIC_CLASS_OPPORTUNISTIC
+        else TRAFFIC_CLASS_FOREGROUND
+    )
+    if load_balancer is not None:
+        return await resolve_image_host_model_async(
+            is_eligible=lambda slug: has_selectable_account_for_image_host(
+                load_balancer,
+                model=slug,
+                account_ids=assigned_ids,
+                traffic_class=traffic_class,
+                ignore_standard_quota=ignore_standard_quota,
+                bypass_quota_exceeded=bypass_quota_exceeded,
+                bypass_quota_exceeded_account_ids=bypass_quota_exceeded_account_ids,
+            )
+        )
+    async with get_background_session() as session:
+        accounts = await ApiKeysRepository(session).list_accounts_by_ids(assigned_ids)
+        detach_session_objects(session)
+    encryptor = TokenEncryptor()
+    scoped_account_states = [
+        AccountState(
+            account_id=account.id,
+            status=account.status,
+            reset_at=float(account.reset_at) if account.reset_at is not None else None,
+            blocked_at=float(account.blocked_at) if account.blocked_at is not None else None,
+            deactivation_reason=account.deactivation_reason,
+            plan_type=account.plan_type,
+            access_token_expires_at=(
+                account_access_token_expires_at(account, encryptor)
+                if account.status == AccountStatus.REAUTH_REQUIRED
+                else None
+            ),
+        )
+        for account in accounts
+    ]
+    return resolve_image_host_model(
+        scoped_account_states=scoped_account_states,
+        traffic_class=traffic_class,
+        ignore_standard_quota=ignore_standard_quota,
+        bypass_quota_exceeded=bypass_quota_exceeded,
+        bypass_quota_exceeded_account_ids=bypass_quota_exceeded_account_ids,
+    )
+
+
 async def _proxy_images_generation_request(
     *,
     request: Request,
@@ -3552,7 +3621,6 @@ async def _proxy_images_generation_request(
 
     public_model = payload.model
     assert public_model is not None
-    host_model = resolve_default_host_model()
 
     try:
         validate_model_access(api_key, effective_model)
@@ -3566,6 +3634,11 @@ async def _proxy_images_generation_request(
             started_at=started_at,
         )
         raise
+
+    host_model = await _resolve_image_host_model_for_api_key(
+        api_key,
+        load_balancer=getattr(context.service, "_load_balancer", None),
+    )
 
     rate_limit_headers = await _rate_limit_headers_for_request(context, api_key)
     try:
@@ -3857,7 +3930,6 @@ async def _proxy_images_edit_request(
 
     public_model = payload.model
     assert public_model is not None
-    host_model = resolve_default_host_model()
 
     try:
         validate_model_access(api_key, effective_model)
@@ -3871,6 +3943,11 @@ async def _proxy_images_edit_request(
             started_at=started_at,
         )
         raise
+
+    host_model = await _resolve_image_host_model_for_api_key(
+        api_key,
+        load_balancer=getattr(context.service, "_load_balancer", None),
+    )
 
     rate_limit_headers = await _rate_limit_headers_for_request(context, api_key)
     try:
@@ -5020,6 +5097,56 @@ async def _select_responses_model_source_with_continuity(
     return source_selection, False
 
 
+async def _select_compact_model_source_with_continuity(
+    request: Request,
+    payload: ResponsesCompactRequest,
+    context: ProxyContext,
+    api_key: ApiKeyData | None,
+    *,
+    raw_model: str | None,
+) -> tuple[tuple[ModelSource, str] | None, bool]:
+    if _source_probe_is_guaranteed_miss(api_key, payload.model, raw_model=raw_model):
+        return None, False
+    selection = await _select_responses_model_source(payload.model, api_key, raw_model=raw_model)
+    if selection is None:
+        disabled = await _select_responses_model_source(payload.model, api_key, raw_model=raw_model, only_disabled=True)
+        if disabled is None:
+            return None, False
+    # A disabled source cannot veto an existing native owner. Returning to the
+    # compact service keeps complete owner-conflict reconciliation in one place.
+    # Probe the untrimmed input sent to external sources rather than native
+    # ``to_payload()`` so native compact trimming neither drops pinned native
+    # file references before dispatch nor applies native compact size limits
+    # during source selection.
+    file_owner_account_id = await context.service._resolve_file_account_for_responses(
+        payload,
+        request.headers,
+        trim_compact_input=False,
+    )
+    if file_owner_account_id is not None:
+        return None, True
+    previous_response_id = getattr(payload, "previous_response_id", None)
+    if isinstance(previous_response_id, str) and previous_response_id.strip():
+        owner = await context.service._resolve_websocket_previous_response_owner(
+            previous_response_id=previous_response_id,
+            api_key=api_key,
+            session_id=proxy_affinity_module._owner_lookup_session_id_from_headers(request.headers),
+            surface="compact_source_route",
+        )
+        if owner is not None:
+            return None, True
+    turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(request.headers)
+    if turn_state is not None:
+        owner = await context.service._resolve_compact_turn_state_owner(
+            turn_state=turn_state,
+            api_key=api_key,
+            fail_on_missing=not proxy_affinity_module._is_synthesized_turn_state(turn_state),
+        )
+        if owner is not None:
+            return None, True
+    return selection, False
+
+
 def _source_probe_is_guaranteed_miss(
     api_key: ApiKeyData | None,
     model: str,
@@ -5454,7 +5581,7 @@ async def _source_audio_transcription_response(
 
 async def _source_responses_response(
     request: Request,
-    payload: ResponsesRequest,
+    payload: ResponsesRequest | ResponsesCompactRequest,
     *,
     source: ModelSource,
     api_key: ApiKeyData | None,
@@ -5491,11 +5618,28 @@ async def _source_responses_response(
             _model_source_busy_error(),
             headers={**rate_limit_headers, "Retry-After": "1"},
         )
+    compact_source_payload: dict[str, JsonValue] | None = None
     try:
         # Inside the route-helper latch: the budget serializer can raise
         # (a lone surrogate in the body) and a claimed slot must never outlive
         # the request that claimed it.
-        admission_budget = estimate_api_key_request_usage(payload)
+        if isinstance(payload, ResponsesCompactRequest):
+            compact_source_payload = strip_source_telemetry(payload.model_dump(mode="json", exclude_none=True))
+            compact_source_payload.pop("store", None)
+            compact_source_payload.pop("stream", None)
+            if api_key is not None and (
+                api_key.enforced_reasoning_effort is not None
+                or (
+                    api_key.allowed_reasoning_efforts is not None
+                    and payload._codex_lb_client_reasoning_effort is not None
+                )
+            ):
+                normalize_source_reasoning_aliases(compact_source_payload)
+            reasoning = compact_source_payload.get("reasoning")
+            if isinstance(reasoning, dict) and isinstance(effort := reasoning.get("effort"), str):
+                _set_source_wire_reasoning_effort(compact_source_payload, effort)
+            _apply_source_response_projection(compact_source_payload, source, payload.model)
+        admission_budget = estimate_api_key_request_usage(payload, upstream_payload=compact_source_payload)
         reservation = await _enforce_request_limits(
             api_key,
             request_model=payload.model,
@@ -5522,6 +5666,40 @@ async def _source_responses_response(
         claims.release_if_unowned()
         raise
     try:
+        if isinstance(payload, ResponsesCompactRequest):
+            assert compact_source_payload is not None
+            result = await open_with_disconnect_watch(
+                request, owner, forward_compact_responses(source, compact_source_payload)
+            )
+            try:
+                compact_result = CompactResponsePayload.model_validate(result.payload)
+            except ValidationError:
+                await owner.finish(
+                    status="error",
+                    error_code="invalid_upstream_response",
+                    error_message="model source returned an invalid compact response",
+                    usage=result.usage,
+                    timings=result.timings,
+                    upstream_status_code=result.upstream_status_code,
+                )
+                return _logged_error_json_response(
+                    request,
+                    502,
+                    openai_error(
+                        "invalid_upstream_response",
+                        "OpenAI-compatible model source returned an invalid compact response",
+                        error_type="server_error",
+                    ),
+                    headers=rate_limit_headers,
+                )
+            if not enforce_openai_sdk_contract:
+                result = replace(
+                    result,
+                    payload=_normalize_codex_remote_compaction_v2_result(compact_result, result.payload),
+                )
+            return await _finish_non_stream_source_dispatch(
+                request, owner, result, rate_limit_headers=rate_limit_headers
+            )
         source_payload = _shape_source_responses_payload(payload, source, api_key=api_key)
         if payload.stream:
             await open_with_disconnect_watch(request, owner, _open_owned_source_stream(owner, source_payload))
@@ -5550,10 +5728,23 @@ async def _source_responses_response(
         return await _finish_non_stream_source_dispatch(request, owner, result, rate_limit_headers=rate_limit_headers)
     except ModelSourceForwardingError as exc:
         await owner.finish_with_forwarding_error(exc)
+        if isinstance(payload, ResponsesCompactRequest) and exc.upstream_status_code in (404, 405):
+            return _logged_error_json_response(
+                request, 400, _source_compaction_unsupported_error(payload.model), headers=rate_limit_headers
+            )
+        status_code = exc.status_code
+        error_payload: JsonValue | dict[str, JsonValue] = exc.payload
+        if isinstance(payload, ResponsesCompactRequest):
+            parsed_error = _parse_error_envelope(exc.payload)
+            if _is_previous_response_not_found_public_error(parsed_error.error):
+                status_code, masked_error = _mask_previous_response_not_found_error(
+                    parsed_error, default_status=exc.status_code
+                )
+                error_payload = masked_error.model_dump(mode="json", exclude_none=True)
         return _logged_error_json_response(
             request,
-            exc.status_code,
-            exc.payload,
+            status_code,
+            error_payload,
             headers=_source_error_response_headers(rate_limit_headers, exc),
         )
     except ClientDisconnectedDuringOpen as exc:
@@ -5612,23 +5803,25 @@ def _shape_source_responses_payload(
         else request_reasoning_effort
     )
     if source_reasoning_effort is not None and not preserve_materialized_provider_alias:
-        source_reasoning_effort = resolve_wire_reasoning_effort(source_reasoning_effort)
-        reasoning = source_payload.get("reasoning")
-        if isinstance(reasoning, dict):
-            source_payload["reasoning"] = {
-                **reasoning,
-                "effort": source_reasoning_effort,
-            }
-        else:
-            source_payload["reasoning"] = {"effort": source_reasoning_effort}
+        _set_source_wire_reasoning_effort(source_payload, source_reasoning_effort)
     strip_replayed_tool_call_namespaces_from_payload(source_payload)
     source_payload["stream"] = bool(payload.stream)
-    _apply_source_response_request_overrides(source_payload, source_model_request_overrides(source, payload.model))
+    _apply_source_response_projection(source_payload, source, payload.model)
+    return source_payload
+
+
+def _set_source_wire_reasoning_effort(source_payload: dict[str, JsonValue], effort: str) -> None:
+    reasoning = source_payload.get("reasoning")
+    fields = reasoning if isinstance(reasoning, dict) else {}
+    source_payload["reasoning"] = {**fields, "effort": resolve_wire_reasoning_effort(effort)}
+
+
+def _apply_source_response_projection(source_payload: dict[str, JsonValue], source: ModelSource, model: str) -> None:
+    _apply_source_response_request_overrides(source_payload, source_model_request_overrides(source, model))
     _drop_unsupported_source_response_tools(
         source_payload,
-        supported_tool_types=source_model_supported_tool_types(source, payload.model),
+        supported_tool_types=source_model_supported_tool_types(source, model),
     )
-    return source_payload
 
 
 async def _finish_non_stream_source_dispatch(
@@ -5803,6 +5996,12 @@ def _drop_unsupported_source_response_tools(
     *,
     supported_tool_types: frozenset[str],
 ) -> None:
+    normalized_supported_types = frozenset(normalize_tool_type(declared_type) for declared_type in supported_tool_types)
+    tool_choice = payload.get("tool_choice")
+    if tool_choice is not None:
+        normalized_choice = normalize_tool_choice(tool_choice)
+        if normalized_choice is not tool_choice and normalized_choice is not None:
+            payload["tool_choice"] = normalized_choice
     _normalize_source_allowed_tool_choice_aliases(payload)
     tools = payload.get("tools")
     if not is_json_list(tools):
@@ -5810,18 +6009,27 @@ def _drop_unsupported_source_response_tools(
     kept_tools: list[JsonValue] = []
     kept_types: set[str] = set()
     dropped_types: set[str] = set()
+    normalized_any = False
     for tool in tools:
         if not is_json_mapping(tool):
             continue
         tool_type = tool.get("type")
-        if not _source_tool_type_supported(tool_type, supported_tool_types):
+        if isinstance(tool_type, str):
+            normalized_type = normalize_tool_type(tool_type)
+            if normalized_type != tool_type:
+                tool = {**tool, "type": normalized_type}
+                tool_type = normalized_type
+                normalized_any = True
+        if not _source_tool_type_supported(tool_type, normalized_supported_types):
             if isinstance(tool_type, str):
-                dropped_types.add(normalize_tool_type(tool_type))
+                dropped_types.add(tool_type)
             continue
         kept_tools.append(tool)
         if isinstance(tool_type, str):
             kept_types.add(tool_type)
     if len(kept_tools) == len(tools):
+        if normalized_any:
+            payload["tools"] = kept_tools
         return
     _prune_source_tool_specific_includes(payload, frozenset(dropped_types))
     if not kept_tools:
@@ -7318,7 +7526,7 @@ async def responses_compact(
     _raw_trigger_validation: None = Depends(_capture_raw_compaction_trigger_error),
     context: ProxyContext = Depends(get_proxy_context),
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
-) -> JSONResponse:
+) -> Response:
     capability_transport_denial = await _required_capability_http_transport_denial(request, api_key, payload=payload)
     if capability_transport_denial is not None:
         return capability_transport_denial
@@ -7345,7 +7553,7 @@ async def v1_responses_compact(
     payload: V1ResponsesCompactRequest = Body(...),
     context: ProxyContext = Depends(get_proxy_context),
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
-) -> JSONResponse:
+) -> Response:
     capability_transport_denial = await _required_capability_http_transport_denial(request, api_key, payload=payload)
     if capability_transport_denial is not None:
         return capability_transport_denial
@@ -7376,30 +7584,50 @@ async def _compact_responses(
     codex_session_affinity: bool = False,
     openai_cache_affinity: bool = False,
     prohibit_fast_mode: bool = False,
-) -> JSONResponse:
+) -> Response:
     raw_source_model = _effective_optional_model_for_api_key(api_key, payload.model)
-    # The replaced effort is discarded: this path is subscription-only, so the
-    # rewrite that works around the backend hang must stick.
-    service_tier_was_enforced = apply_api_key_enforcement(
+    enforcement = apply_api_key_enforcement(
         payload,
         api_key,
         prohibit_fast_mode=prohibit_fast_mode,
-    ).service_tier_was_enforced
+    )
     if prohibit_fast_mode and _is_fast_mode_model_alias(raw_source_model):
         raw_source_model = payload.model
+    validate_model_access(api_key, payload.model)
+    try:
+        source_selection, continuity_suppressed = await _select_compact_model_source_with_continuity(
+            request, payload, context, api_key, raw_model=raw_source_model
+        )
+    except ProxyResponseError as exc:
+        return _logged_error_json_response(request, exc.status_code, exc.payload)
+    if source_selection is not None:
+        source, payload.model = source_selection
+        if not source_model_supports_compaction(source, payload.model):
+            return _logged_error_json_response(
+                request,
+                400,
+                _source_compaction_unsupported_error(payload.model),
+            )
+        return await _source_responses_response(
+            request,
+            payload,
+            source=source,
+            api_key=api_key,
+            rate_limit_headers=await _rate_limit_headers_for_request(context, api_key),
+            pre_normalization_effort=enforcement.pre_normalization_reasoning_effort,
+            enforce_openai_sdk_contract=not codex_session_affinity,
+            context=context,
+        )
+    if not continuity_suppressed:
+        disabled_denial = await _disabled_model_source_denial(
+            request, payload.model, api_key, route="responses", raw_model=raw_source_model
+        )
+        if disabled_denial is not None:
+            return disabled_denial
     apply_enforced_service_tier_model_fallback(
         payload,
-        service_tier_was_enforced=service_tier_was_enforced,
+        service_tier_was_enforced=enforcement.service_tier_was_enforced,
     )
-    validate_model_access(api_key, payload.model)
-    compaction_denial = await _model_source_compaction_denial(
-        request,
-        payload.model,
-        api_key,
-        raw_model=raw_source_model,
-    )
-    if compaction_denial is not None:
-        return compaction_denial
     try:
         request_usage_budget = estimate_api_key_request_usage(payload)
     except ClientPayloadError as exc:
@@ -9185,6 +9413,14 @@ async def _aclose_stream(stream: object) -> None:
 
 def _reservation_requires_usage(reservation: ApiKeyUsageReservationData | None) -> bool:
     return bool(reservation and reservation.has_applicable_limits)
+
+
+def _source_compaction_unsupported_error(model: str) -> OpenAIErrorEnvelope:
+    return openai_error(
+        "compaction_unsupported",
+        f"The '{model}' model source does not support remote compaction.",
+        error_type="invalid_request_error",
+    )
 
 
 def _source_usage_settlement_failed_error() -> OpenAIErrorEnvelope:

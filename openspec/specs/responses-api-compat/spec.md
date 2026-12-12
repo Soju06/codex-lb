@@ -5122,6 +5122,82 @@ those paths.
   `model=gpt-4o-mini`
 - **THEN** the proxy returns the existing unsupported transcription model error
 
+### Requirement: Explicit compact requests route to Responses model sources
+
+On `/v1/responses/compact` and `/backend-api/codex/responses/compact`, the proxy MUST forward to the selected Responses source's `/responses/compact` if its matched model declares boolean `supports_compaction: true`. Existing API-key scope, model enforcement and registry precedence MUST apply. Native continuity and uploaded-file ownership MUST take precedence. With no native owner, a disabled source MUST produce the existing error without subscription fallback.
+
+#### Scenario: External compact works without subscription accounts
+- **GIVEN** an enabled Responses source serves an external model that declares compact support and no subscription accounts exist
+- **WHEN** the client posts a compact request for that model on either explicit compact route
+- **THEN** the source receives the compact request authenticated with its configured source credential
+- **AND** the client receives its compact result without a subscription account lookup failure
+
+#### Scenario: Native continuity remains native
+- **GIVEN** a compact request includes a subscription-owned previous response, turn-state alias or uploaded file
+- **WHEN** a Responses source also claims the requested model
+- **THEN** the source receives no request
+- **AND** the existing subscription compact reconciliation determines the result
+
+#### Scenario: A selected source lacks declared compact support
+- **WHEN** either explicit compact route selects a Responses source model without a boolean `supports_compaction: true` declaration
+- **THEN** the client receives HTTP 400 `invalid_request_error` with code `compaction_unsupported`
+- **AND** the proxy performs neither source nor subscription admission and makes no upstream request
+
+#### Scenario: A disabled source does not fall through
+- **WHEN** a compact request has no native owner and resolves to a disabled source or source model
+- **THEN** the client receives `503 model_source_disabled`
+- **AND** neither source nor subscription upstream receives the request
+
+### Requirement: External compact preserves source protocol and dispatch ownership
+
+Source compact MUST preserve history and opaque state. Before admission it MUST apply API-key policy, strip telemetry, resolve wire reasoning effort, apply source overrides, then filter tools by the model's declared capabilities as for regular Responses. Admission MUST use the outgoing payload. Authentication, bounded transport, settlement and cancellation MUST apply. Errors MUST return without fallback. The SDK MUST retain the source envelope and the Codex route MUST normalize output.
+
+#### Scenario: Source compact history is retained
+- **WHEN** external compact input contains messages, completed tool pairs and opaque source compaction state
+- **THEN** the source receives that history without silent removal
+- **AND** source compaction content is returned unchanged within the applicable public envelope
+
+#### Scenario: Hosted tool definitions follow the selected model's capabilities
+- **WHEN** the compact payload after source overrides includes supported and unsupported hosted tools
+- **THEN** the source receives the supported definitions and function tools
+- **AND** the proxy omits unsupported definitions and their dependent choice and include entries as in regular source Responses
+- **AND** completed tool history and function call namespaces remain intact
+
+#### Scenario: Limited-key compact usage settles
+- **WHEN** a source compact response reports usage for a limited API key
+- **THEN** the source dispatch settles the reservation using that usage before reporting success
+- **AND** a later request can acquire the released source admission capacity
+
+#### Scenario: Preserved definitions count toward admission
+- **WHEN** a compact request's retained tool definitions fill the key's remaining bounded reservation budget
+- **THEN** that budget remains reserved until the request settles
+- **AND** a concurrent request cannot consume the same remaining quota
+
+#### Scenario: A source declares compact support but lacks the endpoint
+- **WHEN** the selected source returns HTTP 404 or 405 for `/responses/compact`
+- **THEN** the client receives HTTP 400 `invalid_request_error` with code `compaction_unsupported` and no `Retry-After`
+- **AND** the proxy settles the failed attempt and releases its reservation without subscription fallback
+
+#### Scenario: Other source compact errors retain their status
+- **WHEN** the selected source returns a rate limit or server error for `/responses/compact`
+- **THEN** the client receives the source error with credential redaction and applicable retry metadata
+- **AND** no subscription fallback occurs
+
+#### Scenario: Cancellation releases source ownership
+- **WHEN** the client disconnects or compact dispatch is cancelled
+- **THEN** the source dispatcher releases its connection, admission claim and reservation through its existing cleanup lifecycle
+
+### Requirement: Source compact retains enforced tier attribution
+
+Explicit compact requests selected for a Responses model source MUST retain their enforced service tier for source admission and requested-tier attribution. Subscription model tier fallback MUST run only when the request follows subscription-account routing.
+
+#### Scenario: Assigned source shares a native model without the enforced tier
+- **GIVEN** an API key assigns a Responses source and enforces priority
+- **AND** the source model also exists in an authoritative subscription catalog that advertises only default
+- **WHEN** either explicit compact endpoint selects that source
+- **THEN** the request log records requested service tier priority
+- **AND** the direct source receives the priority tier
+
 ### Requirement: Previous-response source routing follows proven ownership
 
 When a Responses request targets a configured Responses-compatible model source and carries `previous_response_id`, the proxy MUST use recorded subscription-account ownership as the veto for model-source routing. The proxy MUST NOT infer ownership from the response identifier's syntax. A recorded subscription owner MUST keep the request on subscription routing. When no subscription owner is recorded, the configured model source MUST remain authoritative, including when the identifier uses the canonical OpenAI `resp_` hexadecimal shape.
@@ -6306,7 +6382,7 @@ owner MAY discard the queue and release unread-byte reservations.
 
 ### Requirement: Replayed tool-call namespace metadata is local-only on upstream input
 
-For standard and compact Responses requests, the proxy MUST omit `namespace` from every replayed `input` item whose `type` is `function_call`, `custom_tool_call`, or `apply_patch_call` before forwarding the request upstream. The proxy MUST preserve all other fields on that item, MUST retain the original namespace metadata for local call-identity and replay-deduplication processing, and MUST NOT alter client-provided top-level tool entries as part of this normalization.
+For standard Responses and subscription-routed Compact requests, the proxy MUST omit `namespace` from every replayed `input` item whose `type` is `function_call`, `custom_tool_call`, or `apply_patch_call` before forwarding the request upstream. The proxy MUST preserve all other fields on that item, MUST retain the original namespace metadata for local call-identity and replay-deduplication processing, and MUST NOT alter client-provided top-level tool entries as part of this normalization.
 
 #### Scenario: Standard Responses replay omits tool-call namespaces upstream
 
@@ -6315,9 +6391,9 @@ For standard and compact Responses requests, the proxy MUST omit `namespace` fro
 - **AND** preserves their remaining call fields
 - **AND** the local request input retains the namespace metadata
 
-#### Scenario: Compact Responses replay omits tool-call namespace upstream
+#### Scenario: Subscription-routed Compact replay omits tool-call namespace upstream
 
-- **WHEN** `/v1/responses/compact` replays a recognized tool-call input item with a namespace
+- **WHEN** `/v1/responses/compact` replays a recognized tool-call input item with a namespace to a subscription account
 - **THEN** its upstream payload omits the input item's `namespace`
 - **AND** preserves the remaining tool-call fields
 
@@ -6688,7 +6764,7 @@ A verified stale-anchor replay MUST preserve local failures recorded after it ca
 
 When an HTTP bridge session proves silent/wedged, the proxy MUST quarantine its session key for a bounded window so later requests stop attaching to it. A session proves silent/wedged when either (a) a pending request being failed or retired carried a proxy-injected `previous_response_id`, had sent `response.create`, observed upstream response events, and never had `response.created` assigned, (b) the session key hits two consecutive eventless `missing_response_created_timeout` retires, or (c) the hard-affinity retry circuit for the key opens on an eventless poison-class failure (`stream_incomplete` or `stream_idle_timeout`), in which case the quarantine reason MUST be `retry_circuit_poisoned_anchor`. This holds for every path that fails or retires the request — partial stale-holder cleanup, the reader-failure funnel, and direct all-stale session retirement alike. The quarantine MUST be evaluated only when a request is already being failed or its session retired — never against a live owned turn — so a stream whose `response.created` was observed (including deferred-reasoning streams with long event gaps) MUST NOT be quarantined, and mere event silence during an owned live turn MUST NOT trigger quarantine by itself.
 
-While a session key is quarantined: an existing session under that key MUST NOT be selected for reuse (a new request detaches it and proceeds on a fresh session), and for durable-anchor selection a quarantined session that is still open MUST count as absent, exactly as if it were already gone. The quarantine registry verdict is authoritative for the key: any session under the key while the quarantine window is active — including a freshly created replacement whose own completion has not yet cleared the quarantine — is equally excluded from reuse and equally absent for anchor selection. A fresh reattach whose incoming payload already looks like a full conversation resend MUST NOT receive a proxy-injected durable anchor through any injection point — the fresh-reattach injection, session-state hydration of the durable anchor, or the session-level injection — so the dispatch goes upstream genuinely unanchored with the client's own untrimmed payload. A payload that does not look like a full resend (a genuine delta-only continuation) MUST still receive the durable anchor, because it has no other way to convey prior conversation state. When no anchor exists anywhere for such a payload — the client supplied none and durable continuity was abandoned — and the key carries poison evidence (an active poison quarantine, or a durable circuit row still recording the poison episode), planning MUST fail the request closed as `bridge_previous_response_not_found` instead of dispatching it unanchored as a new conversation.
+While a session key is quarantined: an existing session under that key MUST NOT be selected for reuse (a new request detaches it and proceeds on a fresh session), and for durable-anchor selection a quarantined session that is still open MUST count as absent, exactly as if it were already gone. The quarantine registry verdict is authoritative for the key: any session under the key while the quarantine window is active — including a freshly created replacement whose own completion has not yet cleared the quarantine — is equally excluded from reuse and equally absent for anchor selection. A fresh reattach whose incoming payload is verified to be a safe full conversation resend — its stored durable prefix is trimmable and its fresh suffix retains the prior output or exactly matches the pending tool-call manifest — MUST NOT receive a proxy-injected durable anchor through any injection point — the fresh-reattach injection, session-state hydration of the durable anchor, or the session-level injection — so the dispatch goes upstream genuinely unanchored with the client's own untrimmed payload. When the stored durable prefix is trimmable but the fresh suffix omits the prior output and does not exactly match the pending tool-call manifest, the request MUST retain the proxy-owned anchor through submission and fail closed as `bridge_previous_response_not_found` before upstream dispatch. A payload that does not look like a full resend (a genuine delta-only continuation) MUST still receive the durable anchor, because it has no other way to convey prior conversation state. When no anchor exists anywhere for such a payload — the client supplied none and durable continuity was abandoned — and the key carries poison evidence (an active poison quarantine, or a durable circuit row still recording the poison episode), planning MUST fail the request closed as `bridge_previous_response_not_found` instead of dispatching it unanchored as a new conversation.
 
 Quarantine state MUST be bounded and self-recovering: it is in-memory and session-scoped, expires by TTL (a live session that outlives its quarantine window MUST become reusable again), clears captured prior-owner quarantine (and durable-only poison adopted for that settlement once settlement and fresh-anchor registration succeed) when a response completes on the same session key while preserving post-start local quarantine failures, replacement-session evidence, and durable poison protection if settlement or registration fails, and MUST NOT write account health or alter account selection.
 
@@ -6716,19 +6792,27 @@ A quarantine armed for reason `retry_circuit_poisoned_anchor` MUST remain in for
 #### Scenario: Next request after the wedge completes on the fresh path
 
 - **GIVEN** a session key quarantined after a reattach that streamed events without `response.created`
-- **WHEN** a later request arrives for the same key with a full-conversation-resend payload and no client `previous_response_id`
+- **WHEN** a later request arrives for the same key with a verified safe full-conversation-resend payload and no client `previous_response_id`
 - **THEN** the proxy does not inject the durable anchor for that request
 - **AND** the request is sent upstream unanchored with the client's own full payload
 - **AND** the request can complete normally instead of rebuilding the identical wedged reattach
 
-#### Scenario: Suppressed anchor does not come back through session state
+#### Scenario: Safe fresh resend does not rehydrate a suppressed anchor
 
-- **GIVEN** a quarantined session key and a full-conversation-resend payload whose stored durable prefix is trimmable but whose fresh suffix does not retain the prior output
+- **GIVEN** a quarantined session key and a full-conversation-resend payload whose stored durable prefix is trimmable and whose fresh suffix retains the prior output or exactly matches the pending tool-call manifest
 - **WHEN** the fresh-reattach durable-anchor injection is skipped because of the quarantine
 - **THEN** the durable anchor is not rehydrated into the fresh session's completed-response state
 - **AND** the session-level injection does not re-add the same anchor or trim the stored prefix
 - **AND** the dispatch goes upstream genuinely unanchored with the client's untrimmed payload
 - **AND** the suppression applies even when the fresh-reattach injection was already ineligible for other reasons (for example a conversation-scoped payload, a live alias session, or an active-owner forward that falls back to a local rebind)
+
+#### Scenario: Incomplete fresh resend keeps the poisoned anchor fail-closed
+
+- **GIVEN** a quarantined session key and a full-conversation-resend payload whose stored durable prefix is trimmable but whose fresh suffix omits the prior output and does not exactly match the pending tool-call manifest
+- **WHEN** the fresh-reattach durable-anchor injection would otherwise be skipped because of the quarantine
+- **THEN** the service retains the proxy-owned anchor through submission
+- **AND** the request fails with `bridge_previous_response_not_found` before upstream dispatch
+- **AND** the incomplete payload is not sent unanchored without the context its anchor provides
 
 #### Scenario: A poison quarantine outlives the cooldown that armed it
 
@@ -6795,6 +6879,56 @@ A quarantine armed for reason `retry_circuit_poisoned_anchor` MUST remain in for
 - **GIVEN** a hard-affinity bridge key whose retry circuit has one recorded `clean_close` failure
 - **WHEN** a second `clean_close` failure opens the circuit
 - **THEN** the session key is not quarantined
+
+### Requirement: Full resends honor poisoned turn-state fallback anchors
+
+When a generated HTTP turn state resolves to durable continuity and session
+acquisition can fall back to a scoped thread or legacy session key, a complete
+client resend MUST honor a known active anchor quarantine or abandonment tombstone
+on that fallback key before proxy anchor injection and input trimming. The
+request MUST retain its resolved account owner and the supplied full input.
+Explicit client anchors and delta-only continuity MUST retain their existing
+validation and fail-closed behavior. A sibling thread or different API-key
+scope MUST NOT inherit the fallback key's fence.
+
+#### Scenario: Split durable rows recover with full history
+
+- **GIVEN** an older turn-state row retains an anchor and its prefix metadata
+- **AND** the resend's stored prefix is trimmable and its fresh suffix retains the prior output or exactly matches the pending tool-call manifest
+- **AND** its same-account thread fallback key carries a poison quarantine or abandonment tombstone
+- **WHEN** a native client resends that verified-safe full history through either Responses HTTP route
+- **THEN** the request dispatches on that owner without the proxy anchor
+- **AND** its input is forwarded without prefix trimming
+- **AND** a later continuation can complete
+
+#### Scenario: Split durable rows fail closed for incomplete history
+
+- **GIVEN** an older turn-state row retains an anchor and its prefix metadata
+- **AND** the resend's stored prefix is trimmable but its fresh suffix omits the prior output and does not exactly match the pending tool-call manifest
+- **AND** its same-account thread fallback key carries a poison quarantine or abandonment tombstone
+- **WHEN** a native client resends that incomplete history through either Responses HTTP route
+- **THEN** the request fails with `bridge_previous_response_not_found` before upstream dispatch
+
+#### Scenario: A delta cannot bypass anchor poisoning
+
+- **WHEN** the same split-row request contains only a new delta
+- **THEN** the proxy retains its continuity checks and refuses the poisoned attach before upstream dispatch
+
+#### Scenario: A newly discovered fence does not cause an endless resend loop
+
+- **GIVEN** planning cached a circuit miss before a fallback fence was written
+- **WHEN** submission discovers the fence and refuses its injected anchor
+- **THEN** the next full-history retry honors the now-known fallback fence and can complete unanchored on its owner
+
+#### Scenario: Client anchors remain explicit
+
+- **WHEN** the client explicitly supplies a previous-response anchor
+- **THEN** fallback quarantine handling does not silently remove that anchor
+
+#### Scenario: Fences remain scoped
+
+- **WHEN** the tombstone belongs to another thread or API-key scope
+- **THEN** it does not suppress an otherwise valid anchored continuation
 
 ### Requirement: Scoped operation identity
 

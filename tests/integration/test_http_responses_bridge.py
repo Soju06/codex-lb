@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import AsyncGenerator
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
@@ -45,6 +46,7 @@ from app.db.models import (
     AccountStatus,
     ApiKeyUsageReservation,
     DashboardSettings,
+    HttpBridgeSessionAlias,
     HttpBridgeSessionRecord,
     HttpBridgeSessionState,
     RequestLog,
@@ -18598,7 +18600,6 @@ async def test_v1_responses_http_bridge_quarantines_reattach_that_streams_withou
 
     session_headers = {"x-codex-session-id": "quarantine-silent-reattach"}
     historical_input = [
-        {"role": "user", "content": [{"type": "input_text", "text": "leading question"}]},
         {
             "type": "additional_tools",
             "role": "developer",
@@ -18609,6 +18610,7 @@ async def test_v1_responses_http_bridge_quarantines_reattach_that_streams_withou
             "role": "developer",
             "content": [{"type": "input_text", "text": "canonical Lite instructions"}],
         },
+        {"role": "user", "content": [{"type": "input_text", "text": "leading question"}]},
         {
             "role": "user",
             "content": [{"type": "input_text", "text": "first question"}],
@@ -18663,7 +18665,7 @@ async def test_v1_responses_http_bridge_quarantines_reattach_that_streams_withou
             json={
                 "model": "gpt-5.1",
                 "instructions": "Return exactly OK.",
-                "input": full_resend,
+                "input": [*historical_input, full_resend[-1]],
             },
             headers=session_headers,
         ),
@@ -18715,16 +18717,15 @@ async def test_v1_responses_http_bridge_quarantines_reattach_that_streams_withou
 
 
 @pytest.mark.asyncio
-async def test_v1_responses_http_bridge_quarantined_unsafe_full_resend_dispatches_unanchored(
+async def test_v1_responses_http_bridge_quarantined_unsafe_full_resend_fails_closed(
     async_client, app_instance, monkeypatch
 ):
-    """Regression for the #1534 session-state side door: a quarantined
-    full-resend whose durable prefix is trimmable but whose fresh suffix does
-    NOT retain the prior output must go upstream genuinely unanchored. Before
-    the fix, the early durable-anchor injection was suppressed but session
-    hydration restored ``last_completed_response_id`` and the session-level
-    injection re-added the same anchor and trimmed the prefix — rebuilding the
-    wedge despite the ``fresh_reattach_anchor_skipped_quarantined`` log."""
+    """A quarantined anchor must not be bypassed by an incomplete resend.
+
+    A full resend whose fresh suffix omits the prior output cannot safely run
+    without the anchor. It therefore keeps the proxy-owned anchor and returns
+    the existing poisoned-anchor response before dispatching upstream.
+    """
     _install_bridge_settings_with_limits(monkeypatch, enabled=True, instance_id=socket.gethostname())
     account_id = await _import_account(
         async_client,
@@ -18876,15 +18877,12 @@ async def test_v1_responses_http_bridge_quarantined_unsafe_full_resend_dispatche
         timeout=_TEST_SYNC_TIMEOUT_SECONDS,
     )
 
-    # The dispatch must be genuinely unanchored: no early durable injection,
-    # no session-level re-injection of the same anchor, no prefix trim.
-    assert third.status_code == 200, third.text
-    assert third.json()["id"] == "resp_quarantine_unsafe_fresh_1"
-    assert connect_count == 3
-    assert len(fresh_upstream.sent_text) == 1
-    fresh_payload = json.loads(fresh_upstream.sent_text[0])
-    assert "previous_response_id" not in fresh_payload
-    assert fresh_payload["input"] == unsafe_suffix_resend
+    # The incomplete resend must retain the dead anchor and fail before any
+    # fresh upstream socket is used; sending it unanchored would lose context.
+    assert third.status_code == 404, third.text
+    assert third.json()["error"]["code"] == "bridge_previous_response_not_found"
+    assert connect_count == 2
+    assert not fresh_upstream.sent_text
 
 
 @pytest.mark.asyncio
@@ -18997,6 +18995,267 @@ class _DeniesAnchoredTurnUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
                 ),
             )
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
+@pytest.mark.parametrize("fence", ["tombstone", "poison"])
+@pytest.mark.parametrize(
+    "request_kind",
+    ["full", "cached-miss", "delta", "explicit", "sibling", "other-scope", "conversation", "conversation-resend"],
+)
+@pytest.mark.parametrize("identity", ["thread", "legacy-session"])
+async def test_http_bridge_split_turn_state_row_honors_thread_anchor_fence(
+    async_client, app_instance, monkeypatch, path, fence, request_kind, identity
+):
+    dashboard = _make_dashboard_settings()
+    dashboard.api_key_auth_enabled = True
+    _install_proxy_settings(monkeypatch, app_settings=_make_app_settings(enabled=True), dashboard_settings=dashboard)
+    key_response = await async_client.post("/api/api-keys/", json={"name": "split-anchor"})
+    assert key_response.status_code == 200
+    auth = {
+        "Authorization": f"Bearer {key_response.json()['key']}",
+        "User-Agent": "codex-tui/0.163.0 (Ubuntu 24.4.0; x86_64)",
+        "originator": "codex_cli_rs",
+    }
+    owner_id = await _import_account(async_client, "acc_split_anchor", "split-anchor@example.com")
+    owner = await _get_account(owner_id)
+    upstreams: list[_FakeBridgeUpstreamWebSocket] = []
+
+    async def fresh_account(self, target, *, force=False, timeout_seconds):
+        return target
+
+    async def connect(headers, access_token, account_id_header, *, base_url=None, session=None):
+        assert account_id_header == owner.chatgpt_account_id
+        upstream = _FakeBridgeUpstreamWebSocket(f"resp_split_{len(upstreams)}")
+        upstreams.append(upstream)
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fresh_account)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+    headers = {**auth, "session_id": "split-process", "thread-id": "split-thread"}
+    if identity == "legacy-session":
+        del headers["thread-id"]
+    historical_input = [{"role": "user", "content": "original question"}]
+    body = {"model": "gpt-5.1", "instructions": "Return exactly OK.", "stream": True}
+    first, first_headers = await _collect_sse_events_with_headers(
+        async_client, path, json_body={**body, "input": historical_input}, headers=headers
+    )
+    turn_state = first_headers["x-codex-turn-state"]
+    response_id = first[-1]["response"]["id"]
+    headers["x-codex-turn-state"] = turn_state
+    service = get_proxy_service_for_app(app_instance)
+    async with service._http_bridge_lock:
+        original = next(iter(service._http_bridge_sessions.values()))
+    await service._close_http_bridge_session(original)
+
+    # Historical layout observed in production: an exact turn-state alias
+    # points to an older same-account row retaining an anchor, while local
+    # acquisition falls back to the thread key whose anchor was abandoned.
+    async with SessionLocal() as db:
+        current = (await db.execute(select(HttpBridgeSessionRecord))).scalar_one()
+        stale = HttpBridgeSessionRecord(
+            id="split-stale-row",
+            session_key_kind="turn_state_header",
+            session_key_value=turn_state,
+            session_key_hash=sha256(turn_state.encode()).hexdigest(),
+            api_key_scope=current.api_key_scope,
+            account_id=owner_id,
+            model="gpt-5.1",
+            state=HttpBridgeSessionState.CLOSED,
+            latest_turn_state=turn_state,
+            latest_response_id=response_id,
+            latest_input_item_count=len(historical_input),
+            latest_input_full_fingerprint=proxy_module._fingerprint_input_items(historical_input),
+        )
+        db.add(stale)
+        await db.flush()
+        await db.execute(
+            update(HttpBridgeSessionAlias)
+            .where(HttpBridgeSessionAlias.alias_kind == "turn_state")
+            .values(session_id=stale.id)
+        )
+        current.latest_response_id = None
+        current.latest_input_item_count = None
+        current.latest_input_full_fingerprint = None
+        await db.commit()
+
+    fence_key = original.key
+    if request_kind == "other-scope":
+        other_key_response = await async_client.post("/api/api-keys/", json={"name": "other-scope"})
+        assert other_key_response.status_code == 200
+        fence_key = replace(fence_key, api_key_id=other_key_response.json()["id"])
+    if request_kind == "sibling":
+        headers["thread-id" if identity == "thread" else "session_id"] = "sibling-thread"
+    await service._durable_bridge.persist_retry_circuit(
+        session_key_kind=fence_key.affinity_kind,
+        session_key_value=fence_key.affinity_key,
+        api_key_id=fence_key.api_key_id,
+        consecutive_failures=0 if fence == "tombstone" else 2,
+        cooldown_until_epoch=0.0,
+        last_detail="anchor_abandoned" if fence == "tombstone" else "stream_incomplete",
+        updated_at_epoch=time.time(),
+    )
+    # A prior failed submit already loaded this key's fence in the observed
+    # reconnect loop. Keep the separate planning-cache race out of this
+    # regression: the bug is ignoring a known fence under the fallback key.
+    if request_kind not in {"other-scope", "cached-miss"}:
+        assert await service._load_http_bridge_retry_circuit(original)
+    full_input = [*historical_input, {"role": "user", "content": "continue"}]
+    if request_kind in {"full", "cached-miss"}:
+        full_input.insert(
+            len(historical_input),
+            {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "OK"}],
+            },
+        )
+    retry_body = {**body, "input": full_input}
+    if request_kind == "delta":
+        retry_body["input"] = "continue"
+    elif request_kind == "conversation":
+        retry_body.update(input="continue", conversation="conv_split")
+    elif request_kind == "conversation-resend":
+        retry_body["conversation"] = "conv_split"
+    elif request_kind == "explicit":
+        retry_body["previous_response_id"] = response_id
+    async with _client_reporting_committed_stream_failures(app_instance) as client:
+        if request_kind == "cached-miss":
+            # A fence written after the planning cache's confirmed miss is
+            # first learned at submit. That first refusal must not loop:
+            # the very next full resend sees it through the fallback key.
+            first_refusal_body = {
+                **retry_body,
+                "input": [*historical_input, {"role": "user", "content": "continue"}],
+            }
+            first_refusal = await client.post(path, json=first_refusal_body, headers=headers)
+            assert first_refusal.status_code == 404, first_refusal.text
+            assert all(not upstream.sent_text for upstream in upstreams[1:])
+        retry = await client.post(path, json=retry_body, headers=headers)
+    if request_kind == "delta":
+        assert retry.status_code == 404, retry.text
+        assert retry.json()["error"]["code"] == "bridge_previous_response_not_found"
+        assert all(not upstream.sent_text for upstream in upstreams[1:])
+        return
+    assert retry.status_code == 200, retry.text
+    assert "response.completed" in retry.text
+    forwarded = json.loads(upstreams[-1].sent_text[0])
+    if request_kind in {"full", "cached-miss"}:
+        assert "previous_response_id" not in forwarded
+        assert forwarded["input"] == full_input
+    elif request_kind in {"conversation", "conversation-resend"}:
+        assert forwarded["conversation"] == "conv_split"
+        assert "previous_response_id" not in forwarded
+    else:
+        assert forwarded["previous_response_id"] == response_id
+    if request_kind in {"full", "cached-miss"}:
+        headers["x-codex-turn-state"] = retry.headers["x-codex-turn-state"]
+        later = await _collect_sse_events(
+            async_client, path, json_body={**body, "input": "one more turn"}, headers=headers
+        )
+        assert later[-1]["type"] == "response.completed"
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_live_turn_state_alias_ignores_fallback_tombstone(async_client, app_instance, monkeypatch):
+    dashboard = _make_dashboard_settings()
+    dashboard.api_key_auth_enabled = True
+    _install_proxy_settings(monkeypatch, app_settings=_make_app_settings(enabled=True), dashboard_settings=dashboard)
+    key_response = await async_client.post("/api/api-keys/", json={"name": "live-alias-tombstone"})
+    assert key_response.status_code == 200
+    auth = {
+        "Authorization": f"Bearer {key_response.json()['key']}",
+        "User-Agent": "codex-tui/0.163.0 (Ubuntu 24.4.0; x86_64)",
+        "originator": "codex_cli_rs",
+    }
+    owner_id = await _import_account(async_client, "acc_live_alias_tombstone", "live-alias-tombstone@example.com")
+    owner = await _get_account(owner_id)
+    upstreams: list[_FakeBridgeUpstreamWebSocket] = []
+
+    async def fresh_account(self, target, *, force=False, timeout_seconds):
+        return target
+
+    async def connect(headers, access_token, account_id_header, *, base_url=None, session=None):
+        assert account_id_header == owner.chatgpt_account_id
+        upstream = _FakeBridgeUpstreamWebSocket(f"resp_live_alias_{len(upstreams)}")
+        upstreams.append(upstream)
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fresh_account)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+    historical_input = [{"role": "user", "content": "original question"}]
+    body = {"model": "gpt-5.1", "instructions": "Return exactly OK.", "stream": True}
+    first, first_headers = await _collect_sse_events_with_headers(
+        async_client,
+        "/v1/responses",
+        json_body={**body, "input": historical_input},
+        headers={**auth, "session_id": "live-alias-process", "thread-id": "live-alias-thread"},
+    )
+    turn_state = first_headers["x-codex-turn-state"]
+    response_id = first[-1]["response"]["id"]
+    service = get_proxy_service_for_app(app_instance)
+    async with service._http_bridge_lock:
+        original = next(iter(service._http_bridge_sessions.values()))
+
+    async with SessionLocal() as db:
+        current = (await db.execute(select(HttpBridgeSessionRecord))).scalar_one()
+        stale = HttpBridgeSessionRecord(
+            id="live-alias-turn-state-row",
+            session_key_kind="turn_state_header",
+            session_key_value=turn_state,
+            session_key_hash=sha256(turn_state.encode()).hexdigest(),
+            api_key_scope=current.api_key_scope,
+            account_id=owner_id,
+            model="gpt-5.1",
+            state=HttpBridgeSessionState.CLOSED,
+            latest_turn_state=turn_state,
+            latest_response_id=response_id,
+            latest_input_item_count=len(historical_input),
+            latest_input_full_fingerprint=proxy_module._fingerprint_input_items(historical_input),
+        )
+        db.add(stale)
+        await db.flush()
+        await db.execute(
+            update(HttpBridgeSessionAlias)
+            .where(HttpBridgeSessionAlias.alias_kind == "turn_state")
+            .values(session_id=stale.id)
+        )
+        await db.commit()
+
+    fallback_key = proxy_module._HTTPBridgeSessionKey(
+        "thread_header", "abandoned-fallback-thread", original.key.api_key_id
+    )
+    await service._durable_bridge.persist_retry_circuit(
+        session_key_kind=fallback_key.affinity_kind,
+        session_key_value=fallback_key.affinity_key,
+        api_key_id=fallback_key.api_key_id,
+        consecutive_failures=0,
+        cooldown_until_epoch=0.0,
+        last_detail="anchor_abandoned",
+        updated_at_epoch=time.time(),
+    )
+    await service._ensure_http_bridge_retry_circuit_loaded_for_key(fallback_key, request_model="gpt-5.1")
+
+    resend_headers = {
+        **auth,
+        "session_id": "live-alias-process",
+        "thread-id": "abandoned-fallback-thread",
+        "x-codex-turn-state": turn_state,
+    }
+    resend_body = {
+        **body,
+        "input": [*historical_input, {"role": "user", "content": "continue"}],
+    }
+    async with _client_reporting_committed_stream_failures(app_instance) as client:
+        retry = await client.post("/v1/responses", json=resend_body, headers=resend_headers)
+    assert retry.status_code == 200, retry.text
+    assert "response.completed" in retry.text
+    assert len(upstreams) == 1
+    forwarded = json.loads(upstreams[0].sent_text[1])
+    assert forwarded["previous_response_id"] == response_id
+    assert forwarded["input"] == [{"role": "user", "content": "continue"}]
 
 
 @pytest.mark.asyncio

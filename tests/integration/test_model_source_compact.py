@@ -8,7 +8,9 @@ from dataclasses import replace
 import pytest
 from aiohttp import web
 
+from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.model_registry import get_model_registry
+from app.core.openai.requests import ResponsesCompactRequest
 from app.modules.proxy import api as proxy_api
 from tests.integration.model_source_helpers import _create_model_source, _enable_api_key_auth, stub_source_upstreams
 
@@ -519,6 +521,51 @@ async def test_compact_unpinned_input_file_follows_source_selection(async_client
         assert response.status_code == 200, response.text
         assert len(received) == 1
         assert received[0]["input"][0]["content"][0]["file_id"] == "file_unpinned_external"
+    else:
+        assert response.status_code == 503, response.text
+        assert response.json()["error"]["code"] == "model_source_disabled"
+        assert received == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/responses/compact", "/backend-api/codex/responses/compact"])
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled-source", "disabled-source"])
+async def test_compact_source_forwards_compaction_item_beyond_native_token_limit(async_client, route, enabled):
+    received = []
+    oversized_item = {"type": "compaction", "encrypted_content": "A" * 400_001}
+    body = {
+        "model": "external-compact-model",
+        "instructions": "Compact",
+        "input": [oversized_item],
+    }
+    with pytest.raises(ClientPayloadError):
+        ResponsesCompactRequest.model_validate(body).to_payload()
+
+    async def compact(request):
+        received.append(await request.json())
+        return web.json_response(
+            {"object": "response.compaction", "output": [{"type": "compaction", "encrypted_content": "state"}]}
+        )
+
+    async with stub_source_upstreams() as start:
+        base = await start(compact)
+        source_id = await _create_model_source(
+            async_client,
+            name="oversized-compact-source",
+            model="external-compact-model",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
+        )
+        if not enabled:
+            updated = await async_client.patch(f"/api/model-sources/{source_id}", json={"isEnabled": False})
+            assert updated.status_code == 200, updated.text
+        response = await async_client.post(route, json=body)
+
+    if enabled:
+        assert response.status_code == 200, response.text
+        assert len(received) == 1
+        assert received[0]["input"] == [oversized_item]
     else:
         assert response.status_code == 503, response.text
         assert response.json()["error"]["code"] == "model_source_disabled"

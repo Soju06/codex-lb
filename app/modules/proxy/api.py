@@ -4890,7 +4890,15 @@ async def _select_compact_model_source_with_continuity(
             return None, False
     # A disabled source cannot veto an existing native owner. Returning to the
     # compact service keeps complete owner-conflict reconciliation in one place.
-    file_owner_account_id = await context.service._resolve_file_account_for_responses(payload, request.headers)
+    # Probe the untrimmed input sent to external sources rather than native
+    # ``to_payload()`` so native compact trimming neither drops pinned native
+    # file references before dispatch nor applies native compact size limits
+    # during source selection.
+    file_owner_account_id = await context.service._resolve_file_account_for_responses(
+        payload,
+        request.headers,
+        trim_compact_input=False,
+    )
     if file_owner_account_id is not None:
         return None, True
     previous_response_id = getattr(payload, "previous_response_id", None)

@@ -3187,36 +3187,108 @@ For account-routed file operations, the client and service MUST preserve typed t
 
 ### Requirement: Responses input images bypass the HTTP bridge
 
-The service MUST bypass the HTTP responses bridge when a `/v1/responses`,
-`/backend-api/codex/responses`, `/responses/compact`, or `/v1/responses/compact`
-request contains any `input_image` part in top-level input items, nested
-message content, or tool output content, and send the request over the raw
-(non-bridge) Responses stream path. This bypass MUST happen after rejecting
-unsupported uploaded-image references and MUST be limited to the current
-request; subsequent text-only requests MAY continue using the HTTP responses
-bridge.
+The service MUST bypass the HTTP responses bridge for a `/v1/responses`,
+`/backend-api/codex/responses`, `/responses/compact`, or
+`/v1/responses/compact` request only when the request carries an image the
+bridge cannot carry, and send that request over the raw (non-bridge) Responses
+stream path. A request carries such an image when any of the following holds:
 
-The raw (non-bridge) path is the source of truth for image validation and
-upstream image error semantics. The bridge MUST NOT hold image requests waiting
-for `response.created` when upstream rejects an invalid inline image payload.
+1. an `input_image` part anywhere in `input` — a top-level item, nested
+   message content, or tool-output content at any depth, in the current turn
+   or in replayed history — has an `image_url` that is an external `http://`
+   or `https://` URL, with the scheme matched case-insensitively;
+2. an `input_image` part of any form appears in the current turn;
+3. `tools` contains a built-in `image_generation` tool.
+
+The current turn is the sequence of `input` items after the last model-output
+item. A model-output item is a message with `role = "assistant"` or an item
+whose `type` is `reasoning`, `function_call`, `file_search_call`,
+`custom_tool_call`, `apply_patch_call`, `tool_search_call`, `web_search_call`,
+`mcp_call`, `local_shell_call`, `image_generation_call`, `computer_call`, or
+`code_interpreter_call`. When `input` contains no model-output item, all of
+`input`
+is the current turn.
+
+An `input_image` part whose `image_url` is an inline `data:` URL and which sits
+before the last model-output item — including one nested in a replayed
+`function_call_output`, `custom_tool_call_output`, or `apply_patch_call_output`
+— MUST NOT by itself cause the bypass. Such a request MUST remain eligible for
+the HTTP responses bridge under the ordinary bridge admission and the other
+bypass gates (oversized payload, explicit HTTP upstream transport, recent
+upstream WebSocket failure), and the bridge MUST forward those historical
+inline images without stripping or rewriting them.
+
+This bypass MUST happen after rejecting unsupported uploaded-image references
+and MUST be limited to the current request; subsequent requests that no longer
+meet the conditions above MAY continue using the HTTP responses bridge. When
+the bypass fires the service MUST record
+`http_bridge_routing{stage="bypass",reason="image"}`; it MUST NOT record that
+reason for a request that stays bridged.
+
+The raw (non-bridge) path is the source of truth for validation and upstream
+error semantics of current-turn images. The bridge MUST NOT hold a request
+whose current turn carries an image waiting for `response.created` when
+upstream rejects an invalid inline image payload.
 
 This bridge bypass MUST NOT by itself pin the upstream stream transport. The
 upstream transport for a bypassed image request MUST be resolved by the ordinary
 upstream-transport precedence.
 
+#### Scenario: Replayed inline image in a historical tool output stays on the bridge
+
+- **GIVEN** the HTTP responses bridge is enabled, `upstream_stream_transport`
+  is `"auto"`, and the effective downstream-HTTP policy admits the request to
+  the bridge
+- **AND** the serialized payload is below the WebSocket frame budget
+- **WHEN** a `/v1/responses` request replays full history without
+  `previous_response_id`, with `input` = a user message, a `function_call`
+  with `call_id = "c1"`, a `function_call_output` with `call_id = "c1"` whose
+  `output` array holds `{"type":"input_image","image_url":"data:image/png;base64,..."}`,
+  an assistant message, and a final user text message
+- **THEN** the request is served through the HTTP responses bridge and not
+  through the raw (non-bridge) stream path
+- **AND** `http_bridge_routing{stage="bypass",reason="image"}` is not recorded
+  for that request
+- **AND** the `response.create` sent upstream carries the historical
+  `data:` image URL byte-identical to the request
+
 #### Scenario: Nested input_image bypasses bridge
 
 - **GIVEN** the HTTP responses bridge is enabled
-- **WHEN** a Responses request contains a nested content part with `type = "input_image"`
+- **WHEN** a Responses request's current turn contains a nested content part
+  with `type = "input_image"` — a user message with an inline `data:` image, or
+  a `function_call_output` after the last `function_call` whose output holds an
+  inline `data:` image
 - **THEN** the request is sent through the raw (non-bridge) stream path
 - **AND** the HTTP responses bridge is not used for that request
+- **AND** `http_bridge_routing{stage="bypass",reason="image"}` is recorded
+
+#### Scenario: External image URL still bypasses the bridge wherever it sits
+
+- **GIVEN** the HTTP responses bridge is enabled
+- **WHEN** a Responses request carries an `input_image` part whose `image_url`
+  is `https://example.com/cat.png`, either in the current turn or nested in a
+  `function_call_output` output array before the last assistant message
+- **THEN** the request is sent through the raw (non-bridge) stream path
+- **AND** `http_bridge_routing{stage="bypass",reason="image"}` is recorded
+- **AND** the upstream transport follows the external-image-URL clause of the
+  downstream-HTTP upstream transport precedence
+
+#### Scenario: Image-generation request still bypasses the bridge
+
+- **GIVEN** the HTTP responses bridge is enabled
+- **WHEN** a Responses request with text-only `input` includes a top-level
+  `{"type":"image_generation"}` tool
+- **THEN** the request is sent through the raw (non-bridge) stream path
+- **AND** `http_bridge_routing{stage="bypass",reason="image"}` is recorded
 
 #### Scenario: Image bypass does not disable future text bridge use
 
 - **GIVEN** the HTTP responses bridge is enabled
 - **WHEN** an image-bearing request bypasses the bridge
 - **THEN** the bypass applies only to that request
-- **AND** a later text-only request can still use the HTTP responses bridge
+- **AND** a later request that meets none of the bypass conditions can still use
+  the HTTP responses bridge
 
 #### Scenario: Image bypass does not pin the upstream transport
 
@@ -6526,6 +6598,55 @@ ordinary selection, and MUST NOT reclassify local capacity or overload codes
 - **THEN** the proxy keeps the existing continuity-owner failure semantics
 - **AND** it does not report pool-wide `usage_limit_reached`
 
+### Requirement: Durable same-owner context proof accepts agent-message follow-ups
+
+For a prefix-verified durable HTTP bridge full resend, the service SHALL accept
+well-formed `agent_message` items as fresh same-owner input after retained
+completed assistant output, or after a complete direct tool-call/output suffix
+that exactly settles the durable prior-response manifest. Agent messages MUST
+NOT substitute for missing prior output, missing tool calls, or missing tool
+outputs. Unknown or malformed agent-message shapes MUST NOT authorize replay.
+
+The fresh bridge and bounded explicit stale-anchor recovery paths SHALL retain
+the original input items and their order, including reasoning and encrypted
+agent-message content, while omitting the stale `previous_response_id`.
+The request MUST remain pinned to the proven durable account and MUST fail
+closed if that account is unavailable. This proof MUST NOT make an agent-message
+payload eligible for account-neutral replay or relax existing operation fences,
+replay limits, or the ban on replay after visible response output.
+
+#### Scenario: Subagent message follows a settled tool loop on a replacement socket
+- **GIVEN** the full input matches the durable stored prefix and settles every call in its manifest
+- **AND** a new agent message follows those tool outputs
+- **WHEN** the client resumes on a fresh HTTP bridge
+- **THEN** the original full input is sent to the durable owner without a previous-response anchor
+- **AND** encrypted content and item identifiers are preserved
+
+#### Scenario: Same owner explicitly rejects the anchor
+- **GIVEN** a prefix-verified full resend containing a valid agent follow-up
+- **WHEN** upstream rejects its anchor before any response output
+- **THEN** the existing fenced one-shot replacement sends the original full input without the rejected anchor to the same owner
+
+#### Scenario: Agent message cannot cover incomplete history
+- **GIVEN** a resend omits a manifest call or its output, lacks a known manifest and retained assistant output, or contains a malformed agent message
+- **WHEN** the bridge verifies same-owner context
+- **THEN** the agent message does not authorize unanchored replay
+
+#### Scenario: Unavailable owner cannot move encrypted agent context
+- **GIVEN** a full resend passes the same-owner proof and contains an agent message
+- **WHEN** its durable owner is unavailable
+- **THEN** no alternate account receives the request
+
+#### Scenario: Owner-bound resend cannot fall back to raw HTTP
+- **GIVEN** the bridge verifies a full resend containing a same-owner agent message
+- **WHEN** the owner connection fails before submission or the bridge suppresses submission during cooldown
+- **THEN** the proxy returns `previous_response_owner_unavailable` without retrying the request over unbound raw HTTP
+
+#### Scenario: Owner-bound resend encounters a full bridge queue
+- **GIVEN** a verified same-owner resend uses a soft prompt-cache key
+- **WHEN** the bridge reports that the owner's queue is full
+- **THEN** the request retains its owner and returns the queue error if it cannot proceed there
+
 ### Requirement: Completion cleanup distinguishes local failures from durable adoption
 
 Completion MUST preserve post-start local quarantine failures, including first eventless strikes and replacement evidence, with their own counts and deadlines. Successful settlement and fresh-anchor registration MUST immediately clear durable-only poison adopted for that settlement. If either fails, existing poison protection MUST remain. Capacity, TTL and unknown-key behavior MUST remain unchanged.
@@ -7426,7 +7547,8 @@ on their dedicated WebSocket path.
 
 For a native Codex HTTP/SSE Responses request, an upstream transport timeout or
 stream EOF without a terminal Responses event MUST terminate the downstream
-stream without synthesizing `response.failed`, `error`, or `[DONE]`. The proxy
+stream without synthesizing `response.failed`, `error`, or `[DONE]` when the
+retry policy has not confirmed give-up. The proxy
 MUST still execute reservation, request-log, account-health, and owned-resource
 cleanup before propagating the termination. Non-native and OpenAI-compatible
 clients MUST retain the existing stable terminal-error shaping.
@@ -7434,7 +7556,7 @@ clients MUST retain the existing stable terminal-error shaping.
 #### Scenario: Native Codex sees a truncated SSE lifecycle
 
 - **GIVEN** a native Codex HTTP request has received a non-terminal SSE event
-- **WHEN** upstream closes without a terminal event
+- **WHEN** upstream closes without a terminal event and the retry policy has not confirmed give-up
 - **THEN** downstream closes without a synthetic terminal event or `[DONE]`
 - **AND** proxy cleanup and failure accounting still complete
 

@@ -17988,10 +17988,10 @@ async def test_v1_responses_http_bridge_liveness_failure_preserves_revoked_delay
             await pause_first_consumer()
         return await original_cooldown(session)
 
-    async def gated_register(session, turn_state) -> None:
+    async def gated_register(session, turn_state, *, synthesized: bool = False) -> bool:
         if pause_at == "registration" and asyncio.current_task() is first_owner_task:
             await pause_first_consumer()
-        await original_register(session, turn_state)
+        return await original_register(session, turn_state, synthesized=synthesized)
 
     monkeypatch.setattr(service, "_http_bridge_precreated_retry_cooldown_seconds", gated_cooldown)
     monkeypatch.setattr(service, "_register_http_bridge_turn_state", gated_register)

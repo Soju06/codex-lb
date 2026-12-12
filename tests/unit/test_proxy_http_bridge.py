@@ -1293,11 +1293,15 @@ async def test_http_bridge_second_attachment_lookup_handles_revoked_queue_during
     async def register_turn_state(
         target_session: proxy_service._HTTPBridgeSession,
         turn_state: str,
-    ) -> None:
+        *,
+        synthesized: bool = False,
+    ) -> bool:
+        del synthesized
         assert target_session is session
         assert turn_state == "turn-state"
         registration_started.set()
         await registration_release.wait()
+        return True
 
     detach = AsyncMock(wraps=service._detach_http_bridge_request)
     monkeypatch.setattr(service, "_submit_http_bridge_request", submit_request)
@@ -1385,11 +1389,15 @@ async def test_http_bridge_second_attachment_rechecks_revocation_before_marking_
     async def register_turn_state(
         target_session: proxy_service._HTTPBridgeSession,
         turn_state: str,
-    ) -> None:
+        *,
+        synthesized: bool = False,
+    ) -> bool:
+        del synthesized
         assert target_session is session
         assert turn_state == "turn-state"
         registration_started.set()
         await registration_release.wait()
+        return True
 
     detach = AsyncMock(wraps=service._detach_http_bridge_request)
     monkeypatch.setattr(service, "_submit_http_bridge_request", submit_request)
@@ -41586,14 +41594,83 @@ def test_http_bridge_session_reusable_for_lookup_rejects_fresh_session_under_qua
 
     assert reusable() is False
 
-    # A completed response on the key clears the quarantine and the
-    # replacement becomes reusable.
+    # A completed response on the current replacement clears the quarantine.
+    service._http_bridge_sessions = {replacement.key: replacement}
     http_bridge_quarantine_module._clear_http_bridge_quarantine(
         service,
         replacement,
         key_generation=http_bridge_quarantine_module._http_bridge_quarantine_clear_fence(service, replacement.key),
     )
     assert reusable() is True
+
+
+def test_http_bridge_quarantine_clear_preserves_first_strike_after_older_poison_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(
+        http_bridge_quarantine_module,
+        "clock_for",
+        lambda _service: SimpleNamespace(monotonic=lambda: now),
+    )
+    service = SimpleNamespace()
+    session = _make_bridge_session(key_value="quarantine-expired-poison-strike")
+    service._http_bridge_sessions = {session.key: session}
+
+    http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service,
+        session,
+        reason="retry_circuit_poisoned_anchor",
+    )
+    captured_generation = http_bridge_quarantine_module._http_bridge_quarantine_clear_fence(service, session.key)
+    local_cutoff = http_bridge_quarantine_module._http_bridge_local_failure_fence(service)
+
+    # First eventless timeout arrives while the older poison is still active.
+    now = 200.0
+    http_bridge_quarantine_module._record_http_bridge_quarantine_eventless_timeout(service, session)
+
+    # Older poison expires before final completion clear.
+    now = 100.0 + http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_TTL_SECONDS + 1.0
+    http_bridge_quarantine_module._clear_http_bridge_quarantine(
+        service,
+        session,
+        key_generation=captured_generation,
+        local_failure_fence=local_cutoff,
+    )
+
+    entry = http_bridge_quarantine_module._http_bridge_quarantine_registry(service).get(session.key)
+    assert entry is not None
+    assert entry.consecutive_eventless_timeouts == 1
+    assert entry.quarantined_until == 0.0
+    assert session.quarantined is False
+    assert http_bridge_quarantine_module._http_bridge_session_key_quarantined(service, session.key) is False
+
+    # A second eventless timeout must immediately activate the two-strike quarantine.
+    http_bridge_quarantine_module._record_http_bridge_quarantine_eventless_timeout(service, session)
+    assert http_bridge_quarantine_module._http_bridge_session_key_quarantined(service, session.key) is True
+    assert session.quarantined is True
+
+    # Conversely, when no newer strike exists, an expired poison with an older count clears cleanly.
+    service2 = SimpleNamespace()
+    session2 = _make_bridge_session(key_value="quarantine-expired-poison-old-strike")
+    service2._http_bridge_sessions = {session2.key: session2}
+    now = 100.0
+    http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service2,
+        session2,
+        reason="retry_circuit_poisoned_anchor",
+    )
+    http_bridge_quarantine_module._record_http_bridge_quarantine_eventless_timeout(service2, session2)
+    captured_gen2 = http_bridge_quarantine_module._http_bridge_quarantine_clear_fence(service2, session2.key)
+    local_cutoff2 = http_bridge_quarantine_module._http_bridge_local_failure_fence(service2)
+    now = 100.0 + http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_TTL_SECONDS + 1.0
+    http_bridge_quarantine_module._clear_http_bridge_quarantine(
+        service2,
+        session2,
+        key_generation=captured_gen2,
+        local_failure_fence=local_cutoff2,
+    )
+    assert session2.key not in http_bridge_quarantine_module._http_bridge_quarantine_registry(service2)
 
 
 @pytest.mark.asyncio

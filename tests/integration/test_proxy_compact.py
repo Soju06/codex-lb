@@ -1809,11 +1809,8 @@ async def test_proxy_compact_forwarded_bridge_preflight_budget_exhausted_settles
         context=context,
     )
 
-    # Force the compact preflight budget to read as exhausted (account selection
-    # uses the real service.py deadline, so a healthy account is still selected;
-    # the first compact-module budget check then trips the budget-exhausted
-    # terminal before any upstream/freshness work runs).
-    monkeypatch.setattr(compact_module, "_remaining_budget_seconds", lambda deadline: 0.0)
+    # Keep selection healthy; trip the first compact-local budget check.
+    monkeypatch.setattr(compact_module, "_remaining_budget_seconds", lambda proxy, deadline: 0.0)
 
     response = await async_client.post(
         "/internal/bridge/responses",
@@ -2361,3 +2358,142 @@ async def test_proxy_compact_pinned_owner_with_additional_turn_state_pin_records
     assert calls == []
     assert "blocked_reason=additional_owner_pins" in caplog.text
     assert "continuity_fail_closed surface=compact reason=owner_account_unavailable" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abandon_lease", [False, True], ids=["complete", "abandoned"])
+async def test_proxy_compact_lease_keeps_its_ttl_when_dashboard_lowers_lease_ttl(
+    async_client, monkeypatch, abandon_lease
+):
+    """Lowering the TTL must not reclaim a compact slot before its 900 s deadline."""
+    import asyncio
+    import time
+
+    from app.core.config.settings_cache import get_settings_cache
+    from app.dependencies import get_proxy_service_for_app
+    from app.modules.proxy._load_balancer.types import AccountConcurrencyCaps
+    from app.modules.proxy.load_balancer import effective_routing_tunables
+    from tests.simulation.virtual_time import VirtualClock, VirtualScheduler
+
+    email = "compact-lease-ttl-change@example.com"
+    raw_account_id = "acc_compact_lease_ttl_change"
+    response = await async_client.post(
+        "/api/accounts/import",
+        files={"auth_json": ("auth.json", json.dumps(_make_auth_json(raw_account_id, email)), "application/json")},
+    )
+    assert response.status_code == 200
+    account_id = generate_unique_account_id(raw_account_id, email)
+
+    service = get_proxy_service_for_app(async_client._transport.app)
+    clock = VirtualClock(epoch_value=time.time())
+    scheduler = VirtualScheduler(clock)
+    balancer = service._load_balancer
+    monkeypatch.setattr(service, "_clock", clock)
+    monkeypatch.setattr(service, "_scheduler", scheduler)
+    monkeypatch.setattr(balancer, "_clock", clock)
+
+    release_lease = balancer.release_account_lease
+    abandoned_lease = None
+
+    async def abandon_on_cleanup(lease):
+        nonlocal abandoned_lease
+        if lease is not None:
+            abandoned_lease = lease
+
+    if abandon_lease:
+        monkeypatch.setattr(balancer, "release_account_lease", abandon_on_cleanup)
+
+    started = asyncio.Event()
+    release_upstream = asyncio.Event()
+
+    async def paused_compact(payload, headers, access_token, upstream_account_id):
+        del payload, headers, access_token, upstream_account_id
+        started.set()
+        await release_upstream.wait()
+        return CompactResponsePayload.model_validate({"object": "response.compaction", "output": []})
+
+    monkeypatch.setattr(proxy_module, "core_compact_responses", paused_compact)
+
+    compact_task = asyncio.create_task(
+        async_client.post(
+            "/backend-api/codex/responses/compact",
+            json={"model": "gpt-5.1", "instructions": "hi", "input": []},
+        )
+    )
+    extra_lease = None
+    try:
+        # Real timeouts only catch a hung test; scheduler.advance drives product time.
+        await asyncio.wait_for(started.wait(), timeout=10)
+        assert (await service._load_balancer.account_pressure_snapshot(account_id))[0] == 1
+
+        lowered = await async_client.put("/api/settings", json={"proxyAccountLeaseTtlSeconds": 600})
+        assert lowered.status_code == 200, lowered.text
+
+        snapshot = effective_routing_tunables(await get_settings_cache().get())
+        assert snapshot.lease_ttl_seconds == 600.0
+
+        await scheduler.advance(700.0)
+        assert not compact_task.done()
+        caps = AccountConcurrencyCaps(response_create_limit=1, stream_limit=0)
+        extra_lease = await balancer.acquire_account_lease(
+            account_id, kind="response_create", concurrency_caps=caps, routing_tunables=snapshot
+        )
+        assert extra_lease is None, "in-flight compact lease was stale-reclaimed under the lowered TTL"
+
+        if abandon_lease:
+            await scheduler.advance(199.0)
+            timed_out = await asyncio.wait_for(asyncio.shield(compact_task), timeout=10)
+            assert timed_out.status_code == 502
+            assert timed_out.json()["error"]["code"] == "upstream_request_timeout"
+            assert abandoned_lease is not None
+            extra_lease = await balancer.acquire_account_lease(
+                account_id, kind="response_create", concurrency_caps=caps, routing_tunables=snapshot
+            )
+            assert extra_lease is None, "abandoned lease lost protection before the request deadline"
+
+            await scheduler.advance(1.0)
+            extra_lease = await balancer.acquire_account_lease(
+                account_id, kind="response_create", concurrency_caps=caps, routing_tunables=snapshot
+            )
+            assert extra_lease is not None, "abandoned lease was not reclaimed at the request deadline"
+    finally:
+        await release_lease(extra_lease)
+        release_upstream.set()
+        completed = await asyncio.wait_for(compact_task, timeout=10)
+        await release_lease(abandoned_lease)
+
+    assert completed.status_code == (502 if abandon_lease else 200)
+    assert (await service._load_balancer.account_pressure_snapshot(account_id))[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_proxy_compact_handed_off_lease_released_when_token_decrypt_fails(async_client, monkeypatch):
+    """A decrypt failure before the upstream call must still release the compact lease."""
+    from app.dependencies import get_proxy_service_for_app
+
+    email = "compact-decrypt-fail@example.com"
+    raw_account_id = "acc_compact_decrypt_fail"
+    response = await async_client.post(
+        "/api/accounts/import",
+        files={"auth_json": ("auth.json", json.dumps(_make_auth_json(raw_account_id, email)), "application/json")},
+    )
+    assert response.status_code == 200
+    account_id = generate_unique_account_id(raw_account_id, email)
+
+    service = get_proxy_service_for_app(async_client._transport.app)
+    compact = AsyncMock()
+    monkeypatch.setattr(proxy_module, "core_compact_responses", compact)
+
+    def fail_decrypt(_encrypted: bytes) -> str:
+        raise RuntimeError("decrypt failed")
+
+    monkeypatch.setattr(service._encryptor, "decrypt", fail_decrypt)
+
+    with pytest.raises(RuntimeError, match="decrypt failed"):
+        await async_client.post(
+            "/backend-api/codex/responses/compact",
+            json={"model": "gpt-5.1", "instructions": "hi", "input": []},
+        )
+
+    compact.assert_not_awaited()
+    assert (await service._load_balancer.account_pressure_snapshot(account_id))[0] == 0

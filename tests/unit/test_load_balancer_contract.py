@@ -12,10 +12,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 import app.modules.proxy.load_balancer as load_balancer_module
+from app.core.balancer import AccountState
 from app.db.models import Account, AccountStatus, StickySession, StickySessionKind, UsageHistory
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.proxy._load_balancer.quota_selection import weekly_quota
+from app.modules.proxy._load_balancer.sticky_selection import _select_account_preferring_budget_safe
 from app.modules.proxy.account_cache import AccountSelectionCache
 from app.modules.proxy.load_balancer import AccountConcurrencyCaps, AccountSelection, LoadBalancer
 from app.modules.proxy.repo_bundle import ProxyRepositories
@@ -1141,3 +1143,67 @@ def test_weekly_evidence_survives_only_until_a_later_monthly_snapshot(slot, mont
     primary, secondary = (weekly, None) if slot == "primary" else (None, weekly)
     quota = weekly_quota(account, primary, secondary, monthly=monthly, now_epoch=1_030)
     assert quota.used == expected_weekly
+
+
+def test_weekly_first_budget_safe_forwards_virtual_clock_and_hard_owner_pool() -> None:
+    virtual_now = 1_700_000_000.0
+    state_a = AccountState(
+        account_id="a",
+        status=AccountStatus.ACTIVE,
+        used_percent=0.0,
+        weekly_subscription_used=10.0,
+        cooldown_until=virtual_now + 30.0,
+    )
+    state_b = AccountState(
+        account_id="b",
+        status=AccountStatus.ACTIVE,
+        used_percent=0.0,
+        weekly_subscription_used=20.0,
+    )
+
+    clock_result = _select_account_preferring_budget_safe(
+        [state_a, state_b],
+        prefer_earlier_reset=False,
+        routing_strategy="weekly_first",
+        budget_threshold_pct=95.0,
+        now=virtual_now,
+    )
+    assert clock_result.account is not None
+    assert clock_result.account.account_id == "b"
+
+    backed_off_owner = AccountState(
+        account_id="owner",
+        status=AccountStatus.ACTIVE,
+        used_percent=0.0,
+        weekly_subscription_used=20.0,
+        error_count=3,
+        last_error_at=virtual_now - 5.0,
+    )
+    owner_result = _select_account_preferring_budget_safe(
+        [backed_off_owner],
+        prefer_earlier_reset=False,
+        routing_strategy="weekly_first",
+        budget_threshold_pct=95.0,
+        hard_owner_pool=True,
+        now=virtual_now,
+    )
+    assert owner_result.account is not None
+    assert owner_result.account.account_id == "owner"
+
+    paused_owner = AccountState(
+        account_id="paused-owner",
+        status=AccountStatus.PAUSED,
+        used_percent=0.0,
+        weekly_subscription_used=20.0,
+        error_count=3,
+        last_error_at=virtual_now - 5.0,
+    )
+    paused_result = _select_account_preferring_budget_safe(
+        [paused_owner],
+        prefer_earlier_reset=False,
+        routing_strategy="weekly_first",
+        budget_threshold_pct=95.0,
+        hard_owner_pool=True,
+        now=virtual_now,
+    )
+    assert paused_result.account is None

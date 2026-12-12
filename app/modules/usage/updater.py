@@ -758,6 +758,7 @@ class UsageUpdater:
             return AccountRefreshResult(usage_written=additional_synced)
         credits_has, credits_unlimited, credits_balance = _credits_snapshot(payload)
         snapshot_windows: list[UsageWindowWrite] = []
+        primary_written = bool(primary and primary.used_percent is not None)
 
         if primary and primary.used_percent is not None:
             snapshot_windows.append(
@@ -773,12 +774,19 @@ class UsageUpdater:
             )
 
         if secondary and secondary.used_percent is not None:
+            # Mirror live ingestion: credits normally ride the primary row. A
+            # secondary-only snapshot must still carry fresh credit state so a
+            # negative report overrides any older primary balance.
+            secondary_carries_credits = not primary_written
             snapshot_windows.append(
                 UsageWindowWrite(
                     window="secondary",
                     used_percent=float(secondary.used_percent),
                     reset_at=_reset_at(secondary.reset_at, secondary.reset_after_seconds, now_epoch),
                     window_minutes=_window_minutes(secondary.limit_window_seconds),
+                    credits_has=credits_has if secondary_carries_credits else None,
+                    credits_unlimited=credits_unlimited if secondary_carries_credits else None,
+                    credits_balance=credits_balance if secondary_carries_credits else None,
                 )
             )
 

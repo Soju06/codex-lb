@@ -5,7 +5,10 @@ import logging
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Generic, Literal, Protocol, TypeVar
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeVar
+
+if TYPE_CHECKING:
+    from app.modules.proxy._load_balancer.quota_selection import WeeklyQuota
 
 from app.core.balancer import (
     HEALTH_TIER_DRAINING,
@@ -44,6 +47,7 @@ from app.modules.proxy._load_balancer.types import (
     AccountLeaseKind,
     ProbeReservation,
     RuntimeState,
+    filter_states_for_account_caps,
 )
 from app.modules.proxy.affinity import _CodexSessionSource
 from app.modules.proxy.fair_share import (
@@ -114,6 +118,167 @@ class SelectionInputsProtocol(Protocol):
 
     @property
     def effective_sticky_mutation_authority_account_ids(self) -> frozenset[str]: ...
+
+    @property
+    def standard_windows(self) -> dict[str, tuple[UsageHistory | None, UsageHistory | None]]: ...
+
+    @property
+    def ignore_standard_quota_status(self) -> bool: ...
+
+    @property
+    def weekly_quota(self) -> dict[str, WeeklyQuota]: ...
+
+    def with_weekly_quota(
+        self,
+        *,
+        accounts: list[Account],
+        weekly_quota: dict[str, WeeklyQuota],
+    ) -> SelectionInputsProtocol: ...
+
+
+@dataclass(frozen=True, slots=True)
+class InitialStickyOwnerLookups:
+    legacy_existing_account_id: str | None = None
+    legacy_abandoned_account_id: str | None = None
+    legacy_owner_conflict: bool = False
+    sticky_seed_account_id: str | None = None
+    initial_sticky_owner_lookup: StickyOwnerLookup | None = None
+
+
+async def lookup_initial_sticky_owners(
+    repo_factory: ProxyRepoFactory,
+    *,
+    sticky_key: str | None,
+    sticky_kind: StickySessionKind | None,
+    sticky_source: _CodexSessionSource | None,
+    sticky_max_age_seconds: int | None,
+    legacy_sticky_key: str | None,
+    legacy_continuity_source: _CodexSessionSource | None,
+    sticky_seed_key: str | None,
+    sticky_seed_kind: StickySessionKind | None,
+    required_account_id: str | None,
+) -> InitialStickyOwnerLookups:
+    needs_owner_lookups = (
+        legacy_sticky_key is not None
+        or (sticky_seed_key is not None and sticky_seed_kind is not None)
+        or (sticky_key is not None and sticky_kind is not None)
+    )
+    if not needs_owner_lookups:
+        return InitialStickyOwnerLookups()
+
+    legacy_existing_account_id: str | None = None
+    legacy_abandoned_account_id: str | None = None
+    sticky_seed_account_id: str | None = None
+    initial_sticky_owner_lookup: StickyOwnerLookup | None = None
+    # One shared session serves the legacy/seed/first-sticky owner
+    # lookups. The SELECTs stay separate on purpose so the per-source
+    # predicate semantics of get_account_id_and_abandonment (tombstone
+    # visibility, max_age handling) are untouched; the saving is the
+    # 2-3 extra pool checkouts + session create/teardown lifecycles
+    # per request. Each later source still starts a fresh read
+    # transaction (release_read_snapshot): on SQLite/WAL the shared
+    # session would otherwise pin one snapshot at the first SELECT
+    # and hide a hard sticky or seed owner committed concurrently
+    # between the reads, letting selection overwrite that mapping.
+    async with repo_factory() as repos:
+        owner_snapshot_pinned = False
+        if legacy_sticky_key is not None:
+            legacy_owner_lookup = await repos.sticky_sessions.get_account_id_and_abandonment(
+                legacy_sticky_key,
+                kind=StickySessionKind.CODEX_SESSION,
+                max_age_seconds=None,
+                continuity_source=legacy_continuity_source or "session_header",
+            )
+            legacy_existing_account_id = legacy_owner_lookup.account_id
+            abandoned_account_id = legacy_owner_lookup.abandoned_account_id
+            if legacy_owner_lookup.continuity_abandoned is True and isinstance(abandoned_account_id, str):
+                legacy_abandoned_account_id = abandoned_account_id
+            if required_account_id is not None and (
+                legacy_existing_account_id is not None and legacy_existing_account_id != required_account_id
+            ):
+                return InitialStickyOwnerLookups(
+                    legacy_existing_account_id=legacy_existing_account_id,
+                    legacy_abandoned_account_id=legacy_abandoned_account_id,
+                    legacy_owner_conflict=True,
+                )
+            owner_snapshot_pinned = True
+        if sticky_seed_key is not None and sticky_seed_kind is not None:
+            if owner_snapshot_pinned:
+                await repos.sticky_sessions.release_read_snapshot()
+            sticky_seed_account_id = await repos.sticky_sessions.get_account_id(
+                sticky_seed_key,
+                kind=sticky_seed_kind,
+            )
+            owner_snapshot_pinned = True
+        if sticky_key is not None and sticky_kind is not None:
+            if owner_snapshot_pinned:
+                await repos.sticky_sessions.release_read_snapshot()
+            initial_sticky_owner_lookup = await repos.sticky_sessions.get_account_id_and_abandonment(
+                sticky_key,
+                kind=sticky_kind,
+                max_age_seconds=sticky_max_age_seconds,
+                continuity_source=sticky_source,
+            )
+    return InitialStickyOwnerLookups(
+        legacy_existing_account_id=legacy_existing_account_id,
+        legacy_abandoned_account_id=legacy_abandoned_account_id,
+        sticky_seed_account_id=sticky_seed_account_id,
+        initial_sticky_owner_lookup=initial_sticky_owner_lookup,
+    )
+
+
+def resolved_hard_sticky_owner_id(
+    *,
+    sticky_key: str | None,
+    sticky_kind: StickySessionKind | None,
+    sticky_source: _CodexSessionSource | None,
+    legacy_sticky_key: str | None,
+    legacy_existing_account_id: str | None,
+    initial_sticky_owner_lookup: StickyOwnerLookup | None,
+    abandon_unavailable_legacy_owner: bool,
+    selection_inputs: SelectionInputsProtocol,
+) -> str | None:
+    if sticky_key is None or sticky_kind is None:
+        return None
+    sticky_existing_is_legacy = isinstance(legacy_existing_account_id, str)
+    sticky_existing_account_id = (
+        legacy_existing_account_id
+        if sticky_existing_is_legacy
+        else (initial_sticky_owner_lookup.account_id if initial_sticky_owner_lookup is not None else None)
+    )
+    if not isinstance(sticky_existing_account_id, str):
+        return None
+    bare_session_key = (
+        sticky_kind == StickySessionKind.CODEX_SESSION
+        and sticky_source == "session_header"
+        and legacy_sticky_key is not None
+        and not sticky_existing_is_legacy
+    )
+    hard_sticky = sticky_existing_is_legacy or (sticky_kind == StickySessionKind.CODEX_SESSION and not bare_session_key)
+    if not hard_sticky:
+        return None
+    if (
+        abandon_unavailable_legacy_owner
+        and sticky_existing_is_legacy
+        and sticky_source in {"session_header", "thread_header"}
+        and legacy_sticky_key is not None
+        and sticky_existing_account_id in selection_inputs.effective_sticky_mutation_authority_account_ids
+    ):
+        owner_account = next(
+            (
+                account
+                for account in (selection_inputs.runtime_accounts or selection_inputs.accounts)
+                if account.id == sticky_existing_account_id
+            ),
+            None,
+        )
+        if owner_account is not None and owner_account.status in {
+            AccountStatus.PAUSED,
+            AccountStatus.RATE_LIMITED,
+            AccountStatus.QUOTA_EXCEEDED,
+        }:
+            return None
+    return sticky_existing_account_id
 
 
 SelectionInputsT = TypeVar("SelectionInputsT", bound=SelectionInputsProtocol)
@@ -907,6 +1072,7 @@ async def run_sticky_selection_path(
                 # exceeded, expired reauth) filters the owner out earlier and
                 # still fails closed here.
                 hard_owner_pool=True,
+                now=owner._clock.time(),
             )
             if result.account is None:
                 selection_error_code = "hard_affinity_saturated"
@@ -1834,6 +2000,7 @@ async def _select_with_stickiness(
                         routing_costs_by_account_id=routing_costs_by_account_id,
                         allow_usage_exhaustion_error=allow_usage_exhaustion_error,
                         usage_exhaustion_states=usage_exhaustion_states,
+                        now=now,
                     )
                     pool_also_exhausted = pool_best.account is not None and (
                         pool_best.account.account_id == pinned.account_id
@@ -2153,28 +2320,7 @@ async def _restore_sticky_mutation(
     )
 
 
-def _filter_states_for_account_caps(
-    states: Iterable[AccountState],
-    *,
-    lease_kind: AccountLeaseKind | None,
-    caps: AccountConcurrencyCaps,
-    stream_reserve_slots: int = 0,
-) -> list[AccountState]:
-    if lease_kind is None:
-        return list(states)
-    filtered: list[AccountState] = []
-    for state in states:
-        if lease_kind == "response_create":
-            cap = caps.response_create_limit
-            if cap > 0 and state.inflight_response_creates >= cap:
-                continue
-        else:
-            cap = caps.stream_limit
-            effective_cap = max(1, cap - max(0, stream_reserve_slots))
-            if cap > 0 and state.inflight_streams >= effective_cap:
-                continue
-        filtered.append(state)
-    return filtered
+_filter_states_for_account_caps = filter_states_for_account_caps
 
 
 def _probing_result_requires_recovery_reservation(
@@ -2326,10 +2472,12 @@ def _select_account_preferring_budget_safe(
     if routing_strategy == "weekly_first":
         return select_account(
             state_list,
+            now=now,
             routing_strategy=routing_strategy,
             traffic_class=traffic_class,
             ignore_standard_quota=ignore_standard_quota,
             allow_backoff_fallback=allow_backoff_fallback,
+            hard_owner_pool=hard_owner_pool,
             allow_usage_exhaustion_error=allow_usage_exhaustion_error,
             usage_exhaustion_states=usage_exhaustion_states,
         )

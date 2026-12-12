@@ -2442,6 +2442,7 @@ class _WebSocketMixin:
                                 api_key=request_state.api_key or api_key,
                                 affinity_policy=request_state.affinity_policy,
                                 model=request_state.model,
+                                service_tier=request_state.requested_service_tier,
                                 preferred_account_id=account.id,
                                 require_security_work_authorized=request_state.require_security_work_authorized,
                                 fallback_on_preferred_account_unavailable=False,

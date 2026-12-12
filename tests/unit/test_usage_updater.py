@@ -5442,3 +5442,53 @@ async def test_requested_refresh_registers_owned_lane_before_first_suspension(
     await requested
     assert lookups == [stored_account.id]
     assert usage_updater_module._USAGE_REFRESH_SINGLEFLIGHT._inflight == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("has_credits", "unlimited", "balance_str", "expected_balance"),
+    [
+        (False, False, "0", 0.0),
+        (True, False, "15.5", 15.5),
+    ],
+)
+async def test_secondary_only_poller_snapshot_persists_credit_status(
+    monkeypatch,
+    has_credits: bool,
+    unlimited: bool,
+    balance_str: str,
+    expected_balance: float,
+) -> None:
+    async def stub_fetch_usage(**_: Any) -> UsagePayload:
+        return UsagePayload.model_validate(
+            {
+                "rate_limit": {
+                    "primary_window": None,
+                    "secondary_window": {
+                        "used_percent": 100.0,
+                        "reset_at": 1735693200,
+                        "limit_window_seconds": 604800,
+                    },
+                },
+                "credits": {
+                    "has_credits": has_credits,
+                    "unlimited": unlimited,
+                    "balance": balance_str,
+                },
+            }
+        )
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", stub_fetch_usage)
+
+    usage_repo = StubUsageRepository()
+    updater = UsageUpdater(usage_repo, accounts_repo=None)
+    acc = _make_account("acc_sec_credits", "workspace_sec_credits", email="sec@example.com")
+
+    await updater.refresh_accounts([acc], latest_usage={})
+
+    assert len(usage_repo.entries) == 1
+    secondary = usage_repo.entries[0]
+    assert secondary.window == "secondary"
+    assert secondary.credits_has is has_credits
+    assert secondary.credits_unlimited is unlimited
+    assert secondary.credits_balance == expected_balance

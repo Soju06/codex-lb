@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -18,6 +18,8 @@ from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.proxy import load_balancer as load_balancer_module
 from app.modules.proxy._load_balancer import quota_selection
+from app.modules.proxy._load_balancer.opportunistic_admission import OPPORTUNISTIC_BURN_WINDOW_CLOSED
+from app.modules.proxy._load_balancer.types import RuntimeState
 from app.modules.proxy.account_cache import AccountSelectionCache, get_account_selection_cache
 from app.modules.proxy.load_balancer import AccountConcurrencyCaps, LoadBalancer
 from app.modules.proxy.repo_bundle import ProxyRepositories
@@ -25,6 +27,7 @@ from app.modules.proxy.sticky_repository import StickySessionsRepository
 from app.modules.request_logs.repository import RequestLogsRepository
 from app.modules.usage import updater as usage_updater_module
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
+from app.modules.usage.updater import UsageUpdater
 
 pytestmark = pytest.mark.integration
 
@@ -1076,3 +1079,436 @@ async def test_weekly_first_refreshes_missing_evidence_and_reselects(db_setup, m
         assert fetches == (
             [] if outcome in {"scoped", "stream_cap_required", "stream_cap_hard_affinity"} else ["unknown"]
         )
+
+
+class _VirtualClock:
+    def __init__(self, current: float) -> None:
+        self._current = current
+
+    def monotonic(self) -> float:
+        return self._current
+
+    def time(self) -> float:
+        return self._current
+
+    def now(self) -> datetime:
+        return datetime.fromtimestamp(self._current, timezone.utc).replace(tzinfo=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usage_refresh_request_path
+@pytest.mark.parametrize("confirmed_state", ["cooldown", "backoff", "response_create_cap", "admissible"])
+async def test_weekly_first_discovery_uses_post_admission_candidates(db_setup, monkeypatch, confirmed_state):
+    now = utcnow()
+    now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
+    expires = now_epoch + 3600
+    fetches: list[str] = []
+    usage_updater_module._clear_usage_refresh_state()
+    encryptor = TokenEncryptor()
+    token = encryptor.encrypt("test-token")
+
+    async with _repo_factory() as repos:
+        for account_id in ("confirmed", "unknown"):
+            await repos.accounts.upsert(
+                Account(
+                    id=account_id,
+                    chatgpt_account_id=account_id,
+                    email=f"{account_id}@example.com",
+                    plan_type="prolite",
+                    access_token_encrypted=token,
+                    refresh_token_encrypted=token,
+                    id_token_encrypted=token,
+                    last_refresh=now,
+                    status=AccountStatus.ACTIVE,
+                )
+            )
+        await repos.usage.add_entry(
+            "confirmed",
+            20,
+            window="primary",
+            window_minutes=10080,
+            recorded_at=now,
+            reset_at=expires,
+        )
+
+    async def fetch_usage(*, account_id, **kwargs):
+        fetches.append(account_id)
+        return UsagePayload.model_validate(
+            {
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": 25,
+                        "limit_window_seconds": 604800,
+                        "reset_at": expires,
+                    }
+                }
+            }
+        )
+
+    monkeypatch.setattr(usage_updater_module, "fetch_usage", fetch_usage)
+    clock = _VirtualClock(float(now_epoch))
+    balancer = LoadBalancer(_repo_factory, clock=clock)
+    lease = None
+    caps = None
+    lease_kind = None
+    if confirmed_state == "cooldown":
+        balancer._runtime["confirmed"] = RuntimeState(cooldown_until=float(now_epoch + 60))
+    elif confirmed_state == "backoff":
+        balancer._runtime["confirmed"] = RuntimeState(error_count=3, last_error_at=float(now_epoch - 5))
+    elif confirmed_state == "response_create_cap":
+        caps = AccountConcurrencyCaps(response_create_limit=1, stream_limit=0)
+        lease_kind = "response_create"
+        lease = await balancer.acquire_account_lease("confirmed", kind="response_create", concurrency_caps=caps)
+        assert lease is not None
+
+    try:
+        result = await balancer.select_account(
+            routing_strategy="weekly_first",
+            lease_kind=lease_kind,
+            concurrency_caps=caps,
+        )
+        try:
+            assert result.account is not None
+            if confirmed_state == "admissible":
+                assert fetches == []
+                assert result.account.id == "confirmed"
+            else:
+                assert fetches == ["unknown"]
+                assert result.account.id == "unknown"
+        finally:
+            await balancer.release_account_lease(result.lease)
+    finally:
+        await balancer.release_account_lease(lease)
+
+
+@pytest.mark.asyncio
+async def test_weekly_first_secondary_only_poll_negative_credits_overrides_older_primary_balance(db_setup, monkeypatch):
+    now = utcnow()
+    expires = int(now.replace(tzinfo=timezone.utc).timestamp()) + 3600
+    encryptor = TokenEncryptor()
+    token = encryptor.encrypt("test-token")
+    account = Account(
+        id="acc_neg_credits_override",
+        chatgpt_account_id="acc_neg_credits_override",
+        email="neg-credits@example.com",
+        plan_type="prolite",
+        access_token_encrypted=token,
+        refresh_token_encrypted=token,
+        id_token_encrypted=token,
+        last_refresh=now,
+        status=AccountStatus.ACTIVE,
+    )
+    async with _repo_factory() as repos:
+        await repos.accounts.upsert(account)
+        await repos.usage.add_entry(
+            account.id,
+            100.0,
+            window="primary",
+            window_minutes=300,
+            credits_has=True,
+            credits_unlimited=False,
+            credits_balance=500.0,
+            recorded_at=now - timedelta(seconds=60),
+            reset_at=expires,
+        )
+
+    async def fetch_usage(**kwargs):
+        return UsagePayload.model_validate(
+            {
+                "rate_limit": {
+                    "primary_window": None,
+                    "secondary_window": {
+                        "used_percent": 100.0,
+                        "limit_window_seconds": 604800,
+                        "reset_at": expires,
+                    },
+                },
+                "credits": {
+                    "has_credits": False,
+                    "unlimited": False,
+                    "balance": "0",
+                },
+            }
+        )
+
+    monkeypatch.setattr(usage_updater_module, "fetch_usage", fetch_usage)
+    async with _repo_factory() as repos:
+        updater = UsageUpdater(repos.usage, repos.accounts)
+        await updater.refresh_accounts([account], latest_usage={})
+
+    balancer = LoadBalancer(_repo_factory)
+    selected = await balancer.select_account(routing_strategy="weekly_first")
+    assert selected.account is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usage_refresh_request_path
+@pytest.mark.parametrize("outcome", ["available", "purchased_blocked", "purchased_when_pool_exhausted"])
+async def test_weekly_first_hard_codex_session_owner_discovers_without_substituting(db_setup, monkeypatch, outcome):
+    now = utcnow()
+    expires = int(now.replace(tzinfo=timezone.utc).timestamp()) + 3600
+    fetches: list[str] = []
+    usage_updater_module._clear_usage_refresh_state()
+    encryptor = TokenEncryptor()
+    token = encryptor.encrypt("test-token")
+
+    async with _repo_factory() as repos:
+        for account_id in ("a", "b"):
+            await repos.accounts.upsert(
+                Account(
+                    id=account_id,
+                    chatgpt_account_id=account_id,
+                    email=f"{account_id}@example.com",
+                    plan_type="prolite",
+                    access_token_encrypted=token,
+                    refresh_token_encrypted=token,
+                    id_token_encrypted=token,
+                    last_refresh=now,
+                    status=AccountStatus.ACTIVE,
+                )
+            )
+        await repos.usage.add_entry(
+            "a",
+            100.0 if outcome == "purchased_when_pool_exhausted" else 20.0,
+            window="primary",
+            window_minutes=10080,
+            credits_has=False,
+            credits_balance=0.0,
+            recorded_at=now,
+            reset_at=expires,
+        )
+        await repos.sticky_sessions.upsert(
+            "hard-codex-session",
+            "b",
+            kind=StickySessionKind.CODEX_SESSION,
+        )
+
+    async def fetch_usage(*, account_id, **kwargs):
+        fetches.append(account_id)
+        return UsagePayload.model_validate(
+            {
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": 30.0 if outcome == "available" else 100.0,
+                        "limit_window_seconds": 604800,
+                        "reset_at": expires,
+                    }
+                },
+                "credits": {
+                    "has_credits": outcome != "available",
+                    "balance": "500" if outcome != "available" else "0",
+                },
+            }
+        )
+
+    monkeypatch.setattr(usage_updater_module, "fetch_usage", fetch_usage)
+    balancer = LoadBalancer(_repo_factory)
+    selected = await balancer.select_account(
+        routing_strategy="weekly_first",
+        sticky_key="hard-codex-session",
+        sticky_kind=StickySessionKind.CODEX_SESSION,
+        sticky_source="turn_state",
+    )
+    assert fetches == ["b"]
+    if outcome == "purchased_blocked":
+        assert selected.account is None
+        assert selected.error_code == "hard_affinity_saturated"
+    else:
+        assert selected.account is not None and selected.account.id == "b"
+
+
+@pytest.mark.asyncio
+async def test_weekly_first_hard_codex_session_owner_admits_backed_off_owner_with_virtual_clock(db_setup):
+    clock = _VirtualClock(1_700_000_000.0)
+    now = clock.now()
+    expires = int(clock.time()) + 3600
+    encryptor = TokenEncryptor()
+    token = encryptor.encrypt("test-token")
+
+    async with _repo_factory() as repos:
+        await repos.accounts.upsert(
+            Account(
+                id="hard-owner",
+                chatgpt_account_id="hard-owner",
+                email="hard-owner@example.com",
+                plan_type="prolite",
+                access_token_encrypted=token,
+                refresh_token_encrypted=token,
+                id_token_encrypted=token,
+                last_refresh=now,
+                status=AccountStatus.ACTIVE,
+            )
+        )
+        await repos.usage.add_entry(
+            "hard-owner",
+            20.0,
+            window="primary",
+            window_minutes=10080,
+            recorded_at=now,
+            reset_at=expires,
+        )
+        await repos.sticky_sessions.upsert(
+            "hard-backoff-session",
+            "hard-owner",
+            kind=StickySessionKind.CODEX_SESSION,
+        )
+
+    balancer = LoadBalancer(_repo_factory, clock=clock)
+    balancer._runtime["hard-owner"] = RuntimeState(error_count=3, last_error_at=clock.time() - 5.0)
+    selected = await balancer.select_account(
+        routing_strategy="weekly_first",
+        sticky_key="hard-backoff-session",
+        sticky_kind=StickySessionKind.CODEX_SESSION,
+        sticky_source="turn_state",
+    )
+    assert selected.account is not None
+    assert selected.account.id == "hard-owner"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usage_refresh_request_path
+@pytest.mark.parametrize(
+    ("scenario", "observe_only", "expected_account", "expected_fetches"),
+    [
+        ("confirmed", False, "sub", []),
+        ("confirmed", True, "sub", []),
+        ("unknown", True, None, []),
+        ("unknown", False, "unknown", ["unknown"]),
+        ("reserve_closed", False, None, []),
+        ("purchased_blocked_by_sub", False, None, []),
+    ],
+)
+async def test_opportunistic_admission_weekly_first_rules(
+    db_setup,
+    monkeypatch,
+    scenario,
+    observe_only,
+    expected_account,
+    expected_fetches,
+):
+    now = utcnow()
+    now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
+    expires = now_epoch + 3600
+    fetches: list[str] = []
+    usage_updater_module._clear_usage_refresh_state()
+    encryptor = TokenEncryptor()
+    token = encryptor.encrypt("test-token")
+
+    async with _repo_factory() as repos:
+        if scenario == "unknown":
+            await repos.accounts.upsert(
+                Account(
+                    id="unknown",
+                    chatgpt_account_id="unknown",
+                    email="unknown@example.com",
+                    plan_type="plus",
+                    access_token_encrypted=token,
+                    refresh_token_encrypted=token,
+                    id_token_encrypted=token,
+                    last_refresh=now,
+                    status=AccountStatus.ACTIVE,
+                )
+            )
+        else:
+            await repos.accounts.upsert(
+                Account(
+                    id="sub",
+                    chatgpt_account_id="sub",
+                    email="sub@example.com",
+                    plan_type="plus",
+                    routing_policy="preserve" if scenario == "purchased_blocked_by_sub" else "normal",
+                    access_token_encrypted=token,
+                    refresh_token_encrypted=token,
+                    id_token_encrypted=token,
+                    last_refresh=now,
+                    status=AccountStatus.ACTIVE,
+                )
+            )
+            await repos.usage.add_entry(
+                "sub",
+                98.0 if scenario == "reserve_closed" else 10.0,
+                window="primary",
+                window_minutes=300,
+                recorded_at=now,
+                reset_at=expires,
+            )
+            await repos.usage.add_entry(
+                "sub",
+                20.0,
+                window="secondary",
+                window_minutes=10080,
+                recorded_at=now,
+                reset_at=expires + 86400,
+            )
+        if scenario == "purchased_blocked_by_sub":
+            await repos.accounts.upsert(
+                Account(
+                    id="paid",
+                    chatgpt_account_id="paid",
+                    email="paid@example.com",
+                    plan_type="plus",
+                    access_token_encrypted=token,
+                    refresh_token_encrypted=token,
+                    id_token_encrypted=token,
+                    last_refresh=now,
+                    status=AccountStatus.ACTIVE,
+                )
+            )
+            await repos.usage.add_entry(
+                "paid",
+                10.0,
+                window="primary",
+                window_minutes=300,
+                credits_has=True,
+                credits_balance=500.0,
+                recorded_at=now,
+                reset_at=expires,
+            )
+            await repos.usage.add_entry(
+                "paid",
+                100.0,
+                window="secondary",
+                window_minutes=10080,
+                recorded_at=now,
+                reset_at=expires + 86400,
+            )
+
+    async def fetch_usage(*, account_id, **kwargs):
+        fetches.append(account_id)
+        return UsagePayload.model_validate(
+            {
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": 10.0,
+                        "limit_window_seconds": 18000,
+                        "reset_at": expires,
+                    },
+                    "secondary_window": {
+                        "used_percent": 20.0,
+                        "limit_window_seconds": 604800,
+                        "reset_at": expires + 86400,
+                    },
+                }
+            }
+        )
+
+    monkeypatch.setattr(usage_updater_module, "fetch_usage", fetch_usage)
+    balancer = LoadBalancer(_repo_factory, clock=_VirtualClock(float(now_epoch)))
+    runtime_before = dict(balancer._runtime)
+    result = await balancer.check_opportunistic_admission(
+        model="gpt-5.1",
+        account_ids=None,
+        prefer_earlier_reset_accounts=False,
+        routing_strategy="weekly_first",
+        budget_threshold_pct=95.0,
+        observe_only=observe_only,
+    )
+    assert fetches == expected_fetches
+    if expected_account is None:
+        assert result.account is None
+        assert result.error_code == OPPORTUNISTIC_BURN_WINDOW_CLOSED
+    else:
+        assert result.account is not None
+        assert result.account.id == expected_account
+    if observe_only:
+        assert balancer._runtime == runtime_before

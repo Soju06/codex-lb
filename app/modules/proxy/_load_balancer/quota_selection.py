@@ -3,15 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import isfinite
 
 from app.core import usage as usage_core
+from app.core.balancer import (
+    TRAFFIC_CLASS_FOREGROUND,
+    TRAFFIC_CLASS_OPPORTUNISTIC,
+    AccountState,
+    TrafficClass,
+    filter_opportunistic_candidates,
+    partition_admissible_states,
+)
 from app.core.clock import Scheduler
 from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
 from app.core.utils.time import to_utc_naive
 from app.db.models import Account, AccountStatus, AdditionalUsageHistory, UsageHistory
+from app.modules.proxy._load_balancer.types import (
+    AccountConcurrencyCaps,
+    AccountLeaseKind,
+    filter_states_for_account_caps,
+)
 from app.modules.usage.mappers import usage_history_to_window_row
 from app.modules.usage.updater import UsageUpdater
 
@@ -42,6 +56,58 @@ class WeeklyQuota:
 StandardQuotaWindows = dict[str, tuple[UsageHistory | None, UsageHistory | None]]
 
 
+def effective_standard_windows(
+    *,
+    accounts: Iterable[Account],
+    standard_windows: StandardQuotaWindows,
+    latest_primary: Mapping[str, UsageWindowEntry],
+    latest_secondary: Mapping[str, UsageWindowEntry],
+    ignore_standard_quota_status: bool,
+) -> StandardQuotaWindows:
+    if standard_windows:
+        return standard_windows
+    if ignore_standard_quota_status:
+        return {}
+    return {
+        account.id: (
+            primary if isinstance(primary := latest_primary.get(account.id), UsageHistory) else None,
+            secondary if isinstance(secondary := latest_secondary.get(account.id), UsageHistory) else None,
+        )
+        for account in accounts
+    }
+
+
+def _admissible_weekly_account_ids(
+    states: Iterable[AccountState],
+    *,
+    candidates: list[Account],
+    now: float,
+    lease_kind: AccountLeaseKind | None,
+    caps: AccountConcurrencyCaps | None,
+    stream_reserve_slots: int,
+    traffic_class: TrafficClass,
+) -> set[str]:
+    cap_states = (
+        filter_states_for_account_caps(
+            states,
+            lease_kind=lease_kind,
+            caps=caps,
+            stream_reserve_slots=stream_reserve_slots,
+        )
+        if caps is not None
+        else list(states)
+    )
+    available, _ = partition_admissible_states(cap_states, now=now, ignore_standard_quota=False)
+    if traffic_class == TRAFFIC_CLASS_OPPORTUNISTIC:
+        candidate_ids = {account.id for account in candidates}
+        opportunistic_pool = [state for state in available if state.account_id in candidate_ids]
+        if not opportunistic_pool:
+            return set()
+        opportunistic_available, _ = filter_opportunistic_candidates(opportunistic_pool, now)
+        return {state.account_id for state in opportunistic_available}
+    return {state.account_id for state in available}
+
+
 class WeeklyQuotaDiscovery:
     """Track the single bounded discovery attempt for one account selection."""
 
@@ -65,6 +131,12 @@ class WeeklyQuotaDiscovery:
         excluded_ids: set[str],
         required_account_id: str | None,
         now_epoch: int,
+        states: Iterable[AccountState] | None = None,
+        now: float | None = None,
+        lease_kind: AccountLeaseKind | None = None,
+        caps: AccountConcurrencyCaps | None = None,
+        stream_reserve_slots: int = 0,
+        traffic_class: TrafficClass = TRAFFIC_CLASS_FOREGROUND,
     ) -> tuple[list[Account], dict[str, WeeklyQuota]]:
         # Evaluate exhaustion before retry exclusions, affinity, or local
         # capacity can shrink the pool to a paid-only singleton.
@@ -98,8 +170,21 @@ class WeeklyQuotaDiscovery:
                     account_id,
                 ),
             )
+            admissible_ids = (
+                selection_scope
+                if states is None
+                else _admissible_weekly_account_ids(
+                    states,
+                    candidates=candidates,
+                    now=float(now_epoch) if now is None else now,
+                    lease_kind=lease_kind,
+                    caps=caps,
+                    stream_reserve_slots=stream_reserve_slots,
+                    traffic_class=traffic_class,
+                )
+            )
             self.should_refresh_before_selection = bool(self._unknown_ids) and not any(
-                account.id in selection_scope for account in candidates
+                account.id in selection_scope and account.id in admissible_ids for account in candidates
             )
         if self._timed_out:
             candidates = [

@@ -103,6 +103,7 @@ from app.modules.proxy._load_balancer.quota_selection import (
     UsageWindowEntry,
     WeeklyQuota,
     WeeklyQuotaDiscovery,
+    effective_standard_windows,
     extract_credit_status,
     health_tier_primary_used,
     normalize_usage_inputs,
@@ -115,7 +116,9 @@ from app.modules.proxy._load_balancer.sticky_selection import (
     StickySelectionRequest,
     _clone_account,
     _StickySelectionOutcome,
+    lookup_initial_sticky_owners,
     prepare_selection_states,
+    resolved_hard_sticky_owner_id,
     run_sticky_selection_path,
 )
 from app.modules.proxy._load_balancer.sticky_selection import (
@@ -187,7 +190,7 @@ from app.modules.usage.additional_quota_keys import (
 
 if TYPE_CHECKING:
     from app.modules.accounts.repository import AccountsRepository
-    from app.modules.proxy.sticky_repository import StickyOwnerLookup, StickySessionsRepository
+    from app.modules.proxy.sticky_repository import StickySessionsRepository
 
 logger = logging.getLogger(__name__)
 
@@ -261,6 +264,14 @@ class _SelectionInputs(SelectionInputsProtocol):
     def weekly_used(self, account_id: str) -> float | None:
         quota = self.weekly_quota.get(account_id)
         return quota.used if quota else None
+
+    def with_weekly_quota(
+        self,
+        *,
+        accounts: list[Account],
+        weekly_quota: dict[str, WeeklyQuota],
+    ) -> _SelectionInputs:
+        return replace(self, accounts=accounts, weekly_quota=weekly_quota)
 
     @property
     def effective_continuity_owner_candidates(self) -> list[Account]:
@@ -569,6 +580,63 @@ class LoadBalancer:
             ),
         )
 
+    async def _evaluate_weekly_first_selection_inputs(
+        self,
+        selection_inputs: _SelectionInputs,
+        *,
+        discovery: WeeklyQuotaDiscovery,
+        excluded_ids: set[str],
+        required_account_id: str | None,
+        tunables: RoutingTunables,
+        soft_drain_enabled: bool,
+        model: str | None,
+        lease_kind: AccountLeaseKind | None,
+        caps: AccountConcurrencyCaps,
+        stream_reserve_slots: int,
+        traffic_class: TrafficClass,
+    ) -> tuple[_SelectionInputs, bool]:
+        now = self._clock.time()
+        async with self._runtime_lock:
+            runtime_snapshot = self._detached_runtime_snapshot(routing_tunables=tunables)
+            probe_states, _ = _build_states(
+                accounts=selection_inputs.accounts,
+                latest_primary=selection_inputs.latest_primary,
+                latest_secondary=selection_inputs.latest_secondary,
+                latest_monthly=selection_inputs.latest_monthly,
+                runtime=runtime_snapshot,
+                now=now,
+                routing_policy_override=selection_inputs.routing_policy_override,
+                ignore_standard_quota_account_ids=selection_inputs.ignore_standard_quota_account_ids,
+                encryptor=self._encryptor,
+                routing_tunables=tunables,
+                soft_drain_enabled=soft_drain_enabled,
+                model=model,
+                log_weight_transitions=False,
+            )
+        candidates, weekly_quota = discovery.evaluate(
+            selection_inputs.accounts,
+            effective_standard_windows(
+                accounts=selection_inputs.accounts,
+                standard_windows=selection_inputs.standard_windows,
+                latest_primary=selection_inputs.latest_primary,
+                latest_secondary=selection_inputs.latest_secondary,
+                ignore_standard_quota_status=selection_inputs.ignore_standard_quota_status,
+            ),
+            monthly_windows=selection_inputs.latest_monthly,
+            excluded_ids=excluded_ids,
+            required_account_id=required_account_id,
+            now_epoch=int(now),
+            states=probe_states,
+            now=now,
+            lease_kind=lease_kind,
+            caps=caps,
+            stream_reserve_slots=stream_reserve_slots,
+            traffic_class=traffic_class,
+        )
+        return replace(selection_inputs, accounts=candidates, weekly_quota=weekly_quota), (
+            discovery.should_refresh_before_selection
+        )
+
     async def select_account(
         self,
         sticky_key: str | None = None,
@@ -626,6 +694,23 @@ class LoadBalancer:
         # C2-3 resilience toggles: resolved from the caller's dashboard snapshot
         # (the same one that produced ``concurrency_caps``), never re-read here.
         resilience = resolve_resilience_toggles(dashboard_settings)
+        caps = concurrency_caps or effective_account_concurrency_caps()
+        owner_lookups = await lookup_initial_sticky_owners(
+            self._repo_factory,
+            sticky_key=sticky_key,
+            sticky_kind=sticky_kind,
+            sticky_source=sticky_source,
+            sticky_max_age_seconds=sticky_max_age_seconds,
+            legacy_sticky_key=legacy_sticky_key,
+            legacy_continuity_source=legacy_continuity_source,
+            sticky_seed_key=sticky_seed_key,
+            sticky_seed_kind=sticky_seed_kind,
+            required_account_id=required_account_id,
+        )
+        legacy_existing_account_id = owner_lookups.legacy_existing_account_id
+        legacy_abandoned_account_id = owner_lookups.legacy_abandoned_account_id
+        sticky_seed_account_id = owner_lookups.sticky_seed_account_id
+        initial_sticky_owner_lookup = owner_lookups.initial_sticky_owner_lookup
 
         weekly_quota_discovery = WeeklyQuotaDiscovery(scheduler=self._scheduler)
 
@@ -683,18 +768,32 @@ class LoadBalancer:
                     sticky_mutation_authority_account_ids=authorized_mutation_account_ids,
                 )
             if routing_strategy == "weekly_first" and selection_inputs.accounts:
-                candidates, weekly_quota = weekly_quota_discovery.evaluate(
-                    selection_inputs.accounts,
-                    selection_inputs.standard_windows,
-                    monthly_windows=selection_inputs.latest_monthly,
-                    excluded_ids=excluded_ids,
-                    required_account_id=required_account_id,
-                    now_epoch=int(self._clock.time()),
+                hard_sticky_owner_id = resolved_hard_sticky_owner_id(
+                    sticky_key=sticky_key,
+                    sticky_kind=sticky_kind,
+                    sticky_source=sticky_source,
+                    legacy_sticky_key=legacy_sticky_key,
+                    legacy_existing_account_id=legacy_existing_account_id,
+                    initial_sticky_owner_lookup=initial_sticky_owner_lookup,
+                    abandon_unavailable_legacy_owner=abandon_unavailable_legacy_owner,
+                    selection_inputs=selection_inputs,
                 )
-                if weekly_quota_discovery.should_refresh_before_selection and await weekly_quota_discovery.refresh():
+                selection_inputs, should_refresh = await self._evaluate_weekly_first_selection_inputs(
+                    selection_inputs,
+                    discovery=weekly_quota_discovery,
+                    excluded_ids=excluded_ids,
+                    required_account_id=required_account_id or hard_sticky_owner_id,
+                    tunables=tunables,
+                    soft_drain_enabled=resilience.soft_drain_enabled,
+                    model=model,
+                    lease_kind=lease_kind,
+                    caps=caps,
+                    stream_reserve_slots=stream_reserve_slots,
+                    traffic_class=traffic_class,
+                )
+                if should_refresh and await weekly_quota_discovery.refresh():
                     return await load_unresolved_selection_inputs()
-                selection_inputs = replace(selection_inputs, accounts=candidates, weekly_quota=weekly_quota)
-                if not candidates:
+                if not selection_inputs.accounts:
                     return replace(
                         selection_inputs, error_message="No confirmed subscription quota or eligible purchased credits"
                     )
@@ -740,7 +839,6 @@ class LoadBalancer:
             return replace(await load_unresolved_selection_inputs(), soft_drain_enabled=resilience.soft_drain_enabled)
 
         selection_inputs = await load_selection_inputs()
-        caps = concurrency_caps or effective_account_concurrency_caps()
         circuit_breaker_open = _is_upstream_circuit_breaker_open(resilience.circuit_breaker_enabled)
         if circuit_breaker_open:
             set_degraded("upstream circuit breaker is open")
@@ -762,84 +860,21 @@ class LoadBalancer:
                 continuity_owner_no_longer_exists=selection_inputs.error_code == CONTINUITY_OWNER_UNAVAILABLE,
             )
 
+        if owner_lookups.legacy_owner_conflict:
+            # The required owner came from a file/response/bridge index,
+            # while the raw row may be legacy turn-state ownership. Neither
+            # source can be discarded or rewritten to resolve a conflict.
+            return AccountSelection(
+                account=None,
+                error_message="Account-owned continuity sources conflict; retry the logical turn",
+                error_code="continuity_owner_conflict",
+            )
+
         selected_snapshot: Account | None = None
         error_message: str | None = None
         selected_lease: AccountLease | None = None
         selection_error_code: str | None = None
         selection_resets_at: int | None = None
-        legacy_existing_account_id: str | None = None
-        legacy_abandoned_account_id: str | None = None
-        sticky_seed_account_id: str | None = None
-        initial_sticky_owner_lookup: StickyOwnerLookup | None = None
-        needs_owner_lookups = (
-            legacy_sticky_key is not None
-            or (sticky_seed_key is not None and sticky_seed_kind is not None)
-            or (sticky_key is not None and sticky_kind is not None)
-        )
-        if needs_owner_lookups:
-            # One shared session serves the legacy/seed/first-sticky owner
-            # lookups. The SELECTs stay separate on purpose so the per-source
-            # predicate semantics of get_account_id_and_abandonment (tombstone
-            # visibility, max_age handling) are untouched; the saving is the
-            # 2-3 extra pool checkouts + session create/teardown lifecycles
-            # per request. Each later source still starts a fresh read
-            # transaction (release_read_snapshot): on SQLite/WAL the shared
-            # session would otherwise pin one snapshot at the first SELECT
-            # and hide a hard sticky or seed owner committed concurrently
-            # between the reads, letting selection overwrite that mapping.
-            async with self._repo_factory() as repos:
-                owner_snapshot_pinned = False
-                if legacy_sticky_key is not None:
-                    legacy_owner_lookup = await repos.sticky_sessions.get_account_id_and_abandonment(
-                        legacy_sticky_key,
-                        kind=StickySessionKind.CODEX_SESSION,
-                        # Raw rows may be historical turn-state ownership. The
-                        # bounded thread TTL must never age out that hard evidence.
-                        max_age_seconds=None,
-                        # Process-session raw text is session_header even when
-                        # request locality is thread_header. Thread-only raw keys
-                        # keep thread_header so a session_header tombstone cannot
-                        # hide a distinct thread owner.
-                        continuity_source=legacy_continuity_source or "session_header",
-                    )
-                    legacy_existing_account_id = legacy_owner_lookup.account_id
-                    abandoned_account_id = legacy_owner_lookup.abandoned_account_id
-                    if legacy_owner_lookup.continuity_abandoned is True and isinstance(abandoned_account_id, str):
-                        legacy_abandoned_account_id = abandoned_account_id
-                    if required_account_id is not None and (
-                        legacy_existing_account_id is not None and legacy_existing_account_id != required_account_id
-                    ):
-                        # The required owner came from a file/response/bridge index,
-                        # while the raw row may be legacy turn-state ownership. Neither
-                        # source can be discarded or rewritten to resolve a conflict.
-                        return AccountSelection(
-                            account=None,
-                            error_message="Account-owned continuity sources conflict; retry the logical turn",
-                            error_code="continuity_owner_conflict",
-                        )
-                    owner_snapshot_pinned = True
-                if sticky_seed_key is not None and sticky_seed_kind is not None:
-                    if owner_snapshot_pinned:
-                        await repos.sticky_sessions.release_read_snapshot()
-                    sticky_seed_account_id = await repos.sticky_sessions.get_account_id(
-                        sticky_seed_key,
-                        kind=sticky_seed_kind,
-                    )
-                    owner_snapshot_pinned = True
-                if sticky_key is not None and sticky_kind is not None:
-                    if owner_snapshot_pinned:
-                        await repos.sticky_sessions.release_read_snapshot()
-                    # First-iteration owner read for run_sticky_selection_path,
-                    # hoisted here so it shares this session. The selection
-                    # loop consumes it exactly once; every retry (including
-                    # post-reset attempts) still re-reads fresh ownership
-                    # evidence through its own repo bundle.
-                    initial_sticky_owner_lookup = await repos.sticky_sessions.get_account_id_and_abandonment(
-                        sticky_key,
-                        kind=sticky_kind,
-                        max_age_seconds=sticky_max_age_seconds,
-                        continuity_source=sticky_source,
-                    )
         # Resolve uniqueness from the model/API-key/security-scoped pool before
         # runtime health, budget, or cap filtering. Transient pressure cannot
         # prove that another candidate does not own an upstream conversation.

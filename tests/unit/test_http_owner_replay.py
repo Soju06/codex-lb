@@ -26,6 +26,8 @@ from app.modules.proxy.replay_safety import responses_payload_is_account_neutral
         "malformed_preamble",
         "fresh_developer",
         "malformed_metadata",
+        "reasoning_malformed_metadata",
+        "reasoning_valid_metadata",
         "unknown_preamble_field",
         "agent_message",
         "leading_text",
@@ -103,6 +105,10 @@ def test_owner_proof_is_complete_immutable_and_separate_from_account_neutral(fau
         suffix.insert(2, {"role": "developer", "content": "new control"})
     elif fault == "malformed_metadata":
         suffix[2]["internal_chat_message_metadata_passthrough"] = "not-an-object"
+    elif fault == "reasoning_malformed_metadata":
+        suffix[0]["internal_chat_message_metadata_passthrough"] = []
+    elif fault == "reasoning_valid_metadata":
+        suffix[0]["internal_chat_message_metadata_passthrough"] = {"turn_id": "t", "create_time": 1.0}
     elif fault == "unknown_preamble_field":
         suffix[1]["unknown_context"] = "unverified"
     elif fault == "agent_message":
@@ -114,7 +120,7 @@ def test_owner_proof_is_complete_immutable_and_separate_from_account_neutral(fau
     proof = _verify_durable_full_resend(payload, lookup)
     assert payload.model_dump() == before
     assert not responses_payload_is_account_neutral_fresh_replay(payload.to_payload())
-    if fault:
+    if fault and fault != "reasoning_valid_metadata":
         assert proof is None
     else:
         assert proof is not None and proof.matches(payload, lookup)

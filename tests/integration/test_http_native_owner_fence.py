@@ -193,15 +193,95 @@ async def test_native_full_resend_does_not_retire_policy_excluded_owner(
         await asyncio.sleep(0.05)
     assert owned
     async with service._http_bridge_lock:
+        removed_sessions = list(service._http_bridge_sessions.values())
         service._http_bridge_sessions.clear()
 
-    async with SessionLocal() as session:
-        await session.execute(
-            update(Account)
-            .where(Account.id == owner.id)
-            .values(status=AccountStatus.RATE_LIMITED, reset_at=int(time.time()) + 6 * 3600)
+    try:
+        async with SessionLocal() as session:
+            await session.execute(
+                update(Account)
+                .where(Account.id == owner.id)
+                .values(status=AccountStatus.RATE_LIMITED, reset_at=int(time.time()) + 6 * 3600)
+            )
+            await session.commit()
+
+        owner_bound_history = [
+            *history,
+            *deepcopy(output),
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "call_native",
+                "output": "done",
+                "internal_chat_message_metadata_passthrough": {"turn_id": "turn_native", "create_time": 1792706041.0},
+            },
+        ]
+        blocked = await async_client.post(
+            "/backend-api/codex/responses",
+            headers=headers,
+            json={**body, "input": owner_bound_history},
         )
-        await session.commit()
+        assert blocked.status_code == 503
+        assert blocked.json()["error"]["code"] == CONTINUITY_OWNER_POLICY_CONFLICT
+        assert served == [owner.id]
+        assert alternate.sent_text == []
+    finally:
+        for removed_session in removed_sessions:
+            await service._close_http_bridge_session(removed_session)
+
+
+@pytest.mark.asyncio
+async def test_native_full_resend_cooldown_suppression_does_not_fallback_to_raw_http(
+    async_client, app_instance, monkeypatch
+) -> None:
+    """Submit-time cooldown suppression must not push an owner-bound resend onto raw HTTP."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(async_client, "native_cooldown_owner", "native-cooldown-owner@example.com")
+    owner = await _get_account(owner_id)
+    output = native_output(with_commentary=True)
+    first = NativeToolUpstream(output)
+    second = _FakeBridgeUpstreamWebSocket("resp_native_cooldown_second")
+    connected_accounts: list[str] = []
+    raw_http_calls: list[dict[str, object]] = []
+
+    async def fresh(self, account, **kwargs):
+        return account
+
+    async def connect(headers, access_token, account_id_header, **kwargs):
+        del headers, access_token, kwargs
+        connected_accounts.append(account_id_header)
+        return first if len(connected_accounts) == 1 else second
+
+    async def forbidden_raw_http_fallback(self, *args, **kwargs):
+        del self, args
+        raw_http_calls.append(dict(kwargs))
+        raise AssertionError("owner-bound full resend must not fall back to raw HTTP on cooldown suppression")
+        yield ""
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fresh)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+    monkeypatch.setattr(proxy_module.ProxyService, "_stream_with_retry", forbidden_raw_http_fallback)
+
+    headers = {"x-codex-session-id": "native-cooldown-fence-session"}
+    history = [{"role": "user", "content": "Run the native check."}]
+    body = {
+        "model": "gpt-5.1",
+        "instructions": "Keep context.",
+        "input": history,
+        "prompt_cache_key": "native-cooldown-cache",
+        "stream": True,
+    }
+    events = await _collect_sse_events(async_client, "/backend-api/codex/responses", json_body=body, headers=headers)
+    assert events[-1]["response"]["id"] == "resp_native_anchor"
+
+    await _import_account(async_client, "native_cooldown_alternate", "native-cooldown-alt@example.com")
+    service = get_proxy_service_for_app(app_instance)
+    original_session = next(iter(service._http_bridge_sessions.values()))
+    await service._close_http_bridge_session(original_session)
+    # Open the retry circuit cooldown on the hard session key without arming
+    # poison quarantine so session creation still succeeds before submit hits
+    # cooldown suppression.
+    await service._record_http_bridge_retry_circuit_failure(original_session, detail="clean_close")
+    await service._record_http_bridge_retry_circuit_failure(original_session, detail="clean_close")
 
     owner_bound_history = [
         *history,
@@ -213,12 +293,26 @@ async def test_native_full_resend_does_not_retire_policy_excluded_owner(
             "internal_chat_message_metadata_passthrough": {"turn_id": "turn_native", "create_time": 1792706041.0},
         },
     ]
-    blocked = await async_client.post(
+    lookup = await service._durable_bridge.lookup_request_targets(
+        session_key_kind=original_session.key.affinity_kind,
+        session_key_value=original_session.key.affinity_key,
+        api_key_id=None,
+        turn_state=None,
+        session_header=headers["x-codex-session-id"],
+        previous_response_id=None,
+    )
+    proof = bridge_streaming._verify_durable_full_resend(
+        proxy_module.ResponsesRequest.model_validate({**body, "input": owner_bound_history}), lookup
+    )
+    assert proof is not None
+
+    suppressed = await async_client.post(
         "/backend-api/codex/responses",
         headers=headers,
         json={**body, "input": owner_bound_history},
     )
-    assert blocked.status_code == 503
-    assert blocked.json()["error"]["code"] == CONTINUITY_OWNER_POLICY_CONFLICT
-    assert served == [owner.id]
-    assert alternate.sent_text == []
+    assert suppressed.status_code == 503
+    assert suppressed.json()["error"]["code"] == "upstream_request_timeout"
+    assert connected_accounts == [owner.chatgpt_account_id, owner.chatgpt_account_id]
+    assert second.sent_text == []
+    assert raw_http_calls == []

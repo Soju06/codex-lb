@@ -91,6 +91,7 @@ from app.modules.proxy._service.http_bridge.accepted_replay import (
 )
 from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_COOLDOWN_SUPPRESSION_ATTR,
+    _HTTP_BRIDGE_OWNER_BOUND_RESEND_ATTR,
     _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR,
     _await_task_deferring_cancellation,
     _bind_http_bridge_proxy_injected_anchor,
@@ -280,11 +281,11 @@ def _http_bridge_cooldown_suppression_is_replay_safe(request_state: _WebSocketRe
 
     The retry-circuit gate runs before any reconnect or send for the current
     submission, so a request that carries no continuation identity (client or
-    proxy-injected), no file account pin, and has seen zero send attempts,
-    zero upstream response events and zero replays cannot have executed
-    upstream. Only those requests may degrade to the raw-HTTP fallback;
-    ambiguous continuations keep the bounded 503 because a replay could
-    execute the turn twice.
+    proxy-injected), no file account pin, no durable owner-bound resend pin,
+    and has seen zero send attempts, zero upstream response events and zero
+    replays cannot have executed upstream. Only those requests may degrade to
+    the raw-HTTP fallback; ambiguous continuations keep the bounded 503 because
+    a replay could execute the turn twice.
 
     A non-empty payload ``conversation`` counts as continuation identity even
     though it is neither an anchor nor a turn-state key: it binds the turn to
@@ -305,6 +306,7 @@ def _http_bridge_cooldown_suppression_is_replay_safe(request_state: _WebSocketRe
         and not request_state.hard_continuity_anchor
         and not request_state.proxy_injected_previous_response_id
         and not request_state.file_required_preferred_account
+        and not getattr(request_state, "durable_owner_bound_full_resend", False)
         and request_state.response_id is None
         and request_state.response_event_count == 0
         and request_state.replay_count == 0
@@ -1136,6 +1138,8 @@ class _HTTPBridgeRequestSubmitMixin:
             if _http_bridge_cooldown_suppression_is_replay_safe(request_state):
                 setattr(cooldown_error, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, True)
                 setattr(cooldown_error, _HTTP_BRIDGE_COOLDOWN_SUPPRESSION_ATTR, True)
+            if getattr(request_state, "durable_owner_bound_full_resend", False):
+                setattr(cooldown_error, _HTTP_BRIDGE_OWNER_BOUND_RESEND_ATTR, True)
             raise cooldown_error
         submit_time_anchor_quarantined = _http_bridge_session_key_poison_quarantined(self, session.key)
         submit_time_anchor_tombstoned = False

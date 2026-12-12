@@ -29,6 +29,10 @@ def retains_owner_bound_tool_context(
     strip_replayed_tool_call_namespaces_from_payload(wire_shape)
     normalized_input = wire_shape["input"]
     assert isinstance(normalized_input, list)
+    for item in normalized_input:
+        if isinstance(item, dict) and "internal_chat_message_metadata_passthrough" in item:
+            if not isinstance(item["internal_chat_message_metadata_passthrough"], dict):
+                return False
     projection = project_responses_input_for_account_neutral_fresh_replay(
         normalized_input, stored_count=stored_count, preserve_developer_message_ids=True
     )
@@ -37,8 +41,6 @@ def retains_owner_bound_tool_context(
     items: list[JsonValue] = []
     for item in projection.input_items:
         if isinstance(item, dict) and "internal_chat_message_metadata_passthrough" in item:
-            if not isinstance(item["internal_chat_message_metadata_passthrough"], dict):
-                return False
             item = {key: value for key, value in item.items() if key != "internal_chat_message_metadata_passthrough"}
         items.append(item)
     boundary = projection.stored_prefix_count

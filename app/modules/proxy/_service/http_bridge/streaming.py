@@ -1377,6 +1377,8 @@ class _HTTPBridgeStreamingMixin:
             deferred_account_backoff_tracker.current_lifecycle = lifecycle
             return lifecycle
 
+        durable_full_resend_requires_bridge_owner = False
+
         def prepare_bridge_request(
             request_payload: ResponsesRequest,
             *,
@@ -1408,6 +1410,7 @@ class _HTTPBridgeStreamingMixin:
             request_state.deferred_account_backoff_tracker = deferred_account_backoff_tracker
             request_state.deferred_account_backoff_lifecycle = lifecycle
             request_state.durable_owner_dead = dead_owner_anchor
+            request_state.durable_owner_bound_full_resend = durable_full_resend_requires_bridge_owner
             return request_state, text_data
 
         async def release_unowned_bridge_lifecycle(
@@ -1976,6 +1979,7 @@ class _HTTPBridgeStreamingMixin:
         durable_full_resend_requires_bridge_owner = (
             durable_full_resend_proof is not None and durable_full_resend_is_account_neutral is not True
         )
+        request_state.durable_owner_bound_full_resend = durable_full_resend_requires_bridge_owner
         durable_proof_owner_account_id = (
             durable_full_resend_proof.owner_account_id
             if durable_full_resend_requires_bridge_owner and durable_full_resend_proof is not None

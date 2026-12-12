@@ -92,6 +92,12 @@ class ResponseFailedEvent(TypedDict):
     _codex_lb_synthetic_transport_failure: NotRequired[bool]
 
 
+class TransportRetryExhaustedSse(str):
+    """Internal SSE block produced when the native transport retry policy gives up."""
+
+    __slots__ = ()
+
+
 PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE = "Upstream websocket closed before response.completed"
 # Local bridge recovery (fresh replay, context-overflow rollover, previous
 # response rebind) tears down our own upstream session. It is not an upstream
@@ -117,6 +123,7 @@ PREVIOUS_RESPONSE_NOT_FOUND_CODE = "previous_response_not_found"
 PREVIOUS_RESPONSE_NOT_FOUND_MESSAGE = "Previous response was not found; retry without previous_response_id."
 PREVIOUS_RESPONSE_MALFORMED_PARAM_REASON = "previous_response_not_found_malformed_param"
 SYNTHETIC_TRANSPORT_FAILURE_MARKER = "_codex_lb_synthetic_transport_failure"
+TRANSPORT_RETRY_EXHAUSTED_MARKER = "_codex_lb_transport_retry_exhausted"
 SYNTHETIC_TRANSPORT_FAILURE_CODES = frozenset(
     {"stream_incomplete", "stream_idle_timeout", "upstream_request_timeout", "upstream_unavailable"}
 )

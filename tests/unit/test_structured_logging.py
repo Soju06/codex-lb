@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
 import re
+from collections.abc import Callable
 
 import pytest
+from starlette.requests import Request
 
 import app.core.runtime_logging as runtime_logging
 from app.core.runtime_logging import (
@@ -503,13 +506,325 @@ def test_info_records_keep_python_repr_secret_keyed_mappings(text_formatter):
 
 
 def test_authorization_midline_redaction_truncates_to_separator(text_formatter):
-    # Pins the existing pattern-2 behavior: the redaction consumes the rest of
+    # Pins the existing pattern-2 behavior (Basic keeps the comma bound): the redaction consumes the rest of
     # the line up to ',' or '&', so trailing fields on the same line are lost.
     output = _render(text_formatter, _record("upstream rejected Authorization: Basic dXNlcjpwYXNz status=failed"))
 
     assert "dXNlcjpwYXNz" not in output
     assert output.endswith("upstream rejected Authorization: [REDACTED]\n")
     assert "status=failed" not in output
+
+
+_FAIL_CLOSED_AUTHORIZATION_CASES = [
+    ('authorization=Digest username="a,b", response="QA_SECRET"', "authorization=[REDACTED]"),
+    ('authorization=Digest username="public",,response="QA_SECRET"', "authorization=[REDACTED]"),
+    ("authorization=Digest username=u, malformed, response=QA_SECRET", "authorization=[REDACTED]"),
+    ("authorization='Digest username=x, response=QA_SECRET', status=failed", "authorization=[REDACTED]"),
+    (
+        'Authorization: Digest username="svc", realm="api", nonce="n1", response="6629fae4"',
+        "Authorization: [REDACTED]",
+    ),
+    (
+        "Authorization: AWS4-HMAC-SHA256 Credential=AKID/aws4_request, SignedHeaders=host;x-amz-date, "
+        "Signature=fe5f80f7",
+        "Authorization: [REDACTED]",
+    ),
+    (
+        '{"authorization": Digest username="public", malformed, response="QA_SECRET"}',
+        '{"authorization": [REDACTED]',
+    ),
+    # A value that only starts with "Bearer" was never redacted by the Bearer pass.
+    ("Authorization: Bearer-x a, response=QA_SECRET", "Authorization: [REDACTED]"),
+    ("Authorization: Bearer, response=QA_SECRET", "Authorization: [REDACTED]"),
+    ('Authorization: Bearer "QA_SECRET", status=failed', "Authorization: [REDACTED]"),
+    # A value that arrives already reading [REDACTED] was not redacted by any pass.
+    ("Authorization: Bearer [REDACTED], response=QA_SECRET", "Authorization: [REDACTED]"),
+    ("Authorization: Basic [REDACTED], response=QA_SECRET", "Authorization: [REDACTED]"),
+    # A quoted marker after an unquoted key was not written by the JSON pass.
+    ('Authorization: "[REDACTED]", response=QA_SECRET', "Authorization: [REDACTED]"),
+]
+_FAIL_CLOSED_LEAK_MARKERS = ("QA_SECRET", "response=", "Signature=", "6629fae4", "fe5f80f7")
+
+
+@pytest.mark.parametrize(("value", "expected"), _FAIL_CLOSED_AUTHORIZATION_CASES)
+def test_redact_log_value_fails_closed_for_non_basic_authorization(value, expected):
+    redacted = _redact_log_value(value)
+
+    assert redacted is not None
+    assert redacted == expected
+    for marker in _FAIL_CLOSED_LEAK_MARKERS:
+        assert marker not in redacted
+    assert _redact_log_value(redacted) == redacted
+
+
+@pytest.mark.parametrize(("value", "expected"), _FAIL_CLOSED_AUTHORIZATION_CASES)
+def test_warning_record_fails_closed_for_non_basic_authorization(text_formatter, value, expected):
+    output = _render(text_formatter, _record(f"upstream rejected {value}", level=logging.WARNING))
+
+    assert output.endswith(f"upstream rejected {expected}\n")
+    for marker in _FAIL_CLOSED_LEAK_MARKERS:
+        assert marker not in output
+
+
+def test_warning_record_keeps_fields_after_json_redacted_authorization(text_formatter):
+    output = _render(
+        text_formatter,
+        _record(
+            'upstream rejected {"authorization": "Digest u, response=QA_SECRET", "status": "failed"}',
+            level=logging.WARNING,
+        ),
+    )
+
+    assert output.endswith('upstream rejected {"authorization": "[REDACTED]", "status": "failed"}\n')
+    assert "QA_SECRET" not in output
+
+
+def test_warning_record_basic_credential_keeps_the_comma_bound(text_formatter):
+    output = _render(
+        text_formatter,
+        _record("upstream rejected Authorization: Basic dXNlcjpwYXNz, request_id=123", level=logging.WARNING),
+    )
+
+    assert output.endswith("upstream rejected Authorization: [REDACTED], request_id=123\n")
+    assert "dXNlcjpwYXNz" not in output
+
+
+@pytest.mark.parametrize("formatter_fixture", ["text_formatter", "json_formatter"])
+@pytest.mark.parametrize(
+    ("authorization", "keeps_context"),
+    [("Basic dXNlcjpwYXNz", True), ("Example synthetic-value", False)],
+)
+def test_error_response_logging_preserves_basic_context(request, formatter_fixture, authorization, keeps_context):
+    formatter = request.getfixturevalue(formatter_fixture)
+    sink = io.StringIO()
+    handler = logging.StreamHandler(sink)
+    handler.setFormatter(formatter)
+    records = []
+    handler.addFilter(lambda record: records.append(record.getMessage()) or True)
+    logger = logging.Logger("test.error_response")
+    logger.addHandler(handler)
+    request_scope = {"type": "http", "path": "/example", "method": "GET", "headers": []}
+
+    try:
+        raise RuntimeError("password=example-exception-value")
+    except RuntimeError:
+        runtime_logging.log_error_response(
+            logger,
+            Request(request_scope),
+            502,
+            "bad_gateway",
+            f"Authorization: {authorization}, request_id=upstream-test",
+            category="test_error",
+            exc_info=True,
+        )
+
+    formatted = sink.getvalue()
+    assert len(records) == 1
+    assert "RuntimeError: password=[REDACTED]" in formatted
+    assert "example-exception-value" not in formatted
+    for output in (records[0], formatted):
+        assert authorization.split()[1] not in output
+        assert ("request_id=upstream-test" in output) is keeps_context
+        assert "Authorization: [REDACTED]" in output
+
+
+def _loop_factory_for(loop_kind: str) -> Callable[[], asyncio.AbstractEventLoop]:
+    if loop_kind == "uvloop":
+        return pytest.importorskip("uvloop").new_event_loop
+    return asyncio.new_event_loop
+
+
+def _capture_loop_handler_output(
+    loop_kind: str,
+    formatter: logging.Formatter,
+    context_factory: Callable[[], dict[str, object]],
+    *,
+    previous_handler: Callable[[asyncio.AbstractEventLoop, dict[str, object]], None] | None = None,
+) -> str:
+    loop_factory = _loop_factory_for(loop_kind)
+    sink = io.StringIO()
+    handler = logging.StreamHandler(sink)
+    handler.setFormatter(formatter)
+    asyncio_logger = logging.getLogger("asyncio")
+    previous_level = asyncio_logger.level
+    previous_propagate = asyncio_logger.propagate
+    asyncio_logger.addHandler(handler)
+    asyncio_logger.setLevel(logging.ERROR)
+    asyncio_logger.propagate = False
+    loop = loop_factory()
+    try:
+        if previous_handler is not None:
+            loop.set_exception_handler(previous_handler)
+        runtime_logging.install_redacting_loop_exception_handler(loop)
+        loop.call_exception_handler(context_factory())
+    finally:
+        loop.close()
+        asyncio_logger.removeHandler(handler)
+        asyncio_logger.setLevel(previous_level)
+        asyncio_logger.propagate = previous_propagate
+    return sink.getvalue()
+
+
+@pytest.mark.parametrize("formatter_fixture", ["text_formatter", "json_formatter"])
+@pytest.mark.parametrize("loop_kind", ["asyncio", "uvloop"])
+def test_loop_handler_error_log_preserves_basic_context_and_fails_closed_on_literal_redacted(
+    request, formatter_fixture, loop_kind
+):
+    class _BasicHeaderContext:
+        def __repr__(self) -> str:
+            return "Connection(headers='Authorization: Basic dXNlcjpwYXNz, status=failed')"
+
+    formatter = request.getfixturevalue(formatter_fixture)
+
+    def _build_context() -> dict[str, object]:
+        try:
+            raise RuntimeError("Authorization: [REDACTED], secret=bar")
+        except RuntimeError as exc:
+            return {
+                "message": "Authorization: [REDACTED], secret=foo",
+                "client_connection": _BasicHeaderContext(),
+                "exception": exc,
+            }
+
+    formatted = _capture_loop_handler_output(loop_kind, formatter, _build_context)
+    assert "dXNlcjpwYXNz" not in formatted
+    assert "secret=foo" not in formatted
+    assert "secret=bar" not in formatted
+    if formatter_fixture == "json_formatter":
+        parsed = json.loads(formatted)
+        assert parsed["message"] == (
+            "Authorization: [REDACTED]\n"
+            "client_connection: Connection(headers='Authorization: [REDACTED], status=failed')"
+        )
+        assert "RuntimeError: Authorization: [REDACTED]" in parsed["exception"]
+    else:
+        assert "Authorization: [REDACTED]\n" in formatted
+        assert "client_connection: Connection(headers='Authorization: [REDACTED], status=failed')" in formatted
+        assert "RuntimeError: Authorization: [REDACTED]\n" in formatted
+
+
+@pytest.mark.parametrize("formatter_fixture", ["text_formatter", "json_formatter"])
+@pytest.mark.parametrize("loop_kind", ["asyncio", "uvloop"])
+def test_loop_handler_default_delegation_preserves_basic_context_when_unrelated_repr_changes(
+    request, formatter_fixture, loop_kind
+):
+    class _BasicHeaderContext:
+        def __repr__(self) -> str:
+            return "Connection(headers='Authorization: Basic dXNlcjpwYXNz, status=failed')"
+
+    class _MutableRepr:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __repr__(self) -> str:
+            self.calls += 1
+            return f"attempt={self.calls}"
+
+    formatter = request.getfixturevalue(formatter_fixture)
+    mutable = _MutableRepr()
+    formatted = _capture_loop_handler_output(
+        loop_kind,
+        formatter,
+        lambda: {
+            "message": "Unhandled error",
+            "attempt": mutable,
+            "client_connection": _BasicHeaderContext(),
+        },
+    )
+    rendered = json.loads(formatted)["message"] if formatter_fixture == "json_formatter" else formatted
+
+    assert mutable.calls == 1
+    assert "dXNlcjpwYXNz" not in formatted
+    assert "attempt=1" in rendered
+    assert "attempt=2" not in rendered
+    assert "client_connection: Connection(headers='Authorization: [REDACTED], status=failed')" in rendered
+
+
+@pytest.mark.parametrize("formatter_fixture", ["text_formatter", "json_formatter"])
+@pytest.mark.parametrize("loop_kind", ["asyncio", "uvloop"])
+def test_loop_handler_custom_delegate_keeps_original_objects_and_fails_closed_on_repr_mismatch(
+    request, formatter_fixture, loop_kind
+):
+    class _BasicHeaderContext:
+        def __repr__(self) -> str:
+            return "Connection(headers='Authorization: Basic dXNlcjpwYXNz, status=failed')"
+
+    class _MutableRepr:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __repr__(self) -> str:
+            self.calls += 1
+            return f"attempt={self.calls}"
+
+    formatter = request.getfixturevalue(formatter_fixture)
+    mutable = _MutableRepr()
+    seen: list[dict[str, object]] = []
+
+    def _custom_handler(target_loop: asyncio.AbstractEventLoop, context: dict[str, object]) -> None:
+        seen.append(dict(context))
+        target_loop.default_exception_handler(context)
+
+    formatted = _capture_loop_handler_output(
+        loop_kind,
+        formatter,
+        lambda: {
+            "message": "Unhandled error",
+            "attempt": mutable,
+            "client_connection": _BasicHeaderContext(),
+        },
+        previous_handler=_custom_handler,
+    )
+    rendered = json.loads(formatted)["message"] if formatter_fixture == "json_formatter" else formatted
+
+    assert len(seen) == 1
+    assert seen[0]["attempt"] is mutable
+    assert "dXNlcjpwYXNz" not in formatted
+    assert "attempt=2" in rendered
+    assert "Authorization: [REDACTED]" in rendered
+    assert "status=failed" not in rendered
+
+
+@pytest.mark.parametrize("formatter_fixture", ["text_formatter", "json_formatter"])
+def test_literal_redacted_authorization_with_trailing_context_still_fails_closed(request, formatter_fixture):
+    formatter = request.getfixturevalue(formatter_fixture)
+    output = _render(formatter, _record("Authorization: [REDACTED], secret=foo", level=logging.ERROR))
+    rendered = json.loads(output)["message"] if formatter_fixture == "json_formatter" else output
+
+    assert "secret=foo" not in rendered
+    assert "secret=" not in rendered
+    assert rendered.rstrip("\n").endswith("Authorization: [REDACTED]")
+
+
+def test_authorization_followed_by_long_whitespace_run_redacts_in_linear_time():
+    import time
+
+    text = "Authorization:" + " " * 50_000
+    started = time.perf_counter()
+    redacted = runtime_logging.redact_rendered_log_text(text)
+    elapsed = time.perf_counter() - started
+
+    assert redacted.startswith("Authorization:")
+    # Quadratic backtracking took about 0.3s for 8,000 spaces and grows 4x per doubling.
+    assert elapsed < 0.5
+
+
+@pytest.mark.parametrize("log_format", ["text", "json"])
+def test_non_basic_authorization_redaction_stops_at_end_of_line(monkeypatch, log_format):
+    import sys
+
+    formatter = _formatter_from_config(monkeypatch, log_format)
+    try:
+        raise RuntimeError('Authorization: Digest username="svc", realm="api", response="QA_SECRET"\nstatus=failed')
+    except RuntimeError:
+        record = _record("request failed", exc_info=sys.exc_info())
+
+    output = _render(formatter, record)
+    rendered = json.loads(output)["exception"] if log_format == "json" else output
+
+    assert "QA_SECRET" not in rendered
+    assert "response=" not in rendered
+    assert "Authorization: [REDACTED]\nstatus=failed" in rendered
 
 
 @pytest.mark.parametrize("log_format", ["text", "json"])
@@ -591,6 +906,8 @@ def test_bearer_redaction_consumes_glued_colon_tail(monkeypatch, log_format):
 def test_secret_pattern_redaction_preserves_terminators_and_is_idempotent():
     text = (
         "authorization=Digest username=a\n"
+        'Authorization: Digest username="svc", realm="api", response="6629fae4"\n'
+        "Authorization: AWS4-HMAC-SHA256 Credential=AKID/aws4_request, Signature=fe5f80f7\n"
         "retrying upstream\r\n"
         "cr-only diagnostic\r"
         'payload={"token":"QAJSONSECRET\n'
@@ -608,6 +925,8 @@ def test_secret_pattern_redaction_preserves_terminators_and_is_idempotent():
     assert "abc.def" not in once
     assert "GLUEDTAIL" not in once
     assert "QAJSONSECRET" not in once
+    assert "6629fae4" not in once
+    assert "fe5f80f7" not in once
 
 
 @pytest.mark.parametrize("log_format", ["text", "json"])

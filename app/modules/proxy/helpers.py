@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping
-from typing import Iterable, cast
+from typing import Iterable, TypeGuard, cast
 
 from pydantic import ValidationError
 
@@ -411,14 +412,20 @@ def _coerce_str(value: JsonValue) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _is_finite_number(value: object) -> TypeGuard[int | float]:
+    return (isinstance(value, int) and not isinstance(value, bool)) or (
+        isinstance(value, float) and math.isfinite(value)
+    )
+
+
 def _apply_error_metadata(target: OpenAIErrorDetail, error: OpenAIError | None) -> None:
     if not error:
         return
     if error.plan_type is not None:
         target["plan_type"] = error.plan_type
-    if error.resets_at is not None:
+    if _is_finite_number(error.resets_at):
         target["resets_at"] = error.resets_at
-    if error.resets_in_seconds is not None:
+    if _is_finite_number(error.resets_in_seconds):
         target["resets_in_seconds"] = error.resets_in_seconds
 
 

@@ -5,6 +5,7 @@ import copy
 import inspect
 import json
 import logging
+import math
 import pickle
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any, Mapping, cast
+from typing import Any, Literal, Mapping, cast
 from unittest.mock import ANY, AsyncMock, Mock
 
 import aiohttp
@@ -29,6 +30,9 @@ from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
 
 from app.core.auth.refresh import RefreshError
+from app.core.balancer import logic as balancer_logic
+from app.core.balancer.logic import AccountState, handle_rate_limit, upstream_reset_deadline
+from app.core.balancer.types import UpstreamError
 from app.core.clients.proxy import (
     CODEX_RESPONSES_LITE_WEBSOCKET_METADATA_KEY,
     ProxyResponseError,
@@ -42,14 +46,14 @@ from app.core.clients.proxy_websocket import (
     UpstreamWebSocketTransportError,
     WebsocketsUpstreamWebSocket,
 )
-from app.core.clock import REAL_SCHEDULER, RealScheduler, Scheduler
+from app.core.clock import REAL_SCHEDULER, RealClock, RealScheduler, Scheduler
 from app.core.config.dashboard_overrides import dashboard_overrides_bound, with_dashboard_overrides
 from app.core.config.settings import Settings
 from app.core.errors import HTTP_BRIDGE_EVENTLESS_TIMEOUT_CODE, openai_error
 from app.core.openai.models import OpenAIError, OpenAIResponsePayload
 from app.core.openai.requests import ResponsesRequest
 from app.core.utils.request_id import get_request_id, reset_request_scope_id, set_request_scope_id
-from app.db.models import AccountStatus, Base, DashboardSettings, HttpBridgeSessionState
+from app.db.models import Account, AccountStatus, Base, DashboardSettings, HttpBridgeSessionState
 from app.modules.proxy import affinity as proxy_affinity
 from app.modules.proxy import api as proxy_api
 from app.modules.proxy import http_bridge_forwarding as http_bridge_forwarding_module
@@ -17842,6 +17846,195 @@ def test_verified_durable_full_resend_accepts_response_bound_pending_tool_calls(
     )
 
 
+def test_verified_durable_full_resend_rejects_commentary_and_agent_message_when_manifest_nonempty() -> None:
+    stored_input_items: list[proxy_service.JsonValue] = [
+        {"role": "user", "content": "check workspace"},
+    ]
+    omitted_call_input: list[proxy_service.JsonValue] = [
+        *stored_input_items,
+        {
+            "type": "message",
+            "role": "assistant",
+            "phase": "commentary",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Checking workspace now."}],
+        },
+        {
+            "type": "agent_message",
+            "id": "amsg_worker",
+            "author": "/root/worker",
+            "recipient": "/root",
+            "content": [
+                {"type": "input_text", "text": "Worker completed."},
+                {"type": "encrypted_content", "encrypted_content": "opaque-agent-content"},
+            ],
+        },
+    ]
+    omitted_payload = proxy_service.ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": omitted_call_input,
+        }
+    )
+    durable_lookup = proxy_service.DurableBridgeLookup(
+        session_id="sess-commentary-manifest",
+        canonical_kind="session_header",
+        canonical_key="sid-commentary-manifest",
+        api_key_scope="__anonymous__",
+        account_id="acc-proof",
+        owner_instance_id=None,
+        owner_epoch=3,
+        lease_expires_at=None,
+        state=HttpBridgeSessionState.CLOSED,
+        latest_turn_state="http_turn_commentary_manifest",
+        latest_response_id="resp-commentary-manifest",
+        latest_input_item_count=len(stored_input_items),
+        latest_input_full_fingerprint=proxy_service._fingerprint_input_items(stored_input_items),
+        model="gpt-5.4",
+        latest_pending_tool_calls={"call-1": "custom_tool_call"},
+    )
+    assert http_bridge_streaming_module._verify_durable_full_resend(omitted_payload, durable_lookup) is None
+    projection = http_bridge_streaming_module.project_responses_input_for_account_neutral_fresh_replay(
+        omitted_call_input,
+        stored_count=len(stored_input_items),
+        preserve_developer_message_ids=True,
+    )
+    assert projection is not None
+    assert (
+        http_bridge_streaming_module._durable_full_resend_suffix_has_safe_context(
+            projection,
+            pending_tool_calls=durable_lookup.latest_pending_tool_calls,
+        )
+        is False
+    )
+
+    settled_tool_input: list[proxy_service.JsonValue] = [
+        *stored_input_items,
+        {"type": "custom_tool_call", "call_id": "call-1", "name": "shell", "input": "pwd"},
+        {"type": "custom_tool_call_output", "call_id": "call-1", "output": "/workspace"},
+        omitted_call_input[-1],
+    ]
+    settled_payload = proxy_service.ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": settled_tool_input,
+        }
+    )
+    assert http_bridge_streaming_module._verify_durable_full_resend(settled_payload, durable_lookup) is not None
+
+
+@pytest.mark.asyncio
+async def test_stream_via_http_bridge_model_change_keeps_agent_message_proof_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    stored_input_items: list[proxy_service.JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "Run the check."}]},
+    ]
+    full_input: list[proxy_service.JsonValue] = [
+        *stored_input_items,
+        {
+            "type": "message",
+            "role": "assistant",
+            "phase": "final_answer",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Done."}],
+        },
+        {
+            "type": "agent_message",
+            "id": "amsg_worker",
+            "author": "/root/worker",
+            "recipient": "/root",
+            "content": [
+                {"type": "input_text", "text": "Worker completed."},
+                {"type": "encrypted_content", "encrypted_content": "opaque-agent-content"},
+            ],
+        },
+    ]
+    payload = proxy_service.ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": full_input,
+            "prompt_cache_key": "agent-soft-model-change",
+        }
+    )
+    durable_lookup = proxy_service.DurableBridgeLookup(
+        session_id="sess-model-change",
+        canonical_kind="prompt_cache",
+        canonical_key="agent-soft-model-change",
+        api_key_scope="__anonymous__",
+        account_id="acc-proof-owner",
+        owner_instance_id="instance-a",
+        owner_epoch=1,
+        lease_expires_at=datetime.now(timezone.utc),
+        state=HttpBridgeSessionState.CLOSED,
+        latest_turn_state="http_turn_prev_model",
+        latest_response_id="resp_prev_model",
+        latest_input_item_count=len(stored_input_items),
+        latest_input_full_fingerprint=proxy_service._fingerprint_input_items(stored_input_items),
+        model="gpt-5.1",
+        latest_pending_tool_calls=None,
+    )
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: cast(
+            Any,
+            SimpleNamespace(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(
+                        sticky_threads_enabled=False,
+                        openai_cache_affinity_max_age_seconds=1800,
+                        http_responses_session_bridge_prompt_cache_idle_ttl_seconds=3600,
+                        http_responses_session_bridge_gateway_safe_mode=False,
+                    )
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(
+        service._durable_bridge,
+        "lookup_request_targets",
+        AsyncMock(return_value=durable_lookup),
+    )
+    captured_session_kwargs: list[dict[str, object]] = []
+
+    async def fake_get_or_create(*_args: object, **kwargs: object):
+        captured_session_kwargs.append(dict(kwargs))
+        raise proxy_service.ProxyResponseError(
+            503,
+            proxy_service.openai_error("continuity_owner_unavailable", "Owner unavailable"),
+        )
+
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", fake_get_or_create)
+    with pytest.raises(proxy_service.ProxyResponseError) as exc_info:
+        async for _ in service._stream_via_http_bridge(
+            payload,
+            {},
+            codex_session_affinity=False,
+            propagate_http_errors=True,
+            openai_cache_affinity=True,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            idle_ttl_seconds=120.0,
+            codex_idle_ttl_seconds=120.0,
+            max_sessions=10,
+            queue_limit=10,
+        ):
+            pass
+    assert exc_info.value.status_code == 503
+    assert len(captured_session_kwargs) == 1
+    assert captured_session_kwargs[0]["preferred_account_id"] == "acc-proof-owner"
+    assert captured_session_kwargs[0]["preferred_account_has_continuity_provenance"] is False
+    assert captured_session_kwargs[0]["fallback_on_preferred_account_unavailable"] is False
+    assert captured_session_kwargs[0]["durable_lookup"] is None
+
+
 @pytest.mark.parametrize("heartbeat_before_tool_pair", [True, False])
 def test_verified_durable_full_resend_rejects_host_automation_heartbeat_with_pending_tool_calls(
     heartbeat_before_tool_pair: bool,
@@ -33388,6 +33581,9 @@ async def test_stream_via_http_bridge_projects_plaintext_durable_full_resend_whe
     )
     monkeypatch.setattr(http_bridge_streaming_module, "_ACCOUNT_SELECTION_RECOVERY_HEARTBEAT_SECONDS", 0.001)
     monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=durable_lookup))
+    monkeypatch.setattr(
+        service._durable_bridge, "retire_continuity_owner_if_unavailable", AsyncMock(return_value=False)
+    )
     monkeypatch.setattr(service, "_http_bridge_has_live_local_session", AsyncMock(return_value=False))
     monkeypatch.setattr(service, "_http_bridge_can_forward_to_active_owner", AsyncMock(return_value=False))
     monkeypatch.setattr(service, "_resolve_file_account_for_responses", AsyncMock(return_value=None))
@@ -51394,7 +51590,9 @@ async def test_http_bridge_precreated_usage_limit_defers_keyed_health_until_sett
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Keyed pre-created retry must queue the health write, not apply it while
-    the API-key reservation is still unsettled (settlement-ordering invariant)."""
+    the API-key reservation is still unsettled (settlement-ordering invariant).
+    The queued penalty must keep the upstream reset deadline so the deferred
+    write persists the real hold instead of the 30-second fallback."""
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     request_state = proxy_service._WebSocketRequestState(
         request_id="req-keyed-precreated-limit",
@@ -51409,6 +51607,7 @@ async def test_http_bridge_precreated_usage_limit_defers_keyed_health_until_sett
         transport="http",
         skip_request_log=True,
     )
+    resets_at = int(time.time()) + 14_555
     session = _make_bridge_session(
         key_value="bridge-keyed-precreated-limit",
         pending_requests=deque([request_state]),
@@ -51430,7 +51629,7 @@ async def test_http_bridge_precreated_usage_limit_defers_keyed_health_until_sett
                     "type": "usage_limit_reached",
                     "message": "The usage limit has been reached",
                     "plan_type": "team",
-                    "resets_at": 1_778_790_595,
+                    "resets_at": resets_at,
                     "resets_in_seconds": 14_555,
                 },
             },
@@ -51446,10 +51645,220 @@ async def test_http_bridge_precreated_usage_limit_defers_keyed_health_until_sett
     assert penalty.code == "usage_limit_reached"
     assert penalty.error == {
         "message": "The usage limit has been reached",
-        "resets_at": 1_778_790_595,
+        "resets_at": resets_at,
         "resets_in_seconds": 14_555,
     }
     assert getattr(request_state, "account_health_error_handled", False) is True
+    settled_error = penalty.error_at_settlement(time.time())
+    assert settled_error == {
+        "message": "The usage limit has been reached",
+        "resets_at": resets_at,
+    }
+
+
+def test_deferred_keyed_health_error_at_settlement_freezes_relative_reset_deadline() -> None:
+    """A relative-only upstream hint (or rate-limit message duration) is
+    anchored at the observation time and frozen at settlement so settlement
+    delay can neither extend the hold nor resurrect it after it elapsed.
+    """
+    observed_at = 1_778_000_000.0
+    account = cast(Any, SimpleNamespace(id="acc-deferred-freeze"))
+
+    relative_penalty = proxy_support_module._DeferredKeyedStreamHealthPenalty(
+        account=account,
+        error={"message": "The usage limit has been reached", "resets_in_seconds": 3600},
+        code="usage_limit_reached",
+        observed_at=observed_at,
+    )
+    assert relative_penalty.error_at_settlement(observed_at + 60) == {
+        "message": "The usage limit has been reached",
+        "resets_at": observed_at + 3600,
+    }
+
+    both_penalty = proxy_support_module._DeferredKeyedStreamHealthPenalty(
+        account=account,
+        error={"message": "m", "resets_at": observed_at + 900, "resets_in_seconds": 3600},
+        code="usage_limit_reached",
+        observed_at=observed_at,
+    )
+    assert both_penalty.error_at_settlement(observed_at + 60) == {"message": "m", "resets_at": observed_at + 900}
+
+    expired_abs_penalty = proxy_support_module._DeferredKeyedStreamHealthPenalty(
+        account=account,
+        error={"message": "m", "resets_at": observed_at - 5, "resets_in_seconds": 60},
+        code="usage_limit_reached",
+        observed_at=observed_at,
+    )
+    assert expired_abs_penalty.error_at_settlement(observed_at + 10) == {"message": "m", "resets_at": observed_at + 60}
+    assert expired_abs_penalty.error_at_settlement(observed_at + 60) is None
+
+    message_only_penalty = proxy_support_module._DeferredKeyedStreamHealthPenalty(
+        account=account,
+        error={"message": "Rate limited. Try again in 300s"},
+        code="rate_limit_exceeded",
+        observed_at=observed_at,
+    )
+    assert message_only_penalty.error_at_settlement(observed_at + 60) == {
+        "message": "Rate limited. Try again in 300s",
+        "resets_at": observed_at + 300,
+        "ignore_message_retry_after": True,
+    }
+    assert message_only_penalty.error_at_settlement(observed_at + 300) == {
+        "message": "Rate limited. Try again in 300s",
+        "ignore_message_retry_after": True,
+    }
+
+    # A relative hint at the horizon observed at a fractional instant must
+    # survive settlement and handler validation as a valid 366-day hold.
+    horizon = balancer_logic.RATE_LIMIT_RESET_MAX_HORIZON_SECONDS
+    fractional = 2_000_000_000.25
+    horizon_penalty = proxy_support_module._DeferredKeyedStreamHealthPenalty(
+        account=account,
+        error={"message": "m", "resets_in_seconds": horizon},
+        code="usage_limit_reached",
+        observed_at=fractional,
+    )
+    settled_horizon = horizon_penalty.error_at_settlement(fractional + 0.01)
+    assert settled_horizon == {"message": "m", "resets_at": fractional + horizon}
+    assert upstream_reset_deadline(settled_horizon, now=fractional + 0.01) == fractional + horizon
+
+    # A raw absolute just past the horizon is invalid metadata and must not
+    # preempt a valid relative hint.
+    preempted_penalty = proxy_support_module._DeferredKeyedStreamHealthPenalty(
+        account=account,
+        error={
+            "message": "m",
+            "resets_at": fractional + horizon + 0.5,
+            "resets_in_seconds": 60,
+        },
+        code="usage_limit_reached",
+        observed_at=fractional,
+    )
+    settled_preempted = preempted_penalty.error_at_settlement(fractional + 30)
+    assert settled_preempted == {"message": "m", "resets_at": fractional + 60}
+    assert upstream_reset_deadline(settled_preempted, now=fractional + 30) == fractional + 60
+    assert preempted_penalty.error_at_settlement(fractional + 120) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settlement_delay", [600, 4000])
+@pytest.mark.parametrize("prior_errors", [0, 15])
+@pytest.mark.parametrize("has_reset_metadata", [True, False], ids=["metadata", "message-only"])
+async def test_http_bridge_precreated_usage_limit_freezes_relative_reset_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    settlement_delay: int,
+    prior_errors: int,
+    has_reset_metadata: bool,
+) -> None:
+    """A relative upstream hint reaches the deferred penalty as the
+    absolute deadline observed at rejection time, so the settlement delay
+    cannot push the persisted deadline past the original observation.
+    """
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-keyed-precreated-relative",
+        model="gpt-5.5",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=cast(Any, object()),
+        started_at=1.0,
+        awaiting_response_created=True,
+        event_queue=asyncio.Queue(),
+        request_text='{"type":"response.create","model":"gpt-5.5","input":"hello"}',
+        transport="http",
+        skip_request_log=True,
+    )
+    session = _make_bridge_session(
+        key_value="bridge-keyed-precreated-relative",
+        pending_requests=deque([request_state]),
+        queued_request_count=1,
+    )
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+    monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", AsyncMock(return_value=True))
+    monkeypatch.setattr(service, "_finalize_websocket_request_state", AsyncMock())
+
+    observed_at = 1_778_790_000.25
+    now = observed_at
+
+    class DelayedPendingLock(asyncio.Lock):
+        async def acquire(self) -> Literal[True]:
+            nonlocal now
+            acquired = await super().acquire()
+            now = observed_at + 600
+            return acquired
+
+    class ReceiptClock(RealClock):
+        def time(self) -> float:
+            return now
+
+        def now(self) -> datetime:
+            return datetime.fromtimestamp(now, tz=timezone.utc)
+
+    monkeypatch.setattr(session, "pending_lock", DelayedPendingLock())
+    clock = ReceiptClock()
+
+    upstream_error: dict[str, str | int] = {
+        "type": "usage_limit_reached",
+        "message": "The usage limit has been reached. Try again in 3600s",
+        "plan_type": "team",
+    }
+    if has_reset_metadata:
+        upstream_error["message"] = "The usage limit has been reached. Try again in 7200s"
+        upstream_error["resets_in_seconds"] = 3600
+
+    await service._process_http_bridge_upstream_text(
+        session,
+        json.dumps({"type": "error", "status": 429, "error": upstream_error}, separators=(",", ":")),
+        clock=clock,
+    )
+
+    assert now == observed_at + 600
+    assert len(request_state.deferred_keyed_stream_health) == 1
+    penalty = request_state.deferred_keyed_stream_health[0]
+    assert penalty.observed_at == observed_at
+    settled_preview = penalty.error_at_settlement(observed_at + 120)
+    assert settled_preview is not None
+    frozen_deadline = settled_preview.get("resets_at")
+    assert isinstance(frozen_deadline, (int, float))
+    assert frozen_deadline == observed_at + 3600
+    assert "resets_in_seconds" not in settled_preview
+    assert settled_preview.get("ignore_message_retry_after") is True
+    assert upstream_reset_deadline(settled_preview, now=observed_at + 120) == frozen_deadline
+
+    settled_at = observed_at + settlement_delay
+    now = settled_at
+    cast(Any, service)._clock = clock
+    monkeypatch.setattr(balancer_logic, "time", SimpleNamespace(time=lambda: settled_at))
+    state = AccountState(account_id=session.account.id, status=AccountStatus.ACTIVE, error_count=prior_errors)
+
+    async def apply_penalty(_account: Account, error: UpstreamError, _code: str) -> None:
+        handle_rate_limit(state, error)
+
+    monkeypatch.setattr(service, "_handle_stream_error", apply_penalty)
+    await service._drain_deferred_keyed_stream_health(request_state)
+
+    if settled_at < frozen_deadline:
+        assert state.status == AccountStatus.RATE_LIMITED
+        assert state.cooldown_until is not None
+        assert state.reset_at == math.ceil(frozen_deadline)
+        if prior_errors:
+            assert state.cooldown_until == frozen_deadline
+        else:
+            assert settled_at <= state.cooldown_until < settled_at + 1
+        assert balancer_logic.select_account([state], now=math.ceil(frozen_deadline)).account is state
+    elif has_reset_metadata:
+        assert state.status == AccountStatus.ACTIVE
+        assert state.cooldown_until is None
+        assert state.reset_at is None
+    else:
+        assert state.status == AccountStatus.RATE_LIMITED
+        assert state.cooldown_until is not None
+        if prior_errors:
+            assert state.cooldown_until > settled_at + 3600
+            assert state.reset_at == math.ceil(state.cooldown_until)
+        else:
+            assert settled_at <= state.cooldown_until < settled_at + 1
+            assert state.reset_at == math.ceil(settled_at + balancer_logic.RATE_LIMITED_MIN_COOLDOWN_SECONDS)
 
 
 @pytest.mark.asyncio

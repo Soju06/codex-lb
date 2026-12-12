@@ -1109,6 +1109,19 @@ async def lifespan(app: FastAPI):
         if get_cache_invalidation_poller() is cache_poller:
             # A stopped poller must not keep receiving propagation requests.
             set_cache_invalidation_poller(None)
+        if hasattr(routing_availability_cache, "drain_cleanup_tasks"):
+            remaining_drain_seconds = shutdown_state.remaining_drain_timeout_seconds() or 0.0
+            try:
+                routing_cleanup_drained = bool(
+                    await routing_availability_cache.drain_cleanup_tasks(remaining_drain_seconds)
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to drain routing availability cache cleanup tasks during shutdown",
+                    exc_info=True,
+                )
+                routing_cleanup_drained = False
+            database_tasks_drained = database_tasks_drained and routing_cleanup_drained
         await api_key_limit_reset_scheduler.stop()
         # Final last_used_at flush (bounded retries). Settlement tasks were
         # drained above; if that drain timed out, a surviving task's later

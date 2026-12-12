@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import json
 import logging
@@ -1094,7 +1095,23 @@ async def _observe_http_bridge_retained_inflight_marker(
             scheduler=scheduler_for(service),
         )
     if _http_bridge_inflight_owner_running(future) and not retained_owner_finished:
-        async with service._http_bridge_lock:
+        if request_deadline is None:
+            await service._http_bridge_lock.acquire()
+        else:
+            remaining = max(0.0, request_deadline - clock_for(service).monotonic())
+            if remaining > 0.0:
+                try:
+                    await scheduler_for(service).wait_for(
+                        service._http_bridge_lock.acquire(),
+                        timeout=remaining,
+                    )
+                except TimeoutError:
+                    raise error from None
+            elif getattr(service._http_bridge_lock, "locked", lambda: False)():
+                raise error
+            else:
+                await service._http_bridge_lock.acquire()
+        try:
             marker_still_registered = any(
                 candidate is future for candidate in service._http_bridge_inflight_sessions.values()
             )
@@ -1102,6 +1119,8 @@ async def _observe_http_bridge_retained_inflight_marker(
                 max_sessions is None or _http_bridge_capacity_generation_count(service) >= max_sessions
             ):
                 raise error
+        finally:
+            service._http_bridge_lock.release()
         # An unrelated waiter may also use a different released slot.
         return
     await service._evict_http_bridge_inflight_waiter(future, error)
@@ -1875,6 +1894,30 @@ def _http_bridge_session_has_visible_requests(session: "_HTTPBridgeSession") -> 
     return session.queued_request_count > 0 or any(
         _http_bridge_request_counts_against_queue(request_state) for request_state in session.pending_requests
     )
+
+
+_HTTP_BRIDGE_CLAIM_OWNER_CHECK_VAR: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.ContextVar(
+    "http_bridge_claim_owner_check", default=None
+)
+
+
+async def _claim_durable_http_bridge_session_for_marker(
+    service: Any,
+    key: "_HTTPBridgeSessionKey",
+    inflight_future: Any,
+    created_session: "_HTTPBridgeSession",
+    **claim_kwargs: Any,
+) -> None:
+    owner_check = (
+        None
+        if inflight_future is None
+        else (lambda: service._http_bridge_inflight_sessions.get(key) is inflight_future)
+    )
+    token = _HTTP_BRIDGE_CLAIM_OWNER_CHECK_VAR.set(owner_check)
+    try:
+        await service._claim_durable_http_bridge_session(created_session, **claim_kwargs)
+    finally:
+        _HTTP_BRIDGE_CLAIM_OWNER_CHECK_VAR.reset(token)
 
 
 async def _raise_if_http_bridge_creation_superseded(

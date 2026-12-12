@@ -19611,7 +19611,11 @@ async def test_smart_single_turn_stays_http_before_history_promotes(async_client
 async def test_v1_responses_http_bridge_admission_timeout_returns_429_to_creator_and_waiter(
     async_client, app_instance, monkeypatch
 ):
-    _install_bridge_settings(monkeypatch, enabled=True)
+    _install_bridge_settings_with_limits(
+        monkeypatch,
+        enabled=True,
+        admission_wait_timeout_seconds=0.25,
+    )
     await _import_account(async_client, "acc_http_bridge_creator_cancel", "http-bridge-creator-cancel@example.com")
     service = get_proxy_service_for_app(app_instance)
     service._http_bridge_sessions.clear()
@@ -19641,7 +19645,8 @@ async def test_v1_responses_http_bridge_admission_timeout_returns_429_to_creator
     )
     creator = await asyncio.wait_for(creator_task, timeout=_TEST_SYNC_TIMEOUT_SECONDS)
 
-    assert waiter.status_code in (429, 503)
+    assert waiter.status_code == 503
+    assert waiter.json()["error"]["code"] == "no_accounts"
     assert creator.status_code == 429
     assert creator.json()["error"]["code"] == "capacity_exhausted_active_sessions"
 

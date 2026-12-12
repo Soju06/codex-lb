@@ -168,6 +168,8 @@ sessions for teardown, every detached session MUST still have a cleanup owner.
 
 - **WHEN** a capacity or same-key admission waiter times out and its exact
   aborted owner remains running beyond the additional bounded wait
+- **AND** that exact marker remains registered throughout the additional bounded
+  wait
 - **THEN** the waiter returns the existing structured local-overload HTTP 429
 - **AND** the owner-held marker remains registered and capacity-owned until that
   owner finalizes

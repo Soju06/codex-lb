@@ -70,6 +70,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_BACKGROUND_CLOSE_TIMEOUT_SECONDS,
     _active_http_bridge_instance_ring,
     _alias_fallback_key,
+    _claim_durable_http_bridge_session_for_marker,
     _durable_bridge_lookup_active_owner,
     _durable_bridge_lookup_allows_local_reuse,
     _forwarded_http_bridge_session_key,
@@ -1326,18 +1327,25 @@ class _HTTPBridgeMixin(
                         "http_bridge_capacity",
                         code="capacity_exhausted_active_sessions",
                     )
-                    stale_key = await self._evict_http_bridge_inflight_waiter(capacity_wait_future, timeout_error)
-                    _log_http_bridge_startup_wait_timeout(
-                        stage="capacity",
-                        timeout_seconds=wait_timeout_seconds,
-                        key=stale_key or key,
-                        request_model=request_model,
-                        pending_count=_http_bridge_session_generation_count(self),
-                        inflight_count=len(self._http_bridge_inflight_sessions),
+                    stale_key = await self._evict_http_bridge_inflight_waiter(
+                        capacity_wait_future, timeout_error, max_sessions=max_sessions
                     )
-                    if await _wait_for_http_bridge_aborted_owner_within_budget(
-                        self, capacity_wait_future, wait_timeout_seconds, request_deadline
-                    ):
+                    if stale_key is not None:
+                        _log_http_bridge_startup_wait_timeout(
+                            stage="capacity",
+                            timeout_seconds=wait_timeout_seconds,
+                            key=stale_key,
+                            request_model=request_model,
+                            pending_count=_http_bridge_session_generation_count(self),
+                            inflight_count=len(self._http_bridge_inflight_sessions),
+                        )
+                        if await _wait_for_http_bridge_aborted_owner_within_budget(
+                            self, capacity_wait_future, wait_timeout_seconds, request_deadline
+                        ):
+                            continue
+                    async with self._http_bridge_lock:
+                        slot_opened = _http_bridge_capacity_after_planned_closes(self, ()) < max_sessions
+                    if slot_opened:
                         continue
                     raise timeout_error from exc
                 except ProxyResponseError as exc:
@@ -1529,7 +1537,9 @@ class _HTTPBridgeMixin(
                     # local successor claims (no pre-claim lookup, or a
                     # forced replace of a live local session).
                     claim_kwargs["record_restart_takeover"] = True
-                await self._claim_durable_http_bridge_session(created_session, **claim_kwargs)
+                await _claim_durable_http_bridge_session_for_marker(
+                    self, key, inflight_future, created_session, **claim_kwargs
+                )
                 async with self._http_bridge_lock:
                     current_future = self._http_bridge_inflight_sessions.get(key)
                     if current_future is inflight_future and _http_bridge_inflight_creation_can_register(

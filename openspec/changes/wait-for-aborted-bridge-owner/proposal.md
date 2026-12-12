@@ -13,9 +13,11 @@ finalized, so two creators can race for the same bridge identity.
   owner for the current non-handoff marker.
 - Keep the aborted marker capacity-owned until that owner finalizes.
 - Wait no longer than one additional configured admission-wait interval for the
-  owner to terminate; retry admission only after it does.
-- Preserve the existing structured local-overload HTTP 429 when the owner does
-  not terminate within that bounded wait.
+  exact marker to be released or its owner to terminate; retry admission only
+  after that release or termination.
+- Preserve the existing structured local-overload HTTP 429 when the exact
+  marker stays registered and its owner does not terminate within that bounded
+  wait.
 - Treat a settled marker that stays registered during the owner's close as a
   capacity placeholder: waiters observe its owner instead of adopting its
   failure or cancellation, and the stale sweeper reclaims it once wedged.

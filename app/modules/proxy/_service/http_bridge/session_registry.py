@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import timedelta
 from typing import Any
 
@@ -21,18 +21,21 @@ from app.core.utils.time import utcnow
 from app.db.models import StickySessionKind
 from app.modules.proxy._service.http_bridge import helpers as _http_bridge_helpers
 from app.modules.proxy._service.http_bridge.helpers import (
+    _HTTP_BRIDGE_CLAIM_OWNER_CHECK_VAR,
     _abort_http_bridge_inflight_creation_by_future_locked,
     _abort_http_bridge_inflight_creation_locked,
     _await_task_deferring_cancellation,
     _fail_http_bridge_inflight_marker_for_waiters,
     _forget_http_bridge_denied_anchor_fence_owner,
     _http_bridge_allow_durable_takeover,
+    _http_bridge_capacity_after_planned_closes,
     _http_bridge_durable_lease_ttl_seconds,
     _http_bridge_live_previous_response_alias_owner,
     _http_bridge_live_turn_state_alias_owner,
     _http_bridge_owner_lookup_unavailable_error_envelope,
     _http_bridge_previous_response_alias_key,
     _http_bridge_request_budget_seconds,
+    _http_bridge_startup_wait_timeout_error,
     _http_bridge_turn_state_alias_key,
     _is_missing_durable_bridge_table_error,
     _log_http_bridge_event,
@@ -47,6 +50,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
 )
 from app.modules.proxy._service.http_bridge.protocol import _HTTPBridgeServiceProtocol
 from app.modules.proxy._service.http_bridge.service_stubs import (
+    _call_with_supported_optional_kwargs,
     _headers_with_turn_state,
     _service_get_settings,
 )
@@ -62,6 +66,7 @@ from app.modules.proxy.durable_bridge_coordinator import DurableBridgeLookup
 from app.modules.proxy.durable_bridge_repository import (
     DurableBridgeAliasRegistration,
     DurableBridgeAliasRegistrationReceipt,
+    DurableBridgeClaimSupersededError,
 )
 from app.modules.proxy.durable_bridge_runtime import http_bridge_owner_process_epoch
 
@@ -125,8 +130,12 @@ class _HTTPBridgeSessionRegistryMixin:
         self: Any,
         inflight_future: asyncio.Future["_HTTPBridgeSession"],
         exc: BaseException,
+        *,
+        max_sessions: int | None = None,
     ) -> "_HTTPBridgeSessionKey | None":
         async with self._http_bridge_lock:
+            if max_sessions is not None and _http_bridge_capacity_after_planned_closes(self, ()) < max_sessions:
+                return None
             stale_key = None
             for candidate_key, candidate_future in self._http_bridge_inflight_sessions.items():
                 if candidate_future is inflight_future:
@@ -733,7 +742,10 @@ class _HTTPBridgeSessionRegistryMixin:
         claim_account_id: str | None = None,
         clear_latest_turn_state: bool = False,
         record_restart_takeover: bool = False,
+        claim_owner_still_active: Callable[[], bool] | None = None,
     ) -> None:
+        effective_owner_check = claim_owner_still_active or _HTTP_BRIDGE_CLAIM_OWNER_CHECK_VAR.get()
+
         # The database commit can finish before claim_live_session returns.
         # Keep the claim owned until its release fence is on the session.
         async def claim() -> Exception | None:
@@ -746,6 +758,7 @@ class _HTTPBridgeSessionRegistryMixin:
                     claim_account_id=claim_account_id,
                     clear_latest_turn_state=clear_latest_turn_state,
                     record_restart_takeover=record_restart_takeover,
+                    claim_owner_still_active=effective_owner_check,
                 )
             except Exception as exc:
                 return exc
@@ -766,13 +779,24 @@ class _HTTPBridgeSessionRegistryMixin:
         claim_account_id: str | None = None,
         clear_latest_turn_state: bool = False,
         record_restart_takeover: bool = False,
+        claim_owner_still_active: Callable[[], bool] | None = None,
     ) -> None:
         current_instance = _service_get_settings().http_responses_session_bridge_instance_id
         current_process_epoch = http_bridge_owner_process_epoch()
         try:
             lookup: DurableBridgeLookup | None = None
             for claim_attempt in range(2):
-                lookup = await self._durable_bridge.claim_live_session(
+                if claim_owner_still_active is not None and not claim_owner_still_active():
+                    raise _http_bridge_startup_wait_timeout_error(
+                        "http_bridge_session_registration",
+                        code="capacity_exhausted_active_sessions",
+                    )
+                optional_kwargs = (
+                    {"should_commit": claim_owner_still_active} if claim_owner_still_active is not None else {}
+                )
+                lookup = await _call_with_supported_optional_kwargs(
+                    self._durable_bridge.claim_live_session,
+                    optional_kwargs=optional_kwargs,
                     session_key_kind=session.key.affinity_kind,
                     session_key_value=session.key.affinity_key,
                     api_key_id=session.key.api_key_id,
@@ -862,11 +886,21 @@ class _HTTPBridgeSessionRegistryMixin:
                 bridge_durable_recover_total.labels(path="restart_takeover").inc()
                 _record_bridge_reattach(path="restart_takeover", outcome="success")
             if session.key.affinity_kind == "session_header":
+                if claim_owner_still_active is not None and not claim_owner_still_active():
+                    raise _http_bridge_startup_wait_timeout_error(
+                        "http_bridge_session_registration",
+                        code="capacity_exhausted_active_sessions",
+                    )
                 await self._durable_bridge.register_session_header(
                     session_id=lookup.session_id,
                     api_key_id=session.key.api_key_id,
                     session_header=session.key.affinity_key,
                 )
+        except DurableBridgeClaimSupersededError as exc:
+            raise _http_bridge_startup_wait_timeout_error(
+                "http_bridge_session_registration",
+                code="capacity_exhausted_active_sessions",
+            ) from exc
         except Exception as exc:
             if _is_missing_durable_bridge_table_error(exc):
                 if is_http_bridge_account_neutral_replay(

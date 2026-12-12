@@ -128,7 +128,11 @@ class _CompactServiceProtocol(Protocol):
     def _raise_for_unsupported_input_image_references(self, payload: ResponsesCompactRequest) -> None: ...
 
     async def _resolve_file_account_for_responses(
-        self, payload: ResponsesCompactRequest, headers: Mapping[str, str]
+        self,
+        payload: ResponsesCompactRequest,
+        headers: Mapping[str, str],
+        *,
+        trim_compact_input: bool = True,
     ) -> str | None: ...
 
     async def _resolve_forwarded_file_account_for_responses(

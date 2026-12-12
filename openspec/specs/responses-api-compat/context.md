@@ -168,6 +168,20 @@ This distinction matters for quota and cost accounting: codex-lb prices the
 request from the effective billable `serviceTier`, not from the requested tier
 when upstream reports a different actual tier.
 
+## Live HTTP bridge event delivery
+
+Each bridge request can retain live events up to twice the existing upstream
+frame limit, within the shared 256 MiB process budget. The shared reader
+publishes synchronously and continues processing sibling requests. Overflow
+revokes the affected request's queue. The consumer can drain its retained
+prefix, an explicit failure, and EOS. Durable settlement and transcript replay
+retain their existing ownership and limits.
+
+Buffered reads remove their item synchronously. Empty reads use a future in
+the consumer task so a cancelled wake cannot lose an item. Explicit detachment
+releases unread payloads after the completion claimant finishes. Bridge
+WebSockets use ordinary native transport selection.
+
 ## Include Allowlist (Reference)
 
 - `code_interpreter_call.outputs`
@@ -414,3 +428,11 @@ Finalization may issue several upstream polls within one downstream call. A refu
 ## Ready transcript backlog
 
 The background spooler continues bounded passes while eligible events remain, giving each operation one batch per pass. For example, 320 events queued before the first pass at batch size 32 require ten writes, without nine extra flush-interval waits. This changes backlog scheduling; paced-event coalescing and terminal persistence retain their existing behavior. See the [backlog regression coverage](../../changes/archive/2026-09-10-drain-ready-http-bridge-spool/verification.md#regression-proof).
+
+## Owner-bound native HTTP tool history
+
+The native tool resend requirement in [spec.md](spec.md) extends context verification on the same durable owner. For example, a completed assistant commentary followed by `function_call` and its matching `function_call_output` can accompany native timestamp metadata. When the persisted prefix fingerprint and complete response-bound call manifest match, a replacement HTTP bridge forwards the original history without reusing a dead response ID.
+
+The temporary validation view strips replayed namespace labels and native metadata only for tool-lifecycle checks. It is never sent upstream; reasoning, compaction, leading historical controls, metadata, instructions and cache identity remain in the original body. The normal wire serializer still applies. An unknown manifest, missing parallel result, malformed item or changed prefix does not qualify.
+
+This proof does not make the body account-neutral. An unavailable owner fails closed rather than falling back to another account, including when quarantine suppresses anchor injection. Explicit stale-anchor recovery retains the operation fence, no-visible-output check and single-replay limit. Agent-message suffixes and prefix-settled cross-account replay are separate concerns.

@@ -6127,6 +6127,111 @@ client-disconnect and drain behavior MUST remain unchanged.
 - **THEN** existing client-disconnect and upstream-drain behavior is preserved
 - **AND** no completed event is delivered to another request
 
+### Requirement: Live queue writes do not spawn per-event tasks
+
+The shared HTTP bridge reader MUST publish live events synchronously without
+waiting for downstream capacity or creating per-event tasks. An accepted
+payload reservation MUST be owned by its queue until consumption or discard.
+A rejected payload MUST NOT retain any byte reservation.
+
+#### Scenario: Shared reader publishes without blocking
+
+- **GIVEN** a live event fits the request and process budgets
+- **WHEN** the upstream reader publishes the event
+- **THEN** the event becomes available without spawning a task
+- **AND** dequeue releases its payload reservation exactly once
+
+### Requirement: Live queue reads do not spawn per-event tasks
+
+Buffered and waiting HTTP-bridge live event reads MUST use the consumer task
+without creating child tasks for item, terminal, revocation, or timeout signals.
+Cancellation before consumption MUST leave an arriving event in the queue.
+If a read deadline races an already-buffered event, the reader MUST return
+that event before reporting the timeout.
+
+#### Scenario: Waiting consumer receives an event
+
+- **GIVEN** a live queue is empty and its consumer awaits the next event
+- **WHEN** a producer publishes a live event or ordered terminal sequence
+- **THEN** the consumer wakes without per-event child tasks
+- **AND** cancellation before consumption leaves the payload and byte credit owned by the queue
+
+### Requirement: HTTP bridge live event delivery is bounded and deadline-aware
+
+The shared upstream reader MUST publish live HTTP bridge Responses events
+without waiting for consumer capacity. The live queue MUST enforce a
+per-request byte cap under the existing process-wide budget, including
+deferred reasoning prelude events retained prior to flush (transferring their
+reserved bytes on flush and releasing them on discard). If a payload
+would exceed the cap, only its request MUST be revoked. The downstream
+consumer MUST receive the retained events that fit in order, one
+`upstream_unavailable` failure (or fail-closed process-budget error), and EOS. A
+healthy same-session sibling MUST continue processing.
+
+Downstream overflow cleanup MUST release the request's downstream queue credits
+and deliver the local failure without waiting for upstream settlement, while
+retaining upstream pending/reservation ownership until upstream terminal
+settlement or a bounded upstream-failure path. Optional advisory events MUST
+drop on capacity/budget pressure without revoking the stream or losing the
+original upstream result.
+
+If the request's enqueue deadline expires before an event payload is accepted,
+the live queue MUST retain that delivery failure independently of producer
+revocation. The downstream consumer MUST receive the retained prefix followed
+by `response.failed` with `request_timeout` and EOS, never a later successful
+completion after dropped output. If the failure payload cannot fit the process
+byte budget, the existing fail-closed budget result MAY replace it. Terminal
+persistence and settlement MUST still complete for the upstream result.
+Expiry while adding only EOS after an accepted terminal payload MUST preserve
+that payload and append EOS without inventing a payload loss.
+
+If liveness or another terminal path revokes a queue while its live stream
+generator is still attaching or consuming, the proxy MUST retain that queue
+until the selected terminal failure and end-of-stream marker are delivered.
+Only explicit downstream detachment or another proven absence of a downstream
+owner MAY discard the queue and release unread-byte reservations.
+#### Scenario: Owner recovery closes an attached child stream
+
+- **GIVEN** owner-forward recovery is yielding an attached local child stream while completion owns its queue
+- **WHEN** the downstream caller closes the owner-recovery stream
+- **THEN** the wrapper MUST await the child stream's closure before its outer detachment
+- **AND** child cleanup MUST revoke downstream delivery without relying on asynchronous-generator garbage collection
+
+#### Scenario: Terminal flush rejects deferred output at the live byte cap
+
+- **GIVEN** an attached consumer is paused and a terminal frame flushes more deferred reasoning events than its finite queue can retain
+- **WHEN** a deferred payload exceeds the request byte cap
+- **THEN** the producer and its owned tasks finish without another downstream read
+- **AND** the consumer receives the retained prefix followed by a delivery failure and EOS, not successful completion
+- **AND** terminal persistence, settlement, and queue byte release still complete
+
+#### Scenario: Full live queue does not block a healthy same-session sibling
+
+- **GIVEN** requests A and B share an upstream session with future deadlines
+- **WHEN** A's next live event exceeds its retained-byte cap
+- **THEN** the reader continues processing B without waiting for A to read
+- **AND** B completes successfully
+- **AND** A receives its preserved prefix, explicit failure, and EOS
+- **AND** consuming or discarding A's queue releases all of its reservations
+
+#### Scenario: Delayed generator receives a liveness terminal
+
+- **GIVEN** liveness settlement revokes a request queue before its live stream
+  generator enters the consumer loop
+- **WHEN** terminal bookkeeping selects the liveness failure
+- **THEN** the delayed generator receives that exact failure event followed by
+  the end-of-stream marker
+- **AND** the queue's unread-byte reservations remain accounted until delivery
+
+#### Scenario: Explicitly abandoned queue may be discarded
+
+- **GIVEN** downstream detachment proves that no generator can consume a
+  revoked request queue
+- **WHEN** terminal bookkeeping finishes
+- **THEN** the proxy may discard the queue and release its unread-byte
+  reservations
+- **AND** no later upstream event is delivered to that queue
+
 ### Requirement: Replayed tool-call namespace metadata is local-only on upstream input
 
 For standard and compact Responses requests, the proxy MUST omit `namespace` from every replayed `input` item whose `type` is `function_call`, `custom_tool_call`, or `apply_patch_call` before forwarding the request upstream. The proxy MUST preserve all other fields on that item, MUST retain the original namespace metadata for local call-identity and replay-deduplication processing, and MUST NOT alter client-provided top-level tool entries as part of this normalization.
@@ -11083,6 +11188,31 @@ SDK parser failure.
 - **THEN** it emits one terminal `response.failed` event
 - **AND** that terminal event includes a stable `response.id`
 
+### Requirement: HTTP bridge counts explicit incomplete transport reasons
+
+For an eligible pre-response HTTP-bridge attempt, the proxy MUST count a `response.incomplete` terminal with exact `incomplete_details.reason` `stream_incomplete` and no explicit error as one retry-circuit failure, applying existing guards; two failures on a hard key can open the circuit, quarantine the key, and initiate fenced durable-anchor abandonment. Explicit errors retain precedence, neutral/unknown reasons MUST NOT count, and payloads, logs, and account health MUST remain unchanged.
+
+#### Scenario: Reason-only stream failure
+- **WHEN** an eligible HTTP-bridge attempt receives a reason-only `stream_incomplete` terminal through either raw or interpreted upstream input
+- **THEN** one retry-circuit failure is recorded
+- **AND** repeating its terminal does not add another failure
+- **AND** its downstream payload and account-health treatment remain unchanged
+
+#### Scenario: Two reason-only failures open the circuit and quarantine the anchor
+- **WHEN** two eligible pre-response attempts on a hard session key receive reason-only `stream_incomplete` terminals
+- **THEN** the retry circuit opens, the session key is quarantined with reason `retry_circuit_poisoned_anchor`, and fenced durable-anchor abandonment is initiated
+- **AND** existing duplicate, eligibility, explicit-error, and unchanged-downstream guarantees remain intact
+
+#### Scenario: Neutral reasons and explicit errors
+- **WHEN** an incomplete terminal contains a neutral, unknown or missing reason, or an explicit response error
+- **THEN** the existing explicit-error classification takes precedence when present
+- **AND** the reason alone does not introduce a transport failure unless it is exactly `stream_incomplete`
+- **AND** the request-log classification remains unchanged
+
+#### Scenario: Existing attempt exclusions
+- **WHEN** a reason-only stream failure belongs to an attempt excluded by existing circuit eligibility or duplicate guards
+- **THEN** the terminal does not add a circuit failure
+
 ### Requirement: Controlled upstream interruptions are cancelled terminals
 
 For direct Responses WebSocket requests and HTTP bridge requests using the shared WebSocket terminal handler, `response.incomplete` with `incomplete_details.reason` equal to `interrupted` MUST be recorded as status `cancelled`. The proxy MUST preserve the reason, partial usage, response identity, and downstream terminal event. It MUST NOT mark the account successful or penalize the account for this terminal. Other incomplete reasons and failed events MUST retain their existing error classification.
@@ -11125,6 +11255,37 @@ Background HTTP bridge transcript persistence MUST continue processing eligible 
 - **GIVEN** background persistence is waiting for a writer with more events queued
 - **WHEN** the batcher closes
 - **THEN** it cancels and awaits the flusher without starting another batch
+
+### Requirement: Native HTTP tool resends preserve owner-bound context
+The HTTP Responses bridge MUST recognize a complete native tool-loop resend on its durable owner when the stored input count and fingerprint match and the response-bound pending-call manifest is exactly settled by matching direct calls and outputs. The classification MUST retain duplicate, unknown-manifest, incomplete-batch and malformed-item rejection. Native item metadata MUST be an object to qualify for this additional proof. Leading shape-valid developer controls before conversation or tool items in the verified historical prefix and completed shape-valid assistant commentary before the tool batch MUST NOT prevent this proof. Fresh developer controls and agent-message suffixes MUST NOT gain permission through this proof.
+
+A qualifying fresh bridge MUST send the complete original request on its durable account without a stale injected response anchor. The bridge MUST preserve input, reasoning, compaction, metadata, instructions and prompt cache identity through the existing wire serializer. The verification view MUST NOT replace the transmitted body or authorize account-neutral replay. Implicit preferred-account fallback and owner retirement MUST NOT send an owner-bound request to another account. Conflicting file or turn-state ownership MUST retain existing fail-closed behavior.
+
+Stale-anchor recovery using this proof MUST require the matching durable owner, unchanged payload and durable proof, an operation fence, no previously visible response output, and no prior replay. It MUST attempt at most one unanchored replay on the same account.
+
+#### Scenario: Fresh bridge receives complete native tool history
+- **GIVEN** a complete tool-loop resend matches the durable prefix and exact response-bound call manifest
+- **WHEN** native metadata or completed assistant commentary precedes its matching tool results and no reusable bridge remains
+- **THEN** the original complete input is sent once on the durable account without the stale anchor
+- **AND** its cache key and instructions are preserved
+
+#### Scenario: Stale anchor is rejected before visible output
+- **GIVEN** the complete native tool history has an unchanged durable owner-bound proof
+- **WHEN** its anchor is rejected before visible output and a valid unreplayed operation fence exists
+- **THEN** recovery sends the original complete request without the anchor once on that same owner
+
+#### Scenario: Alternate account cannot receive owner-bound context
+- **GIVEN** the durable owner of a qualifying native tool resend is unavailable and another account is selectable
+- **WHEN** ordinary selection or quarantined-anchor recovery runs
+- **THEN** the request fails closed without sending the history to the alternate account
+
+#### Scenario: Incomplete or malformed history does not qualify
+- **WHEN** the prefix changes, the manifest is unknown, a parallel call or output is absent, an output is duplicated, commentary or metadata is malformed, or fresh developer control is inserted
+- **THEN** the additional owner-bound proof is rejected
+
+#### Scenario: Existing replay fences remain effective
+- **WHEN** the operation fence is missing, a replay already occurred, output is visible, or the durable owner no longer matches
+- **THEN** the native tool proof does not authorize an unanchored replay
 
 ### Requirement: Retry health preserves upstream quota reset evidence
 

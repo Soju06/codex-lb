@@ -997,7 +997,9 @@ async def test_websocket_success_returns_caller_owned_entered_context(
     assert result.websocket is session.context.websocket
     assert result.context is session.context
 
-    await result.context.__aexit__(None, None, None)
+    context = result.context
+    assert context is not None
+    await context.__aexit__(None, None, None)
 
     assert session.context.exited is True
 
@@ -1056,7 +1058,9 @@ async def test_socks_websocket_uses_proxy_connector_and_closes_session(
     assert "proxy" not in session.calls[0]
     assert result.websocket is session.context.websocket
 
-    await result.context.__aexit__(None, None, None)
+    context = result.context
+    assert context is not None
+    await context.__aexit__(None, None, None)
 
     assert session.context.exited is True
     assert session.closed is True

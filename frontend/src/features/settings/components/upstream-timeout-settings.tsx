@@ -102,6 +102,9 @@ function parseSeconds(raw: string, field: TimeoutField): Parsed {
 }
 
 function inheritedValue(settings: DashboardSettings, field: TimeoutField, name: string): number {
+  if (field === "compactRequestBudgetSeconds" && settings.compactRequestBudgetInheritedSeconds !== undefined) {
+    return settings.compactRequestBudgetInheritedSeconds;
+  }
   // What applies once the dashboard value is cleared: env, else code default.
   const provenance = settings.provenance?.[name];
   const candidate = provenance?.envValue ?? provenance?.default;
@@ -192,7 +195,17 @@ export function UpstreamTimeoutSettings({ settings, busy, onSave }: UpstreamTime
               <div className="space-y-1">
                 <p className="text-sm font-medium">{t(`settings.upstreamTimeouts.${key}.label`)}</p>
                 <p className="text-xs text-muted-foreground">{t(`settings.upstreamTimeouts.${key}.description`)}</p>
-                <InheritBadge settings={settings} name={name} field={field} busy={busy} onSave={onSave} />
+                <InheritBadge
+                  settings={settings}
+                  name={name}
+                  field={field}
+                  busy={busy}
+                  onSave={onSave}
+                  inheritedValue={field === "compactRequestBudgetSeconds" ? settings.compactRequestBudgetInheritedSeconds : undefined}
+                  resetBlockedReason={field === "compactRequestBudgetSeconds" && settings.upstreamConnectTimeoutSeconds > inheritedValue(settings, field, name) && settings.upstreamConnectTimeoutSeconds <= settings[field]
+                    ? t("settings.upstreamTimeouts.connectExceedsBudget", { connect: settings.upstreamConnectTimeoutSeconds, budget: t(`settings.upstreamTimeouts.${key}.label`) })
+                    : undefined}
+                />
               </div>
               <div className="flex items-center gap-2">
                 <Input

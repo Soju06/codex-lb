@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Collection
 
@@ -43,8 +44,14 @@ def stored_access_token_expires_at(
         access_token = encryptor.decrypt(encrypted_access_token)
     except Exception:
         return None
-    expires_ms = token_expiry_epoch_ms(access_token)
-    return None if expires_ms is None else expires_ms / 1000.0
+    try:
+        expires_ms = token_expiry_epoch_ms(access_token)
+        if expires_ms is None:
+            return None
+        expires_seconds = expires_ms / 1000.0
+    except (OverflowError, ValueError):
+        return None
+    return expires_seconds if math.isfinite(expires_seconds) else None
 
 
 def account_access_token_expires_at(account: Account, encryptor: TokenEncryptor) -> float | None:

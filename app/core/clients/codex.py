@@ -30,6 +30,7 @@ from app.core.resilience.network_recovery import (
     is_process_network_failure,
 )
 from app.core.upstream_proxy import ResolvedProxyEndpoint, ResolvedUpstreamRoute
+from app.core.utils.shared_future import _await_cleanup_deferring_cancellation
 
 _RESERVED = frozenset({"akamai", "extra_fp", "impersonate", "ja3", "proxies", "proxy", "proxy_headers"})
 _TLS_TARGET_SCHEMES = frozenset({"https", "wss"})
@@ -521,7 +522,7 @@ async def _request_via_socks_proxy(
         trust_env=False,
         skip_auto_headers=_CODEX_SKIP_AUTO_IDENTITY_HEADERS,
     )
-    closed = False
+    owns_session = True
     try:
         try:
             response = await session.request(method, url, **kwargs)
@@ -544,14 +545,14 @@ async def _request_via_socks_proxy(
                     failure_phase="body_read",
                     retryable_same_contract=False,
                 ) from None
-        return _SessionOwnedResponse(response, session)
-    except BaseException:
-        closed = True
-        await session.close()
-        raise
+        owned_response = _SessionOwnedResponse(response, session)
+        owns_session = False
+        return owned_response
     finally:
-        if buffer_response and not closed:
-            await session.close()
+        if owns_session:
+            cancellation = await _await_cleanup_deferring_cancellation(session.close())
+            if cancellation is not None:
+                raise cancellation
 
 
 async def _open_ws_via_socks_proxy(url: str, endpoint: ResolvedProxyEndpoint, **kwargs: Any) -> tuple[Any, Any]:

@@ -101,6 +101,14 @@ _ACCOUNT_NEUTRAL_INPUT_ITEM_FIELDS = {
         {"call_id", "caller", "id", _INTERNAL_CHAT_MESSAGE_METADATA_FIELD, "output", "status", "type"}
     ),
 }
+_ENCRYPTED_REASONING_ITEM_FIELDS = frozenset(
+    {"content", "encrypted_content", "id", _INTERNAL_CHAT_MESSAGE_METADATA_FIELD, "status", "summary", "type"}
+)
+_ENCRYPTED_COMPACTION_ITEM_FIELDS = frozenset(
+    {"encrypted_content", "id", _INTERNAL_CHAT_MESSAGE_METADATA_FIELD, "status", "type"}
+)
+_ENCRYPTED_REASONING_SUMMARY_PART_TYPES = frozenset({"summary_text", "text"})
+_ENCRYPTED_REASONING_CONTENT_PART_TYPES = frozenset({"input_text", "output_text", "reasoning_text", "text"})
 _ACCOUNT_NEUTRAL_ITEM_STATUSES = frozenset({"completed", "failed"})
 _ACCOUNT_NEUTRAL_APPLY_PATCH_OPERATION_FIELDS = {
     "create_file": frozenset({"diff", "path", "type"}),
@@ -786,6 +794,93 @@ def responses_payload_is_account_neutral_fresh_replay(payload: Mapping[str, Json
     return _tools_are_account_neutral(tools)
 
 
+def responses_payload_has_only_encrypted_account_scoped_state(payload: Mapping[str, JsonValue]) -> bool:
+    """Return whether ciphertext is the payload's only account-scoped retained state.
+
+    The encrypted items themselves are omitted only for this classification;
+    the caller still forwards the original payload byte-for-byte. Everything
+    left behind must satisfy the canonical account-neutral replay predicate,
+    and encrypted items may not smuggle a file, hosted-resource, or other
+    independently account-scoped reference alongside their ciphertext.
+    """
+    input_value = payload.get("input")
+    if not isinstance(input_value, list):
+        return False
+    input_items = cast(list[JsonValue], input_value)
+    if extract_input_file_ids(input_items) or _contains_non_ciphertext_account_scoped_input_state(input_items):
+        return False
+    ciphertext_items = [item for item in input_items if _contains_encrypted_content(item)]
+    if not ciphertext_items:
+        return False
+    if not all(_is_recognized_encrypted_item(item) for item in ciphertext_items):
+        return False
+    projected_payload = dict(payload)
+    projected_payload["input"] = [item for item in input_items if not _contains_encrypted_content(item)]
+    return responses_payload_is_account_neutral_fresh_replay(projected_payload)
+
+
+def _is_recognized_encrypted_item(item: JsonValue) -> bool:
+    """Return whether an omitted ciphertext item is a valid reasoning or compaction item."""
+
+    if not isinstance(item, dict):
+        return False
+    item_type = item.get("type")
+    if item_type == "reasoning":
+        allowed_fields = _ENCRYPTED_REASONING_ITEM_FIELDS
+    elif item_type == "compaction":
+        allowed_fields = _ENCRYPTED_COMPACTION_ITEM_FIELDS
+    else:
+        return False
+    if any(key not in allowed_fields for key in item):
+        return False
+    encrypted_content = item.get("encrypted_content")
+    if not isinstance(encrypted_content, str) or not encrypted_content:
+        return False
+    item_id = item.get("id")
+    if item_id is not None and not isinstance(item_id, str):
+        return False
+    status = item.get("status")
+    if status is not None and (not isinstance(status, str) or status not in _ACCOUNT_NEUTRAL_ITEM_STATUSES):
+        return False
+    if not _internal_chat_message_metadata_is_account_neutral(item.get(_INTERNAL_CHAT_MESSAGE_METADATA_FIELD)):
+        return False
+    if item_type == "reasoning":
+        if not _encrypted_reasoning_parts_are_valid(
+            item.get("summary"),
+            allowed_part_types=_ENCRYPTED_REASONING_SUMMARY_PART_TYPES,
+        ):
+            return False
+        content = item.get("content")
+        if content is not None and not isinstance(content, str):
+            if not _encrypted_reasoning_parts_are_valid(
+                content,
+                allowed_part_types=_ENCRYPTED_REASONING_CONTENT_PART_TYPES,
+            ):
+                return False
+    return True
+
+
+def _encrypted_reasoning_parts_are_valid(
+    value: JsonValue | None,
+    *,
+    allowed_part_types: Container[str],
+) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, list):
+        return False
+    for part in value:
+        if not isinstance(part, dict):
+            return False
+        if any(key not in {"text", "type"} for key in part):
+            return False
+        if not _is_one_of(part.get("type"), allowed_part_types):
+            return False
+        if not isinstance(part.get("text"), str):
+            return False
+    return True
+
+
 def _reasoning_config_is_account_neutral(reasoning: JsonValue | None) -> bool:
     if reasoning is None:
         return True
@@ -1049,6 +1144,14 @@ def _url_is_account_neutral(value: JsonValue | None, *, allow_data: bool) -> boo
 
 
 def _contains_account_scoped_input_state(value: JsonValue) -> bool:
+    return _contains_account_scoped_input_state_matching(value, include_encrypted_content=True)
+
+
+def _contains_non_ciphertext_account_scoped_input_state(value: JsonValue) -> bool:
+    return _contains_account_scoped_input_state_matching(value, include_encrypted_content=False)
+
+
+def _contains_account_scoped_input_state_matching(value: JsonValue, *, include_encrypted_content: bool) -> bool:
     pending = [value]
     while pending:
         current = pending.pop()
@@ -1067,7 +1170,10 @@ def _contains_account_scoped_input_state(value: JsonValue) -> bool:
                 and item_type not in _TOOL_CALL_TYPE_BY_OUTPUT_TYPE
             ):
                 return True
-            if _mapping_has_account_scoped_reference(current):
+            if _mapping_has_account_scoped_reference(
+                current,
+                include_encrypted_content=include_encrypted_content,
+            ):
                 return True
             pending.extend(
                 nested for key, nested in current.items() if not (item_type == "additional_tools" and key == "tools")
@@ -1077,11 +1183,35 @@ def _contains_account_scoped_input_state(value: JsonValue) -> bool:
     return False
 
 
-def _mapping_has_account_scoped_reference(value: Mapping[str, JsonValue]) -> bool:
+def _contains_encrypted_content(value: JsonValue) -> bool:
+    pending: list[tuple[JsonValue, bool]] = [(value, False)]
+    while pending:
+        current, is_tool_declaration = pending.pop()
+        if isinstance(current, dict):
+            if current.get("encrypted_content") not in (None, ""):
+                return True
+            item_type = current.get("type")
+            for key, nested in current.items():
+                if item_type == "additional_tools" and key == "tools" and isinstance(nested, list):
+                    pending.extend((tool, True) for tool in nested)
+                    continue
+                if is_tool_declaration and item_type == "function" and key == "parameters":
+                    continue
+                pending.append((nested, False))
+        elif isinstance(current, list):
+            pending.extend((nested, False) for nested in current)
+    return False
+
+
+def _mapping_has_account_scoped_reference(
+    value: Mapping[str, JsonValue],
+    *,
+    include_encrypted_content: bool = True,
+) -> bool:
     for key in ("file_id", "container_id", "vector_store_id"):
         if value.get(key) not in (None, ""):
             return True
-    if value.get("encrypted_content") not in (None, ""):
+    if include_encrypted_content and value.get("encrypted_content") not in (None, ""):
         return True
     for url_field, allow_data in (("image_url", True), ("file_url", False)):
         url_value = value.get(url_field)

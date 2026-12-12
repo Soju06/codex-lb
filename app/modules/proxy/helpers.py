@@ -7,6 +7,7 @@ from typing import Iterable, cast
 from pydantic import ValidationError
 
 from app.core import usage as usage_core
+from app.core.balancer import PERMANENT_FAILURE_CODES
 from app.core.balancer.types import ClassifiedFailure, FailureClass, FailurePhase, UpstreamError
 from app.core.errors import OpenAIErrorDetail, OpenAIErrorParam, is_upstream_usage_limit_message
 from app.core.openai.chat_responses import _coerce_number
@@ -139,6 +140,17 @@ def is_upstream_usage_limit_rejection(*, error_code: str, message: str | None) -
     """
     return error_code == _USAGE_LIMIT_CODE or (
         error_code in _MESSAGE_CLASSIFIED_CODES and is_upstream_usage_limit_message(message)
+    )
+
+
+def is_explicit_account_failure(*, error_code: str, message: str | None) -> bool:
+    """Return whether the upstream error explicitly classifies an account fault."""
+    return (
+        error_code == "deactivated_workspace"
+        or error_code in _RATE_LIMIT_CODES
+        or error_code in _QUOTA_CODES
+        or error_code in PERMANENT_FAILURE_CODES
+        or is_upstream_usage_limit_rejection(error_code=error_code, message=message)
     )
 
 

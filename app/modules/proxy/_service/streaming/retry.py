@@ -54,7 +54,7 @@ from app.core.upstream_proxy import UpstreamProxyRouteError
 from app.core.utils.request_id import ensure_request_id
 from app.core.utils.retry import backoff_seconds
 from app.core.utils.shared_future import _await_task_deferring_cancellation
-from app.core.utils.sse import format_sse_event
+from app.core.utils.sse import format_sse_event, parse_sse_data_json
 from app.db.models import Account
 from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
 from app.modules.proxy._load_balancer.overload_backoff import (
@@ -62,6 +62,7 @@ from app.modules.proxy._load_balancer.overload_backoff import (
     record_upstream_burst_rejection,
 )
 from app.modules.proxy._service.observability import (
+    _is_reasoning_replay_rejection,
     _maybe_log_proxy_request_shape,
     _record_continuity_fail_closed,
     _record_upstream_transport_decision,
@@ -101,6 +102,8 @@ from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
 from app.modules.proxy.continuity import resolve_required_account_id
 from app.modules.proxy.helpers import (
+    _QUOTA_CODES,
+    _RATE_LIMIT_CODES,
     _apply_error_metadata,
     _is_account_model_unsupported_error,
     _normalize_error_code,
@@ -109,10 +112,14 @@ from app.modules.proxy.helpers import (
     classify_upstream_failure,
     is_upstream_burst_rejection,
     is_upstream_model_capacity_error,
+    is_upstream_usage_limit_rejection,
 )
 from app.modules.proxy.http_continuation import http_continuation_signal
 from app.modules.proxy.load_balancer import AccountLease, AccountSelection
-from app.modules.proxy.replay_safety import responses_payload_is_account_neutral_fresh_replay
+from app.modules.proxy.replay_safety import (
+    responses_payload_has_only_encrypted_account_scoped_state,
+    responses_payload_is_account_neutral_fresh_replay,
+)
 from app.modules.proxy.request_policy import client_reasoning_effort_for_log
 from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED, selection_failure_response
 
@@ -139,6 +146,68 @@ _POST_REFRESH_TRANSIENT_EXHAUSTED_ATTR = "_codex_lb_post_refresh_transient_exhau
 # replica-local burst cooldown, never ``record_error``), but every surfaced
 # pre-visible failure is penalized once by construction.
 _STREAM_HEALTH_RECORDED_ATTR = "_codex_lb_stream_health_recorded"
+_INVALID_ENCRYPTED_CONTENT_CODE = "invalid_encrypted_content"
+
+
+def _failure_is_rate_limit_or_quota_rejection(exc: BaseException) -> bool:
+    """Return whether a pre-visible failure definitively rejected the selected account."""
+    if isinstance(exc, _RetryableStreamError):
+        return exc.code in (_RATE_LIMIT_CODES | _QUOTA_CODES) or is_upstream_usage_limit_rejection(
+            error_code=exc.code, message=exc.error.get("message")
+        )
+    if not isinstance(exc, ProxyResponseError) or exc.status_code != 429:
+        return False
+    error = _parse_openai_error(exc.payload)
+    code = _normalize_error_code(error.code if error else None, error.type if error else None)
+    message = error.message if error else None
+    return code in (_RATE_LIMIT_CODES | _QUOTA_CODES) or is_upstream_usage_limit_rejection(
+        error_code=code, message=message
+    )
+
+
+def _failure_allows_payload_owner_reselection(
+    exc: BaseException,
+    *,
+    payload_has_only_encrypted_account_scoped_state: bool,
+) -> bool:
+    """Return whether a pre-visible rejection proves this account cannot own the payload."""
+    return (payload_has_only_encrypted_account_scoped_state and _failure_is_rate_limit_or_quota_rejection(exc)) or (
+        isinstance(exc, ProxyResponseError) and is_confirmed_pre_dispatch_transport_error(exc)
+    )
+
+
+def _stream_failure_details(exc: BaseException) -> tuple[str | None, int | None, str | None]:
+    if isinstance(exc, (_RetryableStreamError, _TerminalStreamError)):
+        return exc.code, None, str(exc.error.get("message") or "")
+    if not isinstance(exc, ProxyResponseError):
+        return None, None, None
+    error = _parse_openai_error(exc.payload)
+    code = _normalize_error_code(error.code if error else None, error.type if error else None)
+    return code, exc.status_code, error.message if error else None
+
+
+def _is_encrypted_content_rejection_details(
+    *,
+    code: str | None,
+    http_status: int | None,
+    message: str | None,
+) -> bool:
+    if code is None:
+        return False
+    return code == _INVALID_ENCRYPTED_CONTENT_CODE or _is_reasoning_replay_rejection(
+        code=code,
+        http_status=http_status,
+        message=message,
+    )
+
+
+def _is_encrypted_content_rejection(exc: BaseException) -> bool:
+    code, http_status, message = _stream_failure_details(exc)
+    return _is_encrypted_content_rejection_details(
+        code=code,
+        http_status=http_status,
+        message=message,
+    )
 
 
 def _response_failed_event_from_upstream_error(
@@ -544,9 +613,24 @@ class _StreamingRetryMixin:
         deferred_capacity_lease: AccountLease | None = None
         preferred_account_id: str | None = None
         payload_replay_required_account_id: str | None = None
+        quota_failover_source_account_id: str | None = None
+        quota_failover_rejection_logged = False
+        payload_has_only_encrypted_account_scoped_state = responses_payload_has_only_encrypted_account_scoped_state(
+            payload.to_replay_safety_payload()
+        )
         file_preferred_account_id: str | None = rewritten_file_account_id
         require_preferred_account = False
         last_retryable_stream_error: _RetryableStreamError | None = None
+
+        def _failover_replay_for(account_id: str) -> bool:
+            """Whether this request replays a quota-failover payload onto ``account_id``.
+
+            The source account proved the encrypted-only payload bad before its
+            quota rejection; any other account is replaying that same payload, so
+            an encrypted-content or reasoning-replay 400 there is account-neutral.
+            """
+            return quota_failover_source_account_id is not None and quota_failover_source_account_id != account_id
+
         # (account, error, code, http_status, retry_count, retry_after_seconds,
         #  burst_cooldown_recorded): a queued keyed health write. The burst
         # cooldown is replica-local runtime state with no reservation-ordering
@@ -635,6 +719,7 @@ class _StreamingRetryMixin:
                             error_payload,
                             error_code,
                             http_status=http_status,
+                            failover_replay=_failover_replay_for(account.id),
                             **_retry_after_kwargs(retry_after_seconds),
                             **({"burst_cooldown_recorded": True} if burst_cooldown_recorded else {}),
                         )
@@ -773,6 +858,7 @@ class _StreamingRetryMixin:
                 failed_error,
                 failed_code,
                 http_status=http_status,
+                failover_replay=_failover_replay_for(failed_account.id),
                 **_retry_after_kwargs(retry_after_seconds),
             )
             if transient_retry_count > 1:
@@ -845,14 +931,22 @@ class _StreamingRetryMixin:
             *,
             http_status: int | None = None,
             upstream_http_status: int | None = None,
+            failover_replay: bool = False,
         ) -> None:
+            failover_kwargs = {"failover_replay": True} if failover_replay else {}
             try:
                 if upstream_http_status is not None:
-                    await proxy._handle_stream_error(account, error, code, upstream_http_status=upstream_http_status)
+                    await proxy._handle_stream_error(
+                        account,
+                        error,
+                        code,
+                        upstream_http_status=upstream_http_status,
+                        **failover_kwargs,
+                    )
                 elif http_status is None:
-                    await proxy._handle_stream_error(account, error, code)
+                    await proxy._handle_stream_error(account, error, code, **failover_kwargs)
                 else:
-                    await proxy._handle_stream_error(account, error, code, http_status=http_status)
+                    await proxy._handle_stream_error(account, error, code, http_status=http_status, **failover_kwargs)
             except Exception:
                 logger.warning(
                     "Failed to write post-terminal stream health account_id=%s request_id=%s",
@@ -892,6 +986,7 @@ class _StreamingRetryMixin:
                         account,
                         _stream_settlement_error_payload(current_settlement),
                         current_settlement.error_code or "upstream_error",
+                        failover_replay=_failover_replay_for(account.id),
                         upstream_http_status=upstream_http_status,
                     )
                 elif current_settlement.record_success:
@@ -1013,6 +1108,7 @@ class _StreamingRetryMixin:
                     request_id,
                     False,
                     request_started_at=start,
+                    failover_replay=_failover_replay_for(account.id),
                     affinity_observation=affinity_observation,
                     allow_transient_retry=True,
                     api_key=api_key,
@@ -1108,10 +1204,14 @@ class _StreamingRetryMixin:
                         raise
                     network_recovery.log_recovered()
                     return
-                except _TerminalStreamError:
+                except _TerminalStreamError as exc:
                     # `_stream_once()` has already yielded the terminal event.
                     # Returning preserves fail-closed delivery: replaying here
                     # could duplicate a request that reached the upstream.
+                    _log_cross_account_encrypted_reasoning_rejection(
+                        account_id=account.id,
+                        exc=exc,
+                    )
                     return
                 except _TransientStreamError as exc:
                     recovery_decision = await _wait_for_process_network_recovery(
@@ -1152,7 +1252,11 @@ class _StreamingRetryMixin:
                     settlement.error_message = error_message
                     settlement.error = exc.error
                     settlement.account_health_error = (
-                        _facade()._should_penalize_stream_error(exc.code, error_message)
+                        _facade()._should_penalize_stream_error(
+                            exc.code,
+                            error_message,
+                            failover_replay=_failover_replay_for(account.id),
+                        )
                         or is_upstream_model_capacity_error(error_message)
                         or exc.account_health_error
                     )
@@ -1247,6 +1351,92 @@ class _StreamingRetryMixin:
                 policy=upstream_transport_policy_label,
                 sticky=upstream_transport_sticky,
                 status=status,
+            )
+
+        def _log_cross_account_encrypted_reasoning_rejection_details(
+            *,
+            account_id: str,
+            upstream_code: str | None,
+            http_status: int | None,
+            message: str | None,
+        ) -> None:
+            nonlocal quota_failover_rejection_logged
+            if (
+                quota_failover_rejection_logged
+                or not payload_has_only_encrypted_account_scoped_state
+                or quota_failover_source_account_id is None
+                or quota_failover_source_account_id == account_id
+                or not _is_encrypted_content_rejection_details(
+                    code=upstream_code,
+                    http_status=http_status,
+                    message=message,
+                )
+            ):
+                return
+            quota_failover_rejection_logged = True
+            _facade().logger.warning(
+                "cross_account_encrypted_reasoning_rejected request_id=%s "
+                "source_account_id=%s target_account_id=%s "
+                "failover_trigger=previsible_rate_limit_or_quota upstream_code=%s",
+                request_id,
+                quota_failover_source_account_id,
+                account_id,
+                upstream_code,
+            )
+
+        def _log_cross_account_encrypted_reasoning_rejection(
+            *,
+            account_id: str,
+            exc: BaseException,
+        ) -> None:
+            upstream_code, http_status, message = _stream_failure_details(exc)
+            _log_cross_account_encrypted_reasoning_rejection_details(
+                account_id=account_id,
+                upstream_code=upstream_code,
+                http_status=http_status,
+                message=message,
+            )
+
+        def _observe_cross_account_encrypted_reasoning_sse_frame(
+            *,
+            account_id: str,
+            line: str,
+        ) -> None:
+            if (
+                quota_failover_rejection_logged
+                or not payload_has_only_encrypted_account_scoped_state
+                or quota_failover_source_account_id is None
+                or quota_failover_source_account_id == account_id
+            ):
+                return
+            event_payload = parse_sse_data_json(line)
+            if not isinstance(event_payload, Mapping):
+                return
+            event_type = event_payload.get("type")
+            if event_type not in ("response.failed", "error"):
+                return
+            error_mapping: object = None
+            if event_type == "response.failed":
+                response_obj = event_payload.get("response")
+                if isinstance(response_obj, Mapping):
+                    error_mapping = response_obj.get("error")
+            else:
+                candidate = event_payload.get("error")
+                error_mapping = candidate if isinstance(candidate, Mapping) else event_payload
+            if not isinstance(error_mapping, Mapping):
+                return
+            raw_code = error_mapping.get("code")
+            raw_type = error_mapping.get("type")
+            raw_message = error_mapping.get("message")
+            upstream_code = _normalize_error_code(
+                raw_code if isinstance(raw_code, str) else None,
+                raw_type if isinstance(raw_type, str) else None,
+            )
+            _log_cross_account_encrypted_reasoning_rejection_details(
+                account_id=account_id,
+                upstream_code=upstream_code,
+                http_status=None,
+                message=raw_message if isinstance(raw_message, str) else None,
             )
 
         async def _render_account_model_rejection(
@@ -2321,6 +2511,7 @@ class _StreamingRetryMixin:
                                 request_id,
                                 allow_retry_flag,
                                 request_started_at=start,
+                                failover_replay=_failover_replay_for(account.id),
                                 affinity_observation=affinity_observation,
                                 allow_transient_retry=(
                                     transient_retries < _facade()._MAX_TRANSIENT_SAME_ACCOUNT_RETRIES - 1
@@ -2362,15 +2553,31 @@ class _StreamingRetryMixin:
                                         if register_payload_owner:
                                             payload_replay_required_account_id = account.id
                                             register_payload_owner = False
+                                        _observe_cross_account_encrypted_reasoning_sse_frame(
+                                            account_id=account.id,
+                                            line=line,
+                                        )
                                         yield line
                                     if register_payload_owner:
                                         payload_replay_required_account_id = account.id
                                 except BaseException as exc:
-                                    if register_payload_owner and not (
-                                        isinstance(exc, ProxyResponseError)
-                                        and is_confirmed_pre_dispatch_transport_error(exc)
-                                    ):
-                                        payload_replay_required_account_id = account.id
+                                    if register_payload_owner:
+                                        if (
+                                            payload_has_only_encrypted_account_scoped_state
+                                            and _failure_is_rate_limit_or_quota_rejection(exc)
+                                        ):
+                                            quota_failover_source_account_id = account.id
+                                        elif not _failure_allows_payload_owner_reselection(
+                                            exc,
+                                            payload_has_only_encrypted_account_scoped_state=(
+                                                payload_has_only_encrypted_account_scoped_state
+                                            ),
+                                        ):
+                                            payload_replay_required_account_id = account.id
+                                    _log_cross_account_encrypted_reasoning_rejection(
+                                        account_id=account.id,
+                                        exc=exc,
+                                    )
                                     raise
                             finally:
                                 close_task = scheduler.create_task(
@@ -2465,7 +2672,9 @@ class _StreamingRetryMixin:
                                 else:
                                     settlement.error = tex.error
                                 settlement.account_health_error = _facade()._should_penalize_stream_error(
-                                    error_code, error_message
+                                    error_code,
+                                    error_message,
+                                    failover_replay=_failover_replay_for(account.id),
                                 )
                                 transient_upstream_http_status = (
                                     tex.status_code if isinstance(tex, ProxyResponseError) else None
@@ -2489,6 +2698,7 @@ class _StreamingRetryMixin:
                                         account,
                                         _stream_settlement_error_payload(settlement),
                                         settlement.error_code or "upstream_error",
+                                        failover_replay=_failover_replay_for(account.id),
                                         # Evidence only. ``_TransientStreamError``
                                         # carries no status, which is correct:
                                         # those are the genuinely status-less
@@ -2784,6 +2994,7 @@ class _StreamingRetryMixin:
                                         _upstream_error_from_openai(error),
                                         code,
                                         http_status=tex.status_code,
+                                        failover_replay=_failover_replay_for(account.id),
                                         **_retry_after_kwargs(tex.retry_after_seconds),
                                     )
                                 setattr(tex, _STREAM_HEALTH_RECORDED_ATTR, True)
@@ -2878,6 +3089,7 @@ class _StreamingRetryMixin:
                                     account,
                                     _stream_settlement_error_payload(settlement),
                                     settlement.error_code or "upstream_error",
+                                    failover_replay=_failover_replay_for(account.id),
                                 )
                             elif settled and settlement.record_success:
                                 await proxy._load_balancer.record_success(account)
@@ -2946,6 +3158,7 @@ class _StreamingRetryMixin:
                                 account,
                                 _stream_settlement_error_payload(settlement),
                                 settlement.error_code or "upstream_error",
+                                failover_replay=_failover_replay_for(account.id),
                             )
                     return
                 except ProxyResponseError as exc:
@@ -3227,6 +3440,10 @@ class _StreamingRetryMixin:
                             )
                             try:
                                 async for line in post_refresh_stream:
+                                    _observe_cross_account_encrypted_reasoning_sse_frame(
+                                        account_id=account.id,
+                                        line=line,
+                                    )
                                     yield line
                             finally:
                                 # Closing this generator runs its internal
@@ -3241,6 +3458,10 @@ class _StreamingRetryMixin:
                                 if close_cancellation is not None:
                                     raise close_cancellation
                         except ProxyResponseError as retry_exc:
+                            _log_cross_account_encrypted_reasoning_rejection(
+                                account_id=account.id,
+                                exc=retry_exc,
+                            )
                             if _must_abort_native_transport_failure(
                                 retry_exc,
                                 downstream_visible=settlement.downstream_visible,
@@ -3281,7 +3502,9 @@ class _StreamingRetryMixin:
                                 settlement.error_message = error_message
                                 settlement.error = _upstream_error_from_openai(error)
                                 settlement.account_health_error = _facade()._should_penalize_stream_error(
-                                    error_code, error_message
+                                    error_code,
+                                    error_message,
+                                    failover_replay=_failover_replay_for(account.id),
                                 )
                                 settled = await _settle_stream_usage_before_pending_penalty(settlement)
                                 if settled and settlement.account_health_error:
@@ -3289,6 +3512,7 @@ class _StreamingRetryMixin:
                                         account,
                                         _stream_settlement_error_payload(settlement),
                                         settlement.error_code or "upstream_error",
+                                        failover_replay=_failover_replay_for(account.id),
                                         http_status=retry_exc.status_code,
                                     )
                                 return
@@ -3508,6 +3732,7 @@ class _StreamingRetryMixin:
                                     current_error_payload,
                                     current_error_code,
                                     http_status=retry_exc.status_code,
+                                    failover_replay=_failover_replay_for(account.id),
                                     **_retry_after_kwargs(retry_exc.retry_after_seconds),
                                 )
                                 setattr(retry_exc, _STREAM_HEALTH_RECORDED_ATTR, True)
@@ -3544,6 +3769,7 @@ class _StreamingRetryMixin:
                                     account,
                                     _stream_settlement_error_payload(settlement),
                                     settlement.error_code or "upstream_error",
+                                    failover_replay=_failover_replay_for(account.id),
                                 )
                             elif health_write_allowed and settlement.record_success:
                                 await proxy._load_balancer.record_success(account)
@@ -3591,12 +3817,17 @@ class _StreamingRetryMixin:
                     if (
                         health_write_allowed
                         and not getattr(exc, _STREAM_HEALTH_RECORDED_ATTR, False)
-                        and _facade()._should_penalize_stream_error(error_code, error_message)
+                        and _facade()._should_penalize_stream_error(
+                            error_code,
+                            error_message,
+                            failover_replay=_failover_replay_for(account.id),
+                        )
                     ):
                         await proxy._handle_stream_error(
                             account,
                             _upstream_error_from_openai(error),
                             error_code,
+                            failover_replay=_failover_replay_for(account.id),
                             # Evidence only: this failure carries an upstream
                             # HTTP status, so it is not a status-less terminal
                             # and must stay out of the soft-overload window.

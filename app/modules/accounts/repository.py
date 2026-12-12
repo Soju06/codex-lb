@@ -209,10 +209,10 @@ class AccountsRepository:
         Unlike ``get_by_id`` (``session.get``), this never returns a cached
         identity-map object without hitting the database, so callers checking
         for concurrently rotated token material observe the latest committed
-        row.
+        row. Do not flush pending caller changes before reading it.
         """
         result = await self._session.execute(
-            select(Account).where(Account.id == account_id).execution_options(populate_existing=True)
+            select(Account).where(Account.id == account_id).execution_options(populate_existing=True, autoflush=False)
         )
         return result.scalar_one_or_none()
 

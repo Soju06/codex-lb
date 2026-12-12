@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.core.config.dashboard_overrides import effective_settings
 from app.core.config.settings import Settings, get_settings
 from app.core.timeout_invariants import (
     TIMEOUT_INVARIANT_RULES,
@@ -25,6 +26,22 @@ def test_default_settings_satisfy_timeout_invariants() -> None:
     settings = Settings()
     assert len(TIMEOUT_INVARIANT_RULES) == 13
     assert find_timeout_invariant_violations(settings) == []
+
+
+@pytest.mark.parametrize("source", ["env", "dashboard"])
+def test_inherited_compact_budget_preserves_existing_lease_ttl(monkeypatch, source: str) -> None:
+    monkeypatch.delenv("CODEX_LB_COMPACT_REQUEST_BUDGET_SECONDS", raising=False)
+    monkeypatch.delenv("CODEX_LB_PROXY_ACCOUNT_LEASE_TTL_SECONDS", raising=False)
+    if source == "env":
+        monkeypatch.setenv("CODEX_LB_PROXY_ACCOUNT_LEASE_TTL_SECONDS", "600")
+    settings = Settings(_env_file=None)
+    if source == "dashboard":
+        from app.db.models import DashboardSettings
+
+        settings = effective_settings(DashboardSettings(proxy_account_lease_ttl_seconds=600), settings)
+
+    assert settings.compact_request_budget_seconds == 600
+    validate_timeout_invariants(settings, strict=True)
 
 
 def _timeout_settings(**overrides: float | bool) -> SimpleNamespace:
@@ -53,7 +70,10 @@ def _timeout_settings(**overrides: float | bool) -> SimpleNamespace:
     ("rule_id", "overrides"),
     [
         ("upstream-connect-within-proxy-budget", {"upstream_connect_timeout_seconds": 601.0}),
-        ("upstream-connect-within-compact-budget", {"upstream_connect_timeout_seconds": 181.0}),
+        (
+            "upstream-connect-within-compact-budget",
+            {"upstream_connect_timeout_seconds": 181.0, "compact_request_budget_seconds": 180.0},
+        ),
         ("upstream-connect-within-transcription-budget", {"upstream_connect_timeout_seconds": 121.0}),
         # M1 stream/bridge budgets: connect 61 s fits every other budget but not a 60 s stream budget.
         (
@@ -76,7 +96,7 @@ def _timeout_settings(**overrides: float | bool) -> SimpleNamespace:
             {"http_responses_session_bridge_request_budget_seconds": 600.0},
         ),
         ("account-lease-ttl-covers-proxy-budget", {"proxy_account_lease_ttl_seconds": 599.0}),
-        ("account-lease-ttl-covers-compact-budget", {"proxy_account_lease_ttl_seconds": 179.0}),
+        ("account-lease-ttl-covers-compact-budget", {"proxy_account_lease_ttl_seconds": 899.0}),
         (
             "model-registry-snapshot-outlives-refresh-interval",
             {"model_registry_snapshot_max_age_seconds": 300.0},

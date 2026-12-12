@@ -1276,6 +1276,9 @@ class AutomationsService:
                 )
                 return self._to_run_data(completed)
             except RefreshError as exc:
+                if request_started_at is None and time.monotonic() >= deadline:
+                    last_error_code, last_error_message = claim_expired
+                    break
                 last_error_code = exc.code or "authentication_error"
                 last_error_message = exc.message
                 if self._is_retryable_account_failure(last_error_code):
@@ -1300,6 +1303,9 @@ class AutomationsService:
                     continue
                 break
             except Exception as exc:
+                if request_started_at is None and time.monotonic() >= deadline:
+                    last_error_code, last_error_message = claim_expired
+                    break
                 last_error_code = "automation_ping_failed"
                 last_error_message = str(exc) or "Automation ping failed"
                 if request_started_at is not None:

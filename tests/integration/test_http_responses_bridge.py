@@ -17502,7 +17502,6 @@ async def test_v1_responses_http_bridge_stream_cancel_retires_session(
         max_sessions=128,
         queue_limit=8,
     )
-    stream = cast(AsyncGenerator[str, None], stream)
 
     first_event = await stream.__anext__()
     assert "response.created" in first_event
@@ -21269,6 +21268,145 @@ async def test_http_bridge_zero_event_replay_respects_active_retry_circuit_coold
     assert len(first.sent_text) == 1
     assert second.sent_text == []
     assert "event=suppressed" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("framed", [True, False])
+async def test_owner_forward_confirmed_retry_give_up_yields_single_failed_event_without_done(
+    async_client,
+    monkeypatch,
+    framed,
+):
+    """A typed retry-layer give-up crosses the real owner route and client as one failed event.
+
+    The loopback origin forwards the signed request to the real
+    ``/internal/bridge/responses`` route and relays its actual body and
+    Content-Type. Only the service stream is stubbed, and it carries the typed
+    give-up with no JSON marker.
+    """
+    from aiohttp import web
+
+    from app.core.errors import TransportRetryExhaustedSse, response_failed_event
+    from app.core.utils.sse import format_sse_event
+    from app.modules.proxy import api as proxy_api_module
+    from app.modules.proxy.http_bridge_forwarding import (
+        HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE,
+        HTTP_BRIDGE_INTERNAL_FORWARD_PATH,
+        HTTPBridgeForwardContext,
+        HTTPBridgeOwnerClient,
+        build_owner_forward_headers,
+    )
+
+    owner_settings = _make_app_settings(
+        enabled=True,
+        instance_id="instance-a",
+        instance_ring=["instance-a", "instance-b"],
+    )
+    _install_proxy_settings(
+        monkeypatch,
+        app_settings=owner_settings,
+        dashboard_settings=_make_dashboard_settings(),
+    )
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: owner_settings)
+    await _import_account(
+        async_client,
+        "acc_owner_forward_give_up",
+        "owner-forward-give-up@example.com",
+    )
+
+    response_id = "resp_owner_give_up_1"
+    owner_blocks = [
+        format_sse_event(
+            {"type": "response.created", "response": {"id": response_id, "object": "response", "status": "in_progress"}}
+        ),
+        TransportRetryExhaustedSse(
+            format_sse_event(
+                response_failed_event(
+                    "upstream_unavailable", "Owner exhausted upstream retries", response_id=response_id
+                )
+            )
+        ),
+    ]
+
+    async def owner_service_stream(self, *args, **kwargs):
+        del self, args, kwargs
+        for block in owner_blocks:
+            yield block
+
+    monkeypatch.setattr(proxy_module.ProxyService, "stream_http_responses", owner_service_stream)
+
+    payload = proxy_module.ResponsesRequest.model_validate(
+        {"model": "gpt-5.3-codex-spark", "instructions": "Return exactly OK.", "input": "hello"}
+    )
+    context = HTTPBridgeForwardContext(
+        origin_instance="instance-b",
+        target_instance="instance-a",
+        codex_session_affinity=False,
+        downstream_turn_state=None,
+    )
+    headers = {"x-request-id": "origin-request", "user-agent": "codex_exec/0.153.4"}
+    if not framed:
+        with pytest.raises(proxy_module.ProxyResponseError) as exc:
+            await async_client.post(
+                HTTP_BRIDGE_INTERNAL_FORWARD_PATH,
+                json=payload.model_dump_for_forwarding(),
+                headers=build_owner_forward_headers(headers=headers, payload=payload, context=context),
+            )
+        assert exc.value.payload["error"]["code"] == "stream_incomplete"
+        return
+
+    seen_accept: list[str] = []
+    owner_content_types: list[str] = []
+    dropped_headers = {"host", "content-length", "connection", "transfer-encoding", "accept-encoding"}
+
+    async def origin_loopback_handler(request: web.Request) -> web.Response:
+        seen_accept.append(request.headers.get("Accept", ""))
+        owner_response = await async_client.post(
+            HTTP_BRIDGE_INTERNAL_FORWARD_PATH,
+            content=await request.read(),
+            headers={key: value for key, value in request.headers.items() if key.lower() not in dropped_headers},
+        )
+        assert owner_response.status_code == 200, owner_response.text
+        owner_content_types.append(owner_response.headers["content-type"])
+        return web.Response(
+            body=owner_response.content, headers={"Content-Type": owner_response.headers["content-type"]}
+        )
+
+    loopback_app = web.Application()
+    loopback_app.router.add_post(HTTP_BRIDGE_INTERNAL_FORWARD_PATH, origin_loopback_handler)
+    runner = web.AppRunner(loopback_app)
+    await runner.setup()
+    try:
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = runner.addresses[0][1]
+        owner_stream = HTTPBridgeOwnerClient().stream_responses(
+            owner_endpoint=f"http://127.0.0.1:{port}",
+            payload=payload,
+            headers=headers,
+            context=context,
+            request_started_at=time.monotonic(),
+        )
+        blocks = [
+            block
+            async for block in proxy_api_module._normalize_public_responses_stream(
+                owner_stream,
+                enforce_openai_sdk_contract=False,
+                preserve_native_failure_lifecycle=True,
+            )
+        ]
+    finally:
+        await runner.cleanup()
+
+    assert seen_accept == [HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE]
+    assert [value.split(";", 1)[0] for value in owner_content_types] == [HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE]
+    assert not any("[DONE]" in block for block in blocks)
+    events = [json.loads(block.split("data: ", 1)[1]) for block in blocks]
+    failed = [event for event in events if event["type"] == "response.failed"]
+    assert len(failed) == 1
+    assert failed[0]["response"]["id"] == response_id
+    assert failed[0]["response"]["error"]["code"] == "upstream_unavailable"
+    assert events[-1] is failed[0]
 
 
 @pytest.mark.asyncio

@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from app.db.models import Account, AccountStatus, UsageHistory
+from app.db.models import Account, AccountStatus, AdditionalUsageHistory, UsageHistory
 from app.modules.proxy._load_balancer import quota_recovery
 from app.modules.proxy._load_balancer.types import RuntimeState
 
@@ -181,3 +181,121 @@ def test_account_summary_projects_active_account_runtime_cooldown(monkeypatch) -
         routing_runtime={account.id: runtime},
     )[0]
     assert released_summary.status == "active"
+
+
+@pytest.mark.parametrize("hold_pool", ["standard", None])
+def test_runtime_recovery_does_not_clear_standard_hold_from_additional_pool_sample(hold_pool: str | None) -> None:
+    now = 1_800_000_000.0
+    account = Account(id="std-hold", status=AccountStatus.ACTIVE, blocked_at=None, plan_type="pro")
+    runtime = RuntimeState(
+        blocked_at=now - 20,
+        reset_at=now + 3600,
+        cooldown_until=now + 120,
+        last_error_at=now - 10,
+        error_count=5,
+        quota_error_count=1,
+        last_non_quota_error_at=now - 15,
+        quota_hold_pool=hold_pool,
+    )
+    additional_entry = AdditionalUsageHistory(
+        account_id=account.id,
+        quota_key="codex_spark",
+        limit_name="codex_other",
+        metered_feature="codex_bengalfox",
+        window="primary",
+        used_percent=0.0,
+        reset_at=int(now + 3600),
+        recorded_at=datetime.fromtimestamp(now - 1, timezone.utc).replace(tzinfo=None),
+    )
+
+    holds = quota_recovery.recovered_runtime_holds(account, runtime, additional_entry, 300, None, now=now)
+    assert holds == (now + 3600, now - 20, now + 120)
+    assert runtime.error_count == 5
+    assert runtime.quota_error_count == 1
+    assert runtime.last_error_at == now - 10
+    assert runtime.blocked_at == now - 20
+
+    standard_entry = UsageHistory(
+        account_id=account.id,
+        window="primary",
+        window_minutes=300,
+        used_percent=0.0,
+        reset_at=int(now + 3600),
+        recorded_at=datetime.fromtimestamp(now - 1, timezone.utc).replace(tzinfo=None),
+    )
+    assert quota_recovery.recovered_runtime_holds(account, runtime, standard_entry, 300, None, now=now) == (
+        None,
+        None,
+        None,
+    )
+    assert runtime.error_count == 4
+    assert runtime.quota_error_count == 0
+    assert runtime.last_error_at == now - 15
+    assert runtime.quota_hold_pool is None
+
+
+def test_runtime_recovery_does_not_clear_additional_hold_from_standard_or_other_pool_sample() -> None:
+    now = 1_800_000_000.0
+    account = Account(id="add-hold", status=AccountStatus.ACTIVE, blocked_at=None, plan_type="pro")
+    runtime = RuntimeState(
+        blocked_at=now - 20,
+        reset_at=now + 3600,
+        cooldown_until=now + 120,
+        last_error_at=now - 10,
+        error_count=3,
+        quota_error_count=1,
+        last_non_quota_error_at=now - 15,
+        quota_hold_pool="additional:codex_spark",
+    )
+    standard_entry = UsageHistory(
+        account_id=account.id,
+        window="primary",
+        window_minutes=300,
+        used_percent=0.0,
+        reset_at=int(now + 3600),
+        recorded_at=datetime.fromtimestamp(now - 1, timezone.utc).replace(tzinfo=None),
+    )
+    other_additional_entry = AdditionalUsageHistory(
+        account_id=account.id,
+        quota_key="other_pool",
+        limit_name="other_pool",
+        metered_feature="other_pool",
+        window="primary",
+        used_percent=0.0,
+        reset_at=int(now + 3600),
+        recorded_at=datetime.fromtimestamp(now - 1, timezone.utc).replace(tzinfo=None),
+    )
+    matching_additional_entry = AdditionalUsageHistory(
+        account_id=account.id,
+        quota_key="codex_spark",
+        limit_name="codex_other",
+        metered_feature="codex_bengalfox",
+        window="primary",
+        used_percent=0.0,
+        reset_at=int(now + 3600),
+        recorded_at=datetime.fromtimestamp(now - 1, timezone.utc).replace(tzinfo=None),
+    )
+
+    assert quota_recovery.recovered_runtime_holds(account, runtime, standard_entry, 300, None, now=now) == (
+        now + 3600,
+        now - 20,
+        now + 120,
+    )
+    assert quota_recovery.recovered_runtime_holds(account, runtime, other_additional_entry, 300, None, now=now) == (
+        now + 3600,
+        now - 20,
+        now + 120,
+    )
+    assert runtime.error_count == 3
+    assert runtime.quota_error_count == 1
+    assert runtime.quota_hold_pool == "additional:codex_spark"
+
+    assert quota_recovery.recovered_runtime_holds(account, runtime, matching_additional_entry, 300, None, now=now) == (
+        None,
+        None,
+        None,
+    )
+    assert runtime.error_count == 2
+    assert runtime.quota_error_count == 0
+    assert runtime.last_error_at == now - 15
+    assert runtime.quota_hold_pool is None

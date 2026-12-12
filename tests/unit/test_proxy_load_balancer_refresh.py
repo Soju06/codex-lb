@@ -4418,3 +4418,181 @@ async def test_api_key_enforced_priority_tier_still_routes_a_model_without_prior
     assert selection.error_code is None
     assert selection.account is not None
     assert selection.account.id == account.id
+
+
+@pytest.mark.asyncio
+async def test_additional_pool_sample_does_not_clear_standard_runtime_quota_hold() -> None:
+    account = _make_account("acc-std-hold-isolation", email="std-hold@example.com")
+    account.plan_type = "plus"
+    now = utcnow()
+    now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
+    accounts_repo = StubAccountsRepository([account])
+    usage_repo = StubUsageRepository(
+        primary={
+            account.id: UsageHistory(
+                id=101,
+                account_id=account.id,
+                recorded_at=now - timedelta(seconds=30),
+                window="primary",
+                used_percent=100.0,
+                reset_at=now_epoch + 3600,
+                window_minutes=300,
+            )
+        },
+        secondary={
+            account.id: UsageHistory(
+                id=102,
+                account_id=account.id,
+                recorded_at=now - timedelta(seconds=30),
+                window="secondary",
+                used_percent=20.0,
+                reset_at=now_epoch + 86400,
+                window_minutes=10080,
+            )
+        },
+    )
+    additional_usage_repo = StubAdditionalUsageRepository(
+        primary={
+            account.id: _additional_entry(
+                103,
+                account_id=account.id,
+                window="primary",
+                used_percent=5.0,
+                reset_at=now_epoch + 3600,
+                recorded_at=now + timedelta(seconds=10),
+            )
+        }
+    )
+    balancer = LoadBalancer(
+        lambda: _repo_factory(accounts_repo, usage_repo, StubStickySessionsRepository(), additional_usage_repo)
+    )
+
+    await balancer.mark_rate_limit(account, {"message": "Try again in 120s"})
+    runtime = balancer._runtime[account.id]
+    assert runtime.quota_hold_pool == "standard"
+    assert runtime.quota_error_count == 1
+    assert runtime.error_count == 1
+
+    # Simulate cooldown elapsed with persisted block marker cleared while runtime hold remains.
+    account.blocked_at = None
+    runtime.cooldown_until = now_epoch - 1
+
+    additional_selection = await balancer.select_account(additional_limit_name="codex_spark")
+    assert additional_selection.account is not None
+    assert runtime.blocked_at is not None
+    assert runtime.quota_error_count == 1
+    assert runtime.error_count == 1
+    assert runtime.quota_hold_pool == "standard"
+
+    standard_blocked = await balancer.select_account()
+    assert standard_blocked.account is None
+    assert runtime.quota_error_count == 1
+
+    usage_repo._primary[account.id] = UsageHistory(
+        id=104,
+        account_id=account.id,
+        recorded_at=now + timedelta(seconds=20),
+        window="primary",
+        used_percent=10.0,
+        reset_at=now_epoch + 3600,
+        window_minutes=300,
+    )
+    usage_repo._secondary[account.id] = UsageHistory(
+        id=105,
+        account_id=account.id,
+        recorded_at=now + timedelta(seconds=20),
+        window="secondary",
+        used_percent=10.0,
+        reset_at=now_epoch + 86400,
+        window_minutes=10080,
+    )
+    standard_recovered = await balancer.select_account()
+    assert standard_recovered.account is not None
+    assert standard_recovered.account.id == account.id
+    assert runtime.blocked_at is None
+    assert runtime.quota_error_count == 0
+    assert runtime.error_count == 0
+    assert runtime.quota_hold_pool is None
+
+
+@pytest.mark.asyncio
+async def test_standard_pool_sample_does_not_clear_additional_runtime_quota_hold() -> None:
+    account = _make_account("acc-add-hold-isolation", email="add-hold@example.com")
+    account.plan_type = "pro"
+    now = utcnow()
+    now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
+    accounts_repo = StubAccountsRepository([account])
+    usage_repo = StubUsageRepository(
+        primary={
+            account.id: UsageHistory(
+                id=201,
+                account_id=account.id,
+                recorded_at=now + timedelta(seconds=20),
+                window="primary",
+                used_percent=5.0,
+                reset_at=now_epoch + 3600,
+                window_minutes=300,
+            )
+        },
+        secondary={
+            account.id: UsageHistory(
+                id=202,
+                account_id=account.id,
+                recorded_at=now + timedelta(seconds=20),
+                window="secondary",
+                used_percent=5.0,
+                reset_at=now_epoch + 86400,
+                window_minutes=10080,
+            )
+        },
+    )
+    additional_usage_repo = StubAdditionalUsageRepository(
+        primary={
+            account.id: _additional_entry(
+                203,
+                account_id=account.id,
+                window="primary",
+                used_percent=5.0,
+                reset_at=now_epoch + 3600,
+                recorded_at=now - timedelta(seconds=10),
+            )
+        }
+    )
+    balancer = LoadBalancer(
+        lambda: _repo_factory(accounts_repo, usage_repo, StubStickySessionsRepository(), additional_usage_repo)
+    )
+
+    await balancer.mark_rate_limit(account, {"message": "Try again in 120s"}, additional_limit_name="codex_spark")
+    runtime = balancer._runtime[account.id]
+    assert account.status == AccountStatus.ACTIVE
+    assert runtime.quota_hold_pool == "additional:codex_spark"
+    assert runtime.quota_error_count == 1
+    assert accounts_repo.status_updates == []
+
+    standard_selection = await balancer.select_account()
+    assert standard_selection.account is not None
+    assert standard_selection.account.id == account.id
+    assert runtime.blocked_at is not None
+    assert runtime.quota_error_count == 1
+    assert runtime.quota_hold_pool == "additional:codex_spark"
+    assert accounts_repo.status_updates == []
+
+    additional_blocked = await balancer.select_account(additional_limit_name="codex_spark")
+    assert additional_blocked.account is None
+    assert runtime.quota_error_count == 1
+
+    additional_usage_repo._primary[account.id] = _additional_entry(
+        204,
+        account_id=account.id,
+        window="primary",
+        used_percent=5.0,
+        reset_at=now_epoch + 3600,
+        recorded_at=now + timedelta(seconds=30),
+    )
+    additional_recovered = await balancer.select_account(additional_limit_name="codex_spark")
+    assert additional_recovered.account is not None
+    assert additional_recovered.account.id == account.id
+    assert runtime.blocked_at is None
+    assert runtime.quota_error_count == 0
+    assert runtime.error_count == 0
+    assert runtime.quota_hold_pool is None

@@ -39,7 +39,9 @@ from app.core.usage.models import UsagePayload
 from app.core.utils.time import naive_utc_to_epoch, to_utc_naive, utcnow
 from app.db.models import Account, AccountStatus, DashboardSettings
 from app.db.session import get_background_session
+from app.db.snapshot import clone_row
 from app.modules.accounts.auth_manager import AuthManager
+from app.modules.accounts.background_repository import BackgroundAccountsRepository
 from app.modules.accounts.deletion import request_account_deletion_run
 from app.modules.accounts.mappers import build_account_summaries, build_account_usage_trends
 from app.modules.accounts.repository import AccountsRepository
@@ -75,7 +77,7 @@ from app.modules.usage.additional_quota_keys import (
     get_additional_display_label_for_quota_key,
     get_additional_quota_routing_policy,
 )
-from app.modules.usage.background_repository import BackgroundUsageRepository
+from app.modules.usage.background_repository import BackgroundAdditionalUsageRepository, BackgroundUsageRepository
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
 from app.modules.usage.updater import (
     AdditionalUsageRepositoryPort,
@@ -367,8 +369,15 @@ class AccountsService:
 
         usage_written = False
         if upstream_response.code in ("reset", "already_redeemed") and self._usage_repo and self._usage_updater:
-            usage_written = await self._usage_updater.wake_and_refresh(
-                account,
+            # Own session: a failed recovery write/rollback must not abort the
+            # request transaction (PostgreSQL) used by the reads below.
+            recovery_updater = UsageUpdater(
+                BackgroundUsageRepository(),
+                BackgroundAccountsRepository(),
+                BackgroundAdditionalUsageRepository() if self._additional_usage_repo is not None else None,
+            )
+            usage_written = await recovery_updater.wake_and_refresh(
+                clone_row(account),
                 reset_credit_redemption=(
                     ResetCreditRedemption(started_at=redeem_started_at, baseline_reset_at=reset_credit_baseline)
                     if upstream_response.code == "reset" and upstream_response.windows_reset > 0
@@ -377,7 +386,7 @@ class AccountsService:
             )
             get_account_selection_cache().invalidate()
 
-        refreshed = await self._repo.get_by_id(account_id) or account
+        refreshed = await self._repo.get_by_id_fresh(account_id) or account
         primary_after, secondary_after = await self._latest_usage_percents(account_id)
 
         return AccountUsageResetConsumeResponse(

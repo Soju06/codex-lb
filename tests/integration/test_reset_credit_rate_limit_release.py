@@ -1036,3 +1036,45 @@ async def test_relative_baseline_cannot_prove_reset_of_blocked_window(async_clie
     response = await async_client.post(f"/api/accounts/{account_id}/rate-limit-reset-credits/consume")
     assert response.status_code == 200, response.text
     await _assert_rate_limited(account_id)
+
+
+@pytest.mark.asyncio
+async def test_failed_recovery_status_update_leaves_dashboard_usage_reads_usable(async_client, monkeypatch) -> None:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.modules.accounts import service as accounts_service_module
+    from app.modules.accounts.repository import AccountsRepository
+
+    account_id = await _blocked_account(async_client, "recovery-update-failed")
+    await _patch_usage_fetch(monkeypatch)
+
+    async def _consume(*_args, **_kwargs):
+        return ConsumeRateLimitResetCreditResponse(code="reset", windows_reset=1)
+
+    monkeypatch.setattr(accounts_service_module, "consume_rate_limit_reset_credit", _consume)
+
+    real_execute = AsyncSession.execute
+    failed_sessions: set[int] = set()
+    update_sessions: list[AsyncSession] = []
+
+    async def _guard_execute(self: AsyncSession, *args, **kwargs):
+        if id(self) in failed_sessions:
+            raise OperationalError("SELECT", {}, Exception("current transaction is aborted"))
+        return await real_execute(self, *args, **kwargs)
+
+    async def _failing_update(self: AccountsRepository, *args, **kwargs):
+        update_sessions.append(self.session)
+        failed_sessions.add(id(self.session))
+        raise OperationalError("UPDATE accounts", {}, Exception("canceling statement due to statement timeout"))
+
+    monkeypatch.setattr(AsyncSession, "execute", _guard_execute)
+    monkeypatch.setattr(AccountsRepository, "update_status_if_current", _failing_update)
+
+    response = await async_client.post(f"/api/accounts/{account_id}/usage-reset-credits/consume")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == "reset"
+    assert body["usageWritten"] is False
+    assert body["accountStatusAfter"] == "rate_limited"
+    assert body["primaryUsedPercentAfter"] == 0.0
+    assert len(update_sessions) == 1

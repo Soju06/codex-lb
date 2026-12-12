@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 
 import aiohttp
 from aiohttp_socks import ProxyConnector
+from multidict import CIMultiDict
 from python_socks import ProxyType
 from yarl import URL
 
@@ -254,8 +255,11 @@ class CodexClient:
         if native_sse is not None and buffer_response:
             raise ValueError("Native SSE framing requires buffer_response=False")
         _reject_reserved(kwargs)
-        native_request = _prepare_native_request(url, kwargs)
-        aiohttp_kwargs = dict(kwargs)
+        request_kwargs = dict(kwargs)
+        if native_sse is not None and native_sse.interpret_responses:
+            request_kwargs["headers"] = _normalize_stream_response_encoding(request_kwargs.get("headers"))
+        native_request = _prepare_native_request(url, request_kwargs)
+        aiohttp_kwargs = dict(request_kwargs)
         _normalize_aiohttp_request_kwargs(aiohttp_kwargs)
         endpoints = (route.endpoint, *route.fallbacks)
         _reject_credentialed_plaintext_target(url, endpoints)
@@ -681,6 +685,19 @@ def _prepare_native_request(
         connect_timeout_seconds=connect_timeout_seconds,
         response_head_timeout_seconds=response_head_timeout_seconds,
     )
+
+
+def _normalize_stream_response_encoding(headers: Any) -> Any:
+    normalized = CIMultiDict(headers) if headers is not None else CIMultiDict()
+    normalized["Accept-Encoding"] = "identity"
+    # The native protocol represents headers as a map. Keep pair inputs on
+    # aiohttp and preserve repeated fields that a map cannot carry.
+    if (headers is not None and not isinstance(headers, Mapping)) or len({name.lower() for name in normalized}) != len(
+        normalized
+    ):
+        # aiohttp groups repeated fields by their spelling when adding session defaults.
+        return [(name.lower(), value) for name, value in normalized.items()]
+    return normalized
 
 
 def _native_timeout_parts(value: Any) -> tuple[float | None, float | None, float | None] | None:

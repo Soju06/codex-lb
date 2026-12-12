@@ -8,7 +8,7 @@ import time
 from collections.abc import AsyncIterator, Iterator, Mapping
 from datetime import timedelta
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -20,6 +20,7 @@ import app.modules.proxy.downstream_delivery as downstream_delivery_module
 import app.modules.proxy.service as proxy_module
 from app.core.auth import generate_unique_account_id
 from app.core.auth.refresh import RefreshError, TokenRefreshResult
+from app.core.clients.http import get_http_client
 from app.core.config.settings import Settings
 from app.core.crypto import TokenEncryptor
 from app.core.http_protocol import HTTP_DISCONNECTED_STATE
@@ -29,9 +30,13 @@ from app.core.types import JsonValue
 from app.core.utils.time import utcnow
 from app.db.models import Account, AccountStatus, DashboardSettings, RequestLog, StickySessionKind
 from app.db.session import SessionLocal
+from app.dependencies import get_proxy_service_for_app
 from app.modules.accounts import auth_manager as auth_manager_module
 from app.modules.api_keys.service import ApiKeyUsageReservationData
+from app.modules.proxy._service import request_log as request_log_module
+from app.modules.proxy._service.streaming import helpers as streaming_helpers_module
 from app.modules.proxy._service.streaming import retry as streaming_retry_module
+from app.modules.proxy.affinity import _extract_model_class
 from app.modules.proxy.downstream_delivery import (
     OUTCOME_TERMINAL_AFTER_DISCONNECT,
     OUTCOME_TERMINAL_WRITTEN,
@@ -39,8 +44,252 @@ from app.modules.proxy.downstream_delivery import (
 )
 from app.modules.request_logs.repository import RequestLogsRepository
 from app.modules.usage.repository import AdditionalUsageRepository
+from tests.simulation.virtual_time import VirtualClock
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "distinct_phases",
+        "retry",
+        "zero_created",
+        "missing_created",
+        "mismatched_created",
+        "keepalive_token",
+        "empty",
+        "no_headers",
+        "oversized",
+        "upstream_error",
+        "normalized_upstream_error",
+        "normalized_keepalive_error",
+    ],
+)
+async def test_http_phase_timings_use_observed_upstream_events_and_persist(
+    async_client, app_instance, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    auth = _make_auth_json("phase-account", "phase-timing@example.com")
+    imported = await async_client.post(
+        "/api/accounts/import", files={"auth_json": ("auth.json", json.dumps(auth), "application/json")}
+    )
+    assert imported.status_code == 200
+    dashboard_settings = await proxy_module.get_settings_cache().get()
+    dashboard_settings.upstream_stream_transport = "http"
+    proxy_module.get_settings().proxy_request_budget_seconds = 4.0
+    monkeypatch.setattr(proxy_client_module, "discover_native_egress_client", lambda: None)
+
+    # Inject the service clock used by the production timing seam; asyncio's
+    # scheduler and real deadlines remain untouched.
+    started_at = time.monotonic()
+    clock = VirtualClock(monotonic_value=started_at, epoch_value=time.time())
+    service = get_proxy_service_for_app(app_instance)
+    service._clock = clock
+    admission = service._get_work_admission()
+    acquire = admission.acquire_response_create
+    calls = 0
+
+    if case == "retry":
+        retry_auth = _make_auth_json("phase-retry-account", "phase-retry@example.com")
+        imported = await async_client.post(
+            "/api/accounts/import", files={"auth_json": ("auth.json", json.dumps(retry_auth), "application/json")}
+        )
+        assert imported.status_code == 200
+
+    async def timed_admission(*args, **kwargs):
+        lease = await acquire(*args, **kwargs)
+        clock.step_to(started_at + 0.5 + (0.75 * calls if case == "retry" else 0))
+        return lease
+
+    monkeypatch.setattr(admission, "acquire_response_create", timed_admission)
+    created = 'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_http_phase"}}\n\n'
+    delta = 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hello"}\n\n'
+    fast_delta = (
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta", "delta":" world\\n"}\n\n'
+    )
+    completed = (
+        'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_http_phase",'
+        '"object":"response","status":"completed","usage":{"input_tokens":2,"output_tokens":2}}}\n\n'
+    )
+    blocks = [(1.5, delta), (1.75, fast_delta), (2.0, completed)]
+    expected_first, expected_created, expected_ttft = 250, None, 1000
+    if case in {"distinct_phases", "retry"}:
+        blocks[:0] = [
+            (0.75, 'event: response.in_progress\ndata: {"type":"response.in_progress"}\n\n'),
+            (1.0, created),
+        ]
+        expected_created = 500
+        if case == "distinct_phases":
+            blocks[:0] = [
+                (0.55, "event: codex.keepalive\ndata: {}\n\n"),
+                (0.575, "event:codex.keepalive\ndata: {}\n\n"),
+                (0.6, "event: codex.keepalive\r\ndata: {}\r\n\r\n"),
+                (0.625, "data: {}\nevent: codex.keepalive\n\n"),
+            ]
+        if case == "retry":
+            blocks = [(offset + 1.0, block) for offset, block in blocks]
+            expected_first, expected_created, expected_ttft = 500, 750, 1250
+    elif case == "zero_created":
+        blocks[:0] = [(0.5, created), (0.75, created)]
+        expected_first = expected_created = 0
+    elif case in {"missing_created", "mismatched_created", "keepalive_token"}:
+        blocks[0] = (0.75, delta)
+        expected_ttft = 250
+        if case == "mismatched_created":
+            blocks.insert(1, (1.0, created.replace("event: response.created", "event: response.output_text.delta")))
+            expected_created = 500
+        if case == "keepalive_token":
+            blocks[:0] = [
+                (0.625, 'event: codex.keepalive\ndata: {"type":"response.output_text.delta","delta":"heartbeat"}\n\n'),
+                (0.6875, 'event: codex.keepalive\ndata: {"type":"response.output_text.delta","delta":"heartbeat"}\n\n'),
+            ]
+            expected_ttft = 125
+    elif case in {"empty", "no_headers"}:
+        blocks = []
+        expected_first = expected_ttft = None
+    elif case == "oversized":
+        monkeypatch.setattr(proxy_client_module, "MAX_SSE_EVENT_BYTES", 1024)
+        blocks = [(0.75, 'data: {"type":"response.output_text.delta","delta":"' + "x" * 2048 + '"}\n\n')]
+        expected_first = expected_ttft = None
+    elif case in {"normalized_upstream_error", "normalized_keepalive_error"}:
+        blocks = [
+            (0.75, 'data: {"error":{"code":"server_error","message":"Upstream failure","type":"server_error"}}\n\n')
+        ]
+        expected_ttft = None
+        if case == "normalized_keepalive_error":
+            blocks = [(offset, "event: codex.keepalive\n" + block) for offset, block in blocks]
+            expected_first = None
+    else:
+        blocks = [
+            (
+                0.75,
+                'event: response.failed\ndata: {"type":"response.failed","response":{"id":"resp_http_phase",'
+                '"error":{"code":"stream_incomplete","message":"Upstream failure","type":"server_error"}}}\n\n',
+            )
+        ]
+        expected_ttft = None
+
+    class ScriptedContent:
+        def __init__(self, response_blocks: list[tuple[float, str]]) -> None:
+            self._blocks = response_blocks
+
+        async def iter_chunked(self, _size):
+            for offset, block in self._blocks:
+                clock.step_to(started_at + offset)
+                yield block.encode()
+
+    class ScriptedResponse:
+        status = 200
+        headers = {"content-type": "text/event-stream"}
+
+        def __init__(self, response_blocks: list[tuple[float, str]]) -> None:
+            self.content = ScriptedContent(response_blocks)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+    def scripted_post(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if case == "no_headers":
+            raise proxy_client_module.aiohttp.SocketTimeoutError("Timeout on reading data from socket")
+        if case == "retry" and calls == 1:
+            return ScriptedResponse(
+                [
+                    (
+                        0.75,
+                        'event: response.failed\ndata: {"type":"response.failed","response":'
+                        '{"id":"resp_http_phase_failed","error":{"code":"usage_limit_reached",'
+                        '"message":"You have hit your ChatGPT usage limit. Try again later.",'
+                        '"type":"server_error"}}}\n\n',
+                    )
+                ]
+            )
+        return ScriptedResponse(blocks)
+
+    monkeypatch.setattr(get_http_client().session, "post", scripted_post)
+    parsed_lines: list[str] = []
+    parse = streaming_helpers_module.parse_sse_data_json
+
+    def observed_parse(line: str):
+        parsed_lines.append(line)
+        return parse(line)
+
+    monkeypatch.setattr(streaming_helpers_module, "parse_sse_data_json", observed_parse)
+
+    def phase_samples() -> dict[tuple[str, str], float]:
+        metric = request_log_module.proxy_phase_latency_seconds
+        if metric is None:
+            return {}
+        return {
+            (sample.name, sample.labels["phase"]): float(sample.value)
+            for family in cast(Any, metric).collect()
+            for sample in family.samples
+            if sample.name.endswith(("_sum", "_count"))
+            and sample.labels["transport"] == "http"
+            and sample.labels["upstream_transport"] == "http"
+            and sample.labels["model_class"] == _extract_model_class("gpt-5.4")
+        }
+
+    before_metrics = phase_samples()
+
+    async def request():
+        return await async_client.post(
+            "/v1/responses"
+            if case in {"empty", "no_headers", "oversized", "normalized_upstream_error", "normalized_keepalive_error"}
+            else "/backend-api/codex/responses",
+            json={"model": "gpt-5.4", "instructions": "hi", "input": [], "stream": True},
+            headers={"user-agent": "codex_cli_rs/0.153.2", "x-request-id": "req_http_phase"},
+        )
+
+    response = await request()
+    assert calls == (2 if case == "retry" else 1)
+    assert await service.drain_persistence_tasks(timeout_seconds=5)
+    async with SessionLocal() as session:
+        statement = select(RequestLog).where(RequestLog.account_id.is_not(None)).order_by(RequestLog.latency_queue_ms)
+        rows = (await session.execute(statement)).scalars().all()
+    assert len(rows) == calls
+    if case == "retry":
+        failed = rows[0]
+        assert failed.status == "error"
+        assert failed.error_code == "usage_limit_reached"
+        assert failed.latency_queue_ms == 500
+        assert failed.latency_first_upstream_event_ms == 250
+        assert failed.latency_response_created_ms is None
+        assert failed.latency_first_token_ms is None
+        assert failed.account_id != rows[1].account_id
+    row = rows[-1]
+    assert row.latency_queue_ms == (1250 if case == "retry" else 500)
+    assert row.latency_first_token_ms == expected_ttft
+    assert row.latency_first_upstream_event_ms == expected_first
+    assert row.latency_response_created_ms == expected_created
+    if case == "oversized":
+        event = _extract_first_event(response.text.splitlines())
+        assert event["response"]["error"]["code"] == "stream_event_too_large"
+        # is_local synthetic failures must not stamp first-upstream phase (outside
+        # SYNTHETIC_TRANSPORT_FAILURE_CODES; only is_local protects the metric).
+        assert row.latency_first_upstream_event_ms is None
+    if expected_ttft is not None:
+        assert response is not None
+        assert response.status_code == 200
+        assert fast_delta not in parsed_lines, "Later token frames must bypass payload parsing"
+        assert fast_delta in response.text
+    after_metrics = phase_samples()
+    if request_log_module.PROMETHEUS_AVAILABLE:
+        for phase, expected in (("first_upstream_event", expected_first), ("response_created", expected_created)):
+            observations = [expected] if expected is not None else []
+            if case == "retry" and phase == "first_upstream_event":
+                observations.append(250)
+            count_key = ("codex_lb_proxy_phase_latency_seconds_count", phase)
+            sum_key = ("codex_lb_proxy_phase_latency_seconds_sum", phase)
+            assert after_metrics.get(count_key, 0) - before_metrics.get(count_key, 0) == len(observations)
+            assert after_metrics.get(sum_key, 0) - before_metrics.get(sum_key, 0) == pytest.approx(
+                sum(observations) / 1000
+            )
 
 
 def _encode_jwt(payload: dict) -> str:
@@ -806,6 +1055,197 @@ async def test_proxy_responses_repeated_401_after_refresh_fails_over(async_clien
     assert captured_account_ids[:2] == [invalidated_account_id, invalidated_account_id]
     assert len(captured_account_ids) == 3
     assert captured_account_ids[2] != invalidated_account_id
+
+
+@pytest.mark.asyncio
+async def test_proxy_responses_revoked_token_event_retires_account_and_fails_over(async_client, monkeypatch):
+    account_ids: list[str] = []
+    for suffix in ("a", "b"):
+        raw_account_id = f"acc_stream_token_revoked_{suffix}"
+        email = f"stream-token-revoked-{suffix}@example.com"
+        auth_json = _make_auth_json(raw_account_id, email)
+        response = await async_client.post(
+            "/api/accounts/import",
+            files={"auth_json": (f"auth-{suffix}.json", json.dumps(auth_json), "application/json")},
+        )
+        assert response.status_code == 200
+        account_ids.append(generate_unique_account_id(raw_account_id, email))
+
+    captured_account_ids: list[str | None] = []
+    captured_payloads: list[ResponsesRequest] = []
+    revoked_upstream_account_id: str | None = None
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **kwargs):
+        del headers, access_token, base_url, raise_for_status, kwargs
+        nonlocal revoked_upstream_account_id
+        if revoked_upstream_account_id is None:
+            revoked_upstream_account_id = account_id
+        captured_account_ids.append(account_id)
+        captured_payloads.append(payload)
+        if account_id == revoked_upstream_account_id:
+            yield (
+                'data: {"type":"response.failed","sequence_number":2,'
+                '"response":{"id":"resp_token_revoked","status":"failed",'
+                '"error":{"code":"token_revoked","type":"authentication_error",'
+                '"message":"Encountered invalidated oauth token for user, failing request"}}}\n\n'
+            )
+            return
+        yield (
+            'data: {"type":"response.completed","response":{"id":"resp_token_revoked_failover",'
+            '"object":"response","status":"completed","usage":{"input_tokens":2,"output_tokens":1}}}\n\n'
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json={
+            "model": "gpt-5.6-sol",
+            "instructions": "hi",
+            "input": [
+                {"type": "message", "role": "user", "content": "first question"},
+                {
+                    "type": "reasoning",
+                    "id": "rs_revoked_owner",
+                    "encrypted_content": "opaque-state",
+                    "summary": [],
+                },
+                {
+                    "type": "message",
+                    "id": "msg_revoked_owner",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "prior answer"}],
+                },
+                {"type": "message", "role": "user", "content": "continue"},
+            ],
+            "stream": True,
+            "prompt_cache_key": "stream-token-revoked-sticky",
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        lines = [line async for line in resp.aiter_lines() if line]
+
+    event = _extract_first_event(lines)
+    assert event["type"] == "response.completed"
+    assert event["response"]["id"] == "resp_token_revoked_failover"
+    assert captured_account_ids[0] == revoked_upstream_account_id
+    assert captured_account_ids[1] != revoked_upstream_account_id
+    initial_input = captured_payloads[0].input
+    replay_input = captured_payloads[1].input
+    assert isinstance(initial_input, list)
+    assert isinstance(replay_input, list)
+    assert any(isinstance(item, dict) and item.get("type") == "reasoning" for item in initial_input)
+    assert all(not isinstance(item, dict) or item.get("type") != "reasoning" for item in replay_input)
+    assert all(not isinstance(item, dict) or "id" not in item for item in replay_input)
+
+    async with SessionLocal() as session:
+        accounts = {account.id: account for account in (await session.execute(select(Account))).scalars().all()}
+    revoked_account = next(
+        account for account in accounts.values() if account.chatgpt_account_id == revoked_upstream_account_id
+    )
+    assert revoked_account.id in account_ids
+    assert revoked_account.status == AccountStatus.REAUTH_REQUIRED
+    assert revoked_account.deactivation_reason == "Authentication token revoked - re-login required"
+
+
+@pytest.mark.asyncio
+async def test_proxy_responses_visible_token_revocation_does_not_replay(async_client, monkeypatch):
+    for account_id in ("acc_revoked_visible_a", "acc_revoked_visible_b"):
+        auth = _make_auth_json(account_id, f"{account_id}@example.com")
+        result = await async_client.post(
+            "/api/accounts/import",
+            files={"auth_json": ("auth.json", json.dumps(auth), "application/json")},
+        )
+        assert result.status_code == 200
+
+    dispatches: list[str | None] = []
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        dispatches.append(account_id)
+        yield 'data: {"type":"response.output_text.delta","delta":"visible"}\n\n'
+        raise proxy_module.ProxyResponseError(
+            401,
+            {"error": {"code": "token_revoked", "type": "authentication_error", "message": "token revoked"}},
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.6-sol", "instructions": "hi", "input": [], "stream": True},
+    ) as response:
+        assert response.status_code == 200
+        events = list(_iter_sse_events([line async for line in response.aiter_lines() if line]))
+
+    assert any(event.get("type") == "response.output_text.delta" and event["delta"] == "visible" for event in events)
+    assert events[-1]["type"] == "response.failed"
+    assert events[-1]["response"]["error"]["code"] == "token_revoked"
+    assert len(dispatches) == 1
+
+
+@pytest.mark.asyncio
+async def test_proxy_responses_hard_owner_token_revoked_preserves_auth_error(async_client, monkeypatch):
+    raw_account_id = "acc_stream_token_revoked_owner"
+    email = "stream-token-revoked-owner@example.com"
+    auth_json = _make_auth_json(raw_account_id, email)
+    response = await async_client.post(
+        "/api/accounts/import",
+        files={"auth_json": ("auth-owner.json", json.dumps(auth_json), "application/json")},
+    )
+    assert response.status_code == 200
+
+    internal_account_id = generate_unique_account_id(raw_account_id, email)
+    captured_account_ids: list[str | None] = []
+
+    async def resolve_owner(self, *, previous_response_id, api_key, session_id, surface):
+        del self, api_key, session_id, surface
+        assert previous_response_id == "resp_revoked_hard_owner"
+        return internal_account_id
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **kwargs):
+        del payload, headers, access_token, base_url, raise_for_status, kwargs
+        captured_account_ids.append(account_id)
+        yield (
+            'data: {"type":"response.failed","sequence_number":2,'
+            '"response":{"id":"resp_revoked_hard_owner_failure","status":"failed",'
+            '"error":{"code":"token_revoked","type":"authentication_error",'
+            '"message":"Encountered invalidated oauth token for user, failing request"}}}\n\n'
+        )
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_resolve_websocket_previous_response_owner", resolve_owner)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json={
+            "model": "gpt-5.6-sol",
+            "instructions": "continue",
+            "input": [],
+            "previous_response_id": "resp_revoked_hard_owner",
+            "stream": True,
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        lines = [line async for line in resp.aiter_lines() if line]
+
+    event = _extract_first_event(lines)
+    assert event["type"] == "response.failed"
+    assert event["response"]["error"] == {
+        "code": "token_revoked",
+        "message": "Encountered invalidated oauth token for user, failing request",
+        "type": "authentication_error",
+    }
+    assert captured_account_ids == [raw_account_id]
+
+    async with SessionLocal() as session:
+        account = await session.get(Account, internal_account_id)
+    assert account is not None
+    assert account.status == AccountStatus.REAUTH_REQUIRED
+    assert account.deactivation_reason == "Authentication token revoked - re-login required"
 
 
 @pytest.mark.asyncio

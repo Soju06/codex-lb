@@ -77,8 +77,9 @@ async def test_bridge_parses_complete_websocket_json_documents(
         routing=NativeWebSocketRoutingMetadata(response_id, None) if native else None,
     )
 
+    session = SimpleNamespace(pending_lock=anyio.Lock())
     await _HTTPBridgeUpstreamEventsMixin._process_http_bridge_upstream_text(
-        harness, cast(Any, None), text, message=message, scheduler=REAL_SCHEDULER, clock=REAL_CLOCK
+        harness, cast(Any, session), text, message=message, scheduler=REAL_SCHEDULER, clock=REAL_CLOCK
     )
 
     process.assert_awaited_once()
@@ -159,8 +160,9 @@ async def test_finite_numbers_and_nonfinite_words_in_strings_are_preserved(nativ
         routing=NativeWebSocketRoutingMetadata(None, None) if native else None,
     )
 
+    session = SimpleNamespace(pending_lock=anyio.Lock())
     await _HTTPBridgeUpstreamEventsMixin._process_http_bridge_upstream_text(
-        harness, cast(Any, None), text, message=message, scheduler=REAL_SCHEDULER, clock=REAL_CLOCK
+        harness, cast(Any, session), text, message=message, scheduler=REAL_SCHEDULER, clock=REAL_CLOCK
     )
 
     process.assert_awaited_once()

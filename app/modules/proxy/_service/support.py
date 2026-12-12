@@ -978,17 +978,18 @@ class _DeferredKeyedStreamHealthPenalty:
             return self.error
         has_metadata = "resets_at" in self.error or "resets_in_seconds" in self.error
         message_delay = parse_retry_after(self.error.get("message", ""))
-        deadline = upstream_reset_deadline(self.error, now=self.observed_at) if has_metadata else None
+        metadata_deadline = upstream_reset_deadline(self.error, now=self.observed_at) if has_metadata else None
+        deadline = metadata_deadline
         if deadline is None and failure["failure_class"] == "rate_limit" and message_delay is not None:
             deadline = upstream_reset_deadline({"resets_in_seconds": message_delay}, now=self.observed_at)
         if not has_metadata and (failure["failure_class"] != "rate_limit" or message_delay is None):
             return self.error
-        if deadline is not None and deadline <= now:
+        if metadata_deadline is not None and metadata_deadline <= now:
             return None
         error = self.error.copy()
         error.pop("resets_in_seconds", None)
         error.pop("resets_at", None)
-        if deadline is not None:
+        if deadline is not None and deadline > now:
             error["resets_at"] = deadline
         if message_delay is not None:
             error["ignore_message_retry_after"] = True

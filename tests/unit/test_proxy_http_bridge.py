@@ -46322,7 +46322,10 @@ def test_deferred_keyed_health_error_at_settlement_freezes_relative_reset_deadli
         "resets_at": observed_at + 300,
         "ignore_message_retry_after": True,
     }
-    assert message_only_penalty.error_at_settlement(observed_at + 300) is None
+    assert message_only_penalty.error_at_settlement(observed_at + 300) == {
+        "message": "Rate limited. Try again in 300s",
+        "ignore_message_retry_after": True,
+    }
 
     # A relative hint at the horizon observed at a fractional instant must
     # survive settlement and handler validation as a valid 366-day hold.
@@ -46462,10 +46465,19 @@ async def test_http_bridge_precreated_usage_limit_freezes_relative_reset_deadlin
         else:
             assert settled_at <= state.cooldown_until < settled_at + 1
         assert balancer_logic.select_account([state], now=math.ceil(frozen_deadline)).account is state
-    else:
+    elif has_reset_metadata:
         assert state.status == AccountStatus.ACTIVE
         assert state.cooldown_until is None
         assert state.reset_at is None
+    else:
+        assert state.status == AccountStatus.RATE_LIMITED
+        assert state.cooldown_until is not None
+        if prior_errors:
+            assert state.cooldown_until > settled_at + 3600
+            assert state.reset_at == math.ceil(state.cooldown_until)
+        else:
+            assert settled_at <= state.cooldown_until < settled_at + 1
+            assert state.reset_at == math.ceil(settled_at + balancer_logic.RATE_LIMITED_MIN_COOLDOWN_SECONDS)
 
 
 @pytest.mark.asyncio

@@ -114,6 +114,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_should_attempt_local_previous_response_recovery,
     _http_bridge_should_attempt_soft_affinity_reroute,
     _http_bridge_should_rollover_after_context_overflow,
+    _http_bridge_turn_state_alias_key,
     _http_bridge_turn_state_anchor_for_owner_failure,
     _is_missing_durable_bridge_table_error,
     _log_http_bridge_event,
@@ -128,6 +129,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _release_http_bridge_unanchored_handoffs_for_request,
     _reserve_http_bridge_unanchored_handoff,
     _trim_http_bridge_previous_response_input_items,
+    _turn_keys,
 )
 from app.modules.proxy._service.http_bridge.owner_forwarding import (
     _owner_forward_failure_allows_local_recovery,
@@ -2011,8 +2013,43 @@ class _HTTPBridgeStreamingMixin:
                 and durable_lookup.latest_response_id is not None
                 and (not payload_looks_like_full_resend or durable_anchor_trimmable)
             )
+            anchor_planning_keys = {bridge_session_key}
+            if (
+                payload_looks_like_full_resend
+                and not forwarded_request
+                and bridge_session_key.affinity_kind == "turn_state_header"
+                and incoming_turn_state_header is not None
+                and incoming_turn_state_header.startswith("http_turn_")
+                and not is_http_bridge_account_neutral_replay(
+                    kind=bridge_session_key.affinity_kind, key=bridge_session_key.affinity_key
+                )
+            ):
+                # Acquisition can resolve an absent local turn-state alias to
+                # the thread/session fallback, even when durable lookup found
+                # an older turn-state row. Honor that destination's fence
+                # before injecting and trimming against the older anchor, but
+                # only when acquisition would actually select the fallback.
+                api_key_id = api_key.id if api_key is not None else None
+                async with self._http_bridge_lock:
+                    turn_state_alias_key = self._http_bridge_turn_state_index.get(
+                        _http_bridge_turn_state_alias_key(incoming_turn_state_header, api_key_id)
+                    )
+                if turn_state_alias_key is None:
+                    _, fallback_key = _turn_keys(headers, api_key, bridge_session_key, session_header_fallback_key)
+                    if fallback_key is not None and fallback_key not in anchor_planning_keys:
+                        await self._ensure_http_bridge_retry_circuit_loaded_for_key(
+                            fallback_key, request_model=payload.model
+                        )
+                        anchor_planning_keys.add(fallback_key)
+                elif turn_state_alias_key not in anchor_planning_keys and _http_bridge_session_key_quarantined(
+                    self, turn_state_alias_key
+                ):
+                    anchor_planning_keys.add(turn_state_alias_key)
+            fresh_reattach_anchor_quarantined = payload_looks_like_full_resend and any(
+                _http_bridge_session_key_quarantined(self, key) for key in anchor_planning_keys
+            )
             fresh_reattach_anchor_tombstoned = False
-            if payload_looks_like_full_resend and not _http_bridge_session_key_quarantined(self, bridge_session_key):
+            if payload_looks_like_full_resend and not fresh_reattach_anchor_quarantined:
                 # A transitional abandonment tombstone fences the stored
                 # anchor the same way a quarantine does: a crash between a
                 # poison settle and its registration leaves the old
@@ -2020,20 +2057,60 @@ class _HTTPBridgeStreamingMixin:
                 # arms no quarantine, and injecting it here would defeat
                 # the crash-safe settle-to-registration transition.
                 async with self._http_bridge_retry_circuit_lock:
-                    tombstone_state = self._http_bridge_retry_circuits.get(bridge_session_key)
-                fresh_reattach_anchor_tombstoned = bool(
-                    tombstone_state is not None
-                    and tombstone_state.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
+                    fresh_reattach_anchor_tombstoned = any(
+                        (state := self._http_bridge_retry_circuits.get(key)) is not None
+                        and state.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
+                        for key in anchor_planning_keys
+                    )
+            durable_full_resend_matched_proof = (
+                durable_full_resend_proof
+                if durable_full_resend_proof is not None and durable_full_resend_proof.matches(payload, durable_lookup)
+                else None
+            )
+            if (
+                payload_looks_like_full_resend
+                and payload.previous_response_id is None
+                and not payload.conversation
+                and not durable_full_resend_has_safe_fresh_context
+                and durable_full_resend_matched_proof is None
+                and durable_lookup.latest_response_id is not None
+                and (fresh_reattach_anchor_quarantined or fresh_reattach_anchor_tombstoned)
+            ):
+                # A cumulative payload that omits both the prior output and
+                # the exact pending-tool manifest cannot replace the dead
+                # anchor with a context-free fresh turn. Keep the request
+                # fail-closed so the client can resend the actual history.
+                _log_http_bridge_event(
+                    "previous_response_poisoned_anchor_fail_fast",
+                    bridge_session_key,
+                    account_id=durable_lookup.account_id,
+                    model=payload.model,
+                    detail="outcome=incomplete_full_resend_fail_closed",
+                    cache_key_family=bridge_session_key.affinity_kind,
+                    model_class=_extract_model_class(payload.model) if payload.model else None,
+                    owner_check_applied=True,
                 )
-            if payload_looks_like_full_resend and (
-                _http_bridge_session_key_quarantined(self, bridge_session_key) or fresh_reattach_anchor_tombstoned
+                raise ProxyResponseError(
+                    404,
+                    openai_error(
+                        "bridge_previous_response_not_found",
+                        "The reattached anchor for this session was proven dead; resend the full conversation.",
+                    ),
+                )
+            if (
+                payload_looks_like_full_resend
+                and (durable_full_resend_has_safe_fresh_context or durable_full_resend_matched_proof is not None)
+                and (fresh_reattach_anchor_quarantined or fresh_reattach_anchor_tombstoned)
             ):
                 # The previous attach on this key proved silent/wedged
                 # (#1534). The client's own payload already carries the full
-                # conversation, so send it unanchored on the fresh path
-                # instead of rebuilding the same reattach. Delta-only
-                # payloads keep the anchor: it is their only way to convey
-                # prior context (same boundary as the fenced anchor clear).
+                # conversation, so send it unanchored on the fresh path instead
+                # of rebuilding the same reattach. An incomplete cumulative
+                # payload must keep the anchor and fail closed below: removing
+                # it would submit a request that cannot carry the context it
+                # depends on. Delta-only payloads keep the anchor: it is their
+                # only way to convey prior context (same boundary as the fenced
+                # anchor clear).
                 # Evaluated independently of the fresh-reattach eligibility
                 # above: even when that gate is already false (for example a
                 # conversation-scoped payload, a live alias session, or an
@@ -2043,6 +2120,8 @@ class _HTTPBridgeStreamingMixin:
                 # paths below.
                 fresh_reattach_can_use_durable_anchor = False
                 fresh_reattach_anchor_suppressed_quarantined = True
+                if durable_full_resend_matched_proof is not None:
+                    durable_full_resend_fresh_bridge_proof = durable_full_resend_matched_proof
                 _log_http_bridge_event(
                     "fresh_reattach_anchor_skipped_quarantined",
                     bridge_session_key,
@@ -2925,7 +3004,22 @@ class _HTTPBridgeStreamingMixin:
             # new conversation and silently drop the prior context, which
             # the delta-only contract forbids. Fail closed instead so the
             # client resends its full history.
-            unanchored_delta_poisoned = _http_bridge_session_key_poison_quarantined(self, key)
+            delta_fence_keys = {key}
+            if (
+                incoming_turn_state_header is not None
+                and incoming_turn_state_header.startswith("http_turn_")
+                and not candidate.conversation
+                and not is_http_bridge_account_neutral_replay(kind=key.affinity_kind, key=key.affinity_key)
+            ):
+                _, fallback_key = _turn_keys(headers, api_key, key, session_header_fallback_key)
+                if fallback_key is not None and fallback_key not in delta_fence_keys:
+                    await self._ensure_http_bridge_retry_circuit_loaded_for_key(
+                        fallback_key, request_model=candidate.model
+                    )
+                    delta_fence_keys.add(fallback_key)
+            unanchored_delta_poisoned = any(
+                _http_bridge_session_key_poison_quarantined(self, fence_key) for fence_key in delta_fence_keys
+            )
             if not unanchored_delta_poisoned:
                 circuit_target: Any = (
                     session
@@ -2933,7 +3027,9 @@ class _HTTPBridgeStreamingMixin:
                     else _HTTPBridgeRetryCircuitKeyProbe(key=key, request_model=candidate.model)
                 )
                 await self._load_http_bridge_retry_circuit(circuit_target)
-                unanchored_delta_poisoned = _http_bridge_session_key_poison_quarantined(self, key)
+                unanchored_delta_poisoned = any(
+                    _http_bridge_session_key_poison_quarantined(self, fence_key) for fence_key in delta_fence_keys
+                )
             if not unanchored_delta_poisoned:
                 # A settled abandonment leaves neither a quarantine nor a
                 # poison row; the tombstone detail on the zeroed circuit row
@@ -2941,11 +3037,11 @@ class _HTTPBridgeStreamingMixin:
                 # replica reads before dispatching a delta as a brand-new
                 # conversation.
                 async with self._http_bridge_retry_circuit_lock:
-                    tombstone_state = self._http_bridge_retry_circuits.get(key)
-                unanchored_delta_poisoned = bool(
-                    tombstone_state is not None
-                    and tombstone_state.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
-                )
+                    unanchored_delta_poisoned = any(
+                        (state := self._http_bridge_retry_circuits.get(fence_key)) is not None
+                        and state.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
+                        for fence_key in delta_fence_keys
+                    )
             if unanchored_delta_poisoned:
                 _log_http_bridge_event(
                     "previous_response_poisoned_anchor_fail_fast",

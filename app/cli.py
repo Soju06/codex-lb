@@ -129,6 +129,26 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--log-level",
+        default="info",
+        choices=("critical", "error", "warning", "info", "debug"),
+        help=(
+            "Log level for codex-lb's own (app.*) loggers (default: info). uvicorn and "
+            "third-party loggers stay at info, or at this level when it is stricter."
+        ),
+    )
+    parser.add_argument(
+        "--log-file",
+        type=Path,
+        default=None,
+        help=(
+            "Also write every log record (application, server and access) to this file, "
+            "rotated at 50 MiB with 10 backups and redacted like stderr. Put it on durable "
+            "storage (for example the data volume); the directory is created if missing and "
+            "startup fails if it cannot be written."
+        ),
+    )
+    parser.add_argument(
         "--ws-max-size",
         default=os.getenv("UVICORN_WS_MAX_SIZE", str(MAX_DECOMPRESSED_RESPONSES_BODY_BYTES)),
         help=(
@@ -168,6 +188,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     timeout_keep_alive = _parse_server_timeout_keep_alive(args.timeout_keep_alive)
     ws_max_size = _parse_server_ws_max_size(args.ws_max_size)
     os.environ["PORT"] = str(port)
+    try:
+        # Creates the --log-file parent directory; fail with a message, not a traceback.
+        log_config = _build_log_config(args.log_level, args.log_file)
+    except OSError as exc:
+        raise SystemExit(f"Unable to prepare log file {args.log_file}: {exc}") from None
 
     _run_server(
         "app.main:app",
@@ -178,7 +203,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         timeout_keep_alive=timeout_keep_alive,
         ws_max_size=ws_max_size,
         proxy_headers=False,
-        log_config=_build_log_config(),
+        log_level=_uvicorn_log_level(args.log_level),
+        log_config=log_config,
+        log_file=args.log_file,
+        app_log_level=args.log_level,
     )
 
 
@@ -214,27 +242,49 @@ def _load_shutdown_drain_timeout_seconds() -> int:
     return get_settings().shutdown_drain_timeout_seconds
 
 
-def _run_server(app: str, **kwargs: Any) -> None:
+def _uvicorn_log_level(level: str) -> str:
+    from app.core.runtime_logging import uvicorn_log_level
+
+    return uvicorn_log_level(level)
+
+
+def _announce_log_configuration(level: str | None, log_file: Path | None) -> None:
+    from app.core.runtime_logging import LOG_FILE_BACKUP_COUNT, LOG_FILE_MAX_BYTES
+
+    # Named explicitly: under ``python -m app.cli`` this module's __name__ is
+    # "__main__", which would sit outside the app.* logger tree.
+    # At INFO, or at the configured level when that is stricter, so the record
+    # survives --log-level warning/error/critical.
+    record_level = max(logging.INFO, logging.getLevelNamesMapping()[(level or "info").upper()])
+    logging.getLogger("app.cli").log(
+        record_level,
+        "Logging configured level=%s file=%s rotation=%s",
+        level or "info",
+        log_file if log_file is not None else "none",
+        f"{LOG_FILE_MAX_BYTES // (1024 * 1024)}MiBx{LOG_FILE_BACKUP_COUNT}" if log_file is not None else "none",
+    )
+
+
+def _run_server(app: str, *, log_file: Path | None = None, app_log_level: str | None = None, **kwargs: Any) -> None:
     # Route warnings.warn() output (for example aiohttp ResourceWarning reprs
     # that embed connection keys) through the redacting log handlers instead
     # of raw stderr.
     logging.captureWarnings(True)
     uvicorn = _load_uvicorn()
     drain_timeout_seconds = _load_shutdown_drain_timeout_seconds()
-    config = uvicorn.Config(
-        app,
-        # One process per instance is the binding topology contract. Passing
-        # this explicitly prevents Uvicorn from treating ambient
-        # WEB_CONCURRENCY as an unsupported multiprocess launch.
-        workers=1,
-        # Serve valid HTTP/1.1 requests that opportunistically offer an h2c
-        # upgrade (JetBrains/Ktor clients) instead of rejecting them; the
-        # stock httptools protocol drops the body or answers 400. See
-        # app/core/http_protocol.py and issue #1757.
-        http=_load_http_protocol_class(),
-        timeout_graceful_shutdown=drain_timeout_seconds,
-        **kwargs,
-    )
+    try:
+        config = _build_uvicorn_config(uvicorn, app, drain_timeout_seconds=drain_timeout_seconds, **kwargs)
+    except (OSError, ValueError) as exc:
+        if log_file is None:
+            raise
+        # uvicorn applies the log config (and opens the file handler) in Config();
+        # dictConfig wraps the open failure in ValueError.
+        raise SystemExit(f"Unable to prepare log file {log_file}: {exc}") from None
+
+    # uvicorn applied the log config in Config(); state it so the log itself
+    # records which level and file are in force.
+    # Announce the configured (app.*) level, not uvicorn's clamped one.
+    _announce_log_configuration(app_log_level or kwargs.get("log_level"), log_file)
     try:
         config.load_app()
         server = _load_graceful_drain_server()(
@@ -250,10 +300,27 @@ def _run_server(app: str, **kwargs: Any) -> None:
         raise SystemExit(STARTUP_FAILURE)
 
 
-def _build_log_config() -> "LogConfig":
+def _build_uvicorn_config(uvicorn: Any, app: str, *, drain_timeout_seconds: int, **kwargs: Any) -> Any:
+    return uvicorn.Config(
+        app,
+        # One process per instance is the binding topology contract. Passing
+        # this explicitly prevents Uvicorn from treating ambient
+        # WEB_CONCURRENCY as an unsupported multiprocess launch.
+        workers=1,
+        # Serve valid HTTP/1.1 requests that opportunistically offer an h2c
+        # upgrade (JetBrains/Ktor clients) instead of rejecting them; the
+        # stock httptools protocol drops the body or answers 400. See
+        # app/core/http_protocol.py and issue #1757.
+        http=_load_http_protocol_class(),
+        timeout_graceful_shutdown=drain_timeout_seconds,
+        **kwargs,
+    )
+
+
+def _build_log_config(level: str, log_file: Path | None) -> "LogConfig":
     from app.core.runtime_logging import build_log_config
 
-    return build_log_config()
+    return build_log_config(level, log_file)
 
 
 def _parse_server_port(raw_port: str) -> int:

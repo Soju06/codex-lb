@@ -11,6 +11,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Collection,
     Coroutine,
     Generator,
     Iterable,
@@ -21,7 +22,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
 from json import JSONDecodeError
-from typing import Any, Final, Literal, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast
 from uuid import uuid4
 
 import anyio
@@ -55,6 +56,7 @@ from app.core.auth.dependencies import (
     validate_usage_api_key,
 )
 from app.core.auth.refresh import RefreshError
+from app.core.balancer import TRAFFIC_CLASS_FOREGROUND, AccountState, TrafficClass
 from app.core.cache.invalidation import NAMESPACE_RESET_CREDITS, bump_cache_invalidation_local
 from app.core.clients.files import FileProxyError
 from app.core.clients.proxy import (
@@ -147,7 +149,7 @@ from app.core.openai.chat_responses import (
     stream_chat_chunks,
 )
 from app.core.openai.exceptions import ClientPayloadError
-from app.core.openai.host_models import resolve_default_host_model
+from app.core.openai.host_models import resolve_image_host_model, resolve_image_host_model_async
 from app.core.openai.images import (
     DEFAULT_PUBLIC_IMAGE_MODEL,
     V1ImageResponse,
@@ -275,6 +277,7 @@ from app.modules.model_sources.selection import (
 from app.modules.proxy import affinity as proxy_affinity_module
 from app.modules.proxy import images_service as images_service_module
 from app.modules.proxy import service as proxy_service_module
+from app.modules.proxy._load_balancer.image_host import has_selectable_account_for_image_host
 from app.modules.proxy._service.observability import record_http_bridge_routing
 from app.modules.proxy._service.support import (
     _bind_propagated_capacity_startup_ready,
@@ -294,6 +297,7 @@ from app.modules.proxy._service.support import (
     _strip_blank_html_comment_lines,
 )
 from app.modules.proxy.account_cache import get_account_selection_cache
+from app.modules.proxy.account_eligibility import account_access_token_expires_at
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
 from app.modules.proxy.capability_routing import required_capability_metadata_values
 from app.modules.proxy.downstream_delivery import DeliveryTracedStreamingResponse
@@ -388,6 +392,9 @@ from app.modules.request_logs.repository import RequestLogsRepository
 from app.modules.usage.mappers import usage_history_to_window_row
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
 from app.modules.usage.updater import UsageUpdater
+
+if TYPE_CHECKING:
+    from app.modules.proxy.load_balancer import LoadBalancer
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -3490,6 +3497,65 @@ async def _prime_upstream_stream(
     return _replay(), None
 
 
+async def _resolve_image_host_model_for_api_key(
+    api_key: ApiKeyData | None,
+    *,
+    load_balancer: LoadBalancer | None = None,
+    ignore_standard_quota: bool = False,
+    bypass_quota_exceeded: bool = False,
+    bypass_quota_exceeded_account_ids: Collection[str] | None = None,
+) -> str:
+    if api_key is None or not api_key.account_assignment_scope_enabled:
+        return resolve_image_host_model()
+    assigned_ids = list(dict.fromkeys(account_id for account_id in api_key.assigned_account_ids if account_id))
+    if not assigned_ids:
+        return resolve_image_host_model(scoped_account_plans={})
+    traffic_class: TrafficClass = (
+        TRAFFIC_CLASS_OPPORTUNISTIC
+        if api_key.traffic_class == TRAFFIC_CLASS_OPPORTUNISTIC
+        else TRAFFIC_CLASS_FOREGROUND
+    )
+    if load_balancer is not None:
+        return await resolve_image_host_model_async(
+            is_eligible=lambda slug: has_selectable_account_for_image_host(
+                load_balancer,
+                model=slug,
+                account_ids=assigned_ids,
+                traffic_class=traffic_class,
+                ignore_standard_quota=ignore_standard_quota,
+                bypass_quota_exceeded=bypass_quota_exceeded,
+                bypass_quota_exceeded_account_ids=bypass_quota_exceeded_account_ids,
+            )
+        )
+    async with get_background_session() as session:
+        accounts = await ApiKeysRepository(session).list_accounts_by_ids(assigned_ids)
+        detach_session_objects(session)
+    encryptor = TokenEncryptor()
+    scoped_account_states = [
+        AccountState(
+            account_id=account.id,
+            status=account.status,
+            reset_at=float(account.reset_at) if account.reset_at is not None else None,
+            blocked_at=float(account.blocked_at) if account.blocked_at is not None else None,
+            deactivation_reason=account.deactivation_reason,
+            plan_type=account.plan_type,
+            access_token_expires_at=(
+                account_access_token_expires_at(account, encryptor)
+                if account.status == AccountStatus.REAUTH_REQUIRED
+                else None
+            ),
+        )
+        for account in accounts
+    ]
+    return resolve_image_host_model(
+        scoped_account_states=scoped_account_states,
+        traffic_class=traffic_class,
+        ignore_standard_quota=ignore_standard_quota,
+        bypass_quota_exceeded=bypass_quota_exceeded,
+        bypass_quota_exceeded_account_ids=bypass_quota_exceeded_account_ids,
+    )
+
+
 async def _proxy_images_generation_request(
     *,
     request: Request,
@@ -3552,7 +3618,6 @@ async def _proxy_images_generation_request(
 
     public_model = payload.model
     assert public_model is not None
-    host_model = resolve_default_host_model()
 
     try:
         validate_model_access(api_key, effective_model)
@@ -3566,6 +3631,11 @@ async def _proxy_images_generation_request(
             started_at=started_at,
         )
         raise
+
+    host_model = await _resolve_image_host_model_for_api_key(
+        api_key,
+        load_balancer=getattr(context.service, "_load_balancer", None),
+    )
 
     rate_limit_headers = await _rate_limit_headers_for_request(context, api_key)
     try:
@@ -3857,7 +3927,6 @@ async def _proxy_images_edit_request(
 
     public_model = payload.model
     assert public_model is not None
-    host_model = resolve_default_host_model()
 
     try:
         validate_model_access(api_key, effective_model)
@@ -3871,6 +3940,11 @@ async def _proxy_images_edit_request(
             started_at=started_at,
         )
         raise
+
+    host_model = await _resolve_image_host_model_for_api_key(
+        api_key,
+        load_balancer=getattr(context.service, "_load_balancer", None),
+    )
 
     rate_limit_headers = await _rate_limit_headers_for_request(context, api_key)
     try:

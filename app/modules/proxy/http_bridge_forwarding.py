@@ -30,9 +30,10 @@ from app.core.errors import (
     openai_error,
     response_failed_event,
 )
+from app.core.openai.parsing import classify_event_type
 from app.core.openai.requests import ResponsesRequest, extract_input_file_ids
 from app.core.types import JsonObject
-from app.core.utils.json_guards import is_json_mapping
+from app.core.utils.json_guards import is_json_dict, is_json_mapping
 from app.core.utils.request_id import get_request_id
 from app.core.utils.sse import (
     format_sse_event,
@@ -157,27 +158,47 @@ class OwnerForwardRelayFailure(Exception):
 _RELAY_TERMINAL_TYPES = frozenset({"response.completed", "response.failed", "response.incomplete", "error"})
 
 
+def _data_only_relay_terminal_type(data_lines: list[str]) -> str | None:
+    data = "\n".join(data_lines)
+    stripped = data.strip()
+    if not stripped or stripped == "[DONE]":
+        return None
+    try:
+        payload = json.loads(data)
+    except ValueError:
+        return None
+    if not is_json_dict(payload):
+        return None
+    payload_type = classify_event_type(payload)
+    return payload_type if payload_type in _RELAY_TERMINAL_TYPES else None
+
+
 def _relay_terminal_event_type(block: str) -> str | None:
     """Extract a terminal type only from an inner SSE event that can dispatch."""
     event_type = sse_event_type_from_block(block)
-    if event_type is not None:
+    if event_type is not None and event_type != "message":
         return event_type if event_type in _RELAY_TERMINAL_TYPES else None
     event_type = None
-    has_data = False
+    data_lines: list[str] = []
     # The final split element is either an unfinished line or the empty
     # remainder after a terminator. Neither is a terminated blank line.
     for line in split_sse_lines(block)[:-1]:
         if not line:
-            if has_data and event_type in _RELAY_TERMINAL_TYPES:
-                return event_type
+            if data_lines:
+                if event_type in _RELAY_TERMINAL_TYPES:
+                    return event_type
+                if event_type is None or event_type == "message":
+                    data_terminal_type = _data_only_relay_terminal_type(data_lines)
+                    if data_terminal_type is not None:
+                        return data_terminal_type
             event_type = None
-            has_data = False
+            data_lines.clear()
             continue
         field, value = parse_sse_field(line)
         if field == "event":
-            event_type = value
+            event_type = value or None
         elif field == "data":
-            has_data = True
+            data_lines.append(value)
     return None
 
 

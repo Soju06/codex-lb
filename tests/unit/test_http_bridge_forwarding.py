@@ -49,6 +49,7 @@ from app.modules.proxy.http_bridge_forwarding import (
     _owner_forward_receive_timeout,
     _owner_forward_timeout,
     _OwnerForwardStreamTimeoutError,
+    _relay_terminal_event_type,
     _validate_relay_retry_exhaustion,
     build_owner_forward_headers,
     encode_owner_relay_frame,
@@ -1243,6 +1244,54 @@ def test_owner_relay_terminal_accounting_uses_sse_lines(line_ending: str, event_
     incomplete = line_ending.join(lines[:-1])
     assert encode_owner_relay_frame(incomplete).startswith("data: ")
     assert _decode_owner_relay_frame(encode_owner_relay_frame(incomplete)) == incomplete
+
+
+@pytest.mark.parametrize("line_ending", ["\r", "\n", "\r\n"])
+@pytest.mark.parametrize(
+    ("body_lines", "expected_type"),
+    [
+        (['data: {"type":"error","error":{"code":"server_error","message":"Failed"}}'], "error"),
+        (['data: {"error":{"code":"server_error","message":"Failed"}}'], "error"),
+        (
+            ['data: {"type":"response.failed","response":{"error":{"code":"server_error","message":"Failed"}}}'],
+            "response.failed",
+        ),
+        (['data: {"type":', 'data: "error"}'], "error"),
+        (["event: message", 'data: {"type":"error"}'], "error"),
+    ],
+)
+def test_owner_relay_terminal_accounting_recognizes_complete_data_only_json_terminals(
+    line_ending: str, body_lines: list[str], expected_type: str
+) -> None:
+    complete = line_ending.join([*body_lines, "", ""])
+    assert _relay_terminal_event_type(complete) == expected_type
+    encoded = encode_owner_relay_frame(complete)
+    assert encoded.startswith(f"event: {expected_type}\n")
+    assert _decode_owner_relay_frame(encoded) == complete
+
+    # Without a terminating blank line, data-only JSON blocks stay unclassified.
+    incomplete_with_eol = line_ending.join([*body_lines, ""])
+    incomplete_no_eol = line_ending.join(body_lines)
+    for incomplete in (incomplete_with_eol, incomplete_no_eol):
+        assert _relay_terminal_event_type(incomplete) is None
+        assert encode_owner_relay_frame(incomplete).startswith("data: ")
+        assert _decode_owner_relay_frame(encode_owner_relay_frame(incomplete)) == incomplete
+
+
+@pytest.mark.parametrize(
+    "non_terminal_block",
+    [
+        'data: {"type":"response.output_text.delta","delta":"hi"}\n\n',
+        "data: [DONE]\n\n",
+        "data: {not-json}\n\n",
+        'event: codex.keepalive\ndata: {"type":"error"}\n\n',
+    ],
+)
+def test_owner_relay_terminal_accounting_ignores_non_terminal_data_only_blocks(non_terminal_block: str) -> None:
+    assert _relay_terminal_event_type(non_terminal_block) is None
+    encoded = encode_owner_relay_frame(non_terminal_block)
+    assert encoded.startswith("data: ")
+    assert _decode_owner_relay_frame(encoded) == non_terminal_block
 
 
 @pytest.mark.asyncio

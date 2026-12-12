@@ -16874,6 +16874,133 @@ async def test_stream_with_retry_native_exhaustion_gates_terminal_on_settlement_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "mode",
+    ["confirmed", "settlement-failed", "health-failed", "unconfirmed-claim"],
+)
+async def test_stream_with_retry_first_frame_last_account_idle_timeout_native_exhaustion(
+    monkeypatch,
+    mode: str,
+):
+    settings = _make_proxy_settings()
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account("acc_native_idle_only")
+    api_key = _make_api_key_data("key_native_idle_only")
+    reservation = proxy_service.ApiKeyUsageReservationData(
+        reservation_id="resv_native_idle_only",
+        key_id=api_key.id,
+        model="gpt-5.1",
+    )
+    writes: list[str] = []
+
+    async def select_account(_deadline: float, **kwargs: object) -> AccountSelection:
+        excluded = cast(set[str], kwargs["exclude_account_ids"])
+        if account.id not in excluded:
+            return AccountSelection(account=account, error_message=None)
+        return AccountSelection(account=None, error_message="No active accounts available", error_code="no_accounts")
+
+    async def settle_usage(
+        settled_api_key: ApiKeyData | None,
+        settled_reservation: proxy_service.ApiKeyUsageReservationData | None,
+        stream_settlement: proxy_service._StreamSettlement,
+        *_args: object,
+        **kwargs: object,
+    ) -> bool:
+        assert settled_api_key is api_key
+        assert settled_reservation is reservation
+        if mode != "unconfirmed-claim":
+            assert kwargs.get("wait_for_settlement") is True
+        stream_settlement.usage_settlement_transferred = True
+        writes.append("settlement")
+        return mode != "settlement-failed"
+
+    async def write_health(*_args: object, **_kwargs: object) -> None:
+        assert writes == ["settlement"]
+        writes.append("health")
+        if mode == "health-failed":
+            raise RuntimeError("deferred health write failed")
+
+    async def ensure_fresh(selected: Account, **_kwargs: object) -> Account:
+        if mode == "unconfirmed-claim":
+            raise proxy_service.RefreshError("refresh_claim_timeout", "peer holds claim", False, transport_error=True)
+        return selected
+
+    async def fake_stream_once(*_args: object, **_kwargs: object):
+        raise streaming_retry_module._RetryableStreamError(
+            "stream_idle_timeout",
+            UpstreamError(
+                message="Stream idle timeout",
+                resets_at=1_800_000_000,
+                resets_in_seconds=9.5,
+            ),
+            exclude_account=True,
+        )
+        yield ""  # pragma: no cover
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 3)
+    monkeypatch.setattr(streaming_retry_module.ProcessNetworkRecovery, "wait", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", ensure_fresh)
+    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", settle_usage)
+    monkeypatch.setattr(service, "_handle_stream_error", write_health)
+
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True})
+    normalized = proxy_api._normalize_public_responses_stream(
+        service._stream_with_retry(
+            payload,
+            {"originator": "codex_exec"},
+            codex_session_affinity=False,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=api_key,
+            api_key_reservation=reservation,
+            suppress_text_done_events=False,
+            enforce_openai_sdk_contract=False,
+            request_transport="http",
+            upstream_stream_transport_override="http",
+        ),
+        enforce_openai_sdk_contract=False,
+        preserve_native_failure_lifecycle=True,
+    )
+
+    if mode != "confirmed":
+        with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+            await anext(normalized)
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.payload["error"]["code"] == "stream_incomplete"
+        if mode == "unconfirmed-claim":
+            assert writes == []
+        elif mode == "settlement-failed":
+            assert writes == ["settlement"]
+        else:
+            assert writes == ["settlement", "health"]
+        return
+
+    terminal = await anext(normalized)
+    assert isinstance(terminal, TransportRetryExhaustedSse)
+    assert SYNTHETIC_TRANSPORT_FAILURE_MARKER not in terminal
+    assert TRANSPORT_RETRY_EXHAUSTED_MARKER not in terminal
+    failed = json.loads(str(terminal).split("data: ", 1)[1])
+    assert failed["type"] == "response.failed"
+    assert failed["response"]["error"] == {
+        "type": "server_error",
+        "code": "stream_idle_timeout",
+        "message": "Stream idle timeout",
+        "resets_at": 1_800_000_000,
+        "resets_in_seconds": 9.5,
+    }
+    assert writes == ["settlement", "health"]
+    with pytest.raises(StopAsyncIteration):
+        await anext(normalized)
+    assert await service.drain_persistence_tasks(timeout_seconds=1)
+    assert request_logs.calls[-1]["error_code"] == "stream_idle_timeout"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("propagate_http_errors", "budget_expires"),
     [(False, False), (True, False), (False, True)],
 )
@@ -21427,6 +21554,119 @@ async def test_stream_with_retry_finalizes_generated_terminal_failure_before_dow
     settle_stream_usage.assert_awaited_once()
     handle_stream_error.assert_awaited_once()
     record_success.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("post_health_ok", "deferred_health_ok"),
+    [(True, True), (False, True), (True, False)],
+    ids=["all-health-ok", "post-terminal-health-failed", "deferred-health-failed"],
+)
+async def test_stream_with_retry_midstream_native_failure_requires_health_and_deferred_writes(
+    monkeypatch,
+    post_health_ok: bool,
+    deferred_health_ok: bool,
+):
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account_a = _make_account("acc_midstream_deferred")
+    account_b = _make_account("acc_midstream_visible")
+    api_key = _make_api_key_data("key_midstream_health")
+    reservation = ApiKeyUsageReservationData(
+        reservation_id="resv_midstream_health",
+        key_id=api_key.id,
+        model="gpt-5.1",
+    )
+    writes: list[str] = []
+
+    async def select_account(_deadline: float, **kwargs: object) -> AccountSelection:
+        excluded = cast(set[str], kwargs["exclude_account_ids"])
+        if account_a.id not in excluded:
+            return AccountSelection(account=account_a, error_message=None)
+        if account_b.id not in excluded:
+            return AccountSelection(account=account_b, error_message=None)
+        return AccountSelection(account=None, error_message="No active accounts available", error_code="no_accounts")
+
+    async def settle_usage(
+        settled_api_key: ApiKeyData | None,
+        settled_reservation: proxy_service.ApiKeyUsageReservationData | None,
+        stream_settlement: proxy_service._StreamSettlement,
+        *_args: object,
+        **kwargs: object,
+    ) -> bool:
+        assert settled_api_key is api_key
+        assert settled_reservation is reservation
+        assert kwargs.get("wait_for_settlement") is True
+        stream_settlement.usage_settlement_transferred = True
+        writes.append("settlement")
+        return True
+
+    async def write_health(account: Account, *_args: object, **_kwargs: object) -> None:
+        writes.append(f"health:{account.id}")
+        if account.id == account_a.id and not deferred_health_ok:
+            raise RuntimeError("deferred health write failed")
+        if account.id == account_b.id and not post_health_ok:
+            raise RuntimeError("post-terminal health write failed")
+
+    async def fake_stream_once(account: Account, *args: object, **kwargs: object):
+        del args
+        if account.id == account_a.id:
+            raise streaming_retry_module._RetryableStreamError(
+                "upstream_unavailable",
+                {"message": "first attempt failed"},
+                exclude_account=True,
+            )
+        settlement = cast(proxy_service._StreamSettlement, kwargs["settlement"])
+        settlement.downstream_visible = True
+        settlement.response_id = "resp_midstream_health"
+        yield (
+            'data: {"type":"response.created","response":{"id":"resp_midstream_health",'
+            '"status":"in_progress","output":[]}}\n\n'
+        )
+        raise streaming_retry_module._TransientStreamError(
+            "upstream_unavailable",
+            {"message": "midstream failed"},
+        )
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 2)
+    monkeypatch.setattr(streaming_retry_module.ProcessNetworkRecovery, "wait", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy_service, "_should_penalize_stream_error", lambda *_args: True)
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(side_effect=lambda acc, **_kw: acc))
+    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", settle_usage)
+    monkeypatch.setattr(service, "_handle_stream_error", write_health)
+    monkeypatch.setattr(service, "_write_request_log", AsyncMock())
+
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True})
+    blocks = [
+        block
+        async for block in service._stream_with_retry(
+            payload,
+            {"originator": "codex_exec"},
+            codex_session_affinity=False,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=api_key,
+            api_key_reservation=reservation,
+            suppress_text_done_events=False,
+            enforce_openai_sdk_contract=False,
+            request_transport="http",
+            upstream_stream_transport_override="http",
+        )
+    ]
+
+    assert writes == ["settlement", f"health:{account_a.id}", f"health:{account_b.id}"]
+    assert "response.created" in blocks[0]
+    if post_health_ok and deferred_health_ok:
+        assert len(blocks) == 2
+        assert isinstance(blocks[1], TransportRetryExhaustedSse)
+        terminal = json.loads(str(blocks[1]).split("data: ", 1)[1])
+        assert terminal["response"]["error"]["code"] == "upstream_unavailable"
+    else:
+        assert len(blocks) == 1
 
 
 @pytest.mark.asyncio
@@ -54205,8 +54445,8 @@ async def test_submit_http_bridge_request_checks_queue_before_inlining(monkeypat
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("confirmed", "trailer_terminal"),
-    [(False, None), (True, None), (False, "response.completed"), (False, "error")],
-    ids=["eof", "confirmed", "trailer-completed", "trailer-native-error"],
+    [(False, None), (True, None), (False, "response.completed"), (False, "error"), (False, "data-only-error")],
+    ids=["eof", "confirmed", "trailer-completed", "trailer-native-error", "trailer-data-only-error"],
 )
 async def test_http_bridge_owner_forward_defers_image_inlining(
     monkeypatch, confirmed: bool, trailer_terminal: str | None
@@ -54234,6 +54474,8 @@ async def test_http_bridge_owner_forward_defers_image_inlining(
         completed = "event: response.completed\n" + completed
     elif trailer_terminal == "error":
         completed = 'event:error\ndata: {"type":"error","error":{"code":"server_error","message":"Failed"}}\n\n'
+    elif trailer_terminal == "data-only-error":
+        completed = 'data: {"type":"error","error":{"code":"server_error","message":"Failed"}}\n\n'
     failed = TransportRetryExhaustedSse(
         'data: {"type":"response.failed","response":{"id":"resp_forward",'
         '"error":{"code":"stream_incomplete","message":"Retry budget exhausted"}}}\n\n'

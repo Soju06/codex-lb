@@ -858,7 +858,7 @@ class _StreamingRetryMixin:
             *,
             http_status: int | None = None,
             upstream_http_status: int | None = None,
-        ) -> None:
+        ) -> bool:
             try:
                 if upstream_http_status is not None:
                     await proxy._handle_stream_error(account, error, code, upstream_http_status=upstream_http_status)
@@ -873,6 +873,69 @@ class _StreamingRetryMixin:
                     request_id,
                     exc_info=True,
                 )
+                return False
+            return True
+
+        def _is_confirmed_native_exhaustion() -> bool:
+            return (
+                preserve_native_failure_lifecycle
+                and last_retryable_error_is_transport
+                and last_retryable_stream_error is not None
+                and last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES
+                and last_account_model_rejection is None
+                and not (propagate_http_errors and last_transient_exc is not None)
+                and last_pre_dispatch_transport_error is None
+            )
+
+        async def _render_retryable_exhaustion_terminal(
+            retryable_error: _RetryableStreamError,
+            *,
+            confirmed_native_exhaustion: bool,
+            settled_at_exhaustion: bool,
+            write_request_log: bool,
+        ) -> str | None:
+            event = _response_failed_event_from_upstream_error(
+                retryable_error.code,
+                retryable_error.error,
+                response_id=request_id,
+            )
+            if confirmed_native_exhaustion:
+                saved_error = retryable_error.error
+                for field in ("resets_at", "resets_in_seconds"):
+                    if field in saved_error:
+                        event["response"]["error"][field] = saved_error[field]
+            retries_exhausted_msg = str(retryable_error.error.get("message") or "Upstream error")
+            if retryable_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES:
+                event = synthetic_transport_failure_event(event)
+            # Native consumers can close at the terminal yield. Record any
+            # missing attempt log before the event leaves this generator.
+            if write_request_log:
+                await proxy._write_request_log(
+                    affinity_observation=affinity_observation,
+                    account_id=None,
+                    api_key=api_key,
+                    request_id=request_id,
+                    model=payload.model,
+                    latency_ms=int((clock.monotonic() - start) * 1000),
+                    status="error",
+                    error_code=retryable_error.code,
+                    error_message=retries_exhausted_msg,
+                    reasoning_effort=client_reasoning_effort_for_log(payload),
+                    transport=request_transport,
+                    upstream_transport=upstream_stream_transport,
+                    service_tier=payload.service_tier,
+                    requested_service_tier=payload.service_tier,
+                    useragent=useragent,
+                    useragent_group=useragent_group,
+                    conversation_id=conversation_id,
+                    client_ip=client_ip,
+                )
+            block = format_sse_event(event)
+            if confirmed_native_exhaustion:
+                if not settled_at_exhaustion or deferred_health_write_failed:
+                    return None
+                block = TransportRetryExhaustedSse(block)
+            return block
 
         async def _finalize_terminal_settlement_after_downstream_close(
             current_settlement: _StreamSettlement,
@@ -1789,37 +1852,21 @@ class _StreamingRetryMixin:
                             request_id,
                         )
                         continue
-                    await _drain_pending_post_refresh_penalty_on_terminal(settlement)
+                    confirmed_native_exhaustion = _is_confirmed_native_exhaustion()
+                    settled_at_exhaustion = await _drain_pending_post_refresh_penalty_on_terminal(
+                        settlement, settlement_order_required=confirmed_native_exhaustion
+                    )
                     if propagate_http_errors and last_transient_exc is not None:
                         raise last_transient_exc
                     if last_retryable_stream_error is not None:
-                        event = _response_failed_event_from_upstream_error(
-                            last_retryable_stream_error.code,
-                            last_retryable_stream_error.error,
-                            response_id=request_id,
+                        block = await _render_retryable_exhaustion_terminal(
+                            last_retryable_stream_error,
+                            confirmed_native_exhaustion=confirmed_native_exhaustion,
+                            settled_at_exhaustion=settled_at_exhaustion,
+                            write_request_log=True,
                         )
-                        error_message = str(last_retryable_stream_error.error.get("message") or "Upstream error")
-                        yield format_sse_event(event)
-                        await proxy._write_request_log(
-                            affinity_observation=affinity_observation,
-                            account_id=None,
-                            api_key=api_key,
-                            request_id=request_id,
-                            model=payload.model,
-                            latency_ms=int((clock.monotonic() - start) * 1000),
-                            status="error",
-                            error_code=last_retryable_stream_error.code,
-                            error_message=error_message,
-                            reasoning_effort=client_reasoning_effort_for_log(payload),
-                            transport=request_transport,
-                            upstream_transport=upstream_stream_transport,
-                            service_tier=payload.service_tier,
-                            requested_service_tier=payload.service_tier,
-                            useragent=useragent,
-                            useragent_group=useragent_group,
-                            conversation_id=conversation_id,
-                            client_ip=client_ip,
-                        )
+                        if block is not None:
+                            yield block
                         return
                     if require_preferred_account and preferred_account_id is not None:
                         error_code = "previous_response_owner_unavailable"
@@ -2504,8 +2551,9 @@ class _StreamingRetryMixin:
                                     settlement,
                                     settlement_order_required=confirmed_native_failure,
                                 )
+                                health_write_ok = True
                                 if settled and settlement.account_health_error:
-                                    await _write_post_terminal_health(
+                                    health_write_ok = await _write_post_terminal_health(
                                         account,
                                         _stream_settlement_error_payload(settlement),
                                         settlement.error_code or "upstream_error",
@@ -2515,7 +2563,12 @@ class _StreamingRetryMixin:
                                         # transients.
                                         upstream_http_status=transient_upstream_http_status,
                                     )
-                                if confirmed_native_failure and settled:
+                                if (
+                                    confirmed_native_failure
+                                    and settled
+                                    and health_write_ok
+                                    and not deferred_health_write_failed
+                                ):
                                     yield block
                                 return
                             if isinstance(tex, ProxyResponseError) and tex.status_code != 500:
@@ -3661,15 +3714,7 @@ class _StreamingRetryMixin:
                     )
                     yield format_sse_event(event)
                     return
-            confirmed_native_exhaustion = (
-                preserve_native_failure_lifecycle
-                and last_retryable_error_is_transport
-                and last_retryable_stream_error is not None
-                and last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES
-                and last_account_model_rejection is None
-                and not (propagate_http_errors and last_transient_exc is not None)
-                and last_pre_dispatch_transport_error is None
-            )
+            confirmed_native_exhaustion = _is_confirmed_native_exhaustion()
             settled_at_exhaustion = await _drain_pending_post_refresh_penalty_on_terminal(
                 settlement, settlement_order_required=confirmed_native_exhaustion
             )
@@ -3692,48 +3737,14 @@ class _StreamingRetryMixin:
                 yield _render_dispatch_transport_error(last_pre_dispatch_transport_error)
                 return
             if last_retryable_stream_error is not None:
-                event = _response_failed_event_from_upstream_error(
-                    last_retryable_stream_error.code,
-                    last_retryable_stream_error.error,
-                    response_id=request_id,
+                block = await _render_retryable_exhaustion_terminal(
+                    last_retryable_stream_error,
+                    confirmed_native_exhaustion=confirmed_native_exhaustion,
+                    settled_at_exhaustion=settled_at_exhaustion,
+                    write_request_log=not any_attempt_logged,
                 )
-                if confirmed_native_exhaustion:
-                    saved_error = last_retryable_stream_error.error
-                    for field in ("resets_at", "resets_in_seconds"):
-                        if field in saved_error:
-                            event["response"]["error"][field] = saved_error[field]
-                retries_exhausted_msg = str(last_retryable_stream_error.error.get("message") or "Upstream error")
-                if last_retryable_stream_error.code in SYNTHETIC_TRANSPORT_FAILURE_CODES:
-                    event = synthetic_transport_failure_event(event)
-                # Native consumers can close at the terminal yield. Record any
-                # missing attempt log before the event leaves this generator.
-                if not any_attempt_logged:
-                    await proxy._write_request_log(
-                        affinity_observation=affinity_observation,
-                        account_id=None,
-                        api_key=api_key,
-                        request_id=request_id,
-                        model=payload.model,
-                        latency_ms=int((clock.monotonic() - start) * 1000),
-                        status="error",
-                        error_code=last_retryable_stream_error.code,
-                        error_message=retries_exhausted_msg,
-                        reasoning_effort=client_reasoning_effort_for_log(payload),
-                        transport=request_transport,
-                        upstream_transport=upstream_stream_transport,
-                        service_tier=payload.service_tier,
-                        requested_service_tier=payload.service_tier,
-                        useragent=useragent,
-                        useragent_group=useragent_group,
-                        conversation_id=conversation_id,
-                        client_ip=client_ip,
-                    )
-                block = format_sse_event(event)
-                if confirmed_native_exhaustion:
-                    if not settled_at_exhaustion or deferred_health_write_failed:
-                        return
-                    block = TransportRetryExhaustedSse(block)
-                yield block
+                if block is not None:
+                    yield block
                 return
             if last_transient_exc is not None:
                 error = _parse_openai_error(last_transient_exc.payload)

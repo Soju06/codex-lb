@@ -47,6 +47,7 @@ const WEEKLY_PACE_SMOOTHING_OPTIONS = [
 ] as const;
 
 const STRATEGY_GUIDE_VALUES: Record<string, string> = {
+  weeklyFirst: "weekly_first",
   capacityWeighted: "capacity_weighted",
   relativeAvailability: "relative_availability",
   usageWeighted: "usage_weighted",
@@ -604,6 +605,7 @@ export function RoutingSettings({
             </div>
             <div className="grid gap-2 md:grid-cols-2">
               {[
+                "weeklyFirst",
                 "capacityWeighted",
                 "relativeAvailability",
                 "usageWeighted",

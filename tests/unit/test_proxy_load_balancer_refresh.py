@@ -4418,3 +4418,68 @@ async def test_api_key_enforced_priority_tier_still_routes_a_model_without_prior
     assert selection.error_code is None
     assert selection.account is not None
     assert selection.account.id == account.id
+
+
+@pytest.mark.parametrize(
+    ("weekly_used", "monthly_used", "monthly_reset_offset", "expected_selected"),
+    [
+        (0.0, 0.0, None, True),
+        (100.0, 0.0, 86400, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_select_account_runtime_recovery_evaluates_latest_secondary_over_monthly_projection(
+    weekly_used: float,
+    monthly_used: float,
+    monthly_reset_offset: int | None,
+    expected_selected: bool,
+) -> None:
+    account = _make_account("acc-weekly-monthly-recovery", "weekly-monthly@example.com")
+    now = time.time()
+    now_epoch = int(now)
+    weekly_recorded = datetime.fromtimestamp(now - 1, tz=timezone.utc).replace(tzinfo=None)
+    monthly_recorded = datetime.fromtimestamp(now - 2, tz=timezone.utc).replace(tzinfo=None)
+
+    secondary = {
+        account.id: UsageHistory(
+            id=1,
+            account_id=account.id,
+            recorded_at=weekly_recorded,
+            window="secondary",
+            used_percent=weekly_used,
+            reset_at=now_epoch + 86400,
+            window_minutes=10080,
+        )
+    }
+    monthly = {
+        account.id: UsageHistory(
+            id=2,
+            account_id=account.id,
+            recorded_at=monthly_recorded,
+            window="monthly",
+            used_percent=monthly_used,
+            reset_at=None if monthly_reset_offset is None else now_epoch + monthly_reset_offset,
+            window_minutes=43200,
+        )
+    }
+    accounts_repo = StubAccountsRepository([account])
+    usage_repo = StubUsageRepository(primary={}, secondary=secondary, monthly=monthly)
+    sticky_repo = StubStickySessionsRepository()
+
+    balancer = LoadBalancer(lambda: _repo_factory(accounts_repo, usage_repo, sticky_repo))
+    balancer._runtime[account.id] = RuntimeState(
+        blocked_at=now - 20.0,
+        reset_at=now + 3600.0,
+        cooldown_until=now + 300.0,
+    )
+
+    selection = await balancer.select_account()
+
+    if expected_selected:
+        assert selection.account is not None
+        assert selection.account.id == account.id
+        assert balancer._runtime[account.id].cooldown_until is None
+        assert balancer._runtime[account.id].blocked_at is None
+    else:
+        assert selection.account is None
+        assert balancer._runtime[account.id].cooldown_until is not None

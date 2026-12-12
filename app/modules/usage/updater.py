@@ -954,6 +954,8 @@ class UsageUpdater:
                     if reset_credit_snapshot is None:
                         return
                     expected_usage_snapshot = reset_credit_snapshot
+                elif reset_credit_snapshot is not None:
+                    expected_usage_snapshot = reset_credit_snapshot
             long_window = monthly or secondary
             if primary is None and monthly is None:
                 # A secondary-only poll is sufficient only when the redemption

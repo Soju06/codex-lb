@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from datetime import timezone
+from typing import cast
 
 from app.core import usage as usage_core
 from app.core.balancer import AccountState
 from app.db.models import Account, AccountStatus, AdditionalUsageHistory, UsageHistory
 from app.modules.proxy._load_balancer.types import RuntimeState
+
+_UNSET = object()
 
 
 def _runtime_quota_recovered(
@@ -50,9 +53,17 @@ def recovered_runtime_holds(
     primary_window_minutes: int | None,
     secondary: UsageHistory | AdditionalUsageHistory | None,
     *,
+    latest_secondary: UsageHistory | AdditionalUsageHistory | None | object = _UNSET,
     now: float,
 ) -> tuple[float | None, float | None, float | None]:
     """Retire proven old quota holds without replacing leases or non-quota errors."""
+    # Evaluate recovery against the newest committed standard snapshot rather than
+    # a monthly projection that may lack a reset deadline or hide an exhausted
+    # weekly window; keep weekly-primary remapping intact.
+    if latest_secondary is not _UNSET:
+        secondary = (
+            primary if secondary is primary else cast("UsageHistory | AdditionalUsageHistory | None", latest_secondary)
+        )
     # A missing duration is not an absent primary window. The caller already
     # remaps weekly-primary rows into secondary; do not count that row twice.
     if primary is secondary or usage_core.capacity_for_plan(account.plan_type, "primary") == 0.0:

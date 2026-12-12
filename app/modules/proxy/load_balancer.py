@@ -1871,9 +1871,8 @@ class LoadBalancer:
             # loaded snapshots for normalization after the session has closed.
             account = _clone_account(account)
             primary_entry = clone_row(primary_entry) if primary_entry is not None else None
-            effective_secondary_entry = (
-                clone_row(effective_secondary_entry) if effective_secondary_entry is not None else None
-            )
+            secondary_entry = clone_row(secondary_entry) if secondary_entry is not None else None
+            effective_secondary_entry = clone_row(effective_secondary_entry) if effective_secondary_entry else None
             now = self._clock.time()
             normalized_usage = _normalize_usage_inputs(
                 account=account,
@@ -1903,6 +1902,7 @@ class LoadBalancer:
                 account=account,
                 primary_entry=primary_entry,
                 secondary_entry=effective_secondary_entry,
+                latest_secondary_entry=secondary_entry,
                 runtime=replace(runtime),
                 routing_tunables=tunables,
                 now=now,
@@ -2126,18 +2126,20 @@ def _build_states(
     account_map: dict[str, Account] = {}
 
     for account in accounts:
-        secondary_entry: UsageHistory | AdditionalUsageHistory | None = latest_secondary.get(account.id)
+        raw_secondary_entry = latest_secondary.get(account.id)
+        secondary_entry: UsageHistory | AdditionalUsageHistory | None = raw_secondary_entry
         if account.id not in ignore_standard_quota_account_ids:
             secondary_entry = _select_long_window_entry(
                 account=account,
                 monthly_entry=latest_monthly.get(account.id),
-                secondary_entry=secondary_entry,
+                secondary_entry=raw_secondary_entry,
                 primary_entry=latest_primary.get(account.id),
             )
         state = _state_from_account(
             account=account,
             primary_entry=latest_primary.get(account.id),
             secondary_entry=secondary_entry,
+            latest_secondary_entry=raw_secondary_entry,
             runtime=runtime.setdefault(account.id, RuntimeState()),
             access_token_expires_at=(
                 account_access_token_expires_at(account, encryptor)
@@ -2273,6 +2275,7 @@ def _state_from_account(
     account: Account,
     primary_entry: UsageHistory | AdditionalUsageHistory | None,
     secondary_entry: UsageHistory | AdditionalUsageHistory | None,
+    latest_secondary_entry: UsageHistory | AdditionalUsageHistory | None | object = quota_recovery._UNSET,
     runtime: RuntimeState,
     access_token_expires_at: float | None = None,
     now: float | None = None,
@@ -2296,7 +2299,13 @@ def _state_from_account(
     secondary_used = normalized_usage.secondary_used
     secondary_reset = normalized_usage.secondary_reset
     runtime_reset_at, runtime_blocked_at, runtime_cooldown_until = quota_recovery.recovered_runtime_holds(
-        account, runtime, primary_entry, primary_window_minutes, effective_secondary_entry, now=now
+        account,
+        runtime,
+        primary_entry,
+        primary_window_minutes,
+        effective_secondary_entry,
+        latest_secondary=latest_secondary_entry,
+        now=now,
     )
     effective_blocked_at = float(account.blocked_at) if account.blocked_at is not None else runtime_blocked_at
     credits_has, credits_unlimited, credits_balance = _extract_credit_status(
@@ -2305,36 +2314,6 @@ def _state_from_account(
         secondary_entry,
         recorded_after=effective_blocked_at if account.status == AccountStatus.QUOTA_EXCEEDED else None,
     )
-
-    # If the usage window has reset (reset_at is in the past), the last
-    # recorded sample describes an expired window at ANY used percentage:
-    # upstream may have stopped reporting the window entirely (e.g. the
-    # temporary 5h-limit removal), in which case the row is never rewritten
-    # and a frozen sub-100% sample would otherwise hold drain tiers and
-    # budget pressure forever. Zero the derived locals — not the stored
-    # rows — so the account is not incorrectly blocked or deprioritised
-    # while waiting for the next usage refresh. Expired samples map to 0.0
-    # rather than None because usage-derived status recovery only evaluates
-    # non-None percentages.
-    if primary_used is not None and primary_reset is not None and primary_reset <= int(now):
-        primary_used = 0.0
-        primary_reset = None
-    # A strictly newer long-window row proves a later fetch no longer
-    # reported the short window: drop the stale duration — whether or not
-    # the stale row's reset has elapsed — so phase planning stops treating
-    # the account as having a short phase window.
-    if (
-        primary_window_minutes is not None
-        and primary_entry is not None
-        and effective_secondary_entry is not None
-        and effective_secondary_entry is not primary_entry
-        and (effective_secondary_entry.recorded_at - primary_entry.recorded_at).total_seconds()
-        > _SIBLING_FETCH_MARGIN_SECONDS
-    ):
-        primary_window_minutes = None
-    if secondary_used is not None and secondary_reset is not None and secondary_reset <= int(now):
-        secondary_used = 0.0
-        secondary_reset = None
     ignore_zero_capacity_primary_runtime_reset = False
     status_seed = account.status
     long_window_quota_available = _usage_entry_is_recent_available(effective_secondary_entry, now=now)
@@ -2896,9 +2875,7 @@ def _extract_credit_status(
         credit_entries,
         key=lambda item: item.recorded_at if item.recorded_at is not None else datetime.min,
     )
-    if entry is not None:
-        return entry.credits_has, entry.credits_unlimited, entry.credits_balance
-    return None, None, None
+    return entry.credits_has, entry.credits_unlimited, entry.credits_balance
 
 
 def _usage_entry_is_recent_enough(recorded_at: datetime | None, *, now: float) -> bool:

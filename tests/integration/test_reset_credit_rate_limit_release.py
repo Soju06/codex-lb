@@ -861,12 +861,27 @@ async def test_reset_returned_only_in_secondary_slot(
         await _assert_rate_limited(account_id)
 
 
+@pytest.mark.parametrize("cooldown_expired", [False, True], ids=["active-cooldown", "expired-cooldown"])
 @pytest.mark.asyncio
-async def test_newer_exhausted_live_usage_blocks_older_reset_poll(async_client, monkeypatch) -> None:
+async def test_newer_exhausted_live_usage_blocks_older_reset_poll(
+    async_client, monkeypatch, cooldown_expired: bool
+) -> None:
     from app.modules.usage.repository import UsageRepository, UsageWindowWrite
 
-    account_id = await _blocked_account(async_client, "newer-live-usage")
+    account_id = await _blocked_account(async_client, f"newer-live-usage-{cooldown_expired}")
     fetch_started = utcnow() - timedelta(seconds=2)
+    if cooldown_expired:
+        expired_now = int(utcnow().replace(tzinfo=timezone.utc).timestamp())
+        async with SessionLocal() as session:
+            await session.execute(
+                update(Account)
+                .where(Account.id == account_id)
+                .values(reset_at=expired_now - 60, blocked_at=expired_now - 3600)
+            )
+            await session.execute(
+                update(UsageHistory).where(UsageHistory.account_id == account_id).values(reset_at=expired_now - 60)
+            )
+            await session.commit()
 
     async def fetch(**_kwargs):
         async with SessionLocal() as session:

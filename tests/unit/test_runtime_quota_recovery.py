@@ -120,3 +120,47 @@ def test_runtime_recovery_retains_weekly_primary_remap():
         recorded_at=datetime.fromtimestamp(now - 1, timezone.utc).replace(tzinfo=None),
     )
     assert quota_recovery.recovered_runtime_holds(account, runtime, weekly, None, weekly, now=now) == (None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("weekly_used", "weekly_age", "expected_recovered"),
+    [
+        (0.0, 1, True),
+        (100.0, 1, False),
+        (0.0, 30, False),
+    ],
+)
+def test_runtime_recovery_uses_latest_secondary_instead_of_monthly_projection(
+    weekly_used: float,
+    weekly_age: int,
+    expected_recovered: bool,
+) -> None:
+    now = 1_800_000_000.0
+    account = Account(id="monthly-projection", status=AccountStatus.ACTIVE, blocked_at=None, plan_type="plus")
+    runtime = RuntimeState(blocked_at=now - 20, reset_at=now + 3600, cooldown_until=now + 120)
+    monthly = UsageHistory(
+        account_id=account.id,
+        window="monthly",
+        window_minutes=43200,
+        used_percent=0.0,
+        reset_at=None,
+        recorded_at=datetime.fromtimestamp(now - 2, timezone.utc).replace(tzinfo=None),
+    )
+    weekly = UsageHistory(
+        account_id=account.id,
+        window="secondary",
+        window_minutes=10080,
+        used_percent=weekly_used,
+        reset_at=int(now + 86400),
+        recorded_at=datetime.fromtimestamp(now - weekly_age, timezone.utc).replace(tzinfo=None),
+    )
+    result = quota_recovery.recovered_runtime_holds(
+        account,
+        runtime,
+        None,
+        None,
+        monthly,
+        latest_secondary=weekly,
+        now=now,
+    )
+    assert (result == (None, None, None)) is expected_recovered

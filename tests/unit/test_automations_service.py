@@ -1,11 +1,21 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
+from app.core.auth.refresh import RefreshError
 from app.db.models import Account, AccountStatus
-from app.modules.automations.repository import AutomationRunRecord, run_claim_timeout_seconds
+from app.modules.accounts.repository import AccountsRepository
+from app.modules.automations.repository import (
+    AutomationJobRecord,
+    AutomationRunRecord,
+    AutomationsRepository,
+    run_claim_timeout_seconds,
+)
 from app.modules.automations.service import (
     AutomationsService,
     AutomationValidationError,
@@ -24,6 +34,7 @@ from app.modules.automations.service import (
     parse_schedule_time_hhmm,
     validate_timezone,
 )
+from app.modules.request_logs.repository import RequestLogsRepository
 
 pytestmark = pytest.mark.unit
 
@@ -348,3 +359,294 @@ def test_is_reclaimable_running_claim_judges_each_run_by_its_own_pinned_window()
         now_utc=started_at + timedelta(seconds=631),
         fallback_budget_seconds=600.0,
     )
+
+
+class _FakeAutomationsRepo:
+    def __init__(self, run: AutomationRunRecord) -> None:
+        self.run = run
+        self.completed: dict[str, Any] | None = None
+
+    async def complete_run(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        finished_at: datetime,
+        account_id: str | None,
+        error_code: str | None,
+        error_message: str | None,
+        attempt_count: int,
+    ) -> AutomationRunRecord:
+        assert run_id == self.run.id
+        self.completed = {
+            "status": status,
+            "finished_at": finished_at,
+            "account_id": account_id,
+            "error_code": error_code,
+            "error_message": error_message,
+            "attempt_count": attempt_count,
+        }
+        return replace(
+            self.run,
+            status=status,
+            finished_at=finished_at,
+            account_id=account_id,
+            error_code=error_code,
+            error_message=error_message,
+            attempt_count=attempt_count,
+        )
+
+
+class _FakeAccountsRepo:
+    def __init__(self, accounts: dict[str, Account]) -> None:
+        self._accounts = accounts
+
+    async def get_by_id(self, account_id: str) -> Account | None:
+        return self._accounts.get(account_id)
+
+
+class _FakeRequestLogsRepo:
+    def __init__(self) -> None:
+        self.entries: list[dict[str, Any]] = []
+
+    async def add_log(self, **kwargs: Any) -> None:
+        self.entries.append(kwargs)
+
+
+def _setup_execute_claimed_run_harness(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    account_ids: list[str] | None = None,
+    claim_budget_seconds: float = 1.0,
+) -> tuple[AutomationsService, AutomationJobRecord, AutomationRunRecord, _FakeRequestLogsRepo, list[float]]:
+    now = datetime(2026, 9, 10, 1, 0, 0)
+    ids = account_ids or ["acct-1", "acct-2"]
+    accounts = {
+        account_id: Account(
+            id=account_id,
+            email=f"{account_id}@example.com",
+            plan_type="plus",
+            access_token_encrypted=b"access",
+            refresh_token_encrypted=b"refresh",
+            id_token_encrypted=b"id",
+            last_refresh=now,
+            status=AccountStatus.ACTIVE,
+        )
+        for account_id in ids
+    }
+    job = AutomationJobRecord(
+        id="job-1",
+        name="Test automation",
+        enabled=False,
+        schedule_type="daily",
+        schedule_time="05:00",
+        schedule_timezone="UTC",
+        schedule_days=["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+        schedule_threshold_minutes=0,
+        include_paused_accounts=False,
+        account_scope_all=False,
+        model="gpt-5.3-codex",
+        reasoning_effort=None,
+        prompt="ping",
+        account_ids=ids,
+        created_at=now,
+        updated_at=now,
+    )
+    run = AutomationRunRecord(
+        id="run-1",
+        job_id=job.id,
+        job_name=job.name,
+        model=job.model,
+        reasoning_effort=None,
+        prompt=job.prompt,
+        trigger="manual",
+        status="running",
+        slot_key="",
+        cycle_key="",
+        cycle_expected_accounts=None,
+        cycle_window_end=None,
+        scheduled_for=now,
+        started_at=now,
+        finished_at=None,
+        account_id=None,
+        error_code=None,
+        error_message=None,
+        attempt_count=0,
+        claim_budget_seconds=claim_budget_seconds,
+    )
+    clock_state = [0.0]
+    monkeypatch.setattr("app.modules.automations.service.time", SimpleNamespace(monotonic=lambda: clock_state[0]))
+
+    async def _fake_settings_get() -> None:
+        return None
+
+    monkeypatch.setattr(
+        "app.modules.automations.service.get_settings_cache",
+        lambda: SimpleNamespace(get=_fake_settings_get),
+    )
+    monkeypatch.setattr("app.modules.automations.service.bind_resilience_toggles", lambda _settings: None)
+
+    automations_repo = _FakeAutomationsRepo(run)
+    accounts_repo = _FakeAccountsRepo(accounts)
+    request_logs_repo = _FakeRequestLogsRepo()
+    service = AutomationsService(
+        cast(AutomationsRepository, automations_repo),
+        cast(AccountsRepository, accounts_repo),
+        cast(RequestLogsRepository, request_logs_repo),
+    )
+    service._encryptor = cast(Any, SimpleNamespace(decrypt=lambda _value: "decrypted-token"))
+    return service, job, run, request_logs_repo, clock_state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_code", ["invalid_grant", "authentication_error"])
+async def test_execute_claimed_run_predispatch_refresh_error_past_deadline_expires_claim(
+    monkeypatch: pytest.MonkeyPatch,
+    error_code: str,
+) -> None:
+    service, job, run, request_logs_repo, clock_state = _setup_execute_claimed_run_harness(monkeypatch)
+    ensure_fresh_calls: list[str] = []
+    dispatched = False
+
+    async def _slow_failing_ensure_fresh(account: Account) -> Account:
+        ensure_fresh_calls.append(account.id)
+        clock_state[0] += 1.25
+        raise RefreshError(error_code, "refresh failed", error_code == "invalid_grant")
+
+    async def _record_compact(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+        nonlocal dispatched
+        dispatched = True
+        return SimpleNamespace()
+
+    service._auth_manager = cast(Any, SimpleNamespace(ensure_fresh=_slow_failing_ensure_fresh))
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", _record_compact)
+
+    result = await service._execute_claimed_run(job, run, clock=(run.started_at, 0.0))
+
+    assert result.status == "failed"
+    assert result.error_code == "automation_claim_expired"
+    assert result.error_message == "Automation claim budget expired before dispatch"
+    assert result.attempt_count == 1
+    assert ensure_fresh_calls == ["acct-1"]
+    assert not dispatched
+    assert request_logs_repo.entries == []
+
+
+@pytest.mark.asyncio
+async def test_execute_claimed_run_predispatch_generic_exception_past_deadline_expires_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, job, run, request_logs_repo, clock_state = _setup_execute_claimed_run_harness(monkeypatch)
+    ensure_fresh_calls: list[str] = []
+    dispatched = False
+
+    async def _ok_ensure_fresh(account: Account) -> Account:
+        ensure_fresh_calls.append(account.id)
+        return account
+
+    async def _slow_failing_route(*_args: Any, **_kwargs: Any) -> None:
+        clock_state[0] += 1.25
+        raise RuntimeError("route resolution timed out")
+
+    async def _record_compact(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+        nonlocal dispatched
+        dispatched = True
+        return SimpleNamespace()
+
+    service._auth_manager = cast(Any, SimpleNamespace(ensure_fresh=_ok_ensure_fresh))
+    monkeypatch.setattr("app.modules.automations.service._resolve_upstream_route_for_account", _slow_failing_route)
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", _record_compact)
+
+    result = await service._execute_claimed_run(job, run, clock=(run.started_at, 0.0))
+
+    assert result.status == "failed"
+    assert result.error_code == "automation_claim_expired"
+    assert result.error_message == "Automation claim budget expired before dispatch"
+    assert result.attempt_count == 1
+    assert ensure_fresh_calls == ["acct-1"]
+    assert not dispatched
+    assert request_logs_repo.entries == []
+
+
+@pytest.mark.asyncio
+async def test_execute_claimed_run_within_budget_preserves_setup_error_codes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, job, run, request_logs_repo, clock_state = _setup_execute_claimed_run_harness(
+        monkeypatch, account_ids=["acct-1"]
+    )
+
+    async def _fast_failing_ensure_fresh(_account: Account) -> Account:
+        clock_state[0] += 0.1
+        raise RefreshError("invalid_grant", "refresh rejected", True)
+
+    service._auth_manager = cast(Any, SimpleNamespace(ensure_fresh=_fast_failing_ensure_fresh))
+    refresh_result = await service._execute_claimed_run(job, run, clock=(run.started_at, 0.0))
+
+    assert refresh_result.status == "failed"
+    assert refresh_result.error_code == "invalid_grant"
+    assert refresh_result.error_message == "refresh rejected"
+    assert request_logs_repo.entries == []
+
+    clock_state[0] = 0.0
+
+    async def _ok_ensure_fresh(account: Account) -> Account:
+        return account
+
+    async def _fast_failing_route(*_args: Any, **_kwargs: Any) -> None:
+        clock_state[0] += 0.1
+        raise RuntimeError("proxy route lookup failed")
+
+    service._auth_manager = cast(Any, SimpleNamespace(ensure_fresh=_ok_ensure_fresh))
+    monkeypatch.setattr("app.modules.automations.service._resolve_upstream_route_for_account", _fast_failing_route)
+    generic_result = await service._execute_claimed_run(job, run, clock=(run.started_at, 0.0))
+
+    assert generic_result.status == "failed"
+    assert generic_result.error_code == "automation_ping_failed"
+    assert generic_result.error_message == "proxy route lookup failed"
+    assert request_logs_repo.entries == []
+
+
+@pytest.mark.asyncio
+async def test_execute_claimed_run_post_dispatch_errors_preserve_existing_codes_past_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, job, run, request_logs_repo, clock_state = _setup_execute_claimed_run_harness(monkeypatch)
+
+    async def _ok_ensure_fresh(account: Account) -> Account:
+        return account
+
+    async def _ok_route(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def _post_dispatch_timeout(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+        clock_state[0] += 1.25
+        raise TimeoutError()
+
+    service._auth_manager = cast(Any, SimpleNamespace(ensure_fresh=_ok_ensure_fresh))
+    monkeypatch.setattr("app.modules.automations.service._resolve_upstream_route_for_account", _ok_route)
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", _post_dispatch_timeout)
+
+    timeout_result = await service._execute_claimed_run(job, run, clock=(run.started_at, 0.0))
+
+    assert timeout_result.status == "failed"
+    assert timeout_result.error_code == "automation_ping_failed"
+    assert timeout_result.error_message == "Automation ping failed"
+    assert len(request_logs_repo.entries) == 1
+    assert request_logs_repo.entries[0]["error_code"] == "automation_ping_failed"
+
+    clock_state[0] = 0.0
+    request_logs_repo.entries.clear()
+
+    async def _post_dispatch_refresh_error(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+        clock_state[0] += 1.25
+        raise RefreshError("token_rejected", "post-dispatch auth error", False)
+
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", _post_dispatch_refresh_error)
+
+    refresh_result = await service._execute_claimed_run(job, run, clock=(run.started_at, 0.0))
+
+    assert refresh_result.status == "failed"
+    assert refresh_result.error_code == "token_rejected"
+    assert refresh_result.error_message == "post-dispatch auth error"
+    assert request_logs_repo.entries == []

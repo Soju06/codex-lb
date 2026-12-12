@@ -146,6 +146,7 @@ class NativeEgressTransportError(NativeEgressError):
         failure_phase: str = "request",
         retryable_same_contract: bool = False,
         is_tls_verification_failure: bool = False,
+        is_dispatch_timeout: bool = False,
         status_code: int | None = None,
         headers: tuple[tuple[str, str], ...] = (),
         body: bytes | None = None,
@@ -154,6 +155,7 @@ class NativeEgressTransportError(NativeEgressError):
         self.failure_phase = failure_phase
         self.retryable_same_contract = retryable_same_contract
         self.is_tls_verification_failure = is_tls_verification_failure
+        self.is_dispatch_timeout = is_dispatch_timeout
         self.status_code = status_code
         self.headers = headers
         self.body = body
@@ -1083,17 +1085,34 @@ class SubprocessNativeEgressClient:
         generation: int,
         command: Mapping[str, object],
     ) -> None:
-        async with self._write_lock:
-            if process is not self._process or generation != self._generation or process.returncode is not None:
-                raise NativeEgressTransportError("native helper exited before command dispatch")
-            stdin = process.stdin
-            if stdin is None:
-                raise NativeEgressTransportError("native helper stdin is unavailable")
-            try:
-                stdin.write(json.dumps(command, separators=(",", ":")).encode("utf-8") + b"\n")
+        write_started = False
+        try:
+            async with asyncio.timeout(_NATIVE_CANCEL_TIMEOUT_SECONDS), self._write_lock:
+                if process is not self._process or generation != self._generation or process.returncode is not None:
+                    raise NativeEgressTransportError("native helper exited before command dispatch")
+                stdin = process.stdin
+                if stdin is None:
+                    raise NativeEgressTransportError("native helper stdin is unavailable")
+                encoded = json.dumps(command, separators=(",", ":")).encode("utf-8") + b"\n"
+                write_started = True
+                stdin.write(encoded)
                 await stdin.drain()
-            except (BrokenPipeError, ConnectionResetError) as exc:
-                raise NativeEgressTransportError("native helper closed during command dispatch") from exc
+        except TimeoutError as exc:
+            failure = NativeEgressTransportError(
+                "native helper command dispatch timed out",
+                failure_phase="helper_write",
+                retryable_same_contract=False,
+                is_dispatch_timeout=True,
+            )
+            if write_started:
+                # The old helper may still consume queued commands. Retire its
+                # generation without replaying any in-flight operation.
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                self._fail_generation(generation, failure)
+            raise failure from exc
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            raise NativeEgressTransportError("native helper closed during command dispatch") from exc
 
     async def _read_process(self, process: asyncio.subprocess.Process, generation: int) -> None:
         stdout = process.stdout
@@ -1158,25 +1177,28 @@ class SubprocessNativeEgressClient:
         if state != (generation, events):
             return
         process = self._process
-        if process is not None and generation == self._generation and process.returncode is None:
-            try:
-                await self._send_command(
-                    process,
-                    generation,
-                    {"type": "cancel", "request_id": request_id},
-                )
-                while True:
-                    item = await asyncio.wait_for(events.get(), timeout=_NATIVE_CANCEL_TIMEOUT_SECONDS)
-                    if isinstance(item, BaseException) or item.get("type") in {
-                        "cancelled",
-                        "end",
-                        "error",
-                        "sse_event_too_large",
-                    }:
-                        break
-            except (TimeoutError, NativeEgressError):
-                pass
-        self._finish_request(request_id, generation, events)
+        try:
+            if process is not None and generation == self._generation and process.returncode is None:
+                try:
+                    await self._send_command(
+                        process,
+                        generation,
+                        {"type": "cancel", "request_id": request_id},
+                    )
+                    async with asyncio.timeout(_NATIVE_CANCEL_TIMEOUT_SECONDS):
+                        while True:
+                            item = await events.get()
+                            if isinstance(item, BaseException) or item.get("type") in {
+                                "cancelled",
+                                "end",
+                                "error",
+                                "sse_event_too_large",
+                            }:
+                                break
+                except (TimeoutError, NativeEgressError):
+                    pass
+        finally:
+            self._finish_request(request_id, generation, events)
 
     async def _cancel_orphaned_request(
         self,

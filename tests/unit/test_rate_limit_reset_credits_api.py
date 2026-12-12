@@ -904,6 +904,7 @@ async def test_redeem_restores_snapshot_when_usage_refresh_fails() -> None:
 
     async def refresh_usage(account: Account, reset_credit_redemption: ResetCreditRedemption | None) -> None:
         del account
+        assert reset_credit_redemption is not None
         refresh_redemptions.append(reset_credit_redemption)
         raise RuntimeError("usage refresh failed")
 
@@ -957,9 +958,11 @@ async def test_redeem_restores_snapshot_when_force_refresh_returns_false(
         def __init__(self) -> None:
             self.calls: list[tuple[str, ResetCreditRedemption | None]] = []
 
-        async def force_refresh(
+        async def wake_and_refresh(
             self, account: Account, *, reset_credit_redemption: ResetCreditRedemption | None = None
         ) -> bool:
+            assert account.id == "acc_1"
+            assert reset_credit_redemption is not None
             self.calls.append((account.id, reset_credit_redemption))
             return False
 

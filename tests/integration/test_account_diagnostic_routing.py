@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from app.core.clients import codex as codex_module
 from app.core.clients import proxy as proxy_module
+from app.core.clients import usage_probe
 from app.core.clients.codex import CodexTransportError
 from app.core.crypto import TokenEncryptor
 from app.core.utils.time import utcnow
@@ -27,7 +28,6 @@ from app.db.models import (
 )
 from app.db.session import SessionLocal
 from app.modules.accounts import api as accounts_api
-from app.modules.accounts import service as accounts_service
 from app.modules.accounts.auth_manager import AuthManager
 from app.modules.quota_planner import warmup
 from app.modules.quota_planner.logic import PlannerSettings
@@ -133,9 +133,9 @@ def transports(monkeypatch):
     async def fresh(self, account, **kwargs):
         return account
 
-    monkeypatch.setattr(accounts_service, "lease_http_session", lease)
-    monkeypatch.setattr(accounts_service, "CodexClient", RoutedClient, raising=False)
-    monkeypatch.setattr(accounts_service, "create_codex_session", lambda: object(), raising=False)
+    monkeypatch.setattr(usage_probe, "lease_http_session", lease)
+    monkeypatch.setattr(usage_probe, "CodexClient", RoutedClient)
+    monkeypatch.setattr(usage_probe, "create_codex_session", lambda: object())
     monkeypatch.setattr(AuthManager, "ensure_fresh", fresh)
     monkeypatch.setattr(
         UsageUpdater,

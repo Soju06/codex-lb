@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import time
+from collections.abc import Callable
 from datetime import timedelta
 from typing import cast
 from uuid import uuid4
 
-import aiohttp
 from pydantic import ValidationError
 from sqlalchemy.exc import OperationalError
 
@@ -23,16 +22,13 @@ from app.core.auth import (
 from app.core.auth.api_key_cache import get_api_key_cache
 from app.core.auth.refresh import RefreshError
 from app.core.cache.invalidation import NAMESPACE_API_KEY, get_cache_invalidation_poller
-from app.core.clients.codex import CodexClient, CodexTransportError, create_codex_session, release_codex_response
-from app.core.clients.http import lease_http_session
-from app.core.clients.proxy import _codex_response_status
 from app.core.clients.usage import (
     ConsumeRateLimitResetCreditResponse,
     UsageFetchError,
     consume_rate_limit_reset_credit,
     fetch_usage,
 )
-from app.core.config.settings import get_settings
+from app.core.clients.usage_probe import send_usage_probe
 from app.core.crypto import TokenEncryptor
 from app.core.openai.host_models import resolve_default_host_model
 from app.core.plan_types import coerce_account_plan_type
@@ -40,11 +36,12 @@ from app.core.upstream_proxy import ResolvedUpstreamRoute, UpstreamProxyRouteErr
 from app.core.upstream_proxy.cache import get_upstream_route_cache
 from app.core.upstream_proxy.resolver import _is_missing_upstream_proxy_schema
 from app.core.usage.models import UsagePayload
-from app.core.utils.shared_future import _await_cleanup_deferring_cancellation
 from app.core.utils.time import naive_utc_to_epoch, to_utc_naive, utcnow
 from app.db.models import Account, AccountStatus, DashboardSettings
 from app.db.session import get_background_session
+from app.db.snapshot import clone_row
 from app.modules.accounts.auth_manager import AuthManager
+from app.modules.accounts.background_repository import BackgroundAccountsRepository
 from app.modules.accounts.deletion import request_account_deletion_run
 from app.modules.accounts.mappers import build_account_summaries, build_account_usage_trends
 from app.modules.accounts.repository import AccountsRepository
@@ -74,12 +71,13 @@ from app.modules.proxy.account_cache import (
     mark_account_routing_unavailable,
     propagate_account_routing_change,
 )
+from app.modules.proxy.load_balancer import RuntimeState
 from app.modules.rate_limit_reset_credits.store import get_rate_limit_reset_credits_store
 from app.modules.usage.additional_quota_keys import (
     get_additional_display_label_for_quota_key,
     get_additional_quota_routing_policy,
 )
-from app.modules.usage.background_repository import BackgroundUsageRepository
+from app.modules.usage.background_repository import BackgroundAdditionalUsageRepository, BackgroundUsageRepository
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
 from app.modules.usage.updater import (
     AdditionalUsageRepositoryPort,
@@ -143,6 +141,7 @@ class AccountsService:
         self,
         *,
         account_ids: list[str] | None = None,
+        runtime_provider: Callable[[], dict[str, RuntimeState]] | None = None,
         redact_identity: bool = False,
     ) -> list[AccountSummary]:
         accounts = (
@@ -244,6 +243,7 @@ class AccountsService:
             additional_quotas_by_account=additional_quotas_by_account,
             limit_warmups_by_account=limit_warmups_by_account,
             encryptor=self._encryptor,
+            routing_runtime=runtime_provider() if runtime_provider is not None else None,
             redact_identity=redact_identity,
         )
 
@@ -369,8 +369,15 @@ class AccountsService:
 
         usage_written = False
         if upstream_response.code in ("reset", "already_redeemed") and self._usage_repo and self._usage_updater:
-            usage_written = await self._usage_updater.force_refresh(
-                account,
+            # Own session: a failed recovery write/rollback must not abort the
+            # request transaction (PostgreSQL) used by the reads below.
+            recovery_updater = UsageUpdater(
+                BackgroundUsageRepository(),
+                BackgroundAccountsRepository(),
+                BackgroundAdditionalUsageRepository() if self._additional_usage_repo is not None else None,
+            )
+            usage_written = await recovery_updater.wake_and_refresh(
+                clone_row(account),
                 reset_credit_redemption=(
                     ResetCreditRedemption(started_at=redeem_started_at, baseline_reset_at=reset_credit_baseline)
                     if upstream_response.code == "reset" and upstream_response.windows_reset > 0
@@ -379,7 +386,7 @@ class AccountsService:
             )
             get_account_selection_cache().invalidate()
 
-        refreshed = await self._repo.get_by_id(account_id) or account
+        refreshed = await self._repo.get_by_id_fresh(account_id) or account
         primary_after, secondary_after = await self._latest_usage_percents(account_id)
 
         return AccountUsageResetConsumeResponse(
@@ -792,65 +799,12 @@ class AccountsService:
         model: str,
         route: ResolvedUpstreamRoute | None = None,
     ) -> int:
-        settings = get_settings()
-        base = settings.upstream_base_url.rstrip("/")
-        if "/backend-api" not in base:
-            base = f"{base}/backend-api"
-        url = f"{base}/codex/responses"
-        headers = {
-            "Authorization": f"Bearer {access_token}",
-            "Accept": "text/event-stream",
-            "Content-Type": "application/json",
-        }
-        if chatgpt_account_id and not chatgpt_account_id.startswith(("email_", "local_")):
-            headers["chatgpt-account-id"] = chatgpt_account_id
-        body = {
-            "model": model,
-            "instructions": "Respond with a single dot.",
-            "input": [
-                {
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "."}],
-                }
-            ],
-            "stream": True,
-            "store": False,
-        }
-        timeout = aiohttp.ClientTimeout(
-            total=PROBE_REQUEST_TIMEOUT_SECONDS,
-            sock_connect=PROBE_CONNECT_TIMEOUT_SECONDS,
+        return await send_usage_probe(
+            access_token=access_token,
+            chatgpt_account_id=chatgpt_account_id,
+            model=model,
+            route=route,
         )
-        try:
-            if route is not None:
-                client = CodexClient(create_codex_session())
-                response = None
-                try:
-                    response = await client.request(
-                        "POST", url, route=route, headers=headers, json=body, timeout=timeout, buffer_response=False
-                    )
-                    return _codex_response_status(response)
-                finally:
-                    try:
-                        if response is not None:
-                            cancellation = await _await_cleanup_deferring_cancellation(release_codex_response(response))
-                            if cancellation is not None:
-                                raise cancellation
-                    finally:
-                        cancellation = await _await_cleanup_deferring_cancellation(client.close())
-                        if cancellation is not None:
-                            raise cancellation
-            async with lease_http_session() as session:
-                async with session.post(url, headers=headers, json=body, timeout=timeout) as resp:
-                    # Initiating the request is enough to wake the upstream
-                    # rate-limiter; we do not consume the SSE body.
-                    return resp.status
-        except (aiohttp.ClientError, asyncio.TimeoutError, CodexTransportError) as exc:
-            logger.warning(
-                "Probe upstream request failed account=%s error=%s",
-                chatgpt_account_id,
-                exc,
-            )
-            return PROBE_NETWORK_FAILURE_STATUS
 
 
 def _opencode_auth_export_filename(account: Account) -> str:

@@ -50,7 +50,11 @@ def _rate_limited_freshness_entry(
         and long_window_entry.recorded_at > primary_entry.recorded_at
     ):
         return long_window_entry
-    return primary_entry if primary_entry.used_percent is not None else None
+    if primary_entry.used_percent is None:
+        return None
+    if primary_window_expired and float(primary_entry.used_percent) >= 100.0:
+        return None
+    return primary_entry
 
 
 def _usage_entry_recorded_after_block(entry: _UsageWindowEntry | None, blocked_at: float) -> bool:

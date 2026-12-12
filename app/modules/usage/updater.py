@@ -23,6 +23,7 @@ from app.core.balancer import (
     reauth_reason_blocks_routing,
 )
 from app.core.clients.usage import UsageFetchError, fetch_usage
+from app.core.clients.usage_probe import send_usage_probe
 from app.core.crypto import TokenEncryptor
 from app.core.plan_types import ACCOUNT_PLAN_TYPES, coerce_account_plan_type, normalize_account_plan_type
 from app.core.upstream_proxy import ResolvedUpstreamRoute, UpstreamProxyRouteError, resolve_upstream_route
@@ -30,7 +31,7 @@ from app.core.usage.models import AdditionalRateLimitPayload, UsagePayload, Usag
 from app.core.usage.refresh_policy import USAGE_REFRESH_INTERVAL_SECONDS
 from app.core.utils.request_id import get_request_id
 from app.core.utils.shared_future import wait_on_shared_future
-from app.core.utils.time import utcnow
+from app.core.utils.time import naive_utc_to_epoch, utcnow
 from app.db.models import Account, AccountStatus, UsageHistory
 from app.db.session import get_background_session
 from app.modules.accounts.auth_manager import AccountsRepositoryPort, AuthManager, _clean_optional
@@ -45,6 +46,14 @@ from app.modules.usage.plan_downgrade_observations import (
     get_plan_downgrade_observation_store,
 )
 from app.modules.usage.repository import AdditionalUsageRepository, UsageWindowWrite
+from app.modules.usage.reset_recovery import (
+    HARD_BLOCKED_STATUSES,
+    claim_rollover_wake,
+    complete_rollover_wake,
+    reset_confirmed,
+    reset_credit_cleared_block,
+    rollover_wake_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +160,8 @@ class ResetCreditRedemption:
 class AccountRefreshResult:
     usage_written: bool
     fetch_succeeded: bool = True
+    reset_confirmed: bool = False
+    exhausted_window_reported: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -438,6 +449,108 @@ class UsageUpdater:
         )
         return result.usage_written
 
+    async def wake_and_refresh(
+        self,
+        account: Account,
+        *,
+        reset_credit_redemption: ResetCreditRedemption | None = None,
+        access_token_override: str | None = None,
+    ) -> bool:
+        """Reconcile an accepted redemption, waking a still-stale limiter once."""
+        if account.status in HARD_BLOCKED_STATUSES:
+            return False
+        if reset_credit_redemption is None:
+            return await self.force_refresh(account, access_token_override=access_token_override)
+
+        async def recover() -> AccountRefreshResult:
+            if not await self._sync_account_from_repo(account) or account.status in HARD_BLOCKED_STATUSES:
+                return AccountRefreshResult(usage_written=False, fetch_succeeded=False)
+            original_block = _block_marker(account)
+            result = await self._refresh_account(
+                account,
+                usage_account_id=account.chatgpt_account_id,
+                access_token_override=access_token_override,
+                reset_credit_redemption=reset_credit_redemption,
+            )
+            if (
+                not result.exhausted_window_reported
+                or result.reset_confirmed
+                or _block_marker(account) != original_block
+                or _block_may_postdate(account, reset_credit_redemption.started_at)
+            ):
+                return result
+            if (
+                await self._wake_account(
+                    account, expected_block=original_block, access_token_override=access_token_override
+                )
+                is None
+            ):
+                return result
+            after = await self._refresh_account(
+                account,
+                usage_account_id=account.chatgpt_account_id,
+                access_token_override=access_token_override,
+                reset_credit_redemption=reset_credit_redemption,
+            )
+            return AccountRefreshResult(
+                usage_written=result.usage_written or after.usage_written,
+                fetch_succeeded=after.fetch_succeeded,
+                reset_confirmed=after.reset_confirmed,
+            )
+
+        try:
+            result = await _USAGE_REFRESH_SINGLEFLIGHT.run(account.id, recover, join_existing=False)
+            await self._sync_account_from_repo(account)
+            if result.fetch_succeeded:
+                _last_successful_refresh[account.id] = utcnow()
+                _clear_usage_refresh_auth_cooldown(account.id)
+            return result.usage_written
+        except Exception:
+            # Redemption has already committed upstream. Recovery can fail independently.
+            logger.warning("Post-reset usage recovery failed account_id=%s", account.id)
+            return False
+        finally:
+            get_account_selection_cache().invalidate()
+
+    async def _reset_baseline(self, account: Account) -> dict[str, UsageHistory | None]:
+        return {
+            window: await self._usage_repo.latest_entry_for_account(account.id, window=window)
+            for window in ("primary", "secondary", "monthly")
+        }
+
+    async def _wake_account(
+        self,
+        account: Account,
+        *,
+        expected_block: tuple[AccountStatus, str | None, int | None, int | None] | None = None,
+        access_token_override: str | None = None,
+        scheduled: bool = False,
+    ) -> int | None:
+        account_id = account.id
+        if not await self._sync_account_from_repo(account):
+            return None
+        if account.status in HARD_BLOCKED_STATUSES or (
+            expected_block is not None and _block_marker(account) != expected_block
+        ):
+            return None
+        if access_token_override is None and self._auth_manager is not None:
+            account = await self._auth_manager.ensure_fresh(account)
+        if (
+            account.id != account_id
+            or account.status in HARD_BLOCKED_STATUSES
+            or not account.chatgpt_account_id
+            or (expected_block is not None and _block_marker(account) != expected_block)
+        ):
+            return None
+        if scheduled and not await rollover_wake_enabled(account):
+            return None
+        route = await _resolve_upstream_route_for_account(account, operation="usage_reset_probe")
+        return await send_usage_probe(
+            access_token=access_token_override or self._encryptor.decrypt(account.access_token_encrypted),
+            chatgpt_account_id=account.chatgpt_account_id,
+            route=route,
+        )
+
     async def force_refresh_result(
         self,
         account: Account,
@@ -523,6 +636,7 @@ class UsageUpdater:
         return await self._refresh_account(
             account,
             usage_account_id=usage_account_id,
+            allow_rollover_wake=True,
         )
 
     async def _additional_usage_is_stale(self, account_id: str, *, now: datetime, interval_seconds: int) -> bool:
@@ -633,7 +747,11 @@ class UsageUpdater:
         usage_account_id: str | None,
         access_token_override: str | None = None,
         reset_credit_redemption: ResetCreditRedemption | None = None,
+        check_rollover_reset: bool = False,
+        allow_rollover_wake: bool = False,
     ) -> AccountRefreshResult:
+        original_block = _block_marker(account)
+        before = await self._reset_baseline(account) if check_rollover_reset or allow_rollover_wake else {}
         access_token = access_token_override or self._encryptor.decrypt(account.access_token_encrypted)
         payload: UsagePayload | None = None
         try:
@@ -695,8 +813,8 @@ class UsageUpdater:
 
         if payload is None:
             return AccountRefreshResult(usage_written=False, fetch_succeeded=False)
+        received_at = utcnow()
         fetch_started_at = payload.request_started_at or fetch_started_at
-
         if await _payload_mismatches_account_slot(account, payload):
             logger.warning(
                 "Usage refresh payload identity mismatch; skipping account mutation "
@@ -806,6 +924,7 @@ class UsageUpdater:
                     reset_at=_reset_at(primary.reset_at, primary.reset_after_seconds, now_epoch),
                     reset_at_is_absolute=primary.reset_at is not None,
                     window_minutes=_window_minutes(primary.limit_window_seconds),
+                    response_received_at=received_at,
                     credits_has=credits_has,
                     credits_unlimited=credits_unlimited,
                     credits_balance=credits_balance,
@@ -824,6 +943,7 @@ class UsageUpdater:
                     reset_at=_reset_at(secondary.reset_at, secondary.reset_after_seconds, now_epoch),
                     reset_at_is_absolute=secondary.reset_at is not None,
                     window_minutes=_window_minutes(secondary.limit_window_seconds),
+                    response_received_at=received_at,
                     credits_has=credits_has if secondary_carries_credits else None,
                     credits_unlimited=credits_unlimited if secondary_carries_credits else None,
                     credits_balance=credits_balance if secondary_carries_credits else None,
@@ -838,19 +958,13 @@ class UsageUpdater:
                     reset_at=_reset_at(monthly.reset_at, monthly.reset_after_seconds, now_epoch),
                     reset_at_is_absolute=monthly.reset_at is not None,
                     window_minutes=_window_minutes(monthly.limit_window_seconds),
+                    response_received_at=received_at,
                     credits_has=credits_has,
                     credits_unlimited=credits_unlimited,
                     credits_balance=credits_balance,
                 )
             )
 
-        reset_credit_cleared_block = reset_credit_redemption is not None and _reset_credit_cleared_block(
-            account,
-            redemption=reset_credit_redemption,
-            primary=primary,
-            secondary=secondary,
-            monthly=monthly,
-        )
         entries = await self._usage_repo.add_account_snapshot(
             account.id,
             snapshot_windows,
@@ -861,16 +975,63 @@ class UsageUpdater:
             # The committed snapshot must be visible even if status recovery fails.
             # The refresh caller still owns cross-replica invalidation.
             get_account_selection_cache().invalidate(propagate=False)
-        await self._recover_quota_status_from_usage(
+        confirmed = False
+        if _block_marker(account) == original_block and not _block_may_postdate(
+            account, naive_utc_to_epoch(fetch_started_at)
+        ):
+            if reset_credit_redemption is not None:
+                confirmed = reset_credit_cleared_block(
+                    account,
+                    started_at=reset_credit_redemption.started_at,
+                    baseline=reset_credit_redemption.baseline_reset_at,
+                    fresh=snapshot_windows,
+                )
+            elif before:
+                confirmed = reset_confirmed(account, before, snapshot_windows, operator_reset=False)
+        recovered = await self._recover_quota_status_from_usage(
             account,
             primary=primary,
             secondary=secondary,
             monthly=monthly,
             reset_credit_snapshot=(fetch_started_at, tuple(entry.id for entry in entries if entry is not None))
-            if reset_credit_cleared_block and usage_written
+            if confirmed and usage_written
             else None,
+            can_override_quota_cooldown=reset_credit_redemption is not None,
         )
-        return AccountRefreshResult(usage_written=usage_written)
+        if allow_rollover_wake and not recovered and _block_marker(account) == original_block:
+            attempt_id = await claim_rollover_wake(account, snapshot_windows)
+            if attempt_id is not None:
+                succeeded = False
+                try:
+                    if (
+                        await self._wake_account(
+                            account,
+                            expected_block=original_block,
+                            access_token_override=access_token_override,
+                            scheduled=True,
+                        )
+                        is None
+                    ):
+                        return AccountRefreshResult(usage_written=usage_written)
+                    result = await self._refresh_account(
+                        account,
+                        usage_account_id=usage_account_id,
+                        access_token_override=access_token_override,
+                        check_rollover_reset=True,
+                    )
+                    succeeded = result.reset_confirmed
+                    return AccountRefreshResult(
+                        usage_written=usage_written or result.usage_written,
+                        fetch_succeeded=result.fetch_succeeded,
+                        reset_confirmed=result.reset_confirmed,
+                    )
+                finally:
+                    await complete_rollover_wake(attempt_id, succeeded=succeeded)
+        return AccountRefreshResult(
+            usage_written=usage_written,
+            reset_confirmed=confirmed and recovered,
+            exhausted_window_reported=usage_written and any(row.used_percent >= 100 for row in snapshot_windows),
+        )
 
     async def _deactivate_for_client_error(self, account: Account, exc: UsageFetchError) -> None:
         if not self._auth_manager:
@@ -957,10 +1118,12 @@ class UsageUpdater:
         secondary: UsageWindow | None,
         monthly: UsageWindow | None = None,
         reset_credit_snapshot: tuple[datetime, tuple[int, ...]] | None = None,
-    ) -> None:
+        can_override_quota_cooldown: bool = False,
+    ) -> bool:
         if not self._auth_manager or reauth_reason_blocks_routing(account.deactivation_reason):
-            return
-        expected_usage_snapshot = None
+            return False
+        expected_usage_snapshot = reset_credit_snapshot
+        confirmed_redemption = reset_credit_snapshot is not None and can_override_quota_cooldown
         if account.status == AccountStatus.RATE_LIMITED:
             if account.blocked_at is not None:
                 # An account marked RATE_LIMITED by an actual 429 always
@@ -973,7 +1136,7 @@ class UsageUpdater:
                 # ended: throttles are not always quota-based. A confirmed
                 # reset credit lifts the cooldown only when it reset the very
                 # window this block's deadline came from (see
-                # ``_reset_credit_cleared_block``); the availability checks
+                # ``reset_credit_cleared_block``); the availability checks
                 # below still keep a still-exhausted window blocked. Rows
                 # without blocked_at are stale window-derived markings and keep
                 # the fresh-usage recovery below.
@@ -981,48 +1144,46 @@ class UsageUpdater:
                 cooldown_deadline = plausible_rate_limit_reset_at(account.reset_at, now=now) or (
                     float(account.blocked_at) + RATE_LIMITED_MIN_COOLDOWN_SECONDS
                 )
-                if now < cooldown_deadline:
-                    if reset_credit_snapshot is None:
-                        return
-                    expected_usage_snapshot = reset_credit_snapshot
-                elif reset_credit_snapshot is not None:
-                    expected_usage_snapshot = reset_credit_snapshot
+                if now < cooldown_deadline and not confirmed_redemption:
+                    return False
             long_window = monthly or secondary
             if primary is None and monthly is None:
-                # A secondary-only poll is sufficient only when the redemption
-                # proved this is the account's single known weekly window.
+                # Secondary-only evidence needs a confirmed weekly reset.
                 if reset_credit_snapshot is None:
-                    return
-                expected_usage_snapshot = reset_credit_snapshot
+                    return False
             if primary is not None and not _window_has_available_quota(primary):
-                return
+                return False
             if primary is None and (long_window is None or not _window_has_available_quota(long_window)):
-                return
+                return False
             if long_window is not None and not _window_has_available_quota(long_window):
-                return
+                return False
             target_status = AccountStatus.ACTIVE
             target_reset_at = None
             expected_status = AccountStatus.RATE_LIMITED
         elif account.status == AccountStatus.QUOTA_EXCEEDED:
-            if account.blocked_at is not None and time.time() < account.blocked_at + QUOTA_EXCEEDED_COOLDOWN_SECONDS:
-                return
+            if (
+                not confirmed_redemption
+                and account.blocked_at is not None
+                and time.time() < account.blocked_at + QUOTA_EXCEEDED_COOLDOWN_SECONDS
+            ):
+                return False
             long_window = monthly or secondary
             windows = [window for window in (primary, long_window) if window is not None]
             if long_window is None or not _window_has_available_quota(long_window):
-                return
+                return False
             if primary is not None and _window_is_exhausted(primary):
                 target_status = AccountStatus.RATE_LIMITED
                 target_reset_at = _reset_at(primary.reset_at, primary.reset_after_seconds, _now_epoch())
             else:
                 if any(_window_is_exhausted(window) for window in windows):
-                    return
+                    return False
                 target_status = AccountStatus.ACTIVE
                 target_reset_at = None
             if not any(_window_has_available_quota(window) for window in windows):
-                return
+                return False
             expected_status = AccountStatus.QUOTA_EXCEEDED
         else:
-            return
+            return False
 
         repo = cast(AccountsRepositoryWithStatusComparePort, self._auth_manager._repo)
         updated = await repo.update_status_if_current(
@@ -1036,24 +1197,30 @@ class UsageUpdater:
             expected_reset_at=account.reset_at,
             expected_blocked_at=account.blocked_at,
             expected_usage_snapshot=expected_usage_snapshot,
+            expected_refresh_token_encrypted=(
+                account.refresh_token_encrypted if expected_usage_snapshot is not None else None
+            ),
         )
         if not updated:
             await self._sync_account_from_repo(account)
-            return
+            return False
         account.status = target_status
         account.deactivation_reason = None
         account.reset_at = target_reset_at
         account.blocked_at = None
+        get_account_selection_cache().invalidate()
+        return target_status == AccountStatus.ACTIVE
 
-    async def _sync_account_from_repo(self, account: Account) -> None:
+    async def _sync_account_from_repo(self, account: Account) -> bool:
         if not self._accounts_repo:
-            return
+            return True
         # Joined owned-session refreshes run in a different session.  A plain
         # get_by_id() can return the caller session's stale identity-map row.
         stored = await self._accounts_repo.get_by_id_fresh(account.id)
-        if stored is None:
-            return
+        if stored is None or stored.delete_requested_at is not None:
+            return False
         account.chatgpt_account_id = stored.chatgpt_account_id
+        account.limit_warmup_enabled = stored.limit_warmup_enabled
         account.email = stored.email
         account.workspace_id = stored.workspace_id
         account.workspace_label = stored.workspace_label
@@ -1067,6 +1234,7 @@ class UsageUpdater:
         account.deactivation_reason = stored.deactivation_reason
         account.reset_at = stored.reset_at
         account.blocked_at = stored.blocked_at
+        return True
 
 
 def _requested_refresh_inflight(account_id: str) -> asyncio.Task[AccountRefreshResult] | None:
@@ -1479,9 +1647,14 @@ def _latest_usage_is_fresh(
 
 _MAIN_USAGE_WINDOWS = ("primary", "secondary", "monthly")
 
-# Same tolerance the scheduler uses to bind a 429 deadline to a quota window's
-# reset metadata (``_BLOCK_RESET_MATCH_TOLERANCE_SECONDS``).
-_RESET_CREDIT_BLOCK_MATCH_TOLERANCE_SECONDS = 5
+
+def _block_marker(account: Account) -> tuple[AccountStatus, str | None, int | None, int | None]:
+    return account.status, account.deactivation_reason, account.reset_at, account.blocked_at
+
+
+def _block_may_postdate(account: Account, started_at: float) -> bool:
+    # Stored block markers have one-second resolution.
+    return account.blocked_at is not None and account.blocked_at >= math.floor(started_at)
 
 
 async def capture_reset_credit_baseline(
@@ -1493,59 +1666,6 @@ async def capture_reset_credit_baseline(
     except SQLAlchemyError:
         logger.warning("Reset credit baseline read failed account_id=%s", account_id, exc_info=True)
         return ()
-
-
-def _reset_credit_cleared_block(
-    account: Account,
-    *,
-    redemption: ResetCreditRedemption,
-    primary: UsageWindow | None,
-    secondary: UsageWindow | None,
-    monthly: UsageWindow | None,
-) -> bool:
-    """Return whether a confirmed reset credit reset the window this 429 came from.
-
-    "Some window was reset" is not proof that this block ended: the deadline may
-    come from a Retry-After hint, a model-scoped throttle, or a different window.
-    So the persisted ``reset_at`` must match the baseline deadline of exactly one
-    quota window, captured before the consume request, and the fresh snapshot
-    must show that window's deadline moved away from it. A deadline that matches
-    no window, or more than one, does not identify the blocked window and keeps
-    the cooldown.
-
-    ``redemption.started_at`` is read before the consume request is sent, and
-    the block's whole second must precede it (``blocked_at`` is stored in whole
-    seconds). A 429 recorded during or after the redemption may postdate the
-    reset, so it is never lifted here.
-    """
-
-    if account.status != AccountStatus.RATE_LIMITED:
-        return False
-    if account.blocked_at is None or account.reset_at is None:
-        return False
-    if math.floor(redemption.started_at) <= account.blocked_at:
-        return False
-    tolerance = _RESET_CREDIT_BLOCK_MATCH_TOLERANCE_SECONDS
-    matching = [
-        row
-        for row in redemption.baseline_reset_at
-        if row.reset_at is not None and abs(row.reset_at - account.reset_at) <= tolerance
-    ]
-    if len(matching) != 1:
-        return False
-    baseline = matching[0]
-    duration = baseline.window_minutes
-    if baseline.reset_at_is_absolute is not True or baseline.reset_at is None or not duration:
-        return False
-    if sum(row.window_minutes == duration for row in redemption.baseline_reset_at) != 1:
-        return False
-    if primary is None and monthly is None:
-        if len(redemption.baseline_reset_at) != 1 or not usage_core.is_weekly_window_minutes(duration):
-            return False
-    fresh_windows = (window for window in (primary, secondary, monthly) if window is not None)
-    # The same weekly window may move between the primary and secondary slots.
-    fresh = [window for window in fresh_windows if _window_minutes(window.limit_window_seconds) == duration]
-    return len(fresh) == 1 and fresh[0].reset_at is not None and abs(fresh[0].reset_at - baseline.reset_at) > tolerance
 
 
 def _quota_recovery_should_bypass_freshness(account: Account, *, latest: UsageHistory | None) -> bool:

@@ -1187,6 +1187,33 @@ async def test_socks_proxy_connector_reuses_shared_ssl_context() -> None:
 
 
 @pytest.mark.asyncio
+async def test_routed_native_get_dispatch_timeout_never_falls_back(route: ResolvedUpstreamRoute) -> None:
+    session = _Session()
+    native = _NativeClient(
+        request_results=[
+            NativeEgressTransportError(
+                "native helper command dispatch timed out",
+                failure_phase="helper_write",
+                retryable_same_contract=False,
+                is_dispatch_timeout=True,
+            ),
+            _Response(headers={"content-type": "application/json"}),
+        ]
+    )
+    client = CodexClient(session, native_egress_client=cast(Any, native))
+
+    with pytest.raises(CodexTransportError) as exc_info:
+        await client.request_with_route_metadata("GET", "https://upstream.test/usage", route=route)
+
+    assert exc_info.value.failure_phase == "helper_write"
+    assert exc_info.value.error_code == "proxy_network_unavailable"
+    assert exc_info.value.is_dispatch_timeout is True
+    assert exc_info.value.retryable_same_contract is False
+    assert len(native.request_calls) == 1
+    assert len(session.calls) == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("buffer_response", [False, True])
 async def test_request_via_socks_proxy_closes_session_on_cancellation(
     monkeypatch: pytest.MonkeyPatch,

@@ -123,13 +123,15 @@ async def _fresh_weekly_usage(
     )
 
 
-async def _assert_rate_limited(account_id: str) -> None:
+async def _assert_rate_limited(account_id: str, *, expected_blocked_at: int | None = None) -> None:
     async with SessionLocal() as session:
         account = await session.get(Account, account_id)
         assert account is not None
         assert account.status == AccountStatus.RATE_LIMITED
         assert account.reset_at is not None
         assert account.blocked_at is not None
+        if expected_blocked_at is not None:
+            assert account.blocked_at == expected_blocked_at
 
 
 async def _assert_active(account_id: str) -> None:
@@ -238,9 +240,24 @@ async def test_v1_reset_credit_releases_only_confirmed_weekly_reset(async_client
 
 
 @pytest.mark.asyncio
-async def test_scheduler_auto_redeem_releases_weekly_primary_account(async_client, monkeypatch) -> None:
+@pytest.mark.parametrize("initially_stale", [False, True])
+async def test_scheduler_auto_redeem_releases_weekly_primary_account(
+    async_client, monkeypatch, initially_stale
+) -> None:
     account_id = await _blocked_account(async_client, "release-auto-redeem")
-    await _patch_usage_fetch(monkeypatch)
+    events: list[str] = []
+
+    async def fetch_usage(**_kwargs):
+        events.append("fetch")
+        return await _fresh_weekly_usage(used_percent=100.0 if initially_stale and len(events) == 1 else 0.0)
+
+    async def wake(*, chatgpt_account_id, **_kwargs):
+        assert chatgpt_account_id == "weekly-release-auto-redeem"
+        events.append("wake")
+        return 200
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch_usage)
+    monkeypatch.setattr("app.modules.usage.updater.send_usage_probe", wake)
     await _patch_dashboard_redeem(monkeypatch, code="reset", windows_reset=1)
     expires_at = (datetime.now(timezone.utc) + timedelta(seconds=240)).isoformat().replace("+00:00", "Z")
 
@@ -261,6 +278,7 @@ async def test_scheduler_auto_redeem_releases_weekly_primary_account(async_clien
         auto_redeem_before_expiry=True,
         auto_redeem_window_seconds=300,
     )
+    assert events == (["fetch", "wake", "fetch"] if initially_stale else ["fetch"])
     await _assert_active(account_id)
 
 
@@ -338,9 +356,13 @@ async def test_429_recorded_during_redemption_is_not_released(async_client, monk
             available_count=1,
         )
 
+    new_block_marker: int | None = None
+
     async def _consume_with_crossing_429(*_args, **_kwargs):
+        nonlocal new_block_marker
+        new_block_marker = int(time.time())
         async with SessionLocal() as session:
-            await session.execute(update(Account).where(Account.id == account_id).values(blocked_at=int(time.time())))
+            await session.execute(update(Account).where(Account.id == account_id).values(blocked_at=new_block_marker))
             await session.commit()
         return ConsumeResetCreditResponse.model_validate(
             {"code": "reset", "windows_reset": 1, "credit": {"id": "credit-weekly", "status": "redeemed"}}
@@ -350,7 +372,8 @@ async def test_429_recorded_during_redemption_is_not_released(async_client, monk
     monkeypatch.setattr(reset_credits_api, "consume_reset_credit", _consume_with_crossing_429)
     response = await async_client.post(f"/api/accounts/{account_id}/rate-limit-reset-credits/consume")
     assert response.status_code == 200, response.text
-    await _assert_rate_limited(account_id)
+    assert new_block_marker is not None
+    await _assert_rate_limited(account_id, expected_blocked_at=new_block_marker)
 
 
 @pytest.mark.asyncio
@@ -367,9 +390,13 @@ async def test_429_recorded_during_scheduler_auto_redeem_is_not_released(async_c
             available_count=1,
         )
 
+    new_block_marker: int | None = None
+
     async def _consume_with_crossing_429(*_args, **_kwargs):
+        nonlocal new_block_marker
+        new_block_marker = int(time.time())
         async with SessionLocal() as session:
-            await session.execute(update(Account).where(Account.id == account_id).values(blocked_at=int(time.time())))
+            await session.execute(update(Account).where(Account.id == account_id).values(blocked_at=new_block_marker))
             await session.commit()
         return ConsumeResetCreditResponse.model_validate(
             {"code": "reset", "windows_reset": 1, "credit": {"id": "credit-weekly", "status": "redeemed"}}
@@ -387,7 +414,8 @@ async def test_429_recorded_during_scheduler_auto_redeem_is_not_released(async_c
         auto_redeem_before_expiry=True,
         auto_redeem_window_seconds=300,
     )
-    await _assert_rate_limited(account_id)
+    assert new_block_marker is not None
+    await _assert_rate_limited(account_id, expected_blocked_at=new_block_marker)
 
 
 @pytest.mark.asyncio
@@ -861,6 +889,44 @@ async def test_reset_returned_only_in_secondary_slot(
         await _assert_rate_limited(account_id)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("secondary_deadline", [None, "future", "elapsed"])
+async def test_omitted_exhausted_secondary_after_credit(async_client, monkeypatch, secondary_deadline) -> None:
+    account_id = await _blocked_account(async_client, "omitted-secondary", primary_minutes=300)
+    now = int(time.time())
+    async with SessionLocal() as session:
+        primary = (await session.scalars(select(UsageHistory).where(UsageHistory.account_id == account_id))).one()
+        session.add(
+            UsageHistory(
+                account_id=account_id,
+                window="secondary",
+                used_percent=100,
+                reset_at={"future": now + 600, "elapsed": now - 600}.get(secondary_deadline),
+                window_minutes=10_080,
+                recorded_at=primary.recorded_at,
+            )
+        )
+        await session.commit()
+
+    async def fetch(**_kwargs):
+        return UsagePayload(
+            plan_type="pro",
+            rate_limit=RateLimitPayload(
+                primary_window=UsageWindow(used_percent=0, reset_at=now + 4 * 86_400, limit_window_seconds=300 * 60)
+            ),
+        )
+
+    monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch)
+    await _patch_dashboard_redeem(monkeypatch, code="reset", windows_reset=1)
+    await _prime_dashboard_credit(account_id)
+    response = await async_client.post(f"/api/accounts/{account_id}/rate-limit-reset-credits/consume")
+    assert response.status_code == 200, response.text
+    if secondary_deadline == "elapsed":
+        await _assert_active(account_id)
+    else:
+        await _assert_rate_limited(account_id)
+
+
 @pytest.mark.parametrize("cooldown_expired", [False, True], ids=["active-cooldown", "expired-cooldown"])
 @pytest.mark.asyncio
 async def test_newer_exhausted_live_usage_blocks_older_reset_poll(
@@ -949,11 +1015,14 @@ async def test_identical_live_exhaustion_during_poll_keeps_reset_block(async_cli
         await ingestor.stop()
 
 
+@pytest.mark.parametrize("reset_offset", [-60, 60])
 @pytest.mark.asyncio
-async def test_relative_baseline_cannot_prove_reset_of_blocked_window(async_client, monkeypatch) -> None:
+async def test_relative_baseline_cannot_prove_reset_of_blocked_window(
+    async_client, monkeypatch, reset_offset: int
+) -> None:
     from app.modules.usage.updater import UsageUpdater
 
-    account_id = await _blocked_account(async_client, "relative-baseline")
+    account_id = await _blocked_account(async_client, f"relative-baseline-{reset_offset}")
     async with SessionLocal() as session:
         account = await session.get(Account, account_id)
         assert account is not None and account.reset_at is not None
@@ -977,7 +1046,7 @@ async def test_relative_baseline_cannot_prove_reset_of_blocked_window(async_clie
         assert await UsageUpdater(BackgroundUsageRepository()).force_refresh(account)
 
     async def fetch_absolute(**_kwargs):
-        return await _fresh_weekly_usage(reset_at=deadline - 60)
+        return await _fresh_weekly_usage(reset_at=deadline + reset_offset)
 
     monkeypatch.setattr("app.modules.usage.updater.fetch_usage", fetch_absolute)
     await _patch_dashboard_redeem(monkeypatch, code="reset", windows_reset=1)
@@ -985,3 +1054,45 @@ async def test_relative_baseline_cannot_prove_reset_of_blocked_window(async_clie
     response = await async_client.post(f"/api/accounts/{account_id}/rate-limit-reset-credits/consume")
     assert response.status_code == 200, response.text
     await _assert_rate_limited(account_id)
+
+
+@pytest.mark.asyncio
+async def test_failed_recovery_status_update_leaves_dashboard_usage_reads_usable(async_client, monkeypatch) -> None:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.modules.accounts import service as accounts_service_module
+    from app.modules.accounts.repository import AccountsRepository
+
+    account_id = await _blocked_account(async_client, "recovery-update-failed")
+    await _patch_usage_fetch(monkeypatch)
+
+    async def _consume(*_args, **_kwargs):
+        return ConsumeRateLimitResetCreditResponse(code="reset", windows_reset=1)
+
+    monkeypatch.setattr(accounts_service_module, "consume_rate_limit_reset_credit", _consume)
+
+    real_execute = AsyncSession.execute
+    failed_sessions: set[int] = set()
+    update_sessions: list[AsyncSession] = []
+
+    async def _guard_execute(self: AsyncSession, *args, **kwargs):
+        if id(self) in failed_sessions:
+            raise OperationalError("SELECT", {}, Exception("current transaction is aborted"))
+        return await real_execute(self, *args, **kwargs)
+
+    async def _failing_update(self: AccountsRepository, *args, **kwargs):
+        update_sessions.append(self.session)
+        failed_sessions.add(id(self.session))
+        raise OperationalError("UPDATE accounts", {}, Exception("canceling statement due to statement timeout"))
+
+    monkeypatch.setattr(AsyncSession, "execute", _guard_execute)
+    monkeypatch.setattr(AccountsRepository, "update_status_if_current", _failing_update)
+
+    response = await async_client.post(f"/api/accounts/{account_id}/usage-reset-credits/consume")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == "reset"
+    assert body["usageWritten"] is False
+    assert body["accountStatusAfter"] == "rate_limited"
+    assert body["primaryUsedPercentAfter"] == 0.0
+    assert len(update_sessions) == 1

@@ -479,7 +479,7 @@ def _build_refresh_usage_callback(context: AccountsContext) -> RefreshUsageFn | 
         return None
 
     async def refresh_usage(account: Account, reset_credit_redemption: ResetCreditRedemption | None) -> None:
-        refreshed = await usage_updater.force_refresh(
+        refreshed = await usage_updater.wake_and_refresh(
             account,
             reset_credit_redemption=reset_credit_redemption,
         )

@@ -2218,7 +2218,7 @@ async def _refresh_usage_after_v1_reset_credit_redeem(
             AccountsRepository(session),
             AdditionalUsageRepository(session),
         )
-        refreshed = await usage_updater.force_refresh(account, reset_credit_redemption=redemption)
+        refreshed = await usage_updater.wake_and_refresh(account, reset_credit_redemption=redemption)
     if refreshed:
         get_account_selection_cache().invalidate()
         return
@@ -7974,6 +7974,7 @@ async def codex_consume_rate_limit_reset_credit(
     request: Request,
     payload: ConsumeRateLimitResetCreditRequest = Body(...),
     api_key: ApiKeyData | None = Depends(validate_codex_provider_usage_identity),
+    context: ProxyContext = Depends(get_proxy_context),
 ) -> ConsumeRateLimitResetCreditResponse | JSONResponse:
     capability_transport_denial = await _required_capability_http_transport_denial(request, api_key)
     if capability_transport_denial is not None:
@@ -7992,15 +7993,25 @@ async def codex_consume_rate_limit_reset_credit(
             ),
         )
 
+    account_id = _request_state_str(request, "codex_usage_identity_account_id")
+    baseline = await capture_reset_credit_baseline(BackgroundUsageRepository(), account_id) if account_id else ()
+    started_at = clock_for(context.service).time()
     upstream_response = await _consume_rate_limit_reset_credit_for_request(
         request,
         redeem_request_id=redeem_request_id,
     )
-    account_id = _request_state_str(request, "codex_usage_identity_account_id")
     if account_id is not None:
         await get_rate_limit_reset_credits_store().invalidate(account_id)
     if upstream_response.code in {"reset", "already_redeemed"}:
-        await _force_refresh_codex_usage_identity_account(request)
+        redemption = (
+            ResetCreditRedemption(started_at=started_at, baseline_reset_at=baseline)
+            if upstream_response.code == "reset" and upstream_response.windows_reset > 0
+            else None
+        )
+        try:
+            await _force_refresh_codex_usage_identity_account(request, redemption)
+        except Exception:
+            logger.warning("Codex credit redemption succeeded but usage refresh failed account_id=%s", account_id)
     return ConsumeRateLimitResetCreditResponse.model_validate(upstream_response.model_dump())
 
 
@@ -8030,7 +8041,9 @@ async def _consume_rate_limit_reset_credit_for_request(
         raise ProxyUpstreamError("Unable to consume ChatGPT usage reset at this time") from exc
 
 
-async def _force_refresh_codex_usage_identity_account(request: Request) -> None:
+async def _force_refresh_codex_usage_identity_account(
+    request: Request, redemption: ResetCreditRedemption | None
+) -> None:
     account_id = _request_state_str(request, "codex_usage_identity_account_id")
     if account_id is None:
         return
@@ -8045,7 +8058,9 @@ async def _force_refresh_codex_usage_identity_account(request: Request) -> None:
             accounts_repo,
             AdditionalUsageRepository(session),
         )
-        usage_written = await updater.force_refresh(account, access_token_override=access_token)
+        usage_written = await updater.wake_and_refresh(
+            account, access_token_override=access_token, reset_credit_redemption=redemption
+        )
         if usage_written:
             get_account_selection_cache().invalidate()
 

@@ -420,7 +420,7 @@ async def _refresh_usage_after_auto_redeem(
             accounts_repo,
             additional_usage_repo,
             auth_manager=AuthManager(accounts_repo),
-        ).force_refresh(current, reset_credit_redemption=reset_credit_redemption)
+        ).wake_and_refresh(current, reset_credit_redemption=reset_credit_redemption)
         if not refreshed:
             raise RuntimeError(f"Forced usage refresh returned no update for account {account.id}")
         get_account_selection_cache().invalidate()

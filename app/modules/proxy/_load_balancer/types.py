@@ -24,6 +24,10 @@ class RuntimeState:
     version: int = 0
     health_version: int = 0
     blocked_at: float | None = None
+    # Quota pool that produced the active runtime hold (``"standard"`` or
+    # ``"additional:<canonical_quota_key>"``). ``None`` when no hold is active;
+    # legacy direct ``RuntimeState(blocked_at=...)`` defaults to ``"standard"``.
+    quota_hold_pool: str | None = None
     health_tier: int = 0
     drain_entered_at: float | None = None
     probe_success_streak: int = 0

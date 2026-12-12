@@ -575,7 +575,7 @@ class LoadBalancer:
                         redact_sensitive_details=redact_sensitive_details,
                     )
 
-    def _detached_runtime_snapshot(self, *, routing_tunables: RoutingTunables) -> dict[str, RuntimeState]:
+    def account_runtime_snapshot(self, *, routing_tunables: RoutingTunables) -> dict[str, RuntimeState]:
         """Runtime as ordinary selection would see it, for observations that must not touch it."""
         settings = with_dashboard_overrides(get_settings())
         return detached_runtime_snapshot(
@@ -603,7 +603,7 @@ class LoadBalancer:
     ) -> tuple[_SelectionInputs, bool]:
         now = self._clock.time()
         async with self._runtime_lock:
-            runtime_snapshot = self._detached_runtime_snapshot(routing_tunables=tunables)
+            runtime_snapshot = self.account_runtime_snapshot(routing_tunables=tunables)
             probe_states, _ = _build_states(
                 accounts=selection_inputs.accounts,
                 latest_primary=selection_inputs.latest_primary,
@@ -1789,27 +1789,40 @@ class LoadBalancer:
     _persist_sticky_mutation = staticmethod(_persist_sticky_mutation)
     _restore_sticky_mutation = staticmethod(_restore_sticky_mutation)
 
-    async def mark_rate_limit(self, account: Account, error: UpstreamError) -> None:
+    async def _mark_quota_hold(
+        self,
+        account: Account,
+        error: UpstreamError,
+        *,
+        additional_limit_name: str | None,
+        rate_limited: bool,
+    ) -> None:
         lock = await self._get_account_lock(account.id)
         async with lock:
             state = self._state_for(account)
-            quota_recovery.preserve_non_quota_error(self._runtime[account.id], state)
-            handle_rate_limit(state, error)
-            self._sync_runtime_state(account, state)
-            self._runtime[account.id].quota_error_count += 1
-            async with self._repo_factory() as repos:
-                await self._persist_state(repos.accounts, account, state)
+            if rate_limited:
+                quota_recovery.preserve_non_quota_error(self._runtime[account.id], state)
+                handle_rate_limit(state, error)
+            else:
+                handle_quota_exceeded(state, error)
+            hold_pool = quota_recovery.quota_pool_for_limit_name(additional_limit_name)
+            self._sync_runtime_state(account, state, quota_hold_pool=hold_pool)
+            if rate_limited:
+                self._runtime[account.id].quota_error_count += 1
+            if additional_limit_name is None:
+                async with self._repo_factory() as repos:
+                    await self._persist_state(repos.accounts, account, state)
             self._selection_inputs_cache.invalidate()
 
-    async def mark_quota_exceeded(self, account: Account, error: UpstreamError) -> None:
-        lock = await self._get_account_lock(account.id)
-        async with lock:
-            state = self._state_for(account)
-            handle_quota_exceeded(state, error)
-            self._sync_runtime_state(account, state)
-            async with self._repo_factory() as repos:
-                await self._persist_state(repos.accounts, account, state)
-            self._selection_inputs_cache.invalidate()
+    async def mark_rate_limit(
+        self, account: Account, error: UpstreamError, *, additional_limit_name: str | None = None
+    ) -> None:
+        await self._mark_quota_hold(account, error, additional_limit_name=additional_limit_name, rate_limited=True)
+
+    async def mark_quota_exceeded(
+        self, account: Account, error: UpstreamError, *, additional_limit_name: str | None = None
+    ) -> None:
+        await self._mark_quota_hold(account, error, additional_limit_name=additional_limit_name, rate_limited=False)
 
     async def mark_permanent_failure(self, account: Account, error_code: str) -> bool:
         """Apply a permanent failure without overwriting a concurrent re-auth.
@@ -2041,6 +2054,7 @@ class LoadBalancer:
         *,
         selected: bool = False,
         expected_version: int | None = None,
+        quota_hold_pool: str | None = None,
     ) -> bool:
         runtime = self._runtime.setdefault(account.id, RuntimeState())
         if expected_version is not None and runtime.version != expected_version:
@@ -2049,39 +2063,14 @@ class LoadBalancer:
                 runtime.version += 1
             return False
 
-        dirty = False
-        keep_runtime_block_marker = quota_recovery.should_preserve_runtime_block_marker(
-            account, state, now=self._clock.time()
+        quota_recovery.sync_runtime_hold_state(
+            runtime,
+            state,
+            account=account,
+            selected_at=self._clock.time() if selected else None,
+            quota_hold_pool=quota_hold_pool,
+            now=self._clock.time(),
         )
-        next_runtime_blocked_at = runtime.blocked_at if keep_runtime_block_marker else state.blocked_at
-        quota_recovery.sync_quota_error_history(runtime, state, preserve_block_marker=keep_runtime_block_marker)
-        if runtime.reset_at != state.reset_at:
-            runtime.reset_at = state.reset_at
-            dirty = True
-        if runtime.cooldown_until != state.cooldown_until:
-            runtime.cooldown_until = state.cooldown_until
-            dirty = True
-        if runtime.blocked_at != next_runtime_blocked_at:
-            runtime.blocked_at = next_runtime_blocked_at
-            dirty = True
-        if runtime.last_error_at != state.last_error_at:
-            runtime.last_error_at = state.last_error_at
-            dirty = True
-        if runtime.error_count != state.error_count:
-            runtime.error_count = state.error_count
-            dirty = True
-        if account.status != state.status:
-            dirty = True
-        if account.deactivation_reason != state.deactivation_reason:
-            dirty = True
-        health_dirty = dirty
-        if selected:
-            runtime.last_selected_at = self._clock.time()
-            dirty = True
-        if dirty:
-            runtime.version += 1
-        if health_dirty:
-            runtime.health_version += 1
         return True
 
     async def _persist_selection_state(
@@ -2389,8 +2378,9 @@ def _state_from_account(
         latest_secondary_entry,
         recovery_primary_entry,
         recovery_secondary_entry,
+        runtime=runtime,
     )
-    runtime_reset_at, runtime_blocked_at, runtime_cooldown_until = quota_recovery.recovered_runtime_holds(
+    runtime_reset_at, runtime_blocked_at, runtime_cooldown_until = quota_recovery.recovered_runtime_holds_for_entries(
         account,
         runtime,
         rec_primary,
@@ -2532,18 +2522,14 @@ def _state_from_account(
 
     # Post-block evidence clears resets after debounce. Quota recovery uses persisted
     # markers; early rate-limit recovery requires this replica's runtime block evidence.
-    if account.status == AccountStatus.QUOTA_EXCEEDED:
-        cooldown_ready = (
-            effective_blocked_at is not None and now >= effective_blocked_at + QUOTA_EXCEEDED_COOLDOWN_SECONDS
-        )
-    else:
-        cooldown_ready = (
-            runtime_cooldown_until is not None
-            and runtime_cooldown_until <= now
-            and runtime_blocked_at is not None
-            and effective_blocked_at is not None
-            and runtime_blocked_at >= effective_blocked_at
-        )
+    cooldown_ready = quota_recovery.is_cooldown_ready(
+        account.status,
+        effective_blocked_at=effective_blocked_at,
+        runtime_blocked_at=runtime_blocked_at,
+        runtime_cooldown_until=runtime_cooldown_until,
+        now=now,
+        quota_exceeded_cooldown_seconds=QUOTA_EXCEEDED_COOLDOWN_SECONDS,
+    )
 
     if cooldown_ready and effective_blocked_at is not None:
         if account.status == AccountStatus.QUOTA_EXCEEDED:
@@ -2794,6 +2780,7 @@ def background_recovery_state_from_account(
 
     if blocked_at is not None:
         runtime.blocked_at = blocked_at
+        runtime.quota_hold_pool = quota_recovery.STANDARD_QUOTA_POOL
 
     if account.status == AccountStatus.RATE_LIMITED and blocked_at is not None and valid_reset_at is not None:
         runtime.cooldown_until = valid_reset_at

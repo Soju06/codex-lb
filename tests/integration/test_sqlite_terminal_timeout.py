@@ -15,6 +15,7 @@ from app.db.models import Base, HttpBridgeOperationRecord, HttpBridgeSessionReco
 from app.db.session import _configure_sqlite_engine, _sqlite_file_async_engine_kwargs, close_session
 from app.db.sqlite_utils import sqlalchemy_sqlite_url
 from app.modules.proxy.durable_bridge_coordinator import DurableBridgeSessionCoordinator
+from app.modules.proxy.durable_bridge_repository import DurableBridgeRepository
 from app.modules.proxy.http_bridge_event_batcher import (
     HttpBridgeOperationEventBatcher,
     TerminalOperationEventAppendResult,
@@ -193,6 +194,157 @@ async def test_terminal_timeout_releases_writer_for_bridge_and_leader(
         with closing(sqlite3.connect(path)) as independent:
             assert independent.execute("SELECT leader_id FROM scheduler_leader").fetchall() == [("after-timeout",)]
         await leader.release()
+    finally:
+        release.set()
+        await batcher.close()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spool_format", ["rows_v1", "chunks_v2"])
+async def test_retained_terminal_append_cannot_overwrite_rebound_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spool_format: str
+) -> None:
+    """A retained terminal write must be rejected after a failed operation is rebound."""
+    path = tmp_path / "rebind-attempt-fence.db"
+    url = sqlalchemy_sqlite_url(f"sqlite+aiosqlite:///{path}")
+    engine = create_async_engine(url, **_sqlite_file_async_engine_kwargs())
+    _configure_sqlite_engine(engine.sync_engine, enable_wal=True)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    coordinator = DurableBridgeSessionCoordinator(sessions)
+    batcher = HttpBridgeOperationEventBatcher(
+        coordinator,
+        max_bytes=4096,
+        spool_format=spool_format,
+        terminal_append_timeout_seconds=0.01,
+    )
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    async with sessions() as session:
+        session.add(
+            HttpBridgeSessionRecord(
+                id="session",
+                session_key_kind="thread_header",
+                session_key_value="thread",
+                session_key_hash="hash",
+                api_key_scope="__anonymous__",
+                owner_instance_id="instance",
+                owner_epoch=1,
+            )
+        )
+        await session.commit()
+        session.add(
+            HttpBridgeOperationRecord(
+                operation_id="operation",
+                session_id="session",
+                request_fingerprint="fingerprint",
+                state="submitted",
+                spool_format=spool_format,
+            )
+        )
+        await session.commit()
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    method_name = "append_terminal_operation_event" if spool_format == "rows_v1" else "append_terminal_operation_chunk"
+    real_append = getattr(DurableBridgeRepository, method_name)
+    calls = 0
+
+    async def stall_first_durable_write(self, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            await release.wait()
+        return await real_append(self, **kwargs)
+
+    monkeypatch.setattr(DurableBridgeRepository, method_name, stall_first_durable_write)
+    try:
+        attempt_a = await asyncio.wait_for(
+            batcher.append_terminal_event(
+                operation_id="operation",
+                session_id="session",
+                instance_id="instance",
+                owner_epoch=1,
+                event_text='data: {"type":"response.failed"}\n\n',
+                max_bytes=4096,
+                state="failed",
+            ),
+            timeout=2.0,
+        )
+        assert not attempt_a.persisted
+        assert attempt_a.settlement_required
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        retained_tasks = tuple(batcher._terminal_append_tasks)
+        assert len(retained_tasks) == 1
+        assert not retained_tasks[0].cancelled()
+
+        # Settle Attempt A as failed, then rebind the operation for Retry B on the same session.
+        assert await coordinator.update_operation(
+            operation_id="operation",
+            session_id="session",
+            instance_id="instance",
+            owner_epoch=1,
+            state="failed",
+        )
+        assert await coordinator.settle_terminal_append_failure(
+            operation_id="operation",
+            session_id="session",
+            instance_id="instance",
+            owner_epoch=1,
+            state="failed",
+            expected_response_id=None,
+        )
+        rebound = await coordinator.record_operation(
+            operation_id="operation",
+            session_id="session",
+            instance_id="instance",
+            owner_epoch=1,
+            request_fingerprint="fingerprint",
+            account_id=None,
+            model=None,
+            parent_response_id=None,
+        )
+        assert rebound is not None
+        assert rebound.rebound is True
+        assert rebound.state == "submitted"
+
+        # Let Attempt A's uncancelled in-flight durable write proceed; it must be rejected.
+        release.set()
+        retained_outcome = await asyncio.wait_for(retained_tasks[0], timeout=2.0)
+        assert not retained_tasks[0].cancelled()
+        assert retained_outcome == TerminalOperationEventAppendResult(persisted=False, settlement_required=True)
+        in_flight = await coordinator.get_operation(operation_id="operation")
+        assert in_flight is not None
+        assert in_flight.state == "submitted"
+        assert await coordinator.get_operation_events(operation_id="operation") == []
+
+        # Retry B completes normally and records its own transcript.
+        batcher._terminal_append_timeout_seconds = 2.0
+        attempt_b = await asyncio.wait_for(
+            batcher.append_terminal_event(
+                operation_id="operation",
+                session_id="session",
+                instance_id="instance",
+                owner_epoch=1,
+                event_text='data: {"type":"response.completed"}\n\n',
+                max_bytes=4096,
+                state="completed",
+                response_id="resp-b",
+            ),
+            timeout=2.0,
+        )
+        assert attempt_b == TerminalOperationEventAppendResult(persisted=True, settlement_required=False)
+        for finalize_task in tuple(batcher._terminal_finalize_tasks):
+            await asyncio.wait_for(finalize_task, timeout=2.0)
+        completed = await coordinator.get_operation(operation_id="operation")
+        assert completed is not None
+        assert completed.state == "completed"
+        assert completed.response_id == "resp-b"
+        assert completed.event_spool_complete is True
+        assert await coordinator.get_operation_events(operation_id="operation") == [
+            'data: {"type":"response.completed"}\n\n'
+        ]
     finally:
         release.set()
         await batcher.close()

@@ -292,16 +292,20 @@ class HttpBridgeOperationEventBatcher:
     ) -> TerminalOperationEventAppendResult:
         """Drain queued events and atomically append the terminal outcome."""
         async with self._lock:
-            self._contexts.setdefault(
-                operation_id,
-                _PendingOperationEvent(
+            existing_context = self._contexts.get(operation_id)
+            if (
+                existing_context is None
+                or existing_context.session_id != session_id
+                or existing_context.instance_id != instance_id
+                or existing_context.owner_epoch != owner_epoch
+            ):
+                self._contexts[operation_id] = _PendingOperationEvent(
                     operation_id=operation_id,
                     session_id=session_id,
                     instance_id=instance_id,
                     owner_epoch=owner_epoch,
                     event_text=event_text,
-                ),
-            )
+                )
             self._closing_operations.add(operation_id)
             self._attempt_counter += 1
             attempt = self._attempt_counter
@@ -376,8 +380,13 @@ class HttpBridgeOperationEventBatcher:
         attempt: int,
     ) -> TerminalOperationEventAppendResult:
         try:
+            async with self._lock:
+                if self._operation_attempts.get(operation_id) != attempt:
+                    return TerminalOperationEventAppendResult(persisted=False, settlement_required=True)
             await self.flush_pending_operation(operation_id=operation_id)
             async with self._lock:
+                if self._operation_attempts.get(operation_id) != attempt:
+                    return TerminalOperationEventAppendResult(persisted=False, settlement_required=True)
                 context = self._contexts.get(operation_id)
                 dropped = operation_id in self._dropped_operations
             if context is None:

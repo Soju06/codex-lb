@@ -17728,6 +17728,106 @@ async def test_http_bridge_split_turn_state_row_honors_thread_anchor_fence(
 
 
 @pytest.mark.asyncio
+async def test_http_bridge_live_turn_state_alias_ignores_fallback_tombstone(async_client, app_instance, monkeypatch):
+    dashboard = _make_dashboard_settings()
+    dashboard.api_key_auth_enabled = True
+    _install_proxy_settings(monkeypatch, app_settings=_make_app_settings(enabled=True), dashboard_settings=dashboard)
+    key_response = await async_client.post("/api/api-keys/", json={"name": "live-alias-tombstone"})
+    assert key_response.status_code == 200
+    auth = {
+        "Authorization": f"Bearer {key_response.json()['key']}",
+        "User-Agent": "codex-tui/0.163.0 (Ubuntu 24.4.0; x86_64)",
+        "originator": "codex_cli_rs",
+    }
+    owner_id = await _import_account(async_client, "acc_live_alias_tombstone", "live-alias-tombstone@example.com")
+    owner = await _get_account(owner_id)
+    upstreams: list[_FakeBridgeUpstreamWebSocket] = []
+
+    async def fresh_account(self, target, *, force=False, timeout_seconds):
+        return target
+
+    async def connect(headers, access_token, account_id_header, *, base_url=None, session=None):
+        assert account_id_header == owner.chatgpt_account_id
+        upstream = _FakeBridgeUpstreamWebSocket(f"resp_live_alias_{len(upstreams)}")
+        upstreams.append(upstream)
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fresh_account)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+    historical_input = [{"role": "user", "content": "original question"}]
+    body = {"model": "gpt-5.1", "instructions": "Return exactly OK.", "stream": True}
+    first, first_headers = await _collect_sse_events_with_headers(
+        async_client,
+        "/v1/responses",
+        json_body={**body, "input": historical_input},
+        headers={**auth, "session_id": "live-alias-process", "thread-id": "live-alias-thread"},
+    )
+    turn_state = first_headers["x-codex-turn-state"]
+    response_id = first[-1]["response"]["id"]
+    service = get_proxy_service_for_app(app_instance)
+    async with service._http_bridge_lock:
+        original = next(iter(service._http_bridge_sessions.values()))
+
+    async with SessionLocal() as db:
+        current = (await db.execute(select(HttpBridgeSessionRecord))).scalar_one()
+        stale = HttpBridgeSessionRecord(
+            id="live-alias-turn-state-row",
+            session_key_kind="turn_state_header",
+            session_key_value=turn_state,
+            session_key_hash=sha256(turn_state.encode()).hexdigest(),
+            api_key_scope=current.api_key_scope,
+            account_id=owner_id,
+            model="gpt-5.1",
+            state=HttpBridgeSessionState.CLOSED,
+            latest_turn_state=turn_state,
+            latest_response_id=response_id,
+            latest_input_item_count=len(historical_input),
+            latest_input_full_fingerprint=proxy_module._fingerprint_input_items(historical_input),
+        )
+        db.add(stale)
+        await db.flush()
+        await db.execute(
+            update(HttpBridgeSessionAlias)
+            .where(HttpBridgeSessionAlias.alias_kind == "turn_state")
+            .values(session_id=stale.id)
+        )
+        await db.commit()
+
+    fallback_key = proxy_module._HTTPBridgeSessionKey(
+        "thread_header", "abandoned-fallback-thread", original.key.api_key_id
+    )
+    await service._durable_bridge.persist_retry_circuit(
+        session_key_kind=fallback_key.affinity_kind,
+        session_key_value=fallback_key.affinity_key,
+        api_key_id=fallback_key.api_key_id,
+        consecutive_failures=0,
+        cooldown_until_epoch=0.0,
+        last_detail="anchor_abandoned",
+        updated_at_epoch=time.time(),
+    )
+    await service._ensure_http_bridge_retry_circuit_loaded_for_key(fallback_key, request_model="gpt-5.1")
+
+    resend_headers = {
+        **auth,
+        "session_id": "live-alias-process",
+        "thread-id": "abandoned-fallback-thread",
+        "x-codex-turn-state": turn_state,
+    }
+    resend_body = {
+        **body,
+        "input": [*historical_input, {"role": "user", "content": "continue"}],
+    }
+    async with _client_reporting_committed_stream_failures(app_instance) as client:
+        retry = await client.post("/v1/responses", json=resend_body, headers=resend_headers)
+    assert retry.status_code == 200, retry.text
+    assert "response.completed" in retry.text
+    assert len(upstreams) == 1
+    forwarded = json.loads(upstreams[0].sent_text[1])
+    assert forwarded["previous_response_id"] == response_id
+    assert forwarded["input"] == [{"role": "user", "content": "continue"}]
+
+
+@pytest.mark.asyncio
 async def test_v1_responses_http_bridge_stops_reinjecting_an_anchor_upstream_denied(
     async_client,
     app_instance,

@@ -110,6 +110,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_should_attempt_local_previous_response_recovery,
     _http_bridge_should_attempt_soft_affinity_reroute,
     _http_bridge_should_rollover_after_context_overflow,
+    _http_bridge_turn_state_alias_key,
     _http_bridge_turn_state_anchor_for_owner_failure,
     _is_missing_durable_bridge_table_error,
     _log_http_bridge_event,
@@ -1780,6 +1781,8 @@ class _HTTPBridgeStreamingMixin:
             anchor_planning_keys = {bridge_session_key}
             if (
                 payload_looks_like_full_resend
+                and not forwarded_request
+                and bridge_session_key.affinity_kind == "turn_state_header"
                 and incoming_turn_state_header is not None
                 and incoming_turn_state_header.startswith("http_turn_")
                 and not is_http_bridge_account_neutral_replay(
@@ -1789,13 +1792,24 @@ class _HTTPBridgeStreamingMixin:
                 # Acquisition can resolve an absent local turn-state alias to
                 # the thread/session fallback, even when durable lookup found
                 # an older turn-state row. Honor that destination's fence
-                # before injecting and trimming against the older anchor.
-                _, fallback_key = _turn_keys(headers, api_key, bridge_session_key, session_header_fallback_key)
-                if fallback_key is not None and fallback_key not in anchor_planning_keys:
-                    await self._ensure_http_bridge_retry_circuit_loaded_for_key(
-                        fallback_key, request_model=payload.model
+                # before injecting and trimming against the older anchor, but
+                # only when acquisition would actually select the fallback.
+                api_key_id = api_key.id if api_key is not None else None
+                async with self._http_bridge_lock:
+                    turn_state_alias_key = self._http_bridge_turn_state_index.get(
+                        _http_bridge_turn_state_alias_key(incoming_turn_state_header, api_key_id)
                     )
-                    anchor_planning_keys.add(fallback_key)
+                if turn_state_alias_key is None:
+                    _, fallback_key = _turn_keys(headers, api_key, bridge_session_key, session_header_fallback_key)
+                    if fallback_key is not None and fallback_key not in anchor_planning_keys:
+                        await self._ensure_http_bridge_retry_circuit_loaded_for_key(
+                            fallback_key, request_model=payload.model
+                        )
+                        anchor_planning_keys.add(fallback_key)
+                elif turn_state_alias_key not in anchor_planning_keys and _http_bridge_session_key_quarantined(
+                    self, turn_state_alias_key
+                ):
+                    anchor_planning_keys.add(turn_state_alias_key)
             fresh_reattach_anchor_quarantined = payload_looks_like_full_resend and any(
                 _http_bridge_session_key_quarantined(self, key) for key in anchor_planning_keys
             )

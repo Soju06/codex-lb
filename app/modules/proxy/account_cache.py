@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections import Counter
@@ -16,8 +17,10 @@ from app.core.cache.invalidation import (
     NAMESPACE_ACCOUNT_SELECTION,
     get_cache_invalidation_poller,
 )
-from app.core.clock import scheduler_for
+from app.core.clock import REAL_SCHEDULER, Scheduler, scheduler_for
 from app.core.metrics.prometheus import PROMETHEUS_AVAILABLE, accounts_total
+from app.core.shutdown import wait_for_tasks_to_drain
+from app.core.utils.shared_future import wait_on_shared_future
 from app.db.models import Account, AccountStatus
 from app.db.session import SessionLocal, close_session
 
@@ -101,6 +104,7 @@ _ROUTING_UNAVAILABLE_STATUSES = frozenset(
         AccountStatus.DEACTIVATED,
     }
 )
+_OBSERVE_MISSING_STATUS_TIMEOUT_SECONDS = 1.0
 
 
 class RoutingAvailabilityCache:
@@ -118,11 +122,18 @@ class RoutingAvailabilityCache:
     to the historical process-local set semantics.
     """
 
-    def __init__(self, session_factory: Callable[[], AsyncSession] | None = None) -> None:
+    def __init__(
+        self,
+        session_factory: Callable[[], AsyncSession] | None = None,
+        *,
+        scheduler: Scheduler | None = None,
+    ) -> None:
         self._session_factory = session_factory
+        self._scheduler = scheduler or REAL_SCHEDULER
         self._snapshot: dict[str, AccountStatus] | None = None
         self._local_marks: dict[str, object] = {}
         self._refresh_lock = anyio.Lock()
+        self._cleanup_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def seeded(self) -> bool:
@@ -147,32 +158,79 @@ class RoutingAvailabilityCache:
         status = snapshot.get(account_id)
         return status is None or status in _ROUTING_UNAVAILABLE_STATUSES
 
+    def _start_session_close(
+        self,
+        session: AsyncSession,
+        *,
+        scheduler: Scheduler,
+    ) -> asyncio.Task[None]:
+        task = scheduler.create_task(
+            self._close_session(session),
+            name="routing-availability-cache-session-close",
+        )
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._finish_cleanup_task)
+        return task
+
+    async def _close_session(self, session: AsyncSession) -> None:
+        await close_session(session)
+
+    def _finish_cleanup_task(self, task: asyncio.Task[None]) -> None:
+        try:
+            if task.cancelled():
+                return
+            exc = task.exception()
+            if exc is not None:
+                logger.warning("Routing availability cache session cleanup failed", exc_info=exc)
+        finally:
+            self._cleanup_tasks.discard(task)
+
+    async def drain_cleanup_tasks(self, timeout_seconds: float) -> bool:
+        """Wait for deferred session cleanup tasks to finish before shutdown."""
+        pending = await wait_for_tasks_to_drain(self._cleanup_tasks, timeout_seconds)
+        for task in sorted(pending, key=lambda pending_task: pending_task.get_name()):
+            logger.warning(
+                "Routing availability cache cleanup task did not drain before shutdown: %s",
+                task.get_name(),
+            )
+        return not pending
+
     async def observe_missing_status(self, account_id: str) -> None:
         """Fill a seeded snapshot miss for a newly connected WebSocket."""
         snapshot = self._snapshot
         if snapshot is None or account_id in snapshot or account_id in self._local_marks:
             return
+        scheduler = scheduler_for(self)
         try:
-            with scheduler_for(self).fail_after(1.0):
+            with scheduler.fail_after(_OBSERVE_MISSING_STATUS_TIMEOUT_SECONDS):
+                sql_error: SQLAlchemyError | None = None
                 async with self._refresh_lock:
                     snapshot = self._snapshot
                     if snapshot is None or account_id in snapshot or account_id in self._local_marks:
                         return
                     factory = self._session_factory or SessionLocal
                     session = factory()
+                    status: AccountStatus | None = None
                     try:
                         status = await session.scalar(select(Account.status).where(Account.id == account_id))
+                    except SQLAlchemyError as exc:
+                        sql_error = exc
                     finally:
-                        await close_session(session)
-                    # A pause or deletion may have been marked while the read
-                    # was in flight. The local mark stays authoritative.
-                    if (
-                        status is not None
-                        and snapshot is self._snapshot
-                        and account_id not in snapshot
-                        and account_id not in self._local_marks
-                    ):
-                        snapshot[account_id] = status
+                        close_task = self._start_session_close(session, scheduler=scheduler)
+                    if sql_error is None:
+                        await wait_on_shared_future(close_task)
+                        # A pause or deletion may have been marked while the read
+                        # was in flight. The local mark stays authoritative.
+                        if (
+                            status is not None
+                            and snapshot is self._snapshot
+                            and account_id not in snapshot
+                            and account_id not in self._local_marks
+                        ):
+                            snapshot[account_id] = status
+                if sql_error is not None:
+                    await wait_on_shared_future(close_task)
+                    raise sql_error
         except (SQLAlchemyError, TimeoutError):
             logger.warning("Could not observe missing WebSocket account status", exc_info=True)
 

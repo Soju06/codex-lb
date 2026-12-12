@@ -6526,13 +6526,50 @@ ordinary selection, and MUST NOT reclassify local capacity or overload codes
 - **THEN** the proxy keeps the existing continuity-owner failure semantics
 - **AND** it does not report pool-wide `usage_limit_reached`
 
+### Requirement: Completion cleanup distinguishes local failures from durable adoption
+
+Completion MUST preserve post-start local quarantine failures, including first eventless strikes and replacement evidence, with their own counts and deadlines. Successful settlement and fresh-anchor registration MUST immediately clear durable-only poison adopted for that settlement. If either fails, existing poison protection MUST remain. Capacity, TTL and unknown-key behavior MUST remain unchanged.
+
+#### Scenario: Local failure during completion
+- **WHEN** a local failure is recorded while completion waits for its pending lock, loads durable state or registers continuity
+- **THEN** cleanup preserves that failure's quarantine or strike behavior
+
+#### Scenario: First strike during completion with an older quarantine
+- **WHEN** a first eventless strike arrives during a successful completion that has authority to clear an older quarantine
+- **THEN** cleanup clears the older quarantine and retains the strike for the next eventless timeout
+
+#### Scenario: Retry adopts durable-only poison
+- **WHEN** the initial load fails and settlement's retry adopts durable-only poison
+- **AND** settlement and fresh-anchor registration succeed
+- **THEN** the adopted poison is cleared immediately and intervening local evidence retains its own deadline and count
+
+#### Scenario: Replacement owns the key
+- **WHEN** a predecessor completes after another session records evidence under the same key
+- **THEN** predecessor cleanup does not modify replacement evidence or its quarantine marker, even after entry eviction and recreation
+
+#### Scenario: Settlement or registration fails
+- **WHEN** completion adopts durable poison but settlement or fresh-anchor registration fails
+- **THEN** existing protection against the old anchor remains
+
+### Requirement: Verified replay cleanup retains origin authority
+
+A verified stale-anchor replay MUST preserve local failures recorded after it captures its origin's quarantine evidence. When the replay completes under its origin key, durable loading and revocation MUST use that same authority before final cleanup.
+
+#### Scenario: First strike during replay
+- **WHEN** a first strike is recorded after origin capture and before replay completion
+- **THEN** replay cleanup retains the strike, including when the origin capture observed absence or poison
+
+#### Scenario: Same-key replay adopts durable disproof
+- **WHEN** a same-key replay's completion load disproves durable poison after a local failure was recorded during replay
+- **THEN** loading and final cleanup preserve the intervening local failure's own deadline and count
+
 ### Requirement: Silent HTTP bridge sessions are quarantined from re-attach and reuse
 
 When an HTTP bridge session proves silent/wedged, the proxy MUST quarantine its session key for a bounded window so later requests stop attaching to it. A session proves silent/wedged when either (a) a pending request being failed or retired carried a proxy-injected `previous_response_id`, had sent `response.create`, observed upstream response events, and never had `response.created` assigned, (b) the session key hits two consecutive eventless `missing_response_created_timeout` retires, or (c) the hard-affinity retry circuit for the key opens on an eventless poison-class failure (`stream_incomplete` or `stream_idle_timeout`), in which case the quarantine reason MUST be `retry_circuit_poisoned_anchor`. This holds for every path that fails or retires the request — partial stale-holder cleanup, the reader-failure funnel, and direct all-stale session retirement alike. The quarantine MUST be evaluated only when a request is already being failed or its session retired — never against a live owned turn — so a stream whose `response.created` was observed (including deferred-reasoning streams with long event gaps) MUST NOT be quarantined, and mere event silence during an owned live turn MUST NOT trigger quarantine by itself.
 
 While a session key is quarantined: an existing session under that key MUST NOT be selected for reuse (a new request detaches it and proceeds on a fresh session), and for durable-anchor selection a quarantined session that is still open MUST count as absent, exactly as if it were already gone. The quarantine registry verdict is authoritative for the key: any session under the key while the quarantine window is active — including a freshly created replacement whose own completion has not yet cleared the quarantine — is equally excluded from reuse and equally absent for anchor selection. A fresh reattach whose incoming payload is verified to be a safe full conversation resend — its stored durable prefix is trimmable and its fresh suffix retains the prior output or exactly matches the pending tool-call manifest — MUST NOT receive a proxy-injected durable anchor through any injection point — the fresh-reattach injection, session-state hydration of the durable anchor, or the session-level injection — so the dispatch goes upstream genuinely unanchored with the client's own untrimmed payload. When the stored durable prefix is trimmable but the fresh suffix omits the prior output and does not exactly match the pending tool-call manifest, the request MUST retain the proxy-owned anchor through submission and fail closed as `bridge_previous_response_not_found` before upstream dispatch. A payload that does not look like a full resend (a genuine delta-only continuation) MUST still receive the durable anchor, because it has no other way to convey prior conversation state. When no anchor exists anywhere for such a payload — the client supplied none and durable continuity was abandoned — and the key carries poison evidence (an active poison quarantine, or a durable circuit row still recording the poison episode), planning MUST fail the request closed as `bridge_previous_response_not_found` instead of dispatching it unanchored as a new conversation.
 
-Quarantine state MUST be bounded and self-recovering: it is in-memory and session-scoped, expires by TTL (a live session that outlives its quarantine window MUST become reusable again), is cleared when a response completes on the same session key, and MUST NOT write account health or alter account selection.
+Quarantine state MUST be bounded and self-recovering: it is in-memory and session-scoped, expires by TTL (a live session that outlives its quarantine window MUST become reusable again), clears captured prior-owner quarantine (and durable-only poison adopted for that settlement once settlement and fresh-anchor registration succeed) when a response completes on the same session key while preserving post-start local quarantine failures, replacement-session evidence, and durable poison protection if settlement or registration fails, and MUST NOT write account health or alter account selection.
 
 A quarantine armed for reason `retry_circuit_poisoned_anchor` MUST NOT have that reason replaced by a weaker session-scoped fence while it is still active: the registry holds one entry per key, and the wedged-reattach and repeated-eventless fences carry no evidence about the anchor, so letting either overwrite the reason erases the only record that the anchor was proven dead.
 
@@ -6618,11 +6655,19 @@ A quarantine armed for reason `retry_circuit_poisoned_anchor` MUST remain in for
 
 #### Scenario: Quarantine is bounded and self-clearing
 
-- **GIVEN** a quarantined session key
+- **GIVEN** a locally quarantined session key with no durable-only poison adopted and no post-start local failure or replacement-session evidence recorded after completion capture
 - **WHEN** a response completes on that session key, or the quarantine TTL elapses
-- **THEN** the quarantine (and its eventless strike counter) is cleared
+- **THEN** the captured quarantine (and any pre-capture eventless strike counter) is cleared while any post-start local failure or replacement-session evidence retains its own count and deadline
 - **AND** a session that survived the quarantine window is reusable again instead of staying rejected forever
 - **AND** no durable row, janitor work, or account-health write was involved at any point
+
+#### Scenario: Adopted durable-only poison clears only after settlement and registration
+
+- **GIVEN** a session key carrying durable-only poison adopted during completion settlement with no post-start local failure or replacement-session evidence
+- **WHEN** settlement and fresh-anchor registration succeed, or the quarantine TTL elapses
+- **THEN** the adopted poison quarantine (and any pre-capture eventless strike counter) is cleared while any post-start local failure or replacement-session evidence retains its own count and deadline
+- **AND** if settlement or fresh-anchor registration fails, existing poison protection remains intact
+- **AND** no janitor work or account-health write was involved
 
 #### Scenario: Retry circuit opened by eventless failures quarantines the key
 

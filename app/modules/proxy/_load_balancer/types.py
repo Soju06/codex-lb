@@ -85,6 +85,11 @@ class AccountLease:
     acquired_at: float
     estimated_tokens: float = 0.0
     api_key_id: str | None = None
+    protected_until: float | None = None
+
+    def is_stale(self, *, now: float, ttl_seconds: float) -> bool:
+        """Require both the normal TTL and any pinned monotonic deadline to elapse."""
+        return now - self.acquired_at >= ttl_seconds and (self.protected_until is None or now >= self.protected_until)
 
 
 @dataclass(frozen=True, slots=True)

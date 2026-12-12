@@ -2517,6 +2517,7 @@ class _HTTPBridgeRequestSubmitMixin:
                                     self._register_http_bridge_recovery_turn_state_locked(
                                         session,
                                         recovery_turn_state,
+                                        synthesized=request_state.downstream_turn_state_synthesized,
                                     )
                                 )
                                 (

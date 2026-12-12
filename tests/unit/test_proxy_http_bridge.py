@@ -42,7 +42,7 @@ from app.core.clients.proxy_websocket import (
     UpstreamWebSocketTransportError,
     WebsocketsUpstreamWebSocket,
 )
-from app.core.clock import REAL_SCHEDULER, RealScheduler
+from app.core.clock import REAL_SCHEDULER, RealScheduler, Scheduler
 from app.core.config.dashboard_overrides import dashboard_overrides_bound, with_dashboard_overrides
 from app.core.config.settings import Settings
 from app.core.errors import HTTP_BRIDGE_EVENTLESS_TIMEOUT_CODE, openai_error
@@ -1293,11 +1293,15 @@ async def test_http_bridge_second_attachment_lookup_handles_revoked_queue_during
     async def register_turn_state(
         target_session: proxy_service._HTTPBridgeSession,
         turn_state: str,
-    ) -> None:
+        *,
+        synthesized: bool = False,
+    ) -> bool:
+        del synthesized
         assert target_session is session
         assert turn_state == "turn-state"
         registration_started.set()
         await registration_release.wait()
+        return True
 
     detach = AsyncMock(wraps=service._detach_http_bridge_request)
     monkeypatch.setattr(service, "_submit_http_bridge_request", submit_request)
@@ -1385,11 +1389,15 @@ async def test_http_bridge_second_attachment_rechecks_revocation_before_marking_
     async def register_turn_state(
         target_session: proxy_service._HTTPBridgeSession,
         turn_state: str,
-    ) -> None:
+        *,
+        synthesized: bool = False,
+    ) -> bool:
+        del synthesized
         assert target_session is session
         assert turn_state == "turn-state"
         registration_started.set()
         await registration_release.wait()
+        return True
 
     detach = AsyncMock(wraps=service._detach_http_bridge_request)
     monkeypatch.setattr(service, "_submit_http_bridge_request", submit_request)
@@ -20249,6 +20257,7 @@ async def test_forward_http_bridge_request_to_owner_preserves_session_header_key
             api_key_reservation=None,
             codex_session_affinity=True,
             downstream_turn_state="http_turn_generated",
+            downstream_turn_state_synthesized=True,
             request_started_at=10.0,
             proxy_api_authorization=None,
         )
@@ -20257,6 +20266,7 @@ async def test_forward_http_bridge_request_to_owner_preserves_session_header_key
     assert chunks == []
     context = cast(proxy_service.HTTPBridgeForwardContext, captured["context"])
     assert context.downstream_turn_state == expected_turn_state
+    assert context.downstream_turn_state_synthesized is expected_unanchored
     assert context.original_request_unanchored is expected_unanchored
     assert context.original_affinity_kind == "session_header"
     assert context.original_affinity_key == "sid-123"
@@ -20488,6 +20498,10 @@ async def test_owner_forward_delivers_thread_selection_key_to_owner_route(
     class _AnchorService:
         async def validate_http_bridge_legacy_forward_anchor(self, **kwargs: Any) -> None:
             anchor_kwargs.update(kwargs)
+
+        async def http_bridge_turn_state_alias_is_synthesized(self, turn_state: str, api_key_id: str | None) -> bool:
+            del turn_state, api_key_id
+            return False
 
     monkeypatch.setattr(proxy_api, "_stream_responses", fake_stream_responses)
     monkeypatch.setattr(proxy_api, "_validate_internal_bridge_api_key", AsyncMock(return_value=(None, None)))
@@ -24664,6 +24678,152 @@ async def test_get_or_create_http_bridge_session_allows_local_rebind_for_bootstr
 
 
 @pytest.mark.asyncio
+async def test_http_bridge_explicit_turn_state_reserves_slot_and_closes_when_claim_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    turn_state = "http_turn_unknown"
+    key = proxy_service._HTTPBridgeSessionKey("turn_state_header", turn_state, None)
+    session = _make_bridge_session(key=key)
+    claim_error = RuntimeError("durable claim failed")
+
+    async def fail_claim(created_session: proxy_service._HTTPBridgeSession, **_kwargs: object) -> None:
+        assert created_session is session
+        assert not session.closed
+        assert key in service._http_bridge_inflight_sessions
+        raise claim_error
+
+    settings = _make_app_settings()
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        proxy_service,
+        "_http_bridge_owner_instance",
+        AsyncMock(return_value=settings.http_responses_session_bridge_instance_id),
+    )
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=(settings.http_responses_session_bridge_instance_id, [])),
+    )
+    monkeypatch.setattr(service, "_create_http_bridge_session", AsyncMock(return_value=session))
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", fail_claim)
+    release_lease = AsyncMock()
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", release_lease)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await service._get_or_create_http_bridge_session(
+            key,
+            headers={"x-codex-turn-state": turn_state},
+            affinity=proxy_service._AffinityPolicy(key=turn_state),
+            api_key=None,
+            request_model="gpt-5.2",
+            idle_ttl_seconds=120.0,
+            max_sessions=8,
+            allow_forward_to_owner=True,
+        )
+
+    assert exc_info.value is claim_error
+    assert session.closed
+    cast(AsyncMock, session.upstream.close).assert_awaited_once_with()
+    release_lease.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claim_succeeds", [False, True])
+async def test_admission_abort_preserves_creation_cleanup_and_durable_fence(
+    monkeypatch: pytest.MonkeyPatch, claim_succeeds: bool
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    key = proxy_service._HTTPBridgeSessionKey("prompt_cache_key", "claim-abort", None)
+    session = _make_bridge_session(key=key)
+    lease = proxy_service.AccountLease("lease-claim-abort", session.account.id, "stream", time.monotonic())
+    session.account_lease = lease
+    settings = _make_app_settings()
+    lock_phase_started = asyncio.Event()
+    continue_claim = asyncio.Event()
+    claim_started = asyncio.Event()
+    original_settle = http_bridge_helpers_module._settle_failed_http_bridge_creation
+
+    async def claim_live_session(**kwargs: Any) -> DurableBridgeLookup:
+        claim_started.set()
+        await continue_claim.wait()
+        if not claim_succeeds:
+            raise RuntimeError("claim failed")
+        return DurableBridgeLookup(
+            session_id="committed-claim",
+            canonical_kind=key.affinity_kind,
+            canonical_key=key.affinity_key,
+            api_key_scope="anonymous",
+            account_id=kwargs["account_id"],
+            owner_instance_id=kwargs["instance_id"],
+            owner_epoch=3,
+            lease_expires_at=datetime.now(timezone.utc) + timedelta(seconds=60),
+            state=HttpBridgeSessionState.ACTIVE,
+            latest_turn_state=None,
+            latest_response_id=None,
+        )
+
+    async def signal_settlement(*args: Any, **kwargs: Any) -> bool:
+        lock_phase_started.set()
+        return await original_settle(*args, **kwargs)
+
+    monkeypatch.setattr(http_bridge_helpers_module, "_settle_failed_http_bridge_creation", signal_settlement)
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        proxy_service,
+        "_http_bridge_owner_instance",
+        AsyncMock(return_value=settings.http_responses_session_bridge_instance_id),
+    )
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=(settings.http_responses_session_bridge_instance_id, [])),
+    )
+    monkeypatch.setattr(service, "_create_http_bridge_session", AsyncMock(return_value=session))
+    monkeypatch.setattr(service._durable_bridge, "claim_live_session", claim_live_session)
+    release_durable = AsyncMock(return_value=None)
+    monkeypatch.setattr(service._durable_bridge, "release_live_session", release_durable)
+    release_account = AsyncMock()
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", release_account)
+
+    creator = asyncio.create_task(
+        service._get_or_create_http_bridge_session(
+            key,
+            headers={},
+            affinity=proxy_service._AffinityPolicy(key=key.affinity_key),
+            api_key=None,
+            request_model="gpt-5.2",
+            idle_ttl_seconds=120.0,
+            max_sessions=8,
+        )
+    )
+    await asyncio.wait_for(claim_started.wait(), timeout=1.0)
+    overload = ProxyResponseError(429, openai_error("capacity_exhausted_active_sessions", "overloaded"))
+    async with service._http_bridge_lock:
+        if not claim_succeeds:
+            continue_claim.set()
+            await asyncio.wait_for(lock_phase_started.wait(), timeout=1.0)
+        marker = service._http_bridge_inflight_sessions[key]
+        assert http_bridge_helpers_module._abort_http_bridge_inflight_creation_locked(service, key, marker, overload)
+        continue_claim.set()
+    with pytest.raises(ProxyResponseError) as exc_info:
+        await asyncio.wait_for(creator, timeout=1.0)
+    assert exc_info.value is overload
+    assert key not in service._http_bridge_inflight_sessions
+    assert key not in service._http_bridge_sessions
+    cast(AsyncMock, session.upstream.close).assert_awaited_once_with()
+    release_account.assert_awaited_once_with(lease)
+    assert session.account_lease is None
+    if claim_succeeds:
+        release_durable.assert_awaited_once()
+        assert release_durable.await_args is not None
+        assert release_durable.await_args.kwargs["session_id"] == "committed-claim"
+        assert release_durable.await_args.kwargs["owner_epoch"] == 3
+    else:
+        release_durable.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_should_attempt_local_bootstrap_rebind_for_session_header_without_turn_state() -> None:
     exc = ProxyResponseError(
         503,
@@ -26458,6 +26618,393 @@ async def test_get_or_create_http_bridge_session_does_not_publish_before_durable
     assert all(call.args == (created_session,) for call in close_session.await_args_list)
 
 
+@pytest.mark.parametrize(
+    ("recorded_as_synthesized", "expected"),
+    [
+        pytest.param(True, True, id="recorded-generated"),
+        pytest.param(False, False, id="recorded-explicit"),
+        pytest.param(None, False, id="no-local-alias"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_stream_via_http_bridge_classifies_echoed_turn_state_from_recorded_alias(
+    monkeypatch: pytest.MonkeyPatch,
+    recorded_as_synthesized: bool | None,
+    expected: bool,
+) -> None:
+    """Turn 2 of a bridged Responses call: the client echoes the turn-state the
+    origin minted on turn 1. Provenance comes from the recorded alias, so the
+    bridge key carries it without any caller recomputing it from header text."""
+
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    turn_state = "http_turn_" + "b" * 32
+    session_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-echoed-provenance", None)
+    session = _make_bridge_session(key=session_key, key_value=session_key.affinity_key)
+    session.request_model = "gpt-5.4"
+    if recorded_as_synthesized is not None:
+        session.downstream_turn_state = turn_state
+        session.downstream_turn_state_aliases.add(turn_state)
+        if recorded_as_synthesized:
+            session.synthesized_downstream_turn_state_aliases.add(turn_state)
+        service._http_bridge_sessions[session_key] = session
+        service._http_bridge_turn_state_index[
+            http_bridge_helpers_module._http_bridge_turn_state_alias_key(turn_state, None)
+        ] = session_key
+    payload = proxy_service.ResponsesRequest.model_validate({"model": "gpt-5.4", "instructions": "hi", "input": "hi"})
+    started_at = time.monotonic()
+
+    def fake_prepare(
+        prepared_payload: proxy_service.ResponsesRequest,
+        _headers: dict[str, str] | Any,
+        *,
+        api_key: proxy_service.ApiKeyData | None,
+        api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
+        request_id: str,
+        client_ip: str | None = None,
+    ) -> tuple[proxy_service._WebSocketRequestState, str]:
+        del prepared_payload, api_key, api_key_reservation, request_id, client_ip
+        state = proxy_service._WebSocketRequestState(
+            request_id="req-echoed-provenance",
+            model="gpt-5.4",
+            service_tier=None,
+            reasoning_effort=None,
+            api_key_reservation=None,
+            started_at=started_at,
+            event_queue=asyncio.Queue(),
+            transport="http",
+        )
+        return state, '{"type":"response.create"}'
+
+    captured_request_state: dict[str, object] = {}
+
+    async def fake_stream_http_bridge_session_events(
+        session: proxy_service._HTTPBridgeSession,
+        *,
+        request_state: proxy_service._WebSocketRequestState,
+        text_data: str,
+        queue_limit: int,
+        propagate_http_errors: bool,
+        downstream_turn_state: str | None,
+        request_deadline: float | None = None,
+    ):
+        del session, text_data, queue_limit, propagate_http_errors, downstream_turn_state, request_deadline
+        captured_request_state["request_state"] = request_state
+        yield 'data: {"type":"response.completed"}\n\n'
+
+    get_or_create = AsyncMock(return_value=session)
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: cast(
+            Any,
+            SimpleNamespace(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(
+                        sticky_threads_enabled=False,
+                        openai_cache_affinity_max_age_seconds=1800,
+                        http_responses_session_bridge_prompt_cache_idle_ttl_seconds=3600,
+                        http_responses_session_bridge_gateway_safe_mode=False,
+                    )
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_prepare_http_bridge_request", fake_prepare)
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", get_or_create)
+    monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_http_bridge_session_events)
+    monkeypatch.setattr(service, "_detach_http_bridge_request", AsyncMock())
+
+    chunks = [
+        chunk
+        async for chunk in service.stream_http_responses(
+            payload,
+            {"x-codex-turn-state": turn_state},
+            codex_session_affinity=True,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            downstream_turn_state=turn_state,
+        )
+    ]
+
+    assert chunks == ['data: {"type":"response.completed"}\n\n']
+    assert get_or_create.await_args is not None
+    bridge_key = cast(proxy_service._HTTPBridgeSessionKey, get_or_create.await_args.args[0])
+    assert bridge_key.affinity_kind == "turn_state_header"
+    assert bridge_key.affinity_key == turn_state
+    assert bridge_key.synthesized_turn_state is expected
+    request_state = cast(proxy_service._WebSocketRequestState, captured_request_state["request_state"])
+    assert request_state.downstream_turn_state_synthesized is expected
+
+
+def test_forwarded_http_bridge_session_key_carries_signed_turn_state_provenance() -> None:
+    turn_state = "http_turn_" + "c" * 32
+    payload = proxy_service.ResponsesRequest.model_validate({"model": "gpt-5.4", "instructions": "hi", "input": "hi"})
+    affinity = proxy_service._AffinityPolicy(key=turn_state, kind=proxy_service.StickySessionKind.CODEX_SESSION)
+    headers = {"x-codex-turn-state": turn_state, "x-codex-session-id": "sid-forwarded-provenance"}
+
+    def make_key(synthesized_turn_state: str | None) -> proxy_service._HTTPBridgeSessionKey:
+        return proxy_service._make_http_bridge_session_key(
+            payload,
+            headers=headers,
+            affinity=affinity,
+            api_key=None,
+            request_id="req-forwarded-provenance",
+            allow_forwarded_affinity_headers=True,
+            forwarded_affinity_kind="turn_state_header",
+            forwarded_affinity_key=turn_state,
+            synthesized_turn_state=synthesized_turn_state,
+        )
+
+    generated = make_key(turn_state)
+    explicit = make_key(None)
+
+    assert generated.affinity_kind == "turn_state_header"
+    assert generated.synthesized_turn_state is True
+    assert explicit.synthesized_turn_state is False
+    assert generated == explicit
+
+
+@pytest.mark.asyncio
+async def test_failed_creator_retains_marker_until_created_session_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    key = proxy_service._HTTPBridgeSessionKey("prompt_cache_key", "sid-cleanup-retention", None)
+    created_session = _make_bridge_session(key=key, key_value=key.affinity_key)
+    settings = _make_app_settings()
+    monkeypatch.setattr(http_bridge_mixin_module, "_proxy_admission_wait_timeout_seconds", lambda: 0.01)
+    create_calls = 0
+    create_started = asyncio.Event()
+    claim_started = asyncio.Event()
+    close_started = asyncio.Event()
+    release_close = asyncio.Event()
+
+    async def create_session(*_: object, **__: object) -> proxy_service._HTTPBridgeSession:
+        nonlocal create_calls
+        create_calls += 1
+        create_started.set()
+        return created_session
+
+    async def claim_durable_session(*_: object, **__: object) -> None:
+        claim_started.set()
+        await asyncio.Event().wait()
+
+    async def close_session(session: proxy_service._HTTPBridgeSession, **_: object) -> None:
+        assert session is created_session
+        close_started.set()
+        await release_close.wait()
+
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", Mock(return_value=[]))
+    monkeypatch.setattr(service, "_create_http_bridge_session", create_session)
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", claim_durable_session)
+    monkeypatch.setattr(service, "_close_http_bridge_session", close_session)
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+
+    async def get_session() -> proxy_service._HTTPBridgeSession | proxy_service._HTTPBridgeOwnerForward:
+        return await service._get_or_create_http_bridge_session(
+            key,
+            headers={},
+            affinity=proxy_service._AffinityPolicy(
+                key=key.affinity_key,
+            ),
+            api_key=None,
+            request_model="gpt-5.4",
+            idle_ttl_seconds=120.0,
+            max_sessions=8,
+            request_deadline=http_bridge_helpers_module.clock_for(service).monotonic() + 1.0,
+        )
+
+    owner_task = asyncio.create_task(get_session())
+    await asyncio.wait_for(create_started.wait(), timeout=1.0)
+    await asyncio.wait_for(claim_started.wait(), timeout=1.0)
+
+    with pytest.raises(ProxyResponseError):
+        await asyncio.wait_for(get_session(), timeout=1.0)
+    await asyncio.wait_for(close_started.wait(), timeout=1.0)
+
+    assert service._http_bridge_inflight_sessions.get(key) is not None
+    retained_marker = service._http_bridge_inflight_sessions[key]
+    waiter_reached_retained = asyncio.Event()
+    original_registry_wait = service._await_http_bridge_registry_wait
+
+    async def signalling_registry_wait(future: Any, *, timeout: float) -> Any:
+        if future is retained_marker:
+            waiter_reached_retained.set()
+        return await original_registry_wait(future, timeout=timeout)
+
+    monkeypatch.setattr(service, "_await_http_bridge_registry_wait", signalling_registry_wait)
+    third_waiter = asyncio.create_task(get_session())
+    try:
+        await asyncio.wait_for(waiter_reached_retained.wait(), timeout=1.0)
+        with pytest.raises(ProxyResponseError):
+            await asyncio.wait_for(third_waiter, timeout=1.0)
+        assert create_calls == 1
+        assert service._http_bridge_inflight_sessions.get(key) is retained_marker
+    finally:
+        if not third_waiter.done():
+            third_waiter.cancel()
+            await asyncio.gather(third_waiter, return_exceptions=True)
+        release_close.set()
+
+    with pytest.raises(ProxyResponseError):
+        await asyncio.wait_for(owner_task, timeout=1.0)
+    assert key not in service._http_bridge_inflight_sessions
+
+
+@pytest.mark.asyncio
+async def test_activity_snapshot_retains_completed_failed_creation_marker_until_owner_finishes() -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    key = proxy_service._HTTPBridgeSessionKey("prompt_cache_key", "sid-retain-running-owner", None)
+    inflight_future: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+    inflight_future.set_exception(RuntimeError("durable claim failed"))
+    inflight_future.exception()
+    owner_started = asyncio.Event()
+    release_owner = asyncio.Event()
+
+    async def owner_cleanup() -> None:
+        owner_started.set()
+        await release_owner.wait()
+
+    owner_task = asyncio.create_task(owner_cleanup())
+    await asyncio.wait_for(owner_started.wait(), timeout=1.0)
+    setattr(inflight_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+    service._http_bridge_inflight_sessions[key] = inflight_future
+
+    snapshot = http_bridge_helpers_module.http_bridge_activity_snapshot_nowait(service)
+
+    assert snapshot["http_bridge_cleaned_inflight_session_creates"] == 0
+    assert snapshot["http_bridge_inflight_session_creates"] == 1
+    assert service._http_bridge_inflight_sessions[key] is inflight_future
+
+    release_owner.set()
+    await asyncio.wait_for(owner_task, timeout=1.0)
+    snapshot = http_bridge_helpers_module.http_bridge_activity_snapshot_nowait(service)
+
+    assert snapshot["http_bridge_cleaned_inflight_session_creates"] == 1
+    assert key not in service._http_bridge_inflight_sessions
+
+
+@pytest.mark.asyncio
+async def test_abort_does_not_cancel_owner_task_for_already_settled_retained_future() -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-settled-retained-owner", None)
+    inflight_future: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+    inflight_future.set_exception(RuntimeError("durable claim failed"))
+    inflight_future.exception()
+    owner_started = asyncio.Event()
+    release_owner = asyncio.Event()
+    owner_cancelled = asyncio.Event()
+
+    async def owner_cleanup() -> None:
+        owner_started.set()
+        try:
+            await release_owner.wait()
+        except asyncio.CancelledError:
+            owner_cancelled.set()
+            raise
+
+    owner_task = asyncio.create_task(owner_cleanup())
+    await asyncio.wait_for(owner_started.wait(), timeout=1.0)
+    setattr(inflight_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+    service._http_bridge_inflight_sessions[key] = inflight_future
+
+    async with service._http_bridge_lock:
+        aborted = http_bridge_helpers_module._abort_http_bridge_inflight_creation_locked(
+            service,
+            key,
+            inflight_future,
+            ProxyResponseError(429, openai_error("capacity_exhausted_active_sessions", "overloaded")),
+        )
+
+    assert aborted is True
+    await asyncio.sleep(0)
+    assert owner_cancelled.is_set() is False
+    assert owner_task.done() is False
+    assert service._http_bridge_inflight_sessions[key] is inflight_future
+
+    release_owner.set()
+    await asyncio.wait_for(owner_task, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_aborted_creator_rejects_before_durable_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    key = proxy_service._HTTPBridgeSessionKey("prompt_cache_key", "sid-aborted-before-claim", None)
+    created_session = _make_bridge_session(key=key, key_value=key.affinity_key)
+    create_started = asyncio.Event()
+    claim_durable = AsyncMock()
+    close_session = AsyncMock()
+
+    async def create_session(*_: object, **__: object) -> proxy_service._HTTPBridgeSession:
+        create_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            return created_session
+        raise AssertionError("create_session should be cancelled by the aborting waiter")
+
+    settings = _make_app_settings(proxy_admission_wait_timeout_seconds=0.01)
+    monkeypatch.setattr(proxy_service, "_proxy_admission_wait_timeout_seconds", lambda: 0.01)
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", Mock(return_value=[]))
+    monkeypatch.setattr(service, "_create_http_bridge_session", create_session)
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", claim_durable)
+    monkeypatch.setattr(service, "_close_http_bridge_session", close_session)
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+
+    owner_task = asyncio.create_task(
+        service._get_or_create_http_bridge_session(
+            key,
+            headers={},
+            affinity=proxy_service._AffinityPolicy(key=key.affinity_key),
+            api_key=None,
+            request_model="gpt-5.4",
+            idle_ttl_seconds=120.0,
+            max_sessions=8,
+            request_deadline=time.monotonic() + 1.0,
+        )
+    )
+    await asyncio.wait_for(create_started.wait(), timeout=1.0)
+    async with service._http_bridge_lock:
+        inflight_future = service._http_bridge_inflight_sessions[key]
+        http_bridge_helpers_module._abort_http_bridge_inflight_creation_locked(
+            service,
+            key,
+            inflight_future,
+            ProxyResponseError(429, openai_error("capacity_exhausted_active_sessions", "overloaded")),
+        )
+
+    with pytest.raises(ProxyResponseError) as exc_info:
+        await asyncio.wait_for(owner_task, timeout=1.0)
+
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.payload["error"]["code"] == "capacity_exhausted_active_sessions"
+    claim_durable.assert_not_awaited()
+    close_session.assert_awaited_once_with(created_session, release_durable_session=True)
+    assert key not in service._http_bridge_sessions
+    assert key not in service._http_bridge_inflight_sessions
+
+
 @pytest.mark.asyncio
 async def test_get_or_create_http_bridge_session_waiter_propagates_terminal_inflight_proxy_error(
     monkeypatch: pytest.MonkeyPatch,
@@ -26557,6 +27104,221 @@ async def test_get_or_create_http_bridge_session_inflight_wait_times_out(
         await inflight_future
     assert future_exc_info.value.status_code == 429
     assert future_exc_info.value.payload["error"]["code"] == "capacity_exhausted_active_sessions"
+
+
+@pytest.mark.asyncio
+async def test_generated_turn_state_inflight_timeout_skips_owner_observation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    turn_state = "http_turn_" + "a" * 32
+    synthesized_key = proxy_service._HTTPBridgeSessionKey(
+        "turn_state_header",
+        turn_state,
+        None,
+        synthesized_turn_state=True,
+    )
+    echoed_key = proxy_service._HTTPBridgeSessionKey("turn_state_header", turn_state, None)
+    inflight_future: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+    owner_started = asyncio.Event()
+    owner_release = asyncio.Event()
+    owner_cancelled = asyncio.Event()
+
+    async def owner() -> None:
+        try:
+            owner_started.set()
+            await owner_release.wait()
+        except asyncio.CancelledError:
+            owner_cancelled.set()
+            await owner_release.wait()
+
+    owner_task = asyncio.create_task(owner())
+    await asyncio.wait_for(owner_started.wait(), timeout=1.0)
+    setattr(inflight_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+    service._http_bridge_inflight_sessions[synthesized_key] = inflight_future
+    settings = _make_app_settings()
+    monkeypatch.setattr(http_bridge_mixin_module, "_proxy_admission_wait_timeout_seconds", lambda: 0.01)
+    wait_for_owner = AsyncMock(return_value=True)
+
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", Mock(return_value=[]))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(http_bridge_mixin_module, "_wait_for_http_bridge_aborted_owner_within_budget", wait_for_owner)
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+
+    try:
+        with pytest.raises(ProxyResponseError) as exc_info:
+            await service._get_or_create_http_bridge_session(
+                echoed_key,
+                headers={"x-codex-turn-state": turn_state},
+                affinity=proxy_service._AffinityPolicy(
+                    key=turn_state,
+                    kind=proxy_service.StickySessionKind.CODEX_SESSION,
+                ),
+                api_key=None,
+                request_model="gpt-5.4",
+                idle_ttl_seconds=120.0,
+                max_sessions=8,
+                allow_forward_to_owner=True,
+            )
+
+        assert exc_info.value.status_code == 429
+        await asyncio.wait_for(owner_cancelled.wait(), timeout=1.0)
+        assert owner_cancelled.is_set()
+        assert not owner_task.done()
+        assert service._http_bridge_inflight_sessions[synthesized_key] is inflight_future
+        wait_for_owner.assert_not_awaited()
+    finally:
+        owner_release.set()
+        await asyncio.gather(owner_task, return_exceptions=True)
+
+
+def test_http_bridge_turn_state_synthesis_requires_provenance() -> None:
+    payload = proxy_service.ResponsesRequest.model_validate({"model": "gpt-5.4", "instructions": "hi", "input": "hi"})
+    turn_state = "http_turn_" + "b" * 32
+
+    explicit_key = http_bridge_helpers_module._make_http_bridge_session_key(
+        payload,
+        headers={"x-codex-turn-state": turn_state},
+        affinity=proxy_service._AffinityPolicy(key=turn_state, kind=proxy_service.StickySessionKind.CODEX_SESSION),
+        api_key=None,
+        request_id="req-explicit",
+    )
+    synthesized_key = http_bridge_helpers_module._make_http_bridge_session_key(
+        payload,
+        headers={"x-codex-turn-state": turn_state},
+        affinity=proxy_service._AffinityPolicy(key=turn_state, kind=proxy_service.StickySessionKind.CODEX_SESSION),
+        api_key=None,
+        request_id="req-synthesized",
+        synthesized_turn_state=turn_state,
+    )
+
+    assert explicit_key == synthesized_key
+    assert http_bridge_helpers_module._http_bridge_key_is_synthesized_turn_state(explicit_key) is False
+    assert http_bridge_helpers_module._http_bridge_key_is_synthesized_turn_state(synthesized_key) is True
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_registered_turn_state_alias_preserves_synthesis_provenance() -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    turn_state = "http_turn_" + "c" * 32
+    session = _make_bridge_session(
+        key=proxy_service._HTTPBridgeSessionKey(
+            "turn_state_header",
+            turn_state,
+            None,
+            synthesized_turn_state=True,
+        ),
+        key_value=turn_state,
+    )
+    service._http_bridge_sessions[session.key] = session
+
+    assert await service._register_http_bridge_turn_state(session, turn_state, synthesized=True) is True
+
+    assert turn_state in session.downstream_turn_state_aliases
+    assert turn_state in session.synthesized_downstream_turn_state_aliases
+    assert http_bridge_helpers_module._http_bridge_local_turn_state_alias_is_synthesized_locked(
+        service,
+        turn_state,
+        None,
+    )
+
+    service._unregister_http_bridge_turn_states_locked(session)
+
+    assert turn_state not in session.downstream_turn_state_aliases
+    assert turn_state not in session.synthesized_downstream_turn_state_aliases
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_aborted_owner_wait_clamps_to_remaining_request_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inflight_future: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+    setattr(inflight_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR, RuntimeError("aborted"))
+    wait_for_owner = AsyncMock(return_value=False)
+    service = SimpleNamespace(_clock=VirtualClock(monotonic_value=10.0))
+    monkeypatch.setattr(http_bridge_helpers_module, "_wait_for_http_bridge_aborted_owner", wait_for_owner)
+
+    waited = await http_bridge_helpers_module._wait_for_http_bridge_aborted_owner_within_budget(
+        service,
+        inflight_future,
+        5.0,
+        11.25,
+    )
+    exhausted = await http_bridge_helpers_module._wait_for_http_bridge_aborted_owner_within_budget(
+        service,
+        inflight_future,
+        5.0,
+        10.0,
+    )
+
+    assert waited is False
+    assert exhausted is False
+    wait_for_owner.assert_awaited_once_with(
+        inflight_future,
+        timeout=pytest.approx(1.25),
+        scheduler=http_bridge_helpers_module.REAL_SCHEDULER,
+    )
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_retained_marker_observation_clamps_to_remaining_request_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    retained_future: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+    owner_started = asyncio.Event()
+    release_owner = asyncio.Event()
+
+    async def owner_cleanup() -> None:
+        owner_started.set()
+        await release_owner.wait()
+
+    owner_task = asyncio.create_task(owner_cleanup())
+    await asyncio.wait_for(owner_started.wait(), timeout=1.0)
+    setattr(retained_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+    wait_for_owner = AsyncMock(return_value=False)
+    evict_waiter = AsyncMock()
+    service = SimpleNamespace(
+        _clock=VirtualClock(monotonic_value=10.0),
+        _evict_http_bridge_inflight_waiter=evict_waiter,
+        _http_bridge_lock=asyncio.Lock(),
+        _http_bridge_inflight_sessions={"marker": retained_future},
+    )
+    monkeypatch.setattr(http_bridge_helpers_module, "_wait_for_http_bridge_retained_owner", wait_for_owner)
+
+    try:
+        with pytest.raises(ProxyResponseError) as exc_info:
+            await http_bridge_helpers_module._observe_http_bridge_retained_inflight_marker(
+                service,
+                retained_future,
+                timeout=5.0,
+                request_deadline=11.25,
+            )
+        assert exc_info.value.payload["error"]["code"] == "capacity_exhausted_active_sessions"
+        wait_for_owner.assert_awaited_once_with(
+            retained_future,
+            timeout=pytest.approx(1.25),
+            scheduler=http_bridge_helpers_module.REAL_SCHEDULER,
+        )
+        evict_waiter.assert_not_awaited()
+
+        wait_for_owner.reset_mock()
+        with pytest.raises(ProxyResponseError):
+            await http_bridge_helpers_module._observe_http_bridge_retained_inflight_marker(
+                service,
+                retained_future,
+                timeout=5.0,
+                request_deadline=10.0,
+            )
+        wait_for_owner.assert_not_awaited()
+    finally:
+        release_owner.set()
+        await owner_task
 
 
 @pytest.mark.asyncio
@@ -26891,6 +27653,482 @@ async def test_get_or_create_http_bridge_session_capacity_wait_times_out(
     assert future_exc_info.value.status_code == 429
     assert future_exc_info.value.payload["error"]["code"] == "capacity_exhausted_active_sessions"
     create_http_bridge_session.assert_not_awaited()
+
+
+def _settle_retained_marker(future: asyncio.Future[Any], terminal_state: str) -> None:
+    """Put a retained in-flight marker into one of its terminal states."""
+
+    if terminal_state == "cancelled":
+        future.cancel()
+        return
+    if terminal_state == "rejected":
+        future.set_exception(
+            ProxyResponseError(
+                402,
+                proxy_service.openai_error("insufficient_quota", "quota exhausted", error_type="insufficient_quota"),
+            )
+        )
+    else:
+        future.set_exception(RuntimeError("durable claim failed"))
+    future.exception()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_state", ["failed", "rejected", "cancelled"])
+async def test_capacity_waiter_waits_for_retained_failed_owner_before_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_state: str,
+) -> None:
+    """A settled marker is a capacity placeholder: never the waiter's verdict, never a spin."""
+
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = VirtualScheduler(clock)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock, scheduler=scheduler)
+    owner_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-retained-failed-owner", None)
+    waiter_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-retained-capacity-waiter", None)
+    retained_future: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+    _settle_retained_marker(retained_future, terminal_state)
+    owner_started = asyncio.Event()
+    release_owner = asyncio.Event()
+    replacement = _make_bridge_session(key=waiter_key, key_value=waiter_key.affinity_key)
+    replacement.request_model = "gpt-5.4"
+
+    async def owner_cleanup() -> None:
+        owner_started.set()
+        await release_owner.wait()
+
+    owner_task = asyncio.create_task(owner_cleanup())
+    await asyncio.wait_for(owner_started.wait(), timeout=1.0)
+    setattr(retained_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+    service._http_bridge_inflight_sessions[owner_key] = retained_future
+
+    admission_wait_timeout_seconds = 0.2
+    settings = _make_app_settings()
+    monkeypatch.setattr(
+        http_bridge_mixin_module,
+        "_proxy_admission_wait_timeout_seconds",
+        lambda: admission_wait_timeout_seconds,
+    )
+    create_http_bridge_session = AsyncMock(return_value=replacement)
+    admission_iterations = Mock(return_value=[])
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", admission_iterations)
+    monkeypatch.setattr(service, "_create_http_bridge_session", create_http_bridge_session)
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(service, "_close_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+    observing = asyncio.Event()
+    real_observe = http_bridge_mixin_module._observe_http_bridge_retained_inflight_marker
+
+    async def signalling_observe(*args: Any, **kwargs: Any) -> None:
+        observing.set()
+        await real_observe(*args, **kwargs)
+
+    monkeypatch.setattr(http_bridge_mixin_module, "_observe_http_bridge_retained_inflight_marker", signalling_observe)
+
+    waiter = asyncio.create_task(
+        service._get_or_create_http_bridge_session(
+            waiter_key,
+            headers={"x-codex-session-id": waiter_key.affinity_key},
+            affinity=proxy_service._AffinityPolicy(
+                key=waiter_key.affinity_key,
+                kind=proxy_service.StickySessionKind.CODEX_SESSION,
+            ),
+            api_key=None,
+            request_model="gpt-5.4",
+            idle_ttl_seconds=120.0,
+            max_sessions=1,
+            request_deadline=clock.monotonic() + 1.0,
+        )
+    )
+    await asyncio.wait_for(observing.wait(), timeout=1.0)
+    await scheduler.drain()
+    assert not waiter.done()
+    assert create_http_bridge_session.await_count == 0
+    assert service._http_bridge_inflight_sessions[owner_key] is retained_future
+    # One admission pass selected the settled marker and parked on its owner;
+    # a cancelled or failed marker must not make the loop re-enter admission.
+    assert admission_iterations.call_count == 1
+
+    release_owner.set()
+    await asyncio.wait_for(owner_task, timeout=1.0)
+    resolved = await asyncio.wait_for(waiter, timeout=1.0)
+
+    assert resolved is replacement
+    assert owner_key not in service._http_bridge_inflight_sessions
+    assert service._http_bridge_sessions[waiter_key] is replacement
+    create_http_bridge_session.assert_awaited_once()
+    assert admission_iterations.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_state", ["failed", "rejected"])
+async def test_same_key_waiter_adopts_retained_creator_error(
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_state: str,
+) -> None:
+    """A same-key arrival shares the creator's outcome; it never spins on the marker."""
+
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    # A turn-state key waits on its in-flight marker; session-header keys fork
+    # an unanchored parallel creation instead of waiting.
+    key = proxy_service._HTTPBridgeSessionKey("turn_state_header", "sid-adopt-same-key", None)
+    retained_future: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+    _settle_retained_marker(retained_future, terminal_state)
+    owner_started = asyncio.Event()
+    release_owner = asyncio.Event()
+
+    async def owner_cleanup() -> None:
+        owner_started.set()
+        await release_owner.wait()
+
+    owner_task = asyncio.create_task(owner_cleanup())
+    await asyncio.wait_for(owner_started.wait(), timeout=1.0)
+    setattr(retained_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+    service._http_bridge_inflight_sessions[key] = retained_future
+    settings = _make_app_settings()
+    monkeypatch.setattr(http_bridge_mixin_module, "_proxy_admission_wait_timeout_seconds", lambda: 0.2)
+    create_http_bridge_session = AsyncMock()
+    admission_iterations = Mock(return_value=[])
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", admission_iterations)
+    monkeypatch.setattr(service, "_create_http_bridge_session", create_http_bridge_session)
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+
+    try:
+        with pytest.raises(ProxyResponseError if terminal_state == "rejected" else RuntimeError) as exc_info:
+            await asyncio.wait_for(
+                service._get_or_create_http_bridge_session(
+                    key,
+                    headers={"x-codex-turn-state": key.affinity_key},
+                    affinity=proxy_service._AffinityPolicy(
+                        key=key.affinity_key,
+                        kind=proxy_service.StickySessionKind.CODEX_SESSION,
+                    ),
+                    api_key=None,
+                    request_model="gpt-5.4",
+                    idle_ttl_seconds=120.0,
+                    max_sessions=8,
+                    request_deadline=time.monotonic() + 1.0,
+                ),
+                timeout=1.0,
+            )
+    finally:
+        release_owner.set()
+        await owner_task
+
+    assert exc_info.value is retained_future.exception()
+    if terminal_state == "rejected":
+        assert cast(ProxyResponseError, exc_info.value).payload["error"]["code"] == "insufficient_quota"
+    assert create_http_bridge_session.await_count == 0
+    assert admission_iterations.call_count == 1
+    assert service._http_bridge_inflight_sessions[key] is retained_future
+
+
+@pytest.mark.asyncio
+async def test_same_key_waiter_observes_cancelled_marker_without_spinning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled marker carries no verdict: park on its owner, then re-run admission once."""
+
+    terminal_state = "cancelled"
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = VirtualScheduler(clock)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock, scheduler=scheduler)
+    # A turn-state key waits on its in-flight marker; session-header keys fork
+    # an unanchored parallel creation instead of waiting.
+    key = proxy_service._HTTPBridgeSessionKey("turn_state_header", "sid-settled-same-key", None)
+    retained_future: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+    _settle_retained_marker(retained_future, terminal_state)
+    owner_started = asyncio.Event()
+    release_owner = asyncio.Event()
+    replacement = _make_bridge_session(key=key, key_value=key.affinity_key)
+    replacement.request_model = "gpt-5.4"
+
+    async def owner_cleanup() -> None:
+        owner_started.set()
+        await release_owner.wait()
+
+    owner_task = asyncio.create_task(owner_cleanup())
+    await asyncio.wait_for(owner_started.wait(), timeout=1.0)
+    setattr(retained_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+    service._http_bridge_inflight_sessions[key] = retained_future
+
+    settings = _make_app_settings()
+    monkeypatch.setattr(http_bridge_mixin_module, "_proxy_admission_wait_timeout_seconds", lambda: 0.2)
+    create_http_bridge_session = AsyncMock(return_value=replacement)
+    admission_iterations = Mock(return_value=[])
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", admission_iterations)
+    monkeypatch.setattr(service, "_create_http_bridge_session", create_http_bridge_session)
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(service, "_close_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+    observing = asyncio.Event()
+    real_observe = http_bridge_mixin_module._observe_http_bridge_retained_inflight_marker
+
+    async def signalling_observe(*args: Any, **kwargs: Any) -> None:
+        observing.set()
+        await real_observe(*args, **kwargs)
+
+    monkeypatch.setattr(http_bridge_mixin_module, "_observe_http_bridge_retained_inflight_marker", signalling_observe)
+
+    waiter = asyncio.create_task(
+        service._get_or_create_http_bridge_session(
+            key,
+            headers={"x-codex-turn-state": key.affinity_key},
+            affinity=proxy_service._AffinityPolicy(
+                key=key.affinity_key,
+                kind=proxy_service.StickySessionKind.CODEX_SESSION,
+            ),
+            api_key=None,
+            request_model="gpt-5.4",
+            idle_ttl_seconds=120.0,
+            max_sessions=8,
+            request_deadline=clock.monotonic() + 1.0,
+        )
+    )
+    await asyncio.wait_for(observing.wait(), timeout=1.0)
+    await scheduler.drain()
+    assert not waiter.done()
+    assert create_http_bridge_session.await_count == 0
+    assert admission_iterations.call_count == 1
+
+    release_owner.set()
+    await asyncio.wait_for(owner_task, timeout=1.0)
+    resolved = await asyncio.wait_for(waiter, timeout=1.0)
+
+    assert resolved is replacement
+    assert service._http_bridge_inflight_sessions.get(key) is not retained_future
+    create_http_bridge_session.assert_awaited_once()
+    assert admission_iterations.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_creation_close_window_does_not_leak_creator_rejection_to_capacity_waiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Drive the real settle-and-close path: the victim key never sees the creator's 402."""
+
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    owner_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-quota-creator", None)
+    victim_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-unrelated-victim", None)
+    owner_session = _make_bridge_session(key=owner_key, key_value=owner_key.affinity_key)
+    owner_session.request_model = "gpt-5.4"
+    victim_session = _make_bridge_session(key=victim_key, key_value=victim_key.affinity_key)
+    victim_session.request_model = "gpt-5.4"
+    close_started = asyncio.Event()
+    release_close = asyncio.Event()
+    closed_sessions: list[proxy_service._HTTPBridgeSession] = []
+
+    async def blocking_close(
+        session: proxy_service._HTTPBridgeSession,
+        *,
+        release_durable_session: bool = True,
+        turn_state_lock_held: bool = False,
+    ) -> None:
+        del release_durable_session, turn_state_lock_held
+        closed_sessions.append(session)
+        close_started.set()
+        await release_close.wait()
+
+    quota_error = ProxyResponseError(
+        402,
+        proxy_service.openai_error("insufficient_quota", "quota exhausted", error_type="insufficient_quota"),
+    )
+    create_http_bridge_session = AsyncMock(side_effect=[owner_session, victim_session])
+    claim = AsyncMock(side_effect=[quota_error, None])
+    settings = _make_app_settings()
+    monkeypatch.setattr(http_bridge_mixin_module, "_proxy_admission_wait_timeout_seconds", lambda: 0.2)
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", Mock(return_value=[]))
+    monkeypatch.setattr(service, "_create_http_bridge_session", create_http_bridge_session)
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", claim)
+    monkeypatch.setattr(service, "_close_http_bridge_session", blocking_close)
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+
+    def admission(key: proxy_service._HTTPBridgeSessionKey) -> asyncio.Task[Any]:
+        return asyncio.create_task(
+            service._get_or_create_http_bridge_session(
+                key,
+                headers={"x-codex-session-id": key.affinity_key},
+                affinity=proxy_service._AffinityPolicy(
+                    key=key.affinity_key,
+                    kind=proxy_service.StickySessionKind.CODEX_SESSION,
+                ),
+                api_key=None,
+                request_model="gpt-5.4",
+                idle_ttl_seconds=120.0,
+                max_sessions=1,
+                request_deadline=time.monotonic() + 2.0,
+            )
+        )
+
+    creator = admission(owner_key)
+    await asyncio.wait_for(close_started.wait(), timeout=1.0)
+    retained_marker = service._http_bridge_inflight_sessions[owner_key]
+    assert retained_marker.done()
+    stale_after = http_bridge_helpers_module._http_bridge_stale_inflight_seconds()
+    now = http_bridge_helpers_module.clock_for(service).monotonic()
+    setattr(retained_marker, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR, now - stale_after - 1)
+    result = http_bridge_helpers_module._cleanup_http_bridge_inflight_sessions_nowait(service)
+    assert result["cleaned"] == 0
+    assert service._http_bridge_inflight_sessions[owner_key] is retained_marker
+
+    observing = asyncio.Event()
+    real_observe = http_bridge_mixin_module._observe_http_bridge_retained_inflight_marker
+
+    async def signalling_observe(*args: Any, **kwargs: Any) -> None:
+        observing.set()
+        await real_observe(*args, **kwargs)
+
+    monkeypatch.setattr(http_bridge_mixin_module, "_observe_http_bridge_retained_inflight_marker", signalling_observe)
+    victim = admission(victim_key)
+    await asyncio.wait_for(observing.wait(), timeout=1.0)
+    assert not victim.done()
+
+    release_close.set()
+    with pytest.raises(ProxyResponseError) as creator_exc:
+        await asyncio.wait_for(creator, timeout=1.0)
+    resolved = await asyncio.wait_for(victim, timeout=1.0)
+
+    assert creator_exc.value.payload["error"]["code"] == "insufficient_quota"
+    assert resolved is victim_session
+    assert owner_key not in service._http_bridge_inflight_sessions
+    assert closed_sessions == [owner_session]
+
+
+def test_inflight_cleanup_reclaims_settled_marker_whose_owner_is_wedged_past_stale_threshold() -> None:
+    async def scenario() -> None:
+        service = proxy_service.ProxyService(cast(Any, nullcontext()))
+        stale_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-wedged-close", None)
+        fresh_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-fresh-close", None)
+        release_owner = asyncio.Event()
+
+        async def owner_cleanup() -> None:
+            await release_owner.wait()
+
+        owner_task = asyncio.create_task(owner_cleanup())
+        await asyncio.sleep(0)
+        stale_after = http_bridge_helpers_module._http_bridge_stale_inflight_seconds()
+        now = http_bridge_helpers_module.clock_for(service).monotonic()
+        stale_future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        stale_future.set_exception(RuntimeError("durable claim failed"))
+        stale_future.exception()
+        setattr(stale_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR, now - stale_after - 1.0)
+        setattr(
+            stale_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, now - stale_after
+        )
+        setattr(stale_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+        fresh_future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        fresh_future.set_exception(RuntimeError("durable claim failed"))
+        fresh_future.exception()
+        setattr(fresh_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR, now)
+        setattr(fresh_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, now)
+        setattr(fresh_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+        service._http_bridge_inflight_sessions[stale_key] = stale_future
+        service._http_bridge_inflight_sessions[fresh_key] = fresh_future
+        try:
+            result = http_bridge_helpers_module._cleanup_http_bridge_inflight_sessions_nowait(service)
+        finally:
+            release_owner.set()
+            await owner_task
+
+        assert result["cleaned"] == 1
+        assert result["stale"] == 1
+        assert stale_key not in service._http_bridge_inflight_sessions
+        assert service._http_bridge_inflight_sessions[fresh_key] is fresh_future
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_capacity_waiter_passes_request_deadline_to_retained_failed_owner_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    owner_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-retained-deadline-owner", None)
+    waiter_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-retained-deadline-waiter", None)
+    retained_future: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+    retained_future.set_exception(RuntimeError("durable claim failed"))
+    retained_future.exception()
+    request_deadline = time.monotonic() + 0.05
+    cleanup = AsyncMock(
+        side_effect=http_bridge_helpers_module._http_bridge_startup_wait_timeout_error(
+            "http_bridge_capacity",
+            code="capacity_exhausted_active_sessions",
+        )
+    )
+    service._http_bridge_inflight_sessions[owner_key] = retained_future
+
+    admission_wait_timeout_seconds = 0.2
+    settings = _make_app_settings()
+    monkeypatch.setattr(
+        http_bridge_mixin_module,
+        "_proxy_admission_wait_timeout_seconds",
+        lambda: admission_wait_timeout_seconds,
+    )
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", Mock(return_value=[]))
+    monkeypatch.setattr(service, "_create_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(service, "_close_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+    monkeypatch.setattr(http_bridge_mixin_module, "_observe_http_bridge_retained_inflight_marker", cleanup)
+
+    with pytest.raises(ProxyResponseError) as exc_info:
+        await service._get_or_create_http_bridge_session(
+            waiter_key,
+            headers={"x-codex-session-id": waiter_key.affinity_key},
+            affinity=proxy_service._AffinityPolicy(
+                key=waiter_key.affinity_key,
+                kind=proxy_service.StickySessionKind.CODEX_SESSION,
+            ),
+            api_key=None,
+            request_model="gpt-5.4",
+            idle_ttl_seconds=120.0,
+            max_sessions=1,
+            request_deadline=request_deadline,
+        )
+
+    assert exc_info.value.payload["error"]["code"] == "capacity_exhausted_active_sessions"
+    cleanup.assert_awaited_once_with(
+        service,
+        retained_future,
+        admission_wait_timeout_seconds,
+        request_deadline,
+        max_sessions=1,
+    )
 
 
 @pytest.mark.asyncio
@@ -27428,7 +28666,12 @@ async def test_get_or_create_http_bridge_session_late_owner_after_inflight_evict
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     key = proxy_service._HTTPBridgeSessionKey("turn_state_header", "sid-late-owner", None)
     settings = _make_app_settings()
-    monkeypatch.setattr(proxy_service, "_proxy_admission_wait_timeout_seconds", lambda: 0.01)
+    monkeypatch.setattr(http_bridge_mixin_module, "_proxy_admission_wait_timeout_seconds", lambda: 0.01)
+    monkeypatch.setattr(
+        http_bridge_mixin_module,
+        "_wait_for_http_bridge_aborted_owner_within_budget",
+        AsyncMock(return_value=False),
+    )
     created = _make_bridge_session(key_value="sid-late-owner")
     created.key = key
     create_started = asyncio.Event()
@@ -27436,7 +28679,10 @@ async def test_get_or_create_http_bridge_session_late_owner_after_inflight_evict
 
     async def create_session(*_: object, **__: object) -> proxy_service._HTTPBridgeSession:
         create_started.set()
-        await finish_create.wait()
+        try:
+            await finish_create.wait()
+        except asyncio.CancelledError:
+            await finish_create.wait()
         return created
 
     monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", Mock(return_value=[]))
@@ -27465,6 +28711,7 @@ async def test_get_or_create_http_bridge_session_late_owner_after_inflight_evict
             request_model="gpt-5.4",
             idle_ttl_seconds=120.0,
             max_sessions=8,
+            request_deadline=http_bridge_helpers_module.clock_for(service).monotonic() + 1.0,
         )
 
     owner_task = asyncio.create_task(get_session())
@@ -27476,7 +28723,7 @@ async def test_get_or_create_http_bridge_session_late_owner_after_inflight_evict
 
     assert waiter_exc_info.value.status_code == 429
     assert waiter_exc_info.value.payload["error"]["code"] == "capacity_exhausted_active_sessions"
-    assert key not in service._http_bridge_inflight_sessions
+    assert service._http_bridge_inflight_sessions[key].done()
 
     finish_create.set()
     with pytest.raises(ProxyResponseError) as owner_exc_info:
@@ -27484,6 +28731,7 @@ async def test_get_or_create_http_bridge_session_late_owner_after_inflight_evict
 
     assert owner_exc_info.value.status_code == 429
     assert owner_exc_info.value.payload["error"]["code"] == "capacity_exhausted_active_sessions"
+    assert key not in service._http_bridge_inflight_sessions
     assert key not in service._http_bridge_sessions
     close_http_bridge_session.assert_awaited_once_with(created, release_durable_session=True)
 
@@ -31807,7 +33055,6 @@ async def test_stream_via_http_bridge_fails_closed_before_file_affinity_when_pre
     # relying on an earlier module having reset the shared test database.
     del db_setup
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
-    await service._pin_file_account("file_from_other_account", "acc-file")
     payload = proxy_service.ResponsesRequest.model_validate(
         {
             "model": "gpt-5.4",
@@ -31863,6 +33110,7 @@ async def test_stream_via_http_bridge_fails_closed_before_file_affinity_when_pre
             codex_idle_ttl_seconds=1800.0,
             max_sessions=8,
             queue_limit=4,
+            rewritten_file_account_id="acc-file",
         ):
             pass
 
@@ -40342,14 +41590,83 @@ def test_http_bridge_session_reusable_for_lookup_rejects_fresh_session_under_qua
 
     assert reusable() is False
 
-    # A completed response on the key clears the quarantine and the
-    # replacement becomes reusable.
+    # A completed response on the current replacement clears the quarantine.
+    service._http_bridge_sessions = {replacement.key: replacement}
     http_bridge_quarantine_module._clear_http_bridge_quarantine(
         service,
         replacement,
         key_generation=http_bridge_quarantine_module._http_bridge_quarantine_clear_fence(service, replacement.key),
     )
     assert reusable() is True
+
+
+def test_http_bridge_quarantine_clear_preserves_first_strike_after_older_poison_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(
+        http_bridge_quarantine_module,
+        "clock_for",
+        lambda _service: SimpleNamespace(monotonic=lambda: now),
+    )
+    service = SimpleNamespace()
+    session = _make_bridge_session(key_value="quarantine-expired-poison-strike")
+    service._http_bridge_sessions = {session.key: session}
+
+    http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service,
+        session,
+        reason="retry_circuit_poisoned_anchor",
+    )
+    captured_generation = http_bridge_quarantine_module._http_bridge_quarantine_clear_fence(service, session.key)
+    local_cutoff = http_bridge_quarantine_module._http_bridge_local_failure_fence(service)
+
+    # First eventless timeout arrives while the older poison is still active.
+    now = 200.0
+    http_bridge_quarantine_module._record_http_bridge_quarantine_eventless_timeout(service, session)
+
+    # Older poison expires before final completion clear.
+    now = 100.0 + http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_TTL_SECONDS + 1.0
+    http_bridge_quarantine_module._clear_http_bridge_quarantine(
+        service,
+        session,
+        key_generation=captured_generation,
+        local_failure_fence=local_cutoff,
+    )
+
+    entry = http_bridge_quarantine_module._http_bridge_quarantine_registry(service).get(session.key)
+    assert entry is not None
+    assert entry.consecutive_eventless_timeouts == 1
+    assert entry.quarantined_until == 0.0
+    assert session.quarantined is False
+    assert http_bridge_quarantine_module._http_bridge_session_key_quarantined(service, session.key) is False
+
+    # A second eventless timeout must immediately activate the two-strike quarantine.
+    http_bridge_quarantine_module._record_http_bridge_quarantine_eventless_timeout(service, session)
+    assert http_bridge_quarantine_module._http_bridge_session_key_quarantined(service, session.key) is True
+    assert session.quarantined is True
+
+    # Conversely, when no newer strike exists, an expired poison with an older count clears cleanly.
+    service2 = SimpleNamespace()
+    session2 = _make_bridge_session(key_value="quarantine-expired-poison-old-strike")
+    service2._http_bridge_sessions = {session2.key: session2}
+    now = 100.0
+    http_bridge_quarantine_module._quarantine_http_bridge_session(
+        service2,
+        session2,
+        reason="retry_circuit_poisoned_anchor",
+    )
+    http_bridge_quarantine_module._record_http_bridge_quarantine_eventless_timeout(service2, session2)
+    captured_gen2 = http_bridge_quarantine_module._http_bridge_quarantine_clear_fence(service2, session2.key)
+    local_cutoff2 = http_bridge_quarantine_module._http_bridge_local_failure_fence(service2)
+    now = 100.0 + http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_TTL_SECONDS + 1.0
+    http_bridge_quarantine_module._clear_http_bridge_quarantine(
+        service2,
+        session2,
+        key_generation=captured_gen2,
+        local_failure_fence=local_cutoff2,
+    )
+    assert session2.key not in http_bridge_quarantine_module._http_bridge_quarantine_registry(service2)
 
 
 @pytest.mark.asyncio
@@ -41222,36 +42539,36 @@ async def test_periodic_maintenance_helpers_tolerate_a_missing_service_or_pass()
 
 
 @pytest.mark.asyncio
-async def test_rejected_creator_does_not_release_the_registered_winners_durable_row(
+async def test_inflight_waiter_retries_after_aborted_owner_finalizes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Issue #1695: after an inflight evict, a replacement can register while
-    the stale creator is still claiming. The stale creator claims LAST, so its
-    epoch is current and its fenced release would succeed — closing the durable
-    row out from under the session that actually won the registry. A rejected
-    creator must not release a row that now belongs to someone else."""
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
-    key = proxy_service._HTTPBridgeSessionKey("turn_state_header", "sid-rejected-creator", None)
-    settings = _make_app_settings()
-    monkeypatch.setattr(proxy_service, "_proxy_admission_wait_timeout_seconds", lambda: 0.01)
-    stale_creator_session = _make_bridge_session(key_value="sid-rejected-creator")
-    stale_creator_session.key = key
-    registered_winner = _make_bridge_session(key_value="sid-rejected-creator-winner")
-    registered_winner.key = key
-    create_started = asyncio.Event()
-    finish_create = asyncio.Event()
+    key = proxy_service._HTTPBridgeSessionKey("prompt_cache_key", "sid-inflight-owner", None)
+    owner_create_started = asyncio.Event()
+    owner_cancelled = asyncio.Event()
+    replacement = _make_bridge_session(key=key, key_value=key.affinity_key)
+    replacement.request_model = "gpt-5.4"
+    create_calls = 0
 
     async def create_session(*_: object, **__: object) -> proxy_service._HTTPBridgeSession:
-        create_started.set()
-        await finish_create.wait()
-        return stale_creator_session
+        nonlocal create_calls
+        create_calls += 1
+        if create_calls == 1:
+            owner_create_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                owner_cancelled.set()
+                raise
+        assert owner_cancelled.is_set()
+        return replacement
 
+    settings = _make_app_settings()
+    monkeypatch.setattr(http_bridge_mixin_module, "_proxy_admission_wait_timeout_seconds", lambda: 0.01)
     monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", Mock(return_value=[]))
     monkeypatch.setattr(service, "_create_http_bridge_session", create_session)
-    claim_durable_session = AsyncMock()
-    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", claim_durable_session)
-    close_http_bridge_session = AsyncMock()
-    monkeypatch.setattr(service, "_close_http_bridge_session", close_http_bridge_session)
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(service, "_close_http_bridge_session", AsyncMock())
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
     monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
     monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
@@ -41264,39 +42581,341 @@ async def test_rejected_creator_does_not_release_the_registered_winners_durable_
     async def get_session() -> proxy_service._HTTPBridgeSession | proxy_service._HTTPBridgeOwnerForward:
         return await service._get_or_create_http_bridge_session(
             key,
-            headers={"x-codex-turn-state": "sid-rejected-creator"},
+            headers={},
+            affinity=proxy_service._AffinityPolicy(key=key.affinity_key),
+            api_key=None,
+            request_model="gpt-5.4",
+            idle_ttl_seconds=120.0,
+            max_sessions=8,
+            request_deadline=time.monotonic() + 1.0,
+        )
+
+    owner_task = asyncio.create_task(get_session())
+    await asyncio.wait_for(owner_create_started.wait(), timeout=1.0)
+
+    waiter_result = await asyncio.wait_for(get_session(), timeout=1.0)
+    owner_result = await asyncio.gather(owner_task, return_exceptions=True)
+
+    assert isinstance(owner_result[0], ProxyResponseError)
+    assert owner_result[0].status_code == 429
+    assert waiter_result is replacement
+    assert owner_cancelled.is_set()
+    assert create_calls == 2
+    assert service._http_bridge_sessions[key] is replacement
+    assert service._http_bridge_inflight_sessions == {}
+
+
+@pytest.mark.asyncio
+async def test_capacity_waiter_retries_after_aborted_owner_finalizes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    owner_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-capacity-owner", None)
+    waiter_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-capacity-waiter", None)
+    owner_create_started = asyncio.Event()
+    owner_cancelled = asyncio.Event()
+    replacement = _make_bridge_session(key=waiter_key, key_value=waiter_key.affinity_key)
+    replacement.request_model = "gpt-5.4"
+    create_keys: list[proxy_service._HTTPBridgeSessionKey] = []
+
+    async def create_session(
+        key: proxy_service._HTTPBridgeSessionKey,
+        **_: object,
+    ) -> proxy_service._HTTPBridgeSession:
+        create_keys.append(key)
+        if key == owner_key:
+            owner_create_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                owner_cancelled.set()
+                raise
+        assert owner_cancelled.is_set()
+        assert key == waiter_key
+        return replacement
+
+    settings = _make_app_settings()
+    monkeypatch.setattr(http_bridge_mixin_module, "_proxy_admission_wait_timeout_seconds", lambda: 0.01)
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", Mock(return_value=[]))
+    monkeypatch.setattr(service, "_create_http_bridge_session", create_session)
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(service, "_close_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+
+    async def get_session(
+        key: proxy_service._HTTPBridgeSessionKey,
+    ) -> proxy_service._HTTPBridgeSession | proxy_service._HTTPBridgeOwnerForward:
+        return await service._get_or_create_http_bridge_session(
+            key,
+            headers={"x-codex-session-id": key.affinity_key},
             affinity=proxy_service._AffinityPolicy(
-                key="sid-rejected-creator",
+                key=key.affinity_key,
                 kind=proxy_service.StickySessionKind.CODEX_SESSION,
             ),
             api_key=None,
             request_model="gpt-5.4",
             idle_ttl_seconds=120.0,
+            max_sessions=1,
+            request_deadline=time.monotonic() + 1.0,
+        )
+
+    owner_task = asyncio.create_task(get_session(owner_key))
+    await asyncio.wait_for(owner_create_started.wait(), timeout=1.0)
+
+    waiter_result = await asyncio.wait_for(get_session(waiter_key), timeout=1.0)
+    owner_result = await asyncio.gather(owner_task, return_exceptions=True)
+
+    assert isinstance(owner_result[0], ProxyResponseError)
+    assert owner_result[0].status_code == 429
+    assert waiter_result is replacement
+    assert owner_cancelled.is_set()
+    assert create_keys == [owner_key, waiter_key]
+    assert service._http_bridge_sessions[waiter_key] is replacement
+    assert service._http_bridge_inflight_sessions == {}
+
+
+@pytest.mark.asyncio
+async def test_inflight_waiter_returns_429_when_aborted_owner_resists_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    key = proxy_service._HTTPBridgeSessionKey("prompt_cache_key", "sid-resistant-owner", None)
+    owner_create_started = asyncio.Event()
+    owner_cancelled = asyncio.Event()
+    release_owner = asyncio.Event()
+    created = _make_bridge_session(key=key, key_value=key.affinity_key)
+    create_calls = 0
+
+    async def create_session(*_: object, **__: object) -> proxy_service._HTTPBridgeSession:
+        nonlocal create_calls
+        create_calls += 1
+        owner_create_started.set()
+        try:
+            await release_owner.wait()
+        except asyncio.CancelledError:
+            owner_cancelled.set()
+            await release_owner.wait()
+        return created
+
+    settings = _make_app_settings()
+    monkeypatch.setattr(http_bridge_mixin_module, "_proxy_admission_wait_timeout_seconds", lambda: 0.01)
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", Mock(return_value=[]))
+    monkeypatch.setattr(service, "_create_http_bridge_session", create_session)
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(service, "_close_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+
+    async def get_session() -> proxy_service._HTTPBridgeSession | proxy_service._HTTPBridgeOwnerForward:
+        return await service._get_or_create_http_bridge_session(
+            key,
+            headers={},
+            affinity=proxy_service._AffinityPolicy(key=key.affinity_key),
+            api_key=None,
+            request_model="gpt-5.4",
+            idle_ttl_seconds=120.0,
             max_sessions=8,
+            request_deadline=time.monotonic() + 1.0,
         )
 
     owner_task = asyncio.create_task(get_session())
-    await asyncio.wait_for(create_started.wait(), timeout=1.0)
+    await asyncio.wait_for(owner_create_started.wait(), timeout=1.0)
 
-    # The waiter times out and evicts the inflight future; a replacement then
-    # wins the registry slot while the stale creator is still in flight.
-    with pytest.raises(ProxyResponseError):
-        await asyncio.wait_for(get_session(), timeout=1.0)
-    async with service._http_bridge_lock:
-        service._http_bridge_sessions[key] = registered_winner
+    try:
+        with pytest.raises(ProxyResponseError) as exc_info:
+            await asyncio.wait_for(get_session(), timeout=1.0)
 
-    finish_create.set()
-    with pytest.raises(ProxyResponseError):
-        await asyncio.wait_for(owner_task, timeout=1.0)
+        assert exc_info.value.status_code == 429
+        assert exc_info.value.payload["error"]["code"] == "capacity_exhausted_active_sessions"
+        assert owner_cancelled.is_set()
+        assert not owner_task.done()
+        assert service._http_bridge_inflight_sessions[key] is not None
+        activity = http_bridge_helpers_module.http_bridge_activity_snapshot_nowait(service)
+        assert activity["http_bridge_inflight_session_creates"] == 1
+        assert service._http_bridge_inflight_sessions[key] is not None
+        assert create_calls == 1
+    finally:
+        release_owner.set()
+        await asyncio.gather(owner_task, return_exceptions=True)
 
-    # The winner keeps the registry slot, and the rejected creator closed its
-    # own session WITHOUT releasing the durable row the winner now owns.
-    assert service._http_bridge_sessions[key] is registered_winner
-    close_http_bridge_session.assert_awaited_once_with(stale_creator_session, release_durable_session=False)
-    # It never claimed at all: claiming would have advanced the durable epoch
-    # past the registered winner, fencing the winner's own renewals out of a
-    # row it legitimately owns.
-    claim_durable_session.assert_not_awaited()
+
+@pytest.mark.asyncio
+async def test_abort_inflight_creation_cancels_explicit_turn_state_owner() -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    key = proxy_service._HTTPBridgeSessionKey("turn_state_header", "turn-client-provided", None)
+    inflight_future: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+    owner_started = asyncio.Event()
+    owner_cancelled = asyncio.Event()
+    owner_release = asyncio.Event()
+
+    async def owner() -> None:
+        try:
+            owner_started.set()
+            await owner_release.wait()
+        except asyncio.CancelledError:
+            owner_cancelled.set()
+            raise
+
+    owner_task = asyncio.create_task(owner())
+    await asyncio.wait_for(owner_started.wait(), timeout=1.0)
+    setattr(inflight_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+    service._http_bridge_inflight_sessions[key] = inflight_future
+
+    try:
+        aborted = http_bridge_helpers_module._abort_http_bridge_inflight_creation_locked(
+            service,
+            key,
+            inflight_future,
+            ProxyResponseError(429, openai_error("proxy_overloaded", "overloaded")),
+        )
+        await asyncio.sleep(0)
+
+        assert aborted is True
+        assert service._http_bridge_inflight_sessions.get(key) is inflight_future
+        assert owner_cancelled.is_set()
+    finally:
+        owner_release.set()
+        await asyncio.gather(owner_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_abort_inflight_creation_retains_synthesized_turn_state_until_owner_finishes() -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    key = proxy_service._HTTPBridgeSessionKey(
+        "turn_state_header",
+        "http_turn_" + "b" * 32,
+        None,
+        synthesized_turn_state=True,
+    )
+    inflight_future: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+    owner_started = asyncio.Event()
+    owner_release = asyncio.Event()
+    owner_cancelled = asyncio.Event()
+
+    async def owner() -> None:
+        try:
+            owner_started.set()
+            await owner_release.wait()
+        except asyncio.CancelledError:
+            owner_cancelled.set()
+            await owner_release.wait()
+
+    owner_task = asyncio.create_task(owner())
+    await asyncio.wait_for(owner_started.wait(), timeout=1.0)
+    setattr(inflight_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+    service._http_bridge_inflight_sessions[key] = inflight_future
+
+    try:
+        aborted = http_bridge_helpers_module._abort_http_bridge_inflight_creation_locked(
+            service,
+            key,
+            inflight_future,
+            ProxyResponseError(429, openai_error("proxy_overloaded", "overloaded")),
+        )
+        await asyncio.sleep(0)
+
+        assert aborted is True
+        assert owner_cancelled.is_set()
+        assert not owner_task.done()
+        assert service._http_bridge_inflight_sessions[key] is inflight_future
+        activity = http_bridge_helpers_module.http_bridge_activity_snapshot_nowait(service)
+        assert activity["http_bridge_inflight_session_creates"] == 1
+        assert activity["http_bridge_cleaned_inflight_session_creates"] == 0
+        assert service._http_bridge_inflight_sessions[key] is inflight_future
+    finally:
+        owner_release.set()
+        await asyncio.gather(owner_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_wait_for_aborted_owner_preserves_observer_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inflight_future: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+
+    async def owner() -> None:
+        await asyncio.Event().wait()
+
+    owner_task = asyncio.create_task(owner())
+    setattr(
+        inflight_future,
+        http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR,
+        ProxyResponseError(429, openai_error("proxy_overloaded", "overloaded")),
+    )
+    setattr(inflight_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+
+    async def observer_cancelled_wait(
+        shared: asyncio.Future[Any],
+        *,
+        timeout: float | None = None,
+        scheduler: Scheduler | None = None,
+    ) -> Any:
+        assert shared is owner_task
+        owner_task.cancel()
+        await asyncio.gather(owner_task, return_exceptions=True)
+        current_task = asyncio.current_task()
+        assert current_task is not None
+        current_task.cancel()
+        await asyncio.sleep(0)
+        raise AssertionError("observer cancellation did not propagate")
+
+    monkeypatch.setattr(http_bridge_helpers_module, "wait_on_shared_future", observer_cancelled_wait)
+
+    observer = asyncio.create_task(
+        http_bridge_helpers_module._wait_for_http_bridge_aborted_owner(inflight_future, timeout=1.0)
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await observer
+
+
+@pytest.mark.asyncio
+async def test_wait_for_aborted_owner_accepts_owner_timeout_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inflight_future: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+
+    async def owner() -> None:
+        raise TimeoutError("owner creation timed out")
+
+    owner_task = asyncio.create_task(owner())
+    setattr(
+        inflight_future,
+        http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR,
+        ProxyResponseError(429, openai_error("proxy_overloaded", "overloaded")),
+    )
+    setattr(inflight_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+
+    async def owner_timeout_wait(
+        shared: asyncio.Future[Any],
+        *,
+        timeout: float | None = None,
+        scheduler: Scheduler | None = None,
+    ) -> Any:
+        assert shared is owner_task
+        await shared
+
+    monkeypatch.setattr(http_bridge_helpers_module, "wait_on_shared_future", owner_timeout_wait)
+
+    assert (
+        await http_bridge_helpers_module._wait_for_http_bridge_aborted_owner(
+            inflight_future,
+            timeout=1.0,
+        )
+        is True
+    )
 
 
 @pytest.mark.asyncio
@@ -41603,7 +43222,7 @@ async def test_admission_waiters_do_not_accumulate_callbacks_on_shared_inflight_
     inflight: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
     setattr(
         inflight,
-        http_bridge_mixin_module._HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR,
+        http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR,
         time.monotonic(),
     )
     service._http_bridge_inflight_sessions[key] = inflight
@@ -51666,3 +53285,1371 @@ async def test_http_bridge_reader_stamps_the_upstream_terminal_when_it_parses_th
 
     assert observed == {"terminal_at": 112.0, "finalizer_entered_at": 122.0}
     assert request_state.upstream_terminal_at == 112.0
+
+
+@pytest.mark.asyncio
+async def test_retained_marker_observers_share_owner_and_release_callbacks() -> None:
+    clock = VirtualClock(monotonic_value=10.0)
+    scheduler = VirtualScheduler(clock)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock, scheduler=scheduler)
+    key = proxy_service._HTTPBridgeSessionKey("prompt_cache_key", "wedged-owner", None)
+    marker: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+    _settle_retained_marker(marker, "failed")
+    service._http_bridge_inflight_sessions[key] = marker
+    owner_started = asyncio.Event()
+    finish_owner = asyncio.Event()
+
+    async def owner_cleanup() -> None:
+        http_bridge_helpers_module._mark_http_bridge_inflight_creation_owner(marker, started_at=clock.monotonic())
+        owner_started.set()
+        await finish_owner.wait()
+
+    async def observe() -> None:
+        await http_bridge_helpers_module._observe_http_bridge_retained_inflight_marker(service, marker, timeout=5.0)
+
+    owner = asyncio.create_task(owner_cleanup())
+    observers: list[asyncio.Task[None]] = []
+    try:
+        await owner_started.wait()
+        released = getattr(marker, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_RELEASED_ATTR)
+        callback_counts = []
+        for width in (1, 32):
+            observers = [asyncio.create_task(observe()) for _ in range(width)]
+            await scheduler.drain()
+            assert scheduler.pending_timers == width
+            callback_counts.append((len(owner._callbacks or ()), len(released._callbacks or ())))
+
+            if width > 1:
+                observers[0].cancel()
+            await scheduler.advance(5.0)
+            results = await asyncio.gather(*observers, return_exceptions=True)
+            if width > 1:
+                assert isinstance(results.pop(0), asyncio.CancelledError)
+            for result in results:
+                assert isinstance(result, ProxyResponseError)
+                assert result.status_code == 429
+            assert service._http_bridge_inflight_sessions[key] is marker
+            assert not owner.done()
+
+        assert callback_counts == [(1, 1), (1, 1)]
+
+        observers = [asyncio.create_task(observe())]
+        await scheduler.drain()
+        assert scheduler.pending_timers == 1
+        await http_bridge_helpers_module._release_failed_http_bridge_creation_marker(
+            service, key, inflight_future=marker
+        )
+        await scheduler.drain()
+        assert observers[0].done()
+        observers[0].result()
+        assert not owner.done()
+        assert not owner._callbacks
+    finally:
+        for observer in observers:
+            observer.cancel()
+        await asyncio.gather(*observers, return_exceptions=True)
+        finish_owner.set()
+        await owner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("release_other_slot", [False, True])
+async def test_capacity_waiter_retries_when_retained_marker_released_but_owner_keeps_running(
+    monkeypatch: pytest.MonkeyPatch,
+    release_other_slot: bool,
+) -> None:
+    """A settled marker is a capacity placeholder: never the waiter's verdict, never a spin."""
+
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    owner_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-retained-failed-owner", None)
+    waiter_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-retained-capacity-waiter", None)
+    retained_future: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+    _settle_retained_marker(retained_future, "failed")
+    owner_started = asyncio.Event()
+    release_owner = asyncio.Event()
+    replacement = _make_bridge_session(key=waiter_key, key_value=waiter_key.affinity_key)
+    replacement.request_model = "gpt-5.4"
+
+    async def owner_cleanup() -> None:
+        owner_started.set()
+        await release_owner.wait()
+
+    owner_task = asyncio.create_task(owner_cleanup())
+    await asyncio.wait_for(owner_started.wait(), timeout=1.0)
+    setattr(retained_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+    service._http_bridge_inflight_sessions[owner_key] = retained_future
+    other_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-other-failed-owner", None)
+    if release_other_slot:
+        other_future = asyncio.get_running_loop().create_future()
+        _settle_retained_marker(other_future, "failed")
+        service._http_bridge_inflight_sessions[other_key] = other_future
+
+    observer_started = asyncio.Event()
+    original_observe = http_bridge_mixin_module._observe_http_bridge_retained_inflight_marker
+
+    async def observe(service: Any, future: Any, *args: Any, **kwargs: Any) -> None:
+        assert future is retained_future
+        observer_started.set()
+        await original_observe(service, future, *args, **kwargs)
+
+    monkeypatch.setattr(http_bridge_mixin_module, "_observe_http_bridge_retained_inflight_marker", observe)
+    admission_wait_timeout_seconds = 0.2
+    settings = _make_app_settings()
+    monkeypatch.setattr(
+        http_bridge_mixin_module,
+        "_proxy_admission_wait_timeout_seconds",
+        lambda: admission_wait_timeout_seconds,
+    )
+    create_http_bridge_session = AsyncMock(return_value=replacement)
+    admission_iterations = Mock(return_value=[])
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", admission_iterations)
+    monkeypatch.setattr(service, "_create_http_bridge_session", create_http_bridge_session)
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(service, "_close_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+
+    waiter = asyncio.create_task(
+        service._get_or_create_http_bridge_session(
+            waiter_key,
+            headers={"x-codex-session-id": waiter_key.affinity_key},
+            affinity=proxy_service._AffinityPolicy(
+                key=waiter_key.affinity_key,
+                kind=proxy_service.StickySessionKind.CODEX_SESSION,
+            ),
+            api_key=None,
+            request_model="gpt-5.4",
+            idle_ttl_seconds=120.0,
+            max_sessions=2 if release_other_slot else 1,
+            request_deadline=time.monotonic() + 1.0,
+        )
+    )
+    try:
+        await asyncio.wait_for(observer_started.wait(), timeout=1.0)
+        assert not waiter.done()
+        # Release either the selected marker or a different slot while the owner remains busy.
+        service._http_bridge_inflight_sessions.pop(other_key if release_other_slot else owner_key)
+        resolved = await asyncio.wait_for(waiter, timeout=2.0)
+        assert resolved is replacement
+        assert not owner_task.done()
+        assert (owner_key in service._http_bridge_inflight_sessions) is release_other_slot
+        create_http_bridge_session.assert_awaited_once()
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+        release_owner.set()
+        await asyncio.wait_for(owner_task, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_capacity_waiter_resumes_promptly_on_marker_release_with_long_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A settled marker is a capacity placeholder: never the waiter's verdict, never a spin."""
+
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = VirtualScheduler(clock)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock, scheduler=scheduler)
+    owner_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-retained-failed-owner", None)
+    waiter_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-retained-capacity-waiter", None)
+    retained_future: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+    _settle_retained_marker(retained_future, "failed")
+    owner_started = asyncio.Event()
+    release_owner = asyncio.Event()
+    replacement = _make_bridge_session(key=waiter_key, key_value=waiter_key.affinity_key)
+    replacement.request_model = "gpt-5.4"
+
+    async def owner_cleanup() -> None:
+        http_bridge_helpers_module._mark_http_bridge_inflight_creation_owner(
+            retained_future, started_at=http_bridge_helpers_module.clock_for(service).monotonic()
+        )
+        owner_started.set()
+        await release_owner.wait()
+
+    owner_task = asyncio.create_task(owner_cleanup())
+    await asyncio.wait_for(owner_started.wait(), timeout=1.0)
+    service._http_bridge_inflight_sessions[owner_key] = retained_future
+
+    admission_wait_timeout_seconds = 30.0
+    settings = _make_app_settings()
+    monkeypatch.setattr(
+        http_bridge_mixin_module,
+        "_proxy_admission_wait_timeout_seconds",
+        lambda: admission_wait_timeout_seconds,
+    )
+    create_http_bridge_session = AsyncMock(return_value=replacement)
+    admission_iterations = Mock(return_value=[])
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", admission_iterations)
+    monkeypatch.setattr(service, "_create_http_bridge_session", create_http_bridge_session)
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(service, "_close_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+    subscribed = asyncio.Event()
+    real_wait_on_shared = http_bridge_helpers_module.wait_on_shared_future
+
+    async def signalling_wait_on_shared(shared: Any, **kwargs: Any) -> Any:
+        owner_or_release = getattr(
+            retained_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_OR_RELEASE_ATTR, None
+        )
+        if owner_or_release is not None and shared is owner_or_release:
+            subscribed.set()
+        return await real_wait_on_shared(shared, **kwargs)
+
+    monkeypatch.setattr(http_bridge_helpers_module, "wait_on_shared_future", signalling_wait_on_shared)
+
+    waiter = asyncio.create_task(
+        service._get_or_create_http_bridge_session(
+            waiter_key,
+            headers={"x-codex-session-id": waiter_key.affinity_key},
+            affinity=proxy_service._AffinityPolicy(
+                key=waiter_key.affinity_key,
+                kind=proxy_service.StickySessionKind.CODEX_SESSION,
+            ),
+            api_key=None,
+            request_model="gpt-5.4",
+            idle_ttl_seconds=120.0,
+            max_sessions=1,
+            request_deadline=clock.monotonic() + 60.0,
+        )
+    )
+    await asyncio.wait_for(subscribed.wait(), timeout=1.0)
+    await scheduler.drain()
+    assert not waiter.done()
+
+    # The creator released the exact marker (raw-HTTP fallback) but its request
+    # task keeps streaming past the observation budget.
+    await http_bridge_helpers_module._release_failed_http_bridge_creation_marker(
+        service, owner_key, inflight_future=retained_future
+    )
+    resolved = await asyncio.wait_for(waiter, timeout=2.0)
+
+    assert resolved is replacement
+    assert not owner_task.done()
+    create_http_bridge_session.assert_awaited_once()
+    release_owner.set()
+    await asyncio.wait_for(owner_task, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_capacity_waiter_timeout_keeps_pending_creator_when_slot_was_released(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A slot freed while waiting means the timeout policy must not abort the selected creation."""
+
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = VirtualScheduler(clock)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock, scheduler=scheduler)
+    creator_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-pending-creator", None)
+    waiter_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-slot-waiter", None)
+    held_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-held-slot", None)
+    held_session = _make_bridge_session(key=held_key, key_value=held_key.affinity_key)
+    held_session.unanchored_reservation_id = "reservation"
+    service._http_bridge_sessions[held_key] = held_session
+    creator_session = _make_bridge_session(key=creator_key, key_value=creator_key.affinity_key)
+    waiter_session = _make_bridge_session(key=waiter_key, key_value=waiter_key.affinity_key)
+    creator_started = asyncio.Event()
+    release_creator = asyncio.Event()
+
+    async def create(key: proxy_service._HTTPBridgeSessionKey, *args: Any, **kwargs: Any) -> Any:
+        if key == creator_key:
+            creator_started.set()
+            await release_creator.wait()
+            return creator_session
+        return waiter_session
+
+    settings = _make_app_settings()
+    monkeypatch.setattr(http_bridge_mixin_module, "_proxy_admission_wait_timeout_seconds", lambda: 0.2)
+    monkeypatch.setattr(service, "_create_http_bridge_session", create)
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(service, "_close_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+    wait_started = asyncio.Event()
+    real_registry_wait = service._await_http_bridge_registry_wait
+
+    async def signalling_registry_wait(future: Any, *, timeout: float) -> Any:
+        wait_started.set()
+        return await real_registry_wait(future, timeout=timeout)
+
+    monkeypatch.setattr(service, "_await_http_bridge_registry_wait", signalling_registry_wait)
+
+    def admission(key: proxy_service._HTTPBridgeSessionKey) -> asyncio.Task[Any]:
+        return asyncio.create_task(
+            service._get_or_create_http_bridge_session(
+                key,
+                headers={"x-codex-session-id": key.affinity_key},
+                affinity=proxy_service._AffinityPolicy(
+                    key=key.affinity_key,
+                    kind=proxy_service.StickySessionKind.CODEX_SESSION,
+                ),
+                api_key=None,
+                request_model="gpt-5.4",
+                idle_ttl_seconds=120.0,
+                max_sessions=2,
+                request_deadline=clock.monotonic() + 2.0,
+            )
+        )
+
+    creator = admission(creator_key)
+    await asyncio.wait_for(creator_started.wait(), timeout=1.0)
+    waiter = admission(waiter_key)
+    await asyncio.wait_for(wait_started.wait(), timeout=1.0)
+    await scheduler.drain()
+    assert not waiter.done()
+    del service._http_bridge_sessions[held_key]
+
+    await scheduler.advance(0.25)
+    resolved = await asyncio.wait_for(waiter, timeout=2.0)
+    release_creator.set()
+    created = await asyncio.wait_for(creator, timeout=1.0)
+
+    assert resolved is waiter_session
+    assert created is creator_session
+
+
+@pytest.mark.asyncio
+async def test_create_http_bridge_session_releases_lease_when_cancelled_during_401_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    account = cast(Any, SimpleNamespace(id="acc-401-cancel", status=AccountStatus.ACTIVE, plan_type="plus"))
+    lease = proxy_service.AccountLease("lease-401-cancel", account.id, "stream", time.monotonic())
+    released_leases: list[proxy_service.AccountLease] = []
+    refresh_started = asyncio.Event()
+
+    async def select_account(_deadline: float, **_: object) -> proxy_service.AccountSelection:
+        return proxy_service.AccountSelection(account=account, error_message=None, lease=lease)
+
+    async def release_account_lease(candidate: proxy_service.AccountLease | None) -> None:
+        if candidate is not None:
+            released_leases.append(candidate)
+
+    async def ensure_fresh(_account: object, *, force: bool = False, **_: object) -> object:
+        if force:
+            refresh_started.set()
+            await asyncio.Event().wait()
+        return account
+
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: SimpleNamespace(get=AsyncMock(return_value=_bridge_selection_settings())),
+    )
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", ensure_fresh)
+    monkeypatch.setattr(
+        service,
+        "_open_upstream_websocket_with_budget",
+        AsyncMock(side_effect=ProxyResponseError(401, openai_error("invalid_api_key", "expired"))),
+    )
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", release_account_lease)
+
+    task = asyncio.create_task(
+        service._create_http_bridge_session(
+            proxy_service._HTTPBridgeSessionKey("session_header", "sid-401-cancel", None),
+            headers={},
+            affinity=proxy_service._AffinityPolicy(key="sid-401-cancel"),
+            api_key=None,
+            request_model="gpt-5.4",
+            idle_ttl_seconds=120.0,
+        )
+    )
+    await asyncio.wait_for(refresh_started.wait(), timeout=1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1.0)
+
+    assert released_leases == [lease]
+
+
+@pytest.mark.asyncio
+async def test_create_http_bridge_session_releases_lease_when_cancelled_during_permanent_refresh_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    account = cast(Any, SimpleNamespace(id="acc-refresh-cancel", status=AccountStatus.ACTIVE, plan_type="plus"))
+    lease = proxy_service.AccountLease("lease-refresh-cancel", account.id, "stream", time.monotonic())
+    released_leases: list[proxy_service.AccountLease] = []
+    mark_started = asyncio.Event()
+
+    async def select_account(_deadline: float, **_: object) -> proxy_service.AccountSelection:
+        return proxy_service.AccountSelection(account=account, error_message=None, lease=lease)
+
+    async def release_account_lease(candidate: proxy_service.AccountLease | None) -> None:
+        if candidate is not None:
+            released_leases.append(candidate)
+
+    async def mark_permanent_failure(_account: object, _code: str) -> None:
+        mark_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: SimpleNamespace(get=AsyncMock(return_value=_bridge_selection_settings())),
+    )
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(
+        service,
+        "_ensure_fresh_with_budget",
+        AsyncMock(side_effect=RefreshError("refresh_token_expired", "expired", True)),
+    )
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", release_account_lease)
+    monkeypatch.setattr(service._load_balancer, "mark_permanent_failure", mark_permanent_failure)
+
+    task = asyncio.create_task(
+        service._create_http_bridge_session(
+            proxy_service._HTTPBridgeSessionKey("session_header", "sid-refresh-cancel", None),
+            headers={},
+            affinity=proxy_service._AffinityPolicy(key="sid-refresh-cancel"),
+            api_key=None,
+            request_model="gpt-5.4",
+            idle_ttl_seconds=120.0,
+        )
+    )
+    await asyncio.wait_for(mark_started.wait(), timeout=1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1.0)
+
+    assert released_leases == [lease]
+
+
+async def _start_hanging_bridge_creator(
+    monkeypatch: pytest.MonkeyPatch,
+    service: proxy_service.ProxyService,
+    key: proxy_service._HTTPBridgeSessionKey,
+) -> tuple[Any, asyncio.Event]:
+    create_started = asyncio.Event()
+
+    async def create_session(*_: object, **__: object) -> proxy_service._HTTPBridgeSession:
+        if create_started.is_set():
+            raise ProxyResponseError(503, openai_error("no_accounts", "retry admission failed"))
+        create_started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(proxy_service, "_proxy_admission_wait_timeout_seconds", lambda: 0.01)
+    monkeypatch.setattr(http_bridge_mixin_module, "_proxy_admission_wait_timeout_seconds", lambda: 0.01)
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", Mock(return_value=[]))
+    monkeypatch.setattr(service, "_create_http_bridge_session", create_session)
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+
+    async def get_session() -> Any:
+        return await service._get_or_create_http_bridge_session(
+            key,
+            headers={},
+            affinity=proxy_service._AffinityPolicy(key=key.affinity_key),
+            api_key=None,
+            request_model="gpt-5.4",
+            idle_ttl_seconds=120.0,
+            max_sessions=8,
+            request_deadline=http_bridge_helpers_module.clock_for(service).monotonic() + 1.0,
+        )
+
+    return get_session, create_started
+
+
+@pytest.mark.asyncio
+async def test_waiter_admission_timeout_does_not_cancel_creator_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = VirtualScheduler(clock)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock, scheduler=scheduler)
+    key = proxy_service._HTTPBridgeSessionKey("prompt_cache_key", "sid-creator-not-cancelled", None)
+    get_session, create_started = await _start_hanging_bridge_creator(monkeypatch, service, key)
+    wait_started = asyncio.Event()
+    real_registry_wait = service._await_http_bridge_registry_wait
+
+    async def signalling_registry_wait(future: Any, *, timeout: float) -> Any:
+        wait_started.set()
+        return await real_registry_wait(future, timeout=timeout)
+
+    monkeypatch.setattr(service, "_await_http_bridge_registry_wait", signalling_registry_wait)
+
+    creator = asyncio.create_task(get_session())
+    await asyncio.wait_for(create_started.wait(), timeout=1.0)
+    waiter = asyncio.create_task(get_session())
+    await asyncio.wait_for(wait_started.wait(), timeout=1.0)
+    await scheduler.drain()
+
+    await scheduler.advance(0.02)
+    with pytest.raises(ProxyResponseError) as waiter_exc:
+        await asyncio.wait_for(waiter, timeout=1.0)
+    with pytest.raises(ProxyResponseError) as creator_exc:
+        await asyncio.wait_for(creator, timeout=1.0)
+
+    assert waiter_exc.value.status_code == 503
+    assert waiter_exc.value.payload["error"]["code"] == "no_accounts"
+    assert creator_exc.value.status_code == 429
+    assert creator_exc.value.payload["error"]["code"] == "capacity_exhausted_active_sessions"
+    assert key not in service._http_bridge_inflight_sessions
+
+
+@pytest.mark.asyncio
+async def test_genuine_creator_cancellation_still_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    key = proxy_service._HTTPBridgeSessionKey("prompt_cache_key", "sid-creator-client-cancel", None)
+    get_session, create_started = await _start_hanging_bridge_creator(monkeypatch, service, key)
+
+    creator = asyncio.create_task(get_session())
+    await asyncio.wait_for(create_started.wait(), timeout=1.0)
+    creator.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(creator, timeout=1.0)
+    assert key not in service._http_bridge_inflight_sessions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort_after_close", [False, True])
+async def test_admission_abort_during_planned_closes_returns_recorded_429_to_creator(
+    monkeypatch: pytest.MonkeyPatch,
+    abort_after_close: bool,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    old_key = proxy_service._HTTPBridgeSessionKey("prompt_cache_key", "sid-planned-old", None)
+    key = proxy_service._HTTPBridgeSessionKey("prompt_cache_key", "sid-planned-new", None)
+    old_session = _make_bridge_session(key=old_key, key_value=old_key.affinity_key)
+    old_session.last_used_at = 1.0
+    service._http_bridge_sessions[old_key] = old_session
+    close_started = asyncio.Event()
+    phase_started = asyncio.Event()
+    lock_held = asyncio.Event()
+    enforce_capacity = service._enforce_http_bridge_capacity_after_planned_closes
+
+    async def hanging_close(_session: object, *, reason: str) -> None:
+        assert reason == "registry_detach"
+        close_started.set()
+        if abort_after_close:
+            await lock_held.wait()
+        else:
+            phase_started.set()
+            await asyncio.Event().wait()
+
+    async def signal_capacity_recheck(**kwargs: Any) -> None:
+        phase_started.set()
+        await enforce_capacity(**kwargs)
+
+    monkeypatch.setattr(service, "_enforce_http_bridge_capacity_after_planned_closes", signal_capacity_recheck)
+
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", Mock(return_value=[]))
+    monkeypatch.setattr(service, "_close_http_bridge_session_bounded", hanging_close)
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+
+    creator = asyncio.create_task(
+        service._get_or_create_http_bridge_session(
+            key,
+            headers={},
+            affinity=proxy_service._AffinityPolicy(key=key.affinity_key),
+            api_key=None,
+            request_model="gpt-5.4",
+            idle_ttl_seconds=120.0,
+            max_sessions=1,
+            request_deadline=time.monotonic() + 1.0,
+        )
+    )
+    await asyncio.wait_for(close_started.wait(), timeout=1.0)
+    async with service._http_bridge_lock:
+        lock_held.set()
+        await asyncio.wait_for(phase_started.wait(), timeout=1.0)
+        inflight_future = service._http_bridge_inflight_sessions[key]
+        http_bridge_helpers_module._abort_http_bridge_inflight_creation_locked(
+            service,
+            key,
+            inflight_future,
+            ProxyResponseError(429, openai_error("capacity_exhausted_active_sessions", "overloaded")),
+        )
+
+    with pytest.raises(ProxyResponseError) as exc_info:
+        await asyncio.wait_for(creator, timeout=1.0)
+    assert key not in service._http_bridge_inflight_sessions
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.payload["error"]["code"] == "capacity_exhausted_active_sessions"
+
+
+@pytest.mark.asyncio
+async def test_admission_abort_during_planned_closes_records_429_and_owns_all_detached_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    old_keys = [proxy_service._HTTPBridgeSessionKey("prompt_cache_key", f"sid-planned-old-{i}", None) for i in range(3)]
+    key = proxy_service._HTTPBridgeSessionKey("prompt_cache_key", "sid-planned-new", None)
+    for i, old_key in enumerate(old_keys):
+        old_session = _make_bridge_session(key=old_key, key_value=old_key.affinity_key)
+        old_session.last_used_at = float(i + 1)
+        service._http_bridge_sessions[old_key] = old_session
+    close_started = asyncio.Event()
+    release_first_close = asyncio.Event()
+    started_close_keys: list[proxy_service._HTTPBridgeSessionKey] = []
+    finished_close_keys: list[proxy_service._HTTPBridgeSessionKey] = []
+    scheduled_groups: list[list[proxy_service._HTTPBridgeSessionKey]] = []
+
+    async def blocking_low_level_close(session: Any, **_kwargs: Any) -> None:
+        started_close_keys.append(session.key)
+        close_started.set()
+        await release_first_close.wait()
+        finished_close_keys.append(session.key)
+
+    def record_scheduled_closes(sessions: list[Any], *, reason: str) -> None:
+        assert reason == "registry_detach"
+        scheduled_groups.append([session.key for session in sessions])
+
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", Mock(return_value=[]))
+    monkeypatch.setattr(service, "_close_http_bridge_session", blocking_low_level_close)
+    monkeypatch.setattr(service, "_schedule_http_bridge_session_closes", record_scheduled_closes)
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+
+    creator = asyncio.create_task(
+        service._get_or_create_http_bridge_session(
+            key,
+            headers={},
+            affinity=proxy_service._AffinityPolicy(key=key.affinity_key),
+            api_key=None,
+            request_model="gpt-5.4",
+            idle_ttl_seconds=120.0,
+            max_sessions=1,
+            request_deadline=time.monotonic() + 1.0,
+        )
+    )
+    await asyncio.wait_for(close_started.wait(), timeout=1.0)
+    async with service._http_bridge_lock:
+        inflight_future = service._http_bridge_inflight_sessions[key]
+        http_bridge_helpers_module._abort_http_bridge_inflight_creation_locked(
+            service,
+            key,
+            inflight_future,
+            ProxyResponseError(429, openai_error("capacity_exhausted_active_sessions", "overloaded")),
+        )
+
+    with pytest.raises(ProxyResponseError) as exc_info:
+        await asyncio.wait_for(creator, timeout=1.0)
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.payload["error"]["code"] == "capacity_exhausted_active_sessions"
+
+    # The interrupted first close must remain tracked in background cleanup tasks
+    # until released, and the remaining detached sessions must be scheduled once.
+    assert len(started_close_keys) == 1
+    assert len(service._background_cleanup_tasks) == 1
+    assert len(scheduled_groups) == 1
+    assert sorted(key.affinity_key for key in scheduled_groups[0]) == sorted(
+        key.affinity_key for key in old_keys if key not in started_close_keys
+    )
+    owned_keys = [*started_close_keys, *(key for group in scheduled_groups for key in group)]
+    assert len(owned_keys) == 3
+    assert sorted(key.affinity_key for key in owned_keys) == sorted(key.affinity_key for key in old_keys)
+
+    tracked_tasks = list(service._background_cleanup_tasks)
+    release_first_close.set()
+    await asyncio.wait_for(asyncio.gather(*tracked_tasks), timeout=1.0)
+    assert finished_close_keys == started_close_keys
+    assert not service._background_cleanup_tasks
+    assert service._http_bridge_background_cleanup_failed is False
+
+
+@pytest.mark.asyncio
+async def test_observe_retained_marker_bounds_lock_acquire_by_request_deadline() -> None:
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = VirtualScheduler(clock)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock, scheduler=scheduler)
+    key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-locked-deadline", None)
+    retained_future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    retained_future.set_exception(RuntimeError("failed"))
+    retained_future.exception()
+    release_owner = asyncio.Event()
+    owner_task = asyncio.create_task(release_owner.wait())
+    setattr(retained_future, http_bridge_helpers_module._HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+    service._http_bridge_inflight_sessions[key] = retained_future
+
+    await service._http_bridge_lock.acquire()
+    observer = asyncio.create_task(
+        http_bridge_helpers_module._observe_http_bridge_retained_inflight_marker(
+            service,
+            retained_future,
+            timeout=0.0,
+            request_deadline=clock.monotonic() + 0.05,
+            max_sessions=1,
+        )
+    )
+    await scheduler.drain()
+    assert not observer.done()
+    await scheduler.advance(0.06)
+    with pytest.raises(ProxyResponseError) as exc_info:
+        await asyncio.wait_for(observer, timeout=1.0)
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.payload["error"]["code"] == "capacity_exhausted_active_sessions"
+    assert service._http_bridge_inflight_sessions.get(key) is retained_future
+
+    service._http_bridge_lock.release()
+    release_owner.set()
+    await asyncio.wait_for(owner_task, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_evict_inflight_waiter_skips_abort_when_slot_opens_before_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = VirtualScheduler(clock)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock, scheduler=scheduler)
+    creator_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-evict-race-creator", None)
+    waiter_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-evict-race-waiter", None)
+    held_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-evict-race-held", None)
+    held_session = _make_bridge_session(key=held_key, key_value=held_key.affinity_key)
+    held_session.unanchored_reservation_id = "reservation"
+    service._http_bridge_sessions[held_key] = held_session
+    creator_session = _make_bridge_session(key=creator_key, key_value=creator_key.affinity_key)
+    waiter_session = _make_bridge_session(key=waiter_key, key_value=waiter_key.affinity_key)
+    creator_started = asyncio.Event()
+    release_creator = asyncio.Event()
+    creator_cancelled = False
+
+    async def create(key: proxy_service._HTTPBridgeSessionKey, *args: Any, **kwargs: Any) -> Any:
+        nonlocal creator_cancelled
+        if key == creator_key:
+            creator_started.set()
+            try:
+                await release_creator.wait()
+            except asyncio.CancelledError:
+                creator_cancelled = True
+                raise
+            return creator_session
+        return waiter_session
+
+    monkeypatch.setattr(http_bridge_mixin_module, "_proxy_admission_wait_timeout_seconds", lambda: 0.2)
+    monkeypatch.setattr(service, "_create_http_bridge_session", create)
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(service, "_close_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+    wait_started = asyncio.Event()
+    evict_entering = asyncio.Event()
+    proceed_evict = asyncio.Event()
+    real_registry_wait = service._await_http_bridge_registry_wait
+    real_evict = service._evict_http_bridge_inflight_waiter
+
+    async def signalling_wait(future: Any, *, timeout: float) -> Any:
+        wait_started.set()
+        return await real_registry_wait(future, timeout=timeout)
+
+    async def racing_evict(*args: Any, **kwargs: Any) -> Any:
+        evict_entering.set()
+        await proceed_evict.wait()
+        return await real_evict(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_await_http_bridge_registry_wait", signalling_wait)
+    monkeypatch.setattr(service, "_evict_http_bridge_inflight_waiter", racing_evict)
+
+    def admission(key: proxy_service._HTTPBridgeSessionKey) -> asyncio.Task[Any]:
+        return asyncio.create_task(
+            service._get_or_create_http_bridge_session(
+                key,
+                headers={"x-codex-session-id": key.affinity_key},
+                affinity=proxy_service._AffinityPolicy(
+                    key=key.affinity_key,
+                    kind=proxy_service.StickySessionKind.CODEX_SESSION,
+                ),
+                api_key=None,
+                request_model="gpt-5.4",
+                idle_ttl_seconds=120.0,
+                max_sessions=2,
+                request_deadline=clock.monotonic() + 2.0,
+            )
+        )
+
+    creator = admission(creator_key)
+    await asyncio.wait_for(creator_started.wait(), timeout=1.0)
+    waiter = admission(waiter_key)
+    await asyncio.wait_for(wait_started.wait(), timeout=1.0)
+    await scheduler.drain()
+
+    # Pause eviction right before it acquires _http_bridge_lock, then free the held slot.
+    advance_task = asyncio.create_task(scheduler.advance(0.25))
+    await asyncio.wait_for(evict_entering.wait(), timeout=1.0)
+    async with service._http_bridge_lock:
+        del service._http_bridge_sessions[held_key]
+    proceed_evict.set()
+    await asyncio.wait_for(advance_task, timeout=1.0)
+
+    resolved = await asyncio.wait_for(waiter, timeout=1.0)
+    release_creator.set()
+    created = await asyncio.wait_for(creator, timeout=1.0)
+    assert resolved is waiter_session
+    assert created is creator_session
+    assert creator_cancelled is False
+
+
+@pytest.mark.asyncio
+async def test_capacity_waiter_retries_when_unrelated_slot_opens_during_aborted_owner_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = VirtualScheduler(clock)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock, scheduler=scheduler)
+    creator_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-aborted-creator-a", None)
+    waiter_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-aborted-waiter", None)
+    held_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-other-held-slot", None)
+    held_session = _make_bridge_session(key=held_key, key_value=held_key.affinity_key)
+    held_session.unanchored_reservation_id = "reservation"
+    service._http_bridge_sessions[held_key] = held_session
+    waiter_session = _make_bridge_session(key=waiter_key, key_value=waiter_key.affinity_key)
+    creator_started = asyncio.Event()
+    release_creator = asyncio.Event()
+
+    async def create(key: proxy_service._HTTPBridgeSessionKey, *args: Any, **kwargs: Any) -> Any:
+        if key == creator_key:
+            creator_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                await release_creator.wait()
+                raise
+        return waiter_session
+
+    monkeypatch.setattr(http_bridge_mixin_module, "_proxy_admission_wait_timeout_seconds", lambda: 0.2)
+    monkeypatch.setattr(service, "_create_http_bridge_session", create)
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(service, "_close_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+    wait_started = asyncio.Event()
+    aborted_wait_started = asyncio.Event()
+    real_registry_wait = service._await_http_bridge_registry_wait
+    real_aborted_wait = http_bridge_mixin_module._wait_for_http_bridge_aborted_owner_within_budget
+
+    async def signalling_wait(future: Any, *, timeout: float) -> Any:
+        wait_started.set()
+        return await real_registry_wait(future, timeout=timeout)
+
+    async def signalling_aborted_wait(*args: Any, **kwargs: Any) -> bool:
+        aborted_wait_started.set()
+        return await real_aborted_wait(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_await_http_bridge_registry_wait", signalling_wait)
+    monkeypatch.setattr(
+        http_bridge_mixin_module, "_wait_for_http_bridge_aborted_owner_within_budget", signalling_aborted_wait
+    )
+
+    def admission(key: proxy_service._HTTPBridgeSessionKey) -> asyncio.Task[Any]:
+        return asyncio.create_task(
+            service._get_or_create_http_bridge_session(
+                key,
+                headers={"x-codex-session-id": key.affinity_key},
+                affinity=proxy_service._AffinityPolicy(
+                    key=key.affinity_key,
+                    kind=proxy_service.StickySessionKind.CODEX_SESSION,
+                ),
+                api_key=None,
+                request_model="gpt-5.4",
+                idle_ttl_seconds=120.0,
+                max_sessions=2,
+                request_deadline=clock.monotonic() + 2.0,
+            )
+        )
+
+    creator = admission(creator_key)
+    await asyncio.wait_for(creator_started.wait(), timeout=1.0)
+    waiter = admission(waiter_key)
+    await asyncio.wait_for(wait_started.wait(), timeout=1.0)
+    await scheduler.drain()
+
+    await scheduler.advance(0.25)
+    await asyncio.wait_for(aborted_wait_started.wait(), timeout=1.0)
+    await scheduler.drain()
+    del service._http_bridge_sessions[held_key]
+
+    await scheduler.advance(0.25)
+    resolved = await asyncio.wait_for(waiter, timeout=1.0)
+    assert resolved is waiter_session
+
+    release_creator.set()
+    with pytest.raises(ProxyResponseError):
+        await asyncio.wait_for(creator, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_reclaimed_stale_creator_claim_cannot_overwrite_replacement_durable_row(
+    db_setup: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del db_setup
+    from app.db.models import Account
+    from app.db.session import SessionLocal
+    from app.modules.proxy.durable_bridge_repository import DurableBridgeRepository
+
+    async with SessionLocal() as db_session:
+        db_session.add_all(
+            [
+                Account(
+                    id="acc-stale",
+                    email="stale@example.com",
+                    plan_type="plus",
+                    access_token_encrypted=b"enc-stale",
+                    refresh_token_encrypted=b"ref-stale",
+                    id_token_encrypted=b"id-stale",
+                    last_refresh=proxy_service.utcnow(),
+                    status=AccountStatus.ACTIVE,
+                ),
+                Account(
+                    id="acc-winner",
+                    email="winner@example.com",
+                    plan_type="plus",
+                    access_token_encrypted=b"enc-winner",
+                    refresh_token_encrypted=b"ref-winner",
+                    id_token_encrypted=b"id-winner",
+                    last_refresh=proxy_service.utcnow(),
+                    status=AccountStatus.ACTIVE,
+                ),
+            ]
+        )
+        await db_session.commit()
+
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-reclaimed-claim-race", None)
+    stale_session = _make_bridge_session(key=key, key_value=key.affinity_key)
+    stale_session.account = cast(Any, SimpleNamespace(id="acc-stale", status=AccountStatus.ACTIVE))
+    replacement_session = _make_bridge_session(key=key, key_value=key.affinity_key)
+    replacement_session.account = cast(Any, SimpleNamespace(id="acc-winner", status=AccountStatus.ACTIVE))
+    settings = _make_app_settings()
+    monkeypatch.setattr(http_bridge_session_registry_module, "_service_get_settings", lambda: settings)
+
+    stale_marker: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    replacement_marker: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    service._http_bridge_inflight_sessions[key] = stale_marker
+
+    claim_entered = asyncio.Event()
+    release_stale_commit = asyncio.Event()
+    real_claim_session = DurableBridgeRepository.claim_session
+
+    async def paused_claim_session(self_repo: DurableBridgeRepository, **kwargs: Any) -> Any:
+        if kwargs.get("account_id") == "acc-stale":
+            claim_entered.set()
+            await release_stale_commit.wait()
+        return await real_claim_session(self_repo, **kwargs)
+
+    monkeypatch.setattr(DurableBridgeRepository, "claim_session", paused_claim_session)
+
+    stale_claim = asyncio.create_task(
+        service._claim_durable_http_bridge_session(
+            stale_session,
+            allow_takeover=True,
+            claim_owner_still_active=lambda: service._http_bridge_inflight_sessions.get(key) is stale_marker,
+        )
+    )
+    try:
+        await asyncio.wait_for(claim_entered.wait(), timeout=1.0)
+
+        # Sweeper reclaims the stale marker and a same-process replacement claims the row.
+        service._http_bridge_inflight_sessions[key] = replacement_marker
+        await service._claim_durable_http_bridge_session(
+            replacement_session,
+            allow_takeover=True,
+            claim_owner_still_active=lambda: service._http_bridge_inflight_sessions.get(key) is replacement_marker,
+        )
+
+        release_stale_commit.set()
+        with pytest.raises(ProxyResponseError) as exc_info:
+            await asyncio.wait_for(stale_claim, timeout=1.0)
+        assert exc_info.value.status_code == 429
+        assert exc_info.value.payload["error"]["code"] == "capacity_exhausted_active_sessions"
+        assert stale_session.durable_session_id is None
+        assert replacement_session.durable_session_id is not None
+
+        lookups = await service._durable_bridge.lookup_sessions(session_ids=[replacement_session.durable_session_id])
+        assert len(lookups) == 1
+        assert lookups[0].account_id == "acc-winner"
+        assert lookups[0].owner_epoch == replacement_session.durable_owner_epoch
+    finally:
+        release_stale_commit.set()
+        if not stale_claim.done():
+            await asyncio.gather(stale_claim, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_stream_via_http_bridge_durable_lookup_preserves_signed_turn_state_provenance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A signed forward whose durable row canonicalizes to the same generated
+    turn-state key must keep the generated provenance on the rebuilt key."""
+
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    turn_state = "http_turn_" + "d" * 32
+    payload = proxy_service.ResponsesRequest.model_validate({"model": "gpt-5.4", "instructions": "hi", "input": "hi"})
+    started_at = time.monotonic()
+    session_key = proxy_service._HTTPBridgeSessionKey(
+        "turn_state_header", turn_state, None, synthesized_turn_state=True
+    )
+    session = _make_bridge_session(key=session_key, key_value=turn_state)
+    session.request_model = "gpt-5.4"
+
+    def fake_prepare(
+        prepared_payload: proxy_service.ResponsesRequest,
+        _headers: dict[str, str] | Any,
+        *,
+        api_key: proxy_service.ApiKeyData | None,
+        api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
+        request_id: str,
+        client_ip: str | None = None,
+    ) -> tuple[proxy_service._WebSocketRequestState, str]:
+        del prepared_payload, api_key, api_key_reservation, request_id, client_ip
+        state = proxy_service._WebSocketRequestState(
+            request_id="req-durable-provenance",
+            model="gpt-5.4",
+            service_tier=None,
+            reasoning_effort=None,
+            api_key_reservation=None,
+            started_at=started_at,
+            event_queue=asyncio.Queue(),
+            transport="http",
+        )
+        return state, '{"type":"response.create"}'
+
+    async def fake_stream_http_bridge_session_events(
+        session: proxy_service._HTTPBridgeSession,
+        *,
+        request_state: proxy_service._WebSocketRequestState,
+        text_data: str,
+        queue_limit: int,
+        propagate_http_errors: bool,
+        downstream_turn_state: str | None,
+        request_deadline: float | None = None,
+    ):
+        del session, request_state, text_data, queue_limit, propagate_http_errors
+        del downstream_turn_state, request_deadline
+        yield 'data: {"type":"response.completed"}\n\n'
+
+    durable_lookup = DurableBridgeLookup(
+        session_id="durable-signed-session",
+        canonical_kind="turn_state_header",
+        canonical_key=turn_state,
+        api_key_scope="anonymous",
+        account_id="acc-signed-owner",
+        owner_instance_id="bridge-instance",
+        owner_epoch=1,
+        lease_expires_at=datetime.now(timezone.utc) + timedelta(seconds=60),
+        state=HttpBridgeSessionState.ACTIVE,
+        latest_turn_state=turn_state,
+        latest_response_id=None,
+    )
+    get_or_create = AsyncMock(return_value=session)
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: cast(
+            Any,
+            SimpleNamespace(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(
+                        sticky_threads_enabled=False,
+                        openai_cache_affinity_max_age_seconds=1800,
+                        http_responses_session_bridge_prompt_cache_idle_ttl_seconds=3600,
+                        http_responses_session_bridge_gateway_safe_mode=False,
+                    )
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=durable_lookup))
+    monkeypatch.setattr(service, "_prepare_http_bridge_request", fake_prepare)
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", get_or_create)
+    monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_http_bridge_session_events)
+    monkeypatch.setattr(service, "_detach_http_bridge_request", AsyncMock())
+
+    chunks = [
+        chunk
+        async for chunk in service.stream_http_responses(
+            payload,
+            {"x-codex-turn-state": turn_state},
+            codex_session_affinity=True,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            downstream_turn_state=turn_state,
+            downstream_turn_state_synthesized=True,
+            forwarded_request=True,
+            forwarded_affinity_kind="turn_state_header",
+            forwarded_affinity_key=turn_state,
+        )
+    ]
+
+    assert chunks == ['data: {"type":"response.completed"}\n\n']
+    assert get_or_create.await_args is not None
+    bridge_key = cast(proxy_service._HTTPBridgeSessionKey, get_or_create.await_args.args[0])
+    assert bridge_key.affinity_kind == "turn_state_header"
+    assert bridge_key.affinity_key == turn_state
+    assert bridge_key.synthesized_turn_state is True
+
+
+@pytest.mark.asyncio
+async def test_account_neutral_recovery_submit_records_generated_turn_state_alias() -> None:
+    """The recovery alias is published only through
+    ``_submit_http_bridge_request(..., recovery_turn_state=...)``; when the
+    request state records that the proxy minted the value, the registered alias
+    must stay classified as synthesized."""
+
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    turn_state = "http_turn_" + "e" * 32
+    key = _make_account_neutral_replay_session_key("recovery-provenance")
+    send_text = AsyncMock()
+    session = _make_bridge_session(key=key)
+    session.upstream = cast(UpstreamWebSocket, SimpleNamespace(send_text=send_text, close=AsyncMock()))
+    session.durable_session_id = "durable-recovery-provenance"
+    session.durable_owner_epoch = 4
+    service._http_bridge_sessions[key] = session
+
+    async def register_recovery_turn_state(**_kwargs: Any) -> DurableBridgeAliasRegistrationReceipt:
+        return DurableBridgeAliasRegistrationReceipt(
+            status=DurableBridgeAliasRegistration.REGISTERED,
+            session_id="durable-recovery-provenance",
+            api_key_scope="__anonymous__",
+            alias_kind="turn_state",
+            alias_value=turn_state,
+            instance_id="test-instance",
+            owner_epoch=4,
+            previous_alias_session_id=None,
+            previous_alias_owner_epoch=None,
+            previous_alias_account_id=None,
+            previous_latest_turn_state=None,
+        )
+
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            register_recovery_turn_state=register_recovery_turn_state,
+            release_live_session=AsyncMock(return_value=None),
+        ),
+    )
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-recovery-provenance",
+        model="gpt-5.6-sol",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        awaiting_response_created=True,
+        event_queue=asyncio.Queue(),
+        request_text='{"type":"response.create","model":"gpt-5.6-sol","input":"hi"}',
+        transport="http",
+        skip_request_log=True,
+        downstream_turn_state_synthesized=True,
+    )
+
+    await service._submit_http_bridge_request(
+        session,
+        request_state=request_state,
+        text_data=request_state.request_text or "{}",
+        queue_limit=8,
+        recovery_turn_state=turn_state,
+    )
+
+    assert turn_state in session.downstream_turn_state_aliases
+    assert turn_state in session.synthesized_downstream_turn_state_aliases
+
+
+@pytest.mark.asyncio
+async def test_retired_owner_rebuilt_request_state_keeps_turn_state_provenance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``retire_unavailable_continuity_owner`` rebuilds the request state with
+    ``prepare_bridge_request`` after dropping the proxy-injected anchor; the
+    rebuilt state must still carry the generated turn-state provenance."""
+
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    turn_state = "http_turn_" + "f" * 32
+    stored_input_items: list[dict[str, Any]] = [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}]
+    full_input: list[dict[str, Any]] = [
+        *stored_input_items,
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    ]
+    payload = proxy_service.ResponsesRequest.model_validate(
+        {"model": "gpt-5.4", "instructions": "hi", "input": full_input}
+    )
+    started_at = time.monotonic()
+    prepared_states: list[proxy_service._WebSocketRequestState] = []
+
+    def fake_prepare(
+        prepared_payload: proxy_service.ResponsesRequest,
+        _headers: dict[str, str] | Any,
+        *,
+        api_key: proxy_service.ApiKeyData | None,
+        api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
+        request_id: str,
+        client_ip: str | None = None,
+    ) -> tuple[proxy_service._WebSocketRequestState, str]:
+        del prepared_payload, api_key, api_key_reservation, request_id, client_ip
+        state = proxy_service._WebSocketRequestState(
+            request_id="req-retired-provenance",
+            model="gpt-5.4",
+            service_tier=None,
+            reasoning_effort=None,
+            api_key_reservation=None,
+            started_at=started_at,
+            event_queue=asyncio.Queue(),
+            transport="http",
+        )
+        prepared_states.append(state)
+        return state, '{"type":"response.create"}'
+
+    session_key = proxy_service._HTTPBridgeSessionKey(
+        "turn_state_header", turn_state, None, synthesized_turn_state=True
+    )
+    session = _make_bridge_session(key=session_key, key_value=turn_state)
+    session.request_model = "gpt-5.4"
+    durable_lookup = DurableBridgeLookup(
+        session_id="retire-provenance-session",
+        canonical_kind="turn_state_header",
+        canonical_key=turn_state,
+        api_key_scope="anonymous",
+        account_id="acc-retiring-owner",
+        owner_instance_id="bridge-instance",
+        owner_epoch=1,
+        lease_expires_at=datetime.now(timezone.utc) + timedelta(seconds=60),
+        state=HttpBridgeSessionState.ACTIVE,
+        latest_turn_state=turn_state,
+        latest_response_id="resp-retire-anchor",
+        latest_input_item_count=len(stored_input_items),
+        latest_input_full_fingerprint=proxy_service._fingerprint_input_items(stored_input_items),
+        model="gpt-5.4",
+    )
+    owner_unavailable = proxy_service.ProxyResponseError(
+        503,
+        proxy_service.openai_error("continuity_owner_policy_conflict", "owner excluded by policy"),
+    )
+    get_or_create = AsyncMock(side_effect=[owner_unavailable, session])
+
+    async def fake_stream_http_bridge_session_events(
+        session: proxy_service._HTTPBridgeSession,
+        *,
+        request_state: proxy_service._WebSocketRequestState,
+        text_data: str,
+        queue_limit: int,
+        propagate_http_errors: bool,
+        downstream_turn_state: str | None,
+        request_deadline: float | None = None,
+    ):
+        del session, request_state, text_data, queue_limit, propagate_http_errors
+        del downstream_turn_state, request_deadline
+        yield 'data: {"type":"response.completed"}\n\n'
+
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: cast(
+            Any,
+            SimpleNamespace(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(
+                        sticky_threads_enabled=False,
+                        openai_cache_affinity_max_age_seconds=1800,
+                        http_responses_session_bridge_prompt_cache_idle_ttl_seconds=3600,
+                        http_responses_session_bridge_gateway_safe_mode=False,
+                    )
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=durable_lookup))
+    retire = AsyncMock(return_value=True)
+    monkeypatch.setattr(service._durable_bridge, "retire_continuity_owner_if_unavailable", retire)
+    monkeypatch.setattr(service, "_prepare_http_bridge_request", fake_prepare)
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", get_or_create)
+    monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_http_bridge_session_events)
+    monkeypatch.setattr(service, "_detach_http_bridge_request", AsyncMock())
+
+    async for _chunk in service.stream_http_responses(
+        payload,
+        {},
+        codex_session_affinity=True,
+        propagate_http_errors=False,
+        openai_cache_affinity=False,
+        api_key=None,
+        api_key_reservation=None,
+        suppress_text_done_events=False,
+        downstream_turn_state=turn_state,
+        downstream_turn_state_synthesized=True,
+    ):
+        pass
+
+    assert retire.await_count == 1
+    assert get_or_create.await_count == 2
+    assert len(prepared_states) >= 2
+    assert prepared_states[-1].downstream_turn_state_synthesized is True
+
+
+def test_http_bridge_session_promoted_alias_is_not_borrowed_as_synthesized() -> None:
+    """A session keyed by generated value A that was promoted to client-supplied
+    alias B must not classify B as generated just because the mutable
+    ``downstream_turn_state`` now equals B."""
+
+    generated = "http_turn_" + "1" * 32
+    explicit = "client-supplied-turn-state"
+    session = _make_bridge_session(
+        key=proxy_service._HTTPBridgeSessionKey("turn_state_header", generated, None, synthesized_turn_state=True),
+        key_value=generated,
+    )
+    session.downstream_turn_state = explicit
+
+    assert http_bridge_helpers_module._http_bridge_session_knows_synthesized_turn_state(session, explicit) is False
+    session.downstream_turn_state = generated
+    assert http_bridge_helpers_module._http_bridge_session_knows_synthesized_turn_state(session, generated) is True

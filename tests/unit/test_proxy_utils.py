@@ -61,7 +61,7 @@ from app.core.openai.requests import ResponsesCompactRequest, ResponsesRequest
 from app.core.resilience.circuit_breaker import CircuitState
 from app.core.resilience.overload import local_overload_error
 from app.core.resilience.toggles import bind_resilience_toggles
-from app.core.types import JsonValue
+from app.core.types import JsonObject, JsonValue
 from app.core.upstream_proxy import ResolvedProxyEndpoint, ResolvedUpstreamRoute
 from app.core.utils.request_id import get_request_id, reset_request_id, set_request_id
 from app.core.utils.sse import ParsedSseBlock, parse_sse_data_json
@@ -7955,6 +7955,7 @@ class _WsConnection:
     def __init__(self, messages: Sequence[object]) -> None:
         self._messages = list(messages)
         self.sent_json: list[dict[str, object]] = []
+        self.sent_text: list[str] = []
         self.closed = False
 
     async def __aenter__(self) -> Self:
@@ -7964,8 +7965,12 @@ class _WsConnection:
         self.closed = True
         return False
 
-    async def send_json(self, payload: dict[str, object]) -> None:
+    async def send_json(self, payload: dict[str, object], dumps: Callable[[object], str] | None = None) -> None:
         self.sent_json.append(payload)
+        # Mirror aiohttp's send_json(dumps=...) so tests can assert which
+        # serialization the production code actually sends.
+        if dumps is not None:
+            self.sent_text.append(dumps(payload))
 
     async def receive(self):
         if self._messages:
@@ -8010,8 +8015,12 @@ class _WsResponse:
         self._index += 1
         return message
 
-    async def send_json(self, payload: dict[str, object]) -> None:
+    async def send_json(self, payload: dict[str, object], dumps: Callable[[object], str] | None = None) -> None:
         self.sent_json.append(payload)
+        # Mirror aiohttp's send_json(dumps=...) so tests can assert which
+        # serialization the production code actually sends.
+        if dumps is not None:
+            self.sent.append(dumps(payload))
 
     async def send_str(self, data: str) -> None:
         self.sent.append(data)
@@ -10954,6 +10963,1016 @@ async def test_stream_responses_via_websocket_preserves_raw_error_when_sdk_contr
     assert failures == []
 
 
+def test_estimate_response_create_bytes_matches_serialized_size_for_ascii_payload():
+    # Regression for issue #2688: the in-flight budget admits on an estimate
+    # taken before the payload copies are made, so the estimate must match
+    # the serialized size for the base64-dominated payloads that OOM the proxy.
+    payload: JsonObject = {
+        "model": "gpt-5.1",
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": "data:image/png;base64," + "QUJD" * 4096},
+                ],
+            },
+            {"role": "assistant", "content": "done"},
+        ],
+        "metadata": {"n": 12, "ratio": 1.5, "flag": True, "none": None},
+    }
+    expected = len(json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+    assert proxy_module._estimate_response_create_bytes(payload) == expected
+
+
+def test_estimate_response_create_bytes_matches_serialized_size_for_escaped_payload():
+    # CodeRabbit on PR #2792: the estimate must count the bytes
+    # json.dumps(..., ensure_ascii=True) produces for every string value
+    # and key — non-ASCII escapes, quotes, backslashes, control characters,
+    # and DEL — or a payload of astral text reserves ~1/12th of its real
+    # size and passes admission. A flat 12-byte/char bound would over-reserve
+    # ordinary ASCII image payloads, so the count follows the escaping rules.
+    probes: list[dict[str, object]] = [
+        {"input": "😀" * 100},
+        {"instructions": "café ☕ naïve — ünïcode"},
+        {"input": 'say "hi" \\ path'},
+        {"input": "a\nb\tc\rd\x00e\x1bf\x07g"},
+        {"input": "a\x7fb"},
+        {"clé🔑": 'välue "x"', "plain": 1},
+        {"a": 1.5, "b": 1e20, "c": -0.001, "d": True, "e": None, "f": [1, 2.5]},
+        {"a": "", "b": {}, "c": []},
+        {"a": (1, "x😀")},
+    ]
+    for payload in probes:
+        # Tuples serialize as JSON arrays; the estimator handles them, but
+        # they are not JsonValue, hence the cast.
+        value = cast(JsonValue, payload)
+        expected = len(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+        assert proxy_module._estimate_response_create_bytes(value) == expected
+
+
+def test_estimate_response_create_bytes_matches_serialized_size_for_large_ascii_payload():
+    # CodeRabbit on PR #2792 (round 2): the per-character loop held the
+    # event loop for ~3 s per pass over a 13 MiB base64 image, and the
+    # estimator runs twice per request (transport selection, admission).
+    # Ordinary ASCII runs are now scanned with the C regex engine; the
+    # count must stay exact at that scale, including strings that mix long
+    # ASCII runs with escaped characters.
+    payload: JsonObject = {
+        "model": "gpt-5.1",
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": "data:image/png;base64," + "QUJD" * 262144},
+                    {"type": "input_text", "text": 'café 😀 "quoted" \\ path\na\tb' * 1000},
+                ],
+            },
+        ],
+    }
+    expected = len(json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+    assert proxy_module._estimate_response_create_bytes(payload) == expected
+
+
+def test_estimate_response_create_bytes_matches_serialized_size_for_astral_prefix():
+    # CodeRabbit on PR #2792 (round 3): the estimator sliced each unsafe
+    # span into a second string before admission, so a large non-ASCII
+    # prefix was copied (6 MiB of astral text -> ~24 MiB) before the
+    # request could be refused. Unsafe spans are now traversed by index;
+    # the count must stay exact for a long astral prefix followed by a
+    # long ASCII run.
+    payload: JsonObject = {
+        "model": "gpt-5.1",
+        "input": "😀" * 100_000 + "QUJD" * 100_000,
+    }
+    expected = len(json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+    assert proxy_module._estimate_response_create_bytes(payload) == expected
+
+
+def test_response_create_in_flight_budget_acquire_adjust_release():
+    budget = proxy_module._ResponseCreateInFlightBudget(100)
+    assert budget.max_bytes == 100
+    assert budget.in_flight_bytes == 0
+    assert budget.try_acquire(60) is True
+    assert budget.try_acquire(50) is False
+    assert budget.in_flight_bytes == 60
+    assert budget.try_acquire(40) is True
+    assert budget.adjust(100, 30) is True
+    assert budget.in_flight_bytes == 30
+    assert budget.adjust(30, 120) is False
+    assert budget.in_flight_bytes == 30
+    assert budget.adjust(30, 90) is True
+    assert budget.in_flight_bytes == 90
+    budget.release(90)
+    assert budget.in_flight_bytes == 0
+    budget.release(10)
+    assert budget.in_flight_bytes == 0
+    with pytest.raises(ValueError):
+        budget.try_acquire(-1)
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_via_websocket_rejects_when_in_flight_bytes_budget_exhausted(monkeypatch):
+    budget = proxy_module._ResponseCreateInFlightBudget(100)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+    websocket = _WsResponse([])
+    opened: list[bool] = []
+
+    async def fake_open_upstream_websocket(
+        *,
+        session,
+        url: str,
+        headers,
+        connect_timeout_seconds: float,
+        max_msg_size: int,
+        account_id: str | None = None,
+        hold_half_open_probe: bool = False,
+    ):
+        del session, url, headers, connect_timeout_seconds, max_msg_size, account_id, hold_half_open_probe
+        opened.append(True)
+        return websocket, websocket
+
+    monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
+
+    # The budget must refuse before the payload copies are made: spy on the
+    # prepare step (same monkeypatch pattern as _open_upstream_websocket
+    # above) and require that a rejected request never calls it.
+    prepared_calls: list[JsonObject] = []
+    real_prepare = proxy_module._prepare_websocket_response_create_payload
+
+    def spy_prepare(
+        payload_dict: JsonObject,
+        *,
+        protected_agent_control_output_occurrences=None,
+    ) -> tuple[JsonObject, int]:
+        prepared_calls.append(payload_dict)
+        return real_prepare(
+            payload_dict,
+            protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
+        )
+
+    monkeypatch.setattr(proxy_module, "_prepare_websocket_response_create_payload", spy_prepare)
+
+    payload: JsonObject = {
+        "model": "gpt-5.1",
+        "input": [{"role": "user", "content": "hello world, this is a large-ish request for the test"}],
+    }
+    assert proxy_module._estimate_response_create_bytes(payload) > 100
+
+    with pytest.raises(proxy_module.ProxyResponseError) as excinfo:
+        async for _ in proxy_module._stream_responses_via_websocket(
+            payload_dict=payload,
+            url="https://chatgpt.com/backend-api/codex/responses",
+            headers={"originator": "codex_cli_rs"},
+            client_session=cast(proxy_module.aiohttp.ClientSession, SimpleNamespace()),
+            effective_total_timeout=5.0,
+            effective_connect_timeout=8.0,
+            effective_idle_timeout=45.0,
+            max_event_bytes=1024,
+            raise_for_status=True,
+        ):
+            pass
+
+    exc = excinfo.value
+    assert exc.status_code == 429
+    assert exc.payload["error"]["code"] == "response_create_bytes_budget_exceeded"
+    assert exc.payload["error"]["type"] == "rate_limit_error"
+    assert exc.failure_phase == "validation"
+    assert exc.local_pre_dispatch_refusal is True
+    assert exc.retry_after_seconds == 5
+    assert opened == []
+    assert prepared_calls == []
+    assert budget.in_flight_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_via_websocket_releases_in_flight_bytes_after_stream(monkeypatch):
+    budget = proxy_module._ResponseCreateInFlightBudget(10_000)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+    websocket = _WsResponse([])
+    observed: list[int] = []
+
+    async def fake_open_upstream_websocket(
+        *,
+        session,
+        url: str,
+        headers,
+        connect_timeout_seconds: float,
+        max_msg_size: int,
+        account_id: str | None = None,
+        hold_half_open_probe: bool = False,
+    ):
+        del session, url, headers, connect_timeout_seconds, max_msg_size, account_id, hold_half_open_probe
+        return websocket, websocket
+
+    async def fake_stream_websocket_events(
+        websocket_obj,
+        *,
+        idle_timeout_seconds: float,
+        total_timeout_seconds: float | None,
+        max_event_bytes: int,
+        enforce_openai_sdk_contract: bool = True,
+    ):
+        del websocket_obj, idle_timeout_seconds, total_timeout_seconds, max_event_bytes, enforce_openai_sdk_contract
+        observed.append(budget.in_flight_bytes)
+        yield ('data: {"type": "response.completed", "response": {"id": "resp_1"}}\n\n', "response.completed")
+
+    monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
+    monkeypatch.setattr(proxy_module, "_stream_websocket_events", fake_stream_websocket_events)
+
+    # Admitted requests still prepare their payload: spy on the prepare step
+    # (same monkeypatch pattern as _open_upstream_websocket above) and
+    # require exactly one call for this stream.
+    prepared_calls: list[JsonObject] = []
+    real_prepare = proxy_module._prepare_websocket_response_create_payload
+
+    def spy_prepare(
+        payload_dict: JsonObject,
+        *,
+        protected_agent_control_output_occurrences=None,
+    ) -> tuple[JsonObject, int]:
+        prepared_calls.append(payload_dict)
+        return real_prepare(
+            payload_dict,
+            protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
+        )
+
+    monkeypatch.setattr(proxy_module, "_prepare_websocket_response_create_payload", spy_prepare)
+
+    # Non-ASCII instructions are escaped by json.dumps(ensure_ascii=True),
+    # so the estimate must already count the escapes and equal the exact
+    # size of the payload as given; prepare adds the "type" key, so the
+    # lease adjusts up by exactly that key's bytes.
+    payload: JsonObject = {
+        "model": "gpt-5.1",
+        "instructions": "café ☕",
+        "input": [{"role": "user", "content": "hello"}],
+    }
+    assert proxy_module._estimate_response_create_bytes(payload) == len(
+        json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    )
+    prepared = dict(payload, type="response.create")
+    exact_bytes = len(json.dumps(prepared, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+
+    events = [
+        event
+        async for event in proxy_module._stream_responses_via_websocket(
+            payload_dict=payload,
+            url="https://chatgpt.com/backend-api/codex/responses",
+            headers={"originator": "codex_cli_rs"},
+            client_session=cast(proxy_module.aiohttp.ClientSession, SimpleNamespace()),
+            effective_total_timeout=5.0,
+            effective_connect_timeout=8.0,
+            effective_idle_timeout=45.0,
+            max_event_bytes=1024,
+            raise_for_status=True,
+        )
+    ]
+
+    assert len(events) == 1
+    assert events[0][1] == "response.completed"
+    assert observed == [exact_bytes]
+    assert len(prepared_calls) == 1
+    assert budget.in_flight_bytes == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_stream_responses_via_websocket_trace_failure_releases_in_flight_bytes(monkeypatch):
+    # CodeRabbit on PR #2792 (round 3): the upstream-payload trace ran
+    # after admission but outside the try that releases the lease, so a
+    # trace failure held the reservation until garbage collection. The
+    # trace now runs inside that try, so the lease is released
+    # synchronously by the failure handler. The captured lease is kept
+    # alive by the test, so __del__ cannot release it first: _released
+    # is True here only if the handler released it.
+    budget = proxy_module._ResponseCreateInFlightBudget(10_000)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+
+    leases: list[proxy_module._ResponseCreateInFlightLease] = []
+    real_acquire = proxy_module._acquire_response_create_in_flight_bytes
+
+    def spy_acquire(nbytes: int) -> proxy_module._ResponseCreateInFlightLease:
+        lease = real_acquire(nbytes)
+        leases.append(lease)
+        return lease
+
+    monkeypatch.setattr(proxy_module, "_acquire_response_create_in_flight_bytes", spy_acquire)
+
+    def raising_trace(**kwargs: object) -> None:
+        del kwargs
+        raise RuntimeError("trace handler boom")
+
+    monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_payload", raising_trace)
+
+    stream = proxy_module._stream_responses_via_websocket(
+        payload_dict={"model": "gpt-5.1", "input": [{"role": "user", "content": "hello"}]},
+        url="https://chatgpt.com/backend-api/codex/responses",
+        headers={"originator": "codex_cli_rs"},
+        client_session=cast(proxy_module.aiohttp.ClientSession, SimpleNamespace()),
+        effective_total_timeout=5.0,
+        effective_connect_timeout=8.0,
+        effective_idle_timeout=45.0,
+        max_event_bytes=1024,
+        raise_for_status=True,
+        log_upstream_payload=True,
+    )
+    with pytest.raises(RuntimeError, match="trace handler boom"):
+        async for _ in stream:
+            pass
+
+    assert len(leases) == 1
+    assert leases[0]._released is True
+    assert budget.in_flight_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_via_websocket_sends_compact_json(monkeypatch):
+    # CodeRabbit on PR #2792 (round 3): preparation measures compact JSON
+    # but the send path used aiohttp's default json.dumps, which adds
+    # separator spaces — the ledger undercounted the bytes actually sent
+    # (15,728,639 compact vs 23,592,901 default for a large numeric list).
+    # The send now uses the same compact serialization the budget
+    # measures; the recorded wire text must equal the compact dump of the
+    # payload that was sent.
+    budget = proxy_module._ResponseCreateInFlightBudget(10_000)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+    websocket = _WsResponse([])
+
+    async def fake_open_upstream_websocket(
+        *,
+        session,
+        url: str,
+        headers,
+        connect_timeout_seconds: float,
+        max_msg_size: int,
+        account_id: str | None = None,
+        hold_half_open_probe: bool = False,
+    ):
+        del session, url, headers, connect_timeout_seconds, max_msg_size, account_id, hold_half_open_probe
+        return websocket, websocket
+
+    async def fake_stream_websocket_events(
+        websocket_obj,
+        *,
+        idle_timeout_seconds: float,
+        total_timeout_seconds: float | None,
+        max_event_bytes: int,
+        enforce_openai_sdk_contract: bool = True,
+    ):
+        del websocket_obj, idle_timeout_seconds, total_timeout_seconds, max_event_bytes, enforce_openai_sdk_contract
+        yield ('data: {"type": "response.completed", "response": {"id": "resp_1"}}\n\n', "response.completed")
+
+    monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
+    monkeypatch.setattr(proxy_module, "_stream_websocket_events", fake_stream_websocket_events)
+
+    payload: JsonObject = {
+        "model": "gpt-5.1",
+        "input": [{"role": "user", "content": "hello"}],
+        "metadata": {"values": list(range(50)), "n": 1},
+    }
+    events = [
+        event
+        async for event in proxy_module._stream_responses_via_websocket(
+            payload_dict=payload,
+            url="https://chatgpt.com/backend-api/codex/responses",
+            headers={"originator": "codex_cli_rs"},
+            client_session=cast(proxy_module.aiohttp.ClientSession, SimpleNamespace()),
+            effective_total_timeout=5.0,
+            effective_connect_timeout=8.0,
+            effective_idle_timeout=45.0,
+            max_event_bytes=1024,
+            raise_for_status=True,
+        )
+    ]
+
+    assert len(events) == 1
+    assert len(websocket.sent_json) == 1
+    assert len(websocket.sent) == 1
+    assert websocket.sent[0] == json.dumps(websocket.sent_json[0], ensure_ascii=True, separators=(",", ":"))
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_via_websocket_releases_in_flight_bytes_on_connect_failure(monkeypatch):
+    budget = proxy_module._ResponseCreateInFlightBudget(10_000)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+
+    leases: list[proxy_module._ResponseCreateInFlightLease] = []
+    real_acquire = proxy_module._acquire_response_create_in_flight_bytes
+
+    def spy_acquire(nbytes: int) -> proxy_module._ResponseCreateInFlightLease:
+        lease = real_acquire(nbytes)
+        leases.append(lease)
+        return lease
+
+    monkeypatch.setattr(proxy_module, "_acquire_response_create_in_flight_bytes", spy_acquire)
+
+    async def fake_open_upstream_websocket(
+        *,
+        session,
+        url: str,
+        headers,
+        connect_timeout_seconds: float,
+        max_msg_size: int,
+        account_id: str | None = None,
+        hold_half_open_probe: bool = False,
+    ):
+        del session, url, headers, connect_timeout_seconds, max_msg_size, account_id, hold_half_open_probe
+        raise aiohttp.ClientError("boom")
+
+    monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
+
+    with pytest.raises(aiohttp.ClientError):
+        async for _ in proxy_module._stream_responses_via_websocket(
+            payload_dict={"model": "gpt-5.1", "input": [{"role": "user", "content": "hello"}]},
+            url="https://chatgpt.com/backend-api/codex/responses",
+            headers={"originator": "codex_cli_rs"},
+            client_session=cast(proxy_module.aiohttp.ClientSession, SimpleNamespace()),
+            effective_total_timeout=5.0,
+            effective_connect_timeout=8.0,
+            effective_idle_timeout=45.0,
+            max_event_bytes=1024,
+            raise_for_status=True,
+        ):
+            pass
+
+    assert len(leases) == 1
+    assert leases[0]._released is True
+    assert budget.in_flight_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_via_websocket_second_request_rejected_while_first_in_flight(monkeypatch):
+    payload: JsonObject = {
+        "model": "gpt-5.1",
+        "input": [{"role": "user", "content": "hello world, this is a large-ish request for the test"}],
+    }
+    prepared = dict(payload, type="response.create")
+    exact_bytes = len(json.dumps(prepared, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+    # The budget fits exactly one prepared payload: the first stream holds
+    # all of it, so a concurrent second stream must be rejected (issue #2688).
+    budget = proxy_module._ResponseCreateInFlightBudget(exact_bytes)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+    websocket = _WsResponse([])
+    parked = asyncio.Event()
+    released = asyncio.Event()
+    opened: list[bool] = []
+
+    async def fake_open_upstream_websocket(
+        *,
+        session,
+        url: str,
+        headers,
+        connect_timeout_seconds: float,
+        max_msg_size: int,
+        account_id: str | None = None,
+        hold_half_open_probe: bool = False,
+    ):
+        del session, url, headers, connect_timeout_seconds, max_msg_size, account_id, hold_half_open_probe
+        opened.append(True)
+        return websocket, websocket
+
+    async def fake_stream_websocket_events(
+        websocket_obj,
+        *,
+        idle_timeout_seconds: float,
+        total_timeout_seconds: float | None,
+        max_event_bytes: int,
+        enforce_openai_sdk_contract: bool = True,
+    ):
+        del websocket_obj, idle_timeout_seconds, total_timeout_seconds, max_event_bytes, enforce_openai_sdk_contract
+        parked.set()
+        await released.wait()
+        yield ('data: {"type": "response.completed", "response": {"id": "resp_1"}}\n\n', "response.completed")
+
+    monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
+    monkeypatch.setattr(proxy_module, "_stream_websocket_events", fake_stream_websocket_events)
+
+    async def collect(stream):
+        return [event async for event in stream]
+
+    def stream_kwargs():
+        return {
+            "payload_dict": payload,
+            "url": "https://chatgpt.com/backend-api/codex/responses",
+            "headers": {"originator": "codex_cli_rs"},
+            "client_session": cast(proxy_module.aiohttp.ClientSession, SimpleNamespace()),
+            "effective_total_timeout": 5.0,
+            "effective_connect_timeout": 8.0,
+            "effective_idle_timeout": 45.0,
+            "max_event_bytes": 1024,
+            "raise_for_status": True,
+        }
+
+    first = asyncio.create_task(collect(proxy_module._stream_responses_via_websocket(**stream_kwargs())))
+    first_awaited = False
+    events: list[tuple[str, str | None]] | None = None
+    try:
+        parked_waiter = asyncio.create_task(parked.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {first, parked_waiter},
+                timeout=5,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if first in done:
+                first_awaited = True
+                await first
+                raise AssertionError("first stream exited before parking")
+            if parked_waiter not in done:
+                raise TimeoutError("first stream neither parked nor exited within 5s")
+        finally:
+            if not parked_waiter.done():
+                parked_waiter.cancel()
+            with suppress(asyncio.CancelledError):
+                await parked_waiter
+
+        assert budget.in_flight_bytes == exact_bytes
+        with pytest.raises(proxy_module.ProxyResponseError) as excinfo:
+            async for _ in proxy_module._stream_responses_via_websocket(**stream_kwargs()):
+                pass
+        assert excinfo.value.status_code == 429
+        assert excinfo.value.payload["error"]["code"] == "response_create_bytes_budget_exceeded"
+        assert opened == [True]
+        assert budget.in_flight_bytes == exact_bytes
+    finally:
+        released.set()
+        if not first_awaited:
+            events = await asyncio.wait_for(first, timeout=5)
+
+    assert events is not None
+    assert len(events) == 1
+    assert events[0][1] == "response.completed"
+    assert budget.in_flight_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_via_websocket_releases_in_flight_bytes_on_connect_cancel(monkeypatch, caplog):
+    # CodeRabbit on PR #2792: CancelledError is not an Exception, so the
+    # connect-failure handlers skipped the release and the reservation stayed
+    # held until the lease was garbage-collected.
+    budget = proxy_module._ResponseCreateInFlightBudget(10_000)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+    started = asyncio.Event()
+
+    async def slow_open_upstream_websocket(
+        *,
+        session,
+        url: str,
+        headers,
+        connect_timeout_seconds: float,
+        max_msg_size: int,
+        account_id: str | None = None,
+        hold_half_open_probe: bool = False,
+    ):
+        del session, url, headers, connect_timeout_seconds, max_msg_size, account_id, hold_half_open_probe
+        started.set()
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(proxy_module, "_open_upstream_websocket", slow_open_upstream_websocket)
+
+    async def collect(stream):
+        return [event async for event in stream]
+
+    task = asyncio.create_task(
+        collect(
+            proxy_module._stream_responses_via_websocket(
+                payload_dict={"model": "gpt-5.1", "input": [{"role": "user", "content": "hello"}]},
+                url="https://chatgpt.com/backend-api/codex/responses",
+                headers={"originator": "codex_cli_rs"},
+                client_session=cast(proxy_module.aiohttp.ClientSession, SimpleNamespace()),
+                effective_total_timeout=5.0,
+                effective_connect_timeout=8.0,
+                effective_idle_timeout=45.0,
+                max_event_bytes=1024,
+                raise_for_status=True,
+            )
+        )
+    )
+    cancelled_and_joined = False
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert budget.in_flight_bytes > 0
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        cancelled_and_joined = True
+    finally:
+        if not cancelled_and_joined:
+            if not task.done():
+                task.cancel()
+            with suppress(BaseException):
+                await task
+    assert budget.in_flight_bytes == 0
+    assert "garbage-collected without release()" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_via_websocket_releases_in_flight_bytes_when_cleanup_raises(monkeypatch, caplog):
+    # CodeRabbit on PR #2792: the release sat after the awaited cleanup in
+    # the stream finally, so a raise there skipped the explicit release and
+    # the bytes came back only via the lease __del__ safety net.
+    budget = proxy_module._ResponseCreateInFlightBudget(10_000)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+    cleanup_balances: list[int] = []
+    probe_balances: list[int] = []
+
+    class _CleanupSpyWsResponse(_WsResponse):
+        async def __aexit__(self, exc_type: object | None, exc: BaseException | None, tb: object | None) -> bool:
+            cleanup_balances.append(budget.in_flight_bytes)
+            return await super().__aexit__(exc_type, exc, tb)
+
+    websocket = _CleanupSpyWsResponse([])
+
+    async def fake_open_upstream_websocket(
+        *,
+        session,
+        url: str,
+        headers,
+        connect_timeout_seconds: float,
+        max_msg_size: int,
+        account_id: str | None = None,
+        hold_half_open_probe: bool = False,
+    ):
+        del session, url, headers, connect_timeout_seconds, max_msg_size, account_id, hold_half_open_probe
+        return websocket, websocket
+
+    async def fake_stream_websocket_events(
+        websocket_obj,
+        *,
+        idle_timeout_seconds: float,
+        total_timeout_seconds: float | None,
+        max_event_bytes: int,
+        enforce_openai_sdk_contract: bool = True,
+    ):
+        del websocket_obj, idle_timeout_seconds, total_timeout_seconds, max_event_bytes, enforce_openai_sdk_contract
+        yield ('data: {"type": "response.completed", "response": {"id": "resp_1"}}\n\n', "response.completed")
+
+    async def failing_release_probe(ws):
+        del ws
+        probe_balances.append(budget.in_flight_bytes)
+        raise RuntimeError("probe release boom")
+
+    monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
+    monkeypatch.setattr(proxy_module, "_stream_websocket_events", fake_stream_websocket_events)
+    monkeypatch.setattr(proxy_module, "_release_bound_half_open_probe", failing_release_probe)
+
+    with pytest.raises(RuntimeError, match="probe release boom"):
+        async for _ in proxy_module._stream_responses_via_websocket(
+            payload_dict={"model": "gpt-5.1", "input": [{"role": "user", "content": "hello"}]},
+            url="https://chatgpt.com/backend-api/codex/responses",
+            headers={"originator": "codex_cli_rs"},
+            client_session=cast(proxy_module.aiohttp.ClientSession, SimpleNamespace()),
+            effective_total_timeout=5.0,
+            effective_connect_timeout=8.0,
+            effective_idle_timeout=45.0,
+            max_event_bytes=1024,
+            raise_for_status=True,
+        ):
+            pass
+
+    assert cleanup_balances == [0]
+    assert probe_balances == [0]
+    assert budget.in_flight_bytes == 0
+    assert "garbage-collected without release()" not in caplog.text
+
+
+def _patch_websocket_stream_settings(monkeypatch, *, trace_channels: frozenset[str] = frozenset()) -> None:
+    """Patch settings/registry so ``proxy_module.stream_responses`` takes the websocket path."""
+    channels = trace_channels
+
+    class CoreSettings:
+        upstream_base_url = "https://chatgpt.com/backend-api"
+        upstream_stream_transport = "auto"
+        upstream_connect_timeout_seconds = 8.0
+        stream_idle_timeout_seconds = 45.0
+        trace_channels = channels
+        proxy_request_budget_seconds = 75.0
+        log_upstream_request_summary = False
+
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: CoreSettings())
+    monkeypatch.setattr(
+        proxy_module,
+        "get_model_registry",
+        lambda: SimpleNamespace(
+            get_snapshot=lambda: SimpleNamespace(models={"gpt-5.4": SimpleNamespace(prefer_websockets=True)})
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_refuses_over_budget_request_without_serializing_trace_payload(monkeypatch, caplog):
+    # CodeRabbit on PR #2792 (round 2): with upstream_payload tracing on,
+    # _stream_responses_with_session serialized the whole payload before
+    # the budget check ran, so a refused request still paid for the full
+    # copy. The trace serialization now happens inside the websocket
+    # generator after admission, so a refused request must log no payload.
+    caplog.set_level(logging.INFO)
+    budget = proxy_module._ResponseCreateInFlightBudget(100)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+    _patch_websocket_stream_settings(monkeypatch, trace_channels=frozenset({"upstream_payload"}))
+    opened: list[bool] = []
+
+    async def fake_open_upstream_websocket(
+        *,
+        session,
+        url: str,
+        headers,
+        connect_timeout_seconds: float,
+        max_msg_size: int,
+        account_id: str | None = None,
+        hold_half_open_probe: bool = False,
+    ):
+        del session, url, headers, connect_timeout_seconds, max_msg_size, account_id, hold_half_open_probe
+        opened.append(True)
+        websocket = _WsResponse([])
+        return websocket, websocket
+
+    monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
+    payload = _make_transport_policy_payload(
+        input=[
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hello world, this is a large-ish request " * 20}],
+            }
+        ],
+    )
+    assert proxy_module._estimate_response_create_bytes(payload.to_payload()) > 100
+    dumps_spy = MagicMock(wraps=json.dumps)
+    monkeypatch.setattr(proxy_module.json, "dumps", dumps_spy)
+
+    with pytest.raises(proxy_module.ProxyResponseError) as excinfo:
+        async for _ in proxy_module.stream_responses(
+            payload,
+            {"user-agent": "codex_exec/0.150.1 (Ubuntu; x86_64)", "originator": "codex_exec"},
+            access_token="test-token",
+            account_id="acc_trace_refusal",
+            session=cast(proxy_module.aiohttp.ClientSession, _SseSession(_SsePostResponse([]))),
+        ):
+            pass
+
+    assert excinfo.value.status_code == 429
+    assert excinfo.value.payload["error"]["code"] == "response_create_bytes_budget_exceeded"
+    assert opened == []
+    assert dumps_spy.call_count == 0
+    assert budget.in_flight_bytes == 0
+    assert "upstream_request_payload" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_keeps_unslimmed_reservation_while_stream_retains_payload(monkeypatch):
+    # CodeRabbit on PR #2792 (round 4): with forced websocket transport, a
+    # request carrying a large historical image slims down to a small wire
+    # payload, while payload_dict / http_payload_dict / websocket_payload_dict
+    # retain the original image until stream exit. The reservation must keep at
+    # least the unslimmed bytes so overlapping large requests cannot bypass the
+    # budget.
+    monkeypatch.setattr(proxy_module, "_UPSTREAM_RESPONSE_CREATE_WARN_BYTES", 64, raising=False)
+    monkeypatch.setattr(proxy_module, "_UPSTREAM_RESPONSE_CREATE_MAX_BYTES", 640, raising=False)
+    _patch_websocket_stream_settings(monkeypatch)
+
+    large_image = "data:image/png;base64," + ("A" * 2000)
+    large_payload = _make_transport_policy_payload(
+        input=[
+            {"role": "user", "content": [{"type": "input_text", "text": "old turn"}]},
+            {"role": "assistant", "content": [{"type": "input_image", "image_url": large_image}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "latest turn"}]},
+        ],
+    )
+    unslimmed_bytes = proxy_module._estimate_response_create_bytes(large_payload.to_payload())
+    assert unslimmed_bytes > 2000
+
+    small_payload = _make_transport_policy_payload(
+        input=[{"role": "user", "content": [{"type": "input_text", "text": "second request " * 20}]}],
+    )
+    small_bytes = proxy_module._estimate_response_create_bytes(small_payload.to_payload())
+    assert 200 < small_bytes < 640
+
+    # Budget fits the unslimmed first request plus a small margin that cannot
+    # fit the second request unless the first stream wrongly shrinks down to its
+    # slimmed wire size (~350 bytes).
+    budget = proxy_module._ResponseCreateInFlightBudget(unslimmed_bytes + 100)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+
+    websocket = _WsResponse([])
+    parked = asyncio.Event()
+    released = asyncio.Event()
+    opened: list[bool] = []
+
+    async def fake_open_upstream_websocket(
+        *,
+        session,
+        url: str,
+        headers,
+        connect_timeout_seconds: float,
+        max_msg_size: int,
+        account_id: str | None = None,
+        hold_half_open_probe: bool = False,
+    ):
+        del session, url, headers, connect_timeout_seconds, max_msg_size, account_id, hold_half_open_probe
+        opened.append(True)
+        return websocket, websocket
+
+    async def fake_stream_websocket_events(
+        websocket_obj,
+        *,
+        idle_timeout_seconds: float,
+        total_timeout_seconds: float | None,
+        max_event_bytes: int,
+        enforce_openai_sdk_contract: bool = True,
+    ):
+        del websocket_obj, idle_timeout_seconds, total_timeout_seconds, max_event_bytes, enforce_openai_sdk_contract
+        parked.set()
+        await released.wait()
+        yield ('data: {"type": "response.completed", "response": {"id": "resp_1"}}\n\n', "response.completed")
+
+    monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
+    monkeypatch.setattr(proxy_module, "_stream_websocket_events", fake_stream_websocket_events)
+
+    async def collect(stream):
+        return [event async for event in stream]
+
+    first = asyncio.create_task(
+        collect(
+            proxy_module.stream_responses(
+                large_payload,
+                {"user-agent": "codex_exec/0.150.1 (Ubuntu; x86_64)", "originator": "codex_exec"},
+                access_token="test-token",
+                account_id="acc_unslimmed_1",
+                session=cast(proxy_module.aiohttp.ClientSession, _SseSession(_SsePostResponse([]))),
+                upstream_stream_transport_override="websocket",
+            )
+        )
+    )
+    first_awaited = False
+    events: list[str] | None = None
+    try:
+        parked_waiter = asyncio.create_task(parked.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {first, parked_waiter},
+                timeout=5,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if first in done:
+                first_awaited = True
+                await first
+                raise AssertionError("first stream exited before parking")
+            if parked_waiter not in done:
+                raise TimeoutError("first stream neither parked nor exited within 5s")
+        finally:
+            if not parked_waiter.done():
+                parked_waiter.cancel()
+            with suppress(asyncio.CancelledError):
+                await parked_waiter
+
+        assert len(websocket.sent_json) == 1
+        assert large_image not in json.dumps(websocket.sent_json[0])
+        assert budget.in_flight_bytes >= unslimmed_bytes
+
+        with pytest.raises(proxy_module.ProxyResponseError) as excinfo:
+            async for _ in proxy_module.stream_responses(
+                small_payload,
+                {"user-agent": "codex_exec/0.150.1 (Ubuntu; x86_64)", "originator": "codex_exec"},
+                access_token="test-token",
+                account_id="acc_unslimmed_2",
+                session=cast(proxy_module.aiohttp.ClientSession, _SseSession(_SsePostResponse([]))),
+                upstream_stream_transport_override="websocket",
+            ):
+                pass
+
+        assert excinfo.value.status_code == 429
+        assert excinfo.value.payload["error"]["code"] == "response_create_bytes_budget_exceeded"
+        assert opened == [True]
+        assert budget.in_flight_bytes >= unslimmed_bytes
+    finally:
+        released.set()
+        if not first_awaited:
+            events = await asyncio.wait_for(first, timeout=5)
+
+    assert events is not None
+    assert len(events) == 1
+    assert budget.in_flight_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_logs_trace_payload_for_admitted_websocket_request(monkeypatch, caplog):
+    # The round-2 trace fix must not drop tracing for admitted requests:
+    # the payload is still logged, just after admission instead of before it.
+    caplog.set_level(logging.INFO)
+    budget = proxy_module._ResponseCreateInFlightBudget(10_000)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+    _patch_websocket_stream_settings(monkeypatch, trace_channels=frozenset({"upstream_payload"}))
+    websocket = _WsResponse([])
+
+    async def fake_open_upstream_websocket(
+        *,
+        session,
+        url: str,
+        headers,
+        connect_timeout_seconds: float,
+        max_msg_size: int,
+        account_id: str | None = None,
+        hold_half_open_probe: bool = False,
+    ):
+        del session, url, headers, connect_timeout_seconds, max_msg_size, account_id, hold_half_open_probe
+        return websocket, websocket
+
+    async def fake_stream_websocket_events(
+        websocket_obj,
+        *,
+        idle_timeout_seconds: float,
+        total_timeout_seconds: float | None,
+        max_event_bytes: int,
+        enforce_openai_sdk_contract: bool = True,
+    ):
+        del websocket_obj, idle_timeout_seconds, total_timeout_seconds, max_event_bytes, enforce_openai_sdk_contract
+        yield ('data: {"type": "response.completed", "response": {"id": "resp_1"}}\n\n', "response.completed")
+
+    monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
+    monkeypatch.setattr(proxy_module, "_stream_websocket_events", fake_stream_websocket_events)
+    payload = _make_transport_policy_payload()
+
+    events = [
+        event
+        async for event in proxy_module.stream_responses(
+            payload,
+            {"user-agent": "codex_exec/0.150.1 (Ubuntu; x86_64)", "originator": "codex_exec"},
+            access_token="test-token",
+            account_id="acc_trace_admitted",
+            session=cast(proxy_module.aiohttp.ClientSession, _SseSession(_SsePostResponse([]))),
+        )
+    ]
+
+    assert len(events) == 1
+    assert budget.in_flight_bytes == 0
+    assert "upstream_request_payload" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_close_releases_in_flight_bytes_synchronously(monkeypatch, caplog):
+    # CodeRabbit on PR #2792 (round 2): the websocket loop iterated
+    # _stream_responses_via_websocket with a bare async for, so closing
+    # the outer stream left the inner generator — and its byte
+    # reservation — to the event loop's async-generator finalizer. The
+    # inner iterator is now wrapped in contextlib.aclosing, so aclose()
+    # on the outer stream must free the bytes before it returns.
+    budget = proxy_module._ResponseCreateInFlightBudget(10_000)
+    monkeypatch.setattr(proxy_module, "_RESPONSE_CREATE_IN_FLIGHT_BUDGET", budget)
+    _patch_websocket_stream_settings(monkeypatch)
+    websocket = _WsResponse([])
+    parked = asyncio.Event()
+
+    async def fake_open_upstream_websocket(
+        *,
+        session,
+        url: str,
+        headers,
+        connect_timeout_seconds: float,
+        max_msg_size: int,
+        account_id: str | None = None,
+        hold_half_open_probe: bool = False,
+    ):
+        del session, url, headers, connect_timeout_seconds, max_msg_size, account_id, hold_half_open_probe
+        return websocket, websocket
+
+    async def fake_stream_websocket_events(
+        websocket_obj,
+        *,
+        idle_timeout_seconds: float,
+        total_timeout_seconds: float | None,
+        max_event_bytes: int,
+        enforce_openai_sdk_contract: bool = True,
+    ):
+        del websocket_obj, idle_timeout_seconds, total_timeout_seconds, max_event_bytes, enforce_openai_sdk_contract
+        yield ('data: {"type": "response.completed", "response": {"id": "resp_1"}}\n\n', "response.completed")
+        # Park: the stream stays open until the consumer closes it.
+        await parked.wait()
+
+    monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
+    monkeypatch.setattr(proxy_module, "_stream_websocket_events", fake_stream_websocket_events)
+    payload = _make_transport_policy_payload()
+
+    stream = proxy_module.stream_responses(
+        payload,
+        {"user-agent": "codex_exec/0.150.1 (Ubuntu; x86_64)", "originator": "codex_exec"},
+        access_token="test-token",
+        account_id="acc_close_release",
+        session=cast(proxy_module.aiohttp.ClientSession, _SseSession(_SsePostResponse([]))),
+    )
+    try:
+        first = await stream.__anext__()
+        assert "response.completed" in first
+        assert budget.in_flight_bytes > 0
+        await stream.aclose()
+        # Synchronous: no gc, no sleep, no finalizer run before this assert.
+        assert budget.in_flight_bytes == 0
+        assert "garbage-collected without release()" not in caplog.text
+    finally:
+        parked.set()
+        gc.collect()
+        await asyncio.sleep(0)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enforce_sdk", [False, True])
 async def test_stream_codex_websocket_events_preserves_error_origin_when_normalizing(enforce_sdk: bool):
@@ -11094,7 +12113,8 @@ async def test_stream_responses_websocket_broken_pipe_is_not_replayable_upstream
     logged_completions: list[dict[str, object]] = []
 
     class _BrokenPipeWsResponse(_WsResponse):
-        async def send_json(self, payload: dict[str, object]) -> None:
+        async def send_json(self, payload: dict[str, object], dumps: Callable[[object], str] | None = None) -> None:
+            del dumps
             self.sent_json.append(payload)
             raise BrokenPipeError(32, "Broken pipe")
 
@@ -12188,6 +13208,8 @@ async def test_stream_responses_auto_transport_falls_back_to_http_when_websocket
     monkeypatch.setattr(proxy_module, "_open_upstream_websocket", fake_open_upstream_websocket)
     log_request_start = MagicMock()
     monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_start", log_request_start)
+    log_request_payload = MagicMock()
+    monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_payload", log_request_payload)
     monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_complete", lambda **kwargs: None)
 
     session = _SseSession(_SsePostResponse([b'data: {"type":"response.completed","response":{"id":"resp_http"}}\n\n']))
@@ -12229,10 +13251,22 @@ async def test_stream_responses_auto_transport_falls_back_to_http_when_websocket
     assert proxy_module.CODEX_RESPONSES_LITE_WEBSOCKET_METADATA_KEY not in cast(
         Mapping[str, JsonValue], upstream_payload.get("client_metadata", {})
     )
-    traced_payloads = [json.loads(call.kwargs["payload_json"]) for call in log_request_start.call_args_list]
-    assert len(traced_payloads) == 2
-    assert traced_payloads[0]["client_metadata"][proxy_module.CODEX_RESPONSES_LITE_WEBSOCKET_METADATA_KEY] == "true"
-    assert traced_payloads[1] == upstream_payload
+    traced_payloads = [
+        json.loads(call.kwargs["payload_json"])
+        for call in log_request_start.call_args_list
+        if call.kwargs["payload_json"] is not None
+    ]
+    assert len(traced_payloads) == 1
+    assert traced_payloads[0] == upstream_payload
+    # The websocket attempt's start log carries no payload: its payload
+    # trace is logged by the websocket generator after the in-flight byte
+    # budget admits the request (round-2 CodeRabbit fix: a refused request
+    # must not pay for the serialization), so the trace still exists for
+    # admitted requests, with the websocket client metadata.
+    assert log_request_start.call_args_list[0].kwargs["payload_json"] is None
+    assert len(log_request_payload.call_args_list) == 1
+    websocket_traced = json.loads(log_request_payload.call_args_list[0].kwargs["payload_json"])
+    assert websocket_traced["client_metadata"][proxy_module.CODEX_RESPONSES_LITE_WEBSOCKET_METADATA_KEY] == "true"
     assert events == ['data: {"type":"response.completed","response":{"id":"resp_http"}}\n\n']
 
 
@@ -12801,11 +13835,12 @@ async def test_compact_responses_starts_upstream_timer_after_image_inlining(monk
     class Settings:
         upstream_base_url = "https://chatgpt.com/backend-api"
         upstream_connect_timeout_seconds = 1.0
+        compact_request_budget_seconds = 7200.0
         stream_idle_timeout_seconds = 45.0
         trace_channels = frozenset()
 
     # Override-only compact cap (the compact service pushes the remaining budget).
-    monkeypatch.setattr(proxy_module, "_effective_compact_total_timeout", lambda: 12.0)
+    monkeypatch.setattr(proxy_module, "_effective_compact_total_timeout", lambda configured_timeout_seconds=None: 12.0)
 
     inline_ran = False
     recorded: dict[str, float | None] = {}
@@ -12858,6 +13893,7 @@ async def test_compact_responses_derives_lite_http_header_from_additional_tools(
     class Settings:
         upstream_base_url = "https://chatgpt.com/backend-api"
         upstream_connect_timeout_seconds = 1.0
+        compact_request_budget_seconds = 7200.0
         stream_idle_timeout_seconds = 45.0
         trace_channels = frozenset()
 
@@ -12922,6 +13958,7 @@ async def test_compact_responses_normalizes_preexisting_terminal_trigger_without
     class Settings:
         upstream_base_url = "https://chatgpt.com/backend-api"
         upstream_connect_timeout_seconds = 1.0
+        compact_request_budget_seconds = 7200.0
         stream_idle_timeout_seconds = 45.0
         trace_channels = frozenset()
 
@@ -13074,9 +14111,15 @@ async def test_compact_responses_without_trigger_canonicalization_hits_upstream_
     class Settings:
         upstream_base_url = "https://chatgpt.com/backend-api"
         upstream_connect_timeout_seconds = 1.0
+        compact_request_budget_seconds = 7200.0
+        stream_idle_timeout_seconds = 7200.0
         trace_channels = frozenset()
 
-    monkeypatch.setattr(proxy_module, "_effective_compact_total_timeout", lambda: 12.0)
+    monkeypatch.setattr(
+        proxy_module,
+        "_effective_compact_total_timeout",
+        lambda configured_timeout_seconds=None: 12.0,
+    )
 
     class _DuplicateTriggerResponse:
         status = 400
@@ -13194,6 +14237,8 @@ async def test_compact_responses_rejects_image_inlining_that_exceeds_wire_budget
     class Settings:
         upstream_base_url = "https://chatgpt.com/backend-api"
         upstream_connect_timeout_seconds = 1.0
+        compact_request_budget_seconds = 7200.0
+        stream_idle_timeout_seconds = 7200.0
         trace_channels = frozenset()
 
     async def fake_inline(payload_dict, session, connect_timeout):
@@ -13255,11 +14300,16 @@ async def test_compact_responses_uses_configured_timeout_and_maps_read_timeout(m
     class Settings:
         upstream_base_url = "https://chatgpt.com/backend-api"
         upstream_connect_timeout_seconds = 2.0
+        compact_request_budget_seconds = 7200.0
         stream_idle_timeout_seconds = 45.0
         trace_channels = frozenset()
 
     # Override-only compact cap (the compact service pushes the remaining budget).
-    monkeypatch.setattr(proxy_module, "_effective_compact_total_timeout", lambda: 123.0)
+    monkeypatch.setattr(
+        proxy_module,
+        "_effective_compact_total_timeout",
+        lambda configured_timeout_seconds=None: 123.0,
+    )
 
     class _TimeoutCompactResponse:
         status = 200
@@ -13309,14 +14359,12 @@ async def test_compact_responses_uses_configured_timeout_and_maps_read_timeout(m
 
 
 @pytest.mark.asyncio
-async def test_compact_responses_defaults_to_no_configured_request_timeout(monkeypatch):
-    class Settings:
-        upstream_base_url = "https://chatgpt.com/backend-api"
-        upstream_connect_timeout_seconds = 2.0
-        stream_idle_timeout_seconds = 45.0
-        trace_channels = frozenset()
-
-    monkeypatch.setattr(proxy_module, "get_settings", lambda: Settings())
+async def test_compact_responses_uses_real_settings_default_budget(monkeypatch):
+    settings = Settings(
+        upstream_connect_timeout_seconds=2.0,
+        stream_idle_timeout_seconds=45.0,
+    )
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: settings)
     monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_start", lambda **kwargs: None)
     monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_complete", lambda **kwargs: None)
 
@@ -13335,9 +14383,9 @@ async def test_compact_responses_defaults_to_no_configured_request_timeout(monke
 
     timeout = session.calls[0]["timeout"]
     assert isinstance(timeout, proxy_module.aiohttp.ClientTimeout)
-    assert timeout.total is None
+    assert timeout.total == pytest.approx(settings.compact_request_budget_seconds, abs=0.05)
     assert timeout.sock_connect == pytest.approx(2.0, abs=0.05)
-    assert timeout.sock_read is None
+    assert timeout.sock_read == pytest.approx(settings.compact_request_budget_seconds, abs=0.05)
     dumped = result.model_dump(mode="json", exclude_none=True)
     assert dumped["object"] == "response.compaction"
     assert dumped["output"][0]["encrypted_content"] == "enc_summary_2"
@@ -13348,6 +14396,7 @@ async def test_compact_responses_preserves_stream_idle_timeout_from_direct_sse(m
     class Settings:
         upstream_base_url = "https://chatgpt.com/backend-api"
         upstream_connect_timeout_seconds = 2.0
+        compact_request_budget_seconds = 7200.0
         stream_idle_timeout_seconds = 45.0
         trace_channels = frozenset()
 
@@ -13384,11 +14433,230 @@ async def test_compact_responses_preserves_stream_idle_timeout_from_direct_sse(m
     assert _proxy_error_message(exc) == "Upstream stream idle timeout"
 
 
+@pytest.fixture
+async def compact_transport_clock(monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+
+    async def advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+        # Let due timers run and deliver cancellation before the stub returns.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    return advance
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_phase", ["request", "body_read"])
+async def test_compact_direct_native_fallback_shares_deadline(monkeypatch, compact_transport_clock, timeout_phase):
+    budget = 0.02 if timeout_phase == "request" else 6.2
+    settings = proxy_module.get_settings().model_copy(update={"compact_request_budget_seconds": budget})
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: settings)
+    response = _JsonCompactResponse({"object": "response.compaction", "output": []})
+    session = _CompactSession(response)
+
+    async def native_request(_request):
+        await compact_transport_clock(0.1 if timeout_phase == "request" else 0.4)
+        raise proxy_module.NativeEgressUnavailable("helper did not start")
+
+    async def read_body(*, content_type=None):
+        if timeout_phase == "body_read":
+            await compact_transport_clock(budget - 0.4)
+        return {"object": "response.compaction", "output": []}
+
+    monkeypatch.setattr(proxy_module, "discover_native_egress_client", lambda: SimpleNamespace(request=native_request))
+    monkeypatch.setattr(response, "json", read_body)
+    payload = proxy_module.ResponsesCompactRequest.model_validate(
+        {"model": "gpt-5.1", "instructions": "hi", "input": []}
+    )
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await proxy_module.compact_responses(
+            payload,
+            headers={},
+            access_token="token",
+            account_id=None,
+            session=cast(proxy_module.aiohttp.ClientSession, session),
+        )
+
+    assert len(session.calls) == (0 if timeout_phase == "request" else 1)
+    assert exc_info.value.failure_phase == timeout_phase
+    assert _proxy_error_message(exc_info.value) == "Request to upstream timed out"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["deadline", "external_cancel"])
+async def test_compact_direct_breaker_records_shared_deadline_not_external_cancel(
+    monkeypatch, compact_transport_clock, trigger
+):
+    budget = 0.5
+    settings = proxy_module.get_settings().model_copy(update={"compact_request_budget_seconds": budget})
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        proxy_module,
+        "current_resilience_toggles",
+        lambda **_kwargs: SimpleNamespace(circuit_breaker_enabled=True),
+    )
+    cb = _CBStub()
+    monkeypatch.setattr(proxy_module, "get_circuit_breaker_for_account", lambda _aid: cb)
+    response = _JsonCompactResponse({"object": "response.compaction", "output": []})
+    session = _CompactSession(response)
+    owner = asyncio.current_task()
+    assert owner is not None
+
+    async def native_request(_request):
+        if trigger == "deadline":
+            await compact_transport_clock(budget + 0.1)
+        else:
+            owner.cancel()
+            await asyncio.sleep(0)
+        raise proxy_module.NativeEgressUnavailable("helper did not start")
+
+    monkeypatch.setattr(proxy_module, "discover_native_egress_client", lambda: SimpleNamespace(request=native_request))
+    payload = proxy_module.ResponsesCompactRequest.model_validate(
+        {"model": "gpt-5.1", "instructions": "hi", "input": []}
+    )
+
+    async def compact():
+        await proxy_module.compact_responses(
+            payload,
+            headers={},
+            access_token="token",
+            account_id="acc_direct",
+            session=cast(proxy_module.aiohttp.ClientSession, session),
+        )
+
+    if trigger == "deadline":
+        with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+            await compact()
+        assert _proxy_error_message(exc_info.value) == "Request to upstream timed out"
+        assert len(cb.failures) == 1
+        assert isinstance(cb.failures[0], asyncio.TimeoutError)
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await compact()
+        assert cb.failures == []
+    assert cb.successes == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_during_close", [False, True])
+async def test_compact_socks_closes_once_before_response_transfer(
+    monkeypatch, compact_transport_clock, cancel_during_close
+):
+    budget = 0.6
+    settings = proxy_module.get_settings().model_copy(update={"compact_request_budget_seconds": budget})
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: settings)
+    monkeypatch.setattr("app.core.clients.codex.discover_native_egress_client", lambda: None)
+    monkeypatch.setattr("app.core.clients.codex._socks_proxy_connector", lambda endpoint: object())
+    route = ResolvedUpstreamRoute(
+        mode="account_bound",
+        pool_id="compact",
+        endpoint=ResolvedProxyEndpoint("primary", "http", "primary.test", 8080),
+        fallbacks=(ResolvedProxyEndpoint("fallback", "socks5", "fallback.test", 1080),),
+    )
+    owner = asyncio.current_task()
+    assert owner is not None
+    events: list[str] = []
+
+    async def primary_request(*args, **kwargs):
+        events.append("primary")
+        raise aiohttp.ConnectionTimeoutError("pre-dispatch timeout")
+
+    async def socks_request(*args, **kwargs):
+        events.append("socks")
+        if not cancel_during_close:
+            await compact_transport_clock(budget)
+        raise aiohttp.ConnectionTimeoutError("pre-dispatch timeout")
+
+    async def socks_close():
+        events.append("close started")
+        if cancel_during_close:
+            owner.cancel()
+        await asyncio.sleep(0)
+        events.append("close finished")
+
+    monkeypatch.setattr(
+        "app.core.clients.codex.aiohttp.ClientSession",
+        lambda **kwargs: SimpleNamespace(request=socks_request, close=socks_close),
+    )
+    payload = proxy_module.ResponsesCompactRequest.model_validate(
+        {"model": "gpt-5.1", "instructions": "hi", "input": []}
+    )
+
+    async def compact():
+        await proxy_module.compact_responses(
+            payload,
+            headers={},
+            access_token="token",
+            account_id=None,
+            session=cast(proxy_module.aiohttp.ClientSession, object()),
+            route=route,
+            codex_client=proxy_module.CodexClient(SimpleNamespace(request=primary_request)),
+        )
+
+    if cancel_during_close:
+        with pytest.raises(asyncio.CancelledError):
+            await compact()
+    else:
+        with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+            await compact()
+        assert _proxy_error_message(exc_info.value) == "Request to upstream timed out"
+    assert events == ["primary", "socks", "close started", "close finished"]
+
+
+@pytest.mark.asyncio
+async def test_compact_routed_fallback_shares_the_total_deadline(monkeypatch, compact_transport_clock):
+    budget = 0.6
+    settings = proxy_module.get_settings().model_copy(update={"compact_request_budget_seconds": budget})
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: settings)
+    monkeypatch.setattr("app.core.clients.codex.discover_native_egress_client", lambda: None)
+    route = ResolvedUpstreamRoute(
+        mode="account_bound",
+        pool_id="compact",
+        endpoint=ResolvedProxyEndpoint("primary", "http", "primary.test", 8080),
+        fallbacks=(ResolvedProxyEndpoint("fallback", "http", "fallback.test", 8080),),
+    )
+    attempts = []
+
+    async def request(method, url, *, proxy, **kwargs):
+        attempts.append(proxy)
+        await compact_transport_clock(0.4 if len(attempts) == 1 else budget - 0.4)
+        if len(attempts) == 1:
+            raise proxy_module.aiohttp.ConnectionTimeoutError("pre-dispatch timeout")
+        return _compact_sse_response()
+
+    payload = proxy_module.ResponsesCompactRequest.model_validate(
+        {"model": "gpt-5.1", "instructions": "hi", "input": []}
+    )
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await proxy_module.compact_responses(
+            payload,
+            headers={},
+            access_token="token",
+            account_id="acc_1",
+            session=cast(proxy_module.aiohttp.ClientSession, object()),
+            route=route,
+            codex_client=proxy_module.CodexClient(
+                cast(proxy_module.aiohttp.ClientSession, SimpleNamespace(request=request))
+            ),
+        )
+
+    assert attempts == [route.endpoint.proxy_url, route.fallbacks[0].proxy_url]
+    assert _proxy_error_message(exc_info.value) == "Request to upstream timed out"
+    assert loop.time() - started_at == pytest.approx(budget)
+
+
 @pytest.mark.asyncio
 async def test_compact_responses_preserves_stream_event_too_large_from_routed_sse(monkeypatch):
     class Settings:
         upstream_base_url = "https://chatgpt.com/backend-api"
         upstream_connect_timeout_seconds = 2.0
+        compact_request_budget_seconds = 7200.0
         stream_idle_timeout_seconds = 45.0
         trace_channels = frozenset()
 
@@ -14296,6 +15564,67 @@ async def test_service_compact_budget_bounds_unconfigured_upstream_read_timeout(
     assert result.model_extra == {"output": []}
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert request_logs.calls[-1]["request_kind"] == "normal"
+
+
+@pytest.mark.asyncio
+async def test_service_compact_default_budget_keeps_long_response_window(monkeypatch):
+    """The compact product path must not cut off a valid long Codex turn at 150s."""
+    settings = _make_proxy_settings()
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account("acc_compact_long_window")
+    runtime_values = dict(settings.__dict__)
+    runtime_values["compact_request_budget_seconds"] = Settings().compact_request_budget_seconds
+    runtime_settings = SimpleNamespace(**runtime_values)
+    captured: dict[str, float | None] = {}
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(runtime_settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: runtime_settings)
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(
+        service._load_balancer,
+        "select_account",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(return_value=account))
+    monkeypatch.setattr(service, "_settle_compact_api_key_usage", AsyncMock())
+
+    async def fake_compact(payload, headers, access_token, account_id):
+        del payload, headers, access_token, account_id
+        captured["total_timeout"] = proxy_module._COMPACT_TOTAL_TIMEOUT_OVERRIDE.get()
+        return CompactResponsePayload.model_validate({"object": "response.compaction", "output": []})
+
+    monkeypatch.setattr(proxy_service, "core_compact_responses", fake_compact)
+
+    payload = ResponsesCompactRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": []})
+    result = await service.compact_responses(payload, {"session_id": "sid-compact-long-window"})
+
+    # The 900 s default budget minus the 30 s settlement reserve, not the former 150 s.
+    assert captured["total_timeout"] == pytest.approx(870.0)
+    assert result.object == "response.compaction"
+
+
+@pytest.mark.asyncio
+async def test_compact_product_path_uses_real_settings_budget(monkeypatch):
+    settings = Settings(compact_request_budget_seconds=60.0)
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_start", lambda **kwargs: None)
+    monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_complete", lambda **kwargs: None)
+    session = _CompactSession(_compact_sse_response(encrypted_content="enc_summary_1"))
+    payload = ResponsesCompactRequest.model_validate(
+        {"model": "gpt-5.1", "instructions": "hi", "input": [{"role": "user", "content": "hi"}]}
+    )
+    await proxy_module.compact_responses(
+        payload,
+        headers={},
+        access_token="token",
+        account_id="acc_compact_short_cap",
+        session=cast(proxy_module.aiohttp.ClientSession, session),
+    )
+    timeout = session.calls[0]["timeout"]
+    assert isinstance(timeout, proxy_module.aiohttp.ClientTimeout)
+    assert timeout.total is not None
+    assert 59.0 < timeout.total <= 60.0
 
 
 @pytest.mark.asyncio

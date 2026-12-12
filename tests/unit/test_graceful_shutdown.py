@@ -1410,3 +1410,85 @@ async def test_independent_snapshot_stop_uses_existing_bounded_release_policy() 
     assert asyncio.get_running_loop().time() - start < 0.5
     gate.set()
     await asyncio.wait_for(finished.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_read_snapshot_scheduler_stop_lets_in_flight_work_finish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Awaitable, Callable
+
+    from app.modules.read_snapshots import scheduler as snapshot_scheduler_module
+
+    scheduler = snapshot_scheduler_module.ReadSnapshotScheduler(tick_seconds=60)
+    in_flight_started = asyncio.Event()
+    allow_finish = asyncio.Event()
+    in_flight_finished = asyncio.Event()
+    cancelled = False
+    released = False
+
+    async def fake_run_if_leader(fn: Callable[[], Awaitable[None]]) -> None:
+        return await fn()
+
+    async def fake_release() -> bool:
+        nonlocal released
+        released = True
+        return True
+
+    async def fake_refresh_due(kinds: tuple[str, ...] = ("dashboard", "report-preset", "report-range")) -> None:
+        nonlocal cancelled
+        if kinds != ("dashboard",):
+            return
+        in_flight_started.set()
+        try:
+            await allow_finish.wait()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        in_flight_finished.set()
+
+    monkeypatch.setattr(scheduler.leader, "run_if_leader", fake_run_if_leader)
+    monkeypatch.setattr(scheduler.leader, "release", fake_release)
+    monkeypatch.setattr(scheduler, "refresh_due", fake_refresh_due)
+
+    await scheduler.start()
+    await asyncio.wait_for(in_flight_started.wait(), timeout=1)
+
+    stop_task = asyncio.create_task(scheduler.stop())
+    await asyncio.sleep(0.05)
+
+    assert not stop_task.done()
+    assert cancelled is False
+    assert released is False
+
+    allow_finish.set()
+    assert await asyncio.wait_for(stop_task, timeout=1) is True
+    assert in_flight_finished.is_set()
+    assert cancelled is False
+    assert released is True
+    assert scheduler._task is None
+
+
+@pytest.mark.asyncio
+async def test_read_snapshot_scheduler_refresh_due_stops_before_due_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.read_snapshots import scheduler as snapshot_scheduler_module
+
+    scheduler = snapshot_scheduler_module.ReadSnapshotScheduler(tick_seconds=60)
+    session_calls = 0
+
+    async def fake_seed() -> list[str]:
+        scheduler._stop.set()
+        return ["UTC"]
+
+    def unexpected_session() -> object:
+        nonlocal session_calls
+        session_calls += 1
+        raise AssertionError("due() session must not be opened after stop is requested")
+
+    monkeypatch.setattr(scheduler, "_seed", fake_seed)
+    monkeypatch.setattr(snapshot_scheduler_module, "get_background_session", unexpected_session)
+
+    await scheduler.refresh_due(("report-preset", "report-range"))
+    assert session_calls == 0

@@ -8,6 +8,7 @@ import logging
 from time import monotonic
 
 from app.core.scheduling.leader_election import LeaderElection
+from app.core.scheduling.task_shutdown import stop_task_after_grace
 from app.core.types import JsonValue
 from app.db.session import get_background_session
 from app.modules.read_snapshots.collectors import dashboard_snapshot, report_snapshot
@@ -43,9 +44,7 @@ class ReadSnapshotScheduler:
     async def stop(self) -> bool:
         self._stop.set()
         if self._task is not None:
-            self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
+            await stop_task_after_grace(self._task)
             self._task = None
         return await self.leader.release()
 
@@ -117,6 +116,8 @@ class ReadSnapshotScheduler:
             zones: list[str] = []
         else:
             zones = await self._seed()
+        if self._stop.is_set():
+            return
         async with get_background_session() as session:
             jobs = await SnapshotRepository(session).due(kinds, limit=64)
         jobs = [job for job in jobs if job[1] != "report-preset" or job[2].get("timezone") in zones]

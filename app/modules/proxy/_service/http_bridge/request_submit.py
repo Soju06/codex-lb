@@ -85,6 +85,7 @@ from app.modules.proxy._service.compact import (
     _sticky_key_from_compact_payload as _sticky_key_from_compact_payload,
 )
 from app.modules.proxy._service.http_bridge import helpers as _http_bridge_helpers
+from app.modules.proxy._service.http_bridge import rejected_encrypted_content
 from app.modules.proxy._service.http_bridge.accepted_replay import (
     _claim_websocket_replay_create_gate,
     _http_bridge_accepted_replay_may_exclude_account,
@@ -176,6 +177,7 @@ from app.modules.proxy._service.support import (
     _REQUEST_TRANSPORT_WEBSOCKET,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _api_key_fair_share_threshold_pct_from_settings,
+    _clear_websocket_deferred_reasoning_downstream_texts,
     _clear_websocket_request_error_overrides,
     _copy_websocket_route_metadata_from_session,
     _event_type_from_payload,
@@ -425,6 +427,13 @@ async def _send_http_bridge_request_text_with_archive_id(
     on_send_started: Callable[[], None] | None = None,
     clock: Clock = REAL_CLOCK,
 ) -> None:
+    text_data, dropped_encrypted_items = rejected_encrypted_content.strip_rejected(text_data, clock=clock)
+    if dropped_encrypted_items:
+        logger.info(
+            "http_bridge_rejected_encrypted_content_stripped request_id=%s dropped_items=%s",
+            request_state.request_log_id or request_state.request_id,
+            dropped_encrypted_items,
+        )
     text_data = _text_with_operation_id(text_data, request_state.operation_id)
     text_data = _text_with_thread_cache_identity(text_data, _bridge_thread_cache_identity(session))
     # Operation metadata is added after the initial payload sizing pass. Check
@@ -4269,6 +4278,77 @@ class _HTTPBridgeRequestSubmitMixin:
             else:
                 logger.warning("HTTP bridge pre-created auth retry failed", exc_info=True)
             return "failed"
+
+    async def _retry_http_bridge_invalid_encrypted_content_request(
+        self: Any,
+        session: "_HTTPBridgeSession",
+        request_state: _WebSocketRequestState,
+        *,
+        event_type: str | None,
+        payload: dict[str, JsonValue] | None,
+        has_other_pending_requests: bool,
+    ) -> bool:
+        """Replay once without ciphertext upstream could not decrypt.
+
+        Only a request with no client-visible output, no other pending request
+        and no earlier replay qualifies. The original body carries ciphertext,
+        so the existing account-bound replay rules keep the retry on the
+        session's account.
+        """
+        if not rejected_encrypted_content.is_invalid_encrypted_content_event(event_type, payload):
+            return False
+        recorded = rejected_encrypted_content.record_rejected(
+            request_state.request_text,
+            request_state.fresh_upstream_request_text,
+            clock=clock_for(self),
+        )
+        can_retry = (
+            recorded > 0
+            and not has_other_pending_requests
+            and request_state.replay_count == 0
+            and not request_state.draining_until_terminal
+            and _websocket_request_can_replay_before_visible_output(request_state)
+        )
+        _log_http_bridge_event(
+            "invalid_encrypted_content",
+            session.key,
+            account_id=session.account.id,
+            model=session.request_model,
+            detail=f"recorded={recorded} retry={can_retry}",
+            pending_count=await self._http_bridge_pending_count(session),
+            cache_key_family=session.key.affinity_kind,
+            model_class=_extract_model_class(session.request_model) if session.request_model else None,
+        )
+        if not can_retry:
+            return False
+        previous = (
+            request_state.response_id,
+            request_state.response_event_count,
+            request_state.awaiting_response_created,
+        )
+        _clear_websocket_deferred_reasoning_downstream_texts(request_state)
+        async with session.pending_lock:
+            if request_state not in session.pending_requests:
+                session.pending_requests.appendleft(request_state)
+                session.queued_request_count += 1
+            request_state.awaiting_response_created = True
+            request_state.response_id = None
+            request_state.response_event_count = 0
+        retried = False
+        try:
+            retried = await self._retry_http_bridge_precreated_request(session, request_state=request_state)
+        finally:
+            if not retried:
+                async with session.pending_lock:
+                    if request_state in session.pending_requests:
+                        session.pending_requests.remove(request_state)
+                        session.queued_request_count = max(0, session.queued_request_count - 1)
+                (
+                    request_state.response_id,
+                    request_state.response_event_count,
+                    request_state.awaiting_response_created,
+                ) = previous
+        return retried
 
     async def _retry_http_bridge_security_work_request(
         self: Any,

@@ -132,6 +132,7 @@ class RoutingAvailabilityCache:
         self._scheduler = scheduler or REAL_SCHEDULER
         self._snapshot: dict[str, AccountStatus] | None = None
         self._local_marks: dict[str, object] = {}
+        self._local_clears: dict[str, object] = {}
         self._refresh_lock = anyio.Lock()
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
 
@@ -140,11 +141,13 @@ class RoutingAvailabilityCache:
         return self._snapshot is not None
 
     def mark_unavailable(self, account_id: str) -> None:
+        self._local_clears.pop(account_id, None)
         self._local_marks[account_id] = object()
         _request_account_routing_bump()
 
     def clear_unavailable(self, account_id: str) -> None:
         self._local_marks.pop(account_id, None)
+        self._local_clears[account_id] = object()
         if self._snapshot is not None:
             self._snapshot[account_id] = AccountStatus.ACTIVE
         _request_account_routing_bump()
@@ -228,6 +231,7 @@ class RoutingAvailabilityCache:
                             and account_id not in self._local_marks
                         ):
                             snapshot[account_id] = status
+                            _publish_account_status_counts(snapshot)
                 if sql_error is not None:
                     await wait_on_shared_future(close_task)
                     raise sql_error
@@ -254,6 +258,7 @@ class RoutingAvailabilityCache:
         # A full refresh and a point observation publish in read order.
         async with self._refresh_lock:
             marks_before_refresh = self._local_marks.copy()
+            clears_before_refresh = self._local_clears.copy()
             factory = self._session_factory or SessionLocal
             session = factory()
             try:
@@ -261,6 +266,12 @@ class RoutingAvailabilityCache:
                 snapshot: dict[str, AccountStatus] = {account_id: status for account_id, status in result.all()}
             finally:
                 await close_session(session)
+            # Preserve local reactivations/clears made after this refresh began so an
+            # older PAUSED/DEACTIVATED read cannot overwrite an intervening reactivation.
+            for account_id, clear in self._local_clears.items():
+                if clear is not clears_before_refresh.get(account_id):
+                    snapshot[account_id] = AccountStatus.ACTIVE
+            self._local_clears.clear()
             self._snapshot = snapshot
             self._local_marks = {
                 account_id: mark
@@ -275,6 +286,7 @@ class RoutingAvailabilityCache:
         """Drop all state (snapshot back to unseeded). Test isolation helper."""
         self._snapshot = None
         self._local_marks.clear()
+        self._local_clears.clear()
 
 
 def _publish_account_status_counts(snapshot: Mapping[str, AccountStatus]) -> None:

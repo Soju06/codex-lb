@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import app.modules.proxy.account_cache as account_cache_module
 from app.db.models import AccountStatus
 from app.modules.proxy.account_cache import RoutingAvailabilityCache
 from tests.simulation.virtual_time import VirtualClock, VirtualScheduler
@@ -187,3 +188,184 @@ async def test_observe_missing_status_tracks_cleanup_when_read_and_close_stall(
     assert not cache._cleanup_tasks
     assert not scheduler.owned_tasks
     assert cleanup_task.done() and not cleanup_task.cancelled() and cleanup_task.exception() is None
+
+
+class _FakeStatusGauge:
+    def __init__(self) -> None:
+        self.values: dict[str, float] = {}
+
+    def labels(self, *, status: str) -> "_FakeStatusChild":
+        return _FakeStatusChild(self, status)
+
+
+class _FakeStatusChild:
+    def __init__(self, gauge: _FakeStatusGauge, status: str) -> None:
+        self._gauge = gauge
+        self._status = status
+
+    def set(self, value: float) -> None:
+        self._gauge.values[self._status] = value
+
+
+def _patch_fake_gauge(monkeypatch: pytest.MonkeyPatch) -> _FakeStatusGauge:
+    gauge = _FakeStatusGauge()
+    monkeypatch.setattr(account_cache_module, "PROMETHEUS_AVAILABLE", True)
+    monkeypatch.setattr(account_cache_module, "accounts_total", gauge)
+    return gauge
+
+
+@pytest.mark.asyncio
+async def test_observe_missing_status_publishes_account_status_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    gauge = _patch_fake_gauge(monkeypatch)
+    monkeypatch.setattr("app.modules.proxy.account_cache.get_cache_invalidation_poller", lambda: None)
+
+    scalar_results: dict[str, AccountStatus | None] = {
+        "added-active": AccountStatus.ACTIVE,
+        "added-paused": AccountStatus.PAUSED,
+        "marked-during-read": AccountStatus.ACTIVE,
+    }
+    pending_account_id: str | None = None
+    mark_on_scalar = False
+
+    class _Session:
+        def in_transaction(self) -> bool:
+            return False
+
+        def get_bind(self) -> None:
+            return None
+
+        async def execute(self, _statement: object) -> object:
+            result = Mock()
+            result.all.return_value = [("existing-active", AccountStatus.ACTIVE)]
+            return result
+
+        async def scalar(self, _statement: object) -> AccountStatus | None:
+            assert pending_account_id is not None
+            if mark_on_scalar:
+                cache.mark_unavailable(pending_account_id)
+            return scalar_results[pending_account_id]
+
+        async def close(self) -> None:
+            return None
+
+    cache = RoutingAvailabilityCache(lambda: cast(AsyncSession, _Session()))
+    await cache.refresh_from_db()
+    assert gauge.values["active"] == 1
+    assert gauge.values["paused"] == 0
+
+    pending_account_id = "added-active"
+    await cache.observe_missing_status("added-active")
+    assert not cache.is_unavailable("added-active")
+    assert gauge.values["active"] == 2
+    assert gauge.values["paused"] == 0
+
+    pending_account_id = "added-paused"
+    await cache.observe_missing_status("added-paused")
+    assert cache.is_unavailable("added-paused")
+    assert gauge.values["active"] == 2
+    assert gauge.values["paused"] == 1
+
+    pending_account_id = "marked-during-read"
+    mark_on_scalar = True
+    await cache.observe_missing_status("marked-during-read")
+    assert cache.is_unavailable("marked-during-read")
+    assert gauge.values["active"] == 2
+    assert gauge.values["paused"] == 1
+
+
+@pytest.mark.asyncio
+async def test_refresh_preserves_local_clear_made_after_refresh_started(monkeypatch: pytest.MonkeyPatch) -> None:
+    account_id = "account"
+    gauge = _patch_fake_gauge(monkeypatch)
+    monkeypatch.setattr("app.modules.proxy.account_cache.get_cache_invalidation_poller", lambda: None)
+
+    clear_during_close = False
+
+    class _Session:
+        def in_transaction(self) -> bool:
+            return False
+
+        def get_bind(self) -> None:
+            return None
+
+        async def execute(self, _statement: object) -> object:
+            result = Mock()
+            result.all.return_value = [(account_id, AccountStatus.PAUSED)]
+            return result
+
+        async def close(self) -> None:
+            nonlocal clear_during_close
+            if clear_during_close:
+                clear_during_close = False
+                cache.clear_unavailable(account_id)
+
+    cache = RoutingAvailabilityCache(lambda: cast(AsyncSession, _Session()))
+    await cache.refresh_from_db()
+    assert cache.is_unavailable(account_id)
+    assert gauge.values["paused"] == 1
+    assert gauge.values["active"] == 0
+
+    # In-flight refresh reads PAUSED, then local reactivation runs before close finishes.
+    clear_during_close = True
+    await cache.refresh_from_db()
+    assert not cache.is_unavailable(account_id)
+    assert cache._snapshot == {account_id: AccountStatus.ACTIVE}
+    assert gauge.values["active"] == 1
+    assert gauge.values["paused"] == 0
+
+    # A later refresh must still apply a subsequent pause.
+    await cache.refresh_from_db()
+    assert cache.is_unavailable(account_id)
+    assert gauge.values["paused"] == 1
+    assert gauge.values["active"] == 0
+
+
+@pytest.mark.asyncio
+async def test_refresh_does_not_preserve_clear_made_before_refresh_started(monkeypatch: pytest.MonkeyPatch) -> None:
+    account_id = "account"
+    monkeypatch.setattr("app.modules.proxy.account_cache.get_cache_invalidation_poller", lambda: None)
+    session = Mock(spec=AsyncSession)
+    session.in_transaction.return_value = False
+    result = Mock()
+    result.all.return_value = [(account_id, AccountStatus.PAUSED)]
+    session.execute = AsyncMock(return_value=result)
+
+    cache = RoutingAvailabilityCache(lambda: session)
+    await cache.refresh_from_db()
+    cache.clear_unavailable(account_id)
+    assert not cache.is_unavailable(account_id)
+
+    await cache.refresh_from_db()
+    assert cache.is_unavailable(account_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sequence", "expected_unavailable"),
+    [("clear_then_mark", True), ("mark_then_clear", False)],
+)
+async def test_refresh_orders_interleaving_mark_and_clear_during_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    sequence: str,
+    expected_unavailable: bool,
+) -> None:
+    account_id = "account"
+    monkeypatch.setattr("app.modules.proxy.account_cache.get_cache_invalidation_poller", lambda: None)
+    session = Mock(spec=AsyncSession)
+    session.in_transaction.return_value = False
+    result = Mock()
+    result.all.return_value = [(account_id, AccountStatus.PAUSED)]
+
+    async def finish_read(_statement):
+        if sequence == "clear_then_mark":
+            cache.clear_unavailable(account_id)
+            cache.mark_unavailable(account_id)
+        else:
+            cache.mark_unavailable(account_id)
+            cache.clear_unavailable(account_id)
+        return result
+
+    session.execute = AsyncMock(side_effect=finish_read)
+    cache = RoutingAvailabilityCache(lambda: session)
+    await cache.refresh_from_db()
+    assert cache.is_unavailable(account_id) is expected_unavailable

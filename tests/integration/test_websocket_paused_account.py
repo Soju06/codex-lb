@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections import deque
 from typing import cast
@@ -9,6 +10,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import app.modules.proxy.account_cache as account_cache_module
 import app.modules.proxy.api as proxy_api_module
 import app.modules.proxy.service as proxy_module
 from app.db.models import Account, AccountStatus, ApiKeyUsageReservation
@@ -21,6 +23,7 @@ from app.modules.proxy._load_balancer.types import AccountLease
 from app.modules.proxy.account_cache import (
     RoutingAvailabilityCache,
     clear_account_routing_unavailable,
+    get_routing_availability_cache,
 )
 from tests.integration.test_proxy_websocket_responses import (
     _assert_ws_single_response_lifecycle_completed,
@@ -348,3 +351,49 @@ def test_first_send_reconciles_a_missing_routing_snapshot(app_instance, monkeypa
                 assert replica.is_unavailable(fixture.account.id)
             assert status_reads == 1
             assert len(fixture.connects) == 1
+
+
+def test_inflight_paused_refresh_does_not_block_reactivated_websocket_continuation(app_instance, monkeypatch):
+    upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            _completed_first_turn_upstream_batch(_PARENT),
+            _completed_first_turn_upstream_batch("resp_after_reactivation"),
+        ],
+    )
+    fixture = _OpenSocketFixture(monkeypatch, [upstream])
+
+    async def run_raced_refresh_and_reactivate() -> None:
+        cache = get_routing_availability_cache()
+        original_close_session = account_cache_module.close_session
+        close_entered = asyncio.Event()
+        release_close = asyncio.Event()
+
+        async def gated_close_session(session):
+            close_entered.set()
+            await release_close.wait()
+            await original_close_session(session)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(account_cache_module, "close_session", gated_close_session)
+            refresh_task = asyncio.create_task(cache.refresh_from_db())
+            await asyncio.wait_for(close_entered.wait(), timeout=2.0)
+            await _set_paused(fixture, False)
+            release_close.set()
+            await asyncio.wait_for(refresh_task, timeout=2.0)
+
+    with TestClient(app_instance) as client:
+        assert client.portal is not None
+        client.portal.call(fixture.prepare)
+        assert fixture.account is not None
+        try:
+            with client.websocket_connect(_PATH, headers=fixture.headers()) as websocket:
+                _complete(websocket, _create([_FIRST]), _PARENT)
+                client.portal.call(_set_paused, fixture, True)
+                client.portal.call(run_raced_refresh_and_reactivate)
+                _complete(websocket, _create([_DELTA], parent=_PARENT), "resp_after_reactivation")
+                assert len(fixture.connects) == 1
+                assert json.loads(upstream.sent_text[-1])["previous_response_id"] == _PARENT
+                assert json.loads(upstream.sent_text[-1])["input"] == [_DELTA]
+        finally:
+            client.portal.call(_set_paused, fixture, False)

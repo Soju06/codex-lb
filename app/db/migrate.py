@@ -64,16 +64,30 @@ LEGACY_TO_REVISION: dict[str, str] = {
     migration_name: LEGACY_MIGRATION_TO_NEW_REVISION[migration_name] for migration_name in LEGACY_MIGRATION_ORDER
 }
 
-_BRANCHED_ENFORCEMENT_LEGACY_REVISION = "013_add_api_key_enforcement_fields"
-_BRANCHED_ENFORCEMENT_REPAIR_ANCESTOR = OLD_TO_NEW_REVISION_MAP[_BRANCHED_ENFORCEMENT_LEGACY_REVISION]
-_BRANCHED_ENFORCEMENT_DESCENDANT_REVISIONS = frozenset(
-    {
-        "20260225_000000_add_dashboard_settings_routing_strategy",
-        "20260228_020000_align_api_key_limit_enum_types",
-        "20260228_030000_add_api_firewall_allowlist",
-        "20260307_000000_add_api_key_enforcement_fields",
-    }
-)
+
+def _resolve_remapped_revisions(
+    script_directory: ScriptDirectory,
+    current_revisions: Sequence[str],
+) -> tuple[str, ...]:
+    remapped_set = {OLD_TO_NEW_REVISION_MAP.get(revision, revision) for revision in current_revisions}
+    if len(remapped_set) <= 1:
+        return tuple(sorted(remapped_set))
+
+    if not any(revision in OLD_TO_NEW_REVISION_MAP for revision in current_revisions):
+        return tuple(sorted(remapped_set))
+
+    # A legacy branch stamp that remaps to an ancestor of another active stamp
+    # overlaps in Alembic's upgrade planner unless collapsed to the surviving
+    # descendant.
+    strict_ancestors: set[str] = set()
+    for revision in remapped_set:
+        for ancestor in script_directory.iterate_revisions(revision, "base"):
+            if ancestor.revision and ancestor.revision != revision:
+                strict_ancestors.add(ancestor.revision)
+
+    return tuple(sorted(revision for revision in remapped_set if revision not in strict_ancestors))
+
+
 _MANUAL_DRIFT_INDEX_REQUIREMENTS: dict[str, frozenset[str]] = {
     "usage_history": frozenset(
         {
@@ -484,16 +498,8 @@ def _remap_legacy_alembic_revisions(config: Config) -> tuple[str, ...]:
                 f"unsupported={','.join(unsupported)}"
             )
 
-        remapped_set = {OLD_TO_NEW_REVISION_MAP.get(revision, revision) for revision in current_revisions}
-
-        if (
-            _BRANCHED_ENFORCEMENT_LEGACY_REVISION in current_revisions
-            and _BRANCHED_ENFORCEMENT_REPAIR_ANCESTOR in remapped_set
-            and remapped_set & _BRANCHED_ENFORCEMENT_DESCENDANT_REVISIONS
-        ):
-            remapped_set.discard(_BRANCHED_ENFORCEMENT_REPAIR_ANCESTOR)
-
-        remapped = tuple(sorted(remapped_set))
+        script_directory = ScriptDirectory.from_config(config)
+        remapped = _resolve_remapped_revisions(script_directory, current_revisions)
         if remapped == current_revisions:
             return ()
 
@@ -757,9 +763,10 @@ def _pending_revisions(config: Config, current_revisions: Sequence[str], revisio
 
     script_directory = ScriptDirectory.from_config(config)
     known = _known_revisions(config)
-    resolved_current = tuple(_remapped(item) for item in current_revisions)
-    if any(item not in known for item in resolved_current):
+    mapped = {_remapped(item) for item in current_revisions}
+    if any(item not in known for item in mapped):
         return frozenset()
+    resolved_current = _resolve_remapped_revisions(script_directory, current_revisions)
     try:
         # Alembic annotates ``current_rev`` as ``str``, but ``command.upgrade``
         # itself hands it the migration context's *tuple* of heads and the

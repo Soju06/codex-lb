@@ -101,10 +101,23 @@ def durable_bridge_snapshot_is_detached(snapshot: DurableBridgeSessionSnapshot) 
     )
 
 
+_MAX_TRACKED_OPERATION_ATTEMPT_GENERATIONS = 4096
+
+
 class DurableBridgeSessionCoordinator:
     def __init__(self, session_factory: Callable[[], AsyncSession]) -> None:
         self._session_factory = session_factory
         self._operation_abandonment_scan_cursor: DurableBridgeOperationAbandonmentScanCursor | None = None
+        self._operation_attempt_generations: dict[str, int] = {}
+
+    def _bump_operation_attempt_generation(self, operation_id: str) -> None:
+        generation = self._operation_attempt_generations.get(operation_id, 0) + 1
+        if operation_id in self._operation_attempt_generations:
+            # Refresh insertion order so active rebound operations stay retained.
+            self._operation_attempt_generations.pop(operation_id)
+        elif len(self._operation_attempt_generations) >= _MAX_TRACKED_OPERATION_ATTEMPT_GENERATIONS:
+            self._operation_attempt_generations.pop(next(iter(self._operation_attempt_generations)))
+        self._operation_attempt_generations[operation_id] = generation
 
     async def lookup_request_targets(
         self,
@@ -413,6 +426,7 @@ class DurableBridgeSessionCoordinator:
         allow_takeover: bool,
         owner_process_epoch: str,
         force_owner_epoch_advance: bool = False,
+        should_commit: Callable[[], bool] | None = None,
     ) -> DurableBridgeLookup:
         api_key_scope = durable_bridge_api_key_scope(api_key_id)
         async with self._session() as session:
@@ -430,6 +444,7 @@ class DurableBridgeSessionCoordinator:
                 allow_takeover=allow_takeover,
                 owner_process_epoch=owner_process_epoch,
                 force_owner_epoch_advance=force_owner_epoch_advance,
+                should_commit=should_commit,
             )
         return _to_lookup(snapshot)
 
@@ -680,6 +695,7 @@ class DurableBridgeSessionCoordinator:
                 recovery_attempt_owner_epoch=recovery_attempt_owner_epoch,
                 recovery_attempt_fingerprint=recovery_attempt_fingerprint,
                 recovery_attempt_consumed=recovery_attempt_consumed,
+                on_new_attempt=self._bump_operation_attempt_generation,
             )
 
     async def get_operation_events(self, *, operation_id: str) -> list[str]:
@@ -780,6 +796,7 @@ class DurableBridgeSessionCoordinator:
         response_id: str | None = None,
         complete_spool: bool = True,
     ) -> bool:
+        expected_generation = self._operation_attempt_generations.get(operation_id, 0)
         async with self._session() as session:
             return await DurableBridgeRepository(session).append_terminal_operation_event(
                 operation_id=operation_id,
@@ -792,6 +809,7 @@ class DurableBridgeSessionCoordinator:
                 expected_recovery_dispatch_count=expected_recovery_dispatch_count,
                 response_id=response_id,
                 complete_spool=complete_spool,
+                attempt_guard=lambda: self._operation_attempt_generations.get(operation_id, 0) == expected_generation,
             )
 
     async def append_operation_events(
@@ -832,6 +850,7 @@ class DurableBridgeSessionCoordinator:
         response_id: str | None = None,
         complete_spool: bool = True,
     ) -> bool:
+        expected_generation = self._operation_attempt_generations.get(operation_id, 0)
         async with self._session() as session:
             return await DurableBridgeRepository(session).append_terminal_operation_chunk(
                 operation_id=operation_id,
@@ -844,6 +863,7 @@ class DurableBridgeSessionCoordinator:
                 expected_recovery_dispatch_count=expected_recovery_dispatch_count,
                 response_id=response_id,
                 complete_spool=complete_spool,
+                attempt_guard=lambda: self._operation_attempt_generations.get(operation_id, 0) == expected_generation,
             )
 
     async def finalize_operation_event_spool(
@@ -928,6 +948,7 @@ class DurableBridgeSessionCoordinator:
                 session_id=session_id,
                 instance_id=instance_id,
                 owner_epoch=owner_epoch,
+                on_new_attempt=self._bump_operation_attempt_generation,
             )
 
     async def claim_unknown_operation_for_recovery(
@@ -946,6 +967,7 @@ class DurableBridgeSessionCoordinator:
                 instance_id=instance_id,
                 owner_epoch=owner_epoch,
                 max_recovery_dispatches=max_recovery_dispatches,
+                on_new_attempt=self._bump_operation_attempt_generation,
             )
 
     async def mark_operation_unknown(

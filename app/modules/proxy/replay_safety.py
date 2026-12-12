@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
 from collections import deque
 from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass
@@ -25,6 +27,14 @@ _ACCOUNT_NEUTRAL_REPLAY_OMITTED_ITEM_TYPES = frozenset(
 )
 _INTERNAL_CHAT_MESSAGE_METADATA_FIELD = "internal_chat_message_metadata_passthrough"
 _ACCOUNT_NEUTRAL_INTERNAL_CHAT_MESSAGE_METADATA_FIELDS = frozenset({"turn_id"})
+_HOST_AUTOMATION_HEARTBEAT_FIELDS = frozenset(
+    {"internal_chat_message_metadata_passthrough", "name", "namespace", "output", "type"}
+)
+_HOST_AUTOMATION_HEARTBEAT_METADATA_FIELDS = frozenset({"create_time", "turn_id"})
+_HOST_AUTOMATION_HEARTBEAT_OUTPUT_RE = re.compile(
+    r"<heartbeat><automation_id>[^<>\s]+</automation_id>"
+    r"(?:<current_time_iso>[^<>\s]+</current_time_iso>)?</heartbeat>"
+)
 _ACCOUNT_NEUTRAL_TOOL_TYPES = frozenset({"custom", "function", "web_search", "web_search_preview"})
 _ACCOUNT_NEUTRAL_TOOL_DECLARATION_FIELDS = {
     "custom": frozenset({"description", "format", "name", "type"}),
@@ -304,6 +314,10 @@ def responses_input_items_are_self_contained_fresh_replay(input_items: list[Json
     for item in input_items:
         if not isinstance(item, dict):
             return False
+        if _is_host_automation_heartbeat_input(item):
+            if any(unsettled_call_ids_by_type.values()):
+                return False
+            continue
         if "type" in item and not _is_nonblank_string(item.get("type")):
             return False
         if item.get("id") not in (None, ""):
@@ -382,6 +396,13 @@ def responses_input_suffix_retains_prior_output(
         if "type" in item and not _is_nonblank_string(item_type_value):
             return False
         item_type = item_type_value if isinstance(item_type_value, str) else None
+        if _is_host_automation_heartbeat_input(item):
+            if not retained_output_seen or pending_suffix_calls:
+                return False
+            fresh_followup_seen = True
+            fresh_followup_count += 1
+            fresh_followup_is_user_message = False
+            continue
         if item_type in _TOOL_CALL_TYPES:
             if item.get("status") not in (None, "completed"):
                 return False
@@ -503,6 +524,32 @@ def _pending_prefix_matches_manifest(
     return True
 
 
+def project_responses_input_retaining_prior_output(
+    input_items: list[JsonValue],
+) -> AccountNeutralReplayProjection | None:
+    """Project a full resend whose final assistant turn precedes fresh input."""
+
+    last_assistant_index: int | None = None
+    for index in range(len(input_items) - 1, -1, -1):
+        item = input_items[index]
+        if isinstance(item, dict) and item.get("type") in (None, "message") and item.get("role") == "assistant":
+            last_assistant_index = index
+            break
+    if last_assistant_index is None or last_assistant_index == 0:
+        return None
+    projection = project_responses_input_for_account_neutral_fresh_replay(
+        input_items,
+        stored_count=last_assistant_index,
+    )
+    if projection is None or not responses_input_suffix_retains_prior_output(
+        projection.input_items,
+        stored_count=projection.stored_prefix_count,
+        canonical_lite_developer_index=projection.canonical_lite_developer_index,
+    ):
+        return None
+    return projection
+
+
 def responses_input_suffix_matches_pending_tool_calls(
     input_items: list[JsonValue],
     *,
@@ -544,6 +591,8 @@ def responses_input_suffix_matches_pending_tool_calls(
         for item in suffix
     ):
         return False
+    if any(_is_host_automation_heartbeat_input(item) for item in suffix if isinstance(item, dict)):
+        return False
     if not prefix_pending and not responses_input_items_are_self_contained_fresh_replay(suffix):
         return False
     suffix_calls: dict[str, str] = {}
@@ -578,43 +627,12 @@ def responses_input_suffix_matches_pending_tool_calls(
     return suffix_calls == expected and suffix_outputs == expected
 
 
-def responses_input_suffix_has_response_owned_prefix_settling_output_ids(
-    input_items: list[JsonValue],
+def _suffix_has_response_owned_prefix_settling_output_ids(
+    suffix: list[JsonValue],
     *,
-    stored_count: int,
+    prefix_pending: Mapping[str, str],
     pending_tool_calls: Mapping[str, str] | None,
 ) -> bool:
-    """Return whether raw prefix-settling outputs carry response-owned IDs.
-
-    This runs on the raw client body before projection, so the canonical
-    Responses-Lite developer position is recomputed against the raw items. An
-    unparseable prefix or a conflicting recorded manifest fails closed. Pending calls count even
-    without a manifest. A recorded call can be supplied freshly in the suffix
-    only when the raw prefix has no pending calls.
-    """
-
-    if stored_count <= 0 or len(input_items) <= stored_count:
-        return False
-    prefix_state = _direct_tool_call_prefix_state(
-        input_items[:stored_count],
-        allow_historical_developer_interleave=True,
-        canonical_lite_developer_index=_canonical_lite_developer_index(input_items, stored_count=stored_count),
-    )
-    if prefix_state is None:
-        return True
-    prefix_pending_calls, _prefix_seen_call_ids = prefix_state
-    prefix_pending = {call_id: call_type for call_type, call_id in prefix_pending_calls}
-    if (
-        prefix_pending
-        and pending_tool_calls is not None
-        and not _pending_prefix_matches_manifest(
-            input_items[:stored_count], prefix_pending, pending_tool_calls, allow_legacy_types=True
-        )
-    ):
-        return True
-    if not prefix_pending and not pending_tool_calls:
-        return False
-    suffix = input_items[stored_count:]
     if (
         len(suffix) == 3
         and isinstance(suffix[1], dict)
@@ -655,6 +673,66 @@ def responses_input_suffix_has_response_owned_prefix_settling_output_ids(
     return False
 
 
+def responses_suffix_has_response_owned_prefix_settling_output_ids(
+    input_items: list[JsonValue],
+    *,
+    stored_count: int,
+    pending_tool_calls: Mapping[str, str] | None,
+) -> bool:
+    """Return whether raw suffix outputs settling pending manifest calls carry response-owned IDs."""
+
+    if stored_count <= 0 or len(input_items) <= stored_count or not pending_tool_calls:
+        return False
+    return _suffix_has_response_owned_prefix_settling_output_ids(
+        input_items[stored_count:],
+        prefix_pending={},
+        pending_tool_calls=pending_tool_calls,
+    )
+
+
+def responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+    input_items: list[JsonValue],
+    *,
+    stored_count: int,
+    pending_tool_calls: Mapping[str, str] | None,
+) -> bool:
+    """Return whether raw prefix-settling outputs carry response-owned IDs.
+
+    This runs on the raw client body before projection, so the canonical
+    Responses-Lite developer position is recomputed against the raw items. An
+    unparseable prefix or a conflicting recorded manifest fails closed. Pending calls count even
+    without a manifest. A recorded call can be supplied freshly in the suffix
+    only when the raw prefix has no pending calls.
+    """
+
+    if stored_count <= 0 or len(input_items) <= stored_count:
+        return False
+    prefix_state = _direct_tool_call_prefix_state(
+        input_items[:stored_count],
+        allow_historical_developer_interleave=True,
+        canonical_lite_developer_index=_canonical_lite_developer_index(input_items, stored_count=stored_count),
+    )
+    if prefix_state is None:
+        return True
+    prefix_pending_calls, _prefix_seen_call_ids = prefix_state
+    prefix_pending = {call_id: call_type for call_type, call_id in prefix_pending_calls}
+    if (
+        prefix_pending
+        and pending_tool_calls is not None
+        and not _pending_prefix_matches_manifest(
+            input_items[:stored_count], prefix_pending, pending_tool_calls, allow_legacy_types=True
+        )
+    ):
+        return True
+    if not prefix_pending and not pending_tool_calls:
+        return False
+    return _suffix_has_response_owned_prefix_settling_output_ids(
+        input_items[stored_count:],
+        prefix_pending=prefix_pending,
+        pending_tool_calls=pending_tool_calls,
+    )
+
+
 def _direct_tool_call_prefix_state(
     input_items: list[JsonValue],
     *,
@@ -675,6 +753,10 @@ def _direct_tool_call_prefix_state(
         if item_type_value is not None and not isinstance(item_type_value, str):
             return None
         item_type = item_type_value if isinstance(item_type_value, str) else None
+        if _is_host_automation_heartbeat_input(item):
+            if pending_calls:
+                return None
+            continue
         if item.get("role") == "developer" and item_type != "additional_tools":
             developer_message_is_transparent = _historical_pending_developer_message_is_transparent(
                 item,
@@ -820,6 +902,35 @@ def _is_retained_response_message(item: Mapping[str, JsonValue]) -> bool:
     ):
         return False
     return _message_has_valid_account_neutral_content(item)
+
+
+def _is_host_automation_heartbeat_input(item: Mapping[str, JsonValue]) -> bool:
+    """Recognize the account-neutral trigger injected by Codex scheduled tasks."""
+
+    if set(item) != _HOST_AUTOMATION_HEARTBEAT_FIELDS:
+        return False
+    if (
+        item.get("type") != "function_call_output"
+        or item.get("name") != "automation_update"
+        or item.get("namespace") != "codex_app"
+    ):
+        return False
+    output = item.get("output")
+    if not isinstance(output, str):
+        return False
+    if _HOST_AUTOMATION_HEARTBEAT_OUTPUT_RE.fullmatch(output) is None:
+        return False
+    metadata = item.get(_INTERNAL_CHAT_MESSAGE_METADATA_FIELD)
+    if not isinstance(metadata, dict) or set(metadata) != _HOST_AUTOMATION_HEARTBEAT_METADATA_FIELDS:
+        return False
+    create_time = metadata.get("create_time")
+    if not isinstance(create_time, (int, float)) or isinstance(create_time, bool):
+        return False
+    try:
+        finite_create_time = math.isfinite(create_time)
+    except OverflowError:
+        return False
+    return _is_nonblank_string(metadata.get("turn_id")) and finite_create_time and create_time > 0
 
 
 def _is_fresh_followup_input(item: Mapping[str, JsonValue]) -> bool:

@@ -68,30 +68,6 @@ class _TerminalAppendFailingDurableBridge(_FakeDurableBridge):
         return result
 
 
-class _StalledTerminalDurableBridge(_FakeDurableBridge):
-    def __init__(self) -> None:
-        super().__init__()
-        self.append_started = asyncio.Event()
-        self.append_cancelled = asyncio.Event()
-
-    async def _stall_terminal_append(self) -> bool:
-        self.append_started.set()
-        try:
-            await asyncio.Future()
-        except asyncio.CancelledError:
-            self.append_cancelled.set()
-            raise
-        raise AssertionError("stalled terminal append unexpectedly resumed")
-
-    async def append_terminal_operation_event(self, **kwargs) -> bool:
-        del kwargs
-        return await self._stall_terminal_append()
-
-    async def append_terminal_operation_chunk(self, **kwargs) -> bool:
-        del kwargs
-        return await self._stall_terminal_append()
-
-
 class _CancellationResistantTerminalDurableBridge(_FakeDurableBridge):
     def __init__(self) -> None:
         super().__init__()
@@ -102,12 +78,11 @@ class _CancellationResistantTerminalDurableBridge(_FakeDurableBridge):
     async def _stall_terminal_append(self) -> bool:
         self.append_started.set()
         try:
-            await asyncio.Future()
+            await self.release_append.wait()
         except asyncio.CancelledError:
             self.append_cancelled.set()
             await self.release_append.wait()
-            return False
-        raise AssertionError("stalled terminal append unexpectedly resumed")
+        return False
 
     async def append_terminal_operation_event(self, **kwargs) -> bool:
         del kwargs
@@ -123,12 +98,11 @@ class _LateSuccessfulTerminalDurableBridge(_CancellationResistantTerminalDurable
         self.terminal_append_kwargs.append(dict(kwargs))
         self.append_started.set()
         try:
-            await asyncio.Future()
+            await self.release_append.wait()
         except asyncio.CancelledError:
             self.append_cancelled.set()
             await self.release_append.wait()
-            return True
-        raise AssertionError("stalled terminal append unexpectedly resumed")
+        return True
 
     async def append_terminal_operation_event(self, **kwargs) -> bool:
         return await self._append_late(kwargs)
@@ -142,15 +116,16 @@ class _StalledDrainDurableBridge(_FakeDurableBridge):
         super().__init__()
         self.append_started = asyncio.Event()
         self.append_cancelled = asyncio.Event()
+        self.release_append = asyncio.Event()
 
     async def _stall_pending_append(self) -> bool:
         self.append_started.set()
         try:
-            await asyncio.Future()
+            await self.release_append.wait()
         except asyncio.CancelledError:
             self.append_cancelled.set()
             raise
-        raise AssertionError("stalled pending append unexpectedly resumed")
+        return False
 
     async def append_operation_events(self, **kwargs) -> bool:
         del kwargs
@@ -469,7 +444,7 @@ async def test_terminal_append_false_requires_fallback_settlement() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("spool_format", ["rows_v1", "chunks_v2"])
 async def test_stalled_terminal_append_is_bounded_and_requires_settlement(spool_format: str) -> None:
-    durable = _StalledTerminalDurableBridge()
+    durable = _CancellationResistantTerminalDurableBridge()
     batcher = HttpBridgeOperationEventBatcher(
         durable,
         max_bytes=1024,
@@ -478,26 +453,33 @@ async def test_stalled_terminal_append_is_bounded_and_requires_settlement(spool_
         terminal_append_timeout_seconds=0.01,
     )
 
-    result = await asyncio.wait_for(
-        batcher.append_terminal_event(
-            operation_id="op-1",
-            session_id="session-1",
-            instance_id="instance-1",
-            owner_epoch=7,
-            event_text="terminal",
-            max_bytes=1024,
-            state="completed",
-            response_id="resp-1",
-        ),
-        timeout=1.0,
-    )
+    try:
+        result = await asyncio.wait_for(
+            batcher.append_terminal_event(
+                operation_id="op-1",
+                session_id="session-1",
+                instance_id="instance-1",
+                owner_epoch=7,
+                event_text="terminal",
+                max_bytes=1024,
+                state="completed",
+                response_id="resp-1",
+            ),
+            timeout=1.0,
+        )
 
-    assert durable.append_started.is_set()
-    await asyncio.wait_for(durable.append_cancelled.wait(), timeout=1.0)
-    assert result.persisted is False
-    assert result.settlement_required is True
-    assert batcher._contexts == {}
-    assert batcher._closing_operations == set()
+        assert durable.append_started.is_set()
+        # The append is left running at the bound; cancelling it mid-statement
+        # leaks the SQLite writer slot (issue #1981).
+        assert not durable.append_cancelled.is_set()
+        assert len(batcher._terminal_append_tasks) == 1
+        assert result.persisted is False
+        assert result.settlement_required is True
+        assert batcher._contexts == {}
+        assert batcher._closing_operations == set()
+    finally:
+        durable.release_append.set()
+        await batcher.close()
 
 
 @pytest.mark.asyncio
@@ -527,7 +509,7 @@ async def test_cancellation_resistant_terminal_append_does_not_extend_delivery_b
         )
 
         assert durable.append_started.is_set()
-        await asyncio.wait_for(durable.append_cancelled.wait(), timeout=1.0)
+        assert not durable.append_cancelled.is_set()
         assert result.persisted is False
         assert result.settlement_required is True
         assert batcher._contexts == {}
@@ -613,38 +595,6 @@ async def test_context_discarded_during_terminal_drain_requires_settlement(
 
 
 @pytest.mark.asyncio
-async def test_close_turns_cancelled_terminal_append_into_settlement_required() -> None:
-    durable = _StalledTerminalDurableBridge()
-    batcher = HttpBridgeOperationEventBatcher(
-        durable,
-        max_bytes=1024,
-        flush_interval_seconds=60.0,
-        terminal_append_timeout_seconds=60.0,
-    )
-    append_task = asyncio.create_task(
-        batcher.append_terminal_event(
-            operation_id="op-1",
-            session_id="session-1",
-            instance_id="instance-1",
-            owner_epoch=7,
-            event_text="terminal",
-            max_bytes=1024,
-            state="completed",
-            response_id="resp-1",
-        )
-    )
-
-    await asyncio.wait_for(durable.append_started.wait(), timeout=1.0)
-    await asyncio.wait_for(batcher.close(), timeout=1.0)
-    result = await asyncio.wait_for(append_task, timeout=1.0)
-
-    assert result.persisted is False
-    assert result.settlement_required is True
-    assert batcher._contexts == {}
-    assert batcher._closing_operations == set()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("spool_format", ["rows_v1", "chunks_v2"])
 async def test_stalled_pending_drain_is_bounded_and_requires_settlement(spool_format: str) -> None:
     durable = _StalledDrainDurableBridge()
@@ -674,13 +624,14 @@ async def test_stalled_pending_drain_is_bounded_and_requires_settlement(spool_fo
         )
 
         assert durable.append_started.is_set()
-        await asyncio.wait_for(durable.append_cancelled.wait(), timeout=1.0)
+        assert not durable.append_cancelled.is_set()
         assert result.persisted is False
         assert result.settlement_required is True
         assert batcher._pending == {}
         assert batcher._pending_count == 0
         assert batcher._pending_bytes == 0
     finally:
+        durable.release_append.set()
         await batcher.close()
 
 
@@ -817,7 +768,7 @@ async def test_close_owns_terminal_append_pending_past_bound(caplog: pytest.LogC
         )
         assert result.persisted is False
         assert result.settlement_required is True
-        await asyncio.wait_for(durable.append_stall.cancelled.wait(), timeout=1.0)
+        assert not durable.append_stall.cancelled.is_set()
         late_tasks = tuple(batcher._terminal_append_tasks)
         assert len(late_tasks) == 1
         late_task = late_tasks[0]
@@ -833,7 +784,7 @@ async def test_close_owns_terminal_append_pending_past_bound(caplog: pytest.LogC
             assert not close_task.done()
             assert not late_task.done()
             assert late_task in batcher._terminal_append_tasks
-            assert durable.append_stall.cancel_count >= 1
+            assert durable.append_stall.cancel_count == 0
 
             durable.append_stall.release.set()
             await asyncio.wait_for(close_task, timeout=1.0)
@@ -912,3 +863,103 @@ async def test_close_cancels_background_flusher() -> None:
 
     assert batcher._task is None
     assert task.done()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spool_format", ["rows_v1", "chunks_v2"])
+async def test_retained_terminal_append_after_drain_cannot_use_retry_context(spool_format: str) -> None:
+    drain_started = asyncio.Event()
+    release_drain = asyncio.Event()
+    drain_calls = 0
+
+    class _RetainedDrainDurableBridge(_FakeDurableBridge):
+        async def _pause_first_drain(self, *, events, max_bytes: int) -> bool:
+            nonlocal drain_calls
+            del max_bytes
+            drain_calls += 1
+            if drain_calls == 1:
+                drain_started.set()
+                await release_drain.wait()
+                return True
+            self.batches.append([event.event_text for event in events])
+            return True
+
+        async def append_operation_events(self, *, events, max_bytes: int) -> bool:
+            return await self._pause_first_drain(events=events, max_bytes=max_bytes)
+
+        async def append_operation_event_chunk(self, *, events, max_bytes: int) -> bool:
+            return await self._pause_first_drain(events=events, max_bytes=max_bytes)
+
+    durable = _RetainedDrainDurableBridge()
+    batcher = HttpBridgeOperationEventBatcher(
+        durable,
+        max_bytes=1024,
+        flush_interval_seconds=60.0,
+        spool_format=spool_format,
+        terminal_append_timeout_seconds=0.01,
+    )
+    try:
+        await batcher.enqueue(
+            operation_id="op-1",
+            session_id="session-a",
+            instance_id="instance-a",
+            owner_epoch=1,
+            event_text="attempt-a-pending",
+        )
+        attempt_a = await asyncio.wait_for(
+            batcher.append_terminal_event(
+                operation_id="op-1",
+                session_id="session-a",
+                instance_id="instance-a",
+                owner_epoch=1,
+                event_text="attempt-a-terminal",
+                max_bytes=1024,
+                state="failed",
+                response_id="resp-a",
+            ),
+            timeout=1.0,
+        )
+        assert drain_started.is_set()
+        assert attempt_a.persisted is False
+        assert attempt_a.settlement_required is True
+        retained_tasks = tuple(batcher._terminal_append_tasks)
+        assert len(retained_tasks) == 1
+
+        # Retry B registers a new context while Attempt A's drain is still blocked.
+        await batcher.enqueue(
+            operation_id="op-1",
+            session_id="session-b",
+            instance_id="instance-b",
+            owner_epoch=2,
+            event_text="attempt-b-pending",
+        )
+        release_drain.set()
+        retained_outcome = await asyncio.wait_for(retained_tasks[0], timeout=1.0)
+        assert retained_outcome.persisted is False
+        assert retained_outcome.settlement_required is True
+        assert durable.terminal_append_kwargs == []
+
+        attempt_b = await asyncio.wait_for(
+            batcher.append_terminal_event(
+                operation_id="op-1",
+                session_id="session-b",
+                instance_id="instance-b",
+                owner_epoch=2,
+                event_text="attempt-b-terminal",
+                max_bytes=1024,
+                state="completed",
+                response_id="resp-b",
+            ),
+            timeout=1.0,
+        )
+        assert attempt_b.persisted is True
+        assert attempt_b.settlement_required is False
+        assert len(durable.terminal_append_kwargs) == 1
+        assert durable.terminal_append_kwargs[0]["session_id"] == "session-b"
+        assert durable.terminal_append_kwargs[0]["instance_id"] == "instance-b"
+        assert durable.terminal_append_kwargs[0]["owner_epoch"] == 2
+        assert durable.terminal_append_kwargs[0]["state"] == "completed"
+        assert durable.terminal_append_kwargs[0]["event_text"] == "attempt-b-terminal"
+    finally:
+        release_drain.set()
+        await batcher.close()

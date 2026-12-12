@@ -168,6 +168,58 @@ async def test_deadline_failure_that_cannot_fit_budget_still_fails_closed() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("consumer_started", [False, True])
+async def test_finalize_claimed_websocket_requests_honors_expired_deadline_regardless_of_consumer_start(
+    consumer_started: bool,
+) -> None:
+    from contextlib import nullcontext
+    from typing import Any, cast
+
+    import anyio
+
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = VirtualScheduler(clock)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock, scheduler=scheduler)
+    budget = _HTTPBridgeLiveEventQueueByteBudget(max_bytes=4096)
+    queue = _HTTPBridgeLiveEventQueue(maxsize=2, revoked=asyncio.Event(), byte_budget=budget, scheduler=scheduler)
+    request_state = _state(queue, 100.0)
+    request_state.event_queue_consumer_started = consumer_started
+    request_state.skip_request_log = True
+
+    await service._finalize_claimed_websocket_requests(
+        account=None,
+        account_id_value=None,
+        remaining=[request_state],
+        pending_lock=anyio.Lock(),
+        error_code="stream_incomplete",
+        error_message="Upstream websocket closed before response.completed",
+        api_key=None,
+        websocket=None,
+        client_send_lock=None,
+        response_create_gate=None,
+        downstream_activity=None,
+        status="error",
+        penalize_account=False,
+        suppress_sequenced_downstream_errors=False,
+    )
+
+    failure_block = queue.get_nowait()
+    assert failure_block is not None
+    failure = parse_sse_data_json(failure_block)
+    assert failure is not None
+    assert failure["type"] == "response.failed"
+    failure_response = failure["response"]
+    assert isinstance(failure_response, dict)
+    failure_error = failure_response["error"]
+    assert isinstance(failure_error, dict)
+    assert failure_error["code"] == "request_timeout"
+    assert queue.get_nowait() is None
+    queue.discard()
+    assert budget.used_bytes == 0
+    await scheduler.drain()
+
+
+@pytest.mark.asyncio
 async def test_overflow_releases_downstream_credits_while_retaining_upstream_ownership(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

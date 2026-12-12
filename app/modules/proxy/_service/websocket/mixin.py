@@ -300,7 +300,6 @@ from app.modules.proxy._service.http_bridge.request_submit import (
 )
 from app.modules.proxy._service.http_bridge.upstream_events import (
     _enqueue_http_bridge_event,
-    _enqueue_http_bridge_terminal_event,
 )
 from app.modules.proxy._service.observability import (
     _hash_identifier as _hash_identifier,
@@ -7363,15 +7362,19 @@ class _WebSocketMixin:
                             discard()
 
             # Attached queues retain their buffered events for the active
-            # consumer. Publish terminal failure out of band so a full queue
-            # cannot hold lifecycle ownership until that consumer reads. The
-            # live queue drains before its terminal sequence, preserving order.
+            # consumer. Route terminal failure through _enqueue_http_bridge_event
+            # so a full queue still publishes out of band without blocking
+            # lifecycle ownership while an expired deadline turns into
+            # request_timeout just like pre-consumer queues.
             if event_queue is not None and event_queue_consumer_started:
                 try:
-                    _enqueue_http_bridge_terminal_event(
+                    await _enqueue_http_bridge_event(
                         request_state,
                         event_queue,
                         terminal_event,
+                        terminal=True,
+                        scheduler=scheduler_for(self),
+                        clock=clock_for(self),
                     )
                 except Exception:
                     _facade().logger.warning(

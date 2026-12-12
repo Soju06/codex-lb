@@ -240,6 +240,7 @@ from app.modules.proxy.tool_call_dedupe import (
 
 logger = logging.getLogger("app.modules.proxy.service")
 
+
 _HTTP_BRIDGE_RECOVERY_SETTLEMENT_RETRY_DELAYS = (
     0.25,
     0.5,
@@ -2890,6 +2891,8 @@ class _HTTPBridgeUpstreamEventsMixin:
         account: Account,
         error: UpstreamError,
         code: str,
+        *,
+        observed_at: float | None = None,
     ) -> None:
         """Write account health now, or defer it until reservation settlement.
 
@@ -2907,7 +2910,10 @@ class _HTTPBridgeUpstreamEventsMixin:
         if request_state is not None and request_state.api_key_reservation is not None:
             request_state.deferred_keyed_stream_health.append(
                 _DeferredKeyedStreamHealthPenalty(
-                    account=account, error=error, code=code, observed_at=clock_for(self).time()
+                    account=account,
+                    error=error,
+                    code=code,
+                    observed_at=observed_at if observed_at is not None else clock_for(self).time(),
                 )
             )
         else:
@@ -2936,6 +2942,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         retains the upstream error evidence, including reset fields, through
         the existing deferred settlement path for API-key reservations.
         """
+        received_at = clock.time()
         original_text = text
         error_message = _websocket_event_error_message(event_type, payload)
         is_typeless_error_event = (
@@ -3831,6 +3838,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 session.account,
                 _websocket_event_upstream_error(event_type, payload),
                 retry_error_code,
+                observed_at=received_at,
             )
             retry_consumer_attached = (
                 retry_consumer_attached
@@ -3899,6 +3907,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 session.account,
                 _websocket_event_upstream_error(event_type, payload),
                 owner_pinned_quota_error,
+                observed_at=received_at,
             )
             if (
                 status_request_state is not None
@@ -4024,6 +4033,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 session.account,
                 _websocket_event_upstream_error(event_type, payload),
                 retry_error_code,
+                observed_at=received_at,
             )
             # Pre-created anchored requests belong to the owner-pinned branch
             # above; an accepted anchored follow-up with a proxy-injected

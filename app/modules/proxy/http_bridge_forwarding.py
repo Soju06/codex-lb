@@ -23,12 +23,25 @@ from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import get_settings
 from app.core.crypto import get_or_create_key
-from app.core.errors import OpenAIErrorEnvelope, openai_error, response_failed_event
+from app.core.errors import (
+    SYNTHETIC_TRANSPORT_FAILURE_CODES,
+    OpenAIErrorEnvelope,
+    TransportRetryExhaustedSse,
+    openai_error,
+    response_failed_event,
+)
+from app.core.openai.parsing import classify_event_type
 from app.core.openai.requests import ResponsesRequest, extract_input_file_ids
 from app.core.types import JsonObject
-from app.core.utils.json_guards import is_json_mapping
+from app.core.utils.json_guards import is_json_dict, is_json_mapping
 from app.core.utils.request_id import get_request_id
-from app.core.utils.sse import format_sse_event
+from app.core.utils.sse import (
+    format_sse_event,
+    parse_sse_data_json,
+    parse_sse_field,
+    split_sse_lines,
+    sse_event_type_from_block,
+)
 from app.modules.api_keys.service import ApiKeyUsageReservationData
 from app.modules.proxy._service.http_bridge.helpers import _http_bridge_request_budget_seconds
 from app.modules.proxy.affinity import _CODEX_SELECTION_KEY_PREFIX
@@ -56,6 +69,7 @@ _OWNER_FORWARD_SKIP_AUTO_HEADERS = frozenset({aiohttp.hdrs.ACCEPT, aiohttp.hdrs.
 _LEGACY_SIGNATURE_DELIMITER = "|"
 
 HTTP_BRIDGE_INTERNAL_FORWARD_PATH = "/internal/bridge/responses"
+HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE = "application/vnd.codex-lb.owner-relay+sse"
 HTTP_BRIDGE_FORWARDED_HEADER = "x-codex-bridge-forwarded"
 HTTP_BRIDGE_ORIGIN_INSTANCE_HEADER = "x-codex-bridge-origin-instance"
 HTTP_BRIDGE_TARGET_INSTANCE_HEADER = "x-codex-bridge-target-instance"
@@ -143,6 +157,112 @@ class _OwnerForwardStreamTimeoutError(Exception):
 @dataclass(frozen=True, slots=True)
 class OwnerForwardRelayFailure(Exception):
     event_block: str
+
+
+_RELAY_TERMINAL_TYPES = frozenset({"response.completed", "response.failed", "response.incomplete", "error"})
+
+
+def _data_only_relay_terminal_type(data_lines: list[str]) -> str | None:
+    data = "\n".join(data_lines)
+    stripped = data.strip()
+    if not stripped or stripped == "[DONE]":
+        return None
+    try:
+        payload = json.loads(data)
+    except ValueError:
+        return None
+    if not is_json_dict(payload):
+        return None
+    payload_type = classify_event_type(payload)
+    return payload_type if payload_type in _RELAY_TERMINAL_TYPES else None
+
+
+def _relay_terminal_event_type(block: str) -> str | None:
+    """Extract a terminal type only from an inner SSE event that can dispatch."""
+    event_type = sse_event_type_from_block(block)
+    if event_type is not None and event_type != "message":
+        return event_type if event_type in _RELAY_TERMINAL_TYPES else None
+    event_type = None
+    data_lines: list[str] = []
+    # The final split element is either an unfinished line or the empty
+    # remainder after a terminator. Neither is a terminated blank line.
+    for line in split_sse_lines(block)[:-1]:
+        if not line:
+            if data_lines:
+                if event_type in _RELAY_TERMINAL_TYPES:
+                    return event_type
+                if event_type is None or event_type == "message":
+                    data_terminal_type = _data_only_relay_terminal_type(data_lines)
+                    if data_terminal_type is not None:
+                        return data_terminal_type
+            event_type = None
+            data_lines.clear()
+            continue
+        field, value = parse_sse_field(line)
+        if field == "event":
+            event_type = value or None
+        elif field == "data":
+            data_lines.append(value)
+    return None
+
+
+def encode_owner_relay_frame(block: str) -> str:
+    envelope: JsonObject = {"block": block, "transport_retry_exhausted": isinstance(block, TransportRetryExhaustedSse)}
+    event_type = _relay_terminal_event_type(block)
+    if event_type is not None:
+        envelope["type"] = event_type
+    return format_sse_event(envelope)
+
+
+def _validate_relay_retry_exhaustion(event_type: str | None, payload: JsonObject | None) -> None:
+    if event_type != "response.failed" or payload is None or payload.get("type") != event_type:
+        raise ValueError("Invalid owner relay frame")
+    response = payload.get("response")
+    error = response.get("error") if is_json_mapping(response) else None
+    if not is_json_mapping(error):
+        raise ValueError("Invalid owner relay frame")
+    code, message = error.get("code"), error.get("message")
+    if not isinstance(code, str) or code not in SYNTHETIC_TRANSPORT_FAILURE_CODES:
+        raise ValueError("Invalid owner relay frame")
+    if not isinstance(message, str) or not message:
+        raise ValueError("Invalid owner relay frame")
+
+
+def _decode_owner_relay_frame(frame: str) -> str:
+    event_line = None
+    if frame.startswith("event: "):
+        event_line, separator, frame = frame.partition("\n")
+        if not separator:
+            raise ValueError("Invalid owner relay frame")
+    if not frame.startswith("data: ") or not frame.endswith("\n\n"):
+        raise ValueError("Invalid owner relay frame")
+    try:
+        envelope = json.loads(frame[6:-2])
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Invalid owner relay frame") from exc
+    if (
+        not isinstance(envelope, dict)
+        or set(envelope) not in ({"block", "transport_retry_exhausted"}, {"block", "transport_retry_exhausted", "type"})
+        or not isinstance(envelope["block"], str)
+        or not isinstance(envelope["transport_retry_exhausted"], bool)
+    ):
+        raise ValueError("Invalid owner relay frame")
+    block = envelope["block"]
+    event_type = envelope.get("type")
+    if event_type is not None:
+        if (
+            not isinstance(event_type, str)
+            or event_type not in _RELAY_TERMINAL_TYPES
+            or event_line != f"event: {event_type}"
+            or _relay_terminal_event_type(block) != event_type
+        ):
+            raise ValueError("Invalid owner relay frame")
+    elif event_line is not None or "type" in envelope:
+        raise ValueError("Invalid owner relay frame")
+    if envelope["transport_retry_exhausted"]:
+        _validate_relay_retry_exhaustion(event_type, parse_sse_data_json(block))
+        return TransportRetryExhaustedSse(block)
+    return block
 
 
 _THREAD_AFFINITY_KIND = "thread_header"
@@ -260,10 +380,13 @@ class HTTPBridgeOwnerClient:
             request_url = f"{owner_endpoint}{HTTP_BRIDGE_INTERNAL_FORWARD_PATH}"
             request_payload = payload.model_dump_for_forwarding()
             request_headers = build_owner_forward_headers(headers=headers, payload=payload, context=context)
+            request_headers = {key: value for key, value in request_headers.items() if key.lower() != "accept"}
+            request_headers[aiohttp.hdrs.ACCEPT] = HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE
             request_context = session.post(
                 request_url,
                 json=request_payload,
                 headers=request_headers,
+                allow_redirects=False,
                 skip_auto_headers=_OWNER_FORWARD_SKIP_AUTO_HEADERS,
             )
             # I/O begins when __aenter__ is awaited. Cancellation after that
@@ -279,6 +402,14 @@ class HTTPBridgeOwnerClient:
                             # The receiver contract never transfers cleanup on a
                             # non-200 response, so the origin may safely release.
                             on_response_rejected()
+                        if 300 <= response.status < 400:
+                            raise ProxyResponseError(
+                                502,
+                                openai_error("bridge_owner_unreachable", "HTTP bridge owner returned a redirect"),
+                                failure_phase="owner_forward_status",
+                                failure_detail="owner_forward_redirect",
+                                upstream_status_code=response.status,
+                            )
                         payload_text = await response.text()
                         raise ProxyResponseError(
                             response.status,
@@ -298,6 +429,8 @@ class HTTPBridgeOwnerClient:
                         )
                     if on_response_ready is not None:
                         on_response_ready()
+                    content_type = response.headers.get(aiohttp.hdrs.CONTENT_TYPE, "")
+                    framed = content_type.split(";", 1)[0].strip().lower() == HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE
                     yielded_event = False
                     try:
                         async for event_block in _iter_sse_event_blocks(
@@ -308,8 +441,9 @@ class HTTPBridgeOwnerClient:
                             scheduler=scheduler,
                             clock=clock,
                         ):
+                            decoded_block = _decode_owner_relay_frame(event_block) if framed else event_block
                             yielded_event = True
-                            yield event_block
+                            yield decoded_block
                     except _OwnerForwardStreamTimeoutError as exc:
                         raise OwnerForwardRelayFailure(
                             format_sse_event(
@@ -320,6 +454,17 @@ class HTTPBridgeOwnerClient:
                                 )
                             )
                         )
+                    except ValueError as exc:
+                        if not framed:
+                            raise
+                        # Frame validation and UTF-8 decoding both raise ValueError.
+                        raise ProxyResponseError(
+                            503,
+                            openai_error("bridge_owner_unreachable", "HTTP bridge owner request failed"),
+                            failure_phase="owner_forward",
+                            failure_detail="relay_decode",
+                            failure_exception_type=type(exc).__name__,
+                        ) from exc
                     if not yielded_event:
                         yield format_sse_event(
                             response_failed_event(

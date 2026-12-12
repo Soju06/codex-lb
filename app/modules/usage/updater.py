@@ -294,8 +294,13 @@ class UsageUpdater:
         *,
         own_singleflight_sessions: bool = False,
         join_existing: bool | None = None,
-    ) -> bool:
-        """Refresh usage for all accounts. Returns True if usage rows were written.
+    ) -> AccountRefreshResult:
+        """Refresh usage for all accounts.
+
+        Returns an aggregate :class:`AccountRefreshResult`: ``usage_written``
+        is True when any account wrote usage rows; ``fetch_succeeded`` is
+        False when an upstream fetch failed or auth cooldown prevented it.
+        Freshness and REAUTH/DEACTIVATED skips leave it True.
 
         ``own_singleflight_sessions`` makes each detached singleflight refresh
         acquire and release its own DB session instead of using this updater's
@@ -309,6 +314,7 @@ class UsageUpdater:
             join_existing = not own_singleflight_sessions
 
         refreshed = False
+        fetch_succeeded = True
         now = utcnow()
         interval = USAGE_REFRESH_INTERVAL_SECONDS
         _prune_usage_refresh_auth_cooldowns()
@@ -316,6 +322,7 @@ class UsageUpdater:
             if account.status in (AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED):
                 continue
             if _is_usage_refresh_in_cooldown(account.id):
+                fetch_succeeded = False
                 continue
             latest = await self._freshness_usage_entry(account, latest_usage.get(account.id))
             bypass_freshness = _quota_recovery_should_bypass_freshness(account, latest=latest)
@@ -380,6 +387,8 @@ class UsageUpdater:
                 if join_existing:
                     await self._sync_account_from_repo(account)
                 refreshed = refreshed or result.usage_written
+                if not result.fetch_succeeded:
+                    fetch_succeeded = False
                 # Only cache when the upstream fetch actually succeeded.
                 # Transient errors (401 retry failure, 5xx, etc.) must not
                 # suppress retries within the interval.
@@ -395,8 +404,9 @@ class UsageUpdater:
                     exc_info=True,
                 )
                 # swallow per-account failures so the whole refresh loop keeps going
+                fetch_succeeded = False
                 continue
-        return refreshed
+        return AccountRefreshResult(usage_written=refreshed, fetch_succeeded=fetch_succeeded)
 
     async def force_refresh(
         self,

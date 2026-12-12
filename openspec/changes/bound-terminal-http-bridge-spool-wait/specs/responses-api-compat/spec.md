@@ -2,27 +2,12 @@
 
 ### Requirement: Terminal transcript persistence has a live-delivery bound
 
-The HTTP bridge MUST apply a finite application-level bound to draining and
-appending optional transcript data for a terminal upstream event. If the bound
-expires, the proxy MUST keep the event spool incomplete, MUST queue the selected
-terminal event and end-of-stream marker without waiting for transcript
-persistence, and MUST attempt the existing owner-fenced terminal settlement.
-The bounded failure MUST NOT make a partial or uncertain transcript replayable.
-A terminal append MUST remain incomplete until it finishes within the bound, at
-which point the proxy MUST schedule an attempt-fenced finalization; only a
-successful finalization makes it replayable. Cleanup that removes the in-memory
-operation context MUST still require fallback settlement. When the event spooler
-closes, a terminal append or finalization task still pending after the bound
-MUST be cancelled and awaited to completion rather than abandoned.
-
-The fence that refuses a late or duplicate terminal write MUST be keyed on a
-durable marker recording where the operation's dispatch stands in its terminal
-write, and MUST NOT be inferred from an incomplete event spool under a terminal
-state. That shape is what every ordinary operation carries while its terminal
-append runs, because the proxy publishes the terminal operation state before
-appending the terminal transcript block; inferring the fence from it would
-refuse every ordinary completion. A fresh dispatch of the same operation MUST
-start unfenced.
+The HTTP bridge MUST bound optional terminal transcript persistence. On timeout,
+it MUST queue the terminal event and end marker without waiting, attempt
+owner-fenced settlement, and keep the spool incomplete. An append observed
+within the bound MUST schedule attempt-fenced finalization; only a successful
+finalization makes the spool replayable. Removing the in-memory operation
+context MUST still require fallback settlement.
 
 #### Scenario: Busy transcript writer does not hold live completion
 
@@ -40,13 +25,25 @@ start unfenced.
 - **AND** the proxy schedules attempt-fenced finalization
 - **AND** successful finalization makes the completed event spool eligible for replay
 
+### Requirement: Spool shutdown owns pending terminal writes
+
+On close, the spooler MUST await retained appends without cancelling them. It
+MUST cancel pending finalization tasks and await them rather than abandon them.
+It MUST warn and continue waiting if tasks remain after the close bound.
+
 #### Scenario: Shutdown owns a terminal write pending past the bound
 
-- **GIVEN** a terminal append or finalization task absorbs cancellation while its
-  shielded session teardown waits on the transcript writer
+- **GIVEN** a retained terminal append or a finalization task is still using the transcript writer
 - **WHEN** the event spooler closes and the persistence bound expires
 - **THEN** the spooler logs a warning naming the still-pending tasks
 - **AND** the spooler awaits those tasks to completion before close returns
+- **AND** a retained append does not receive cancellation from close
+
+### Requirement: Terminal writes use a dispatch fence
+
+The fence for late or duplicate writes MUST use a durable marker recording the
+dispatch's terminal-write progress, not the incomplete spool or the terminal
+operation state. A fresh dispatch MUST start unfenced.
 
 #### Scenario: Ordinary completion stays replayable under state-before-append ordering
 

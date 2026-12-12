@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import json
+import math
+from collections.abc import Mapping
+from typing import cast
+
 from pydantic import TypeAdapter, ValidationError
 
 from app.core.openai.models import (
@@ -32,6 +37,45 @@ _LIFECYCLE_EVENT_TYPES = frozenset(
         "error",
     }
 )
+
+
+def _reject_non_finite_json_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError("non-finite JSON number")
+    return parsed
+
+
+def _reject_non_finite_json_constant(_value: str) -> float:
+    raise ValueError("non-finite JSON number")
+
+
+def parse_websocket_event_payload(text: str) -> dict[str, JsonValue] | None:
+    """Decode a complete WebSocket JSON object, not an SSE data line."""
+    try:
+        payload = json.loads(
+            text,
+            parse_float=_reject_non_finite_json_float,
+            parse_constant=_reject_non_finite_json_constant,
+        )
+    except (json.JSONDecodeError, ValueError):
+        return None
+    return cast(dict[str, JsonValue], payload) if isinstance(payload, dict) else None
+
+
+def websocket_event_payload_has_finite_numbers(value: JsonValue) -> bool:
+    """Apply opaque-parser number rules to an already-decoded native object."""
+    pending: list[object] = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                return False
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, Mapping):
+            pending.extend(item.values())
+    return True
 
 
 def classify_event_type(payload: JsonValue | None) -> str | None:

@@ -3710,7 +3710,7 @@ async def test_http_bridge_transcript_core_migration_upgrade_and_downgrade(tmp_p
     from app.db.migrate import _build_alembic_config
 
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'http-bridge-transcript-core.sqlite'}"
-    revision = "20261211_230000_add_http_bridge_transcript_core"
+    revision = "20261212_020000_add_http_bridge_transcript_core"
     parent_revision = ScriptDirectory.from_config(_build_alembic_config(db_url)).get_revision(revision).down_revision
     assert isinstance(parent_revision, str)
     table = "http_bridge_operations"

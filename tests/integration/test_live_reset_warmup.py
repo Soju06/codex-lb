@@ -19,9 +19,8 @@ from app.modules.limit_warmup import service as limit_warmup_service
 from app.modules.limit_warmup.repository import LimitWarmupRepository
 from app.modules.limit_warmup.reset_evidence import recover_current_reset_evidence
 from app.modules.settings.repository import SettingsRepository
-from app.modules.usage import live_ingest
+from app.modules.usage import live_ingest, updater
 from app.modules.usage import repository as usage_repository
-from app.modules.usage import updater
 from app.modules.usage.live_ingest import LiveUsageIngestor
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
 from tests.integration.live_reset_helpers import (

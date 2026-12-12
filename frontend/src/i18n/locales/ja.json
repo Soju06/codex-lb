@@ -1436,6 +1436,8 @@
   "settings.routing.httpDownstream.policies.pinned": "従来の固定方式",
   "settings.routing.strategy.label": "ルーティング戦略",
   "settings.routing.strategy.description": "リクエストをアカウントに振り分ける方法を選択します。",
+  "settings.routing.strategy.weeklyFirst": "週間サブスクリプション優先",
+  "settings.routing.strategy.guide.weeklyFirst": "週間利用枠の残量割合が最も高いアカウントを使用します。同率の場合は順番に切り替え、対象アカウント全体でサブスクリプション利用枠を使い切った後にのみ購入済みクレジットを使用します。",
   "settings.routing.strategy.capacityWeighted": "残り容量による重み付け",
   "settings.routing.strategy.relativeAvailability": "相対的な空き容量",
   "settings.routing.strategy.fillFirst": "1アカウントずつ消費",

@@ -120,6 +120,7 @@ async def list_models() -> dict:
                 "id": source_model.slug,
                 "name": source_model.display_name or source_model.slug,
                 "sourceOnly": True,
+                "apiUnsupported": False,
             }
         )
     return {"models": models}

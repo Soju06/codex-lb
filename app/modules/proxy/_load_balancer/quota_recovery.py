@@ -90,7 +90,10 @@ def sync_quota_error_history(runtime: RuntimeState, state: AccountState) -> None
         runtime.quota_error_count = 0
 
 
-def clear_error_history(runtime: RuntimeState) -> None:
+def clear_error_history(runtime: RuntimeState, *, bump_versions: bool = False) -> None:
     runtime.error_count = 0
     runtime.last_error_at = None
     clear_quota_error_history(runtime)
+    if bump_versions:
+        runtime.version += 1
+        runtime.health_version += 1

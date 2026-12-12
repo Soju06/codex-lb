@@ -1821,9 +1821,7 @@ class LoadBalancer:
             runtime = self._runtime.setdefault(account.id, RuntimeState())
             record_outcome_locked(runtime, self._clock.time(), success=True)
             if runtime and runtime.error_count > 0:
-                quota_recovery.clear_error_history(runtime)
-                runtime.version += 1
-                runtime.health_version += 1
+                quota_recovery.clear_error_history(runtime, bump_versions=True)
             if runtime and runtime.health_tier == HEALTH_TIER_PROBING:
                 runtime.probe_success_streak += 1
                 runtime.version += 1
@@ -1916,9 +1914,7 @@ class LoadBalancer:
 
             was_probe_eligible = runtime.health_tier == HEALTH_TIER_PROBING
             if was_probe_eligible and (runtime.error_count > 0 or runtime.last_error_at is not None):
-                quota_recovery.clear_error_history(runtime)
-                runtime.version += 1
-                runtime.health_version += 1
+                quota_recovery.clear_error_history(runtime, bump_versions=True)
 
             _sync_runtime_health_tier(
                 account_id=account_id,
@@ -1933,9 +1929,7 @@ class LoadBalancer:
             if runtime.health_tier != HEALTH_TIER_PROBING:
                 return
             if not was_probe_eligible and (runtime.error_count > 0 or runtime.last_error_at is not None):
-                quota_recovery.clear_error_history(runtime)
-                runtime.version += 1
-                runtime.health_version += 1
+                quota_recovery.clear_error_history(runtime, bump_versions=True)
 
             runtime.probe_success_streak += 1
             runtime.version += 1

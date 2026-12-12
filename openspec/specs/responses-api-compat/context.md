@@ -255,6 +255,37 @@ retry once with full local history. If the original request already contained a
 self-contained full resend, codex-lb instead reconnects and replays that body
 without the rejected anchor.
 
+## Direct external compact forwarding
+
+Explicit compact requests use the configured Responses source when native
+continuity or an uploaded file does not pin the request to subscription accounts,
+provided the selected model declares `supports_compaction: true` (missing
+`supports_compaction: true` returns `400 compaction_unsupported` without
+contacting the source). Once forwarded, if the source lacks `/responses/compact`
+(returning 404 or 405), the proxy also translates that response into
+`400 compaction_unsupported` without fallback.
+For example, `/v1/responses/compact` for an external model can succeed with no
+subscription accounts when the model declares compact support and the source
+endpoint succeeds.
+
+The source receives conversation history, opaque compaction state, and tool
+definitions that survive the regular Responses capability filter. For example,
+`supports_search_tool: true` allows the current web-search tool definition.
+A completed web-search call in history remains available for compaction
+regardless of that flag. Admission uses the filtered outgoing payload. The
+existing source dispatcher owns concurrency, disconnect handling, settlement
+and redaction. Native compact ownership and serialization stay in the native
+service.
+
+Responses capability does not guarantee provider compact support. Source
+responses with status 404 or 405 are translated by the proxy into a `400
+compaction_unsupported` response without fallback, rather than returned as
+source errors. This feature covers explicit compact endpoints; terminal-trigger
+and overflow-pinned compaction retain their existing behavior. It supplies no
+provider history store or tool translator.
+See issue [#2318](https://github.com/Soju06/codex-lb/issues/2318) and the requirements
+in [spec.md](spec.md).
+
 ## Subagent messages after HTTP bridge replacement
 
 Codex can append an `agent_message` when a subagent interrupts generation.
@@ -462,6 +493,26 @@ account-selection change, or new event-size policy is involved.
 ## Detached retirement sweep deadline
 
 Issue #2149 bounds aggregate detached-session lock waiting during request finalization. A sweep shares five seconds: if its first attempt consumes three seconds, the next receives two, and later attempts stop at expiry. Deferred generations remain tracked for later requests and their lifecycle owners. The deadline does not cancel resource-close owners or replace their existing close timeout.
+
+## Poisoned generated-turn-state fallback
+
+An exact turn-state alias can refer to an older same-account durable record
+while session acquisition falls back to the native thread key (or a legacy
+session key). The retry circuit's poison quarantine or abandonment tombstone
+on that destination must participate in full-resend anchor planning. Otherwise
+planning trims a complete client history against the old anchor and submission
+rejects it on the destination, causing the next full resend to repeat the loop.
+
+For example, old turn-state row T retains a 240-item prefix while thread B has
+abandoned that anchor. A verified 244-item full resend must reach the original
+account with all 244 items, without an injected anchor. A cumulative resend
+whose suffix omits the prior assistant output is not a safe fresh resend: it
+retains the anchor and fails closed rather than silently losing context. A
+delta still needs its prior context; explicit client anchors, sibling keys,
+and other API-key scopes retain their existing behavior. The submit-time fence
+still handles evidence that arrives after planning, including a recently
+cached miss; this change does not remove that final race check or merge
+historical durable records.
 
 ## Routed file transport failover
 

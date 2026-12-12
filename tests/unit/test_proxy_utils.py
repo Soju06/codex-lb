@@ -234,7 +234,7 @@ async def test_budget_compatibility_requires_security_flag_support() -> None:
 
     service = cast(
         proxy_service.ProxyService,
-        SimpleNamespace(_select_account_with_budget=narrow_selector),
+        SimpleNamespace(_select_account_with_budget=narrow_selector, _repo_factory=None),
     )
 
     ordinary_result = await proxy_service.ProxyService._select_account_with_budget_compatible(
@@ -49517,6 +49517,64 @@ async def test_responses_file_owner_resolution_batches_one_durable_lookup(monkey
 
     assert await service._resolve_file_account_for_responses(payload, {}) == "acc_batch_owner"
     assert lookup_batches == [{"file_batch_a", "file_batch_b"}]
+
+
+@pytest.mark.asyncio
+async def test_responses_file_owner_resolution_untrimmed_compact_probes_without_to_payload(monkeypatch):
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    lookup_batches: list[set[str]] = []
+
+    async def get_live_account_ids(_repository, file_ids) -> dict[str, str]:
+        lookup_batches.append(set(file_ids))
+        return {"file_trimmed_owner": "acc_compact_owner"}
+
+    monkeypatch.setattr(
+        proxy_file_ops.FileAccountPinRepository,
+        "get_live_account_ids",
+        get_live_account_ids,
+    )
+    trimmed_payload = ResponsesCompactRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "Compact",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "0" * 120_000}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "1" * 120_000},
+                        {"type": "input_file", "file_id": "file_trimmed_owner"},
+                    ],
+                },
+                {"role": "user", "content": [{"type": "input_text", "text": "2" * 120_000}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "3" * 120_000}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "4" * 120_000}]},
+            ],
+        }
+    )
+    assert await service._resolve_file_account_for_responses(trimmed_payload, {}, trim_compact_input=True) is None
+
+    def fail_to_payload(_self):
+        raise AssertionError("untrimmed file ownership probe must not call to_payload()")
+
+    monkeypatch.setattr(ResponsesCompactRequest, "to_payload", fail_to_payload)
+    assert (
+        await service._resolve_file_account_for_responses(trimmed_payload, {}, trim_compact_input=False)
+        == "acc_compact_owner"
+    )
+    assert lookup_batches == [{"file_trimmed_owner"}]
+
+    oversized_compaction_payload = ResponsesCompactRequest.model_validate(
+        {
+            "model": "external-compact-model",
+            "instructions": "Compact",
+            "input": [{"type": "compaction", "encrypted_content": "A" * 400_001}],
+        }
+    )
+    assert (
+        await service._resolve_file_account_for_responses(oversized_compaction_payload, {}, trim_compact_input=False)
+        is None
+    )
 
 
 @pytest.mark.asyncio

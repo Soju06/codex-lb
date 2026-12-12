@@ -35,6 +35,7 @@ from app.core.resilience.overload import is_local_overload_error_code
 from app.core.types import JsonValue
 from app.core.upstream_proxy import ResolvedUpstreamRoute
 from app.core.utils.locks import fast_lock
+from app.core.utils.retry import parse_retry_after
 from app.core.utils.sse import sse_event_type_from_block
 from app.db.models import Account, StickySessionKind
 from app.modules.api_keys.service import (
@@ -676,11 +677,19 @@ def _request_log_client_fields(
 
 
 class _RetryableStreamError(Exception):
-    def __init__(self, code: str, error: UpstreamError, *, exclude_account: bool = False) -> None:
+    def __init__(
+        self,
+        code: str,
+        error: UpstreamError,
+        *,
+        exclude_account: bool = False,
+        is_local: bool = False,
+    ) -> None:
         super().__init__(code)
         self.code = code
         self.error = error
         self.exclude_account = exclude_account
+        self.is_local = is_local
 
 
 class _WebSocketConnectFailureEmitted(Exception):
@@ -971,21 +980,28 @@ class _DeferredKeyedStreamHealthPenalty:
 
     def error_at_settlement(self, now: float) -> UpstreamError | None:
         """Keep a quota deadline relative to the original rejection."""
-        if "resets_at" not in self.error and "resets_in_seconds" not in self.error:
-            return self.error
         failure = classify_upstream_failure(
             error_code=self.code, error=self.error, http_status=None, phase="first_event"
         )
         if failure["failure_class"] not in {"rate_limit", "quota"}:
             return self.error
-        deadline = upstream_reset_deadline(self.error, now=self.observed_at)
-        if deadline is not None and deadline <= now:
+        has_metadata = "resets_at" in self.error or "resets_in_seconds" in self.error
+        message_delay = parse_retry_after(self.error.get("message", ""))
+        metadata_deadline = upstream_reset_deadline(self.error, now=self.observed_at) if has_metadata else None
+        deadline = metadata_deadline
+        if deadline is None and failure["failure_class"] == "rate_limit" and message_delay is not None:
+            deadline = upstream_reset_deadline({"resets_in_seconds": message_delay}, now=self.observed_at)
+        if not has_metadata and (failure["failure_class"] != "rate_limit" or message_delay is None):
+            return self.error
+        if metadata_deadline is not None and metadata_deadline <= now:
             return None
         error = self.error.copy()
         error.pop("resets_in_seconds", None)
         error.pop("resets_at", None)
-        if deadline is not None:
+        if deadline is not None and deadline > now:
             error["resets_at"] = deadline
+        if message_delay is not None:
+            error["ignore_message_retry_after"] = True
         return error
 
 

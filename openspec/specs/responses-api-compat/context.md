@@ -286,6 +286,22 @@ provider history store or tool translator.
 See issue [#2318](https://github.com/Soju06/codex-lb/issues/2318) and the requirements
 in [spec.md](spec.md).
 
+## Subagent messages after HTTP bridge replacement
+
+Codex can append an `agent_message` when a subagent interrupts generation.
+Treating that input as an unsupported replay suffix caused complete cumulative
+requests to receive an old socket's `store=false` anchor. The replacement socket
+then rejected the anchor, even though the client had supplied enough history.
+
+The same-owner context proof recognizes a well-formed agent message after
+retained assistant output or an exactly settled durable tool-call manifest.
+For example, `[stored user input, custom call, matching output, agent message]`
+can start on a replacement socket using the original input and encrypted
+content. A missing output cannot be filled in by the agent message. The proof
+does not make the payload portable: unavailable-owner fallback and retirement
+cannot move that original body to another account. Account-neutral recovery
+retains its separate eligibility and projection rules.
+
 ## Previous-response replay owner fencing
 
 Removing a stale continuation anchor does not make every retained body

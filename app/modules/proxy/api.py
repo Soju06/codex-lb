@@ -98,9 +98,12 @@ from app.core.crypto import TokenEncryptor
 from app.core.errors import (
     HTTP_BRIDGE_EVENTLESS_TIMEOUT_CODE,
     PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE,
+    SYNTHETIC_TRANSPORT_FAILURE_CODES,
     SYNTHETIC_TRANSPORT_FAILURE_MARKER,
+    TRANSPORT_RETRY_EXHAUSTED_MARKER,
     OpenAIErrorEnvelope,
     OpenAIErrorParam,
+    TransportRetryExhaustedSse,
     is_previous_response_not_found_public_shape,
     normalize_public_error_param,
     openai_error,
@@ -297,9 +300,16 @@ from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
 from app.modules.proxy.capability_routing import required_capability_metadata_values
 from app.modules.proxy.downstream_delivery import DeliveryTracedStreamingResponse
-from app.modules.proxy.helpers import _openai_error_param, _parse_openai_error, _rate_limit_details
+from app.modules.proxy.helpers import (
+    _apply_error_metadata,
+    _openai_error_param,
+    _parse_openai_error,
+    _rate_limit_details,
+)
 from app.modules.proxy.http_bridge_forwarding import (
+    HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE,
     HTTP_BRIDGE_LOCAL_PRE_DISPATCH_REFUSAL_HEADER,
+    encode_owner_relay_frame,
     parse_forwarded_request,
 )
 from app.modules.proxy.images_observability import (
@@ -7139,6 +7149,11 @@ async def _stream_responses(
                     **_owner_forward_local_refusal_headers(startup_error, forwarded_request=forwarded_request),
                 },
             )
+    framed_owner_relay = (
+        forwarded_request
+        and preserve_native_failure_lifecycle
+        and request.headers.get("accept") == HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE
+    )
     stream = _normalize_public_responses_stream(
         _stream_response_error_events(
             stream,
@@ -7152,6 +7167,7 @@ async def _stream_responses(
         ),
         enforce_openai_sdk_contract=enforce_openai_sdk_contract,
         preserve_native_failure_lifecycle=preserve_native_failure_lifecycle,
+        allow_confirmed_transport_give_up=not forwarded_request or framed_owner_relay,
     )
     service_stream = stream
     use_codex_keepalive = native_codex_heartbeat or not enforce_openai_sdk_contract
@@ -7170,21 +7186,26 @@ async def _stream_responses(
             keepalive_frame=keepalive_frame,
             on_keepalive=lambda: _record_stream_keepalive("responses"),
         )
+    media_type = "text/event-stream"
+    body = stream
+    if framed_owner_relay:
+        media_type = HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE
+        body = (encode_owner_relay_frame(block) async for block in stream)
     # Close the body wrappers before the source so any keepalive pull settles
     # first. The probe can start the source before the normalizer ever runs.
     startup_handoff = _guard_responses_startup_handoff(
         startup_task=startup_handoff_tasks[0] if startup_handoff_tasks else None,
-        streams_to_close=(probed_source, service_stream, stream),
+        streams_to_close=(probed_source, service_stream, stream, body),
         reservation_cleanup=reservation_cleanup,
         responses_service_cleanup_ready_event=responses_service_cleanup_ready_event,
         responses_owner_forward_dispatched_event=responses_owner_forward_dispatched_event,
         responses_owner_forward_rejected_event=responses_owner_forward_rejected_event,
     )
     return DeliveryTracedStreamingResponse(
-        stream,
+        body,
         surface="responses",
         body_context=startup_handoff,
-        media_type="text/event-stream",
+        media_type=media_type,
         headers={
             "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
@@ -8742,31 +8763,22 @@ async def _stream_response_error_events(
         async for line in stream:
             yield line
     except ProxyResponseError as exc:
-        error_code = exc.payload.get("error", {}).get("code") if isinstance(exc.payload, dict) else None
-        # A refusal the proxy raised before any upstream frame was sent shares
-        # its public code with the upstream transport failures below, but it is
-        # not one: it keeps the terminal event so a native Codex client is not
-        # left with a committed body that ends without one (issue #2364).
-        local_refusal = exc.local_pre_dispatch_refusal
         await release_owned_reservation()
-        if (
-            preserve_native_failure_lifecycle
-            and not local_refusal
-            and error_code
-            in {
-                "stream_incomplete",
-                "stream_idle_timeout",
-                "upstream_request_timeout",
-                "upstream_unavailable",
-            }
-        ):
+        envelope = _parse_error_envelope(exc.payload)
+        error_code = envelope.error.code if envelope.error is not None else None
+        transport_failure = (
+            not exc.local_pre_dispatch_refusal
+            and isinstance(error_code, str)
+            and error_code in SYNTHETIC_TRANSPORT_FAILURE_CODES
+        )
+        if preserve_native_failure_lifecycle and transport_failure:
+            # Only the retry layer can publish a confirmed give-up terminal.
             raise
         response_id = None
         if isinstance(exc.payload, dict):
             response_id = _response_id_from_event_payload(cast(dict[str, JsonValue], exc.payload))
         if response_id is None:
             response_id = f"resp_{uuid4().hex}"
-        envelope = _parse_error_envelope(exc.payload)
         _, envelope = _mask_previous_response_not_found_error(
             envelope,
             default_status=exc.status_code,
@@ -8787,15 +8799,7 @@ async def _stream_response_error_events(
             response_id=response_id,
             error_param=error.param_state if error else None,
         )
-        if not local_refusal and error_code in {
-            "stream_incomplete",
-            "stream_idle_timeout",
-            "upstream_request_timeout",
-            "upstream_unavailable",
-        }:
-            # Marking a local refusal as a synthetic transport failure would
-            # only move the abort one layer out: the native normalizer converts
-            # a marked terminal straight back into a terminated stream.
+        if transport_failure:
             failed_event = synthetic_transport_failure_event(failed_event)
         yield retry_hint + format_sse_event(failed_event)
     finally:
@@ -9525,6 +9529,7 @@ async def _normalize_public_responses_stream(
     enforce_openai_sdk_contract: bool = True,
     forward_unparseable_data: bool = False,
     preserve_native_failure_lifecycle: bool = False,
+    allow_confirmed_transport_give_up: bool = True,
 ) -> AsyncGenerator[str, None]:
     """Normalize upstream SSE for public-contract and native Codex clients.
 
@@ -9569,6 +9574,7 @@ async def _normalize_public_responses_stream(
         # we synthesize a ``response.created`` snapshot from the terminal event's
         # ``response`` envelope so the SDK parser can complete the stream.
         created_emitted = False
+        native_response_id: str | None = None
         # Anonymous pre-created events cannot be made SDK-safe until a response
         # envelope arrives: the public OpenAI SDK requires response.created first.
         # Buffer them temporarily. Once an envelope arrives, replay only lightweight
@@ -9656,16 +9662,36 @@ async def _normalize_public_responses_stream(
                     yield event_block
                 continue
             parsed_payload = payload
-            if payload.get(SYNTHETIC_TRANSPORT_FAILURE_MARKER) is True:
+            transport_failure = payload.get(SYNTHETIC_TRANSPORT_FAILURE_MARKER) is True
+            if SYNTHETIC_TRANSPORT_FAILURE_MARKER in payload or TRANSPORT_RETRY_EXHAUSTED_MARKER in payload:
                 payload = dict(payload)
                 payload.pop(SYNTHETIC_TRANSPORT_FAILURE_MARKER, None)
-                if preserve_native_failure_lifecycle:
-                    await _close_responses_stream_best_effort(stream, action="native transport failure")
-                    raise ProxyResponseError(
-                        502,
-                        openai_error("stream_incomplete", "Native upstream transport ended before a terminal event"),
-                        failure_phase="upstream",
-                    )
+                payload.pop(TRANSPORT_RETRY_EXHAUSTED_MARKER, None)
+            confirmed_give_up = isinstance(event_block, TransportRetryExhaustedSse)
+            if preserve_native_failure_lifecycle and confirmed_give_up and allow_confirmed_transport_give_up:
+                await _close_responses_stream_best_effort(stream, action="native transport retry exhaustion")
+                response = payload.get("response")
+                nested_error = response.get("error") if is_json_mapping(response) else None
+                error = _parse_error_envelope({"error": nested_error}).error
+                event = response_failed_event(
+                    error.code if error and error.code else "stream_incomplete",
+                    error.message
+                    if error and error.message
+                    else "Native upstream transport ended before a terminal event",
+                    error.type if error and error.type else "server_error",
+                    response_id=native_response_id or _response_id_from_event_payload(payload),
+                    error_param=error.param_state if error else None,
+                )
+                _apply_error_metadata(event["response"]["error"], error)
+                yield TransportRetryExhaustedSse(format_sse_event(event))
+                return
+            if preserve_native_failure_lifecycle and (transport_failure or confirmed_give_up):
+                await _close_responses_stream_best_effort(stream, action="native transport failure")
+                raise ProxyResponseError(
+                    502,
+                    openai_error("stream_incomplete", "Native upstream transport ended before a terminal event"),
+                    failure_phase="upstream",
+                )
             raw_event_type = payload.get("type")
             if (
                 enforce_openai_sdk_contract
@@ -9707,6 +9733,8 @@ async def _normalize_public_responses_stream(
             )
             if synthetic_created is not None and synthetic_created_sequence is not None:
                 synthetic_created["sequence_number"] = synthetic_created_sequence
+            if preserve_native_failure_lifecycle and native_response_id is None and event_type == "response.created":
+                native_response_id = _response_id_from_event_payload(normalized_payload)
             if not enforce_openai_sdk_contract and event_type in {"error", "response.failed"}:
                 terminal_seen = True
                 if normalized_payload is parsed_payload:
@@ -9728,6 +9756,8 @@ async def _normalize_public_responses_stream(
                     yield format_sse_event(synthetic_created)
                     created_emitted = True
                     response_id = _response_id_from_event_payload(synthetic_created)
+                    if preserve_native_failure_lifecycle and native_response_id is None:
+                        native_response_id = response_id
                     for formatted_payload in buffered_pre_created_payloads_to_replay(response_id):
                         yield formatted_payload
                 elif _should_buffer_public_pre_created_event(event_type):

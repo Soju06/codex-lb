@@ -24,6 +24,28 @@ account locally; it does not globally de-route it or move owner-bound continuity
 to another account. At known expiry, selection and bridge reuse reject the
 account before upstream I/O.
 
+An ordinary freshness preflight can also discover the refresh warning itself.
+For an explicit refresh-credential-only error, it re-reads the persisted warning
+and known access-token expiry and may try the same upstream request using the
+remaining access-token lifetime. For example, a stale imported credential with
+an unexpired access token need not lose its first Responses request merely
+because the refresh token is invalidated. This recovery is caller-local:
+forced refresh after an upstream rejection still fails, even if it shared the
+exchange with an ordinary caller. Session invalidation, unknown/elapsed expiry,
+and transient failures do not qualify. No extra probe or quota-consuming warmup
+is made; the resource endpoint still decides whether the access token is valid.
+
+The dashboard reset-credit read (`GET /api/accounts/{account_id}/usage-reset-credits`)
+and automation ping (including `POST /api/automations/{automation_id}/run-now`)
+use ordinary preflight. An in-flight operation may use the stored token for
+the same selected account while its refresh warning remains visible. If the
+dashboard usage read receives HTTP 401, it takes the existing forced-refresh
+path and reports the failure when refresh cannot proceed. Automation records
+a resource rejection through its normal failure and account-selection rules.
+When a peer commits session invalidation during refresh, its stronger warning
+stands and that account cannot dispatch the recovering request. Recovery can
+adopt a genuine peer credential rotation under the existing refresh rules.
+
 ## Upstream Usage Source
 
 codex-lb refreshes account usage by calling:

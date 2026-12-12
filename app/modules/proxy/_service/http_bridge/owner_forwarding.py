@@ -60,6 +60,7 @@ from app.modules.proxy._service.compact import (
 from app.modules.proxy._service.http_bridge.helpers import (
     _durable_bridge_lookup_active_owner,
     _http_bridge_endpoint_matches_current_instance,
+    _http_bridge_error_code,
     _http_bridge_previous_response_alias_key,
     _http_bridge_session_account_active,
     _http_bridge_session_allows_api_key,
@@ -197,6 +198,16 @@ def _owner_forward_failure_allows_local_recovery(exc: ProxyResponseError) -> boo
         _OwnerForwardOutcome.NOT_DISPATCHED,
         _OwnerForwardOutcome.RECEIVER_REJECTED,
     }
+
+
+def _owner_forward_failure_was_pre_dispatch(exc: ProxyResponseError) -> bool:
+    """Return whether the owner failed before accepting the request upstream."""
+
+    if not isinstance(exc, _OwnerForwardRequestError):
+        return False
+    if exc.outcome == _OwnerForwardOutcome.RECEIVER_REJECTED:
+        return _http_bridge_error_code(exc) != "bridge_drain_active" or exc.local_pre_dispatch_refusal
+    return exc.outcome == _OwnerForwardOutcome.NOT_DISPATCHED
 
 
 def _durable_recovery_supersedes_local_session(
@@ -398,6 +409,7 @@ class _HTTPBridgeOwnerForwardingMixin:
         downstream_turn_state: str | None,
         request_started_at: float,
         proxy_api_authorization: str | None,
+        downstream_turn_state_synthesized: bool = False,
         file_owner_account_id: str | None = None,
         client_ip: str | None = None,
     ) -> AsyncIterator[str]:
@@ -420,6 +432,9 @@ class _HTTPBridgeOwnerForwardingMixin:
             reservation=api_key_reservation,
             codex_session_affinity=codex_session_affinity,
             downstream_turn_state=forwarded_turn_state,
+            downstream_turn_state_synthesized=(
+                downstream_turn_state_synthesized and forwarded_turn_state == downstream_turn_state
+            ),
             original_request_unanchored=(
                 recovery_forward
                 or (

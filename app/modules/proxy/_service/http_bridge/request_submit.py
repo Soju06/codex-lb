@@ -3811,7 +3811,13 @@ class _HTTPBridgeRequestSubmitMixin:
                     request_state = candidate
                     # Do not spend the request budget on durable reads for locally ineligible replays.
                     if (
-                        (restart_reader and _http_bridge_idle_replay_has_progress(candidate))
+                        (
+                            restart_reader
+                            and (
+                                _http_bridge_idle_replay_has_progress(candidate)
+                                or candidate.pending_reader_terminal_settlement
+                            )
+                        )
                         or _http_bridge_anchor_lacks_safe_replay_body(candidate)
                         or not _http_bridge_request_is_retryable(
                             candidate,
@@ -3948,7 +3954,13 @@ class _HTTPBridgeRequestSubmitMixin:
                 and session.pending_requests[0] is state
                 and state.operation_id == checked_operation_id
                 and (checked_progress is None or _http_bridge_replay_progress(state) == checked_progress)
-                and (not restart_reader or not _http_bridge_idle_replay_has_progress(state))
+                and (
+                    not restart_reader
+                    or (
+                        not _http_bridge_idle_replay_has_progress(state)
+                        and not state.pending_reader_terminal_settlement
+                    )
+                )
                 and state.event_queue is not None
                 and not state.draining_until_terminal
                 and session.liveness_settlement_owner != "send"
@@ -3976,8 +3988,8 @@ class _HTTPBridgeRequestSubmitMixin:
                 ]
                 if len(retryable_candidates) == 1:
                     candidate = retryable_candidates[0]
-                    # Zero-event replay prefers the failed account, so it is
-                    # not an account switch and takes ordinary circuit admission.
+                    # Zero-event replay prefers the failed account and forbids
+                    # active-cooldown bypasses, so it takes ordinary circuit admission.
                     fresh_hard_request_account_switch_candidate = (
                         not zero_event_replay
                         and candidate.previous_response_id is None
@@ -3988,7 +4000,8 @@ class _HTTPBridgeRequestSubmitMixin:
                         and candidate.replay_count == 0
                     )
                     proof_gated_continuity_replay_candidate = (
-                        candidate.previous_response_id is not None
+                        not zero_event_replay
+                        and candidate.previous_response_id is not None
                         and candidate.fresh_upstream_request_is_retry_safe
                         and bool(candidate.fresh_upstream_request_text)
                         and candidate.response_event_count == 0

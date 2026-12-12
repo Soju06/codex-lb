@@ -18503,7 +18503,8 @@ async def test_backend_responses_http_bridge_does_not_replay_after_accepted_abru
         },
     )
 
-    assert events[-1]["type"] == "response.failed"
+    assert [event["type"] for event in events] == ["response.created", "response.in_progress", "response.failed"]
+    assert [event["response"]["id"] for event in events] == ["resp_accepted_abrupt_closed_1"] * 3
     assert events[-1]["response"]["error"]["code"] == "stream_incomplete"
     assert connect_account_ids == ["acc_http_bridge_accepted_close_a"]
     assert selection_exclusions == [frozenset()]
@@ -18670,6 +18671,8 @@ async def test_backend_responses_http_bridge_re_sends_a_bare_session_accepted_fa
     )
 
     if isinstance(failing_upstream, _AcceptedOutputFreeAbruptCloseUpstreamWebSocket):
+        assert [event["type"] for event in events] == ["response.created", "response.in_progress", "response.failed"]
+        assert [event["response"]["id"] for event in events] == ["resp_accepted_abrupt_closed_1"] * 3
         assert events[-1]["response"]["error"]["code"] == "stream_incomplete"
         assert connect_account_ids == ["acc_http_bridge_bare_session_owner"]
         assert owner_recovered_upstream.sent_text == []
@@ -19917,6 +19920,7 @@ async def test_http_bridge_durable_clean_close_replay(async_client, app_instance
     assert len(first.sent_text) == 1
     assert third.sent_text == []
     assert events[-1]["type"] == "response.failed"
+    assert events[-1]["response"]["error"]["code"] == "stream_incomplete"
     if case == "idle-race":
         assert second_retry_entered.is_set()
         assert idle_results == [False]
@@ -19926,7 +19930,6 @@ async def test_http_bridge_durable_clean_close_replay(async_client, app_instance
         assert lookup_failed
         assert len(connects) == 1
         assert second.sent_text == []
-        assert events[-1]["response"]["error"]["code"] == "stream_incomplete"
         settle.assert_awaited_once()
         assert settle.await_args is not None
         assert settle.await_args.kwargs["upstream_close_code"] == 1000

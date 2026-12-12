@@ -4367,11 +4367,22 @@ class _HTTPBridgeStreamingMixin:
         )
         request_state.propagate_http_errors = propagate_http_errors
 
-        async def wait_for_reader_close_replay(*, downstream_response_id: str) -> tuple[bool, str | None]:
-            # Keep the consumer attached while the reader reconnects and resends.
-            while request_state.pending_close_replay:
+        async def wait_for_reader_close_replay(
+            *,
+            downstream_response_id: str,
+            previous_close_generation: int | None = None,
+        ) -> tuple[bool, str | None]:
+            # Keep the consumer attached while the reader reconnects, resends,
+            # or finishes settling a terminal close.
+            while request_state.pending_close_replay or request_state.pending_reader_terminal_settlement:
                 if clock.monotonic() >= request_deadline:
-                    recovery = "clean-close" if request_state.pending_close_replay == "clean" else "transport"
+                    if request_state.pending_close_replay:
+                        recovery = "clean-close" if request_state.pending_close_replay == "clean" else "transport"
+                        detail_message = (
+                            f"HTTP responses session bridge {recovery} recovery exceeded the request budget"
+                        )
+                    else:
+                        detail_message = "HTTP responses session bridge terminal settlement exceeded the request budget"
                     return (
                         False,
                         format_sse_event(
@@ -4379,13 +4390,18 @@ class _HTTPBridgeStreamingMixin:
                                 Mapping[str, JsonValue],
                                 response_failed_event(
                                     _HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL,
-                                    f"HTTP responses session bridge {recovery} recovery exceeded the request budget",
+                                    detail_message,
                                     response_id=downstream_response_id,
                                 ),
                             )
                         ),
                     )
                 await scheduler.sleep(0.01)
+            if (
+                previous_close_generation is not None
+                and request_state.close_replay_generation == previous_close_generation
+            ):
+                return False, None
             return request_state.close_replay_result is True, None
 
         async def retry_precreated_for_idle_recovery(
@@ -4402,12 +4418,17 @@ class _HTTPBridgeStreamingMixin:
             close_generation = request_state.close_replay_generation
             try:
                 retried = await self._retry_http_bridge_precreated_request(session, restart_reader=True)
-                # The durable check can yield while the reader claims this close.
-                # Do not mistake an older successful replay for a new claim.
+                # The durable check can yield while the reader claims this close
+                # or terminal settlement. Do not mistake an older replay for it.
                 if not retried and (
-                    request_state.pending_close_replay or request_state.close_replay_generation != close_generation
+                    request_state.pending_close_replay
+                    or request_state.pending_reader_terminal_settlement
+                    or request_state.close_replay_generation != close_generation
                 ):
-                    return await wait_for_reader_close_replay(downstream_response_id=downstream_response_id)
+                    return await wait_for_reader_close_replay(
+                        downstream_response_id=downstream_response_id,
+                        previous_close_generation=close_generation,
+                    )
                 return retried, None
             except UpstreamWebSocketTransportError as exc:
                 if PROMETHEUS_AVAILABLE and stream_idle_timeout_total is not None:
@@ -4793,6 +4814,7 @@ class _HTTPBridgeStreamingMixin:
                 *,
                 downstream_response_id: str,
                 revoke_queue_if_inactive: bool,
+                allow_reader_settlement_suppression: bool = True,
             ) -> bool:
                 nonlocal completed_delivery_suppression_logged, keepalive_count
 
@@ -4801,7 +4823,18 @@ class _HTTPBridgeStreamingMixin:
                     completed_delivery_owns_queue = completed_delivery_scope is not None and (
                         completed_delivery_scope.active or completed_delivery_scope.terminal_enqueued
                     )
-                    if completed_delivery_owns_queue:
+                    reader_owns_settlement = revoke_queue_if_inactive and (
+                        (request_state.event_queue is not None and not request_state.event_queue.empty())
+                        or (
+                            allow_reader_settlement_suppression
+                            and clock.monotonic() < request_deadline
+                            and (
+                                request_state.pending_reader_terminal_settlement
+                                or bool(request_state.pending_close_replay)
+                            )
+                        )
+                    )
+                    if completed_delivery_owns_queue or reader_owns_settlement:
                         keepalive_count = 0
                     elif revoke_queue_if_inactive:
                         # The terminal idle timeout and completed queue claim
@@ -4819,7 +4852,7 @@ class _HTTPBridgeStreamingMixin:
                         max(0.0, clock.monotonic() - request_state.started_at),
                     )
                     completed_delivery_suppression_logged = True
-                return completed_delivery_owns_queue
+                return completed_delivery_owns_queue or reader_owns_settlement
 
             def stream_idle_keepalive(*, downstream_response_id: str) -> str | None:
                 nonlocal keepalive_sent, yielded_any
@@ -4954,6 +4987,7 @@ class _HTTPBridgeStreamingMixin:
                                         if await completed_delivery_suppresses_idle_timeout(
                                             downstream_response_id=downstream_response_id,
                                             revoke_queue_if_inactive=True,
+                                            allow_reader_settlement_suppression=False,
                                         ):
                                             keepalive_event = stream_idle_keepalive(
                                                 downstream_response_id=downstream_response_id,
@@ -5099,6 +5133,7 @@ class _HTTPBridgeStreamingMixin:
                                             if await completed_delivery_suppresses_idle_timeout(
                                                 downstream_response_id=downstream_response_id,
                                                 revoke_queue_if_inactive=True,
+                                                allow_reader_settlement_suppression=False,
                                             ):
                                                 keepalive_event = stream_idle_keepalive(
                                                     downstream_response_id=downstream_response_id,

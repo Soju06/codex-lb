@@ -1098,6 +1098,7 @@ class _WebSocketRequestState:
     pending_close_replay: Literal["clean", "transport"] | None = None
     close_replay_result: bool | None = None
     close_replay_generation: int | None = None
+    pending_reader_terminal_settlement: bool = False
     auth_replay_count: int = 0
     auth_replay_counts_by_account: dict[str, int] = field(default_factory=dict)
     force_refresh_account_id: str | None = None

@@ -2084,6 +2084,18 @@ class _HTTPBridgeUpstreamEventsMixin:
         receive_task: asyncio.Task[tuple[UpstreamWebSocketMessage, str | None]] | None = None
         wakeup_task: asyncio.Task[bool] | None = None
         reader_failure_retry_circuit_attempt_selection: _HTTPBridgeRetryCircuitAttemptSelection | None = None
+        reader_settled_states: list[_WebSocketRequestState] = []
+
+        def claim_reader_terminal_settlement_locked() -> None:
+            for pending_state in session.pending_requests:
+                if not pending_state.pending_reader_terminal_settlement:
+                    pending_state.pending_reader_terminal_settlement = True
+                    reader_settled_states.append(pending_state)
+
+        def clear_reader_terminal_settlement() -> None:
+            for settled_state in reader_settled_states:
+                settled_state.pending_reader_terminal_settlement = False
+            reader_settled_states.clear()
 
         async def receive_terminal_message() -> tuple[UpstreamWebSocketMessage, str | None]:
             try:
@@ -2363,6 +2375,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     continue
 
                 async with session.pending_lock:
+                    claim_reader_terminal_settlement_locked()
                     archive_request_state = session.pending_requests[0] if len(session.pending_requests) == 1 else None
                     response_events_seen = max(
                         (request_state.response_event_count for request_state in session.pending_requests),
@@ -2420,6 +2433,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                 elif not terminal_transport_loss and replay_allowed and not accepted_response_pending:
                     retried = await self._retry_http_bridge_precreated_request(session)
                 if retried:
+                    async with session.pending_lock:
+                        clear_reader_terminal_settlement()
                     continue
                 # A missing close frame is transport evidence, not account
                 # evidence. Response progress still blocks replay, but does not
@@ -2484,12 +2499,13 @@ class _HTTPBridgeUpstreamEventsMixin:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            if reader_failure_retry_circuit_attempt_selection is None:
-                # A receive/processing exception can jump here before the
-                # ordinary timeout or close branches publish their snapshot.
-                # Capture before waiting for lifecycle ownership so a
-                # concurrent recovery cannot replace the failed physical send.
-                async with session.pending_lock:
+            async with session.pending_lock:
+                claim_reader_terminal_settlement_locked()
+                if reader_failure_retry_circuit_attempt_selection is None:
+                    # A receive/processing exception can jump here before the
+                    # ordinary timeout or close branches publish their snapshot.
+                    # Capture before waiting for lifecycle ownership so a
+                    # concurrent recovery cannot replace the failed physical send.
                     reader_failure_retry_circuit_attempt_selection = (
                         _http_bridge_retry_circuit_attempt_selection_for_pending_requests(
                             tuple(session.pending_requests)
@@ -2532,6 +2548,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             # swapping ``session.upstream``.
             if session.upstream is relay_upstream:
                 session.closed = True
+            clear_reader_terminal_settlement()
             await _cancel_http_bridge_reader_child(
                 wakeup_task,
                 label="HTTP bridge reader wakeup wait",

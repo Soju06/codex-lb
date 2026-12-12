@@ -135,6 +135,7 @@ from app.modules.proxy._service.http_bridge.owner_forwarding import (
 )
 from app.modules.proxy._service.http_bridge.owner_replay import retains_owner_bound_tool_context
 from app.modules.proxy._service.http_bridge.quarantine import (
+    _http_bridge_local_failure_fence,
     _http_bridge_quarantine_clear_fence,
     _http_bridge_session_key_poison_quarantined,
     _http_bridge_session_key_quarantined,
@@ -2344,6 +2345,7 @@ class _HTTPBridgeStreamingMixin:
         verified_stale_anchor_circuit_key: _HTTPBridgeSessionKey | None = None
         verified_stale_anchor_generation: tuple[int, float, int, float, int, float, float] | None = None
         verified_stale_anchor_quarantine_generation: int | None = None
+        verified_stale_anchor_quarantine_local_failure_fence: int | None = None
 
         def raw_fallback_requires_bridge_owner() -> bool:
             # Raw HTTP retries the original payload, even when only a projection
@@ -3911,6 +3913,8 @@ class _HTTPBridgeStreamingMixin:
                 recovery_session: "_HTTPBridgeSession",
             ) -> None:
                 nonlocal verified_stale_anchor_quarantine_generation
+                nonlocal verified_stale_anchor_quarantine_local_failure_fence
+                verified_stale_anchor_quarantine_local_failure_fence = _http_bridge_local_failure_fence(self)
 
                 # Provenance-aware capture: the completion's clear fences a
                 # poison entry on its poison provenance, so capturing the raw
@@ -4585,6 +4589,9 @@ class _HTTPBridgeStreamingMixin:
                     )
                     retry_request_state.verified_stale_anchor_quarantine_generation = (
                         verified_stale_anchor_quarantine_generation
+                    )
+                    retry_request_state.verified_stale_anchor_quarantine_local_failure_fence = (
+                        verified_stale_anchor_quarantine_local_failure_fence
                     )
                 # Keep the durable operation identity attached to the
                 # server-owned recovery attempt. Re-registering the same

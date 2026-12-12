@@ -426,6 +426,7 @@ class DurableBridgeSessionCoordinator:
         allow_takeover: bool,
         owner_process_epoch: str,
         force_owner_epoch_advance: bool = False,
+        should_commit: Callable[[], bool] | None = None,
     ) -> DurableBridgeLookup:
         api_key_scope = durable_bridge_api_key_scope(api_key_id)
         async with self._session() as session:
@@ -443,6 +444,7 @@ class DurableBridgeSessionCoordinator:
                 allow_takeover=allow_takeover,
                 owner_process_epoch=owner_process_epoch,
                 force_owner_epoch_advance=force_owner_epoch_advance,
+                should_commit=should_commit,
             )
         return _to_lookup(snapshot)
 

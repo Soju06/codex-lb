@@ -1192,10 +1192,20 @@ class AutomationsService:
             ):
                 continue
 
+            request_status = account.status
+            request_deactivation_reason = account.deactivation_reason
+            request_reset_at = account.reset_at
+            request_blocked_at = account.blocked_at
+            request_refresh_token_encrypted = account.refresh_token_encrypted
             try:
                 attempt_count += 1
                 last_attempted_account_id = account_id
                 account = await self._auth_manager.ensure_fresh(account)
+                request_status = account.status
+                request_deactivation_reason = account.deactivation_reason
+                request_reset_at = account.reset_at
+                request_blocked_at = account.blocked_at
+                request_refresh_token_encrypted = account.refresh_token_encrypted
                 access_token = self._encryptor.decrypt(account.access_token_encrypted)
                 route = await _resolve_upstream_route_for_account(
                     account,
@@ -1276,7 +1286,15 @@ class AutomationsService:
                     error_code=error_code,
                     error_message=error_message,
                 )
-                await self._mark_permanent_account_failure(account, error_code)
+                await self._mark_permanent_account_failure(
+                    account,
+                    error_code,
+                    expected_status=request_status,
+                    expected_deactivation_reason=request_deactivation_reason,
+                    expected_reset_at=request_reset_at,
+                    expected_blocked_at=request_blocked_at,
+                    expected_refresh_token_encrypted=request_refresh_token_encrypted,
+                )
                 if self._is_retryable_account_failure(error_code):
                     continue
                 break
@@ -2139,12 +2157,40 @@ class AutomationsService:
                 exc_info=True,
             )
 
-    async def _mark_permanent_account_failure(self, account: Account, error_code: str | None) -> None:
+    async def _mark_permanent_account_failure(
+        self,
+        account: Account,
+        error_code: str | None,
+        *,
+        expected_status: AccountStatus | None = None,
+        expected_deactivation_reason: str | None = None,
+        expected_reset_at: int | None = None,
+        expected_blocked_at: int | None = None,
+        expected_refresh_token_encrypted: bytes | None = None,
+    ) -> None:
         if error_code not in PERMANENT_FAILURE_CODES:
             return
         status = account_status_for_permanent_failure(error_code)
         reason = PERMANENT_FAILURE_CODES[error_code]
-        updated = await self._accounts_repository.update_status(account.id, status, reason)
+        if expected_status is None:
+            expected_status = account.status
+            expected_deactivation_reason = account.deactivation_reason
+            expected_reset_at = account.reset_at
+            expected_blocked_at = account.blocked_at
+        if expected_refresh_token_encrypted is None:
+            expected_refresh_token_encrypted = account.refresh_token_encrypted
+        updated = await self._accounts_repository.update_status_if_current(
+            account.id,
+            status,
+            reason,
+            None,
+            blocked_at=None,
+            expected_status=expected_status,
+            expected_deactivation_reason=expected_deactivation_reason,
+            expected_reset_at=expected_reset_at,
+            expected_blocked_at=expected_blocked_at,
+            expected_refresh_token_encrypted=expected_refresh_token_encrypted,
+        )
         if not updated:
             return
         account.status = status

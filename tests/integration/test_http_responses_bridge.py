@@ -24,7 +24,12 @@ from sqlalchemy import select, update
 import app.core.middleware.dashboard_overrides as dashboard_overrides_middleware_module
 import app.modules.proxy.load_balancer as load_balancer_module
 import app.modules.proxy.service as proxy_module
+from app.core.clients.proxy_websocket import (
+    UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
+    UpstreamWebSocketTransportError,
+)
 from app.core.clients.proxy_websocket import UpstreamWebSocketMessage as _FakeUpstreamMessage
+from app.core.clock import REAL_CLOCK, REAL_SCHEDULER
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import Settings
 from app.core.openai.model_registry import ModelRegistry
@@ -38,6 +43,7 @@ from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import (
     Account,
     AccountStatus,
+    ApiKeyUsageReservation,
     DashboardSettings,
     HttpBridgeSessionRecord,
     HttpBridgeSessionState,
@@ -48,7 +54,10 @@ from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
 from app.modules.proxy._service import support as proxy_support
 from app.modules.proxy._service.http_bridge import helpers as http_bridge_helpers_module
+from app.modules.proxy._service.http_bridge import mixin as http_bridge_mixin_module
+from app.modules.proxy._service.http_bridge import owner_forwarding as http_bridge_owner_forwarding_module
 from app.modules.proxy._service.http_bridge import quarantine as http_bridge_quarantine_module
+from app.modules.proxy._service.http_bridge import request_submit as http_bridge_request_submit_module
 from app.modules.proxy._service.http_bridge import retry_circuit as http_bridge_retry_circuit_module
 from app.modules.proxy._service.http_bridge import streaming as http_bridge_streaming_module
 from app.modules.proxy._service.http_bridge import upstream_events as http_bridge_upstream_events_module
@@ -59,6 +68,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
 )
 from app.modules.proxy.affinity import _codex_session_selection_key
 from app.modules.proxy.durable_bridge_repository import DurableBridgeRepository
+from app.modules.proxy.http_bridge_event_batcher import TerminalOperationEventAppendResult
 from app.modules.proxy.load_balancer import (
     CONTINUITY_OWNER_POLICY_CONFLICT,
     CONTINUITY_OWNER_UNAVAILABLE,
@@ -67,6 +77,7 @@ from app.modules.proxy.load_balancer import (
 )
 from app.modules.proxy.sticky_repository import StickySessionsRepository
 from app.modules.usage.repository import AdditionalUsageRepository
+from tests.simulation.virtual_time import VirtualClock, VirtualScheduler
 
 pytestmark = pytest.mark.integration
 _TEST_SYNC_TIMEOUT_SECONDS = 5.0
@@ -1598,6 +1609,36 @@ class _FailingSendThenCloseUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
         raise RuntimeError("socket closed during send")
 
 
+class _LivenessFailOnSecondSendUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
+    """Leave the first request queued, then fail the next send as liveness loss."""
+
+    def __init__(self) -> None:
+        super().__init__(response_id_prefix="resp_bridge_liveness_queue")
+        self.first_response_queued = asyncio.Event()
+
+    async def send_text(self, text: str) -> None:
+        self.sent_text.append(text)
+        if len(self.sent_text) > 1:
+            raise UpstreamWebSocketTransportError(
+                "Codex upstream websocket send failed: heartbeat expired",
+                error_code=UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
+            )
+        response_id = f"{self.response_id_prefix}_1"
+        await self._messages.put(
+            _FakeUpstreamMessage(
+                "text",
+                text=json.dumps(
+                    {
+                        "type": "response.created",
+                        "response": {"id": response_id, "object": "response", "status": "in_progress"},
+                    },
+                    separators=(",", ":"),
+                ),
+            )
+        )
+        self.first_response_queued.set()
+
+
 def _make_dummy_bridge_session(session_key: proxy_module._HTTPBridgeSessionKey) -> proxy_module._HTTPBridgeSession:
     async def _close() -> None:
         return None
@@ -1690,7 +1731,8 @@ async def test_http_bridge_routing_hint_is_first_handshake_only(async_client, mo
     account_id = await _import_account(async_client, "acc_hint_reuse", "hint-reuse@example.com")
     account = await _get_account(account_id)
     upstream = _FakeBridgeUpstreamWebSocket("resp_hint_reuse")
-    handshakes: list[NativeWebSocketRequest] = []
+    handshake_headers: list[dict[str, str]] = []
+    python_handshake_headers: list[dict[str, str]] = []
 
     async def select_account(self, deadline, **kwargs):
         return AccountSelection(account=account, error_message=None, error_code=None)
@@ -1712,12 +1754,27 @@ async def test_http_bridge_routing_hint_is_first_handshake_only(async_client, mo
     native_socket.response_header = upstream.response_header
 
     async def connect_native(request: NativeWebSocketRequest):
-        handshakes.append(request)
+        handshake_headers.append(dict(request.headers))
         return native_socket
+
+    async def receive_python():
+        message = await upstream.receive()
+        assert message.kind == "text" and message.text is not None
+        return message.text
+
+    async def connect_python(_url, *, additional_headers, **_kwargs):
+        python_handshake_headers.append(dict(additional_headers))
+        return SimpleNamespace(
+            send=upstream.send_text,
+            recv=receive_python,
+            close=close_native,
+            response=SimpleNamespace(headers={}),
+        )
 
     native_client = Mock()
     native_client.websocket = connect_native
     monkeypatch.setattr(websocket_client, "discover_native_egress_client", lambda: native_client)
+    monkeypatch.setattr(websocket_client, "websocket_connect", connect_python)
     monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", select_account)
     monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
 
@@ -1750,8 +1807,9 @@ async def test_http_bridge_routing_hint_is_first_handshake_only(async_client, mo
 
     # Then the first header remains; second-frame tier absence never reconnects.
     assert any(event["type"] == "response.completed" for event in second)
-    assert len(handshakes) == 1
-    assert handshakes[0].headers.get("x-codex-routing-hint") == "model=gpt-5.4;tier=priority"
+    assert len(handshake_headers) == 1
+    assert python_handshake_headers == []
+    assert handshake_headers[0].get("x-codex-routing-hint") == "model=gpt-5.4;tier=priority"
     frames = [json.loads(text) for text in upstream.sent_text]
     assert len(frames) == 2
     assert frames[0]["service_tier"] == "priority"
@@ -3436,7 +3494,9 @@ async def test_v1_responses_http_bridge_generated_turn_state_fails_closed_withou
 
     with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
         await service._get_or_create_http_bridge_session(
-            proxy_module._HTTPBridgeSessionKey("turn_state_header", "http_turn_missing_alias", None),
+            proxy_module._HTTPBridgeSessionKey(
+                "turn_state_header", "http_turn_missing_alias", None, synthesized_turn_state=True
+            ),
             headers={"x-codex-turn-state": "http_turn_missing_alias"},
             affinity=proxy_module._AffinityPolicy(
                 key="http_turn_missing_alias",
@@ -5464,6 +5524,142 @@ async def test_forwarded_priority_prompt_cache_mismatch_forks_on_canonical_owner
 
 
 @pytest.mark.asyncio
+async def test_signed_forward_preserves_generated_turn_state_provenance(
+    async_client,
+    app_instance,
+    monkeypatch,
+):
+    from dataclasses import replace
+
+    from app.modules.proxy import api as proxy_api_module
+    from app.modules.proxy.http_bridge_forwarding import (
+        HTTP_BRIDGE_SIGNATURE_V2_HEADER,
+        HTTPBridgeForwardContext,
+        build_owner_forward_headers,
+    )
+
+    target_settings = _make_app_settings(enabled=True, instance_id="instance-b")
+    _install_proxy_settings(
+        monkeypatch,
+        app_settings=target_settings,
+        dashboard_settings=_make_dashboard_settings(),
+    )
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: target_settings)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_forwarded_generated",
+        "http-bridge-forwarded-generated@example.com",
+    )
+    account = await _get_account(account_id)
+    service = get_proxy_service_for_app(app_instance)
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline, kwargs
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    upstream = _TurnStateBridgeUpstreamWebSocket("upstream_turn_state_forwarded_generated")
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        return upstream
+
+    async def fail_legacy_stream(*args, **kwargs):
+        del args, kwargs
+        raise AssertionError("legacy core_stream_responses path must not be used when HTTP bridge is enabled")
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fail_legacy_stream)
+
+    session_id = "sid-forwarded-generated"
+    turn_state = "http_turn_forwarded_generated"
+    payload = proxy_module.ResponsesRequest(
+        model="gpt-5.1",
+        instructions="Return exactly OK.",
+        input=[{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}],
+    )
+    forward_context = HTTPBridgeForwardContext(
+        origin_instance="instance-a",
+        target_instance=target_settings.http_responses_session_bridge_instance_id,
+        codex_session_affinity=True,
+        downstream_turn_state=turn_state,
+        downstream_turn_state_synthesized=True,
+        original_request_unanchored=True,
+        original_affinity_kind="session_header",
+        original_affinity_key=session_id,
+    )
+    owner_headers = build_owner_forward_headers(
+        headers={"x-request-id": "forwarded-generated-request"},
+        payload=payload,
+        context=forward_context,
+    )
+
+    response = await async_client.post(
+        "/internal/bridge/responses",
+        json=payload.model_dump_for_forwarding(),
+        headers=owner_headers,
+    )
+
+    assert response.status_code == 200, response.text
+    assert '"type":"response.completed"' in response.text
+    session_key = proxy_module._HTTPBridgeSessionKey("session_header", session_id, None)
+    owner_session = service._http_bridge_sessions[session_key]
+    assert turn_state in owner_session.downstream_turn_state_aliases
+    assert turn_state in owner_session.synthesized_downstream_turn_state_aliases
+
+    # The origin relayed turn one and has no local record that this echoed
+    # value was generated. The owner must recover provenance from its alias.
+    original_stream_events = service._stream_http_bridge_session_events
+    owner_provenance: list[bool] = []
+
+    async def capture_owner_provenance(session, *, request_state, **kwargs):
+        owner_provenance.append(request_state.downstream_turn_state_synthesized)
+        async for event in original_stream_events(session, request_state=request_state, **kwargs):
+            yield event
+
+    monkeypatch.setattr(service, "_stream_http_bridge_session_events", capture_owner_provenance)
+    echoed_headers = build_owner_forward_headers(
+        headers={"x-request-id": "forwarded-generated-echo", "x-codex-turn-state": turn_state},
+        payload=payload,
+        context=replace(
+            forward_context,
+            downstream_turn_state_synthesized=False,
+            original_request_unanchored=False,
+        ),
+    )
+    echoed_response = await async_client.post(
+        "/internal/bridge/responses",
+        json=payload.model_dump_for_forwarding(),
+        headers=echoed_headers,
+    )
+    assert echoed_response.status_code == 200, echoed_response.text
+    assert '"type":"response.completed"' in echoed_response.text
+    assert owner_provenance == [True]
+
+    echoed_headers.pop(HTTP_BRIDGE_SIGNATURE_V2_HEADER)
+    echoed_headers["x-request-id"] = "forwarded-generated-legacy-echo"
+    legacy_response = await async_client.post(
+        "/internal/bridge/responses",
+        json=payload.model_dump_for_forwarding(),
+        headers=echoed_headers,
+    )
+    assert legacy_response.status_code == 200, legacy_response.text
+    assert owner_provenance == [True, False]
+
+
+@pytest.mark.asyncio
 async def test_forwarded_recovery_uses_durable_owner_and_strips_stale_affinity(
     async_client,
     app_instance,
@@ -5643,6 +5839,7 @@ async def test_forwarded_recovery_uses_durable_owner_and_strips_stale_affinity(
     recovery_session = service._http_bridge_sessions[recovery_session_key]
     assert recovery_session.account.id == account.id
     assert recovered_turn_state in recovery_session.downstream_turn_state_aliases
+    assert recovered_turn_state not in recovery_session.synthesized_downstream_turn_state_aliases
 
 
 @pytest.mark.asyncio
@@ -14472,6 +14669,280 @@ async def test_v1_responses_http_bridge_cancellation_releases_queued_slot(async_
 
 
 @pytest.mark.asyncio
+async def test_v1_responses_session_header_live_draining_foreign_lease_keeps_retryable_drain_error(
+    async_client,
+    app_instance,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live foreign DRAINING lease cannot be taken over, so the owner's
+    retryable 503 ``bridge_drain_active`` must survive instead of the local
+    claim's 409 ``bridge_instance_mismatch``.
+    """
+    _install_bridge_settings_with_limits(
+        monkeypatch,
+        enabled=True,
+        instance_id="instance-b",
+        instance_ring=["instance-a", "instance-b"],
+    )
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_live_drain_lease",
+        "http-bridge-live-drain-lease@example.com",
+    )
+    service = get_proxy_service_for_app(app_instance)
+    session_header = "live-drain-lease-session"
+    await service._durable_bridge.claim_live_session(
+        session_key_kind="session_header",
+        session_key_value=session_header,
+        api_key_id=None,
+        instance_id="instance-a",
+        owner_process_epoch="remote-process",
+        lease_ttl_seconds=60.0,
+        account_id=account_id,
+        model="gpt-5.1",
+        service_tier=None,
+        latest_turn_state=None,
+        latest_response_id=None,
+        allow_takeover=True,
+    )
+    async with SessionLocal() as db_session:
+        assert await DurableBridgeRepository(db_session).mark_owner_draining(instance_id="instance-a") == 1
+
+    class Ring:
+        async def list_active(self, *, require_endpoint: bool = False) -> list[str]:
+            return ["instance-a", "instance-b"]
+
+        async def resolve_endpoint(self, instance_id: str) -> str:
+            assert instance_id == "instance-a"
+            return "http://instance-a"
+
+    forward_calls = 0
+    connect_calls = 0
+
+    async def fake_forward_http_bridge_request_to_owner(
+        *, owner_forward: proxy_module._HTTPBridgeOwnerForward, **_kwargs: Any
+    ) -> AsyncGenerator[str, None]:
+        nonlocal forward_calls
+        forward_calls += 1
+        assert owner_forward.owner_instance == "instance-a"
+        raise http_bridge_owner_forwarding_module._OwnerForwardRequestError(
+            proxy_module.ProxyResponseError(
+                503,
+                proxy_module.openai_error(
+                    "bridge_drain_active",
+                    "HTTP bridge owner is draining",
+                    error_type="server_error",
+                ),
+                local_pre_dispatch_refusal=True,
+            ),
+            outcome=http_bridge_owner_forwarding_module._OwnerForwardOutcome.RECEIVER_REJECTED,
+        )
+        yield ""
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        nonlocal connect_calls
+        del headers, access_token, account_id_header, base_url, session
+        connect_calls += 1
+        return _FakeBridgeUpstreamWebSocket("resp_live_drain_lease")
+
+    async def fake_ensure_fresh_with_budget(self, account, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return account
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    original_ring = service._ring_membership
+    service._ring_membership = cast(Any, Ring())
+    monkeypatch.setattr(
+        service,
+        "_forward_http_bridge_request_to_owner",
+        fake_forward_http_bridge_request_to_owner,
+    )
+    try:
+        response = await async_client.post(
+            "/v1/responses",
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": "continue",
+            },
+            headers={"x-codex-session-id": session_header},
+        )
+    finally:
+        service._ring_membership = original_ring
+
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == "bridge_drain_active"
+    assert forward_calls == 1
+    assert connect_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_session_header_trusted_drain_refusal_rebinds_locally_and_settles_reservation(
+    async_client,
+    app_instance,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A trusted pre-dispatch drain refusal with no blocking lease lets the
+    bootstrap request complete locally exactly once, on the original API-key
+    reservation, which is settled rather than released or re-reserved.
+    """
+    _install_bridge_settings_with_limits(
+        monkeypatch,
+        enabled=True,
+        instance_id="instance-b",
+        instance_ring=["instance-a", "instance-b"],
+    )
+    await _import_account(
+        async_client,
+        "acc_http_bridge_drain_rebind_route",
+        "http-bridge-drain-rebind-route@example.com",
+    )
+    response = await async_client.put("/api/settings", json={"apiKeyAuthEnabled": True})
+    assert response.status_code == 200
+    response = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "drain-rebind-route-key",
+            "limits": [{"limitType": "total_tokens", "limitWindow": "daily", "maxValue": 1_000_000}],
+        },
+    )
+    assert response.status_code == 200, response.text
+    api_key_id = response.json()["id"]
+    auth_headers = {"Authorization": f"Bearer {response.json()['key']}"}
+
+    service = get_proxy_service_for_app(app_instance)
+    session_header = "drain-rebind-route-session"
+    upstream = _FakeBridgeUpstreamWebSocket("resp_drain_rebind_route")
+    reserved_ids: list[str] = []
+    finalized_ids: list[str] = []
+    released_ids: list[str] = []
+    finalize_done = asyncio.Event()
+    forward_calls = 0
+
+    api_keys_service_cls = proxy_module.ApiKeysService
+    original_enforce = api_keys_service_cls._enforce_limits_for_request_once
+    original_finalize = api_keys_service_cls.finalize_usage_reservation
+    original_release = api_keys_service_cls.release_usage_reservation
+
+    async def spy_enforce(self, key_id, **kwargs):
+        reservation = await original_enforce(self, key_id, **kwargs)
+        if reservation is not None:
+            reserved_ids.append(reservation.reservation_id)
+        return reservation
+
+    async def spy_finalize(self, reservation_id, **kwargs):
+        result = await original_finalize(self, reservation_id, **kwargs)
+        finalized_ids.append(reservation_id)
+        finalize_done.set()
+        return result
+
+    async def spy_release(self, reservation_id):
+        released_ids.append(reservation_id)
+        return await original_release(self, reservation_id)
+
+    class Ring:
+        async def list_active(self, *, require_endpoint: bool = False) -> list[str]:
+            return ["instance-a", "instance-b"]
+
+        async def resolve_endpoint(self, instance_id: str) -> str:
+            assert instance_id == "instance-a"
+            return "http://instance-a"
+
+    async def fake_forward_http_bridge_request_to_owner(
+        *, owner_forward: proxy_module._HTTPBridgeOwnerForward, **_kwargs: Any
+    ) -> AsyncGenerator[str, None]:
+        nonlocal forward_calls
+        forward_calls += 1
+        raise http_bridge_owner_forwarding_module._OwnerForwardRequestError(
+            proxy_module.ProxyResponseError(
+                503,
+                proxy_module.openai_error(
+                    "bridge_drain_active",
+                    "HTTP bridge owner is draining",
+                    error_type="server_error",
+                ),
+                local_pre_dispatch_refusal=True,
+            ),
+            outcome=http_bridge_owner_forwarding_module._OwnerForwardOutcome.RECEIVER_REJECTED,
+        )
+        yield ""
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        return upstream
+
+    async def fake_ensure_fresh_with_budget(self, account, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return account
+
+    async def owner_is_instance_a(key, settings, ring_membership=None):
+        del key, settings, ring_membership
+        return "instance-a"
+
+    monkeypatch.setattr(http_bridge_mixin_module, "_http_bridge_owner_instance", owner_is_instance_a)
+    monkeypatch.setattr(api_keys_service_cls, "_enforce_limits_for_request_once", spy_enforce)
+    monkeypatch.setattr(api_keys_service_cls, "finalize_usage_reservation", spy_finalize)
+    monkeypatch.setattr(api_keys_service_cls, "release_usage_reservation", spy_release)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+    monkeypatch.setattr(service, "_forward_http_bridge_request_to_owner", fake_forward_http_bridge_request_to_owner)
+
+    original_ring = service._ring_membership
+    service._ring_membership = cast(Any, Ring())
+    try:
+        response = await async_client.post(
+            "/v1/responses",
+            headers={**auth_headers, "x-codex-session-id": session_header},
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": "continue",
+            },
+        )
+    finally:
+        service._ring_membership = original_ring
+
+    from app.modules.proxy.durable_bridge_repository import durable_bridge_api_key_scope
+
+    await asyncio.wait_for(finalize_done.wait(), timeout=5.0)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "completed"
+    assert forward_calls == 1
+    assert len(upstream.sent_text) == 1
+    assert len(reserved_ids) == 1
+    assert finalized_ids == reserved_ids
+    assert released_ids == []
+    async with SessionLocal() as db_session:
+        reservation_stmt = select(ApiKeyUsageReservation).where(ApiKeyUsageReservation.api_key_id == api_key_id)
+        rows = (await db_session.execute(reservation_stmt)).scalars().all()
+        lease_stmt = select(HttpBridgeSessionRecord).where(
+            HttpBridgeSessionRecord.session_key_kind == "session_header",
+            HttpBridgeSessionRecord.session_key_value == session_header,
+            HttpBridgeSessionRecord.api_key_scope == durable_bridge_api_key_scope(api_key_id),
+        )
+        lease_rows = (await db_session.execute(lease_stmt)).scalars().all()
+    assert [(row.id, row.status) for row in rows] == [(reserved_ids[0], "finalized")]
+    assert len(lease_rows) == 1
+    assert lease_rows[0].owner_instance_id == "instance-b"
+
+
+@pytest.mark.asyncio
 async def test_v1_responses_http_bridge_ambiguous_send_failure_does_not_restart_reader(
     async_client,
     monkeypatch,
@@ -17049,6 +17520,703 @@ async def test_v1_responses_http_bridge_stream_cancel_retires_session(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("per_request", [False, True])
+async def test_v1_responses_http_bridge_budget_exhaustion_after_first_event_stays_sse(
+    async_client,
+    app_instance,
+    monkeypatch: pytest.MonkeyPatch,
+    per_request: bool,
+) -> None:
+    class CreatedThenOversizedEventUpstream(_FakeBridgeUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            if len(self.sent_text) >= 1:
+                await super().send_text(text)
+                return
+            self.sent_text.append(text)
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.created",
+                            "response": {
+                                "id": "resp_budget_after_commit",
+                                "object": "response",
+                                "status": "in_progress",
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+
+        async def emit_oversized_event(self) -> None:
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.output_text.delta",
+                            "response_id": "resp_budget_after_commit",
+                            "delta": "x" * 2048,
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_budget_after_commit",
+        "http-bridge-budget-after-commit@example.com",
+    )
+    account = await _get_account(account_id)
+    upstream = CreatedThenOversizedEventUpstream()
+    budget = http_bridge_request_submit_module._HTTPBridgeLiveEventQueueByteBudget(
+        max_bytes=16_384 if per_request else 2048
+    )
+    normalize_raised_proxy_error = Mock(wraps=http_bridge_streaming_module._partial_output_proxy_error_event_block)
+    connect_count = 0
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline, kwargs
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        nonlocal connect_count
+        connect_count += 1
+        return upstream
+
+    if per_request:
+        monkeypatch.setattr(http_bridge_request_submit_module, "_HTTP_BRIDGE_LIVE_EVENT_QUEUE_REQUEST_BYTES", 1024)
+    monkeypatch.setattr(
+        http_bridge_request_submit_module,
+        "_HTTP_BRIDGE_LIVE_EVENT_QUEUE_BYTE_BUDGET",
+        budget,
+    )
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+    monkeypatch.setattr(
+        http_bridge_streaming_module,
+        "_partial_output_proxy_error_event_block",
+        normalize_raised_proxy_error,
+    )
+
+    emitted = False
+    first_send_paused = asyncio.Event()
+    release_first_send = asyncio.Event()
+
+    async def app_with_controlled_upstream(scope, receive, send):
+        async def send_and_release(message):
+            nonlocal emitted
+            await send(message)
+            body = message.get("body", b"")
+            if not emitted and b'"id":"resp_budget_after_commit"' in body and b'"type":"response.created"' in body:
+                emitted = True
+                await upstream.emit_oversized_event()
+                first_send_paused.set()
+                await release_first_send.wait()
+
+        await app_instance(scope, receive, send_and_release)
+
+    first_task: asyncio.Task[Any] | None = None
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app_with_controlled_upstream), base_url="http://testserver"
+        ) as client:
+            try:
+                first_task = asyncio.create_task(
+                    client.post(
+                        "/v1/responses",
+                        json={
+                            "model": "gpt-5.4",
+                            "instructions": "Return exactly OK.",
+                            "input": "exhaust the live event budget after response.created",
+                            "prompt_cache_key": "budget-after-commit",
+                            "stream": True,
+                        },
+                    )
+                )
+                await asyncio.wait_for(first_send_paused.wait(), timeout=3.0)
+                # Run a healthy sibling on the same session while the first request
+                # remains blocked at the ASGI send boundary after overflow.
+                sibling_response = await asyncio.wait_for(
+                    client.post(
+                        "/v1/responses",
+                        json={
+                            "model": "gpt-5.4",
+                            "instructions": "Return exactly OK.",
+                            "input": "healthy sibling on same session",
+                            "prompt_cache_key": "budget-after-commit",
+                            "stream": True,
+                        },
+                    ),
+                    timeout=3.0,
+                )
+                assert sibling_response.status_code == 200, sibling_response.text
+                sibling_frames = [
+                    parsed
+                    for block in sibling_response.text.split("\n\n")
+                    if block.strip()
+                    if (parsed := proxy_module.parse_sse_data_json(block)) is not None
+                    and parsed.get("type") != "codex.keepalive"
+                ]
+                _assert_created_text_delta_completed(sibling_frames)
+                assert connect_count == 1
+
+                release_first_send.set()
+                response = await asyncio.wait_for(first_task, timeout=3.0)
+            except BaseException:
+                release_first_send.set()
+                if first_task is not None and not first_task.done():
+                    first_task.cancel()
+                if first_task is not None:
+                    await asyncio.gather(first_task, return_exceptions=True)
+                raise
+    finally:
+        release_first_send.set()
+        if first_task is not None and not first_task.done():
+            first_task.cancel()
+        if first_task is not None:
+            await asyncio.gather(first_task, return_exceptions=True)
+
+    assert response.status_code == 200, response.text
+    assert emitted
+    frames = [
+        parsed
+        for block in response.text.split("\n\n")
+        if block.strip()
+        if (parsed := proxy_module.parse_sse_data_json(block)) is not None and parsed.get("type") != "codex.keepalive"
+    ]
+    assert [frame["type"] for frame in frames] == ["response.created", "response.failed"]
+    failure_response = frames[1]["response"]
+    assert isinstance(failure_response, dict)
+    failure_error = failure_response["error"]
+    assert isinstance(failure_error, dict)
+    assert failure_error["code"] == "upstream_unavailable"
+    assert connect_count == 1
+
+    assert budget.used_bytes == 0
+    normalize_raised_proxy_error.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("virtual", [False, True])
+@pytest.mark.parametrize("propagate_http_errors", [False, True])
+async def test_http_bridge_terminal_flush_overflow_preserves_prefix_and_fails(
+    async_client,
+    app_instance,
+    monkeypatch: pytest.MonkeyPatch,
+    virtual: bool,
+    propagate_http_errors: bool,
+) -> None:
+    account_id = await _import_account(async_client, "acc_flush_deadline", "flush-deadline@example.com")
+    service = get_proxy_service_for_app(app_instance)
+    clock = VirtualClock(monotonic_value=100.0) if virtual else REAL_CLOCK
+    scheduler = VirtualScheduler(clock) if isinstance(clock, VirtualClock) else REAL_SCHEDULER
+    monkeypatch.setattr(service, "_clock", clock)
+    monkeypatch.setattr(service, "_scheduler", scheduler)
+    monkeypatch.setattr(http_bridge_request_submit_module, "_HTTP_BRIDGE_LIVE_EVENT_QUEUE_REQUEST_BYTES", 512)
+    payload = proxy_module.ResponsesRequest(model="gpt-5.4", instructions="Return OK.", input="flush deadline")
+    api_key = _make_api_key_data(key_id="key_flush_deadline", assigned_account_ids=[account_id])
+    reservation = proxy_module.ApiKeyUsageReservationData(
+        reservation_id="res_flush_deadline",
+        key_id=api_key.id,
+        model=payload.model,
+    )
+    settled_calls: list[tuple[str, str]] = []
+    released_calls: list[str] = []
+
+    async def fake_settle_stream_api_key_usage(
+        current_api_key,
+        current_reservation,
+        settlement,
+        request_id,
+        **kwargs: Any,
+    ) -> bool:
+        del current_api_key, request_id, kwargs
+        if current_reservation is not None:
+            settled_calls.append((current_reservation.reservation_id, settlement.status))
+        return True
+
+    async def fake_release_reservation(current_request_state) -> None:
+        if current_request_state.api_key_reservation is not None:
+            released_calls.append(current_request_state.api_key_reservation.reservation_id)
+
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", fake_settle_stream_api_key_usage)
+    monkeypatch.setattr(service, "_release_websocket_request_state_reservation", fake_release_reservation)
+    request_state, _ = service._prepare_http_bridge_request(
+        payload, {}, api_key=api_key, api_key_reservation=reservation, request_id="req_flush_deadline"
+    )
+    session = _make_dummy_bridge_session(proxy_module._HTTPBridgeSessionKey("prompt_cache", "flush-deadline", None))
+    session.account = await _get_account(account_id)
+    session.pending_requests.append(request_state)
+    session.queued_request_count = 1
+    queue = request_state.event_queue
+    assert queue is not None
+    baseline_bytes = http_bridge_request_submit_module._HTTP_BRIDGE_LIVE_EVENT_QUEUE_BYTE_BUDGET.used_bytes
+    monkeypatch.setattr(service, "_submit_http_bridge_request", AsyncMock())
+    monkeypatch.setattr(service, "_http_bridge_precreated_retry_cooldown_seconds", AsyncMock(return_value=0.0))
+
+    async def dispatch(event: dict[str, Any]) -> None:
+        await service._process_http_bridge_upstream_text(session, json.dumps(event, separators=(",", ":")))
+
+    await dispatch({"type": "response.created", "response": {"id": "resp_flush_deadline", "status": "in_progress"}})
+    stream = service._stream_http_bridge_session_events(
+        session,
+        request_state=request_state,
+        text_data="{}",
+        queue_limit=8,
+        propagate_http_errors=propagate_http_errors,
+        downstream_turn_state=None,
+    )
+    try:
+        first = proxy_module.parse_sse_data_json(await anext(stream))
+        assert first is not None and first["type"] == "response.created"
+        assert request_state.event_queue_consumer_started
+        for event in (
+            {"type": "response.output_item.added", "item": {"id": "rs_flush", "type": "reasoning"}},
+            {"type": "response.reasoning_summary_text.delta", "item_id": "rs_flush", "delta": "kept"},
+        ):
+            await dispatch({**event, "response_id": "resp_flush_deadline"})
+        assert len(request_state.deferred_reasoning_downstream_texts) == 2
+        assert queue.empty()
+        assert http_bridge_request_submit_module._HTTP_BRIDGE_LIVE_EVENT_QUEUE_BYTE_BUDGET.used_bytes > baseline_bytes
+        await dispatch(
+            {
+                "type": "response.reasoning_summary_text.delta",
+                "response_id": "resp_flush_deadline",
+                "item_id": "rs_flush",
+                "delta": "LOST" * 200,
+            }
+        )
+        assert request_state.deferred_reasoning_downstream_texts == []
+        assert request_state.event_queue_revoked.is_set()
+        request_state.bridge_request_deadline = clock.monotonic() + 60.0
+        terminal_task = scheduler.create_task(
+            dispatch(
+                {
+                    "type": "response.completed",
+                    "response": {"id": "resp_flush_deadline", "status": "completed", "output": []},
+                }
+            )
+        )
+        if isinstance(scheduler, VirtualScheduler):
+            await scheduler.advance(0)
+        await asyncio.wait_for(terminal_task, timeout=2.0)
+        assert request_state.event_queue_revoked.is_set()
+        delivered = [first]
+        async with asyncio.timeout(2.0):
+            async for block in stream:
+                event = proxy_module.parse_sse_data_json(block)
+                if event is not None:
+                    delivered.append(event)
+        assert all(event["type"] != "response.completed" for event in delivered), delivered
+        assert delivered[-1]["type"] == "response.failed"
+        failure_response = delivered[-1]["response"]
+        assert isinstance(failure_response, dict)
+        failure_error = failure_response["error"]
+        assert isinstance(failure_error, dict)
+        assert failure_error["code"] == "upstream_unavailable"
+        assert [event.get("delta") for event in delivered if "delta" in event] == ["kept"]
+        assert [event["type"] for event in delivered] == [
+            "response.created",
+            "response.output_item.added",
+            "response.reasoning_summary_text.delta",
+            "response.failed",
+        ]
+        assert not session.pending_requests
+        assert session.queued_request_count == 0
+        assert request_state.api_key_reservation is None
+        assert settled_calls == [(reservation.reservation_id, "success")]
+        assert released_calls == []
+    finally:
+        await stream.aclose()
+    assert http_bridge_request_submit_module._HTTP_BRIDGE_LIVE_EVENT_QUEUE_BYTE_BUDGET.used_bytes == baseline_bytes
+    await asyncio.wait_for(asyncio.gather(*service._request_log_tasks), timeout=2.0)
+    if isinstance(scheduler, VirtualScheduler):
+        await scheduler.drain()
+        assert scheduler.pending_timers == 0
+        assert all(task.done() for task in scheduler.owned_tasks), [
+            (task.get_name(), repr(task.get_coro())) for task in scheduler.owned_tasks if not task.done()
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause_at", ["submit", "cooldown", "registration"])
+@pytest.mark.parametrize("stream", [True, False])
+async def test_v1_responses_http_bridge_liveness_failure_preserves_revoked_delayed_consumer_terminal(
+    async_client,
+    app_instance,
+    monkeypatch: pytest.MonkeyPatch,
+    pause_at: str,
+    stream: bool,
+) -> None:
+    """A delayed route consumer receives the terminal failure after queue revocation."""
+
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_liveness_queue",
+        "http-bridge-liveness-queue@example.com",
+    )
+    account = await _get_account(account_id)
+    service = get_proxy_service_for_app(app_instance)
+    upstream = _LivenessFailOnSecondSendUpstreamWebSocket()
+    live_event_budget = http_bridge_request_submit_module._HTTP_BRIDGE_LIVE_EVENT_QUEUE_BYTE_BUDGET
+    baseline_budget_bytes = live_event_budget.used_bytes
+
+    async def fake_select_account_with_budget(
+        self,
+        deadline,
+        *,
+        request_id,
+        kind,
+        request_stage="first_turn",
+        sticky_key,
+        sticky_kind,
+        reallocate_sticky,
+        sticky_max_age_seconds,
+        prefer_earlier_reset_accounts,
+        routing_strategy,
+        model,
+        exclude_account_ids=None,
+        additional_limit_name=None,
+        api_key=None,
+        preferred_account_id=None,
+    ):
+        del preferred_account_id
+        del (
+            self,
+            deadline,
+            request_id,
+            kind,
+            request_stage,
+            sticky_key,
+            sticky_kind,
+            reallocate_sticky,
+            sticky_max_age_seconds,
+            prefer_earlier_reset_accounts,
+            routing_strategy,
+            model,
+            exclude_account_ids,
+            additional_limit_name,
+            api_key,
+        )
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    first_submit_released = asyncio.Event()
+    first_consumer_release = asyncio.Event()
+    terminal_finalize_started = asyncio.Event()
+    terminal_finalize_finished = asyncio.Event()
+    release_terminal_finalize = asyncio.Event()
+    submit_calls = 0
+    original_submit = service._submit_http_bridge_request
+    original_fail_pending = service._fail_pending_websocket_requests
+    original_cooldown = service._http_bridge_precreated_retry_cooldown_seconds
+    original_register = service._register_http_bridge_turn_state
+    first_state = None
+    first_owner_task = None
+
+    async def pause_first_consumer() -> None:
+        assert first_state is not None
+        assert first_state.event_queue_consumer_attaching
+        assert not first_state.event_queue_consumer_started
+        first_submit_released.set()
+        await first_consumer_release.wait()
+
+    async def gated_submit(
+        session,
+        *,
+        request_state,
+        text_data,
+        queue_limit,
+        recovery_turn_state=None,
+    ) -> None:
+        nonlocal submit_calls, first_state, first_owner_task
+        await original_submit(
+            session,
+            request_state=request_state,
+            text_data=text_data,
+            queue_limit=queue_limit,
+            recovery_turn_state=recovery_turn_state,
+        )
+        submit_calls += 1
+        if submit_calls == 1:
+            first_state = request_state
+            first_owner_task = asyncio.current_task()
+            if pause_at == "submit":
+                await pause_first_consumer()
+
+    monkeypatch.setattr(service, "_submit_http_bridge_request", gated_submit)
+
+    async def gated_cooldown(session) -> float:
+        if pause_at == "cooldown" and asyncio.current_task() is first_owner_task:
+            await pause_first_consumer()
+        return await original_cooldown(session)
+
+    async def gated_register(session, turn_state) -> None:
+        if pause_at == "registration" and asyncio.current_task() is first_owner_task:
+            await pause_first_consumer()
+        await original_register(session, turn_state)
+
+    monkeypatch.setattr(service, "_http_bridge_precreated_retry_cooldown_seconds", gated_cooldown)
+    monkeypatch.setattr(service, "_register_http_bridge_turn_state", gated_register)
+
+    async def gated_fail_pending(*args: Any, **kwargs: Any) -> bool:
+        if kwargs.get("error_code") == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE:
+            terminal_finalize_started.set()
+            await release_terminal_finalize.wait()
+        result = await original_fail_pending(*args, **kwargs)
+        if kwargs.get("error_code") == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE:
+            terminal_finalize_finished.set()
+        return result
+
+    monkeypatch.setattr(service, "_fail_pending_websocket_requests", gated_fail_pending)
+
+    first_event_processed = asyncio.Event()
+    original_process = service._process_http_bridge_upstream_text
+
+    async def record_first_event(session, text, **kwargs):
+        await original_process(session, text, **kwargs)
+        if "response.created" in text:
+            first_event_processed.set()
+
+    monkeypatch.setattr(service, "_process_http_bridge_upstream_text", record_first_event)
+
+    second_task: asyncio.Task[Any] | None = None
+    first_events: list[dict[str, Any]] = []
+    request_headers = {"x-codex-turn-state": "liveness-queue-regression"}
+
+    async def collect_first_response() -> list[dict[str, Any]]:
+        body = {
+            "model": "gpt-5.4",
+            "instructions": "Return exactly OK.",
+            "input": "delayed-consumer-first",
+            "prompt_cache_key": "liveness-queue-regression",
+            "stream": stream,
+        }
+        if stream:
+            return await _collect_sse_events(async_client, "/v1/responses", json_body=body, headers=request_headers)
+        response = await async_client.post("/v1/responses", json=body, headers=request_headers)
+        assert response.status_code == 502
+        assert response.json()["error"]["code"] == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
+        return []
+
+    first_task = asyncio.create_task(collect_first_response())
+    try:
+        await asyncio.wait_for(first_submit_released.wait(), timeout=_TEST_SYNC_TIMEOUT_SECONDS)
+        await asyncio.wait_for(upstream.first_response_queued.wait(), timeout=_TEST_SYNC_TIMEOUT_SECONDS)
+        await asyncio.wait_for(first_event_processed.wait(), timeout=_TEST_SYNC_TIMEOUT_SECONDS)
+
+        second_task = asyncio.create_task(
+            async_client.post(
+                "/v1/responses",
+                json={
+                    "model": "gpt-5.4",
+                    "instructions": "Return exactly OK.",
+                    "input": "trigger-liveness-failure",
+                    "prompt_cache_key": "liveness-queue-regression",
+                    "stream": True,
+                },
+                headers=request_headers,
+            )
+        )
+        await asyncio.wait_for(terminal_finalize_started.wait(), timeout=_TEST_SYNC_TIMEOUT_SECONDS)
+
+        # Let sibling liveness finalization finish while the first route
+        # generator is still delayed. The real race is finalization-before-
+        # attachment, not a consumer that happened to attach first.
+        release_terminal_finalize.set()
+        await asyncio.wait_for(terminal_finalize_finished.wait(), timeout=_TEST_SYNC_TIMEOUT_SECONDS)
+        assert first_task.done() is False
+        first_consumer_release.set()
+
+        second_response = await asyncio.wait_for(second_task, timeout=_TEST_SYNC_TIMEOUT_SECONDS)
+        assert second_response.status_code == 502
+        assert second_response.json()["error"]["code"] == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
+        first_events = await asyncio.wait_for(first_task, timeout=_TEST_SYNC_TIMEOUT_SECONDS)
+    finally:
+        first_consumer_release.set()
+        release_terminal_finalize.set()
+        if second_task is not None and not second_task.done():
+            second_task.cancel()
+        if second_task is not None:
+            await asyncio.gather(second_task, return_exceptions=True)
+        if not first_task.done():
+            first_task.cancel()
+        await asyncio.gather(first_task, return_exceptions=True)
+
+    if stream:
+        assert [event["type"] for event in first_events] == ["response.created", "response.failed"]
+        # The queue is revoked before the delayed consumer attaches, but remains
+        # retained while terminal finalization owns it. The consumer waits for and
+        # receives that exact terminal failure instead of a synthetic truncation.
+        assert first_events[-1]["response"]["error"]["code"] == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
+    assert live_event_budget.used_bytes == baseline_budget_bytes
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_preconsumer_keeps_terminal_and_eos_after_terminal_abort(
+    async_client,
+    app_instance,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_slow_terminal",
+        "http-bridge-slow-terminal@example.com",
+    )
+    account = await _get_account(account_id)
+    service = get_proxy_service_for_app(app_instance)
+    payload = proxy_module.ResponsesRequest(
+        model="gpt-5.4",
+        instructions="Return exactly OK.",
+        input="slow-terminal",
+        prompt_cache_key="slow-terminal",
+    )
+    request_state, _ = service._prepare_http_bridge_request(
+        payload,
+        {},
+        api_key=None,
+        api_key_reservation=None,
+        request_id="req_http_bridge_slow_terminal",
+    )
+    request_state.skip_request_log = True
+    session = _make_dummy_bridge_session(proxy_module._HTTPBridgeSessionKey("prompt_cache", "slow-terminal", None))
+    session.account = account
+    session.pending_requests.append(request_state)
+    session.queued_request_count = 1
+    event_queue = request_state.event_queue
+    assert event_queue is not None
+
+    for event in (
+        {
+            "type": "response.created",
+            "response": {"id": "resp_slow_terminal", "object": "response", "status": "in_progress"},
+        },
+        {
+            "type": "response.output_text.delta",
+            "response_id": "resp_slow_terminal",
+            "delta": "OK",
+        },
+    ):
+        await service._process_http_bridge_upstream_text(
+            session,
+            json.dumps(event, separators=(",", ":")),
+        )
+    assert event_queue.qsize() == 2
+
+    request_state.operation_id = "op_slow_terminal"
+    session.durable_session_id = "durable_slow_terminal"
+    session.durable_owner_epoch = 1
+    terminal_append_started = asyncio.Event()
+    settle_terminal_event = AsyncMock()
+
+    async def append_terminal_event(**_: Any) -> TerminalOperationEventAppendResult:
+        terminal_append_started.set()
+        return TerminalOperationEventAppendResult(persisted=False, settlement_required=True)
+
+    monkeypatch.setattr(
+        service,
+        "_http_bridge_operation_event_batcher",
+        SimpleNamespace(
+            append_terminal_event=append_terminal_event,
+            settle_terminal_event=settle_terminal_event,
+        ),
+    )
+    terminal_task = asyncio.create_task(
+        service._process_http_bridge_upstream_text(
+            session,
+            json.dumps(
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_slow_terminal",
+                        "object": "response",
+                        "status": "completed",
+                        "output": [],
+                        "usage": {
+                            "input_tokens": 1,
+                            "output_tokens": 1,
+                            "total_tokens": 2,
+                            "input_tokens_details": {"cached_tokens": 0},
+                            "output_tokens_details": {"reasoning_tokens": 0},
+                        },
+                    },
+                },
+                separators=(",", ":"),
+            ),
+        )
+    )
+
+    await _wait_for_event(terminal_append_started)
+    await asyncio.wait_for(terminal_task, timeout=_TEST_SYNC_TIMEOUT_SECONDS)
+    assert request_state.event_queue_revoked.is_set() is True
+
+    monkeypatch.setattr(service, "_submit_http_bridge_request", AsyncMock())
+    monkeypatch.setattr(service, "_http_bridge_precreated_retry_cooldown_seconds", AsyncMock(return_value=0.0))
+    stream = service._stream_http_bridge_session_events(
+        session,
+        request_state=request_state,
+        text_data="{}",
+        queue_limit=8,
+        propagate_http_errors=False,
+        downstream_turn_state=None,
+    )
+    delivered_types: list[str] = []
+    try:
+        async with asyncio.timeout(_TEST_SYNC_TIMEOUT_SECONDS):
+            async for event_block in stream:
+                event_payload = proxy_module.parse_sse_data_json(event_block)
+                if event_payload is not None:
+                    delivered_types.append(cast(str, event_payload["type"]))
+    finally:
+        await stream.aclose()
+
+    await asyncio.wait_for(terminal_task, timeout=_TEST_SYNC_TIMEOUT_SECONDS)
+    assert delivered_types == [
+        "response.created",
+        "response.output_text.delta",
+        "response.completed",
+    ]
+    settle_terminal_event.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_prepare_http_bridge_request_preserves_existing_client_metadata(app_instance):
     service = get_proxy_service_for_app(app_instance)
     payload = proxy_module.ResponsesRequest.model_validate(
@@ -19466,6 +20634,50 @@ async def test_smart_single_turn_stays_http_before_history_promotes(async_client
     assert len(upstreams) == 1
     assert "reason=smart_single_turn" in caplog.text
     assert "reason=smart_history" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_admission_timeout_returns_429_to_creator_and_waiter(
+    async_client, app_instance, monkeypatch
+):
+    _install_bridge_settings_with_limits(
+        monkeypatch,
+        enabled=True,
+        admission_wait_timeout_seconds=0.25,
+    )
+    await _import_account(async_client, "acc_http_bridge_creator_cancel", "http-bridge-creator-cancel@example.com")
+    service = get_proxy_service_for_app(app_instance)
+    service._http_bridge_sessions.clear()
+    service._http_bridge_inflight_sessions.clear()
+    create_started = asyncio.Event()
+
+    async def hanging_create_http_bridge_session(self, key, **_kwargs):
+        del self, key
+        if create_started.is_set():
+            # The waiter's own retry after the creator finalizes.
+            raise proxy_module.ProxyResponseError(503, proxy_module.openai_error("no_accounts", "no accounts"))
+        create_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_create_http_bridge_session", hanging_create_http_bridge_session)
+
+    payload = {
+        "model": "gpt-5.1",
+        "instructions": "Return exactly OK.",
+        "input": "creator-cancel",
+        "prompt_cache_key": "http-bridge-creator-cancel",
+    }
+    creator_task = asyncio.create_task(async_client.post("/v1/responses", json=payload))
+    await _wait_for_event(create_started)
+    waiter = await asyncio.wait_for(
+        async_client.post("/v1/responses", json=payload), timeout=_TEST_SYNC_TIMEOUT_SECONDS
+    )
+    creator = await asyncio.wait_for(creator_task, timeout=_TEST_SYNC_TIMEOUT_SECONDS)
+
+    assert waiter.status_code == 503
+    assert waiter.json()["error"]["code"] == "no_accounts"
+    assert creator.status_code == 429
+    assert creator.json()["error"]["code"] == "capacity_exhausted_active_sessions"
 
 
 @pytest.mark.asyncio

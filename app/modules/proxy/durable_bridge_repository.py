@@ -293,6 +293,10 @@ class DurableBridgeOperationPurgeBatchResult:
     deleted_operations: int
 
 
+class DurableBridgeClaimSupersededError(RuntimeError):
+    """Raised when an in-flight bridge claim is superseded before commit."""
+
+
 class DurableBridgeRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -1064,6 +1068,7 @@ class DurableBridgeRepository:
         allow_takeover: bool,
         owner_process_epoch: str,
         force_owner_epoch_advance: bool = False,
+        should_commit: Callable[[], bool] | None = None,
     ) -> DurableBridgeSessionSnapshot:
         session_key_hash = durable_bridge_hash(session_key_value)
         # ``allow_takeover`` was decided by the caller against a pre-claim
@@ -1112,7 +1117,13 @@ class DurableBridgeRepository:
                 )
                 self._session.add(record)
                 try:
-                    await self._commit_writer_section()
+                    async with sqlite_writer_section():
+                        if should_commit is not None and not should_commit():
+                            await self._session.rollback()
+                            raise DurableBridgeClaimSupersededError(
+                                "Durable bridge claim superseded before insert commit"
+                            )
+                        await self._session.commit()
                 except IntegrityError:
                     await self._session.rollback()
                     if attempt < _CLAIM_CAS_ATTEMPTS - 1:
@@ -1222,6 +1233,9 @@ class DurableBridgeRepository:
                     values["latest_input_full_fingerprint"] = None
                     values["latest_pending_tool_calls_json"] = None
             async with sqlite_writer_section():
+                if should_commit is not None and not should_commit():
+                    await self._session.rollback()
+                    raise DurableBridgeClaimSupersededError("Durable bridge claim superseded before update")
                 # Compare-and-set on the epoch read above: SQLite's
                 # with_for_update is a no-op, so two successor claims can both
                 # read epoch N; without the guard both would write N+1 and both
@@ -1243,6 +1257,9 @@ class DurableBridgeRepository:
                     raise RuntimeError("Failed to claim durable bridge session after retry")
                 if account_changed or continuity_retired:
                     await self._clear_aliases_for_session(existing.id)
+                if should_commit is not None and not should_commit():
+                    await self._session.rollback()
+                    raise DurableBridgeClaimSupersededError("Durable bridge claim superseded before commit")
                 await self._session.commit()
             # Build the snapshot from the values THIS CAS wrote rather than a
             # post-commit refresh: another successor can commit its own CAS

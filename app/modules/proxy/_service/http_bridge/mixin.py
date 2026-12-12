@@ -68,26 +68,33 @@ from app.modules.proxy._service.http_bridge.account_sessions import _HTTPBridgeA
 from app.modules.proxy._service.http_bridge.activity import _HTTPBridgeActivityMixin
 from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_BACKGROUND_CLOSE_TIMEOUT_SECONDS,
-    _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR,
     _active_http_bridge_instance_ring,
     _alias_fallback_key,
+    _claim_durable_http_bridge_session_for_marker,
     _durable_bridge_lookup_active_owner,
     _durable_bridge_lookup_allows_local_reuse,
     _forwarded_http_bridge_session_key,
+    _http_bridge_admission_cancellation_error,
     _http_bridge_alias_target_is_stale,
     _http_bridge_allow_durable_takeover,
     _http_bridge_can_local_recover_without_ring,
     _http_bridge_can_recover_during_drain,
     _http_bridge_can_single_instance_owner_takeover_without_anchor,
     _http_bridge_can_single_instance_prompt_cache_takeover_without_anchor,
+    _http_bridge_canonical_inflight_key_locked,
     _http_bridge_capacity_after_planned_closes,
+    _http_bridge_capacity_wait_future_locked,
     _http_bridge_claim_allows_takeover,
     _http_bridge_compatible,
     _http_bridge_continuity_lost_error_envelope,
     _http_bridge_endpoint_matches_current_instance,
     _http_bridge_has_durable_recovery_anchor,
     _http_bridge_incompatible_model_fork_key,
+    _http_bridge_inflight_abort_error,
+    _http_bridge_inflight_creation_can_register,
     _http_bridge_inflight_creation_count,
+    _http_bridge_inflight_marker_is_settled,
+    _http_bridge_key_is_synthesized_turn_state,
     _http_bridge_key_strength,
     _http_bridge_locally_owned_fork_key,
     _http_bridge_models_compatible,
@@ -113,12 +120,16 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_should_wait_for_registration,
     _http_bridge_startup_wait_timeout_error,
     _http_bridge_turn_state_alias_key,
+    _http_bridge_turn_state_key_from,
     _log_http_bridge_event,
     _log_http_bridge_startup_wait_timeout,
+    _mark_http_bridge_inflight_creation_owner,
     _mark_http_bridge_reader_handoff_reconnect_failed,
+    _observe_http_bridge_retained_inflight_marker,
     _persist_http_bridge_replacement_account,
     _persistent_http_bridge_affinity,
     _plan_http_bridge_lru_capacity_closes,
+    _pop_http_bridge_inflight_marker_locked,
     _raise_if_http_bridge_creation_superseded,
     _record_bridge_drain_recovery_allowed,
     _record_bridge_first_turn_timeout,
@@ -126,8 +137,9 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _register_http_bridge_turn_state_aliases_locked,
     _require_http_bridge_bound_account_not_excluded,
     _reserve_http_bridge_unanchored_handoff,
-    _settle_failed_http_bridge_creation,
+    _settle_and_close_failed_http_bridge_creation,
     _turn_keys,
+    _wait_for_http_bridge_aborted_owner_within_budget,
 )
 from app.modules.proxy._service.http_bridge.helpers import (
     _close_http_bridge_session as _helpers_close_http_bridge_session,
@@ -266,51 +278,6 @@ class _HTTPBridgeMixin(
         self._http_bridge_background_cleanup_failed |= any(isinstance(result, BaseException) for result in results)
         return not self._http_bridge_background_cleanup_failed
 
-    async def _fail_http_bridge_inflight_session_creation(
-        self,
-        key: "_HTTPBridgeSessionKey",
-        inflight_future: asyncio.Future["_HTTPBridgeSession"] | None,
-        exc: BaseException,
-    ) -> bool:
-        if inflight_future is None:
-            return False
-        async with self._http_bridge_lock:
-            current_future = self._http_bridge_inflight_sessions.get(key)
-            if current_future is not inflight_future:
-                return False
-            if getattr(inflight_future, "_http_bridge_handoff", False):
-                return False
-            self._http_bridge_inflight_sessions.pop(key, None)
-            if inflight_future.done():
-                return True
-            if isinstance(exc, asyncio.CancelledError):
-                inflight_future.cancel()
-            else:
-                inflight_future.set_exception(exc)
-                inflight_future.exception()
-            return True
-
-    async def _evict_http_bridge_inflight_waiter(
-        self,
-        inflight_future: asyncio.Future["_HTTPBridgeSession"],
-        exc: BaseException,
-    ) -> "_HTTPBridgeSessionKey | None":
-        async with self._http_bridge_lock:
-            stale_key = None
-            for candidate_key, candidate_future in self._http_bridge_inflight_sessions.items():
-                if candidate_future is inflight_future:
-                    stale_key = candidate_key
-                    break
-            if stale_key is None:
-                return None
-            if getattr(inflight_future, "_http_bridge_handoff", False):
-                return None
-            self._http_bridge_inflight_sessions.pop(stale_key, None)
-            if not inflight_future.done():
-                inflight_future.set_exception(exc)
-                inflight_future.exception()
-            return stale_key
-
     @overload
     async def _get_or_create_http_bridge_session(
         self,
@@ -415,6 +382,7 @@ class _HTTPBridgeMixin(
         settings = _service_get_settings()
         request_scope_id = ensure_request_scope_id()
         api_key_id = api_key.id if api_key is not None else None
+        requested_key = key
         incoming_turn_state = _sticky_key_from_turn_state_header(headers)
         incoming_session_key, initial_session_key = _turn_keys(headers, api_key, key, session_header_fallback_key)
         original_request_unanchored = _http_bridge_request_needs_unanchored_handoff(
@@ -555,7 +523,7 @@ class _HTTPBridgeMixin(
                                 bind_account_neutral_recovery_owner(alias_session)
                                 continue
                             self._http_bridge_turn_state_index.pop(alias_index_key, None)
-                            key = _HTTPBridgeSessionKey("turn_state_header", incoming_turn_state, api_key_id)
+                            key = _http_bridge_turn_state_key_from(requested_key, incoming_turn_state, api_key_id)
                         elif not _http_bridge_models_compatible(alias_session.request_model, request_model):
                             model_transition_rebind, model_transition_parent_key = True, alias_key
                             if is_http_bridge_account_neutral_replay(
@@ -573,7 +541,7 @@ class _HTTPBridgeMixin(
                                 key = recovery_fork_key
                                 continue
                             else:
-                                key = _HTTPBridgeSessionKey("turn_state_header", incoming_turn_state, api_key_id)
+                                key = _http_bridge_turn_state_key_from(requested_key, incoming_turn_state, api_key_id)
                         elif not _http_bridge_compatible(
                             alias_session, request_model, request_service_tier, True
                         ) or not _http_bridge_session_matches_preferred_account(
@@ -657,14 +625,14 @@ class _HTTPBridgeMixin(
                                 kind=key.affinity_kind,
                                 key=key.affinity_key,
                             ):
-                                key = _HTTPBridgeSessionKey("turn_state_header", incoming_turn_state, api_key_id)
+                                key = _http_bridge_turn_state_key_from(requested_key, incoming_turn_state, api_key_id)
                         elif (
                             fallback_key := _alias_fallback_key(incoming_session_key, initial_session_key, api_key_id)
                         ) is not None:
                             key = fallback_key
                             used_session_header_fallback = True
                         else:
-                            key = _HTTPBridgeSessionKey("turn_state_header", incoming_turn_state, api_key_id)
+                            key = _http_bridge_turn_state_key_from(requested_key, incoming_turn_state, api_key_id)
                             missing_turn_state_alias = True
                 pruned_sessions = self._prune_http_bridge_sessions_locked()
                 if pruned_sessions:
@@ -672,6 +640,10 @@ class _HTTPBridgeMixin(
                         force_durable_takeover = True
                     self._schedule_http_bridge_session_closes(pruned_sessions, reason="registry_detach")
                 existing = self._http_bridge_sessions.get(key)
+                if existing is not None:
+                    key = existing.key
+                else:
+                    key = _http_bridge_canonical_inflight_key_locked(self, key)
                 retained_handoff = bool(
                     existing and existing.closed and _http_bridge_session_has_admission_waiter(existing)
                 )
@@ -1245,11 +1217,7 @@ class _HTTPBridgeMixin(
                                     error_type="server_error",
                                 ),
                             )
-                        elif (
-                            incoming_turn_state is not None
-                            and incoming_turn_state.startswith("http_turn_")
-                            and not allow_forward_to_owner
-                        ):
+                        elif _http_bridge_key_is_synthesized_turn_state(key) and not allow_forward_to_owner:
                             _record_continuity_fail_closed(
                                 surface="http_bridge",
                                 reason="generated_turn_state_continuity_lost",
@@ -1264,18 +1232,7 @@ class _HTTPBridgeMixin(
                                     error_type="server_error",
                                 ),
                             )
-                        else:
-                            _log_http_bridge_event(
-                                "turn_state_alias_miss_local_rebind",
-                                key,
-                                account_id=None,
-                                model=request_model,
-                                detail="outcome=local_rebind_without_alias",
-                                cache_key_family=key.affinity_kind,
-                                model_class=_extract_model_class(request_model) if request_model else None,
-                                owner_check_applied=owner_check_required,
-                            )
-                    elif session_to_return_after_close is None and inflight_future is None and owner_forward is None:
+                    if not (continuity_error or session_to_return_after_close or inflight_future or owner_forward):
                         # Owner forwards never resolve a local inflight reservation; skip admission.
                         # Detached generations remain globally capacity-owned
                         # until close finalization. This request may discount
@@ -1293,11 +1250,7 @@ class _HTTPBridgeMixin(
                             >= max_sessions
                         ):
                             if _http_bridge_inflight_creation_count(self):
-                                capacity_wait_future = next(
-                                    future
-                                    for future in self._http_bridge_inflight_sessions.values()
-                                    if not getattr(future, "_http_bridge_handoff", False)
-                                )
+                                capacity_wait_future = _http_bridge_capacity_wait_future_locked(self)
                             else:
                                 capacity_error = self._http_bridge_active_capacity_error(
                                     key=key,
@@ -1314,29 +1267,36 @@ class _HTTPBridgeMixin(
                                 capacity_error_after_planned_closes = capacity_error
                         else:
                             inflight_future = asyncio.get_running_loop().create_future()
-                            setattr(
+                            _mark_http_bridge_inflight_creation_owner(
                                 inflight_future,
-                                _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR,
-                                clock_for(self).monotonic(),
+                                started_at=clock_for(self).monotonic(),
                             )
                             self._http_bridge_inflight_sessions[key] = inflight_future
                             owns_creation = True
+            close_index = -1
             try:
-                for session_to_close in sessions_to_close_before_create:
+                for close_index, session_to_close in enumerate(sessions_to_close_before_create):
                     await self._close_http_bridge_session_bounded(session_to_close, reason="registry_detach")
+                if owns_creation and sessions_to_close_before_create:
+                    await self._enforce_http_bridge_capacity_after_planned_closes(
+                        key=key,
+                        inflight_future=inflight_future,
+                        max_sessions=max_sessions,
+                        request_model=request_model,
+                    )
             except BaseException as exc:
+                # The bounded close tracks the interrupted session; schedule only the unstarted tail.
+                unstarted_closes = sessions_to_close_before_create[close_index + 1 :]
+                if unstarted_closes:
+                    self._schedule_http_bridge_session_closes(unstarted_closes, reason="registry_detach")
                 if owns_creation:
                     await self._fail_http_bridge_inflight_session_creation(key, inflight_future, exc)
+                    admission_error = _http_bridge_admission_cancellation_error(inflight_future, exc)
+                    if admission_error is not None:
+                        raise admission_error from None
                 raise
             if capacity_error_after_planned_closes is not None:
                 raise capacity_error_after_planned_closes
-            if owns_creation and sessions_to_close_before_create:
-                await self._enforce_http_bridge_capacity_after_planned_closes(
-                    key=key,
-                    inflight_future=inflight_future,
-                    max_sessions=max_sessions,
-                    request_model=request_model,
-                )
             if session_to_return_after_close is not None:
                 return session_to_return_after_close
             if owner_forward is not None:
@@ -1347,6 +1307,13 @@ class _HTTPBridgeMixin(
                 raise continuity_error
             if capacity_wait_future is not None:
                 wait_timeout_seconds = _proxy_admission_wait_timeout_seconds()
+                if _http_bridge_inflight_marker_is_settled(capacity_wait_future):
+                    # A settled marker is a capacity placeholder for a creator that
+                    # is still finalizing; its outcome is not this request's.
+                    await _observe_http_bridge_retained_inflight_marker(
+                        self, capacity_wait_future, wait_timeout_seconds, request_deadline, max_sessions=max_sessions
+                    )
+                    continue
                 try:
                     await self._await_http_bridge_registry_wait(capacity_wait_future, timeout=wait_timeout_seconds)
                 except asyncio.CancelledError:
@@ -1354,27 +1321,63 @@ class _HTTPBridgeMixin(
                         continue
                     raise
                 except TimeoutError as exc:
+                    async with self._http_bridge_lock:
+                        slot_released = _http_bridge_capacity_after_planned_closes(self, ()) < max_sessions
+                    if slot_released:
+                        # A slot freed while parked on the selected creation: admit
+                        # instead of aborting a creator that still holds its slot.
+                        continue
                     timeout_error = _http_bridge_startup_wait_timeout_error(
                         "http_bridge_capacity",
                         code="capacity_exhausted_active_sessions",
                     )
-                    stale_key = await self._evict_http_bridge_inflight_waiter(capacity_wait_future, timeout_error)
-                    _log_http_bridge_startup_wait_timeout(
-                        stage="capacity",
-                        timeout_seconds=wait_timeout_seconds,
-                        key=stale_key or key,
-                        request_model=request_model,
-                        pending_count=_http_bridge_session_generation_count(self),
-                        inflight_count=len(self._http_bridge_inflight_sessions),
+                    stale_key = await self._evict_http_bridge_inflight_waiter(
+                        capacity_wait_future, timeout_error, max_sessions=max_sessions
                     )
+                    if stale_key is not None:
+                        _log_http_bridge_startup_wait_timeout(
+                            stage="capacity",
+                            timeout_seconds=wait_timeout_seconds,
+                            key=stale_key,
+                            request_model=request_model,
+                            pending_count=_http_bridge_session_generation_count(self),
+                            inflight_count=len(self._http_bridge_inflight_sessions),
+                        )
+                        if await _wait_for_http_bridge_aborted_owner_within_budget(
+                            self, capacity_wait_future, wait_timeout_seconds, request_deadline
+                        ):
+                            continue
+                    async with self._http_bridge_lock:
+                        slot_opened = _http_bridge_capacity_after_planned_closes(self, ()) < max_sessions
+                    if slot_opened:
+                        continue
                     raise timeout_error from exc
-                except ProxyResponseError:
-                    raise
+                except ProxyResponseError as exc:
+                    if exc is _http_bridge_inflight_abort_error(capacity_wait_future):
+                        # Admission-side eviction of the marker this request
+                        # observed: the structured local-overload 429 applies
+                        # to every waiter of that marker.
+                        raise
+                    # The creator's own rejection (for example a 402 quota
+                    # error) belongs to the creator's key, not to this one.
+                    await _observe_http_bridge_retained_inflight_marker(
+                        self, capacity_wait_future, wait_timeout_seconds, request_deadline, max_sessions=max_sessions
+                    )
                 except Exception:
-                    pass
+                    await _observe_http_bridge_retained_inflight_marker(
+                        self, capacity_wait_future, wait_timeout_seconds, request_deadline, max_sessions=max_sessions
+                    )
                 continue
             if inflight_future is not None and not owns_creation:
                 wait_timeout_seconds = _proxy_admission_wait_timeout_seconds()
+                if inflight_future.cancelled():
+                    # The owner still holds the slot while closing; awaiting the
+                    # cancelled future would spin until it pops the marker, so
+                    # observe the owner. A creator error is still adopted below.
+                    await _observe_http_bridge_retained_inflight_marker(
+                        self, inflight_future, wait_timeout_seconds, request_deadline
+                    )
+                    continue
                 try:
                     session = await self._await_http_bridge_registry_wait(inflight_future, timeout=wait_timeout_seconds)
                 except asyncio.CancelledError:
@@ -1395,6 +1398,12 @@ class _HTTPBridgeMixin(
                         pending_count=_http_bridge_session_generation_count(self),
                         inflight_count=len(self._http_bridge_inflight_sessions),
                     )
+                    if _http_bridge_key_is_synthesized_turn_state(key):
+                        raise timeout_error from exc
+                    if await _wait_for_http_bridge_aborted_owner_within_budget(
+                        self, inflight_future, wait_timeout_seconds, request_deadline
+                    ):
+                        continue
                     raise timeout_error from exc
                 except Exception:
                     raise
@@ -1536,11 +1545,15 @@ class _HTTPBridgeMixin(
                     # local successor claims (no pre-claim lookup, or a
                     # forced replace of a live local session).
                     claim_kwargs["record_restart_takeover"] = True
-                await self._claim_durable_http_bridge_session(created_session, **claim_kwargs)
+                await _claim_durable_http_bridge_session_for_marker(
+                    self, key, inflight_future, created_session, **claim_kwargs
+                )
                 async with self._http_bridge_lock:
                     current_future = self._http_bridge_inflight_sessions.get(key)
-                    if current_future is inflight_future:
-                        self._http_bridge_inflight_sessions.pop(key, None)
+                    if current_future is inflight_future and _http_bridge_inflight_creation_can_register(
+                        inflight_future
+                    ):
+                        _pop_http_bridge_inflight_marker_locked(self, key)
                         if original_request_unanchored:
                             _reserve_http_bridge_unanchored_handoff(created_session, request_scope_id=request_scope_id)
                         self._http_bridge_sessions[key] = created_session
@@ -1553,18 +1566,21 @@ class _HTTPBridgeMixin(
                         code="capacity_exhausted_active_sessions",
                     )
             except BaseException as exc:
-                superseded = await _settle_failed_http_bridge_creation(
+                cleanup_cancellation = await _settle_and_close_failed_http_bridge_creation(
                     self,
                     key,
                     inflight_future=inflight_future,
                     created_session=created_session,
+                    session_registered=session_registered,
                     exc=exc,
                 )
-                if created_session is not None and not session_registered:
-                    await self._close_http_bridge_session(
-                        created_session,
-                        release_durable_session=not superseded,
-                    )
+                admission_error = _http_bridge_admission_cancellation_error(
+                    inflight_future, cleanup_cancellation or exc
+                )
+                if admission_error is not None:
+                    raise admission_error from None
+                if cleanup_cancellation is not None:
+                    raise cleanup_cancellation
                 raise
             assert created_session is not None
             _log_http_bridge_event(
@@ -1762,171 +1778,175 @@ class _HTTPBridgeMixin(
                 )
             selected_is_preferred = preferred_account_id is not None and account.id == preferred_account_id
             try:
-                account = await self._ensure_fresh_with_budget(
-                    account,
-                    timeout_seconds=self._remaining_budget_seconds(deadline),
-                )
-                connect_headers = _websocket_safe_headers_with_turn_state(
-                    headers, _sticky_key_from_turn_state_header(headers)
-                )
-                upstream = await _call_with_supported_optional_kwargs(
-                    self._open_upstream_websocket_with_budget,
-                    account,
-                    connect_headers,
-                    optional_kwargs={"request_state": request_state},
-                    timeout_seconds=self._remaining_budget_seconds(deadline),
-                )
-                _record_same_account_takeover(
-                    preferred_account_id=preferred_account_id,
-                    selected_account_id=account.id,
-                )
-                break
-            except ProxyResponseError as exc:
-                if await proxy_connect_failover.handle(
-                    self,
-                    account,
-                    selected_account_lease,
-                    exc,
-                    required_account=require_preferred_account and selected_is_preferred,
-                    deferred_account_backoff_lifecycle=deferred_account_backoff_lifecycle,
-                    defer_account_health_write=defer_account_health_writes,
-                ):
-                    selected_account_lease = None
-                    continue
-                if exc.status_code != 401 or self._remaining_budget_seconds(deadline) <= 0:
-                    await self._load_balancer.release_account_lease(selected_account_lease)
-                    selected_account_lease = None
-                    raise
                 try:
                     account = await self._ensure_fresh_with_budget(
                         account,
-                        force=True,
                         timeout_seconds=self._remaining_budget_seconds(deadline),
                     )
                     connect_headers = _websocket_safe_headers_with_turn_state(
                         headers, _sticky_key_from_turn_state_header(headers)
                     )
-                    upstream = await self._open_upstream_websocket_with_budget(
+                    upstream = await _call_with_supported_optional_kwargs(
+                        self._open_upstream_websocket_with_budget,
                         account,
                         connect_headers,
+                        optional_kwargs={"request_state": request_state},
                         timeout_seconds=self._remaining_budget_seconds(deadline),
-                        request_state=request_state,
                     )
                     _record_same_account_takeover(
                         preferred_account_id=preferred_account_id,
                         selected_account_id=account.id,
                     )
                     break
-                except ProxyResponseError as retry_exc:
+                except ProxyResponseError as exc:
                     if await proxy_connect_failover.handle(
                         self,
                         account,
                         selected_account_lease,
-                        retry_exc,
+                        exc,
                         required_account=require_preferred_account and selected_is_preferred,
                         deferred_account_backoff_lifecycle=deferred_account_backoff_lifecycle,
                         defer_account_health_write=defer_account_health_writes,
                     ):
                         selected_account_lease = None
                         continue
-                    if retry_exc.status_code != 401:
+                    if exc.status_code != 401 or self._remaining_budget_seconds(deadline) <= 0:
                         await self._load_balancer.release_account_lease(selected_account_lease)
                         selected_account_lease = None
                         raise
-                    await self._handle_proxy_error(account, retry_exc)
-                    if require_preferred_account and selected_is_preferred:
-                        await self._load_balancer.release_account_lease(selected_account_lease)
-                        selected_account_lease = None
-                        raise
-                    excluded_account_ids.add(account.id)
-                    proxy_connect_failover.preferred_account_id = None
-                    await self._load_balancer.release_account_lease(selected_account_lease)
-                    selected_account_lease = None
-                    continue
-                except RefreshError as refresh_exc:
-                    if refresh_exc.is_permanent:
-                        await self._load_balancer.mark_permanent_failure(account, refresh_exc.code)
-                    if require_preferred_account and selected_is_preferred:
-                        await self._load_balancer.release_account_lease(selected_account_lease)
-                        selected_account_lease = None
-                        raise
-                    excluded_account_ids.add(account.id)
-                    proxy_connect_failover.preferred_account_id = None
-                    await self._load_balancer.release_account_lease(selected_account_lease)
-                    selected_account_lease = None
-                    continue
-            except RefreshError as exc:
-                if exc.is_permanent:
-                    await self._load_balancer.mark_permanent_failure(account, exc.code)
-                if selected_is_preferred and self._remaining_budget_seconds(deadline) > 0:
-                    if retry_same_account_once and not exc.is_permanent:
-                        retry_same_account_once = False
+                    try:
+                        account = await self._ensure_fresh_with_budget(
+                            account,
+                            force=True,
+                            timeout_seconds=self._remaining_budget_seconds(deadline),
+                        )
+                        connect_headers = _websocket_safe_headers_with_turn_state(
+                            headers, _sticky_key_from_turn_state_header(headers)
+                        )
+                        upstream = await self._open_upstream_websocket_with_budget(
+                            account,
+                            connect_headers,
+                            timeout_seconds=self._remaining_budget_seconds(deadline),
+                            request_state=request_state,
+                        )
+                        _record_same_account_takeover(
+                            preferred_account_id=preferred_account_id,
+                            selected_account_id=account.id,
+                        )
+                        break
+                    except ProxyResponseError as retry_exc:
+                        if await proxy_connect_failover.handle(
+                            self,
+                            account,
+                            selected_account_lease,
+                            retry_exc,
+                            required_account=require_preferred_account and selected_is_preferred,
+                            deferred_account_backoff_lifecycle=deferred_account_backoff_lifecycle,
+                            defer_account_health_write=defer_account_health_writes,
+                        ):
+                            selected_account_lease = None
+                            continue
+                        if retry_exc.status_code != 401:
+                            await self._load_balancer.release_account_lease(selected_account_lease)
+                            selected_account_lease = None
+                            raise
+                        await self._handle_proxy_error(account, retry_exc)
+                        if require_preferred_account and selected_is_preferred:
+                            await self._load_balancer.release_account_lease(selected_account_lease)
+                            selected_account_lease = None
+                            raise
+                        excluded_account_ids.add(account.id)
+                        proxy_connect_failover.preferred_account_id = None
                         await self._load_balancer.release_account_lease(selected_account_lease)
                         selected_account_lease = None
                         continue
-                    if require_preferred_account:
-                        await self._load_balancer.release_account_lease(selected_account_lease)
-                        selected_account_lease = None
-                        raise ProxyResponseError(
-                            503,
-                            openai_error(
-                                "no_accounts",
-                                "Preferred account is unavailable; retry later.",
-                                error_type="server_error",
-                            ),
-                        ) from exc
-                    excluded_account_ids.add(account.id)
-                    proxy_connect_failover.preferred_account_id = None
-                    await self._load_balancer.release_account_lease(selected_account_lease)
-                    selected_account_lease = None
-                    continue
-                if exc.is_permanent:
-                    await self._load_balancer.release_account_lease(selected_account_lease)
-                    selected_account_lease = None
-                    raise ProxyResponseError(
-                        401,
-                        openai_error(
-                            "invalid_api_key",
-                            exc.message,
-                            error_type="authentication_error",
-                        ),
-                    ) from exc
-                if request_stage == "first_turn":
-                    _record_bridge_first_turn_timeout()
-                await self._load_balancer.release_account_lease(selected_account_lease)
-                selected_account_lease = None
-                _raise_proxy_unavailable(exc.message or "Temporary upstream refresh failure")
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                if selected_is_preferred and self._remaining_budget_seconds(deadline) > 0:
-                    if retry_same_account_once:
-                        retry_same_account_once = False
+                    except RefreshError as refresh_exc:
+                        if refresh_exc.is_permanent:
+                            await self._load_balancer.mark_permanent_failure(account, refresh_exc.code)
+                        if require_preferred_account and selected_is_preferred:
+                            await self._load_balancer.release_account_lease(selected_account_lease)
+                            selected_account_lease = None
+                            raise
+                        excluded_account_ids.add(account.id)
+                        proxy_connect_failover.preferred_account_id = None
                         await self._load_balancer.release_account_lease(selected_account_lease)
                         selected_account_lease = None
                         continue
-                    if require_preferred_account:
+                except RefreshError as exc:
+                    if exc.is_permanent:
+                        await self._load_balancer.mark_permanent_failure(account, exc.code)
+                    if selected_is_preferred and self._remaining_budget_seconds(deadline) > 0:
+                        if retry_same_account_once and not exc.is_permanent:
+                            retry_same_account_once = False
+                            await self._load_balancer.release_account_lease(selected_account_lease)
+                            selected_account_lease = None
+                            continue
+                        if require_preferred_account:
+                            await self._load_balancer.release_account_lease(selected_account_lease)
+                            selected_account_lease = None
+                            raise ProxyResponseError(
+                                503,
+                                openai_error(
+                                    "no_accounts",
+                                    "Preferred account is unavailable; retry later.",
+                                    error_type="server_error",
+                                ),
+                            ) from exc
+                        excluded_account_ids.add(account.id)
+                        proxy_connect_failover.preferred_account_id = None
+                        await self._load_balancer.release_account_lease(selected_account_lease)
+                        selected_account_lease = None
+                        continue
+                    if exc.is_permanent:
                         await self._load_balancer.release_account_lease(selected_account_lease)
                         selected_account_lease = None
                         raise ProxyResponseError(
-                            503,
+                            401,
                             openai_error(
-                                "no_accounts",
-                                "Preferred account is unavailable; retry later.",
-                                error_type="server_error",
+                                "invalid_api_key",
+                                exc.message,
+                                error_type="authentication_error",
                             ),
                         ) from exc
-                    excluded_account_ids.add(account.id)
-                    proxy_connect_failover.preferred_account_id = None
+                    if request_stage == "first_turn":
+                        _record_bridge_first_turn_timeout()
                     await self._load_balancer.release_account_lease(selected_account_lease)
                     selected_account_lease = None
-                    continue
-                if request_stage == "first_turn":
-                    _record_bridge_first_turn_timeout()
-                await self._load_balancer.release_account_lease(selected_account_lease)
-                selected_account_lease = None
-                _raise_proxy_unavailable(str(exc) or "Request to upstream timed out")
+                    _raise_proxy_unavailable(exc.message or "Temporary upstream refresh failure")
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    if selected_is_preferred and self._remaining_budget_seconds(deadline) > 0:
+                        if retry_same_account_once:
+                            retry_same_account_once = False
+                            await self._load_balancer.release_account_lease(selected_account_lease)
+                            selected_account_lease = None
+                            continue
+                        if require_preferred_account:
+                            await self._load_balancer.release_account_lease(selected_account_lease)
+                            selected_account_lease = None
+                            raise ProxyResponseError(
+                                503,
+                                openai_error(
+                                    "no_accounts",
+                                    "Preferred account is unavailable; retry later.",
+                                    error_type="server_error",
+                                ),
+                            ) from exc
+                        excluded_account_ids.add(account.id)
+                        proxy_connect_failover.preferred_account_id = None
+                        await self._load_balancer.release_account_lease(selected_account_lease)
+                        selected_account_lease = None
+                        continue
+                    if request_stage == "first_turn":
+                        _record_bridge_first_turn_timeout()
+                    await self._load_balancer.release_account_lease(selected_account_lease)
+                    selected_account_lease = None
+                    _raise_proxy_unavailable(str(exc) or "Request to upstream timed out")
             except BaseException:
-                await self._load_balancer.release_account_lease(selected_account_lease)
-                selected_account_lease = None
+                # Own the lease across every handler above; each one clears it
+                # after release or handoff, so this only fires on escape.
+                if selected_account_lease is not None:
+                    await self._load_balancer.release_account_lease(selected_account_lease)
+                    selected_account_lease = None
                 raise
         session = _HTTPBridgeSession(
             key=key,

@@ -29,6 +29,12 @@ Keys can also be scoped to specific accounts, so a key draws quota only from the
 
 ![API keys with assigned accounts](screenshots/apis-assigned-accounts.jpg)
 
+## Codex-only models in `/v1/models`
+
+Upstream marks some Codex models, such as `gpt-5.3-codex-spark`, as not supported in the API. The backend can
+still serve them. "All models" keeps these models out of `/v1/models`. To list one for a client, select it in
+the key's model restrictions. The picker labels these models **Not in All models**.
+
 ## Reasoning effort policies
 
 A key can either enforce one reasoning effort or allow a selected non-empty set of client-requested efforts.

@@ -437,6 +437,65 @@ async def test_v1_models_excludes_supported_in_api_false_models(async_client):
 
 
 @pytest.mark.asyncio
+async def test_v1_models_lists_unsupported_codex_shell_model_only_when_allowlisted(async_client):
+    registry = get_model_registry()
+    models = [
+        _make_upstream_model("gpt-5.2"),
+        _make_upstream_model("gpt-5.3-codex-spark", supported_in_api=False),
+        _make_upstream_model(
+            "gpt-internal",
+            supported_in_api=False,
+            raw={"shell_type": "internal", "visibility": "list"},
+        ),
+    ]
+    await registry.update({"plus": models, "pro": models})
+
+    enable = await async_client.put(
+        "/api/settings",
+        json={
+            "stickyThreadsEnabled": False,
+            "preferEarlierResetAccounts": False,
+            "totpRequiredOnLogin": False,
+            "apiKeyAuthEnabled": True,
+        },
+    )
+    assert enable.status_code == 200
+    allowlisted = await async_client.post(
+        "/api/api-keys/",
+        json={"name": "spark-opt-in", "allowedModels": ["gpt-5.2", "gpt-5.3-codex-spark", "gpt-internal"]},
+    )
+    all_models = await async_client.post("/api/api-keys/", json={"name": "all-models"})
+    assert allowlisted.status_code == 200
+    assert all_models.status_code == 200
+    allowlisted_headers = {"Authorization": f"Bearer {allowlisted.json()['key']}"}
+    all_models_headers = {"Authorization": f"Bearer {all_models.json()['key']}"}
+
+    opted_in = await async_client.get("/v1/models", headers=allowlisted_headers)
+    assert opted_in.status_code == 200
+    assert {item["id"] for item in opted_in.json()["data"]} == {"gpt-5.2", "gpt-5.3-codex-spark"}
+
+    unrestricted = await async_client.get("/v1/models", headers=all_models_headers)
+    assert unrestricted.status_code == 200
+    unrestricted_ids = {item["id"] for item in unrestricted.json()["data"]}
+    assert "gpt-5.2" in unrestricted_ids
+    assert "gpt-5.3-codex-spark" not in unrestricted_ids
+    assert "gpt-internal" not in unrestricted_ids
+
+    for path in ("/backend-api/codex/models", "/v1/models?client_version=0.1.0"):
+        codex = await async_client.get(path, headers=allowlisted_headers)
+        assert codex.status_code == 200
+        payload = codex.json()
+        assert {entry["slug"] for entry in payload["models"]} == {"gpt-5.2", "gpt-5.3-codex-spark"}
+        assert {item["id"] for item in payload["data"]} == {"gpt-5.2", "gpt-5.3-codex-spark"}
+
+        codex_unrestricted = await async_client.get(path, headers=all_models_headers)
+        assert codex_unrestricted.status_code == 200
+        unrestricted_payload = codex_unrestricted.json()
+        assert "gpt-5.3-codex-spark" in {entry["slug"] for entry in unrestricted_payload["models"]}
+        assert "gpt-5.3-codex-spark" not in {item["id"] for item in unrestricted_payload["data"]}
+
+
+@pytest.mark.asyncio
 async def test_v1_models_includes_supported_model_and_excludes_unsupported_spark_alias(async_client):
     registry = get_model_registry()
     models = [
@@ -1460,6 +1519,7 @@ async def test_model_sets_are_consistent_across_api_endpoints(async_client):
                 "visibility": "list",
             },
         ),
+        _make_upstream_model("gpt-shell-only", supported_in_api=False),
     ]
     await registry.update({"plus": models, "pro": models})
 
@@ -1471,13 +1531,15 @@ async def test_model_sets_are_consistent_across_api_endpoints(async_client):
     assert v1.status_code == 200
     assert codex.status_code == 200
 
-    dashboard_ids = {item["id"] for item in dashboard.json()["models"]}
+    dashboard_ids = {item["id"] for item in dashboard.json()["models"] if not item.get("apiUnsupported")}
     v1_ids = {item["id"] for item in v1.json()["data"]}
     codex_slugs = {item["slug"] for item in codex.json()["models"]}
+    codex_data_ids = {item["id"] for item in codex.json()["data"]}
     assert "gpt-hidden" not in dashboard_ids
     assert "gpt-hidden" not in v1_ids
     assert "gpt-hidden" not in codex_slugs
-    assert dashboard_ids == v1_ids
+    assert "gpt-shell-only" not in v1_ids
+    assert dashboard_ids == v1_ids == codex_data_ids
     assert dashboard_ids.issubset(codex_slugs)
 
 
@@ -1509,6 +1571,29 @@ async def test_dashboard_models_exposes_extended_reasoning_efforts(async_client)
     model = next(item for item in response.json()["models"] if item["id"] == "gpt-5.6-sol")
     assert model["supportedReasoningEfforts"] == ["low", "medium", "high", "xhigh", "max", "ultra"]
     assert model["defaultReasoningEffort"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_dashboard_models_flags_unsupported_codex_shell_models(async_client):
+    registry = get_model_registry()
+    models = [
+        _make_upstream_model("gpt-5.2"),
+        _make_upstream_model("gpt-5.3-codex-spark", supported_in_api=False),
+        _make_upstream_model(
+            "gpt-internal",
+            supported_in_api=False,
+            raw={"shell_type": "internal", "visibility": "list"},
+        ),
+    ]
+    await registry.update({"plus": models, "pro": models})
+
+    response = await async_client.get("/api/models")
+
+    assert response.status_code == 200
+    entries = {item["id"]: item for item in response.json()["models"]}
+    assert entries["gpt-5.2"]["apiUnsupported"] is False
+    assert entries["gpt-5.3-codex-spark"]["apiUnsupported"] is True
+    assert "gpt-internal" not in entries
 
 
 async def _put_context_window_override(async_client, slug: str, context_window: int) -> None:

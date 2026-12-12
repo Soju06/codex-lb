@@ -1,7 +1,9 @@
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { HttpResponse, http } from "msw";
 import { describe, expect, it, vi } from "vitest";
 
+import { server } from "@/test/mocks/server";
 import { renderWithProviders } from "@/test/utils";
 
 import { ModelMultiSelect } from "./model-multi-select";
@@ -87,6 +89,33 @@ describe("ModelMultiSelect", () => {
       await user.click(badges[0]);
       expect(onChange).toHaveBeenCalled();
     }
+  });
+
+  it("offers API-unsupported models for explicit selection", async () => {
+    server.use(
+      http.get("/api/models", () =>
+        HttpResponse.json({
+          models: [
+            { id: "gpt-5.2", name: "GPT 5.2" },
+            { id: "gpt-5.3-codex-spark", name: "Spark", apiUnsupported: true },
+          ],
+        }),
+      ),
+    );
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    renderWithProviders(<ModelMultiSelect value={[]} onChange={onChange} />);
+
+    const trigger = screen.getByRole("button");
+    await waitFor(() => expect(trigger).toBeEnabled());
+    await user.click(trigger);
+
+    const spark = await screen.findByRole("menuitemcheckbox", { name: /gpt-5\.3-codex-spark/ });
+    expect(spark).toHaveTextContent("Not in All models");
+    expect(screen.getByRole("menuitemcheckbox", { name: "gpt-5.2" })).not.toHaveTextContent("Not in All models");
+
+    await user.click(spark);
+    expect(onChange).toHaveBeenCalledWith(["gpt-5.3-codex-spark"]);
   });
 
   it("shows loading state while models are being fetched", () => {

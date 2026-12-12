@@ -84,11 +84,15 @@ async def list_models() -> dict:
             return normalized
         return None
 
+    # Offer every model that becomes listable once selected. That includes Codex
+    # shell-command models upstream flags API-unsupported: naming one in a key's
+    # allowlist is the only way to list it in that key's OpenAI-compatible catalog.
     models = [
         {
             "id": slug,
             "name": model.display_name or slug,
             "sourceOnly": False,
+            "apiUnsupported": not model.supported_in_api,
             "supportedReasoningEfforts": list(
                 dict.fromkeys(
                     effort
@@ -99,7 +103,7 @@ async def list_models() -> dict:
             "defaultReasoningEffort": _normalize_effort(model.default_reasoning_level),
         }
         for slug, model in models_by_slug.items()
-        if is_public_model(model, None)
+        if is_public_model(model, {model.slug})
     ]
     # The API-key "allowed models" picker must offer OpenAI-compatible source
     # models too, or source-scoped allowlists cannot be configured in the UI.

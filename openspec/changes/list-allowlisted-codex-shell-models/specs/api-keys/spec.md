@@ -61,8 +61,12 @@ The dashboard `/api/models` endpoint SHALL list every model that the predicate a
 
 #### Scenario: Consistent model set across endpoints
 
-- **GIVEN** any model registry state
+- **GIVEN** any model registry state where no source model shares a slug with a registry model
 - **THEN** for the same API key, `/v1/models` and `/backend-api/codex/models.data` expose the same OpenAI-compatible set of models whose Codex catalog visibility is `list`
-- **AND** without an API key allowlist, `/v1/models` equals the `/api/models` entries with `apiUnsupported: false`
+- **AND** for an API key with no `allowed_models`, no `enforced_model` and no assigned sources, `/v1/models` equals the `/api/models` entries with `apiUnsupported: false`
 
 `/v1/models` does not filter on visibility, so a model with Codex catalog visibility `hide` can appear there without appearing in `/backend-api/codex/models.data`. This applies to supported models as well.
+
+`/api/models` is not scoped to a key, so it does not reflect a key's `enforced_model` or source assignments.
+
+When a source model shares a slug with a registry model that the predicate does not admit, `/v1/models` lists the source model, while `/backend-api/codex/models` and `/api/models` keep the registry entry for that slug. This predates this change.

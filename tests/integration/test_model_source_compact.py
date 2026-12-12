@@ -434,7 +434,17 @@ async def test_compact_applies_source_request_overrides(async_client, route):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/v1/responses/compact", "/backend-api/codex/responses/compact"])
-async def test_compact_normalizes_and_retains_supported_web_search_preview_alias(async_client, route):
+@pytest.mark.parametrize(
+    "capability_metadata",
+    [
+        {"supports_compaction": True, "supports_search_tool": True},
+        {"supports_compaction": True, "experimental_supported_tools": ["web_search_preview"]},
+    ],
+    ids=["supports-search-tool", "experimental-web-search-preview"],
+)
+async def test_compact_normalizes_and_retains_supported_web_search_preview_alias(
+    async_client, route, capability_metadata
+):
     received = []
 
     async def compact(request):
@@ -451,7 +461,7 @@ async def test_compact_normalizes_and_retains_supported_web_search_preview_alias
             model="external-compact-model",
             base_url=base,
             supports_responses=True,
-            raw_metadata_json=json.dumps({"supports_compaction": True, "supports_search_tool": True}),
+            raw_metadata_json=json.dumps(capability_metadata),
         )
         response = await async_client.post(
             route,
@@ -459,9 +469,9 @@ async def test_compact_normalizes_and_retains_supported_web_search_preview_alias
                 "model": "external-compact-model",
                 "instructions": "Compact",
                 "input": [],
-                "tools": [{"type": "web_search_preview"}],
+                "tools": [{"type": "web_search_preview"}, {"type": "file_search"}],
                 "tool_choice": {"type": "web_search_preview"},
-                "include": ["web_search_call.action.sources"],
+                "include": ["web_search_call.action.sources", "file_search_call.results"],
             },
         )
 
@@ -469,3 +479,47 @@ async def test_compact_normalizes_and_retains_supported_web_search_preview_alias
     assert received[0]["tools"] == [{"type": "web_search"}]
     assert received[0]["tool_choice"] == {"type": "web_search"}
     assert received[0]["include"] == ["web_search_call.action.sources"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/responses/compact", "/backend-api/codex/responses/compact"])
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled-source", "disabled-source"])
+async def test_compact_unpinned_input_file_follows_source_selection(async_client, route, enabled):
+    received = []
+
+    async def compact(request):
+        received.append(await request.json())
+        return web.json_response(
+            {"object": "response.compaction", "output": [{"type": "compaction", "encrypted_content": "state"}]}
+        )
+
+    async with stub_source_upstreams() as start:
+        base = await start(compact)
+        source_id = await _create_model_source(
+            async_client,
+            name="unpinned-file",
+            model="external-compact-model",
+            base_url=base,
+            supports_responses=True,
+            raw_metadata_json='{"supports_compaction": true}',
+        )
+        if not enabled:
+            updated = await async_client.patch(f"/api/model-sources/{source_id}", json={"isEnabled": False})
+            assert updated.status_code == 200, updated.text
+        response = await async_client.post(
+            route,
+            json={
+                "model": "external-compact-model",
+                "instructions": "Compact",
+                "input": [{"role": "user", "content": [{"type": "input_file", "file_id": "file_unpinned_external"}]}],
+            },
+        )
+
+    if enabled:
+        assert response.status_code == 200, response.text
+        assert len(received) == 1
+        assert received[0]["input"][0]["content"][0]["file_id"] == "file_unpinned_external"
+    else:
+        assert response.status_code == 503, response.text
+        assert response.json()["error"]["code"] == "model_source_disabled"
+        assert received == []

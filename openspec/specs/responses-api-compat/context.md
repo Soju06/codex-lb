@@ -245,11 +245,14 @@ without the rejected anchor.
 
 Explicit compact requests use the configured Responses source when native
 continuity or an uploaded file does not pin the request to subscription accounts,
-provided the selected model declares `supports_compaction: true` as well as the
-source implementing `/responses/compact` (otherwise the proxy returns
-`400 compaction_unsupported` without contacting the source).
+provided the selected model declares `supports_compaction: true` (missing
+`supports_compaction: true` returns `400 compaction_unsupported` without
+contacting the source). Once forwarded, if the source lacks `/responses/compact`
+(returning 404 or 405), the proxy also translates that response into
+`400 compaction_unsupported` without fallback.
 For example, `/v1/responses/compact` for an external model can succeed with no
-subscription accounts when both conditions hold.
+subscription accounts when the model declares compact support and the source
+endpoint succeeds.
 
 The source receives conversation history, opaque compaction state, and tool
 definitions that survive the regular Responses capability filter. For example,

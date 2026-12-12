@@ -63,9 +63,12 @@ async def test_compact_native_model_keeps_registry_precedence(async_client, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled-source", "disabled-source"])
 @pytest.mark.parametrize("pin", ["file", "turn-state"])
 @pytest.mark.parametrize("route", ["/v1/responses/compact", "/backend-api/codex/responses/compact"])
-async def test_compact_native_file_and_durable_turn_owners_precede_source(async_client, monkeypatch, route, pin):
+async def test_compact_native_file_and_durable_turn_owners_precede_source(
+    async_client, monkeypatch, route, pin, enabled
+):
     account_id = await _import_native_account(async_client)
     await _enable_api_key_auth(async_client)
     created = await async_client.post("/api/api-keys/", json={"name": "pinned-compact-key"})
@@ -136,6 +139,9 @@ async def test_compact_native_file_and_durable_turn_owners_precede_source(async_
         )
         assigned = await async_client.patch(f"/api/api-keys/{key_id}", json={"assignedSourceIds": [source_id]})
         assert assigned.status_code == 200
+        if not enabled:
+            disabled = await async_client.patch(f"/api/model-sources/{source_id}", json={"isEnabled": False})
+            assert disabled.status_code == 200
         response = await async_client.post(route, headers=headers, json=body)
 
     assert response.status_code == 200, response.text

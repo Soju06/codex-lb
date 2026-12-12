@@ -167,7 +167,6 @@ from app.core.openai.parsing import classify_event_type, parse_response_payload
 from app.core.openai.requests import (
     ResponsesCompactRequest,
     ResponsesRequest,
-    extract_input_file_ids,
     normalize_tool_choice,
     normalize_tool_type,
     responses_request_has_explicit_prompt_cache_controls,
@@ -4891,6 +4890,9 @@ async def _select_compact_model_source_with_continuity(
             return None, False
     # A disabled source cannot veto an existing native owner. Returning to the
     # compact service keeps complete owner-conflict reconciliation in one place.
+    file_owner_account_id = await context.service._resolve_file_account_for_responses(payload, request.headers)
+    if file_owner_account_id is not None:
+        return None, True
     previous_response_id = getattr(payload, "previous_response_id", None)
     if isinstance(previous_response_id, str) and previous_response_id.strip():
         owner = await context.service._resolve_websocket_previous_response_owner(
@@ -5696,6 +5698,7 @@ def _drop_unsupported_source_response_tools(
     *,
     supported_tool_types: frozenset[str],
 ) -> None:
+    normalized_supported_types = frozenset(normalize_tool_type(declared_type) for declared_type in supported_tool_types)
     tool_choice = payload.get("tool_choice")
     if tool_choice is not None:
         normalized_choice = normalize_tool_choice(tool_choice)
@@ -5719,7 +5722,7 @@ def _drop_unsupported_source_response_tools(
                 tool = {**tool, "type": normalized_type}
                 tool_type = normalized_type
                 normalized_any = True
-        if not _source_tool_type_supported(tool_type, supported_tool_types):
+        if not _source_tool_type_supported(tool_type, normalized_supported_types):
             if isinstance(tool_type, str):
                 dropped_types.add(tool_type)
             continue
@@ -7274,14 +7277,9 @@ async def _compact_responses(
     if prohibit_fast_mode and _is_fast_mode_model_alias(raw_source_model):
         raw_source_model = payload.model
     validate_model_access(api_key, payload.model)
-    source_route_excluded = bool(extract_input_file_ids(payload.input))
     try:
-        source_selection, continuity_suppressed = (
-            (None, False)
-            if source_route_excluded
-            else await _select_compact_model_source_with_continuity(
-                request, payload, context, api_key, raw_model=raw_source_model
-            )
+        source_selection, continuity_suppressed = await _select_compact_model_source_with_continuity(
+            request, payload, context, api_key, raw_model=raw_source_model
         )
     except ProxyResponseError as exc:
         return _logged_error_json_response(request, exc.status_code, exc.payload)
@@ -7303,7 +7301,7 @@ async def _compact_responses(
             enforce_openai_sdk_contract=not codex_session_affinity,
             context=context,
         )
-    if not source_route_excluded and not continuity_suppressed:
+    if not continuity_suppressed:
         disabled_denial = await _disabled_model_source_denial(
             request, payload.model, api_key, route="responses", raw_model=raw_source_model
         )

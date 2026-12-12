@@ -270,6 +270,17 @@
       ]
     },
     {
+      "login": "snajpa",
+      "name": "Pavel Snajdr",
+      "avatar_url": "https://avatars.githubusercontent.com/u/1138828?v=4",
+      "profile": "https://github.com/snajpa",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
+    },
+    {
       "login": "quangdo126",
       "name": "Quang Do",
       "avatar_url": "https://avatars.githubusercontent.com/u/88663250?v=4",

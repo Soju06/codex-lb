@@ -14557,6 +14557,516 @@ def _completed_first_turn_upstream_batch(response_id: str) -> list[_FakeUpstream
     ]
 
 
+@pytest.mark.parametrize(
+    "resend_kind",
+    [
+        "complete",
+        "lite",
+        "keyed",
+        "settlement_failure",
+        "missing_reply",
+        "item_reference",
+        "client_anchor",
+        "visible_output",
+        "same_account_capacity",
+        "same_account_close",
+        "stale_anchor",
+    ],
+)
+def test_backend_responses_websocket_quota_replay_projects_verified_full_resend(
+    app_instance,
+    monkeypatch,
+    resend_kind,
+):
+    """Replay only a complete portable transcript after a pre-output quota failure."""
+    monkeypatch.setattr(proxy_module.LoadBalancer, "mark_rate_limit", AsyncMock())
+    monkeypatch.setattr(proxy_module.LoadBalancer, "record_error", AsyncMock())
+    reasoning = {"type": "reasoning", "id": "rs_prior", "summary": [], "encrypted_content": "owner-ciphertext"}
+    assistant = {
+        "type": "message",
+        "id": "msg_prior",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "hi"}],
+    }
+    first_turn = _completed_first_turn_upstream_batch("resp_quota_anchor")
+    completed = json.loads(cast(str, first_turn[-1].text))
+    completed["response"]["output"] = [reasoning, assistant]
+    first_turn[-1] = _ws_event(completed)
+    failure = [_ws_event({"type": "error", "error": {"code": "usage_limit_reached", "message": "Quota exhausted"}})]
+    if resend_kind == "visible_output":
+        failure = [
+            _ws_event({"type": "response.created", "response": {"id": "resp_partial", "status": "in_progress"}}),
+            _ws_event({"type": "response.output_text.delta", "response_id": "resp_partial", "delta": "partial"}),
+            *failure,
+        ]
+    elif resend_kind == "same_account_close":
+        failure = [*_accepted_output_free_prelude("resp_accepted"), _FakeUpstreamMessage("close", close_code=1011)]
+    elif resend_kind == "same_account_capacity":
+        failure = [
+            *_accepted_output_free_prelude("resp_accepted"),
+            _ws_event({"type": "error", "error": {"code": "server_is_overloaded", "message": "Overloaded"}}),
+        ]
+    elif resend_kind == "stale_anchor":
+        failure = [
+            _ws_event(
+                {
+                    "type": "error",
+                    "error": {
+                        "code": "previous_response_not_found",
+                        "param": "previous_response_id",
+                        "message": "Previous response not found",
+                    },
+                }
+            )
+        ]
+    first_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[first_turn, failure],
+    )
+    recovered_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            _completed_first_turn_upstream_batch("resp_quota_recovered"),
+            _completed_first_turn_upstream_batch("resp_next_turn"),
+        ],
+    )
+    failover = _TwoAccountWebSocketFailover(first_upstream, recovered_upstream)
+    if resend_kind in {"same_account_capacity", "same_account_close", "stale_anchor"}:
+        failover.upstreams_by_account[failover.FIRST_ACCOUNT_ID].append(recovered_upstream)
+    if resend_kind == "same_account_capacity":
+        monkeypatch.setattr(
+            proxy_module.ProxyService,
+            "_resolve_file_account_for_responses",
+            AsyncMock(return_value=failover.FIRST_ACCOUNT_ID),
+        )
+    failover.install(monkeypatch)
+    settlement_attempts = []
+    if resend_kind in {"keyed", "settlement_failure"}:
+        reservation = proxy_module.ApiKeyUsageReservationData(
+            reservation_id="resv_quota_projection", key_id="key_quota_projection", model="gpt-5.4"
+        )
+        monkeypatch.setattr(
+            proxy_module.ProxyService, "_reserve_websocket_api_key_usage", AsyncMock(return_value=reservation)
+        )
+
+        async def settle_usage(self, *args, **kwargs):
+            assert failover.stream_errors == []
+            settlement_attempts.append(kwargs.get("wait_for_settlement"))
+            return resend_kind != "settlement_failure"
+
+        monkeypatch.setattr(proxy_module.ProxyService, "_settle_stream_api_key_usage", settle_usage)
+    suffix = [reasoning, assistant, failover.FOLLOW_UP_INPUT]
+    if resend_kind == "missing_reply":
+        suffix.remove(assistant)
+    elif resend_kind == "item_reference":
+        suffix.insert(1, {"type": "item_reference", "id": "msg_elsewhere"})
+    follow_up = failover.response_create([failover.HISTORICAL_INPUT, *suffix])
+    if resend_kind == "client_anchor":
+        follow_up["previous_response_id"] = "resp_quota_anchor"
+    requests = [failover.response_create([failover.HISTORICAL_INPUT]), follow_up]
+    if resend_kind == "lite":
+        for request in requests:
+            request["input"].insert(0, {"type": "additional_tools", "role": "developer", "tools": []})
+    next_suffix = [{**assistant, "id": "msg_recovered"}, {"role": "user", "content": "next turn"}]
+    if resend_kind == "complete":
+        requests.append(failover.response_create([failover.HISTORICAL_INPUT, *suffix, *next_suffix]))
+
+    events, disconnect = failover.run(
+        app_instance,
+        requests=requests,
+        headers={"Authorization": "Bearer external-token"},
+    )
+
+    assert disconnect is None
+    assert len(first_upstream.sent_text) == 2
+    anchored_payload = json.loads(first_upstream.sent_text[1])
+    assert anchored_payload["previous_response_id"] == "resp_quota_anchor"
+    if resend_kind != "client_anchor":
+        assert anchored_payload["input"] == suffix
+    if resend_kind in {"same_account_capacity", "same_account_close", "stale_anchor"}:
+        _assert_ws_single_response_lifecycle_completed(events, disconnect)
+        assert failover.connect_accounts == [failover.FIRST_ACCOUNT_ID, failover.FIRST_ACCOUNT_ID]
+        replay = json.loads(recovered_upstream.sent_text[0])
+        if resend_kind == "same_account_capacity":
+            assert replay["previous_response_id"] == "resp_quota_anchor"
+            assert replay["input"] == suffix
+            return
+        assert "previous_response_id" not in replay
+        assert replay["input"] == [failover.HISTORICAL_INPUT, *suffix]
+        return
+    if resend_kind not in {"complete", "lite", "keyed", "settlement_failure"}:
+        if resend_kind == "visible_output":
+            assert [event["type"] for event in events] == ["response.created", "response.output_text.delta", "error"]
+            assert events[-1]["error"]["code"] == "usage_limit_reached"
+        else:
+            assert events[-1]["response"]["error"]["code"] == "upstream_unavailable"
+        assert failover.connect_accounts == [failover.FIRST_ACCOUNT_ID]
+        assert recovered_upstream.sent_text == []
+        return
+
+    assert _assert_ws_single_response_lifecycle_completed(failover.turn_events[1], None) == "resp_quota_recovered"
+    if resend_kind in {"lite", "keyed", "settlement_failure"}:
+        failover.assert_retried_on_another_account()
+        replay = json.loads(recovered_upstream.sent_text[0])
+        assert "previous_response_id" not in replay
+        assert all(item.get("type") != "reasoning" for item in replay["input"])
+        if resend_kind == "lite":
+            assert replay["reasoning"] == {"context": "all_turns"}
+        else:
+            assert settlement_attempts and all(settlement_attempts)
+            assert failover.stream_errors == (
+                [] if resend_kind == "settlement_failure" else [(failover.FIRST_ACCOUNT_ID, "usage_limit_reached")]
+            )
+        return
+    assert _assert_ws_single_response_lifecycle_completed(events, disconnect) == "resp_next_turn"
+    failover.assert_retried_on_another_account()
+    assert len(recovered_upstream.sent_text) == 2
+    replay = json.loads(recovered_upstream.sent_text[0])
+    assert "previous_response_id" not in replay
+    assert replay["input"] == [
+        failover.HISTORICAL_INPUT,
+        {key: value for key, value in assistant.items() if key != "id"},
+        failover.FOLLOW_UP_INPUT,
+    ]
+    next_payload = json.loads(recovered_upstream.sent_text[1])
+    assert next_payload["previous_response_id"] == "resp_quota_recovered"
+    assert next_payload["input"] == next_suffix
+    assert (failover.FIRST_ACCOUNT_ID, "usage_limit_reached") in failover.stream_errors
+
+
+def test_backend_responses_websocket_keyed_precreated_soft_affinity_quota_selects_account_b(
+    app_instance,
+    monkeypatch,
+):
+    """Keyed anchorless pre-created quota failure with soft affinity to A must
+    avoid re-selecting A on reconnect (while A's health penalty stays deferred
+    until settlement) and select healthy account B via real sticky selection."""
+    from app.db.models import StickySession, StickySessionKind
+    from app.modules.proxy.sticky_repository import StickySessionsRepository
+
+    account_a_id = "acct_ws_keyed_soft_a"
+    account_b_id = "acct_ws_keyed_soft_b"
+    sticky_key = "pck_ws_keyed_precreated_soft_affinity"
+
+    first_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            [
+                _ws_event(
+                    {
+                        "type": "error",
+                        "error": {"code": "usage_limit_reached", "message": "Quota exhausted"},
+                    }
+                )
+            ]
+        ],
+    )
+    recovered_upstream = _recovered_upstream("resp_ws_keyed_soft_recovered")
+    upstreams_by_account: dict[str, deque[_FakeUpstreamWebSocket]] = {
+        account_a_id: deque([first_upstream]),
+        account_b_id: deque([recovered_upstream]),
+    }
+    connect_accounts: list[str] = []
+    excluded_at_connect: list[set[str]] = []
+    reallocate_at_connect: list[bool] = []
+    order_events: list[str] = []
+    account_a_status_at_reconnect: list[AccountStatus | None] = []
+    created_api_key: list[ApiKeyData] = []
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        del request
+        return created_api_key[0]
+
+    original_settle = proxy_module.ProxyService._settle_stream_api_key_usage
+    original_handle_stream_error = proxy_module.ProxyService._handle_stream_error
+
+    async def spy_settle(self, *args, **kwargs):
+        order_events.append("settle")
+        return await original_settle(self, *args, **kwargs)
+
+    async def spy_handle_stream_error(self, account, error, code, http_status=None):
+        order_events.append(f"health:{account.id}:{code}")
+        return await original_handle_stream_error(self, account, error, code, http_status)
+
+    async def fake_try_open_websocket_connect_attempt(
+        self,
+        account,
+        headers,
+        *,
+        request_state,
+        **kwargs,
+    ):
+        del self, headers, kwargs
+        connect_accounts.append(account.id)
+        excluded_at_connect.append(set(request_state.excluded_account_ids))
+        reallocate_at_connect.append(request_state.affinity_policy.reallocate_sticky)
+        if len(connect_accounts) == 2:
+            # At reconnect, reservation has not settled and A's penalty has not drained yet.
+            assert order_events == []
+            async with SessionLocal() as session:
+                row = await session.get(Account, account_a_id)
+                account_a_status_at_reconnect.append(row.status if row is not None else None)
+        return account, upstreams_by_account[account.id].popleft()
+
+    async def prepare_rows() -> ApiKeyData:
+        now = proxy_module.utcnow()
+        async with SessionLocal() as session:
+            for account_id, email in ((account_a_id, "soft-a@example.com"), (account_b_id, "soft-b@example.com")):
+                session.add(
+                    Account(
+                        id=account_id,
+                        chatgpt_account_id=account_id,
+                        email=email,
+                        plan_type="plus",
+                        access_token_encrypted=b"access",
+                        refresh_token_encrypted=b"refresh",
+                        id_token_encrypted=b"id",
+                        last_refresh=now,
+                        status=AccountStatus.ACTIVE,
+                    )
+                )
+            await session.flush()
+            session.add(
+                StickySession(
+                    key=sticky_key,
+                    kind=StickySessionKind.PROMPT_CACHE,
+                    account_id=account_a_id,
+                )
+            )
+            await session.commit()
+
+        async with SessionLocal() as session:
+            service = ApiKeysService(ApiKeysRepository(session))
+            return await service.create_key(
+                ApiKeyCreateData(
+                    name="ws keyed soft affinity",
+                    allowed_models=None,
+                    limits=[LimitRuleInput(limit_type="total_tokens", limit_window="weekly", max_value=1_000_000)],
+                )
+            )
+
+    async def read_sticky_owner() -> str | None:
+        async with SessionLocal() as session:
+            return await StickySessionsRepository(session).get_account_id(
+                sticky_key,
+                kind=StickySessionKind.PROMPT_CACHE,
+            )
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module.ProxyService, "_settle_stream_api_key_usage", spy_settle)
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_stream_error", spy_handle_stream_error)
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_try_open_websocket_connect_attempt",
+        fake_try_open_websocket_connect_attempt,
+    )
+
+    request_payload = {
+        "type": "response.create",
+        "model": "gpt-5.4",
+        "prompt_cache_key": sticky_key,
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}],
+        "stream": True,
+    }
+
+    with TestClient(app_instance) as client:
+        assert client.portal is not None
+        created_api_key.append(client.portal.call(prepare_rows))
+        with client.websocket_connect(
+            "/backend-api/codex/responses",
+            headers={"Authorization": "Bearer keyed-soft-affinity"},
+        ) as websocket:
+            websocket.send_text(json.dumps(request_payload))
+            events, disconnect = _receive_until_terminal(websocket)
+        sticky_owner = client.portal.call(read_sticky_owner)
+
+    created_id = _assert_ws_single_response_lifecycle_completed(events, disconnect)
+    assert created_id == "resp_ws_keyed_soft_recovered"
+    assert connect_accounts == [account_a_id, account_b_id]
+    assert excluded_at_connect == [set(), {account_a_id}]
+    assert reallocate_at_connect == [False, True]
+    assert account_a_status_at_reconnect == [AccountStatus.ACTIVE]
+    assert order_events == ["settle", f"health:{account_a_id}:usage_limit_reached"]
+    assert sticky_owner == account_b_id
+    assert len(first_upstream.sent_text) == 1
+    assert len(recovered_upstream.sent_text) == 1
+
+
+@pytest.mark.parametrize("control_kind", ["turn_state", "file_pinned"])
+def test_backend_responses_websocket_keyed_precreated_owner_pinned_controls_stay_on_owner(
+    app_instance,
+    monkeypatch,
+    control_kind,
+):
+    """Hard-owner (turn_state) and file-pinned keyed pre-created replays must
+    stay on their owner without exclusion or sticky reallocation."""
+    from app.db.models import StickySession, StickySessionKind
+
+    owner_id = f"acct_ws_keyed_{control_kind}_owner"
+    other_id = f"acct_ws_keyed_{control_kind}_other"
+    turn_state_key = f"turn_keyed_{control_kind}_0123456789abcdef"
+
+    first_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            [
+                _ws_event(
+                    {
+                        "type": "error",
+                        "error": {
+                            "type": "service_unavailable_error",
+                            "code": "server_is_overloaded",
+                            "message": "Our servers are currently overloaded. Please try again later.",
+                        },
+                    }
+                )
+            ]
+        ],
+    )
+    owner_recovered_upstream = _recovered_upstream(f"resp_ws_keyed_{control_kind}_recovered")
+    other_upstream = _recovered_upstream(f"resp_ws_keyed_{control_kind}_unused")
+    upstreams_by_account: dict[str, deque[_FakeUpstreamWebSocket]] = {
+        owner_id: deque([first_upstream, owner_recovered_upstream]),
+        other_id: deque([other_upstream]),
+    }
+    connect_accounts: list[str] = []
+    excluded_at_connect: list[set[str]] = []
+    reallocate_at_connect: list[bool] = []
+    order_events: list[str] = []
+    created_api_key: list[ApiKeyData] = []
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        del request
+        return created_api_key[0]
+
+    original_settle = proxy_module.ProxyService._settle_stream_api_key_usage
+    original_handle_stream_error = proxy_module.ProxyService._handle_stream_error
+
+    async def spy_settle(self, *args, **kwargs):
+        order_events.append("settle")
+        return await original_settle(self, *args, **kwargs)
+
+    async def spy_handle_stream_error(self, account, error, code, http_status=None):
+        order_events.append(f"health:{account.id}:{code}")
+        return await original_handle_stream_error(self, account, error, code, http_status)
+
+    async def fake_try_open_websocket_connect_attempt(
+        self,
+        account,
+        headers,
+        *,
+        request_state,
+        **kwargs,
+    ):
+        del self, headers, kwargs
+        connect_accounts.append(account.id)
+        excluded_at_connect.append(set(request_state.excluded_account_ids))
+        reallocate_at_connect.append(request_state.affinity_policy.reallocate_sticky)
+        return account, upstreams_by_account[account.id].popleft()
+
+    async def prepare_rows() -> ApiKeyData:
+        now = proxy_module.utcnow()
+        async with SessionLocal() as session:
+            for account_id, email in (
+                (owner_id, f"{control_kind}-a@example.com"),
+                (other_id, f"{control_kind}-b@example.com"),
+            ):
+                session.add(
+                    Account(
+                        id=account_id,
+                        chatgpt_account_id=account_id,
+                        email=email,
+                        plan_type="plus",
+                        access_token_encrypted=b"access",
+                        refresh_token_encrypted=b"refresh",
+                        id_token_encrypted=b"id",
+                        last_refresh=now,
+                        status=AccountStatus.ACTIVE,
+                    )
+                )
+            await session.flush()
+            if control_kind == "turn_state":
+                session.add(
+                    StickySession(
+                        key=turn_state_key,
+                        kind=StickySessionKind.CODEX_SESSION,
+                        account_id=owner_id,
+                    )
+                )
+            await session.commit()
+
+        async with SessionLocal() as session:
+            service = ApiKeysService(ApiKeysRepository(session))
+            return await service.create_key(
+                ApiKeyCreateData(
+                    name=f"ws keyed {control_kind}",
+                    allowed_models=None,
+                    limits=[LimitRuleInput(limit_type="total_tokens", limit_window="weekly", max_value=1_000_000)],
+                )
+            )
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module.ProxyService, "_settle_stream_api_key_usage", spy_settle)
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_stream_error", spy_handle_stream_error)
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_try_open_websocket_connect_attempt",
+        fake_try_open_websocket_connect_attempt,
+    )
+    if control_kind == "turn_state":
+        monkeypatch.setattr(
+            proxy_module.ProxyService,
+            "_resolve_compact_turn_state_owner",
+            AsyncMock(return_value=owner_id),
+        )
+        headers = {
+            "Authorization": f"Bearer keyed-{control_kind}",
+            "x-codex-turn-state": turn_state_key,
+        }
+        input_items: list[dict[str, Any]] = [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}]
+    else:
+        monkeypatch.setattr(
+            proxy_module.ProxyService,
+            "_resolve_file_account_for_responses",
+            AsyncMock(return_value=owner_id),
+        )
+        headers = {"Authorization": f"Bearer keyed-{control_kind}"}
+        input_items = [{"role": "user", "content": [{"type": "input_file", "file_id": "file_keyed_owner"}]}]
+
+    request_payload = {
+        "type": "response.create",
+        "model": "gpt-5.4",
+        "prompt_cache_key": f"pck_keyed_{control_kind}",
+        "input": input_items,
+        "stream": True,
+    }
+
+    with TestClient(app_instance) as client:
+        assert client.portal is not None
+        created_api_key.append(client.portal.call(prepare_rows))
+        with client.websocket_connect("/backend-api/codex/responses", headers=headers) as websocket:
+            websocket.send_text(json.dumps(request_payload))
+            events, disconnect = _receive_until_terminal(websocket)
+
+    created_id = _assert_ws_single_response_lifecycle_completed(events, disconnect)
+    assert created_id == f"resp_ws_keyed_{control_kind}_recovered"
+    assert connect_accounts == [owner_id, owner_id]
+    assert excluded_at_connect == [set(), set()]
+    assert reallocate_at_connect == [False, False]
+    assert order_events == ["settle", f"health:{owner_id}:server_is_overloaded"]
+    assert other_upstream.sent_text == []
+    assert len(owner_recovered_upstream.sent_text) == 1
+
+
 def _assert_anchored_follow_up_replayed_with_fresh_body(
     failover: _TwoAccountWebSocketFailover,
     *,

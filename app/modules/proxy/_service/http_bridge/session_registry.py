@@ -46,6 +46,7 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _headers_with_turn_state,
     _service_get_settings,
 )
+from app.modules.proxy._service.observability import _hash_identifier
 from app.modules.proxy._service.support import _HTTPBridgeSession, _HTTPBridgeSessionKey
 from app.modules.proxy.affinity import _AffinityPolicy, _extract_model_class
 from app.modules.proxy.continuity import (
@@ -61,6 +62,7 @@ from app.modules.proxy.durable_bridge_repository import (
 from app.modules.proxy.durable_bridge_runtime import http_bridge_owner_process_epoch
 
 logger = logging.getLogger("app.modules.proxy.service")
+_HTTP_BRIDGE_BACKGROUND_CLEANUP_WARN_THRESHOLD = 100
 
 
 def _recovery_can_rebind_live_alias(session: _HTTPBridgeSession) -> bool:
@@ -612,6 +614,26 @@ class _HTTPBridgeSessionRegistryMixin:
             self._http_bridge_previous_response_index.pop(alias_key, None)
         session.previous_response_ids.discard(response_id)
         session.previous_response_alias_registration_generations.pop(response_id, None)
+
+    def _schedule_http_bridge_session_closes(
+        self: _HTTPBridgeServiceProtocol,
+        sessions: list["_HTTPBridgeSession"],
+        *,
+        reason: str,
+    ) -> None:
+        for session in sessions:
+            if len(self._background_cleanup_tasks) >= _HTTP_BRIDGE_BACKGROUND_CLEANUP_WARN_THRESHOLD:
+                logger.warning(
+                    "http_bridge_background_cleanup_backlog action=session_close count=%d threshold=%d reason=%s",
+                    len(self._background_cleanup_tasks),
+                    _HTTP_BRIDGE_BACKGROUND_CLEANUP_WARN_THRESHOLD,
+                    reason,
+                )
+            self._schedule_cancel_safe_cleanup(
+                self._close_http_bridge_session_bounded(session, reason=reason),
+                action="http_bridge_session_close",
+                request_id=_hash_identifier(session.key.affinity_key),
+            )
 
     def _promote_http_bridge_session_to_codex_affinity(
         self: _HTTPBridgeServiceProtocol,

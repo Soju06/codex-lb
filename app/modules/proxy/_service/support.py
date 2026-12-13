@@ -1201,6 +1201,14 @@ class _WebSocketRequestState:
     denied_proxy_injected_anchor_fence_was_already_denied: bool = False
     expose_stale_previous_response_classifier: bool = False
     fresh_upstream_request_text: str | None = None
+    # Exact JSON frame most recently dispatched upstream for this request; used
+    # by invalid_encrypted_content rejection tracking so retained full-history
+    # bodies (e.g. ``fresh_upstream_request_text``) are never blacklisted when
+    # a trimmed frame was what upstream actually rejected.
+    last_dispatched_request_text: str | None = None
+    # True while a caller-owned retry (e.g. invalid_encrypted_content recovery)
+    # retains an upstream terminal event to forward if reconnect fails.
+    preserve_upstream_terminal_on_retry_failure: bool = False
     # True only when ``fresh_upstream_request_text`` contains a *safe* pre-
     # injection form of this request that can be replayed as a fresh turn.
     # Durable-anchor injection captures the original unanchored full-resend

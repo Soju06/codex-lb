@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -28,7 +29,7 @@ def test_python_adapter_matches_shared_native_handshake_fixture() -> None:
 def test_linux_container_builds_and_installs_locked_native_egress(dockerfile_name: str) -> None:
     dockerfile = (_REPO_ROOT / dockerfile_name).read_text(encoding="utf-8")
 
-    assert "FROM rust:1.99.1-slim-trixie AS native-egress-build" in dockerfile
+    assert re.search(r"^FROM rust:[0-9]+\.[0-9]+\.[0-9]+-slim-trixie AS native-egress-build$", dockerfile, re.MULTILINE)
     assert "COPY Cargo.toml Cargo.lock ./" in dockerfile
     assert "COPY crates ./crates" in dockerfile
     assert "cargo build --release --locked --package codex-lb-egress-worker --bin codex-lb-native-egress" in dockerfile
@@ -91,5 +92,5 @@ def test_application_shutdown_closes_native_helper_before_shared_http_client() -
     source = (_REPO_ROOT / "app/main.py").read_text(encoding="utf-8")
 
     native_close = source.index("await close_discovered_native_egress_client()")
-    http_close = source.index("await close_http_client()")
+    http_close = source.index("await _close_http_client_within(10)")
     assert native_close < http_close

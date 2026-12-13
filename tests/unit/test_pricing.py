@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
 from app.core.openai.models import ResponseUsage, ResponseUsageDetails
 from app.core.usage.pricing import (
@@ -11,12 +12,28 @@ from app.core.usage.pricing import (
     UsageTokens,
     calculate_cost_breakdown_from_usage,
     calculate_cost_from_usage,
+    calculate_cost_microdollars_from_usage,
     calculate_costs,
     get_pricing_for_model,
     resolve_model_alias,
 )
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6-astra-2026-09-01"])
+@pytest.mark.parametrize(
+    ("input_tokens", "cached_tokens", "expected"),
+    [(100000, 0, 9.0), (272000, 20000, 18.24), (272001, 20000, 34.98012)],
+)
+def test_astra_ultrafast_cost_uses_published_token_rates(model, input_tokens, cached_tokens, expected):
+    resolved = get_pricing_for_model(model)
+    assert resolved is not None
+    usage = UsageTokens(input_tokens, 10000, cached_tokens)
+
+    cost = calculate_cost_from_usage(usage, resolved[1], service_tier=" UltraFast ")
+
+    assert cost == pytest.approx(expected)
 
 
 def test_resolve_model_alias_longest_match():
@@ -26,6 +43,49 @@ def test_resolve_model_alias_longest_match():
         "gpt-5.1-codex-max*": "gpt-5.1-codex-max",
     }
     assert resolve_model_alias("gpt-5.1-codex-max-2025", aliases) == "gpt-5.1-codex-max"
+
+
+@pytest.mark.parametrize(
+    "price,usage,expected",
+    [
+        (ModelPrice(0.6, 1.2, 0.06), UsageTokens(5, 2, 3), 3),
+        (ModelPrice(0.9999999999999999, 0), UsageTokens(1, 0), 0),
+        (ModelPrice(1.0, 0), UsageTokens(1, 0), 1),
+        (ModelPrice(1.0, 0), None, None),
+        (ModelPrice(1.0, 1.0), UsageTokens(-1, -5, -4), 0),
+        (ModelPrice(1.0, 1.0, 0.5), UsageTokens(3, -1, 5), 1),
+    ],
+)
+def test_microdollar_cost_preserves_fractional_truncation(price, usage, expected):
+    assert calculate_cost_microdollars_from_usage(usage, price) == expected
+
+
+def test_microdollar_cost_flex_long_context_fallback_avoids_float_truncation():
+    price = ModelPrice(
+        input_per_1m=1.0,
+        output_per_1m=0.036,
+        flex_input_per_1m=0.5,
+        flex_output_per_1m=0.018,
+        long_context_threshold_tokens=272_000,
+        long_context_input_per_1m=2.0,
+        long_context_output_per_1m=0.054,
+    )
+    usage = UsageTokens(input_tokens=272_001, output_tokens=7_000)
+
+    assert calculate_cost_microdollars_from_usage(usage, price, service_tier="flex") == 272_190
+
+
+@pytest.mark.parametrize("service_tier", ["priority", "fast"])
+def test_microdollar_cost_priority_multiplier_avoids_float_truncation(service_tier: str):
+    price = ModelPrice(
+        input_per_1m=0.2,
+        cached_input_per_1m=0.02,
+        output_per_1m=0.4,
+        priority_multiplier=1.4,
+    )
+    usage = UsageTokens(input_tokens=1_000, output_tokens=1_000, cached_input_tokens=500)
+
+    assert calculate_cost_microdollars_from_usage(usage, price, service_tier=service_tier) == 714
 
 
 def test_get_pricing_for_model_alias():
@@ -82,6 +142,12 @@ def test_get_pricing_for_model_gpt_5_6_aliases(requested_model: str, canonical_m
     assert result == (canonical_model, DEFAULT_PRICING_MODELS[canonical_model])
 
 
+@pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-6.2-sol"])
+@pytest.mark.parametrize("suffix", ["2026-11-21", "snapshot"])
+def test_get_pricing_for_model_gpt_6_2_aliases(model: str, suffix: str) -> None:
+    assert get_pricing_for_model(f"{model}-{suffix}", DEFAULT_PRICING_MODELS) == (model, DEFAULT_PRICING_MODELS[model])
+
+
 def test_get_pricing_for_model_gpt_5_4_mini_alias():
     result = get_pricing_for_model("gpt-5.4-mini-2026-03-17", DEFAULT_PRICING_MODELS, DEFAULT_MODEL_ALIASES)
     assert result is not None
@@ -126,6 +192,70 @@ def test_calculate_cost_from_usage_cached_tokens():
     cost = calculate_cost_from_usage(usage, price)
     expected = (800 / 1_000_000) * 2.0 + (200 / 1_000_000) * 0.5 + (500 / 1_000_000) * 4.0
     assert cost == pytest.approx(expected)
+
+
+def test_cache_writes_replace_uncached_input_in_cost_breakdown():
+    usage = ResponseUsage(
+        input_tokens=100_000,
+        output_tokens=1000,
+        input_tokens_details=ResponseUsageDetails(cached_tokens=20_000, cache_write_tokens=50_000),
+    )
+    price = ModelPrice(10, 50, 1, cache_write_input_per_1m=12.5)
+    breakdown = calculate_cost_breakdown_from_usage(usage, price)
+    assert breakdown is not None
+    assert breakdown.input_usd == pytest.approx(0.925)
+    assert breakdown.cached_input_usd == pytest.approx(0.02)
+    assert breakdown.output_usd == pytest.approx(0.05)
+    assert breakdown.total_usd == pytest.approx(0.995)
+
+
+@pytest.mark.parametrize(("writes", "expected"), [(None, 0.87), (0, 0.87), (-5, 0.87), (200_000, 1.07)])
+def test_cache_write_count_is_limited_to_remaining_input(writes, expected):
+    usage = ResponseUsage(
+        input_tokens=100_000,
+        output_tokens=1000,
+        input_tokens_details=ResponseUsageDetails(cached_tokens=20_000, cache_write_tokens=writes),
+    )
+    price = ModelPrice(10, 50, 1, cache_write_input_per_1m=12.5)
+    assert calculate_cost_from_usage(usage, price) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "tier", "expected"),
+    [
+        (272_000, None, 3.45),
+        (272_001, None, 6.875025),
+        (272_000, "priority", 6.90),
+        (272_001, "priority", 13.75005),
+        (272_000, "fast", 6.90),
+        (272_001, "fast", 13.75005),
+        (272_000, "flex", 1.725),
+        (272_001, "flex", 3.4375125),
+    ],
+)
+def test_astra_cache_writes_follow_service_tier_and_context(tokens, tier, expected):
+    resolved = get_pricing_for_model("gpt-6-astra")
+    assert resolved is not None
+    usage = UsageTokens(tokens, 1000, cache_write_input_tokens=tokens)
+    assert calculate_cost_from_usage(usage, resolved[1], service_tier=tier) == pytest.approx(expected)
+
+
+def test_missing_write_price_preserves_input_charge():
+    usage = UsageTokens(100_000, 1000, 20_000, 50_000)
+    assert calculate_cost_from_usage(usage, ModelPrice(10, 50, 1)) == pytest.approx(0.87)
+
+
+@pytest.mark.parametrize("field", ["cached_tokens", "cache_write_tokens"])
+@pytest.mark.parametrize("value", [True, "100", "invalid"])
+def test_cache_write_count_uses_existing_strict_usage_contract(field, value):
+    with pytest.raises(ValidationError):
+        ResponseUsage.model_validate(
+            {
+                "input_tokens": 100,
+                "output_tokens": 1,
+                "input_tokens_details": {field: value},
+            }
+        )
 
 
 def test_calculate_cost_breakdown_from_usage_cached_tokens():
@@ -225,6 +355,33 @@ def test_calculate_cost_from_usage_flex_service_tier():
     cost = calculate_cost_from_usage(usage, price, service_tier="flex")
 
     assert cost == pytest.approx(2.625)
+
+
+@pytest.mark.parametrize(
+    ("model", "input_tokens", "service_tier", "expected_cost"),
+    [
+        ("gpt-6.2-astra", 272_000, None, 5.416),
+        ("gpt-6.2-astra", 272_001, None, 8.832016),
+        ("gpt-6.2-astra", 272_000, "priority", 10.832),
+        ("gpt-6.2-astra", 272_001, "priority", 17.664032),
+        ("gpt-6.2-astra", 272_000, "fast", 10.832),
+        ("gpt-6.2-astra", 272_001, "fast", 17.664032),
+        ("gpt-6.2-sol", 272_000, None, 1.354),
+        ("gpt-6.2-sol", 272_001, None, 2.208004),
+        ("gpt-6.2-sol", 272_000, "priority", 2.708),
+        ("gpt-6.2-sol", 272_001, "priority", 4.416008),
+        ("gpt-6.2-sol", 272_000, "fast", 2.708),
+        ("gpt-6.2-sol", 272_001, "fast", 4.416008),
+        ("gpt-6.2-sol", 272_000, "flex", 1.354),
+        ("gpt-6.2-sol", 272_001, "flex", 2.208004),
+    ],
+)
+def test_gpt_6_2_pricing(model: str, input_tokens: int, service_tier: str | None, expected_cost: float) -> None:
+    usage = UsageTokens(input_tokens=input_tokens, output_tokens=100_000, cached_input_tokens=100_000)
+
+    cost = calculate_cost_from_usage(usage, DEFAULT_PRICING_MODELS[model], service_tier=service_tier)
+
+    assert cost == pytest.approx(expected_cost)
 
 
 @pytest.mark.parametrize(

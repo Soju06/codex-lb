@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import ssl
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Mapping, NoReturn, Protocol, Sequence, cast
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
@@ -205,6 +205,7 @@ class UpstreamWebSocketMessage:
     payload: dict[str, JsonValue] | None = None
     routing: NativeWebSocketRoutingMetadata | None = None
     transport_ended: bool = False
+    payload_has_finite_numbers: bool | None = field(default=None, compare=False)
 
 
 # Helper phases are untrusted strings. Only stable transport classifications
@@ -250,6 +251,11 @@ def _websocket_transport_error_code(exc: BaseException, *, uses_proxy: bool) -> 
         fallback="upstream_unavailable",
         include_permanent_dns=not uses_proxy,
     )
+
+
+def is_upstream_message_too_big_close_code(close_code: int | None) -> bool:
+    """Recognize a surfaced RFC 6455 message-too-big close, not arbitrary errors."""
+    return close_code == 1009
 
 
 def is_account_neutral_websocket_error_code(error_code: str | None) -> bool:
@@ -501,6 +507,7 @@ class NativeUpstreamWebSocket:
             routing=message.routing,
             close_frame_received=message.close_frame_received,
             transport_ended=message.kind == "close",
+            payload_has_finite_numbers=message.payload_has_finite_numbers,
         )
 
     async def close(self, code: int = 1000, reason: str = "") -> None:

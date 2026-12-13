@@ -5095,8 +5095,6 @@ async def _select_responses_model_source_with_continuity(
     by the subscription transport, which owns continuity resolution. Only a
     genuine source lookup miss may consult the disabled-source denial.
     """
-    if _source_probe_is_guaranteed_miss(api_key, payload.model, raw_model=raw_model):
-        return None, False
     turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(request.headers)
     source_selection = await _select_responses_model_source(
         payload.model,
@@ -5105,6 +5103,8 @@ async def _select_responses_model_source_with_continuity(
         require_streaming=require_streaming,
     )
     if source_selection is None:
+        if _source_probe_is_guaranteed_miss(api_key, payload.model, raw_model=raw_model):
+            return None, False
         disabled = await _select_responses_model_source(
             payload.model,
             api_key,

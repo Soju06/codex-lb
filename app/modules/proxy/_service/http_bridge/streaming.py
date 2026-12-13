@@ -3741,6 +3741,7 @@ class _HTTPBridgeStreamingMixin:
                         recovery_suffix = recovery_input[durable_full_resend_anchor_count:]
                         if (
                             session.last_completed_output_items
+                            and session.last_completed_output_response_id == durable_lookup.latest_response_id
                             and durable_lookup.latest_response_id == session.last_completed_response_id
                         ):
                             recovery_suffix = _trim_replayed_completed_output_prefix(
@@ -3766,6 +3767,7 @@ class _HTTPBridgeStreamingMixin:
                         if durable_lookup.latest_response_id != session.last_completed_response_id:
                             session.last_pending_tool_calls = {}
                             session.last_completed_output_items = ()
+                            session.last_completed_output_response_id = None
                         session.last_completed_response_id = durable_lookup.latest_response_id
                         session.last_completed_response_account_id = durable_lookup.account_id
                         session.last_completed_input_count = durable_full_resend_anchor_count
@@ -3926,7 +3928,6 @@ class _HTTPBridgeStreamingMixin:
                 # last completed response; a durable anchor pointing elsewhere
                 # must not trigger interrupted-output injection.
                 session.last_pending_tool_calls = {}
-                session.last_completed_output_items = ()
             session.last_completed_response_id = durable_lookup.latest_response_id
             # The durable anchor is owned by the durable session's account, which
             # may differ from this session's account after a failover. Record the
@@ -4087,6 +4088,7 @@ class _HTTPBridgeStreamingMixin:
                     trimmed_suffix = cast(list[JsonValue], submit_payload.input)
                     if (
                         session.last_completed_output_items
+                        and session.last_completed_output_response_id == effective_payload.previous_response_id
                         and effective_payload.previous_response_id == session.last_completed_response_id
                     ):
                         trimmed_suffix = _trim_replayed_completed_output_prefix(

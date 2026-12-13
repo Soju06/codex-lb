@@ -435,6 +435,16 @@ model.
 - **AND** returns `403` with code `reasoning_effort_not_allowed`
 - **AND** the source receives no request
 
+#### Scenario: String thinking disabled remains inactive
+
+- **GIVEN** a source-routed chat model and an API key that allows only `low`
+- **WHEN** a Chat Completions client supplies `thinking: "disabled"` and
+  `enable_thinking: true`
+- **THEN** `thinking: "disabled"` stays inactive rather than selecting `persistent`
+- **AND** the service evaluates `enable_thinking: true` as `medium` and returns
+  `403` with code `reasoning_effort_not_allowed`
+- **AND** the source receives no request
+
 #### Scenario: Thinking metadata does not mask its enabled state
 
 - **GIVEN** a source-routed chat model and an API key that allows only `low`

@@ -5460,3 +5460,96 @@ async def test_stream_without_api_key_auth_skips_settlement(async_client, monkey
         assert response.status_code == 200
         lines = [line async for line in response.aiter_lines() if line]
         assert len(lines) >= 1  # stream completed without error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_mode", ["enforced", "allowed"])
+async def test_api_key_persistent_normalizes_configuration_update_to_disabled_on_wire(
+    async_client,
+    monkeypatch,
+    policy_mode: str,
+):
+    enable = await async_client.put(
+        "/api/settings",
+        json={
+            "stickyThreadsEnabled": False,
+            "preferEarlierResetAccounts": False,
+            "totpRequiredOnLogin": False,
+            "apiKeyAuthEnabled": True,
+        },
+    )
+    assert enable.status_code == 200
+
+    key_body = (
+        {"name": f"persistent-update-{policy_mode}", "enforcedReasoningEffort": "persistent"}
+        if policy_mode == "enforced"
+        else {"name": f"persistent-update-{policy_mode}", "allowedReasoningEfforts": ["low", "persistent"]}
+    )
+    created = await async_client.post("/api/api-keys/", json=key_body)
+    assert created.status_code == 200
+    created_json = created.json()
+    key = created_json["key"]
+    key_id = created_json["id"]
+
+    await _import_account(
+        async_client,
+        f"acc_persistent_update_{policy_mode}",
+        f"persistent-update-{policy_mode}@example.com",
+    )
+
+    seen_payload: dict[str, object] = {}
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **_kw):
+        seen_payload["input"] = payload.input
+        seen_payload["to_payload"] = payload.to_payload()
+        seen_payload["client_update_effort"] = payload._codex_lb_configuration_update_effort
+        yield (
+            'data: {"type":"response.completed","response":'
+            '{"id":"resp_persistent_update","usage":{"input_tokens":1,"output_tokens":1}}}\n\n'
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "model": "gpt-5.6-sol",
+            "instructions": "hi",
+            "reasoning": {"effort": "persistent"},
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "start"}]},
+                {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+                {"type": "configuration_update", "reasoning": {"effort": "persistent"}},
+            ],
+            "stream": True,
+        },
+    ) as response:
+        assert response.status_code == 200
+        _ = [line async for line in response.aiter_lines() if line]
+
+    wire_payload = cast("dict[str, object]", seen_payload["to_payload"])
+    assert wire_payload["reasoning"] == {"effort": "disabled"}
+    assert wire_payload["input"] == [
+        {"role": "user", "content": [{"type": "input_text", "text": "start"}]},
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+    ]
+    assert seen_payload["input"] == wire_payload["input"]
+    assert seen_payload["client_update_effort"] == "persistent"
+
+    # Stored API key retains client-plane "persistent" semantics.
+    keys_resp = await async_client.get("/api/api-keys/")
+    assert keys_resp.status_code == 200
+    stored_key = next(item for item in keys_resp.json() if item["id"] == key_id)
+    if policy_mode == "enforced":
+        assert stored_key["enforcedReasoningEffort"] == "persistent"
+    else:
+        assert stored_key["allowedReasoningEfforts"] == ["low", "persistent"]
+
+    async with SessionLocal() as session:
+        result = await session.execute(select(RequestLog).order_by(RequestLog.requested_at.desc()))
+        latest_log = result.scalars().first()
+    assert latest_log is not None
+    assert latest_log.reasoning_effort == "disabled"

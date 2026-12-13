@@ -172,6 +172,7 @@ from app.core.openai.parsing import classify_event_type, parse_response_payload
 from app.core.openai.requests import (
     ResponsesCompactRequest,
     ResponsesRequest,
+    normalize_configuration_update_wire_reasoning_efforts_in_payload,
     normalize_tool_choice,
     normalize_tool_type,
     responses_request_has_explicit_prompt_cache_controls,
@@ -5642,6 +5643,7 @@ async def _source_responses_response(
         # the request that claimed it.
         if isinstance(payload, ResponsesCompactRequest):
             compact_source_payload = strip_source_telemetry(payload.model_dump(mode="json", exclude_none=True))
+            normalize_configuration_update_wire_reasoning_efforts_in_payload(compact_source_payload)
             compact_source_payload.pop("store", None)
             compact_source_payload.pop("stream", None)
             if api_key is not None and (
@@ -5793,6 +5795,7 @@ def _shape_source_responses_payload(
     """Project the client body onto what the source may see (telemetry stripped, reasoning aliases resolved)."""
 
     source_payload = strip_source_telemetry(payload.model_dump_for_forwarding())
+    normalize_configuration_update_wire_reasoning_efforts_in_payload(source_payload)
     preserve_materialized_provider_alias = payload._codex_lb_provider_reasoning_effort_materialized and (
         api_key is None or (api_key.enforced_reasoning_effort is None and api_key.allowed_reasoning_efforts is None)
     )

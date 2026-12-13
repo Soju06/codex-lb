@@ -15,6 +15,7 @@ from app.core.openai.requests import (
     ResponsesReasoning,
     ResponsesRequest,
     extract_input_file_ids,
+    normalize_configuration_update_wire_reasoning_efforts,
     normalize_reasoning_aliases,
     responses_input_uses_lite_tools,
 )
@@ -800,7 +801,10 @@ def normalize_unsupported_reasoning_effort(
 
     Client-plane efforts the reference Codex client aliases before sending
     (``ultra`` -> ``max``, ``persistent`` -> ``disabled``) are rewritten the
-    same way here.
+    same way here, including ``configuration_update`` input items whose
+    ``reasoning.effort`` is ``persistent`` (rewritten on a copied input list so
+    caller objects and stored client settings stay unchanged, while items
+    already set to ``disabled`` are preserved).
 
     Returns the effort that the unsupported-effort fallback replaced, in
     normalized (trimmed, lowercased) form, or ``None`` when nothing restorable
@@ -817,6 +821,16 @@ def normalize_unsupported_reasoning_effort(
     The reported value is the post-enforcement effort rather than the client's
     original, so restoring it cannot resurrect an effort an API key overrode.
     """
+    normalized_input = normalize_configuration_update_wire_reasoning_efforts(payload.input)
+    if normalized_input is not None:
+        payload.input = normalized_input
+        logger.info(
+            "reasoning_effort_wire_aliased request_id=%s model=%s requested_effort=%s aliased_effort=%s",
+            get_request_id(),
+            payload.model,
+            "persistent",
+            "disabled",
+        )
 
     if payload.reasoning is None or payload.reasoning.effort is None:
         return None

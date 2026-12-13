@@ -6,7 +6,7 @@ Codex CLI (`codex-rs`) supports the `persistent` reasoning effort in model catal
 
 - Preserve `persistent` in `/backend-api/codex/models` and `/api/models` when advertised by upstream or source model metadata.
 - Add `persistent` to API-key `enforcedReasoningEffort` and `allowedReasoningEfforts`, automation `reasoningEffort`, telemetry effort buckets, dashboard forms, and `en`/`ja`/`ko`/`zh-CN` translations.
-- Alias client-plane `persistent` to wire `disabled` on outbound Responses, compact, automation, and chat-completions payloads while keeping wire `disabled` verbatim, without altering `none` or treating inactive string `thinking: "disabled"` toggles as `persistent`.
+- Alias client-plane `persistent` to wire `disabled` on outbound Responses (including `configuration_update` input items on an outbound copy), compact, automation, and chat-completions payloads while keeping wire `disabled` verbatim, without altering `none` or treating inactive string `thinking: "disabled"` toggles as `persistent`.
 - Map wire `disabled` to client-plane `persistent` in API-key `allowedReasoningEfforts` and `enforcedReasoningEffort` `configuration_update` validation.
 - Materialize `reasoning_effort: "disabled"` (and drop inactive string `thinking`) when translating source-routed chat `thinking: "persistent"`.
 

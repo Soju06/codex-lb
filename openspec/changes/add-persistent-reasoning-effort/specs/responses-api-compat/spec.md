@@ -2,10 +2,10 @@
 
 ### Requirement: Persistent reasoning effort maps to disabled on the upstream wire
 
-Outbound upstream Responses payloads whose `reasoning.effort` resolves to
-`persistent` — whether client-requested or API-key-enforced — MUST forward
-`reasoning.effort: "disabled"`, while client-sent `disabled` MUST forward
-verbatim without altering `none`.
+Outbound upstream Responses payloads whose `reasoning.effort` or
+`configuration_update` item effort resolves to `persistent` MUST forward
+`"disabled"` on an outbound copy, while preserving `"disabled"` verbatim,
+leaving `none` unchanged, and keeping stored client settings unchanged.
 
 #### Scenario: Client-requested persistent forwards as disabled
 
@@ -22,7 +22,15 @@ verbatim without altering `none`.
 - **GIVEN** an API key configured with `enforcedReasoningEffort: "persistent"`
 - **WHEN** a request is proxied with that API key
 - **THEN** the forwarded upstream payload uses `reasoning.effort: "disabled"`
-- **AND** a `configuration_update` item with `effort: "disabled"` is accepted without conflict
+- **AND** a `configuration_update` item with `effort: "persistent"` is normalized to `"disabled"` on the outbound payload copy while stored client settings remain `"persistent"`
+- **AND** a `configuration_update` item with `effort: "disabled"` is accepted without conflict and preserved verbatim
+
+#### Scenario: Configuration update persistent forwards as disabled
+
+- **GIVEN** an unrestricted request or an API key allowing `persistent`
+- **WHEN** a client sends a `configuration_update` input item with `reasoning: {"effort": "persistent"}`
+- **THEN** the outbound payload copy carries `reasoning.effort: "disabled"` inside that `configuration_update` item (and at request level when request-level `reasoning.effort` is `persistent`)
+- **AND** adjacent `configuration_update` items already set to `"disabled"` are preserved verbatim without mutating caller input objects
 
 ## MODIFIED Requirements
 

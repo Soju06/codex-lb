@@ -5046,3 +5046,62 @@ async def test_v1_responses_logs_configuration_update_effort(async_client, monke
         latest_log = result.scalars().first()
     assert latest_log is not None
     assert latest_log.reasoning_effort == "high"
+
+
+@pytest.mark.asyncio
+async def test_responses_unrestricted_persistent_configuration_update_forwards_disabled_on_wire(
+    async_client, monkeypatch
+):
+    email = "persistent-config-update@example.com"
+    raw_account_id = "acc_persistent_config_update"
+    auth_json = _make_auth_json(raw_account_id, email)
+    files = {"auth_json": ("auth.json", json.dumps(auth_json), "application/json")}
+    response = await async_client.post("/api/accounts/import", files=files)
+    assert response.status_code == 200
+
+    seen_payload: dict[str, object] = {}
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **_kw):
+        seen_payload["input"] = payload.input
+        seen_payload["to_payload"] = payload.to_payload()
+        seen_payload["client_update_effort"] = payload._codex_lb_configuration_update_effort
+        yield (
+            'data: {"type":"response.completed","response":'
+            '{"id":"resp_persistent_cfg_update","usage":{"input_tokens":2,"output_tokens":1}}}\n\n'
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    async with async_client.stream(
+        "POST",
+        "/v1/responses",
+        json={
+            "model": "gpt-5.6-sol",
+            "instructions": "hi",
+            "reasoning": {"effort": "persistent"},
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "start"}]},
+                {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+                {"type": "configuration_update", "reasoning": {"effort": "persistent"}},
+            ],
+            "stream": True,
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        _ = [line async for line in resp.aiter_lines() if line]
+
+    wire_payload = cast("dict[str, object]", seen_payload["to_payload"])
+    assert wire_payload["reasoning"] == {"effort": "disabled"}
+    assert wire_payload["input"] == [
+        {"role": "user", "content": [{"type": "input_text", "text": "start"}]},
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+    ]
+    assert seen_payload["input"] == wire_payload["input"]
+    assert seen_payload["client_update_effort"] == "persistent"
+
+    async with SessionLocal() as session:
+        result = await session.execute(select(RequestLog).order_by(RequestLog.requested_at.desc()))
+        latest_log = result.scalars().first()
+    assert latest_log is not None
+    assert latest_log.reasoning_effort == "disabled"

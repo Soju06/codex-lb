@@ -3550,6 +3550,54 @@ def test_apply_api_key_enforcement_to_chat_payload_aliases_persistent_to_disable
     assert payload["reasoning"] == {"effort": "disabled"}
 
 
+def test_prepare_response_bridge_request_state_normalizes_persistent_configuration_update_on_copy():
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    persistent_item: dict[str, JsonValue] = {
+        "type": "configuration_update",
+        "reasoning": {"effort": "persistent"},
+    }
+    disabled_item: dict[str, JsonValue] = {
+        "type": "configuration_update",
+        "reasoning": {"effort": "disabled"},
+    }
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hello",
+            "reasoning": {"effort": "persistent"},
+            "input": [persistent_item, disabled_item],
+        }
+    )
+    proxy_request_policy.apply_api_key_enforcement(payload, None)
+
+    raw_base: dict[str, JsonValue] = {
+        "model": "gpt-5.6-sol",
+        "instructions": "hello",
+        "reasoning": {"effort": "disabled"},
+        "input": [persistent_item, disabled_item],
+    }
+
+    request_state, text_data = service._prepare_response_bridge_request_state(
+        payload,
+        api_key=None,
+        api_key_reservation=None,
+        include_type_field=True,
+        attach_event_queue=False,
+        transport=proxy_service._REQUEST_TRANSPORT_HTTP,
+        client_metadata=None,
+        upstream_payload_base=raw_base,
+    )
+
+    wire_payload = json.loads(text_data)
+    assert wire_payload["reasoning"] == {"effort": "disabled"}
+    assert wire_payload["input"] == [
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+    ]
+    assert cast(dict[str, object], persistent_item["reasoning"])["effort"] == "persistent"
+    assert request_state.reasoning_effort == "disabled"
+
+
 def test_to_codex_model_entry_preserves_persistent_reasoning_level():
     from app.core.openai.model_registry import ReasoningLevel, UpstreamModel
     from app.modules.proxy.api import _to_codex_model_entry

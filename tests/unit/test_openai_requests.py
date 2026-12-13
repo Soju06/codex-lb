@@ -3677,3 +3677,54 @@ def test_extract_input_image_file_references_collects_tool_output_paths():
         (0, None, "file_tool"),
         (0, None, "file_nested"),
     ]
+
+
+def test_to_payload_normalizes_persistent_configuration_update_on_outbound_copy():
+    persistent_update = {"type": "configuration_update", "reasoning": {"effort": " PERSISTENT ", "summary": "auto"}}
+    disabled_update = {"type": "configuration_update", "reasoning": {"effort": "disabled"}}
+    high_update = {"type": "configuration_update", "reasoning": {"effort": "high"}}
+    raw_input: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        persistent_update,
+        disabled_update,
+        high_update,
+    ]
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hi",
+            "input": raw_input,
+        }
+    )
+
+    outbound = request.to_payload()
+    outbound_input = cast(list[dict[str, object]], outbound["input"])
+
+    assert outbound_input[1] == {
+        "type": "configuration_update",
+        "reasoning": {"effort": "disabled", "summary": "auto"},
+    }
+    assert outbound_input[2] == {"type": "configuration_update", "reasoning": {"effort": "disabled"}}
+    assert outbound_input[3] == {"type": "configuration_update", "reasoning": {"effort": "high"}}
+    # Caller objects and parsed model input stay untouched.
+    assert cast(dict[str, object], persistent_update["reasoning"])["effort"] == " PERSISTENT "
+    assert cast(dict[str, object], cast(list[object], request.input)[1])["reasoning"] == {
+        "effort": " PERSISTENT ",
+        "summary": "auto",
+    }
+
+    compact = ResponsesCompactRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hi",
+            "input": [persistent_update, disabled_update],
+        }
+    )
+    compact_outbound = compact.to_payload()
+    compact_input = cast(list[dict[str, object]], compact_outbound["input"])
+    assert compact_input[0] == {
+        "type": "configuration_update",
+        "reasoning": {"effort": "disabled", "summary": "auto"},
+    }
+    assert compact_input[1] == {"type": "configuration_update", "reasoning": {"effort": "disabled"}}
+    assert cast(dict[str, object], persistent_update["reasoning"])["effort"] == " PERSISTENT "

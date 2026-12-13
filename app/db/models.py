@@ -186,6 +186,8 @@ class UsageHistory(Base):
     input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     reset_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    response_received_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reset_at_is_absolute: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     window_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     credits_has: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     credits_unlimited: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
@@ -724,6 +726,28 @@ class AuditLog(Base):
     target_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
     target_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     severity: Mapped[str] = mapped_column(String(16), nullable=False, server_default=text("'info'"))
+
+
+class ReadSnapshot(Base):
+    """Published analytical values; TTL never erases the last complete payload."""
+
+    __tablename__ = "read_snapshots"
+    __table_args__ = (Index("idx_read_snapshot_due", "kind", "schema_version", "refresh_at"),)
+
+    snapshot_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    schema_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    parameters_json: Mapped[str] = mapped_column(Text, nullable=False)
+    payload_json: Mapped[str | None] = mapped_column(Text(), nullable=True)
+    generation: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    published_generation: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    generated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    refresh_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    refresh_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    requested_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    pinned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    last_error: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    duration_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class SchedulerLeader(Base):
@@ -1401,6 +1425,12 @@ class DashboardSettings(Base):
         server_default=text("'capacity_weighted'"),
         nullable=False,
     )
+    subagent_account_preference: Mapped[str] = mapped_column(
+        String,
+        default="off",
+        server_default=text("'off'"),
+        nullable=False,
+    )
     relative_availability_power: Mapped[float] = mapped_column(
         Float,
         default=2.0,
@@ -1579,10 +1609,18 @@ class DashboardSettings(Base):
         server_default=text("3600"),
         nullable=False,
     )
-    limit_warmup_exhausted_threshold_percent: Mapped[float] = mapped_column(
+    limit_warmup_exhausted_threshold_percent_legacy: Mapped[float] = mapped_column(
+        "limit_warmup_exhausted_threshold_percent",
         Float,
         default=99.0,
         server_default=text("99.0"),
+        nullable=False,
+    )
+    limit_warmup_exhausted_threshold_percent: Mapped[float] = mapped_column(
+        "limit_warmup_reset_threshold_percent",
+        Float,
+        default=0.0,
+        server_default=text("0.0"),
         nullable=False,
     )
     limit_warmup_idle_threshold_percent: Mapped[float] = mapped_column(
@@ -2653,6 +2691,15 @@ class HttpBridgeOperationRecord(Base):
         default=HTTP_BRIDGE_SPOOL_FORMAT_ROWS_V1,
         server_default=text("'rows_v1'"),
     )
+    # Versioned, account-neutral transcript material retained for a later
+    # recovery reader.  This release only expands the durable schema; capture
+    # and replay remain unwired until their gated follow-up releases land.
+    transcript_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    response_output_items_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    response_output_items_complete: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    response_replay_input_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    response_replay_input_complete: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    response_replay_input_turn_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=func.now(), server_default=func.now()
     )
@@ -2673,6 +2720,8 @@ class HttpBridgeOperationRecord(Base):
         ),
         Index("idx_http_bridge_operations_session_parent_state", "session_id", "parent_response_id", "state"),
         Index("idx_http_bridge_operations_parent_state", "parent_response_id", "state", "updated_at"),
+        Index("idx_http_bridge_operations_session_state_created", "session_id", "state", "created_at"),
+        Index("idx_http_bridge_operations_response_state", "response_id", "state"),
         Index("idx_http_bridge_operations_state_updated", "state", "updated_at"),
     )
 
@@ -2860,6 +2909,7 @@ Index("idx_accounts_chatgpt_account_id", Account.chatgpt_account_id)
 Index("idx_api_keys_name", ApiKey.name)
 Index("idx_logs_account_time", RequestLog.account_id, RequestLog.requested_at)
 Index("idx_logs_model_source_time", RequestLog.model_source_id, RequestLog.requested_at)
+Index("idx_logs_model_source_deleted", RequestLog.model_source_id, RequestLog.deleted_at)
 Index("idx_logs_api_key_time", RequestLog.api_key_id, RequestLog.requested_at.desc(), RequestLog.id.desc())
 Index("idx_logs_request_kind_time", RequestLog.request_kind, RequestLog.requested_at.desc(), RequestLog.id.desc())
 Index(

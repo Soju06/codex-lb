@@ -23,6 +23,7 @@ EXPECTED_CORE_MODEL_PLANS = {
     "hc",
     "finserv",
     "quorum",
+    "self_serve_business_prolite",
     "self_serve_business_usage_based",
     "enterprise_cbp_usage_based",
 }
@@ -1293,6 +1294,19 @@ def test_is_public_model_requires_supported_in_api_true():
     assert is_public_model(public, None)
     assert not is_public_model(hidden, None)
     assert not is_public_model(hidden, {"model-hidden", "model-public"})
+
+
+def test_is_public_model_admits_unsupported_codex_shell_model_only_when_allowlisted():
+    from app.core.openai.model_registry import is_public_model
+
+    shell_only = replace(
+        _model_with_support("model-shell", supported_in_api=False),
+        raw={"shell_type": "shell_command"},
+    )
+
+    assert is_public_model(shell_only, {"model-shell"})
+    assert not is_public_model(shell_only, None)
+    assert not is_public_model(shell_only, {"model-public"})
 
 
 @pytest.mark.asyncio

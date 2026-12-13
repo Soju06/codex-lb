@@ -91,11 +91,13 @@ class _DecisionHarness(ws_mixin._WebSocketMixin):
 
     async def _handle_websocket_connect_error(self, account: Account, exc: ProxyResponseError) -> ClassifiedFailure:
         self.penalty_calls.append((account.id, exc))
-        return cast(ClassifiedFailure, {"failure_class": "retryable_transient"})
+        return cast(ClassifiedFailure, {"failure_class": "retryable_transient", "excludes_account": True})
 
 
 def _request_state() -> Any:
-    return SimpleNamespace(request_log_id="req-transport-fallback", request_id="req-transport-fallback")
+    return SimpleNamespace(
+        request_log_id="req-transport-fallback", request_id="req-transport-fallback", replay_required_account_id=None
+    )
 
 
 def _account() -> Any:
@@ -240,9 +242,15 @@ async def test_budget_exhaustion_during_websocket_open_arms_marker() -> None:
     # budgeted opener itself must arm the handshake-denial marker.
     class _StalledOpenHarness(ws_mixin._WebSocketMixin):
         async def _open_upstream_websocket(
-            self, account: Any, headers: Any, *, request_state: Any = None, connect_progress: Any = None
+            self,
+            account: Any,
+            headers: Any,
+            *,
+            request_state: Any = None,
+            use_native_egress: bool = True,
+            connect_progress: Any = None,
         ) -> Any:
-            del account, headers, request_state
+            del account, headers, request_state, use_native_egress
             if connect_progress is not None:
                 connect_progress.direct_upstream_connect_started = True
             await asyncio.sleep(5.0)
@@ -268,9 +276,15 @@ async def test_process_network_recovery_exhaustion_during_open_arms_marker(
     # the marker like the stalled-open branch.
     class _ConnectFailingOpenHarness(ws_mixin._WebSocketMixin):
         async def _open_upstream_websocket(
-            self, account: Any, headers: Any, *, request_state: Any = None, connect_progress: Any = None
+            self,
+            account: Any,
+            headers: Any,
+            *,
+            request_state: Any = None,
+            use_native_egress: bool = True,
+            connect_progress: Any = None,
         ) -> Any:
-            del account, headers, request_state
+            del account, headers, request_state, use_native_egress
             raise _transport_error(502, "upstream_unavailable", "Request to upstream timed out")
 
     monkeypatch.setattr(ws_mixin, "_wait_for_process_network_recovery", AsyncMock(return_value="exhausted"))
@@ -295,9 +309,15 @@ async def test_exhausted_route_resolution_failure_does_not_arm_marker(
     # evidence without connect provenance and must not deny handshakes.
     class _RouteFailingOpenHarness(ws_mixin._WebSocketMixin):
         async def _open_upstream_websocket(
-            self, account: Any, headers: Any, *, request_state: Any = None, connect_progress: Any = None
+            self,
+            account: Any,
+            headers: Any,
+            *,
+            request_state: Any = None,
+            use_native_egress: bool = True,
+            connect_progress: Any = None,
         ) -> Any:
-            del account, headers, request_state
+            del account, headers, request_state, use_native_egress
             raise _proxy_error(
                 502,
                 "upstream_proxy_unavailable",
@@ -417,18 +437,26 @@ def _pre_submit_error() -> ProxyResponseError:
     return exc
 
 
-async def _collect_bridge_stream(service: Any, *, api_key_reservation: Any = None) -> list[str]:
+async def _collect_bridge_stream(
+    service: Any,
+    *,
+    api_key_reservation: Any = None,
+    headers: dict[str, str] | None = None,
+    synthesized_turn_state: str | None = None,
+) -> list[str]:
     return [
         chunk
         async for chunk in service._stream_http_bridge_or_retry(
             _bridge_payload(),
-            {},
+            headers or {},
             codex_session_affinity=True,
             propagate_http_errors=True,
             openai_cache_affinity=False,
             api_key=None,
             api_key_reservation=api_key_reservation,
             suppress_text_done_events=False,
+            downstream_turn_state=synthesized_turn_state,
+            downstream_turn_state_synthesized=(True if synthesized_turn_state is not None else None),
         )
     ]
 
@@ -439,6 +467,7 @@ async def test_http_bridge_bypassed_when_upstream_transport_pinned_http(
 ) -> None:
     service = _bridge_service(monkeypatch, dashboard_transport="http")
     retry_calls: list[dict[str, Any]] = []
+    synthesized_turn_state = "http_turn_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
     async def record_stream_with_retry(*_args: object, **kwargs: object):
         retry_calls.append(cast(dict[str, Any], kwargs))
@@ -451,11 +480,16 @@ async def test_http_bridge_bypassed_when_upstream_transport_pinned_http(
     monkeypatch.setattr(service, "_stream_with_retry", record_stream_with_retry)
     monkeypatch.setattr(service, "_stream_via_http_bridge", bridge_must_not_run)
 
-    chunks = await _collect_bridge_stream(service)
+    chunks = await _collect_bridge_stream(
+        service,
+        headers={"x-codex-turn-state": synthesized_turn_state},
+        synthesized_turn_state=synthesized_turn_state,
+    )
 
     assert chunks == ['data: {"type":"response.completed"}\n\n']
     assert len(retry_calls) == 1
     assert retry_calls[0]["upstream_stream_transport_override"] == "http"
+    assert retry_calls[0]["synthesized_turn_state"] == synthesized_turn_state
 
 
 @pytest.mark.asyncio
@@ -1054,22 +1088,30 @@ async def test_bridge_connect_failure_records_prepared_anchor_provenance(
 
 
 @pytest.mark.asyncio
-async def test_http_bridge_prepared_anchor_failure_is_not_replayed_over_http(
+@pytest.mark.parametrize(
+    "continuity_marker",
+    [
+        http_bridge_streaming_module._HTTP_BRIDGE_PREPARED_ANCHOR_ATTR,
+        http_bridge_streaming_module._HTTP_BRIDGE_OWNER_BOUND_RESEND_ATTR,
+    ],
+)
+async def test_http_bridge_bound_continuity_failure_is_not_replayed_over_http(
     monkeypatch: pytest.MonkeyPatch,
+    continuity_marker: str,
 ) -> None:
     service = _bridge_service(monkeypatch, dashboard_transport="default")
 
-    async def anchor_losing_bridge(*_args: object, **_kwargs: object):
+    async def continuity_bound_bridge(*_args: object, **_kwargs: object):
         exc = _pre_submit_error()
-        setattr(exc, http_bridge_streaming_module._HTTP_BRIDGE_PREPARED_ANCHOR_ATTR, True)
+        setattr(exc, continuity_marker, True)
         raise exc
         yield ""
 
     async def fallback_must_not_run(*_args: object, **_kwargs: object):
-        raise AssertionError("fallback must not replay a payload missing the bridge-prepared anchor")
+        raise AssertionError("fallback must not replay a request with bridge-bound continuity")
         yield ""
 
-    monkeypatch.setattr(service, "_stream_via_http_bridge", anchor_losing_bridge)
+    monkeypatch.setattr(service, "_stream_via_http_bridge", continuity_bound_bridge)
     monkeypatch.setattr(service, "_stream_with_retry", fallback_must_not_run)
 
     with pytest.raises(ProxyResponseError):
@@ -1350,6 +1392,7 @@ def _cooldown_request_state(**overrides: Any) -> Any:
         hard_continuity_anchor=False,
         proxy_injected_previous_response_id=False,
         file_required_preferred_account=False,
+        durable_owner_bound_full_resend=False,
         response_id=None,
         response_event_count=0,
         replay_count=0,
@@ -1375,6 +1418,7 @@ def test_cooldown_suppression_replay_safety_predicate() -> None:
         _cooldown_request_state(hard_continuity_anchor=True),
         _cooldown_request_state(proxy_injected_previous_response_id=True),
         _cooldown_request_state(file_required_preferred_account=True),
+        _cooldown_request_state(durable_owner_bound_full_resend=True),
         _cooldown_request_state(response_id="resp_2"),
         _cooldown_request_state(response_event_count=1),
         _cooldown_request_state(replay_count=1),
@@ -1581,3 +1625,56 @@ async def test_conversation_scoped_request_state_is_not_replay_safe() -> None:
     )
     assert conversation_bound.payload_conversation_bound is True
     assert _http_bridge_cooldown_suppression_is_replay_safe(conversation_bound) is False
+
+
+@pytest.mark.asyncio
+async def test_submit_cooldown_suppression_marks_owner_bound_full_resend_without_replay_safe_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _bridge_service(monkeypatch, dashboard_transport="default")
+    request_state, text_data = service._prepare_response_bridge_request_state(
+        _bridge_payload(),
+        api_key=None,
+        api_key_reservation=None,
+        include_type_field=True,
+        attach_event_queue=True,
+        transport="http",
+        client_metadata=None,
+        headers={},
+        request_id="req-owner-bound-cooldown",
+    )
+    request_state.durable_owner_bound_full_resend = True
+    session = SimpleNamespace(
+        key=proxy_service._HTTPBridgeSessionKey("codex_session", "owner-bound-cooldown", None),
+        account=SimpleNamespace(id="owner-acc"),
+        request_model="gpt-5.6-sol",
+        pending_lock=asyncio.Lock(),
+        admission_waiter_count=0,
+        unanchored_reservation_id=None,
+        closed=False,
+        account_lease=None,
+        queued_request_count=0,
+        pending_requests=[],
+    )
+    monkeypatch.setattr(service, "_http_bridge_precreated_retry_allowed", AsyncMock(return_value=False))
+    monkeypatch.setattr(service, "_http_bridge_precreated_retry_block", AsyncMock(return_value=(30.0, "clean_close")))
+    monkeypatch.setattr(
+        service,
+        "_retire_idle_http_bridge_session_on_cooldown_suppression",
+        AsyncMock(return_value=True),
+    )
+
+    with pytest.raises(ProxyResponseError) as exc_info:
+        await service._submit_http_bridge_request_with_handoff(
+            cast(Any, session),
+            request_state=request_state,
+            text_data=text_data,
+            queue_limit=4,
+            request_scope_id="scope-owner-bound-cooldown",
+            owned_unanchored_handoff=False,
+        )
+
+    assert exc_info.value.status_code == 503
+    assert getattr(exc_info.value, http_bridge_streaming_module._HTTP_BRIDGE_OWNER_BOUND_RESEND_ATTR, False) is True
+    assert getattr(exc_info.value, http_bridge_streaming_module._HTTP_BRIDGE_COOLDOWN_SUPPRESSION_ATTR, False) is False
+    assert getattr(exc_info.value, http_bridge_streaming_module._HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, False) is False

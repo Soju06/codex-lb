@@ -53,16 +53,27 @@ The proxy account selector SHALL support a `sequential_drain` routing strategy. 
 - **THEN** the selector chooses the next-lowest usable capacity account
 
 ### Requirement: Reset drain routing
-The proxy account selector SHALL support a `reset_drain` routing strategy. The strategy SHALL evaluate only accounts that pass the existing eligibility, model-plan, quota, cooldown, circuit-breaker, and budget-safety gates, then prefer usable accounts whose secondary quota reset is nearest. When secondary reset data is unavailable, it SHALL fall back to the primary reset time. Within the same reset bucket, it SHALL prefer the account with more remaining usable quota.
+The proxy account selector SHALL support `reset_drain` for accounts passing the existing eligibility, model-plan, quota, cooldown, circuit-breaker, and budget-safety gates. It SHALL prefer the earliest whole-hour reset bucket relative to selection time, using the secondary reset or primary reset when secondary reset data is unavailable. Within a bucket it SHALL prefer the account with more remaining usable quota.
 
 #### Scenario: Soonest resetting usable account is selected
 - **GIVEN** multiple healthy eligible accounts with usable quota
-- **AND** their secondary quota windows reset at different times
+- **AND** their secondary quota windows reset in different whole-hour buckets
 - **WHEN** account selection uses `reset_drain`
-- **THEN** the usable account with the nearest secondary reset is selected
+- **THEN** the usable account in the earliest reset bucket is selected
+
+#### Scenario: Earlier same-day reset outranks remaining quota
+- **GIVEN** two healthy eligible accounts reset in 2 hours and 20 hours respectively
+- **AND** the account resetting in 2 hours has less remaining usable quota
+- **WHEN** account selection uses `reset_drain`
+- **THEN** the account resetting in 2 hours is selected
+
+#### Scenario: Whole-hour boundary separates reset buckets
+- **GIVEN** two healthy eligible accounts reset in 3599 seconds and 3600 seconds respectively
+- **WHEN** account selection uses `reset_drain`
+- **THEN** the account resetting in 3599 seconds is selected regardless of the other account's higher remaining quota
 
 #### Scenario: Same-reset accounts drain higher remaining quota first
-- **GIVEN** multiple healthy eligible accounts in the same reset bucket
+- **GIVEN** multiple healthy eligible accounts in the same whole-hour reset bucket
 - **WHEN** account selection uses `reset_drain`
 - **THEN** the account with more remaining usable quota is selected
 
@@ -1231,3 +1242,53 @@ When upstream answers a stream dispatch for a selected account with HTTP 429 who
 - **THEN** the burst cooldown for account A is engaged immediately, before the replacement dispatch or backoff wait
 - **AND** the deferred transient penalty, written after settlement, does not extend the cooldown deadline
 
+### Requirement: Direct WebSocket dispatch respects account availability
+
+Before forwarding each new response.create frame on a direct WebSocket, the service MUST check the cluster-coherent routing-unavailable state after admission and capacity waits. If its socket account is unavailable, it MUST reject that unsent request, release its API-key and response-create reservations, and record the failure. It MUST NOT dispatch it upstream, select another account, discard its context anchors, close the shared socket, or interrupt already dispatched responses. A request whose client supplied previous_response_id MUST receive previous_response_owner_unavailable; other requests MUST receive preferred_account_unavailable. The rejection log MUST survive account deletion and MUST NOT reference an account that did not accept the frame. The check MUST NOT add a per-frame database read. After reactivation, a valid continuation MUST be able to reuse the same open upstream and unchanged previous_response_id without full history retransmission.
+
+#### Scenario: Pause blocks the next continuation
+- **GIVEN** a direct WebSocket has completed a response on account A
+- **AND** A is subsequently paused
+- **WHEN** the client submits a delta referring to that response
+- **THEN** only the new request fails with previous_response_owner_unavailable
+- **AND** the frame is not sent upstream and account A's socket and anchors remain intact
+
+#### Scenario: Reactivation resumes without replay
+- **GIVEN** a continuation was rejected because account A was paused
+- **WHEN** A is reactivated and the client resubmits that continuation on the same socket
+- **THEN** the original upstream receives its unchanged parent and delta only
+- **AND** no alternate account is selected
+
+#### Scenario: Pause during admission
+- **GIVEN** a new response-create waits for capacity on an open socket
+- **WHEN** its account becomes unavailable before dispatch
+- **THEN** the request is rejected and all of its reservations are released
+
+#### Scenario: Existing response drains while new work is rejected
+- **GIVEN** account A already has a response streaming on the socket
+- **WHEN** A is paused and another response-create arrives
+- **THEN** only the unsent request is rejected and the existing response can complete
+
+#### Scenario: Fresh frames are also blocked
+- **GIVEN** an open socket belongs to unavailable account A
+- **WHEN** a response-create without previous_response_id arrives
+- **THEN** it fails with preferred_account_unavailable without dispatch or account switching
+
+### Requirement: New direct WebSockets can use newly imported accounts
+
+On a new socket's first response-create, a missing account in the routing
+snapshot MAY trigger a bounded committed-status read after admission. The
+observation MUST preserve newer pause and removal decisions. A missing or
+unavailable row MUST fail closed. Later frames MUST use the routing cache.
+
+#### Scenario: A fresh import is missing from a stale routing snapshot
+
+- **GIVEN** the socket selected a newly imported account absent from the routing snapshot
+- **WHEN** its first response-create reaches dispatch and the committed row is routable
+- **THEN** the first frame can dispatch and subsequent frames use the cache
+
+#### Scenario: The selected account becomes unavailable before its first send
+
+- **GIVEN** a new socket selected an account absent from the routing snapshot
+- **WHEN** committed status or a newer cache mark indicates unavailability before dispatch
+- **THEN** the unsent request is rejected without sending a frame

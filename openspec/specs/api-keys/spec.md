@@ -2007,3 +2007,70 @@ The database SHALL provide an index that supports filtering request logs by API 
 - **THEN** the `request_logs` table includes an index whose leading key columns are `api_key_id` and descending `requested_at`
 - **AND** the 7-day account-cost breakdown query for an API key is satisfiable by that index for its filter phase
 
+### Requirement: Compact failed persistence retains durable cleanup responsibility
+
+Compact settlement MUST retain shielded request cleanup through the existing settlement and fail-safe release attempts, including their existing bounded persistence retries. If both attempts fail, it MUST leave the durable reservation accounted for and eligible for existing stale-reservation reclamation without creating an indefinite per-request retry task or queued retry record. It MUST report `usage_settlement_failed` with unconfirmed release and MUST NOT perform account-health writes based on unconfirmed settlement. Successful settlement or confirmed fail-safe release MUST retain existing behavior. Existing stale-reclamation intervals and age thresholds MUST remain unchanged.
+
+#### Scenario: Sustained compact persistence failure
+
+- **GIVEN** admitted compact requests with durable reservations
+- **WHEN** both settlement and fail-safe release fail for each request
+- **THEN** each unresolved reservation remains reserved and counted against its key
+- **AND** responses report unconfirmed settlement failure without accumulating detached retry work
+- **AND** existing stale reclamation can later release eligible reservations and restore quota exactly once
+
+#### Scenario: Cancellation during compact cleanup
+
+- **WHEN** cancellation is active during compact settlement and fail-safe release
+- **THEN** shielded cleanup attempts still run
+- **AND** failed attempts do not falsely confirm release or create detached retries
+
+### Requirement: Ultrafast costs follow the billable response tier
+
+Request-log costs and API-key cost-limit settlement MUST use the effective
+upstream response tier and the same Ultrafast token prices for streaming and
+non-streaming Responses requests. Cached reads MUST remain distinct from
+ordinary input. Settlement MUST remain idempotent.
+Cost limits MUST retain fractional-microdollar truncation without losing an
+integral microdollar to binary floating-point representation error.
+
+#### Scenario: Confirmed Ultrafast response
+- **WHEN** a request asks for Ultrafast and upstream reports Ultrafast
+- **THEN** the log preserves requested and actual Ultrafast metadata
+- **AND** persisted costs and settled limits use Ultrafast rates
+
+#### Scenario: Ultrafast request downgraded to default
+- **WHEN** a request asks for Ultrafast but upstream reports default
+- **THEN** the log retains requested and actual tiers separately
+- **AND** costs and settled limits use standard rates
+
+#### Scenario: Previously recorded cost
+- **WHEN** the pricing fix is installed
+- **THEN** existing non-NULL costs are not rewritten merely because a request asked for Ultrafast
+
+#### Scenario: Small Ultrafast requests settle exact whole microdollars
+- **WHEN** an Ultrafast response has 32 input tokens and 7 output tokens
+- **THEN** settlement records 4020 microdollars
+- **AND** 40 input tokens including 3 cached tokens and 3 output tokens settle 3138 microdollars
+- **AND** genuinely fractional microdollar costs are truncated, not rounded up
+
+### Requirement: Cache-write costs settle API-key limits
+
+API-key cost accounting MUST include known cache-write usage at the applicable
+write price with the same input partition and service-tier/context selection as
+request costs. Existing reservation finalization, idempotency and cancellation
+rules MUST remain unchanged.
+
+#### Scenario: Mixed input settles once
+
+- **GIVEN** a keyed response contains ordinary input, cached reads and cache writes
+- **WHEN** its reservation is finalized
+- **THEN** the cost limit receives the independently calculated total microdollars
+- **AND** repeated finalization does not charge it twice
+- **AND** no reservation remains pending
+
+#### Scenario: Legacy usage omits writes
+
+- **GIVEN** a keyed request has no cache-write usage field
+- **WHEN** usage is finalized
+- **THEN** its recorded cost and cost-limit settlement match the previous behavior

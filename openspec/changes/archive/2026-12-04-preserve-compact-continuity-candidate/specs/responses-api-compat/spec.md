@@ -2,7 +2,7 @@
 
 ### Requirement: Compact owner-miss selection preserves the scoped continuity candidate
 
-On a previous-response owner lookup miss, compact MUST use a known turn-state or file owner and reject conflicting owners. Only when neither is known MUST it infer an owner before model and availability filtering. A scoped key uses its assigned accounts. A keyless request or an unscoped key uses the full account pool. Compact MUST require the sole candidate. For zero or multiple candidates it MUST settle any reservation it owns and return `previous_response_owner_unavailable` without dispatch.
+On a previous-response owner lookup miss, compact MUST use a known turn-state owner and reject conflicting owners; when neither turn-state nor previous-response ownership is resolved, an account-pinned file request remains strict and MUST fail closed with `previous_response_owner_unavailable`. Only when no known owner or hard continuity boundary blocks fallback MUST compact infer an owner before model and availability filtering. A scoped key uses its assigned accounts. A keyless request or an unscoped key uses the full account pool. Compact MUST require the sole candidate. For zero or multiple candidates, direct compact MUST settle any reservation it owns and return HTTP 502 `previous_response_owner_unavailable` without dispatch, while a forwarded bridge receiver rejecting before HTTP 200 MUST return HTTP 502 `previous_response_owner_unavailable` and preserve origin reservation cleanup ownership.
 
 #### Scenario: Routing eligibility hides a possible owner
 
@@ -12,9 +12,9 @@ On a previous-response owner lookup miss, compact MUST use a known turn-state or
 
 #### Scenario: No possible owner on the forwarded bridge
 
-- **GIVEN** a forwarded terminal compact request with an API-key reservation and no continuity candidates
-- **WHEN** compact cannot resolve the previous response owner
-- **THEN** it releases the reservation before returning HTTP 200 with a terminal `response.failed` event whose error code is `previous_response_owner_unavailable`
+- **GIVEN** a forwarded terminal compact request with an origin API-key reservation and no continuity candidates
+- **WHEN** the forwarded compact receiver cannot resolve the previous response owner before acknowledging HTTP 200
+- **THEN** it returns HTTP 502 with error code `previous_response_owner_unavailable` and preserves the reservation for origin cleanup
 
 #### Scenario: One possible owner
 

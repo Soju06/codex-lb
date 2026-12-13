@@ -1283,6 +1283,8 @@ class _WebSocketRequestState:
     legacy_lite_parallel_tool_calls: Literal["omitted", "true"] | None = None
     operation_parent_response_id: str | None = None
     operation_registered: bool = False
+    operation_session_id: str | None = None
+    operation_owner_epoch: int | None = None
     # Account-neutral durable recovery keeps the original operation identity
     # while asking request submission to rebind it to the replacement session.
     operation_rebind_required: bool = False

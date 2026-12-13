@@ -794,6 +794,8 @@ def _http_bridge_request_state_is_clean_pre_submit(
         and not request_state.awaiting_response_created
         and request_state.response_create_gate is None
         and not request_state.response_create_gate_acquired
+        and not request_state.operation_dispatched
+        and not request_state.recovery_attempt_dispatched
     )
 
 
@@ -2913,6 +2915,8 @@ class _HTTPBridgeStreamingMixin:
                 else None
             )
             prior_operation_registered = request_state.operation_registered if preserve_operation_identity else False
+            prior_operation_session_id = request_state.operation_session_id if preserve_operation_identity else None
+            prior_operation_owner_epoch = request_state.operation_owner_epoch if preserve_operation_identity else None
             prior_operation_persisted_response_id = (
                 request_state.operation_persisted_response_id if preserve_operation_identity else None
             )
@@ -2946,6 +2950,8 @@ class _HTTPBridgeStreamingMixin:
                 request_state.operation_fingerprint = prior_operation_fingerprint
                 request_state.operation_parent_response_id = prior_operation_parent_response_id
                 request_state.operation_registered = prior_operation_registered
+                request_state.operation_session_id = prior_operation_session_id
+                request_state.operation_owner_epoch = prior_operation_owner_epoch
                 request_state.operation_persisted_response_id = prior_operation_persisted_response_id
                 request_state.operation_rebind_required = True
             request_state.enforce_openai_sdk_contract = enforce_openai_sdk_contract
@@ -4006,8 +4012,15 @@ class _HTTPBridgeStreamingMixin:
         )
         await reject_abandoned_delta(session, bridge_session_key, effective_payload, has_previous_response_id)
         incoming_input = effective_payload.input
-        stored_count = session.last_completed_input_count
-        stored_fingerprint = session.last_completed_input_prefix_fingerprint
+        async with session.lifecycle_lock:
+            stored_response_id = session.last_completed_response_id
+            stored_count = session.last_completed_input_count
+            stored_fingerprint = session.last_completed_input_prefix_fingerprint
+            stored_pending_tool_calls = (
+                dict(session.last_pending_tool_calls)
+                if stored_response_id is not None and session.last_pending_tool_calls is not None
+                else None
+            )
         submit_payload = effective_payload
         store_context_trim_applied = False
         store_context_original_count = 0
@@ -4501,6 +4514,15 @@ class _HTTPBridgeStreamingMixin:
                     except Exception:
                         pass
                     session = replacement_session
+                    if (request_state.operation_id is not None or request_state.operation_registered) and (
+                        not request_state.operation_registered
+                        or request_state.operation_session_id != replacement_session.durable_session_id
+                        or request_state.operation_owner_epoch != replacement_session.durable_owner_epoch
+                    ):
+                        request_state.operation_registered = False
+                        request_state.operation_created = False
+                        request_state.operation_rebound = False
+                        request_state.operation_rebind_required = True
                     text_data = request_state.request_text or text_data
                     session_events = self._stream_http_bridge_session_events(
                         replacement_session,
@@ -4665,7 +4687,9 @@ class _HTTPBridgeStreamingMixin:
                     pending_tool_calls=(
                         durable_lookup.latest_pending_tool_calls
                         if durable_lookup is not None
-                        else session.last_pending_tool_calls
+                        and durable_lookup.latest_response_id is not None
+                        and durable_lookup.latest_response_id == request_state.previous_response_id
+                        else stored_pending_tool_calls
                     ),
                 )
             )
@@ -5113,6 +5137,8 @@ class _HTTPBridgeStreamingMixin:
                 retry_request_state.operation_fingerprint = request_state.operation_fingerprint
                 retry_request_state.operation_parent_response_id = request_state.operation_parent_response_id
                 retry_request_state.operation_registered = request_state.operation_registered
+                retry_request_state.operation_session_id = request_state.operation_session_id
+                retry_request_state.operation_owner_epoch = request_state.operation_owner_epoch
                 retry_request_state.operation_persisted_response_id = request_state.operation_persisted_response_id
                 retry_request_state.operation_rebind_required = request_state.operation_rebind_required
                 # An anchored recovery replays the proxy's own anchor, so the

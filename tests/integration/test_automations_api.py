@@ -552,7 +552,8 @@ async def test_automations_run_now_aliases_ultra_reasoning_to_max_on_wire(async_
         assert matching_logs[0].model == "gpt-5.6-sol"
         assert matching_logs[0].reasoning_effort == "max"
         assert matching_logs[0].cache_write_input_tokens == 37_000
-        assert matching_logs[0].cost_usd == pytest.approx(0.365)
+        # 43k uncached @ $5.0/1M + 37k cache-write @ $6.25/1M + 20k cached @ $0.5/1M
+        assert matching_logs[0].cost_usd == pytest.approx(0.45625)
 
 
 @pytest.mark.asyncio

@@ -86,7 +86,8 @@ def test_warn_removed_settings_scans_env_files(tmp_path, monkeypatch, caplog):
         found = warn_removed_settings()
 
     assert found == ["CODEX_LB_OPENAI_CACHE_AFFINITY_MAX_AGE_SECONDS"]
-    assert "64" not in caplog.text
+    assert len(caplog.messages) == 1
+    assert "64" not in caplog.messages[0]
 
 
 def test_removed_settings_tuple_covers_the_current_warning_batch():

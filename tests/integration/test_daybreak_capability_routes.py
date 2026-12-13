@@ -45,6 +45,16 @@ _FAIL_CLOSED_HTTP_ROUTES: frozenset[_RouteKey] = frozenset(
         ("HTTP", "POST", "/backend-api/codex/memories/trace_summarize"),
         ("HTTP", "POST", "/backend-api/codex/safety/arc"),
         ("HTTP", "POST", "/backend-api/codex/alpha/search"),
+        ("HTTP", "POST", "/backend-api/codex/alpha/history/v2/list_windows"),
+        ("HTTP", "POST", "/backend-api/codex/alpha/history/v2/list_items"),
+        ("HTTP", "POST", "/backend-api/codex/alpha/history/v2/read_item"),
+        ("HTTP", "POST", "/backend-api/codex/alpha/history/v2/search_contents"),
+        ("HTTP", "POST", "/backend-api/codex/alpha/notes/v2/thread_hint"),
+        ("HTTP", "POST", "/backend-api/codex/alpha/notes/v2/list_files_by_prefix"),
+        ("HTTP", "POST", "/backend-api/codex/alpha/notes/v2/read_file"),
+        ("HTTP", "POST", "/backend-api/codex/alpha/notes/v2/search_contents"),
+        ("HTTP", "POST", "/backend-api/codex/alpha/notes/v2/append_to_file"),
+        ("HTTP", "POST", "/backend-api/codex/alpha/notes/v2/write_file"),
         ("HTTP", "GET", "/backend-api/codex/agent-identities/jwks"),
         ("HTTP", "POST", "/backend-api/codex/responses"),
         ("HTTP", "POST", "/backend-api/codex/responses/"),
@@ -63,6 +73,8 @@ _FAIL_CLOSED_HTTP_ROUTES: frozenset[_RouteKey] = frozenset(
         ("HTTP", "POST", "/v1/chat/completions"),
         ("HTTP", "POST", "/v1/chat/completions/"),
         ("HTTP", "POST", "/v1/embeddings"),
+        ("HTTP", "POST", "/v1/decisions"),
+        ("HTTP", "POST", "/v1/systemone"),
         ("HTTP", "POST", "/v1/responses/compact"),
         ("HTTP", "POST", "/backend-api/transcribe"),
         ("HTTP", "POST", "/backend-api/files"),
@@ -166,6 +178,12 @@ _PROVIDER_ROUTING_CASES = [
     pytest.param("POST", "/backend-api/codex/realtime/calls", {"content": b"v=offer\r\n"}, id="realtime-call"),
     pytest.param("POST", "/backend-api/codex/safety/arc", {"json": {}}, id="safety-arc"),
     pytest.param("POST", "/backend-api/codex/alpha/search", {"json": {}}, id="alpha-search"),
+    pytest.param(
+        "POST",
+        "/backend-api/codex/alpha/notes/v2/thread_hint",
+        {"json": {}},
+        id="native-history-notes",
+    ),
     pytest.param("GET", "/backend-api/codex/agent-identities/jwks", {}, id="agent-identities"),
     pytest.param("GET", "/backend-api/codex/opportunistic/admission", {}, id="opportunistic-admission"),
     pytest.param("POST", "/v1/warmup", {"json": {"mode": "normal"}}, id="warmup-body"),
@@ -187,6 +205,18 @@ _PROVIDER_ROUTING_CASES = [
         "/v1/embeddings",
         {"json": {"model": "text-embedding-3-small", "input": "inert"}},
         id="embeddings",
+    ),
+    pytest.param(
+        "POST",
+        "/v1/decisions",
+        {"json": {"model": "clef-flash", "input": "inert", "questions": []}},
+        id="decisions",
+    ),
+    pytest.param(
+        "POST",
+        "/v1/systemone",
+        {"json": {"model": "clef-flash", "state": "inert", "questions": {}}},
+        id="systemone",
     ),
 ]
 
@@ -237,7 +267,7 @@ async def test_daybreak_capability_fails_closed_on_unsupported_routing_http_surf
     monkeypatch.setattr(ProxyService, "codex_control_request", fail_before_routing)
     monkeypatch.setattr(proxy_api_module, "_opportunistic_admission_denial", fail_before_routing)
     monkeypatch.setattr(proxy_api_module, "_select_chat_model_source", fail_before_routing)
-    monkeypatch.setattr(proxy_api_module, "_select_embeddings_model_source", fail_before_routing)
+    monkeypatch.setattr(proxy_api_module, "_select_endpoint_model_source", fail_before_routing)
     key = await _create_api_key(f"Daybreak route guard {path}")
 
     response = await _request(
@@ -253,24 +283,32 @@ async def test_daybreak_capability_fails_closed_on_unsupported_routing_http_surf
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path", "request_kwargs"),
+    [
+        ("GET", "/backend-api/codex/thread/goal/get", {}),
+        ("POST", "/backend-api/codex/alpha/notes/v2/thread_hint", {"content": b"{"}),
+    ],
+)
 @pytest.mark.parametrize("auth_state", ["missing", "invalid"])
 async def test_daybreak_capability_unsupported_http_authenticates_before_denial(
     async_client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    request_kwargs: Mapping[str, Any],
     auth_state: str,
 ) -> None:
     async def fail_before_routing(*_args: Any, **_kwargs: Any) -> None:
         pytest.fail("unauthenticated capability intent must fail before routing")
 
     monkeypatch.setattr(ProxyService, "thread_goal_request", fail_before_routing)
+    monkeypatch.setattr(ProxyService, "codex_control_request", fail_before_routing)
     headers = dict(_CAPABILITY_HEADERS)
     if auth_state == "invalid":
         headers["Authorization"] = "Bearer invalid-daybreak-key"
 
-    response = await async_client.get(
-        "/backend-api/codex/thread/goal/get",
-        headers=headers,
-    )
+    response = await _request(async_client, method, path, headers=headers, request_kwargs=request_kwargs)
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "invalid_api_key"
@@ -285,6 +323,8 @@ async def test_daybreak_capability_unsupported_http_authenticates_before_denial(
         "/v1/chat/completions",
         "/v1/chat/completions/",
         "/v1/embeddings",
+        "/v1/decisions",
+        "/v1/systemone",
         "/v1/images/generations",
         "/v1/warmup",
         "/v1/warmup/default",
@@ -867,6 +907,41 @@ async def test_metadata_only_capability_signal_is_rejected_on_every_responses_ro
     # models allow extra fields, so the signal survives parsing and would
     # otherwise enter ordinary account selection without the
     # security-work-authorized requirement.
+    key = await _create_api_key(f"Metadata-only capability signal {path}")
+
+    response = await async_client.post(
+        path,
+        headers={"Authorization": f"Bearer {key}"},
+        json={**body, "client_metadata": {CODEX_LB_REQUIRED_CAPABILITY_HEADER: "trusted_cyber"}},
+    )
+
+    assert response.status_code == 400
+    assert response.json() == _TRANSPORT_DENIAL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        pytest.param("/v1/embeddings", {"model": "embed", "input": "hello"}, id="embeddings"),
+        pytest.param(
+            "/v1/decisions",
+            {"model": "decider", "input": "hello", "questions": [{"type": "predicate", "instructions": "?"}]},
+            id="decisions",
+        ),
+        pytest.param(
+            "/v1/systemone",
+            {"model": "decider", "state": "hello", "questions": {"q": {"type": "choice"}}},
+            id="systemone",
+        ),
+    ],
+)
+async def test_metadata_only_capability_signal_is_rejected_on_source_only_routes(
+    async_client: AsyncClient, path: str, body: dict[str, Any]
+) -> None:
+    # Source-only request models allow extra fields too, so a metadata-only
+    # capability signal must be denied before source selection rather than
+    # forwarded to a model source.
     key = await _create_api_key(f"Metadata-only capability signal {path}")
 
     response = await async_client.post(

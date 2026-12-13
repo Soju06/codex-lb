@@ -1003,13 +1003,19 @@ def init_background_db(url: str | None = None) -> None:
     _background_session_factory = async_sessionmaker(_background_engine, expire_on_commit=False, class_=AsyncSession)
 
 
+def get_background_session_factory() -> async_sessionmaker[AsyncSession]:
+    """Return the isolated background factory, falling back before initialization."""
+
+    return _background_session_factory or SessionLocal
+
+
 @asynccontextmanager
 async def get_background_session() -> AsyncGenerator[AsyncSession]:
     """Session provider for background tasks, schedulers, and auth dependencies.
 
     Uses the separate background pool if initialized, otherwise falls back to main pool.
     """
-    factory = _background_session_factory or SessionLocal
+    factory = get_background_session_factory()
     session = factory()
     try:
         yield session
@@ -1175,12 +1181,14 @@ async def _init_db() -> None:
         if migration_state.needs_upgrade:
             current_revision = migration_state.current_revision or "none"
             if migration_state.is_ahead:
+                from app.db.migrate import schema_ahead_recovery_hint
+
                 unknown_revisions = ",".join(migration_state.unknown_revisions)
                 message = (
                     "Startup database migration is disabled and database schema revision(s) "
                     f"{unknown_revisions} are not known to this build (head={migration_state.head_revision}). "
-                    "The schema was likely migrated by a newer version; deploy a matching or newer image, "
-                    "or run an Alembic downgrade to a revision this build knows."
+                    "The schema was likely migrated by a newer version. "
+                    f"{schema_ahead_recovery_hint()}"
                 )
             else:
                 message = (

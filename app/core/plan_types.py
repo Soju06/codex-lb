@@ -28,6 +28,7 @@ RATE_LIMIT_PLAN_TYPES: Final[set[str]] = {
 ACCOUNT_PLAN_EQUIVALENTS: Final[dict[str, frozenset[str]]] = {
     "prolite": frozenset({"pro"}),
     "promax": frozenset({"pro"}),
+    "self_serve_business_prolite": frozenset({"pro", "prolite", "business"}),
 }
 
 

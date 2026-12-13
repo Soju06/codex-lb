@@ -42,7 +42,6 @@ async def _settle(session: MagicMock) -> str | None:
         account_id="acc-selected",
         chatgpt_account_id="workspace-x",
         windows=[UsageWindowWrite(window="primary", used_percent=25.0)],
-        should_skip=lambda _account_id: False,
     )
 
 

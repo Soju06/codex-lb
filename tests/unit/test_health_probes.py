@@ -1,15 +1,46 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy.exc import OperationalError
+from starlette.types import Scope
+
+from app.core.socket_peer import _capture_raw_socket_peer
 
 pytestmark = pytest.mark.unit
+
+
+def _drain_request(host: str, *, headers: dict[str, str] | None = None, proxy_service: Any = None) -> Request:
+    app = FastAPI()
+    app.state.proxy_service = proxy_service
+    scope: Scope = {
+        "type": "http",
+        "client": (host, 50000),
+        "headers": [(key.encode(), value.encode()) for key, value in (headers or {}).items()],
+        "app": app,
+    }
+    _capture_raw_socket_peer(scope)
+    return Request(scope)
+
+
+@pytest.mark.parametrize("resolved_client", [None, ("192.0.2.1", 50000)], ids=["missing", "non-loopback"])
+def test_drain_requires_loopback_resolved_client(resolved_client: tuple[str, int] | None) -> None:
+    from app.modules.health.api import _require_internal_client
+
+    request = _drain_request("127.0.0.1")
+    request.scope["client"] = resolved_client
+    with pytest.raises(HTTPException) as error:
+        _require_internal_client(request)
+    assert error.value.status_code == 403
 
 
 def _bridge_ring_ok():
@@ -17,10 +48,28 @@ def _bridge_ring_ok():
 
     return BridgeRingInfo(
         ring_fingerprint="abc",
-        ring_size=0,
+        ring_size=1,
         instance_id="pod-a",
-        is_member=False,
+        is_member=True,
+        heartbeat_age_seconds=1.0,
     )
+
+
+def _assert_readiness_unavailable(response: object, detail: str) -> dict[str, Any]:
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 503
+    payload = json.loads(bytes(response.body))
+    assert set(payload) == {"status", "checks", "bridge_ring", "detail"}
+    assert payload["status"] == "unavailable"
+    assert payload["detail"] == detail
+    return payload
+
+
+def _assert_readiness_available(response: object):
+    from app.modules.health.schemas import HealthCheckResponse
+
+    assert isinstance(response, HealthCheckResponse)
+    return response
 
 
 @pytest.mark.asyncio
@@ -72,9 +121,11 @@ async def test_health_ready_db_ok():
 
         mock_get_session.return_value = mock_get_session_context()
 
-        response = await health_ready()
+        response = _assert_readiness_available(await health_ready())
         assert response.status == "ok"
         assert response.checks == {"database": "ok"}
+        assert response.bridge_ring is not None
+        assert response.bridge_ring.heartbeat_age_seconds == 1.0
 
 
 @pytest.mark.asyncio
@@ -95,9 +146,11 @@ async def test_health_ready_db_error():
 
         mock_get_session.return_value = mock_get_session_context()
 
-        with pytest.raises(HTTPException) as exc_info:
-            await health_ready()
-        assert exc_info.value.status_code == 503
+        response = await health_ready()
+
+    payload = _assert_readiness_unavailable(response, "Service unavailable")
+    assert payload["checks"] is None
+    assert payload["bridge_ring"] is None
 
 
 @pytest.mark.asyncio
@@ -115,9 +168,9 @@ async def test_health_ready_draining():
 
         mock_import.side_effect = import_side_effect
 
-        with pytest.raises(HTTPException) as exc_info:
-            await health_ready()
-        assert exc_info.value.status_code == 503
+        response = await health_ready()
+
+    _assert_readiness_unavailable(response, "Service is draining")
 
 
 @pytest.mark.asyncio
@@ -130,11 +183,9 @@ async def test_health_ready_uses_committed_shutdown_state_when_operator_flag_is_
     shutdown_state.commit_shutdown(timeout_seconds=30)
     monkeypatch.setattr(shutdown_state, "_draining", False)
 
-    with pytest.raises(HTTPException) as exc_info:
-        await health_ready()
+    response = await health_ready()
 
-    assert exc_info.value.status_code == 503
-    assert exc_info.value.detail == "Service is draining"
+    _assert_readiness_unavailable(response, "Service is draining")
 
 
 @pytest.mark.asyncio
@@ -160,7 +211,7 @@ async def test_health_ready_ignores_upstream_state():
 
         mock_get_session.return_value = mock_get_session_context()
 
-        response = await health_ready()
+        response = _assert_readiness_available(await health_ready())
 
     assert response.status == "ok"
     assert response.checks == {"database": "ok"}
@@ -189,7 +240,7 @@ async def test_health_ready_circuit_breaker_disabled_returns_200():
 
             mock_get_session.return_value = mock_get_session_context()
 
-            response = await health_ready()
+            response = _assert_readiness_available(await health_ready())
 
     assert response.status == "ok"
     assert response.checks == {"database": "ok"}
@@ -224,15 +275,16 @@ async def test_health_ready_fails_when_active_ring_exists_but_instance_is_missin
 
         mock_get_session.return_value = mock_get_session_context()
 
-        with pytest.raises(HTTPException) as exc_info:
-            await health_ready()
+        response = cast(JSONResponse, await health_ready())
 
-    assert exc_info.value.status_code == 503
-    assert exc_info.value.detail == "Service is not an active bridge ring member"
+    payload = _assert_readiness_unavailable(response, "Service is not an active bridge ring member")
+    assert payload["checks"] == {"database": "ok"}
+    assert payload["bridge_ring"]["is_member"] is False
 
 
 @pytest.mark.asyncio
-async def test_health_ready_allows_empty_bridge_ring_while_instance_registers():
+@pytest.mark.parametrize("heartbeat_age_seconds", [None, 31.0])
+async def test_health_ready_preserves_empty_ring_exemption(heartbeat_age_seconds: float | None):
     from app.modules.health.api import health_ready
     from app.modules.health.schemas import BridgeRingInfo
 
@@ -260,9 +312,76 @@ async def test_health_ready_allows_empty_bridge_ring_while_instance_registers():
 
         mock_get_session.return_value = mock_get_session_context()
 
-        response = await health_ready()
+        mock_bridge_ring.return_value.heartbeat_age_seconds = heartbeat_age_seconds
+        response = _assert_readiness_available(await health_ready())
 
-    assert response.status == "ok"
+    assert response.bridge_ring is not None
+    assert response.bridge_ring.ring_size == 0
+    assert response.bridge_ring.heartbeat_age_seconds == heartbeat_age_seconds
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("heartbeat_age_seconds", "error", "expected_detail"),
+    [
+        (31.0, None, "Service is not an active bridge ring member"),
+        (None, None, "Service is not an active bridge ring member"),
+        (None, "unavailable: OperationalError", "Service bridge ring metadata is unavailable"),
+    ],
+)
+async def test_health_ready_503_payload_exposes_local_heartbeat_health(
+    heartbeat_age_seconds: float | None,
+    error: str | None,
+    expected_detail: str,
+) -> None:
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from app.modules.health import api as health_api
+    from app.modules.health.schemas import BridgeRingInfo
+
+    test_app = FastAPI()
+    test_app.include_router(health_api.router)
+    mock_session = AsyncMock()
+    ring_size = 1  # Nonempty ring still requires local membership.
+    with (
+        patch("app.core.draining._draining", False),
+        patch("app.core.startup._bridge_durable_schema_ready", True),
+        patch("app.core.startup._bridge_registration_complete", True),
+        patch("app.modules.health.api.get_session") as mock_get_session,
+        patch(
+            "app.modules.health.api.get_settings",
+            return_value=SimpleNamespace(http_responses_session_bridge_enabled=True),
+        ),
+        patch(
+            "app.modules.health.api._get_bridge_ring_info",
+            new=AsyncMock(
+                return_value=BridgeRingInfo(
+                    ring_fingerprint="abc",
+                    ring_size=ring_size,
+                    instance_id="pod-a",
+                    is_member=False,
+                    heartbeat_age_seconds=heartbeat_age_seconds,
+                    error=error,
+                )
+            ),
+        ),
+    ):
+
+        async def session_generator():
+            yield mock_session
+
+        mock_get_session.return_value = session_generator()
+        async with AsyncClient(transport=ASGITransport(app=test_app), base_url="http://testserver") as client:
+            response = await client.get("/health/ready")
+
+    assert response.status_code == 503
+    payload = response.json()
+    assert set(payload) == {"status", "checks", "bridge_ring", "detail"}
+    assert payload["status"] == "unavailable"
+    assert payload["detail"] == expected_detail
+    assert payload["bridge_ring"]["heartbeat_age_seconds"] == heartbeat_age_seconds
+    assert payload["bridge_ring"]["error"] == error
 
 
 @pytest.mark.asyncio
@@ -295,11 +414,12 @@ async def test_health_ready_fails_when_bridge_ring_lookup_errors():
 
         mock_get_session.return_value = mock_get_session_context()
 
-        with pytest.raises(HTTPException) as exc_info:
-            await health_ready()
+        response = cast(JSONResponse, await health_ready())
 
-    assert exc_info.value.status_code == 503
-    assert exc_info.value.detail == "Service bridge ring metadata is unavailable"
+    payload = _assert_readiness_unavailable(response, "Service bridge ring metadata is unavailable")
+    assert payload["checks"] == {"database": "ok"}
+    assert payload["bridge_ring"]["heartbeat_age_seconds"] is None
+    assert payload["bridge_ring"]["error"] == "unavailable: ProgrammingError"
 
 
 @pytest.mark.asyncio
@@ -325,11 +445,11 @@ async def test_health_ready_fails_when_bridge_registration_is_not_complete():
 
         mock_get_session.return_value = mock_get_session_context()
 
-        with pytest.raises(HTTPException) as exc_info:
-            await health_ready()
+        response = await health_ready()
 
-    assert exc_info.value.status_code == 503
-    assert exc_info.value.detail == "Service bridge registration is not complete"
+    payload = _assert_readiness_unavailable(response, "Service bridge registration is not complete")
+    assert payload["checks"] == {"database": "ok"}
+    assert payload["bridge_ring"]["is_member"] is True
 
 
 @pytest.mark.asyncio
@@ -342,6 +462,7 @@ async def test_health_ready_fails_when_bridge_durable_schema_is_not_ready():
         patch("app.core.startup._bridge_registration_complete", True),
         patch("app.modules.health.api.get_settings") as mock_settings,
         patch("app.modules.health.api.get_session") as mock_get_session,
+        patch("app.modules.health.api._get_bridge_ring_info", new=AsyncMock(return_value=_bridge_ring_ok())),
     ):
         mock_settings.return_value.http_responses_session_bridge_enabled = True
         mock_session = AsyncMock()
@@ -352,11 +473,131 @@ async def test_health_ready_fails_when_bridge_durable_schema_is_not_ready():
 
         mock_get_session.return_value = session_generator()
 
-        with pytest.raises(HTTPException) as exc_info:
-            await health_api.health_ready()
+        response = await health_api.health_ready()
 
-    assert exc_info.value.status_code == 503
-    assert exc_info.value.detail == "Service bridge durable schema is not ready"
+    payload = _assert_readiness_unavailable(response, "Service bridge durable schema is not ready")
+    assert payload["checks"] == {"database": "ok"}
+    assert payload["bridge_ring"]["is_member"] is True
+
+
+@pytest.mark.asyncio
+async def test_health_ready_ignores_all_bridge_state_when_bridge_is_disabled() -> None:
+    from app.modules.health.api import health_ready
+    from app.modules.health.schemas import BridgeRingInfo
+
+    mock_session = AsyncMock()
+    ring_lookup = AsyncMock(
+        return_value=BridgeRingInfo(
+            ring_fingerprint=None,
+            ring_size=0,
+            instance_id="pod-a",
+            is_member=False,
+            error="bridge ring lookup unavailable",
+        )
+    )
+    with (
+        patch("app.core.draining._draining", False),
+        patch("app.modules.health.api.get_session") as mock_get_session,
+        patch(
+            "app.modules.health.api.get_settings",
+            return_value=SimpleNamespace(http_responses_session_bridge_enabled=False),
+        ),
+        patch("app.core.startup._bridge_durable_schema_ready", False),
+        patch("app.core.startup._bridge_registration_complete", False),
+        patch("app.modules.health.api._get_bridge_ring_info", new=ring_lookup),
+    ):
+
+        async def session_generator():
+            yield mock_session
+
+        mock_get_session.return_value = session_generator()
+        response = _assert_readiness_available(await health_ready())
+
+    assert response.status == "ok"
+    ring_lookup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rows", "expected_size", "expected_member", "expected_age"),
+    [
+        ([("pod-a", -5), ("pod-b", -2)], 2, True, 5.0),
+        ([("pod-b", -2), ("pod-a", -5)], 2, True, 5.0),
+        ([("pod-a", -31), ("pod-b", -2)], 1, False, 31.0),
+        ([("pod-b", -2)], 1, False, None),
+        ([("pod-a", 1)], 1, True, 0.0),
+    ],
+)
+async def test_bridge_ring_info_reports_database_backed_local_heartbeat_age(
+    rows: list[tuple[str, int]],
+    expected_size: int,
+    expected_member: bool,
+    expected_age: float | None,
+) -> None:
+    from app.modules.health.api import _get_bridge_ring_info
+
+    now = datetime(2026, 8, 29, 12, 0, 0)
+    result = MagicMock()
+    result.all.return_value = [(instance_id, now + timedelta(seconds=offset)) for instance_id, offset in rows]
+    session = AsyncMock()
+    session.execute.return_value = result
+
+    with (
+        patch("app.modules.health.api.utcnow", return_value=now),
+        patch(
+            "app.modules.health.api.get_settings",
+            return_value=SimpleNamespace(http_responses_session_bridge_instance_id="pod-a"),
+        ),
+    ):
+        info = await _get_bridge_ring_info(session)
+
+    active_member_ids = sorted(instance_id for instance_id, offset in rows if offset >= -30)
+    expected_fingerprint = sha256(",".join(active_member_ids).encode()).hexdigest()
+    assert info.ring_fingerprint == expected_fingerprint
+    assert info.ring_size == expected_size
+    assert info.is_member is expected_member
+    assert info.heartbeat_age_seconds == expected_age
+    assert info.error is None
+
+
+@pytest.mark.asyncio
+async def test_bridge_ring_info_normalizes_postgresql_timezone_aware_heartbeat() -> None:
+    from app.modules.health.api import _get_bridge_ring_info
+
+    now = datetime(2026, 8, 29, 12, 0, 0)
+    result = MagicMock()
+    result.all.return_value = [("pod-a", (now - timedelta(seconds=5)).replace(tzinfo=timezone.utc))]
+    session = AsyncMock()
+    session.execute.return_value = result
+
+    with (
+        patch("app.modules.health.api.utcnow", return_value=now),
+        patch(
+            "app.modules.health.api.get_settings",
+            return_value=SimpleNamespace(http_responses_session_bridge_instance_id="pod-a"),
+        ),
+    ):
+        info = await _get_bridge_ring_info(session)
+
+    assert info.is_member is True
+    assert info.heartbeat_age_seconds == 5.0
+
+
+@pytest.mark.asyncio
+async def test_bridge_ring_info_reports_unknown_age_when_lookup_fails() -> None:
+    from app.modules.health.api import _get_bridge_ring_info
+
+    session = AsyncMock()
+    session.execute.side_effect = RuntimeError("database unavailable")
+    with patch(
+        "app.modules.health.api.get_settings",
+        return_value=SimpleNamespace(http_responses_session_bridge_instance_id="pod-a"),
+    ):
+        info = await _get_bridge_ring_info(session)
+
+    assert info.heartbeat_age_seconds is None
+    assert info.is_member is False
+    assert info.error == "unavailable: RuntimeError"
 
 
 @pytest.mark.asyncio
@@ -365,10 +606,7 @@ async def test_internal_drain_start_sets_draining_and_marks_bridge_sessions():
     from app.modules.health.api import start_internal_drain
 
     proxy_service = SimpleNamespace(mark_http_bridge_draining=AsyncMock())
-    request = SimpleNamespace(
-        client=SimpleNamespace(host="127.0.0.1"),
-        app=SimpleNamespace(state=SimpleNamespace(proxy_service=proxy_service)),
-    )
+    request = _drain_request("127.0.0.1", proxy_service=proxy_service)
 
     with (
         patch("app.core.shutdown.time.monotonic", return_value=100),
@@ -378,7 +616,7 @@ async def test_internal_drain_start_sets_draining_and_marks_bridge_sessions():
             return_value=SimpleNamespace(shutdown_drain_timeout_seconds=30),
         ),
     ):
-        response = await start_internal_drain(cast(Any, request))
+        response = await start_internal_drain(request)
 
     begin_drain.assert_called_once_with(timeout_seconds=30)
     proxy_service.mark_http_bridge_draining.assert_awaited_once()
@@ -395,11 +633,7 @@ async def test_internal_drain_start_uses_hook_deadline_without_extension() -> No
     from app.core import shutdown as shutdown_state
     from app.modules.health.api import start_internal_drain, stop_internal_drain
 
-    request = SimpleNamespace(
-        client=SimpleNamespace(host="127.0.0.1"),
-        headers={"x-codex-lb-drain-deadline-monotonic": "110"},
-        app=SimpleNamespace(state=SimpleNamespace(proxy_service=None)),
-    )
+    request = _drain_request("127.0.0.1", headers={"x-codex-lb-drain-deadline-monotonic": "110"})
 
     with (
         patch("app.core.shutdown.time.monotonic", return_value=102),
@@ -408,7 +642,7 @@ async def test_internal_drain_start_uses_hook_deadline_without_extension() -> No
             return_value=SimpleNamespace(shutdown_drain_timeout_seconds=30),
         ),
     ):
-        response = await start_internal_drain(cast(Any, request))
+        response = await start_internal_drain(request)
         assert shutdown_state.remaining_drain_timeout_seconds() == 8
         assert shutdown_state.commit_shutdown(timeout_seconds=30) == 110
 
@@ -421,7 +655,7 @@ async def test_internal_drain_start_uses_hook_deadline_without_extension() -> No
     assert shutdown_state.is_shutdown_committed() is True
 
     with pytest.raises(HTTPException) as exc_info:
-        await stop_internal_drain(cast(Any, request))
+        await stop_internal_drain(request)
     assert exc_info.value.status_code == 409
 
 
@@ -430,14 +664,10 @@ async def test_internal_drain_start_rejects_invalid_hook_deadline() -> None:
     from app.core import shutdown as shutdown_state
     from app.modules.health.api import start_internal_drain
 
-    request = SimpleNamespace(
-        client=SimpleNamespace(host="127.0.0.1"),
-        headers={"x-codex-lb-drain-deadline-monotonic": "nan"},
-        app=SimpleNamespace(state=SimpleNamespace(proxy_service=None)),
-    )
+    request = _drain_request("127.0.0.1", headers={"x-codex-lb-drain-deadline-monotonic": "nan"})
 
     with pytest.raises(HTTPException) as exc_info:
-        await start_internal_drain(cast(Any, request))
+        await start_internal_drain(request)
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == "Invalid drain deadline"
@@ -451,11 +681,7 @@ async def test_headerless_internal_drain_remains_reversible() -> None:
     from app.core import shutdown as shutdown_state
     from app.modules.health.api import start_internal_drain, stop_internal_drain
 
-    request = SimpleNamespace(
-        client=SimpleNamespace(host="127.0.0.1"),
-        headers={},
-        app=SimpleNamespace(state=SimpleNamespace(proxy_service=None)),
-    )
+    request = _drain_request("127.0.0.1", headers={})
 
     with (
         patch("app.core.shutdown.time.monotonic", return_value=100),
@@ -464,8 +690,8 @@ async def test_headerless_internal_drain_remains_reversible() -> None:
             return_value=SimpleNamespace(shutdown_drain_timeout_seconds=30),
         ),
     ):
-        response = await start_internal_drain(cast(Any, request))
-        stopped = await stop_internal_drain(cast(Any, request))
+        response = await start_internal_drain(request)
+        stopped = await stop_internal_drain(request)
 
     assert response.checks == {
         "draining": "true",
@@ -489,12 +715,10 @@ async def test_deadline_drain_commit_survives_route_cancellation() -> None:
         bridge_mark_started.set()
         await block_bridge_mark.wait()
 
-    request = SimpleNamespace(
-        client=SimpleNamespace(host="127.0.0.1"),
+    request = _drain_request(
+        "127.0.0.1",
         headers={"x-codex-lb-drain-deadline-monotonic": "110"},
-        app=SimpleNamespace(
-            state=SimpleNamespace(proxy_service=SimpleNamespace(mark_http_bridge_draining=mark_http_bridge_draining))
-        ),
+        proxy_service=SimpleNamespace(mark_http_bridge_draining=mark_http_bridge_draining),
     )
 
     with (
@@ -504,7 +728,7 @@ async def test_deadline_drain_commit_survives_route_cancellation() -> None:
             return_value=SimpleNamespace(shutdown_drain_timeout_seconds=30),
         ),
     ):
-        start_task = asyncio.create_task(start_internal_drain(cast(Any, request)))
+        start_task = asyncio.create_task(start_internal_drain(request))
         await asyncio.wait_for(bridge_mark_started.wait(), timeout=1)
         start_task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -519,13 +743,10 @@ async def test_deadline_drain_commit_survives_route_cancellation() -> None:
 async def test_internal_drain_start_rejects_non_loopback_clients():
     from app.modules.health.api import start_internal_drain
 
-    request = SimpleNamespace(
-        client=SimpleNamespace(host="8.8.8.8"),
-        app=SimpleNamespace(state=SimpleNamespace(proxy_service=None)),
-    )
+    request = _drain_request("8.8.8.8")
 
     with pytest.raises(HTTPException) as exc_info:
-        await start_internal_drain(cast(Any, request))
+        await start_internal_drain(request)
 
     assert exc_info.value.status_code == 403
 
@@ -534,10 +755,10 @@ async def test_internal_drain_start_rejects_non_loopback_clients():
 async def test_internal_drain_stop_clears_draining_flags():
     from app.modules.health.api import stop_internal_drain
 
-    request = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+    request = _drain_request("127.0.0.1")
 
     with patch("app.core.shutdown.stop_drain", return_value=True) as stop_drain:
-        response = await stop_internal_drain(cast(Any, request))
+        response = await stop_internal_drain(request)
 
     stop_drain.assert_called_once_with()
     assert response.status == "ok"
@@ -548,11 +769,11 @@ async def test_internal_drain_stop_clears_draining_flags():
 async def test_internal_drain_stop_rejects_committed_process_shutdown():
     from app.modules.health.api import stop_internal_drain
 
-    request = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+    request = _drain_request("127.0.0.1")
 
     with patch("app.core.shutdown.stop_drain", return_value=False):
         with pytest.raises(HTTPException) as exc_info:
-            await stop_internal_drain(cast(Any, request))
+            await stop_internal_drain(request)
 
     assert exc_info.value.status_code == 409
     assert exc_info.value.detail == "Process shutdown is already committed"
@@ -562,10 +783,10 @@ async def test_internal_drain_stop_rejects_committed_process_shutdown():
 async def test_internal_drain_stop_rejects_non_loopback_clients():
     from app.modules.health.api import stop_internal_drain
 
-    request = SimpleNamespace(client=SimpleNamespace(host="8.8.8.8"))
+    request = _drain_request("8.8.8.8")
 
     with pytest.raises(HTTPException) as exc_info:
-        await stop_internal_drain(cast(Any, request))
+        await stop_internal_drain(request)
 
     assert exc_info.value.status_code == 403
 
@@ -574,13 +795,10 @@ async def test_internal_drain_stop_rejects_non_loopback_clients():
 async def test_internal_drain_start_rejects_private_network_clients():
     from app.modules.health.api import start_internal_drain
 
-    request = SimpleNamespace(
-        client=SimpleNamespace(host="10.42.0.12"),
-        app=SimpleNamespace(state=SimpleNamespace(proxy_service=None)),
-    )
+    request = _drain_request("10.42.0.12")
 
     with pytest.raises(HTTPException) as exc_info:
-        await start_internal_drain(cast(Any, request))
+        await start_internal_drain(request)
 
     assert exc_info.value.status_code == 403
 
@@ -589,20 +807,21 @@ async def test_internal_drain_start_rejects_private_network_clients():
 async def test_internal_drain_status_reports_shutdown_state():
     from app.modules.health.api import internal_drain_status
 
-    request = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+    request = _drain_request("127.0.0.1")
 
     with (
         patch("app.core.shutdown.is_draining", return_value=True),
         patch("app.core.shutdown.is_bridge_drain_active", return_value=True),
         patch("app.core.shutdown.get_in_flight", return_value=2),
     ):
-        response = await internal_drain_status(cast(Any, request))
+        response = await internal_drain_status(request)
 
     assert response.status == "ok"
     assert response.checks == {
         "draining": "true",
         "bridge_drain_active": "true",
         "in_flight": "2",
+        "request_persistence_state": "unknown",
     }
 
 
@@ -622,17 +841,14 @@ async def test_internal_drain_status_reports_bridge_activity():
             }
         )
     )
-    request = SimpleNamespace(
-        client=SimpleNamespace(host="127.0.0.1"),
-        app=SimpleNamespace(state=SimpleNamespace(proxy_service=proxy_service)),
-    )
+    request = _drain_request("127.0.0.1", proxy_service=proxy_service)
 
     with (
         patch("app.core.shutdown.is_draining", return_value=False),
         patch("app.core.shutdown.is_bridge_drain_active", return_value=False),
         patch("app.core.shutdown.get_in_flight", return_value=0),
     ):
-        response = await internal_drain_status(cast(Any, request))
+        response = await internal_drain_status(request)
 
     assert response.checks is not None
     assert response.checks["http_bridge_live_sessions"] == "2"
@@ -646,9 +862,9 @@ async def test_internal_drain_status_reports_bridge_activity():
 async def test_internal_drain_status_rejects_non_loopback_clients():
     from app.modules.health.api import internal_drain_status
 
-    request = SimpleNamespace(client=SimpleNamespace(host="8.8.8.8"))
+    request = _drain_request("8.8.8.8")
 
     with pytest.raises(HTTPException) as exc_info:
-        await internal_drain_status(cast(Any, request))
+        await internal_drain_status(request)
 
     assert exc_info.value.status_code == 403

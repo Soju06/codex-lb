@@ -17,6 +17,7 @@ from app.core.auth.refresh import (
     is_transient_refresh_contention,
     refresh_contention_kind,
 )
+from app.core.balancer import reauth_reason_blocks_routing
 from app.core.clients.proxy import ProxyResponseError, UpstreamProxyRouteTrace, filter_inbound_headers
 from app.core.clients.proxy import compact_responses as core_compact_responses
 from app.core.config.dashboard_overrides import dashboard_overrides_bound, with_dashboard_overrides
@@ -296,7 +297,10 @@ class _WarmupMixin:
         api_key: ApiKeyData | None,
     ) -> list[_WarmupAccountSnapshot]:
         active_accounts = [
-            account for account in accounts if account.status in (AccountStatus.ACTIVE, AccountStatus.REAUTH_REQUIRED)
+            account
+            for account in accounts
+            if account.status in (AccountStatus.ACTIVE, AccountStatus.REAUTH_REQUIRED)
+            and not reauth_reason_blocks_routing(account.deactivation_reason)
         ]
         if api_key is None or not api_key.account_assignment_scope_enabled:
             return active_accounts
@@ -326,6 +330,7 @@ class _WarmupMixin:
         input_tokens: int | None = None
         output_tokens: int | None = None
         cached_input_tokens: int | None = None
+        cache_write_input_tokens: int | None = None
         reasoning_tokens: int | None = None
         reservation: ApiKeyUsageReservationData | None = None
         upstream_proxy_route_mode: str | None = None
@@ -384,6 +389,9 @@ class _WarmupMixin:
             output_tokens = usage.output_tokens if usage else None
             cached_input_tokens = (
                 usage.input_tokens_details.cached_tokens if usage and usage.input_tokens_details else None
+            )
+            cache_write_input_tokens = (
+                usage.input_tokens_details.cache_write_tokens if usage and usage.input_tokens_details else None
             )
             reasoning_tokens = (
                 usage.output_tokens_details.reasoning_tokens if usage and usage.output_tokens_details else None
@@ -458,6 +466,7 @@ class _WarmupMixin:
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
                     cached_input_tokens=cached_input_tokens,
+                    cache_write_input_tokens=cache_write_input_tokens,
                     reasoning_tokens=reasoning_tokens,
                     transport=_REQUEST_TRANSPORT_HTTP,
                     request_kind="warmup",

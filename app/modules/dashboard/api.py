@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, Query
 
 from app.core.auth.dashboard_access import DashboardPrincipal, Permission
@@ -15,9 +17,11 @@ from app.modules.dashboard.schemas import (
     DashboardOverviewResponse,
     DashboardOverviewTimeframeKey,
     DashboardProjectionsResponse,
+    DashboardRequestActivityResponse,
 )
 from app.modules.model_sources.catalog import source_models_to_upstream_models
 from app.modules.model_sources.repository import ModelSourcesRepository
+from app.modules.read_snapshots.service import SnapshotReader
 
 router = APIRouter(
     prefix="/api",
@@ -33,13 +37,16 @@ router = APIRouter(
 )
 async def get_overview(
     timeframe: DashboardOverviewTimeframeKey = Query("7d"),
+    timezone_hint: str | None = Query(None, alias="timezone", max_length=100),
     principal: DashboardPrincipal = Depends(validate_dashboard_session),
     context: DashboardContext = Depends(get_dashboard_context),
 ) -> DashboardOverviewResponse:
-    return await context.service.get_overview(
-        timeframe,
+    payload = await SnapshotReader(context.session).dashboard(
+        timeframe=timeframe,
         redact_identity=not principal.has(Permission.ACCOUNTS_WRITE),
+        timezone_hint=timezone_hint,
     )
+    return DashboardOverviewResponse.model_validate(payload)
 
 
 @router.get(
@@ -50,7 +57,20 @@ async def get_overview(
 async def get_projections(
     context: DashboardContext = Depends(get_dashboard_context),
 ) -> DashboardProjectionsResponse:
-    return await context.service.get_projections()
+    payload = await SnapshotReader(context.session).dashboard(timeframe=None)
+    return DashboardProjectionsResponse.model_validate(payload)
+
+
+@router.get(
+    "/dashboard/request-activity",
+    response_model=DashboardRequestActivityResponse,
+    dependencies=[Depends(require_dashboard_permission(Permission.ACCOUNTS_READ))],
+)
+async def get_request_activity(
+    timezone_name: Annotated[str | None, Query(alias="timezone")] = None,
+    context: DashboardContext = Depends(get_dashboard_context),
+) -> DashboardRequestActivityResponse:
+    return await context.service.get_request_activity(timezone_name)
 
 
 @router.get("/models", dependencies=[Depends(require_dashboard_permission(Permission.DASHBOARD_READ))])

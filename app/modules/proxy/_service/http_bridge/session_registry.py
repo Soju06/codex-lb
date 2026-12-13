@@ -936,3 +936,41 @@ class _HTTPBridgeSessionRegistryMixin:
         """Close local sessions whose durable row is owned by another instance/epoch."""
 
         return await _reconcile_durable_http_bridge_ownership(self)
+
+
+def _maybe_retire_busy_codex_bridge_session(
+    service: _HTTPBridgeServiceProtocol,
+    key: _HTTPBridgeSessionKey,
+    existing: _HTTPBridgeSession | None,
+    reusable: bool,
+    replace_busy_codex_session: bool,
+    previous_response_id: str | None,
+    request_model: str | None,
+) -> bool:
+    if (
+        not reusable
+        or not replace_busy_codex_session
+        or existing is None
+        or not existing.codex_session
+        or existing.closed
+        or previous_response_id is not None
+        or (not existing.pending_requests and existing.queued_request_count <= 0)
+    ):
+        return False
+    existing.upstream_control.reconnect_requested = True
+    existing.upstream_control.retire_after_drain = True
+    _log_http_bridge_event(
+        "replace_busy_codex_session",
+        key,
+        account_id=existing.account.id,
+        model=request_model,
+        pending_count=service._http_bridge_pending_count_nowait(
+            existing,
+            context="busy_codex_steer_log",
+        ),
+        detail="reason=unanchored_full_resend_while_pending",
+        cache_key_family=key.affinity_kind,
+        model_class=_extract_model_class(request_model) if request_model else None,
+        owner_check_applied=True,
+    )
+    return True

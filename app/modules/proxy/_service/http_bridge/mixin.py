@@ -172,7 +172,10 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _websocket_connect_deadline,
     _websocket_safe_headers_with_turn_state,
 )
-from app.modules.proxy._service.http_bridge.session_registry import _HTTPBridgeSessionRegistryMixin
+from app.modules.proxy._service.http_bridge.session_registry import (
+    _HTTPBridgeSessionRegistryMixin,
+    _maybe_retire_busy_codex_bridge_session,
+)
 from app.modules.proxy._service.http_bridge.streaming import _HTTPBridgeStreamingMixin
 from app.modules.proxy._service.http_bridge.upstream_events import _HTTPBridgeUpstreamEventsMixin
 from app.modules.proxy._service.support import (
@@ -707,35 +710,19 @@ class _HTTPBridgeMixin(
                         require_preferred_account,
                         request_service_tier,
                     )
-                if (
-                    reusable
-                    and replace_busy_codex_session
-                    and existing is not None
-                    and existing.codex_session
-                    and not existing.closed
-                    and previous_response_id is None
-                    and (bool(existing.pending_requests) or existing.queued_request_count > 0)
+                if _maybe_retire_busy_codex_bridge_session(
+                    self,
+                    key,
+                    existing,
+                    reusable,
+                    replace_busy_codex_session,
+                    previous_response_id,
+                    request_model,
                 ):
+                    assert existing is not None
                     reusable = False
                     replaced_busy_codex_session = True
-                    existing.upstream_control.reconnect_requested = True
-                    existing.upstream_control.retire_after_drain = True
-                    if preferred_account_id is None:
-                        preferred_account_id = existing.account.id
-                    _log_http_bridge_event(
-                        "replace_busy_codex_session",
-                        key,
-                        account_id=existing.account.id,
-                        model=request_model,
-                        pending_count=self._http_bridge_pending_count_nowait(
-                            existing,
-                            context="busy_codex_steer_log",
-                        ),
-                        detail="reason=unanchored_full_resend_while_pending",
-                        cache_key_family=key.affinity_kind,
-                        model_class=_extract_model_class(request_model) if request_model else None,
-                        owner_check_applied=True,
-                    )
+                    preferred_account_id = preferred_account_id or existing.account.id
                 if reusable:
                     assert existing is not None
                     current_instance = settings.http_responses_session_bridge_instance_id

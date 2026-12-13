@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -17,6 +18,7 @@ from tests.integration.test_http_responses_bridge import (
     _cleanup_http_bridge_sessions as cleanup_http_bridge_sessions,  # noqa: F401
 )
 from tests.integration.test_http_responses_bridge import (
+    _collect_sse_events,
     _make_app_settings,
     _promotion_history,
 )
@@ -134,20 +136,142 @@ async def test_promoted_image_bypass_is_counted_without_pinning_http(async_clien
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
+async def test_same_inline_png_bypasses_current_turn_and_is_bridged_on_replay(
+    async_client, promotion_transport, monkeypatch, path
+):
+    upstreams, raw_calls, _ = promotion_transport
+    raw_stream = proxy_module.core_stream_responses
+    direct_inputs = []
+
+    async def capture_direct(payload, *args, **kwargs):
+        direct_inputs.append(payload.input)
+        async for event in raw_stream(payload, *args, **kwargs):
+            yield event
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", capture_direct)
+    # Valid 64×64 RGB PNG with a solid red fill.
+    image_url = (
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUN"
+        "yPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitx"
+        "AAAAAElFTkSuQmCC"
+    )
+    history = _image_history(image_url)
+    body = {"model": "gpt-5.4", "stream": True, "input": history}
+
+    current = await _collect_sse_events(async_client, path, json_body=body)
+    assert current[-1]["type"] == "response.completed"
+    assert current[-1]["response"]["id"] == "resp_raw"
+    assert len(raw_calls) == 1
+    assert raw_calls[0]["upstream_transport"] == "auto"
+    assert direct_inputs[0][-1] == history[-1]
+    assert upstreams == []
+
+    replay_input = [*history, {"role": "assistant", "content": "OK"}, {"role": "user", "content": "Next"}]
+    replay = await _collect_sse_events(async_client, path, json_body={**body, "input": replay_input})
+    assert replay[-1]["type"] == "response.completed"
+    assert replay[-1]["response"]["id"].startswith("resp_promoted_")
+    assert len(raw_calls) == 1
+    assert len(upstreams) == 1
+    assert len(upstreams[0].sent_text) == 1
+    frame = json.loads(upstreams[0].sent_text[0])
+    assert frame["type"] == "response.create"
+    assert frame["input"][len(history) - 1] == history[-1]
+
+
+@pytest.mark.asyncio
 async def test_historical_image_does_not_pin_later_turns_to_http(async_client, promotion_transport):
-    # The reported production shape: Codex keeps earlier screenshots in the
-    # input, so before #2363 one historical image pinned every later turn of the
-    # thread to the degraded upstream HTTP path.
+    # Replayed inline images must retain bridge admission on later text turns.
     upstreams, raw_calls, _ = promotion_transport
     history = _image_history("data:image/png;base64,aGVsbG8=", position=0)
     response = await async_client.post("/v1/responses", json={"model": "gpt-5.4", "input": history})
     assert response.status_code == 200, response.text
-    assert not upstreams
-    assert raw_calls[-1]["upstream_transport"] == "auto"
+    assert not raw_calls
+    assert len(upstreams) == 1
+    assert json.loads(upstreams[0].sent_text[0])["input"][0] == history[0]
 
 
 @pytest.mark.asyncio
-async def test_oversized_image_request_still_pins_http(async_client, promotion_transport, monkeypatch):
+async def test_replayed_history_inline_image_stays_on_http_bridge(async_client, promotion_transport, monkeypatch):
+    upstreams, raw_calls, _ = promotion_transport
+    routing_counter = Mock()
+    monkeypatch.setattr(observability, "http_bridge_routing_total", routing_counter)
+    history = [
+        {"role": "user", "content": "take a screenshot"},
+        {"type": "function_call", "name": "screenshot", "call_id": "call_shot", "arguments": "{}"},
+        {
+            "type": "function_call_output",
+            "call_id": "call_shot",
+            "output": [{"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="}],
+        },
+        {"role": "assistant", "content": "screenshot received"},
+        {"role": "user", "content": "continue"},
+    ]
+    response = await async_client.post("/v1/responses", json={"model": "gpt-5.4", "input": history})
+    assert response.status_code == 200, response.text
+    assert not raw_calls
+    assert len(upstreams) == 1
+    sent = json.loads(upstreams[0].sent_text[0])
+    assert sent["type"] == "response.create"
+    assert sent["input"][2] == history[2]
+    assert not any(
+        call.kwargs == {"stage": "bypass", "reason": "image"} for call in routing_counter.labels.call_args_list
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_output", [False, True])
+async def test_current_turn_image_still_bypasses_http_bridge(async_client, promotion_transport, tool_output):
+    upstreams, raw_calls, _ = promotion_transport
+    history = _image_history("data:image/png;base64,aGVsbG8=")
+    if tool_output:
+        history[-1:] = [
+            {"type": "function_call", "name": "screenshot", "call_id": "call_shot", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_shot", "output": history[-1]["content"]},
+        ]
+    response = await async_client.post("/v1/responses", json={"model": "gpt-5.4", "input": history})
+    assert response.status_code == 200, response.text
+    assert not upstreams
+    assert raw_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("historical", [False, True])
+async def test_external_image_url_bypasses_http_bridge_even_in_history(async_client, promotion_transport, historical):
+    upstreams, raw_calls, _ = promotion_transport
+    image = {"type": "input_image", "image_url": "HtTpS://example.com/shot.png"}
+    history = _promotion_history()
+    output = {"type": "function_call_output", "call_id": "call_shot", "output": [{"nested": [image]}]}
+    if historical:
+        history.insert(1, output)
+    else:
+        history[-1] = output
+    response = await async_client.post("/v1/responses", json={"model": "gpt-5.4", "input": history})
+    assert response.status_code == 200, response.text
+    assert not upstreams
+    assert raw_calls[-1]["upstream_transport"] == "http"
+
+
+@pytest.mark.asyncio
+async def test_image_generation_tool_still_bypasses_http_bridge(async_client, promotion_transport):
+    upstreams, raw_calls, _ = promotion_transport
+    response = await async_client.post(
+        "/v1/responses",
+        json={
+            "model": "gpt-5.4",
+            "input": _promotion_history(),
+            "tools": [{"type": "image_generation"}],
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert not upstreams
+    assert raw_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("position", [0, -1], ids=["replayed", "current"])
+async def test_oversized_image_request_still_pins_http(async_client, promotion_transport, monkeypatch, position):
     upstreams, raw_calls, dashboard = promotion_transport
     routing_counter = Mock()
     monkeypatch.setattr(observability, "http_bridge_routing_total", routing_counter)
@@ -159,11 +283,12 @@ async def test_oversized_image_request_still_pins_http(async_client, promotion_t
     # configuration the residual pin exists for, since that short-circuit is what
     # would turn an oversized image payload into a local 400 payload_too_large.
     dashboard.upstream_stream_transport = "websocket"
-    history = _image_history("data:image/png;base64," + "A" * (1024 * 1024 + 1))
+    history = _image_history("data:image/png;base64," + "A" * (1024 * 1024 + 1), position=position)
     response = await async_client.post("/v1/responses", json={"model": "gpt-5.4", "input": history})
     assert response.status_code == 200, response.text
     assert not upstreams
-    assert raw_calls[-1]["upstream_transport"] == "http"
+    assert len(raw_calls) == 1
+    assert raw_calls[0]["upstream_transport"] == "http"
     # The size gate runs first and already disables the bridge, so only
     # ``payload_size`` is counted; the image gate is skipped, as it is today for
     # every oversized image request.

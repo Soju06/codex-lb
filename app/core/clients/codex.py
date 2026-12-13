@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 
 import aiohttp
 from aiohttp_socks import ProxyConnector
+from multidict import CIMultiDict
 from python_socks import ProxyType
 from yarl import URL
 
@@ -29,6 +30,7 @@ from app.core.resilience.network_recovery import (
     is_process_network_failure,
 )
 from app.core.upstream_proxy import ResolvedProxyEndpoint, ResolvedUpstreamRoute
+from app.core.utils.shared_future import _await_cleanup_deferring_cancellation
 
 _RESERVED = frozenset({"akamai", "extra_fp", "impersonate", "ja3", "proxies", "proxy", "proxy_headers"})
 _TLS_TARGET_SCHEMES = frozenset({"https", "wss"})
@@ -52,8 +54,11 @@ class CodexTransportError(RuntimeError):
         retryable_same_contract: bool = False,
         failure_phase: str | None = None,
         is_tls_verification_failure: bool = False,
+        is_dispatch_timeout: bool = False,
         handshake_headers: Mapping[str, str] | None = None,
         handshake_message: str | None = None,
+        route: ResolvedUpstreamRoute | None = None,
+        fallback_used: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -61,6 +66,7 @@ class CodexTransportError(RuntimeError):
         self.retryable_same_contract = retryable_same_contract
         self.failure_phase = failure_phase
         self.is_tls_verification_failure = is_tls_verification_failure
+        self.is_dispatch_timeout = is_dispatch_timeout
         # Handshake response metadata preserved across the sanitizing
         # boundary so callers can classify edge-level rejections (for
         # example Cloudflare browser challenges) that the sanitized message
@@ -68,6 +74,8 @@ class CodexTransportError(RuntimeError):
         # clients.
         self.handshake_headers = handshake_headers
         self.handshake_message = handshake_message
+        self.route = route
+        self.fallback_used = fallback_used
 
 
 def require_route_or_direct_egress_opt_in(
@@ -249,8 +257,11 @@ class CodexClient:
         if native_sse is not None and buffer_response:
             raise ValueError("Native SSE framing requires buffer_response=False")
         _reject_reserved(kwargs)
-        native_request = _prepare_native_request(url, kwargs)
-        aiohttp_kwargs = dict(kwargs)
+        request_kwargs = dict(kwargs)
+        if native_sse is not None and native_sse.interpret_responses:
+            request_kwargs["headers"] = _normalize_stream_response_encoding(request_kwargs.get("headers"))
+        native_request = _prepare_native_request(url, request_kwargs)
+        aiohttp_kwargs = dict(request_kwargs)
         _normalize_aiohttp_request_kwargs(aiohttp_kwargs)
         endpoints = (route.endpoint, *route.fallbacks)
         _reject_credentialed_plaintext_target(url, endpoints)
@@ -328,9 +339,13 @@ class CodexClient:
                 # TLS verification failures are stable endpoint configuration
                 # errors rather than transient connect losses; they keep the
                 # idempotent-only rule.
-                if index == len(endpoints) - 1 or not (
-                    allow_fallback or (exc.retryable_same_contract and not exc.is_tls_verification_failure)
+                if (
+                    index == len(endpoints) - 1
+                    or exc.is_dispatch_timeout
+                    or not (allow_fallback or (exc.retryable_same_contract and not exc.is_tls_verification_failure))
                 ):
+                    exc.route = candidate
+                    exc.fallback_used = index > 0
                     raise
             except Exception as exc:
                 pre_dispatch = is_pre_dispatch_connection_failure(exc) and not isinstance(exc, aiohttp.ClientSSLError)
@@ -341,6 +356,8 @@ class CodexClient:
                         exc,
                         failure_phase="connect" if is_pre_dispatch_connection_failure(exc) else "request",
                         retryable_same_contract=is_pre_dispatch_connection_failure(exc),
+                        route=candidate,
+                        fallback_used=index > 0,
                     ) from None
         raise RuntimeError("unreachable Codex client fallback state")
 
@@ -421,13 +438,17 @@ class CodexClient:
             except CodexTransportError as exc:
                 if entered_context is not None and hasattr(entered_context, "__aexit__"):
                     await entered_context.__aexit__(None, None, None)
-                if exc.is_tls_verification_failure:
+                if exc.is_tls_verification_failure or exc.is_dispatch_timeout:
+                    exc.route = candidate
+                    exc.fallback_used = index > 0
                     raise
                 if exc.status_code is not None and not retry_handshake_status:
-                    raise _without_same_contract_retry(exc) from None
+                    raise _without_same_contract_retry(exc, route=candidate, fallback_used=index > 0) from None
                 if exc.status_code is None and not retry_network_errors:
-                    raise _without_same_contract_retry(exc) from None
+                    raise _without_same_contract_retry(exc, route=candidate, fallback_used=index > 0) from None
                 if index == len(endpoints) - 1:
+                    exc.route = candidate
+                    exc.fallback_used = index > 0
                     raise
             except Exception as exc:
                 if entered_context is not None and hasattr(entered_context, "__aexit__"):
@@ -440,6 +461,8 @@ class CodexClient:
                         exc,
                         failure_phase="connect",
                         retryable_same_contract=False,
+                        route=candidate,
+                        fallback_used=index > 0,
                     ) from None
                 if handshake_status is None and not retry_network_errors:
                     raise _transport_error(
@@ -448,6 +471,8 @@ class CodexClient:
                         exc,
                         failure_phase="connect",
                         retryable_same_contract=False,
+                        route=candidate,
+                        fallback_used=index > 0,
                     ) from None
                 if index == len(endpoints) - 1:
                     raise _transport_error(
@@ -458,6 +483,8 @@ class CodexClient:
                         # No response.create frame can be delivered before the
                         # websocket open returns to its caller.
                         retryable_same_contract=is_pre_dispatch_connection_failure(exc),
+                        route=candidate,
+                        fallback_used=index > 0,
                     ) from None
         raise RuntimeError("unreachable Codex client websocket fallback state")
 
@@ -499,6 +526,7 @@ async def _request_via_socks_proxy(
         trust_env=False,
         skip_auto_headers=_CODEX_SKIP_AUTO_IDENTITY_HEADERS,
     )
+    owns_session = True
     try:
         try:
             response = await session.request(method, url, **kwargs)
@@ -521,13 +549,14 @@ async def _request_via_socks_proxy(
                     failure_phase="body_read",
                     retryable_same_contract=False,
                 ) from None
-        return _SessionOwnedResponse(response, session)
-    except Exception:
-        await session.close()
-        raise
+        owned_response = _SessionOwnedResponse(response, session)
+        owns_session = False
+        return owned_response
     finally:
-        if buffer_response:
-            await session.close()
+        if owns_session:
+            cancellation = await _await_cleanup_deferring_cancellation(session.close())
+            if cancellation is not None:
+                raise cancellation
 
 
 async def _open_ws_via_socks_proxy(url: str, endpoint: ResolvedProxyEndpoint, **kwargs: Any) -> tuple[Any, Any]:
@@ -660,6 +689,19 @@ def _prepare_native_request(
         connect_timeout_seconds=connect_timeout_seconds,
         response_head_timeout_seconds=response_head_timeout_seconds,
     )
+
+
+def _normalize_stream_response_encoding(headers: Any) -> Any:
+    normalized = CIMultiDict(headers) if headers is not None else CIMultiDict()
+    normalized["Accept-Encoding"] = "identity"
+    # The native protocol represents headers as a map. Keep pair inputs on
+    # aiohttp and preserve repeated fields that a map cannot carry.
+    if (headers is not None and not isinstance(headers, Mapping)) or len({name.lower() for name in normalized}) != len(
+        normalized
+    ):
+        # aiohttp groups repeated fields by their spelling when adding session defaults.
+        return [(name.lower(), value) for name, value in normalized.items()]
+    return normalized
 
 
 def _native_timeout_parts(value: Any) -> tuple[float | None, float | None, float | None] | None:
@@ -894,6 +936,8 @@ def _transport_error(
     *,
     failure_phase: str,
     retryable_same_contract: bool,
+    route: ResolvedUpstreamRoute | None = None,
+    fallback_used: bool | None = None,
 ) -> CodexTransportError:
     process_network_failure = is_process_network_failure(exc, include_permanent_dns=False)
     return CodexTransportError(
@@ -909,6 +953,8 @@ def _transport_error(
         is_tls_verification_failure=isinstance(exc, aiohttp.ClientSSLError),
         handshake_headers=_transport_error_handshake_headers(exc),
         handshake_message=_transport_error_handshake_message(exc),
+        route=route,
+        fallback_used=fallback_used,
     )
 
 
@@ -953,6 +999,7 @@ def _native_transport_error(
             retryable_same_contract=(exc.retryable_same_contract and not exc.is_tls_verification_failure),
             failure_phase=exc.failure_phase,
             is_tls_verification_failure=exc.is_tls_verification_failure,
+            is_dispatch_timeout=exc.is_dispatch_timeout,
             handshake_headers=dict(exc.headers) if exc.headers else None,
             handshake_message=(exc.body.decode("utf-8", errors="replace") if exc.body else None),
         )
@@ -963,7 +1010,12 @@ def _native_transport_error(
     )
 
 
-def _without_same_contract_retry(exc: CodexTransportError) -> CodexTransportError:
+def _without_same_contract_retry(
+    exc: CodexTransportError,
+    *,
+    route: ResolvedUpstreamRoute | None = None,
+    fallback_used: bool | None = None,
+) -> CodexTransportError:
     return CodexTransportError(
         str(exc),
         status_code=exc.status_code,
@@ -971,8 +1023,11 @@ def _without_same_contract_retry(exc: CodexTransportError) -> CodexTransportErro
         retryable_same_contract=False,
         failure_phase=exc.failure_phase,
         is_tls_verification_failure=exc.is_tls_verification_failure,
+        is_dispatch_timeout=exc.is_dispatch_timeout,
         handshake_headers=exc.handshake_headers,
         handshake_message=exc.handshake_message,
+        route=route if route is not None else exc.route,
+        fallback_used=fallback_used if fallback_used is not None else exc.fallback_used,
     )
 
 

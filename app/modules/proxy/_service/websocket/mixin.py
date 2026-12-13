@@ -26,6 +26,7 @@ from app.core.auth.refresh import (
 from app.core.balancer import (
     ResetPreferenceWindow,
     RoutingStrategy,
+    effective_forced_refresh_permanent_code,
     failover_decision,
 )
 from app.core.balancer.types import ClassifiedFailure, UpstreamError
@@ -4547,7 +4548,10 @@ class _WebSocketMixin:
                 proxy._retry_websocket_connect_after_401,
                 account,
                 headers,
-                optional_kwargs={"downstream_activity": downstream_activity},
+                optional_kwargs={
+                    "downstream_activity": downstream_activity,
+                    "upstream_error_code": _facade()._proxy_response_error_code(exc),
+                },
                 deadline=deadline,
                 api_key=api_key,
                 request_state=request_state,
@@ -4663,6 +4667,7 @@ class _WebSocketMixin:
         websocket: WebSocket,
         downstream_activity: _DownstreamWebSocketActivity | None = None,
         can_transient_failover: bool = False,
+        upstream_error_code: str | None = None,
     ) -> tuple[Account, UpstreamWebSocket] | None:
         proxy = cast(_WebSocketServiceProtocol, self)
         _ = proxy
@@ -4685,7 +4690,11 @@ class _WebSocketMixin:
             )
         except RefreshError as refresh_exc:
             if refresh_exc.is_permanent:
-                await proxy._load_balancer.mark_permanent_failure(account, refresh_exc.code)
+                effective_code = effective_forced_refresh_permanent_code(
+                    refresh_exc.code,
+                    upstream_error_code=upstream_error_code,
+                )
+                await proxy._load_balancer.mark_permanent_failure(account, effective_code)
             elif can_transient_failover and is_transient_refresh_contention(refresh_exc):
                 # Transient CROSS-REPLICA refresh contention on the post-401 forced
                 # refresh: benign claim contention (the account's refresh claim is

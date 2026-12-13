@@ -16039,3 +16039,165 @@ def test_backend_responses_websocket_reused_socket_reconnects_unsent_turn_when_u
     assert len(parent_upstream_1.sent_text) == 1
     assert len(parent_upstream_2.sent_text) == 1
     assert asyncio.run(_read_subagent_ws_marker(marker_key)) == "acct_ws_parent_a"
+
+
+def test_backend_responses_websocket_skips_token_expired_reauth_account_with_future_exp(
+    app_instance,
+    monkeypatch,
+):
+    future_exp = int(time.time()) + 7 * 24 * 3600
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": future_exp}, separators=(",", ":")).encode()).rstrip(b"=")
+    header = base64.urlsafe_b64encode(b'{"alg":"none"}').rstrip(b"=")
+    future_jwt = f"{header.decode()}.{payload.decode()}."
+
+    async def _seed_ws_reauth_accounts(*, blocked_reason: str | None, include_healthy: bool) -> None:
+        encryptor = TokenEncryptor()
+        async with SessionLocal() as session:
+            repo = AccountsRepository(session)
+            await repo.upsert(
+                Account(
+                    id="acct_ws_reauth_expired",
+                    chatgpt_account_id="acct_ws_reauth_expired",
+                    email="ws-reauth-expired@example.com",
+                    plan_type="pro",
+                    access_token_encrypted=encryptor.encrypt(future_jwt),
+                    refresh_token_encrypted=encryptor.encrypt("refresh-expired"),
+                    id_token_encrypted=encryptor.encrypt("id-expired"),
+                    last_refresh=utcnow(),
+                    status=AccountStatus.REAUTH_REQUIRED,
+                    deactivation_reason=blocked_reason,
+                )
+            )
+            if include_healthy:
+                await repo.upsert(
+                    Account(
+                        id="acct_ws_reauth_healthy",
+                        chatgpt_account_id="acct_ws_reauth_healthy",
+                        email="ws-reauth-healthy@example.com",
+                        plan_type="pro",
+                        access_token_encrypted=encryptor.encrypt(future_jwt),
+                        refresh_token_encrypted=encryptor.encrypt("refresh-healthy"),
+                        id_token_encrypted=encryptor.encrypt("id-healthy"),
+                        last_refresh=utcnow(),
+                        status=AccountStatus.ACTIVE,
+                        deactivation_reason=None,
+                    )
+                )
+
+    opened_accounts: list[str] = []
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def fake_open_upstream(self, account, headers, *, timeout_seconds, request_state=None):
+        del self, headers, timeout_seconds, request_state
+        opened_accounts.append(account.id)
+        return _SequencedUpstreamWebSocket(
+            [],
+            deferred_message_batches=[
+                [
+                    _FakeUpstreamMessage(
+                        "text",
+                        text=json.dumps(
+                            {
+                                "type": "response.created",
+                                "response": {"id": f"resp_ws_{account.id}", "status": "in_progress"},
+                            },
+                            separators=(",", ":"),
+                        ),
+                    ),
+                    _FakeUpstreamMessage(
+                        "text",
+                        text=json.dumps(
+                            {
+                                "type": "response.completed",
+                                "response": {
+                                    "id": f"resp_ws_{account.id}",
+                                    "status": "completed",
+                                    "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3},
+                                },
+                            },
+                            separators=(",", ":"),
+                        ),
+                    ),
+                ]
+            ],
+        )
+
+    async def fake_write_request_log(self, **kwargs):
+        del self, kwargs
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(proxy_module.ProxyService, "_open_upstream_websocket_with_budget", fake_open_upstream)
+    monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+
+    asyncio.run(
+        _seed_ws_reauth_accounts(
+            blocked_reason="Authentication token expired - re-login required",
+            include_healthy=True,
+        )
+    )
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect("/backend-api/codex/responses") as websocket:
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "input": "hello",
+                        "stream": True,
+                    }
+                )
+            )
+            created = json.loads(websocket.receive_text())
+            completed = json.loads(websocket.receive_text())
+
+    assert created["type"] == "response.created"
+    assert completed["type"] == "response.completed"
+    assert completed["response"]["id"] == "resp_ws_acct_ws_reauth_healthy"
+    assert opened_accounts == ["acct_ws_reauth_healthy"]
+
+    # Negative control: refresh-token-only warning with future JWT exp remains routable.
+    opened_accounts.clear()
+
+    async def _switch_to_refresh_only_and_drop_healthy() -> None:
+        async with SessionLocal() as session:
+            reauth_account = await session.get(Account, "acct_ws_reauth_expired")
+            assert reauth_account is not None
+            reauth_account.deactivation_reason = "Refresh token expired - re-login required"
+            healthy = await session.get(Account, "acct_ws_reauth_healthy")
+            if healthy is not None:
+                await session.delete(healthy)
+            await session.commit()
+
+    asyncio.run(_switch_to_refresh_only_and_drop_healthy())
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect("/backend-api/codex/responses") as websocket:
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "input": "hello again",
+                        "stream": True,
+                    }
+                )
+            )
+            created = json.loads(websocket.receive_text())
+            completed = json.loads(websocket.receive_text())
+
+    assert created["type"] == "response.created"
+    assert completed["type"] == "response.completed"
+    assert completed["response"]["id"] == "resp_ws_acct_ws_reauth_expired"
+    assert opened_accounts == ["acct_ws_reauth_expired"]

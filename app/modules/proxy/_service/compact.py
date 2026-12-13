@@ -15,7 +15,12 @@ from anyio.lowlevel import checkpoint_if_cancelled
 from pydantic import ValidationError
 
 from app.core.auth.refresh import RefreshError, is_transient_refresh_contention, refresh_contention_kind
-from app.core.balancer import ResetPreferenceWindow, RoutingStrategy, failover_decision
+from app.core.balancer import (
+    ResetPreferenceWindow,
+    RoutingStrategy,
+    effective_forced_refresh_permanent_code,
+    failover_decision,
+)
 from app.core.clients.proxy import (
     ProxyResponseError,
     UpstreamProxyRouteTrace,
@@ -1793,6 +1798,10 @@ class _CompactMixin:
                             except (RefreshError, aiohttp.ClientError, asyncio.TimeoutError) as refresh_exc:
                                 if isinstance(refresh_exc, RefreshError):
                                     if refresh_exc.is_permanent:
+                                        effective_code = effective_forced_refresh_permanent_code(
+                                            refresh_exc.code,
+                                            upstream_error_code=_proxy_response_error_code(exc),
+                                        )
                                         if preferred_account_id is None:
                                             # This compact request is not bound to an
                                             # account-owned response, turn state, or
@@ -1803,7 +1812,7 @@ class _CompactMixin:
                                             # until after usage settlement.
                                             await record_or_defer_permanent_health(
                                                 account,
-                                                refresh_exc.code,
+                                                effective_code,
                                             )
                                             last_exc = exc
                                             excluded_account_ids.add(account.id)
@@ -1815,7 +1824,7 @@ class _CompactMixin:
                                             response=None,
                                             request_service_tier=request_service_tier,
                                         )
-                                        await proxy._load_balancer.mark_permanent_failure(account, refresh_exc.code)
+                                        await proxy._load_balancer.mark_permanent_failure(account, effective_code)
                                         raise exc
                                     if is_transient_refresh_contention(refresh_exc):
                                         # Transient CROSS-REPLICA refresh contention

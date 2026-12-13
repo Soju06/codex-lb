@@ -24,6 +24,7 @@ from app.core.balancer import (
     SelectionResult,
     TrafficClass,
     evaluate_health_tier,
+    reauth_reason_blocks_routing,
     select_account,
 )
 from app.core.clock import Clock
@@ -965,7 +966,9 @@ async def run_sticky_selection_path(
                 ) or (
                     sticky_existing_account_id in request.exclude_account_ids
                     and any(
-                        account.id == sticky_existing_account_id and account.status in _RECOVERABLE_STATUSES
+                        account.id == sticky_existing_account_id
+                        and account.status in _RECOVERABLE_STATUSES
+                        and not reauth_reason_blocks_routing(account.deactivation_reason)
                         for account in selection_inputs.effective_continuity_owner_candidates
                     )
                 )
@@ -1928,6 +1931,7 @@ async def _select_with_stickiness(
                 # recover" -- it is gone, and it must fall through to the
                 # unchanged rebind path below so the mapping is released on
                 # this turn rather than held for the isolation window.
+                and not pinned.blocks_routing
                 and pinned.status in _RECOVERABLE_STATUSES
             ):
                 overload_reroute_pool = sticky_owner_isolation_reroute_pool(
@@ -2125,9 +2129,9 @@ async def _select_with_stickiness(
                     )
             elif reallocate_sticky:
                 pending_mutation = _StickyMutation(account_id=None)
-            elif pinned.status not in _RECOVERABLE_STATUSES:
-                # Permanently down (PAUSED/DEACTIVATED) — let the
-                # fallback be persisted to rebind the mapping.
+            elif pinned.blocks_routing or pinned.status not in _RECOVERABLE_STATUSES:
+                # Permanently down (PAUSED/DEACTIVATED or routing-blocked REAUTH_REQUIRED)
+                # — let the fallback be persisted to rebind the mapping.
                 pass
             elif sticky_max_age_seconds is not None:
                 # TTL-based kind (PROMPT_CACHE): preserve the original

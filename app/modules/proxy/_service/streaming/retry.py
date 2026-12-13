@@ -11,7 +11,11 @@ from typing import Any, AsyncGenerator, AsyncIterator, Mapping, cast
 import aiohttp
 
 from app.core.auth.refresh import RefreshError, is_transient_refresh_contention, refresh_contention_kind
-from app.core.balancer import failover_decision
+from app.core.balancer import (
+    effective_forced_refresh_permanent_code,
+    failover_decision,
+    permanent_failure_code_blocks_routing,
+)
 from app.core.balancer.logic import (
     BURST_SAME_ACCOUNT_MAX_RETRIES,
     BURST_SURFACE_RETRY_AFTER_SECONDS,
@@ -116,6 +120,7 @@ from app.modules.proxy.helpers import (
     is_upstream_burst_rejection,
     is_upstream_model_capacity_error,
     keeps_account_in_the_walk,
+    openai_error_code_from_payload,
 )
 from app.modules.proxy.http_continuation import http_continuation_signal
 from app.modules.proxy.load_balancer import AccountLease, AccountSelection
@@ -843,7 +848,7 @@ class _StreamingRetryMixin:
             after settlement (same ordering as compact keyed mid-loop health).
             """
             if api_key is not None and api_key_reservation is not None:
-                if failed_code == "token_revoked":
+                if permanent_failure_code_blocks_routing(failed_code):
                     # Publish a guarded, reason-only quarantine now. The
                     # REAUTH_REQUIRED health/status write remains owned by the
                     # post-settlement path.
@@ -1034,7 +1039,11 @@ class _StreamingRetryMixin:
             event = _response_failed_event_from_upstream_error(
                 retryable_error.code,
                 retryable_error.error,
-                error_type=("authentication_error" if retryable_error.code == "token_revoked" else "server_error"),
+                error_type=(
+                    "authentication_error"
+                    if permanent_failure_code_blocks_routing(retryable_error.code)
+                    else "server_error"
+                ),
                 response_id=request_id,
                 synthetic=is_synthetic_transport,
             )
@@ -2401,7 +2410,7 @@ class _StreamingRetryMixin:
                         selected_account_model_replacement = account.id == account_model_replacement_account_id
                         if isinstance(exc, RefreshError):
                             if exc.is_permanent:
-                                if exc.code == "token_revoked":
+                                if permanent_failure_code_blocks_routing(exc.code):
                                     last_permanent_refresh_error = exc
                                     last_permanent_refresh_error_account_id = account.id
                                 await proxy._load_balancer.mark_permanent_failure(account, exc.code)
@@ -3025,7 +3034,7 @@ class _StreamingRetryMixin:
                                 if (
                                     resilience.deterministic_failover_enabled
                                     and not settlement.downstream_visible
-                                    and code == "token_revoked"
+                                    and permanent_failure_code_blocks_routing(code)
                                     and attempt < max_attempts - 1
                                 ):
                                     permanent_account_rejection_replay = _move_verified_fresh_replay_from_owner(
@@ -3388,12 +3397,12 @@ class _StreamingRetryMixin:
                         account_id=account.id,
                         outcome="owner_previsible_retryable_failure",
                     )
-                    if exc.code == "token_revoked" and not replay_moved:
+                    if permanent_failure_code_blocks_routing(exc.code) and not replay_moved:
                         replay_moved = _move_previsible_account_rejection_from_dispatch_owner(
                             account_id=account.id,
                             outcome="owner_previsible_permanent_account_rejection",
                         )
-                    if exc.code == "token_revoked" and not replay_moved:
+                    if permanent_failure_code_blocks_routing(exc.code) and not replay_moved:
                         # The account is now retired, but this body could not be
                         # proven safe to move. Preserve the real authentication
                         # failure instead of replacing it with the misleading
@@ -3504,13 +3513,26 @@ class _StreamingRetryMixin:
                         except (RefreshError, aiohttp.ClientError, asyncio.TimeoutError) as refresh_exc:
                             if isinstance(refresh_exc, RefreshError):
                                 if refresh_exc.is_permanent:
-                                    if refresh_exc.code == "token_revoked":
-                                        last_permanent_refresh_error = refresh_exc
+                                    upstream_error_code = openai_error_code_from_payload(exc.payload)
+                                    effective_failure_code = effective_forced_refresh_permanent_code(
+                                        refresh_exc.code,
+                                        upstream_error_code=upstream_error_code,
+                                    )
+                                    if permanent_failure_code_blocks_routing(effective_failure_code):
+                                        last_permanent_refresh_error = (
+                                            refresh_exc
+                                            if refresh_exc.code == effective_failure_code
+                                            else RefreshError(
+                                                effective_failure_code,
+                                                refresh_exc.message,
+                                                True,
+                                            )
+                                        )
                                         last_permanent_refresh_error_account_id = account.id
                                     await _handle_or_defer_keyed_stream_health(
                                         account,
                                         {"message": refresh_exc.message},
-                                        refresh_exc.code,
+                                        effective_failure_code,
                                     )
                                     # Keep the warning account routable for later
                                     # requests, but exclude it from this request's
@@ -4181,7 +4203,7 @@ class _StreamingRetryMixin:
                     return
                 except RefreshError as exc:
                     if exc.is_permanent:
-                        if exc.code == "token_revoked":
+                        if permanent_failure_code_blocks_routing(exc.code):
                             last_permanent_refresh_error = exc
                             last_permanent_refresh_error_account_id = account.id
                         await proxy._load_balancer.mark_permanent_failure(account, exc.code)

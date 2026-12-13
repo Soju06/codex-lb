@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import errno
 import gzip
 import json
@@ -463,7 +464,6 @@ def test_archive_path_expands_user_home(monkeypatch, tmp_path):
 
 def test_archive_writer_recovers_corrupt_gzip_tail_before_append(tmp_path):
     path = tmp_path / "2026-04-30.jsonl.gz"
-    conversation_archive._RECOVERY_CHECKED_PATHS.discard(path.resolve())
     path.write_bytes(
         gzip.compress(json.dumps({"request_id": "req_ok", "payload": "old"}).encode("utf-8") + b"\n")
         + b"not a complete gzip member"
@@ -480,13 +480,13 @@ def test_archive_writer_recovers_corrupt_gzip_tail_before_append(tmp_path):
 
 def test_archive_recovery_check_runs_once_per_file(monkeypatch, tmp_path):
     path = tmp_path / "2026-04-30T12.jsonl.gz"
-    conversation_archive._RECOVERY_CHECKED_PATHS.discard(path.resolve())
     path.write_bytes(gzip.compress(json.dumps({"request_id": "req_ok"}).encode("utf-8") + b"\n"))
     calls = 0
 
-    def fake_readable(read_path: Path) -> bool:
+    def fake_readable(read_path: Path, *, offset: int) -> bool:
         nonlocal calls
         assert read_path == path
+        assert offset == 0
         calls += 1
         return True
 
@@ -498,10 +498,99 @@ def test_archive_recovery_check_runs_once_per_file(monkeypatch, tmp_path):
     assert calls == 1
 
 
+@pytest.mark.parametrize("corrupt_peer_suffix", [False, True])
+def test_alternating_replica_writes_validate_only_peer_members(monkeypatch, tmp_path, corrupt_peer_suffix):
+    path = tmp_path / "2026-04-30T12.jsonl.gz"
+    (tmp_path / ".enable-zstd-sealing").touch()
+    replica_caches = [{}, {}]
+    offsets = []
+    readable = conversation_archive._gzip_archive_is_readable
+
+    def record_offset(read_path: Path, *, offset: int) -> bool:
+        assert read_path == path
+        offsets.append(offset)
+        return readable(read_path, offset=offset)
+
+    monkeypatch.setattr(conversation_archive, "_gzip_archive_is_readable", record_offset)
+
+    def append(replica: int, request_id: str) -> int:
+        monkeypatch.setattr(conversation_archive, "_RECOVERY_CHECKED_PATHS", replica_caches[replica])
+        conversation_archive._append_record(path, {"request_id": request_id})
+        return path.stat().st_size
+
+    first_boundary = append(0, "first")
+    second_boundary = append(1, "second")
+    third_boundary = append(0, "third")
+    append(1, "fourth")
+    assert offsets == [0, first_boundary, second_boundary]
+
+    if corrupt_peer_suffix:
+        with path.open("ab") as fh:
+            fh.write(b"\x1f\x8b\x08truncated-member")
+        corrupt_bytes = path.read_bytes()
+    append(0, "fifth")
+    assert offsets == [0, first_boundary, second_boundary, third_boundary]
+    append(0, "sixth")
+    assert offsets == [0, first_boundary, second_boundary, third_boundary]
+    assert [record["request_id"] for record in _archive_records(tmp_path)] == [
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "fifth",
+        "sixth",
+    ]
+    backups = list(tmp_path.glob("*.corrupt-*"))
+    if corrupt_peer_suffix:
+        assert len(backups) == 1
+        assert backups[0].read_bytes() == corrupt_bytes
+    else:
+        assert not backups
+
+
+def test_mixed_version_growth_keeps_validated_boundary_until_opt_in(monkeypatch, tmp_path):
+    path = tmp_path / "2026-04-30T12.jsonl.gz"
+    cache = {}
+    monkeypatch.setattr(conversation_archive, "_RECOVERY_CHECKED_PATHS", cache)
+    conversation_archive._append_record(path, {"request_id": "first"})
+    boundary = cache[path.resolve()]
+    _write_gzip_record(path, {"request_id": "legacy"})
+
+    offsets = []
+    readable = conversation_archive._gzip_archive_is_readable
+
+    def record_offset(read_path: Path, *, offset: int) -> bool:
+        offsets.append(offset)
+        return readable(read_path, offset=offset)
+
+    monkeypatch.setattr(conversation_archive, "_gzip_archive_is_readable", record_offset)
+    conversation_archive._append_record(path, {"request_id": "mixed"})
+    assert offsets == []
+    assert cache[path.resolve()] == boundary
+
+    (tmp_path / ".enable-zstd-sealing").touch()
+    conversation_archive._append_record(path, {"request_id": "opted-in"})
+    assert offsets == [boundary[2]]
+    assert [record["request_id"] for record in _archive_records(tmp_path)] == ["first", "legacy", "mixed", "opted-in"]
+
+
+def test_mixed_version_growth_does_not_quarantine_an_incomplete_peer_member(tmp_path):
+    path = tmp_path / "2026-04-30T12.jsonl.gz"
+    conversation_archive._append_record(path, {"request_id": "first"})
+    partial = path.read_bytes() + b"\x1f\x8b\x08"
+    with path.open("ab") as fh:
+        fh.write(b"\x1f\x8b\x08")
+
+    conversation_archive._append_record(path, {"request_id": "mixed"})
+
+    assert path.read_bytes().startswith(partial)
+    assert path.stat().st_size > len(partial)
+    assert not list(tmp_path.glob("*.corrupt-*"))
+
+
 def test_archive_write_failure_forgets_prior_recovery_check(monkeypatch, tmp_path):
     path = tmp_path / "2026-04-30T12.jsonl.gz"
     path.write_bytes(gzip.compress(json.dumps({"request_id": "req_ok"}).encode("utf-8") + b"\n"))
-    conversation_archive._RECOVERY_CHECKED_PATHS.discard(path.resolve())
 
     conversation_archive._append_record(path, {"request_id": "req_new_1"})
     assert path.resolve() in conversation_archive._RECOVERY_CHECKED_PATHS
@@ -1056,3 +1145,84 @@ def test_upstream_client_call_sites_are_unchanged_and_do_not_read_the_toggle():
 
 
 # end M5 conversation archive
+
+
+def test_seal_rechecks_quiet_age_after_append_lock(monkeypatch, tmp_path):
+    path = tmp_path / "2026-04-30T12.jsonl.gz"
+    _write_gzip_record(path, {"request_id": "first"})
+    os.utime(path, (1000, 1000))
+    monkeypatch.setattr(conversation_archive.time, "time", lambda: 2000.0)
+    original_lock = conversation_archive._archive_file_lock
+
+    @contextlib.contextmanager
+    def refreshed_lock(lock_path):
+        with original_lock(lock_path):
+            if lock_path.name == conversation_archive._APPEND_LOCK_NAME:
+                _write_gzip_record(path, {"request_id": "late"})
+                os.utime(path, (1990, 1990))
+            yield
+
+    monkeypatch.setattr(
+        conversation_archive, "_recover_published_gzip", lambda *args, **kwargs: pytest.fail("recovered too early")
+    )
+    monkeypatch.setattr(conversation_archive, "_archive_file_lock", refreshed_lock)
+    sealed, delay = conversation_archive._seal_pass(tmp_path, active_stem="2026-04-30T13", quiet_seconds=300)
+    assert (sealed, delay) == (0, 290.0)
+    assert path.exists()
+    assert not conversation_archive._zstd_path(path).exists()
+
+
+def test_disabled_archive_skips_queued_retry_and_allows_later_rollover(monkeypatch, tmp_path):
+    active = tmp_path / "2026-04-30T13.jsonl.gz"
+    (tmp_path / conversation_archive._SEAL_OPT_IN_NAME).touch()
+    enabled = True
+    callbacks = []
+    passes = []
+    monkeypatch.setattr(conversation_archive, "archive_enabled", lambda: enabled)
+
+    class Deferred:
+        def __init__(self, *args, target=None, **kwargs):
+            self.target = target if target is not None else args[1]
+
+        def start(self):
+            callbacks.append(self.target)
+
+    monkeypatch.setattr(conversation_archive.threading, "Timer", Deferred)
+    monkeypatch.setattr(conversation_archive.threading, "Thread", Deferred)
+    monkeypatch.setattr(conversation_archive, "_seal_pass", lambda *args, **kwargs: (passes.append(True) or 0, None))
+    conversation_archive._arm_seal_retry(active, 1)
+    enabled = False
+    callbacks.pop(0)()
+    assert not callbacks and not passes
+    conversation_archive._arm_seal_retry(active, 1)
+    assert not callbacks
+    enabled = True
+    conversation_archive._schedule_seal_of_closed_hours(active)
+    callbacks.pop(0)()
+    assert passes == [True]
+    conversation_archive._SEALED_UP_TO.pop(tmp_path, None)
+
+
+def test_disabled_archive_blocks_publication_but_manual_sealing_works(monkeypatch, tmp_path):
+    path = tmp_path / "2026-04-30T12.jsonl.gz"
+    _write_gzip_record(path, {"request_id": "first"})
+    (tmp_path / conversation_archive._SEAL_OPT_IN_NAME).touch()
+    enabled = True
+    monkeypatch.setattr(conversation_archive, "archive_enabled", lambda: enabled)
+    original_digest = conversation_archive._zstd_content_digest
+
+    def disable_before_publish(partial):
+        nonlocal enabled
+        result = original_digest(partial)
+        enabled = False
+        return result
+
+    monkeypatch.setattr(conversation_archive, "_zstd_content_digest", disable_before_publish)
+    assert conversation_archive._seal_pass(
+        tmp_path, active_stem="2026-04-30T13", quiet_seconds=0, require_opt_in=True
+    ) == (0, None)
+    assert path.exists()
+    assert not conversation_archive._zstd_path(path).exists()
+    assert conversation_archive.seal_gzip_archive(path)
+    assert not path.exists()
+    assert conversation_archive._zstd_path(path).exists()

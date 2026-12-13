@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import copy
 import json
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from pathlib import Path
@@ -674,7 +674,9 @@ class _FakeUpstreamWebSocket:
     def __init__(self, sent: list[Any]) -> None:
         self._sent = sent
 
-    async def send_json(self, payload: Any) -> None:
+    async def send_json(self, payload: Any, dumps: Callable[[object], str] | None = None) -> None:
+        if dumps is not None:
+            dumps(payload)
         self._sent.append(payload)
 
     def __aiter__(self):

@@ -10,6 +10,13 @@ import { createTelemetryConsent, createTelemetrySnapshotEnvelope } from "@/test/
 import { server } from "@/test/mocks/server";
 import { renderWithProviders } from "@/test/utils";
 
+const INSTANCE_ID = "00000000-0000-4000-8000-000000000000";
+const OTHER_INSTANCE_ID = "00000000-0000-4000-8000-000000000001";
+
+function telemetryDismissalKey(instanceId: string): string {
+  return `codex-lb.telemetry-consent-dismissed.${instanceId}`;
+}
+
 function undecidedConsent() {
   return createTelemetryConsent({ state: "undecided", source: "default", active: true });
 }
@@ -17,14 +24,30 @@ function undecidedConsent() {
 describe("TelemetryConsentDialog", () => {
   beforeEach(() => {
     useAuthStore.setState({ canWrite: true });
+    // Dismissal is remembered per browser, so every case starts from a browser
+    // that has not been asked yet.
+    window.localStorage.removeItem(telemetryDismissalKey(INSTANCE_ID));
+    window.localStorage.removeItem(telemetryDismissalKey(OTHER_INSTANCE_ID));
+    window.localStorage.removeItem("codex-lb.telemetry-consent-dismissed");
   });
 
-  it("shows the exact transmitted envelope with both decision actions while undecided", async () => {
+  it("summarizes without dumping the envelope, and reveals it on request", async () => {
+    const user = userEvent.setup();
     server.use(http.get("/api/settings/telemetry", () => HttpResponse.json(undecidedConsent())));
 
     renderWithProviders(<TelemetryConsentDialog />);
 
     const dialog = await screen.findByRole("dialog", { name: "Anonymous telemetry" });
+    expect(
+      within(dialog).getByText(i18n.t("settings.telemetry.consentDialog.description")),
+    ).toBeInTheDocument();
+    // The wall of JSON is what made this dialog read as a data grab; it stays
+    // exact but collapsed until the operator asks for it.
+    expect(within(dialog).queryByText(/"schema_version": 1/)).not.toBeInTheDocument();
+    expect(within(dialog).getByText(/opt-out notice with this installation/)).toBeVisible();
+
+    await user.click(within(dialog).getByRole("button", { name: "View what is sent" }));
+
     // The full envelope is the exact transmitted body: top-level instance_id
     // and timestamp plus the snapshot under metrics.
     expect(
@@ -35,13 +58,21 @@ describe("TelemetryConsentDialog", () => {
     expect(within(dialog).getByText(/"schema_version": 1/)).toBeInTheDocument();
     expect(within(dialog).getByText(/"consent": "undecided"/)).toBeInTheDocument();
     expect(
-      within(dialog).getByText(i18n.t("settings.telemetry.optOutNotice")),
-    ).toBeInTheDocument();
-    expect(within(dialog).getByRole("button", { name: "Keep enabled" })).toBeInTheDocument();
-    expect(within(dialog).getByRole("button", { name: "Disable telemetry" })).toBeInTheDocument();
-    expect(
       within(dialog).getByRole("link", { name: "Learn what is collected and why" }),
     ).toBeInTheDocument();
+  });
+
+  it("presents both decision actions with equal prominence", async () => {
+    server.use(http.get("/api/settings/telemetry", () => HttpResponse.json(undecidedConsent())));
+
+    renderWithProviders(<TelemetryConsentDialog />);
+
+    const dialog = await screen.findByRole("dialog", { name: "Anonymous telemetry" });
+    const keep = within(dialog).getByRole("button", { name: "Keep enabled" });
+    const disable = within(dialog).getByRole("button", { name: "Disable telemetry" });
+    // Neither action may be styled as the favoured one: opting out must not
+    // cost more attention than staying enabled.
+    expect(disable.className).toBe(keep.className);
   });
 
   it("persists enabled=true when the operator keeps telemetry enabled", async () => {
@@ -86,7 +117,7 @@ describe("TelemetryConsentDialog", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 
-  it("closes without persisting a decision when dismissed with Escape", async () => {
+  it("remembers an Escape dismissal without persisting a decision", async () => {
     const user = userEvent.setup();
     let putCalled = false;
     server.use(
@@ -97,13 +128,35 @@ describe("TelemetryConsentDialog", () => {
       }),
     );
 
-    renderWithProviders(<TelemetryConsentDialog />);
+    const { unmount } = renderWithProviders(<TelemetryConsentDialog />);
 
     await screen.findByRole("dialog");
     await user.keyboard("{Escape}");
 
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    // Dismissal is not a decision: consent stays undecided on the backend.
     expect(putCalled).toBe(false);
+    expect(window.localStorage.getItem(telemetryDismissalKey(INSTANCE_ID))).toBe("1");
+
+    unmount();
+    const { queryClient } = renderWithProviders(<TelemetryConsentDialog />);
+
+    // Re-entering the same installation does not ask again.
+    await waitFor(() =>
+      expect(queryClient.getQueryState(["settings", "telemetry"])?.status).toBe("success"),
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("asks again when the browser previously dismissed another installation", async () => {
+    window.localStorage.setItem(telemetryDismissalKey(OTHER_INSTANCE_ID), "1");
+    // The original browser-wide marker must also be ignored.
+    window.localStorage.setItem("codex-lb.telemetry-consent-dismissed", "1");
+    server.use(http.get("/api/settings/telemetry", () => HttpResponse.json(undecidedConsent())));
+
+    renderWithProviders(<TelemetryConsentDialog />);
+
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
   });
 
   it("stays hidden once a decision has been persisted", async () => {

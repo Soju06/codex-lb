@@ -3060,28 +3060,39 @@ class _HTTPBridgeStreamingMixin:
             raise _DeadClientAnchorError()
 
         if required_continuity_owner_missing:
-            owner_unavailable = ProxyResponseError(
-                502,
-                openai_error(
-                    "previous_response_owner_unavailable",
-                    "Previous response owner account is unavailable; retry later.",
-                ),
-            )
-            _record_continuity_fail_closed(
-                surface="http_bridge",
-                reason="owner_account_unavailable",
-                previous_response_id=request_state.previous_response_id,
-                session_id=request_state.session_id,
-                upstream_error_code="owner_lookup_miss",
-            )
-            # This exit has no exception to classify, so the funnel in
-            # ``owner_unavailable_allows_account_neutral_replay`` never sees it.
-            # Attribute it here for the same reason: a refusal that names no
-            # proof cannot be acted on.
-            replay_rejection = classify_account_neutral_replay_rejection()
-            if replay_rejection is not None:
-                record_account_neutral_replay_rejection(replay_rejection)
-            raise owner_unavailable
+            if request_state.previous_response_id is None and rewritten_file_account_id is None:
+                # Full-history request with no stored previous_response_id and a stale
+                # turn-state owner lookup miss (e.g. after restart/rotation): clear the
+                # stale affinity/turn-state instead of permanently failing closed with 502.
+                session_creation_headers = {
+                    k: v for k, v in session_creation_headers.items() if k.lower() != "x-codex-turn-state"
+                }
+                request_state.preferred_account_id = None
+                request_state.downstream_turn_state_synthesized = False
+                required_continuity_owner_missing = False
+            else:
+                owner_unavailable = ProxyResponseError(
+                    502,
+                    openai_error(
+                        "previous_response_owner_unavailable",
+                        "Previous response owner account is unavailable; retry later.",
+                    ),
+                )
+                _record_continuity_fail_closed(
+                    surface="http_bridge",
+                    reason="owner_account_unavailable",
+                    previous_response_id=request_state.previous_response_id,
+                    session_id=request_state.session_id,
+                    upstream_error_code="owner_lookup_miss",
+                )
+                # This exit has no exception to classify, so the funnel in
+                # ``owner_unavailable_allows_account_neutral_replay`` never sees it.
+                # Attribute it here for the same reason: a refusal that names no
+                # proof cannot be acted on.
+                replay_rejection = classify_account_neutral_replay_rejection()
+                if replay_rejection is not None:
+                    record_account_neutral_replay_rejection(replay_rejection)
+                raise owner_unavailable
 
         while True:
             try:

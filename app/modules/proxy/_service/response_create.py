@@ -442,6 +442,24 @@ def _slim_response_create_payload_for_upstream(
     candidate_payload = dict(payload)
     candidate_payload["input"] = slimmed_historical + recent
 
+    if len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")) > max_bytes and len(recent) > 4:
+        older_recent = recent[:-4]
+        tail_recent = recent[-4:]
+        recent_protected = _agent_control_tool_output_occurrences(older_recent)
+        recent_counts: dict[tuple[str, str], int] = {}
+        slimmed_older_recent: list[JsonValue] = []
+        for item in older_recent:
+            slimmed_item, item_to, item_img = _slim_historical_response_input_item(
+                item,
+                protected_agent_control_output_occurrences=recent_protected,
+                agent_control_output_counts=recent_counts,
+            )
+            tool_outputs_slimmed += item_to
+            images_slimmed += item_img
+            slimmed_older_recent.append(slimmed_item)
+        candidate_payload = dict(payload)
+        candidate_payload["input"] = slimmed_historical + slimmed_older_recent + tail_recent
+
     if tool_outputs_slimmed == 0 and images_slimmed == 0:
         return payload, None
 

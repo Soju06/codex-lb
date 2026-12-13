@@ -1721,6 +1721,18 @@ class _StreamingRetryMixin:
             # still owned by the originating API startup guard.
             _signal_propagated_responses_service_cleanup_ready()
             previous_response_owner_account_id: str | None = None
+            if (
+                payload.previous_response_id is None
+                and turn_state_header_present
+                and turn_state_owner_account_id is None
+                and rewritten_file_account_id is None
+            ):
+                # Stale x-codex-turn-state (synthesized or real) with no stored
+                # previous_response_id: strip it instead of permanently failing closed with 502.
+                headers = {k: v for k, v in headers.items() if k.lower() != "x-codex-turn-state"}
+                turn_state = None
+                turn_state_header_present = False
+                turn_state_is_synthesized = False
             owner_miss_continuation = payload.previous_response_id is not None or (
                 turn_state_is_synthesized
                 and turn_state != synthesized_turn_state
@@ -2190,6 +2202,28 @@ class _StreamingRetryMixin:
                         line = format_sse_event(event)
                         yield UnattemptedSelectorEvent(line) if selector_proof_unattempted else line
                         return
+                    if (
+                        preferred_account_id is not None
+                        and payload.previous_response_id is None
+                        and rewritten_file_account_id is None
+                        and selection.error_code != "continuity_owner_conflict"
+                    ):
+                        # Preferred/sticky account is rate-limited or unavailable on a
+                        # self-contained full-history request: fail over immediately to
+                        # another healthy account instead of returning usage_limit_reached.
+                        excluded_account_ids.add(preferred_account_id)
+                        headers = {k: v for k, v in headers.items() if k.lower() != "x-codex-turn-state"}
+                        if verified_fresh_replay_payload is not None:
+                            payload = verified_fresh_replay_payload
+                            verified_fresh_replay_payload = None
+                        preferred_account_id = None
+                        require_preferred_account = False
+                        affinity = replace(affinity, reallocate_sticky=True)
+                        logger.info(
+                            "preferred_account_failover request_id=%s outcome=reallocate_to_healthy_account",
+                            request_id,
+                        )
+                        continue
                     if (
                         require_preferred_account
                         and preferred_account_id is not None

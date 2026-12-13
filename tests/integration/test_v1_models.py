@@ -2391,3 +2391,38 @@ async def test_v1_model_retrieve_respects_source_assignment_and_slash_slugs(asyn
     hidden_resp = await async_client.get("/v1/models/org/vllm-hidden", headers=headers)
     assert hidden_resp.status_code == 404
     assert hidden_resp.json()["error"]["code"] == "model_not_found"
+
+
+@pytest.mark.asyncio
+async def test_v1_models_list_and_retrieve_ignore_non_finite_source_created_timestamp(async_client):
+    await _populate_test_registry()
+    await _create_model_source(
+        async_client,
+        name="inf-created-source",
+        model="vllm-inf-created",
+        raw_metadata_json='{"created":1e309}',
+    )
+    await _create_model_source(
+        async_client,
+        name="finite-created-source",
+        model="vllm-finite-created",
+        raw_metadata_json='{"created":1700000123.5}',
+    )
+
+    list_resp = await async_client.get("/v1/models")
+    assert list_resp.status_code == 200
+    by_id = {item["id"]: item for item in list_resp.json()["data"]}
+    assert by_id["vllm-inf-created"]["created"] == 0
+    assert by_id["vllm-finite-created"]["created"] == 1_700_000_123
+
+    unrelated_resp = await async_client.get("/v1/models/gpt-5.2")
+    assert unrelated_resp.status_code == 200
+    assert unrelated_resp.json() == by_id["gpt-5.2"]
+
+    inf_resp = await async_client.get("/v1/models/vllm-inf-created")
+    assert inf_resp.status_code == 200
+    assert inf_resp.json() == by_id["vllm-inf-created"]
+
+    finite_resp = await async_client.get("/v1/models/vllm-finite-created")
+    assert finite_resp.status_code == 200
+    assert finite_resp.json() == by_id["vllm-finite-created"]

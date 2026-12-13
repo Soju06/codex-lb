@@ -4553,7 +4553,7 @@ def _model_list_created_at(model: UpstreamModel) -> int:
         raw_value = model.raw.get(key)
         if isinstance(raw_value, int) and not isinstance(raw_value, bool):
             return raw_value
-        if isinstance(raw_value, float):
+        if isinstance(raw_value, float) and math.isfinite(raw_value):
             return int(raw_value)
     return 0
 

@@ -302,6 +302,7 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
                   <SelectItem value="xhigh">{t("common.reasoning.xhigh")}</SelectItem>
                   <SelectItem value="max">{t("common.reasoning.max")}</SelectItem>
                   <SelectItem value="ultra">{t("common.reasoning.ultra")}</SelectItem>
+                  <SelectItem value="persistent">{t("common.reasoning.persistent")}</SelectItem>
                 </SelectContent>
               </Select>
             </div>

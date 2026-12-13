@@ -795,6 +795,46 @@ async def test_backend_responses_preserves_responses_lite_tools_and_outputs(asyn
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("requested_effort", ["persistent", "disabled"])
+async def test_backend_responses_forwards_persistent_as_disabled_on_wire(async_client, monkeypatch, requested_effort):
+    raw_account_id = f"acc_persistent_{requested_effort}"
+    auth_json = _make_auth_json(raw_account_id, f"persistent-{requested_effort}@example.com")
+    files = {"auth_json": ("auth.json", json.dumps(auth_json), "application/json")}
+    resp = await async_client.post("/api/accounts/import", files=files)
+    assert resp.status_code == 200
+
+    seen_payload: dict[str, object] = {}
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **kwargs):
+        del headers, access_token, account_id, base_url, raise_for_status, kwargs
+        seen_payload.update(payload.to_payload())
+        yield (
+            f'data: {{"type":"response.completed","response":{{"id":"resp_persistent_{requested_effort}",'
+            '"object":"response","status":"completed","usage":{"input_tokens":2,"output_tokens":1}}}\n\n'
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json={
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "input": [{"role": "user", "content": "hi"}],
+            "reasoning": {"effort": requested_effort},
+            "stream": True,
+        },
+    ) as stream_resp:
+        assert stream_resp.status_code == 200
+        lines = [line async for line in stream_resp.aiter_lines() if line]
+
+    event = _extract_first_event(lines)
+    assert event["type"] == "response.completed"
+    reasoning = cast("dict[str, JsonValue]", seen_payload["reasoning"])
+    assert reasoning["effort"] == "disabled"
+
+
+@pytest.mark.asyncio
 async def test_backend_responses_rejects_non_object_reasoning(async_client):
     response = await async_client.post(
         "/backend-api/codex/responses",

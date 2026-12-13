@@ -766,6 +766,30 @@ async def test_create_key_normalizes_allowed_reasoning_efforts() -> None:
 
 
 @pytest.mark.asyncio
+async def test_create_key_accepts_and_orders_persistent_reasoning_effort() -> None:
+    repo = _FakeApiKeysRepository()
+    service = ApiKeysService(repo)
+
+    allowlist_key = await service.create_key(
+        ApiKeyCreateData(
+            name="persistent-allowlist",
+            allowed_models=None,
+            allowed_reasoning_efforts=["PERSISTENT", "low", "ultra"],
+        )
+    )
+    enforced_key = await service.create_key(
+        ApiKeyCreateData(
+            name="persistent-enforced",
+            allowed_models=None,
+            enforced_reasoning_effort="PERSISTENT",
+        )
+    )
+
+    assert allowlist_key.allowed_reasoning_efforts == ["low", "ultra", "persistent"]
+    assert enforced_key.enforced_reasoning_effort == "persistent"
+
+
+@pytest.mark.asyncio
 async def test_create_key_rejects_empty_or_conflicting_reasoning_policies() -> None:
     service = ApiKeysService(_FakeApiKeysRepository())
 

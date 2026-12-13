@@ -43,13 +43,20 @@ _UNSUPPORTED_UPSTREAM_REASONING_EFFORTS: frozenset[str] = frozenset({"minimal"})
 _DEFAULT_REASONING_EFFORT_FALLBACK = "low"
 
 # Client-plane reasoning efforts the reference Codex client never sends on the
-# wire. GPT-5.6 Sol/Terra advertise ``ultra`` in their catalog entries, but the
+# wire. GPT-5.6 Sol/Terra advertise ``ultra`` in their catalog entries, and the
 # official client rewrites it to ``max`` before building the Responses request
 # (``reasoning_effort_for_request`` in codex-rs ``core/src/client.rs`` at
 # rust-v0.144.1); ``ultra``'s extra effect (proactive multi-agent mode) is
-# purely client-side. Mirror that aliasing for API-key enforcement and raw
-# API callers so the upstream backend only ever sees wire-safe values.
-_REASONING_EFFORT_WIRE_ALIASES: dict[str, str] = {"ultra": "max"}
+# purely client-side. Similarly, ``persistent`` is kept in local Codex CLI
+# settings and catalog entries, while the Responses API wire represents it as
+# ``disabled`` (``ModelInfo::resolve_reasoning_effort`` in codex-rs). Mirror both
+# aliases for API-key enforcement and raw API callers so the upstream backend
+# only ever sees wire-safe values.
+_REASONING_EFFORT_WIRE_ALIASES: dict[str, str] = {
+    "ultra": "max",
+    "persistent": "disabled",
+}
+_REASONING_EFFORT_CLIENT_ALIASES: dict[str, str] = {"disabled": "persistent"}
 
 # Cursor exposes GPT family model labels with UI suffixes such as "Extra
 # High Fast". The ChatGPT/Codex upstream accepts the canonical GPT-family
@@ -111,11 +118,11 @@ def resolve_wire_reasoning_effort(effort: str) -> str:
     """Return the wire-safe value for a client-plane reasoning effort.
 
     The reference Codex client rewrites client-plane efforts (``ultra`` ->
-    ``max``) before building the upstream Responses request; every codex-lb
-    code path that builds an upstream payload directly (proxy enforcement,
-    automation compact pings) applies the same aliasing so the upstream
-    backend never sees a client-plane literal. Unknown values pass through
-    unchanged.
+    ``max``, ``persistent`` -> ``disabled``) before building the upstream
+    Responses request; every codex-lb code path that builds an upstream payload
+    directly (proxy enforcement, automation compact pings) applies the same
+    aliasing so the upstream backend never sees a client-plane literal. Unknown
+    values pass through unchanged.
     """
     return _REASONING_EFFORT_WIRE_ALIASES.get(effort.strip().lower(), effort)
 
@@ -139,7 +146,8 @@ def validate_reasoning_effort_access(api_key: ApiKeyData | None, effort: str | N
     if allowed_reasoning_efforts is None or effort is None:
         return
     normalized_effort = effort.strip().lower()
-    if normalized_effort in allowed_reasoning_efforts:
+    client_effort = _REASONING_EFFORT_CLIENT_ALIASES.get(normalized_effort, normalized_effort)
+    if client_effort in allowed_reasoning_efforts or normalized_effort in allowed_reasoning_efforts:
         return
     logger.info(
         "api_key_reasoning_effort_not_allowed request_id=%s key_id=%s reasoning_effort=%s",
@@ -387,7 +395,14 @@ def apply_api_key_enforcement(
         # Update items stay verbatim on the wire, so an item that selects a
         # different effort would still apply upstream after enforcement. Fail
         # closed instead of reporting an enforced value the backend overrides.
-        conflicting_effort = next((effort for effort in update_efforts if effort != enforced_effort), None)
+        conflicting_effort = next(
+            (
+                effort
+                for effort in update_efforts
+                if effort != enforced_effort and _REASONING_EFFORT_CLIENT_ALIASES.get(effort, effort) != enforced_effort
+            ),
+            None,
+        )
         if conflicting_effort is not None:
             logger.info(
                 "api_key_reasoning_conflicts_with_update request_id=%s key_id=%s update_effort=%s enforced_effort=%s",
@@ -773,7 +788,8 @@ def normalize_unsupported_reasoning_effort(
     back to ``low`` when the registry has no metadata yet.
 
     Client-plane efforts the reference Codex client aliases before sending
-    (``ultra`` -> ``max``) are rewritten the same way here.
+    (``ultra`` -> ``max``, ``persistent`` -> ``disabled``) are rewritten the
+    same way here.
 
     Returns the effort that the unsupported-effort fallback replaced, in
     normalized (trimmed, lowercased) form, or ``None`` when nothing restorable
@@ -783,9 +799,9 @@ def normalize_unsupported_reasoning_effort(
     carry this value forward and restore it there (see
     ``restore_source_reasoning_effort``).
 
-    The ``ultra`` -> ``max`` wire alias is never reported. That aliasing mirrors
-    the reference client and is required on every upstream surface, so it must
-    survive source routing too.
+    Wire aliases (``ultra`` -> ``max``, ``persistent`` -> ``disabled``) are
+    never reported. That aliasing mirrors the reference client and is required
+    on every upstream surface, so it must survive source routing too.
 
     The reported value is the post-enforcement effort rather than the client's
     original, so restoring it cannot resurrect an effort an API key overrode.

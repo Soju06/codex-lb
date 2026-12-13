@@ -3028,6 +3028,94 @@ async def test_api_key_reasoning_allowlist_rejects_chat_completions_before_upstr
 
 
 @pytest.mark.asyncio
+async def test_api_key_persistent_reasoning_allowlist_and_enforcement(async_client, monkeypatch):
+    await _import_account(async_client, "acc_persistent_key", "persistent-key@example.com")
+
+    enforced_resp = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "persistent-enforced",
+            "enforcedReasoningEffort": "PERSISTENT",
+        },
+    )
+    assert enforced_resp.status_code == 200
+    assert enforced_resp.json()["enforcedReasoningEffort"] == "persistent"
+
+    allowlist_resp = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "persistent-allowlist",
+            "allowedReasoningEfforts": ["PERSISTENT", "low"],
+        },
+    )
+    assert allowlist_resp.status_code == 200
+    assert allowlist_resp.json()["allowedReasoningEfforts"] == ["low", "persistent"]
+    allowlist_key = allowlist_resp.json()["key"]
+
+    disallowed_resp = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "no-persistent-allowlist",
+            "allowedReasoningEfforts": ["low", "medium"],
+        },
+    )
+    assert disallowed_resp.status_code == 200
+    disallowed_key = disallowed_resp.json()["key"]
+
+    enabled = await async_client.put(
+        "/api/settings",
+        json={
+            "stickyThreadsEnabled": False,
+            "preferEarlierResetAccounts": False,
+            "totpRequiredOnLogin": False,
+            "apiKeyAuthEnabled": True,
+        },
+    )
+    assert enabled.status_code == 200
+
+    seen_efforts: list[str | None] = []
+
+    async def fake_stream(payload, *_args, **_kwargs):
+        seen_efforts.append(payload.reasoning.effort if payload.reasoning else None)
+        yield (
+            'data: {"type": "response.completed", "response": '
+            '{"id": "resp_persistent_ok", "usage": {"input_tokens": 1, "output_tokens": 1}}}\n\n'
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    for effort in ("persistent", "disabled"):
+        allowed = await async_client.post(
+            "/v1/responses",
+            headers={"Authorization": f"Bearer {allowlist_key}"},
+            json={
+                "model": "gpt-5.6-sol",
+                "instructions": "hello",
+                "input": [{"role": "user", "content": "hi"}],
+                "reasoning": {"effort": effort},
+                "stream": False,
+            },
+        )
+        assert allowed.status_code == 200, allowed.text
+
+    assert seen_efforts == ["disabled", "disabled"]
+
+    for effort in ("persistent", "disabled", "none"):
+        blocked = await async_client.post(
+            "/v1/responses",
+            headers={"Authorization": f"Bearer {allowlist_key if effort == 'none' else disallowed_key}"},
+            json={
+                "model": "gpt-5.6-sol",
+                "instructions": "hello",
+                "input": [],
+                "reasoning": {"effort": effort},
+            },
+        )
+        assert blocked.status_code == 403
+        assert blocked.json()["error"]["code"] == "reasoning_effort_not_allowed"
+
+
+@pytest.mark.asyncio
 async def test_stream_usage_logs_actual_service_tier(async_client, monkeypatch):
     enable = await async_client.put(
         "/api/settings",

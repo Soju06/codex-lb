@@ -526,7 +526,7 @@ def test_provider_thinking_string_alias_accepts_catalog_advertised_efforts():
     # GPT-5.6 catalog entries advertise ``max`` and ``ultra``
     # (codex-rs/models-manager/models.json at rust-v0.144.1); the string-form
     # thinking alias must accept every catalog-advertised effort.
-    for effort in ("minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
+    for effort in ("minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"):
         payload = {
             "model": "gpt-5.6-sol",
             "instructions": "hi",
@@ -538,6 +538,41 @@ def test_provider_thinking_string_alias_accepts_catalog_advertised_efforts():
         dumped = request.to_payload()
         assert dumped["reasoning"] == {"effort": effort}
         assert "thinking" not in dumped
+
+
+@pytest.mark.parametrize(
+    "alias_payload",
+    [
+        {"reasoningEffort": "disabled"},
+        {"reasoning_effort": "disabled"},
+        {"thinking": {"effort": "disabled"}},
+    ],
+)
+def test_reasoning_alias_fields_preserve_wire_disabled_value(alias_payload: dict[str, JsonValue]):
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.6-sol",
+        "instructions": "hi",
+        "input": [],
+        **alias_payload,
+    }
+    request = ResponsesRequest.model_validate(payload)
+
+    dumped = request.to_payload()
+    assert dumped["reasoning"] == {"effort": "disabled"}
+
+
+def test_disabled_thinking_string_remains_inactive_beside_enable_thinking():
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.6-sol",
+        "instructions": "hi",
+        "input": [],
+        "thinking": "disabled",
+        "enable_thinking": True,
+    }
+    request = ResponsesRequest.model_validate(payload)
+
+    dumped = request.to_payload()
+    assert dumped["reasoning"] == {"effort": "medium"}
 
 
 def test_explicit_reasoning_wins_over_provider_thinking_aliases():

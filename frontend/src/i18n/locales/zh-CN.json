@@ -633,6 +633,7 @@
   "common.reasoning.medium": "中",
   "common.reasoning.minimal": "最小",
   "common.reasoning.none": "无",
+  "common.reasoning.persistent": "持久",
   "common.reasoning.ultra": "超高",
   "common.reasoning.xhigh": "超高",
   "common.routingPolicies.burnFirst": "优先消耗",

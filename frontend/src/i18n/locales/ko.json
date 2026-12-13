@@ -633,6 +633,7 @@
   "common.reasoning.medium": "Medium",
   "common.reasoning.minimal": "Minimal",
   "common.reasoning.none": "None",
+  "common.reasoning.persistent": "Persistent",
   "common.reasoning.ultra": "Ultra",
   "common.reasoning.xhigh": "Extra high",
   "common.routingPolicies.burnFirst": "Burn first",

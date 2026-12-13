@@ -579,13 +579,48 @@ def test_compaction_cleanup_failure_releases_installed_database(tmp_path: Path, 
 
     monkeypatch.setattr(compact.shutil, "rmtree", fail_cleanup)
 
-    with pytest.raises(OSError, match="injected temporary cleanup failure"):
+    with pytest.raises(OSError, match="injected temporary cleanup failure") as error:
         compact.execute_sqlite_compaction(_database_url(source), confirm_stopped=True)
 
+    backups = list(tmp_path.glob("*.pre-compact-*"))
+    assert len(backups) == 1
+    message = str(error.value)
+    assert f"installed at {source}" in message
+    assert str(backups[0]) in message
     assert not compact.sqlite_maintenance_lock_path(source).exists()
     with sqlite3.connect(source, timeout=0) as connection:
         assert connection.execute("SELECT COUNT(*) FROM payloads").fetchone()[0] == 100
         connection.execute("INSERT INTO payloads(payload) VALUES ('after cleanup')")
+
+
+def test_compaction_cleanup_failure_before_install_does_not_report_installation(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "store.db"
+    _create_fragmented_database(source)
+    real_rmtree = compact.shutil.rmtree
+    cleanup_attempted = False
+
+    def fail_cleanup_only_first_time(directory: Path) -> None:
+        nonlocal cleanup_attempted
+        if not cleanup_attempted and ".compact-" in str(directory):
+            cleanup_attempted = True
+            real_rmtree(directory)
+            raise OSError("injected pre-install cleanup failure")
+        real_rmtree(directory)
+
+    monkeypatch.setattr(
+        compact,
+        "_checkpoint_wal",
+        lambda _connection: (_ for _ in ()).throw(RuntimeError("checkpoint failed")),
+    )
+    monkeypatch.setattr(compact.shutil, "rmtree", fail_cleanup_only_first_time)
+
+    with pytest.raises(OSError, match="injected pre-install cleanup failure") as error:
+        compact.execute_sqlite_compaction(_database_url(source), confirm_stopped=True)
+
+    assert cleanup_attempted
+    assert "installed" not in str(error.value)
+    assert "pre-compact" not in str(error.value)
+    assert list(tmp_path.glob("*.pre-compact-*")) == []
 
 
 def test_compaction_rejects_external_write_and_corrupt_output(tmp_path: Path, monkeypatch) -> None:
@@ -824,10 +859,13 @@ def test_compaction_rejects_source_path_replacement_during_compaction(tmp_path: 
 def test_compaction_blocks_concurrent_writer_before_replacement(tmp_path: Path, monkeypatch) -> None:
     source = tmp_path / "store.db"
     _create_fragmented_database(source)
-    real_replace = compact._replace_path
+    real_install = compact._install_replacement_preserving_identity
+    probed = False
 
-    def assert_writer_is_blocked(candidate: Path, target: Path) -> None:
-        if ".compact-" in str(candidate) and target == source:
+    def assert_writer_is_blocked(temporary: Path, target: Path, expected_identity: tuple[int, int]) -> None:
+        nonlocal probed
+        if ".compact-" in str(temporary) and target == source:
+            probed = True
             writer = sqlite3.connect(source, timeout=0)
             try:
                 writer.execute("PRAGMA busy_timeout=0")
@@ -835,50 +873,65 @@ def test_compaction_blocks_concurrent_writer_before_replacement(tmp_path: Path, 
                     writer.execute("INSERT INTO payloads(payload) VALUES ('concurrent-write')")
             finally:
                 writer.close()
-        real_replace(candidate, target)
+        real_install(temporary, target, expected_identity)
 
-    monkeypatch.setattr(compact, "_replace_path", assert_writer_is_blocked)
+    monkeypatch.setattr(compact, "_install_replacement_preserving_identity", assert_writer_is_blocked)
 
     compact.execute_sqlite_compaction(_database_url(source), confirm_stopped=True)
 
+    assert probed
     assert _remaining_rows(source) == 100
 
 
 def test_compaction_blocks_concurrent_writer_after_replacement(tmp_path: Path, monkeypatch) -> None:
     source = tmp_path / "store.db"
     _create_fragmented_database(source)
-    real_fsync_file = compact._fsync_file
-    source_fsync_count = 0
+    real_install = compact._install_replacement_preserving_identity
+    real_fsync_directory = compact._fsync_directory
+    replacement_installed = False
+    probed = False
+
+    def mark_replacement_install(temporary: Path, target: Path, expected_identity: tuple[int, int]) -> None:
+        nonlocal replacement_installed
+        real_install(temporary, target, expected_identity)
+        if ".compact-" in str(temporary) and target == source:
+            replacement_installed = True
 
     def assert_replacement_writer_is_blocked(path: Path) -> None:
-        nonlocal source_fsync_count
-        if path == source:
-            source_fsync_count += 1
-            if source_fsync_count == 2:
-                writer = sqlite3.connect(source, timeout=0)
-                try:
-                    writer.execute("PRAGMA busy_timeout=0")
-                    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
-                        writer.execute("INSERT INTO payloads(payload) VALUES ('concurrent-write')")
-                finally:
-                    writer.close()
-        real_fsync_file(path)
+        nonlocal probed
+        if replacement_installed and path == source.parent:
+            probed = True
+            writer = sqlite3.connect(source, timeout=0)
+            try:
+                writer.execute("PRAGMA busy_timeout=0")
+                with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                    writer.execute("INSERT INTO payloads(payload) VALUES ('concurrent-write')")
+            finally:
+                writer.close()
+        real_fsync_directory(path)
 
-    monkeypatch.setattr(compact, "_fsync_file", assert_replacement_writer_is_blocked)
+    monkeypatch.setattr(compact, "_install_replacement_preserving_identity", mark_replacement_install)
+    monkeypatch.setattr(compact, "_fsync_directory", assert_replacement_writer_is_blocked)
 
     compact.execute_sqlite_compaction(_database_url(source), confirm_stopped=True)
 
+    assert probed
     assert _remaining_rows(source) == 100
 
 
 def test_compaction_blocks_concurrent_writer_during_replacement_install(tmp_path: Path, monkeypatch) -> None:
     source = tmp_path / "store.db"
     _create_fragmented_database(source)
-    real_replace = compact._replace_path
+    real_install = compact._install_replacement_preserving_identity
+    probed = False
 
-    def assert_writer_is_blocked_after_rename(candidate: Path, target: Path) -> None:
-        real_replace(candidate, target)
-        if ".compact-" in str(candidate) and target == source:
+    def assert_writer_is_blocked_after_install(
+        temporary: Path, target: Path, expected_identity: tuple[int, int]
+    ) -> None:
+        nonlocal probed
+        real_install(temporary, target, expected_identity)
+        if ".compact-" in str(temporary) and target == source:
+            probed = True
             writer = sqlite3.connect(source, timeout=0)
             try:
                 writer.execute("PRAGMA busy_timeout=0")
@@ -887,28 +940,32 @@ def test_compaction_blocks_concurrent_writer_during_replacement_install(tmp_path
             finally:
                 writer.close()
 
-    monkeypatch.setattr(compact, "_replace_path", assert_writer_is_blocked_after_rename)
+    monkeypatch.setattr(compact, "_install_replacement_preserving_identity", assert_writer_is_blocked_after_install)
 
     compact.execute_sqlite_compaction(_database_url(source), confirm_stopped=True)
 
+    assert probed
     assert _remaining_rows(source) == 100
 
 
 def test_compaction_keeps_replacement_lock_while_fsyncing(tmp_path: Path, monkeypatch) -> None:
     source = tmp_path / "store.db"
     _create_fragmented_database(source)
-    real_replace = compact._replace_path
+    real_install = compact._install_replacement_preserving_identity
     real_fsync_descriptor = compact._fsync_descriptor
     replacement_installed = False
+    probed = False
 
-    def mark_replacement_install(candidate: Path, target: Path) -> None:
+    def mark_replacement_install(temporary: Path, target: Path, expected_identity: tuple[int, int]) -> None:
         nonlocal replacement_installed
-        real_replace(candidate, target)
-        if ".compact-" in str(candidate) and target == source:
+        real_install(temporary, target, expected_identity)
+        if ".compact-" in str(temporary) and target == source:
             replacement_installed = True
 
     def assert_writer_is_blocked_during_replacement_fsync(descriptor: int) -> None:
+        nonlocal probed
         if replacement_installed:
+            probed = True
             writer = sqlite3.connect(source, timeout=0)
             try:
                 writer.execute("PRAGMA busy_timeout=0")
@@ -918,11 +975,12 @@ def test_compaction_keeps_replacement_lock_while_fsyncing(tmp_path: Path, monkey
                 writer.close()
         real_fsync_descriptor(descriptor)
 
-    monkeypatch.setattr(compact, "_replace_path", mark_replacement_install)
+    monkeypatch.setattr(compact, "_install_replacement_preserving_identity", mark_replacement_install)
     monkeypatch.setattr(compact, "_fsync_descriptor", assert_writer_is_blocked_during_replacement_fsync)
 
     compact.execute_sqlite_compaction(_database_url(source), confirm_stopped=True)
 
+    assert probed
     assert _remaining_rows(source) == 100
 
 
@@ -1187,3 +1245,111 @@ def test_install_replacement_installs_verified_source_atomically(tmp_path: Path)
     assert source.read_bytes() == b"compacted"
     assert backup.read_bytes() == b"original"
     assert not replacement.exists()
+
+
+def test_compaction_lock_handles_partial_and_short_pid_writes(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "store.db"
+    source.write_bytes(b"sqlite")
+    real_write = compact.os.write
+    write_chunks: list[int] = []
+
+    def chunked_write(descriptor: int, data: bytes | memoryview) -> int:
+        chunk = bytes(data[:4])
+        written = real_write(descriptor, chunk)
+        write_chunks.append(written)
+        return written
+
+    monkeypatch.setattr(compact.os, "write", chunked_write)
+    lock_path, lock_descriptor = compact.acquire_sqlite_maintenance_lock(source)
+    try:
+        assert len(write_chunks) > 1
+        assert compact._recorded_maintenance_pid(lock_path) == str(os.getpid())
+    finally:
+        compact.release_sqlite_maintenance_lock(lock_path, lock_descriptor)
+
+    def zero_write(_descriptor: int, _data: bytes | memoryview) -> int:
+        return 0
+
+    monkeypatch.setattr(compact.os, "write", zero_write)
+    with pytest.raises(OSError, match="incomplete write"):
+        compact.acquire_sqlite_maintenance_lock(source)
+    assert not lock_path.exists()
+
+
+def test_compaction_rejects_second_vacuum_that_renumbers_implicit_rowids(tmp_path: Path) -> None:
+    source = tmp_path / "store.db"
+    with sqlite3.connect(source) as connection:
+        connection.execute("CREATE TABLE items (name TEXT NOT NULL)")
+        connection.execute("INSERT INTO items(rowid, name) VALUES (2, 'alpha'), (20, 'beta')")
+        connection.execute("CREATE TABLE refs (item_rowid INTEGER NOT NULL)")
+        connection.execute("INSERT INTO refs(item_rowid) VALUES (20)")
+
+    with pytest.raises(RuntimeError, match="implicit SQLite rowids"):
+        compact.execute_sqlite_compaction(_database_url(source), confirm_stopped=True)
+
+    assert list(tmp_path.glob("*.pre-compact-*")) == []
+    assert not compact.sqlite_maintenance_lock_path(source).exists()
+    with sqlite3.connect(source) as connection:
+        rows = connection.execute("SELECT items.name FROM refs JOIN items ON items.rowid = refs.item_rowid").fetchall()
+        assert rows == [("beta",)]
+
+
+def test_compaction_preserves_gapped_integer_primary_key_and_indexed_tables(tmp_path: Path) -> None:
+    source = tmp_path / "store.db"
+    with sqlite3.connect(source) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        connection.execute("INSERT INTO items(id, name) VALUES (2, 'alpha'), (20, 'beta')")
+        connection.execute("CREATE TABLE named_items (code TEXT PRIMARY KEY, name TEXT NOT NULL)")
+        connection.execute("INSERT INTO named_items(rowid, code, name) VALUES (3, 'a', 'first'), (30, 'b', 'second')")
+        connection.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID")
+        connection.execute("INSERT INTO kv VALUES ('k1', 'v1')")
+
+    outcome = compact.execute_sqlite_compaction(_database_url(source), confirm_stopped=True)
+
+    assert outcome.backup.exists()
+    with sqlite3.connect(source) as connection:
+        assert connection.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+        assert connection.execute("SELECT id, name FROM items ORDER BY id").fetchall() == [
+            (2, "alpha"),
+            (20, "beta"),
+        ]
+        assert connection.execute("SELECT rowid, code, name FROM named_items ORDER BY rowid").fetchall() == [
+            (3, "a", "first"),
+            (30, "b", "second"),
+        ]
+        assert connection.execute("SELECT k, v FROM kv").fetchall() == [("k1", "v1")]
+
+
+def test_recovery_replace_rejects_source_symlink_before_acquiring_lock(tmp_path: Path, monkeypatch) -> None:
+    real_source = tmp_path / "store.db"
+    alias = tmp_path / "alias.db"
+    output = tmp_path / "recovered.db"
+    _create_fragmented_database(real_source)
+    try:
+        alias.symlink_to(real_source)
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+
+    def reject_source_read(_source: Path):
+        pytest.fail("recovery inspected source before rejecting symlink")
+
+    monkeypatch.setattr(recover, "check_sqlite_integrity", reject_source_read)
+
+    with pytest.raises(RuntimeError, match="not a symbolic link"):
+        recover.main(["--db", str(alias), "--output", str(output), "--replace"])
+
+    assert not Path(f"{alias}.compact.lock").exists()
+    assert not output.exists()
+    assert _remaining_rows(real_source) == 100
+
+
+def test_check_sqlite_integrity_require_existing_fails_when_missing(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.db"
+
+    result = check_sqlite_integrity(missing, require_existing=True)
+
+    assert not result.ok
+    assert result.details
+    assert not missing.exists()
+    assert check_sqlite_integrity(missing, require_existing=False) == IntegrityCheck(ok=True, details=None)
+    assert not missing.exists()

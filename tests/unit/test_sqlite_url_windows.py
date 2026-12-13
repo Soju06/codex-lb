@@ -140,7 +140,8 @@ class TestSqlitePathFromUrlWindows:
     def test_uri_mode_windows_drive_file_path_drops_uri_leading_slash_on_windows(self, monkeypatch) -> None:
         url = "sqlite+aiosqlite:///file:///C:/data/store.db?uri=true"
 
-        monkeypatch.setattr(sqlite_utils.os, "name", "nt")
+        monkeypatch.setattr(sqlite_utils, "_is_windows_platform", lambda: True)
+        assert sqlite_utils._sqlite_uri_file_path("file:///C:/data/store.db") == "C:/data/store.db"
         assert sqlite_db_path_from_url(url) == Path("C:/data/store.db")
 
     def test_normalize_decodes_percent_encoded_file_path(self) -> None:

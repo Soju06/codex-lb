@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import os
+import re
 import shutil
 import sqlite3
 import stat
+import struct
 import sys
 import tempfile
 import urllib.parse
@@ -63,6 +66,16 @@ class _PathSignature:
     size: int = 0
     mtime_ns: int = 0
     inode: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _RowidSignature:
+    kind: str
+    row_count: int = 0
+    min_rowid: int = 0
+    max_rowid: int = 0
+    digest: bytes = b""
+    unverified_without_index: bool = False
 
 
 class _FileMetadata(Protocol):
@@ -219,6 +232,83 @@ def _schema_identity(connection: sqlite3.Connection) -> _SchemaIdentity:
         user_version=user_version,
         alembic_revisions=revisions,
     )
+
+
+_WITHOUT_ROWID_RE = re.compile(r"\bWITHOUT\s+ROWID\b", re.IGNORECASE)
+
+
+def _quote_sqlite_identifier(name: str) -> str:
+    return f'"{name.replace(chr(34), chr(34) * 2)}"'
+
+
+def _rowid_tables(connection: sqlite3.Connection) -> list[str]:
+    if sqlite3.sqlite_version_info >= (3, 37, 0):
+        rows = connection.execute("PRAGMA table_list").fetchall()
+        return sorted(
+            str(row[1])
+            for row in rows
+            if row[0] == "main" and row[2] == "table" and not int(row[4]) and not str(row[1]).startswith("sqlite_")
+        )
+    rows = connection.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    ).fetchall()
+    return [str(name) for name, sql in rows if not _WITHOUT_ROWID_RE.search(str(sql or ""))]
+
+
+def _implicit_rowid_signatures(connection: sqlite3.Connection) -> dict[str, _RowidSignature]:
+    signatures: dict[str, _RowidSignature] = {}
+    for table_name in _rowid_tables(connection):
+        quoted_table = _quote_sqlite_identifier(table_name)
+        table_info = connection.execute(f"PRAGMA table_info({quoted_table})").fetchall()
+        pk_columns = [row for row in table_info if int(row[5]) > 0]
+        index_list = connection.execute(f"PRAGMA index_list({quoted_table})").fetchall()
+        has_pk_index = any(str(row[3]) == "pk" for row in index_list)
+        if len(pk_columns) == 1 and str(pk_columns[0][2]).strip().upper() == "INTEGER" and not has_pk_index:
+            continue
+
+        column_names_lower = {str(row[1]).lower() for row in table_info}
+        rowid_expr = next(
+            (candidate for candidate in ("rowid", "_rowid_", "oid") if candidate not in column_names_lower),
+            None,
+        )
+        if rowid_expr is None:
+            row_count = int(connection.execute(f"SELECT COUNT(*) FROM {quoted_table}").fetchone()[0])
+            signatures[table_name] = _RowidSignature(
+                kind="unqueryable",
+                row_count=row_count,
+                unverified_without_index=row_count > 0 and not index_list,
+            )
+            continue
+
+        row_count, min_rowid, max_rowid = connection.execute(
+            f"SELECT COUNT(*), MIN({rowid_expr}), MAX({rowid_expr}) FROM {quoted_table}"
+        ).fetchone()
+        count = int(row_count)
+        if count == 0:
+            signatures[table_name] = _RowidSignature(kind="empty")
+            continue
+        min_id = int(min_rowid)
+        max_id = int(max_rowid)
+        if min_id == 1 and max_id == count:
+            signatures[table_name] = _RowidSignature(kind="contiguous", row_count=count, min_rowid=1, max_rowid=count)
+            continue
+
+        digest = hashlib.blake2b(digest_size=16)
+        cursor = connection.execute(f"SELECT {rowid_expr} FROM {quoted_table} ORDER BY {rowid_expr}")
+        while True:
+            batch = cursor.fetchmany(4096)
+            if not batch:
+                break
+            for (rowid_value,) in batch:
+                digest.update(struct.pack("<q", int(rowid_value)))
+        signatures[table_name] = _RowidSignature(
+            kind="gapped",
+            row_count=count,
+            min_rowid=min_id,
+            max_rowid=max_id,
+            digest=digest.digest(),
+        )
+    return signatures
 
 
 def _checkpoint_wal(connection: sqlite3.Connection) -> None:
@@ -450,6 +540,16 @@ def _recorded_maintenance_pid(lock_path: Path) -> str:
     return "unavailable"
 
 
+def _write_all(descriptor: int, data: bytes, lock_path: Path) -> None:
+    view = memoryview(data)
+    offset = 0
+    while offset < len(view):
+        written = os.write(descriptor, view[offset:])
+        if written <= 0:
+            raise OSError(errno.EIO, f"incomplete write to SQLite maintenance lock {lock_path}")
+        offset += written
+
+
 def acquire_sqlite_maintenance_lock(source: Path) -> tuple[Path, int]:
     lock_path = sqlite_maintenance_lock_path(source)
     try:
@@ -461,7 +561,7 @@ def acquire_sqlite_maintenance_lock(source: Path) -> tuple[Path, int]:
             "Remove it manually only after confirming all replicas are stopped and no SQLite maintenance is active."
         ) from exc
     try:
-        os.write(lock_descriptor, f"pid={os.getpid()}\n".encode())
+        _write_all(lock_descriptor, f"pid={os.getpid()}\n".encode(), lock_path)
         os.fsync(lock_descriptor)
     except BaseException:
         try:
@@ -550,6 +650,7 @@ def execute_sqlite_compaction(
                     f"insufficient free space for compaction: required={required_free_bytes} free={free_bytes}"
                 )
             source_identity = _schema_identity(source_connection)
+            source_rowid_signatures = _implicit_rowid_signatures(source_connection)
             data_version = _data_version(source_connection)
             previous_umask = os.umask(0o077)
             try:
@@ -587,8 +688,13 @@ def execute_sqlite_compaction(
                     compacted_connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
                     compacted_connection.execute("VACUUM")
                 compacted_identity = _schema_identity(compacted_connection)
+                compacted_rowid_signatures = _implicit_rowid_signatures(compacted_connection)
             if compacted_identity != source_identity:
                 raise RuntimeError("compacted SQLite schema identity does not match the source")
+            if compacted_rowid_signatures != source_rowid_signatures or any(
+                sig.unverified_without_index for sig in compacted_rowid_signatures.values()
+            ):
+                raise RuntimeError("compaction changed implicit SQLite rowids; cannot safely install compacted output")
             _preserve_file_metadata(temporary, original_source_stat)
             compacted_integrity = check_sqlite_integrity(temporary, mode=SqliteIntegrityCheckMode.QUICK)
             if not compacted_integrity.ok:
@@ -699,7 +805,29 @@ def execute_sqlite_compaction(
                 _fsync_directory(source.parent)
             if not completed and backup_created and not replacement_installed and backup is not None:
                 backup.unlink(missing_ok=True)
-            shutil.rmtree(temporary_directory)
+            try:
+                shutil.rmtree(temporary_directory)
+            except OSError as exc:
+                if completed:
+                    raise OSError(
+                        f"compacted SQLite database was installed at {source} with backup at {backup}, "
+                        f"but temporary cleanup failed for {temporary_directory}: {exc}"
+                    ) from exc
+                raise
+            except Exception as exc:
+                if completed:
+                    raise RuntimeError(
+                        f"compacted SQLite database was installed at {source} with backup at {backup}, "
+                        f"but temporary cleanup failed for {temporary_directory}: {exc}"
+                    ) from exc
+                raise
+            except BaseException as exc:
+                if completed:
+                    exc.add_note(
+                        f"compacted SQLite database was installed at {source} with backup at {backup}; "
+                        f"temporary cleanup failed for {temporary_directory}"
+                    )
+                raise
         finally:
             try:
                 if replacement_connection is not None:

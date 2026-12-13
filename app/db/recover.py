@@ -173,6 +173,8 @@ def recover_sqlite_db(options: RecoveryOptions) -> RecoveryOutcome:
 
     with ExitStack() as cleanup:
         if options.replace:
+            if options.source.is_symlink():
+                raise RuntimeError("replacement recovery requires a direct SQLite database path, not a symbolic link")
             lock_path, lock_descriptor = acquire_sqlite_maintenance_lock(options.source)
             cleanup.callback(release_sqlite_maintenance_lock, lock_path, lock_descriptor)
 

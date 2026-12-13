@@ -75,6 +75,7 @@ on platforms where directory-entry durability cannot be enforced.
 
 ## Rollback
 
-Stop the service, move the compacted source aside, and restore the reported
-`pre-compact` backup and its preserved sidecars. The tool never removes that
-backup automatically.
+Stop the service, move the compacted source and any `-wal`, `-shm`, or
+`-journal` sidecars aside, and restore the reported `pre-compact` backup and
+its preserved sidecars (matching the procedure in `docs/database.md`). The tool
+never removes that backup automatically.

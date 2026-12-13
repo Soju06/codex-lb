@@ -9,7 +9,9 @@ resetting in 2 hours is consumed before quota resetting in 20 hours. Resets
 remove that same-bucket preference, while a configurable bucket size would add
 unnecessary setup. Existing eligibility gates, secondary-to-primary reset
 fallback, and unknown-reset handling still apply. The separate earlier-reset
-preference retains its day buckets. See the [reset drain requirement](spec.md#requirement-reset-drain-routing).
+preference retains day buckets for the secondary window (the primary window
+uses remaining seconds). See the
+[reset drain requirement](spec.md#requirement-reset-drain-routing).
 
 ## Purpose
 

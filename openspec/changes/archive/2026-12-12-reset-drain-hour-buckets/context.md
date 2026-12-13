@@ -11,6 +11,7 @@ buckets, while 5 and 30 minutes share a bucket. Secondary reset remains preferre
 with a future primary reset as fallback. Unknown resets remain behind known
 resets, and eligibility and quota gates still exclude unusable accounts.
 
-The separate earlier-reset preference retains its existing day buckets. No
-operator configuration or migration is needed. The normative contract is in
+The separate earlier-reset preference retains day buckets for the secondary
+window (while the primary window uses remaining seconds). No operator
+configuration or migration is needed. The normative contract is in
 [account-routing](../../../specs/account-routing/spec.md).

@@ -1550,6 +1550,7 @@ class _HTTPBridgeSession:
     last_completed_response_account_id: str | None = None
     last_completed_input_prefix_fingerprint: str | None = None
     last_completed_output_items: tuple[_CompletedOutputItemSignature, ...] = ()
+    last_completed_output_items_known: bool = False
     last_pending_tool_calls: dict[str, str] = field(default_factory=dict)
     durable_session_id: str | None = None
     durable_owner_epoch: int | None = None
@@ -1728,6 +1729,7 @@ class _WebSocketContinuityState:
     # ``_WebSocketRequestState.input_covers_anchor_context``).
     last_completed_input_covers_context: bool = False
     last_completed_output_items: tuple[_CompletedOutputItemSignature, ...] = ()
+    last_completed_output_items_known: bool = False
     last_pending_function_call_ids: list[str] = field(default_factory=list)
     last_pending_tool_call_types: dict[str, str] = field(default_factory=dict)
     responses_lite_model: str | None = None

@@ -6758,7 +6758,9 @@ async def test_v1_responses_http_bridge_session_anchor_non_tool_and_negative_con
     assert turn_3_payload["previous_response_id"] == "resp_non_tool_2"
     assert turn_3_payload["input"] == [synthetic_msg, user_3]
 
-    # Negative control 2: empty-result guard does not trim to [].
+    # Negative control 2: trailing [completed_output, new_id_bearing_call, call_output, user]
+    # trims ONLY completed_output and preserves new_id_bearing_call (the legacy heuristic
+    # trimmer must NOT run after completed-output prefix matching).
     replayed_msg_3 = {
         "id": "msg_nt_3",
         "type": "message",
@@ -6766,15 +6768,43 @@ async def test_v1_responses_http_bridge_session_anchor_non_tool_and_negative_con
         "status": "completed",
         "content": [{"type": "output_text", "text": "reply 3"}],
     }
+    new_id_call = {
+        "id": "fc_client_new_1",
+        "type": "function_call",
+        "call_id": "call_client_new_1",
+        "name": "exec_command",
+        "arguments": '{"cmd":"pwd"}',
+    }
+    new_call_output = {"type": "function_call_output", "call_id": "call_client_new_1", "output": "/workspace"}
+    user_4 = {"role": "user", "content": [{"type": "input_text", "text": "after new call"}]}
+    turn_4_input = [*turn_3_input, replayed_msg_3, new_id_call, new_call_output, user_4]
     await _collect_sse_events(
         async_client,
         "/backend-api/codex/responses",
-        json_body={"model": "gpt-5.4", "instructions": "hi", "input": [*turn_3_input, replayed_msg_3], "stream": True},
+        json_body={"model": "gpt-5.4", "instructions": "hi", "input": turn_4_input, "stream": True},
         headers=headers,
     )
     turn_4_payload = json.loads(fake_upstream.sent_text[3])
     assert turn_4_payload["previous_response_id"] == "resp_non_tool_3"
-    assert turn_4_payload["input"] == [replayed_msg_3]
+    assert turn_4_payload["input"] == [new_id_call, new_call_output, user_4]
+
+    # Negative control 3: empty-result guard does not trim to [].
+    replayed_msg_4 = {
+        "id": "msg_nt_4",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "reply 4"}],
+    }
+    await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "hi", "input": [*turn_4_input, replayed_msg_4], "stream": True},
+        headers=headers,
+    )
+    turn_5_payload = json.loads(fake_upstream.sent_text[4])
+    assert turn_5_payload["previous_response_id"] == "resp_non_tool_4"
+    assert turn_5_payload["input"] == [replayed_msg_4]
 
 
 @pytest.mark.asyncio

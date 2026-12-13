@@ -6077,6 +6077,13 @@ def test_backend_responses_websocket_session_anchor_trims_replayed_completed_out
         "status": "completed",
         "content": [{"type": "output_text", "text": "Confirmed."}],
     }
+    msg_4 = {
+        "id": "msg_ws_sa_4",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Ready."}],
+    }
     fake_upstream = _SequencedUpstreamWebSocket(
         [],
         deferred_message_batches=[
@@ -6151,8 +6158,25 @@ def test_backend_responses_websocket_session_anchor_trims_replayed_completed_out
                 _ws_event({"type": "response.created", "response": {"id": "resp_ws_sa_4", "status": "in_progress"}}),
                 _ws_event(
                     {
+                        "type": "response.output_item.done",
+                        "response_id": "resp_ws_sa_4",
+                        "output_index": 0,
+                        "item": msg_4,
+                    }
+                ),
+                _ws_event(
+                    {
                         "type": "response.completed",
-                        "response": {"id": "resp_ws_sa_4", "status": "completed", "output": []},
+                        "response": {"id": "resp_ws_sa_4", "status": "completed", "output": [msg_4]},
+                    }
+                ),
+            ],
+            [
+                _ws_event({"type": "response.created", "response": {"id": "resp_ws_sa_5", "status": "in_progress"}}),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {"id": "resp_ws_sa_5", "status": "completed", "output": []},
                     }
                 ),
             ],
@@ -6187,16 +6211,26 @@ def test_backend_responses_websocket_session_anchor_trims_replayed_completed_out
     user_3 = {"role": "user", "content": [{"type": "input_text", "text": "thanks"}]}
     synthetic_msg = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "local"}]}
     user_4 = {"role": "user", "content": [{"type": "input_text", "text": "done"}]}
+    new_id_call = {
+        "id": "fc_ws_client_new_1",
+        "type": "function_call",
+        "call_id": "call_ws_client_new_1",
+        "name": "exec_command",
+        "arguments": '{"cmd":"pwd"}',
+    }
+    new_call_output = {"type": "function_call_output", "call_id": "call_ws_client_new_1", "output": "/workspace"}
+    user_5 = {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}
 
     turn_1_input = [user_1]
     turn_2_input = [*turn_1_input, rs_1, fc_1, fco_1]
     turn_3_input = [*turn_2_input, rs_2, msg_2, user_3]
     turn_4_input = [*turn_3_input, msg_3, synthetic_msg, user_4]
+    turn_5_input = [*turn_4_input, msg_4, new_id_call, new_call_output, user_5]
 
     headers = {"session-id": "ws-session-anchor-trim-1", "thread-id": "ws-thread-anchor-trim-1"}
     with TestClient(app_instance) as client:
         with client.websocket_connect("/backend-api/codex/responses", headers=headers) as websocket:
-            for turn_input in (turn_1_input, turn_2_input, turn_3_input, turn_4_input):
+            for turn_input in (turn_1_input, turn_2_input, turn_3_input, turn_4_input, turn_5_input):
                 websocket.send_text(
                     json.dumps(
                         {
@@ -6211,7 +6245,7 @@ def test_backend_responses_websocket_session_anchor_trims_replayed_completed_out
                 while json.loads(websocket.receive_text())["type"] != "response.completed":
                     pass
 
-    assert len(fake_upstream.sent_text) == 4
+    assert len(fake_upstream.sent_text) == 5
     sent_2 = json.loads(fake_upstream.sent_text[1])
     assert sent_2["previous_response_id"] == "resp_ws_sa_1"
     assert sent_2["input"] == [fco_1]
@@ -6223,6 +6257,10 @@ def test_backend_responses_websocket_session_anchor_trims_replayed_completed_out
     sent_4 = json.loads(fake_upstream.sent_text[3])
     assert sent_4["previous_response_id"] == "resp_ws_sa_3"
     assert sent_4["input"] == [synthetic_msg, user_4]
+
+    sent_5 = json.loads(fake_upstream.sent_text[4])
+    assert sent_5["previous_response_id"] == "resp_ws_sa_4"
+    assert sent_5["input"] == [new_id_call, new_call_output, user_5]
 
 
 def test_v1_responses_websocket_forwards_previous_response_id(app_instance, monkeypatch):

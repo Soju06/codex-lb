@@ -10715,17 +10715,21 @@ async def test_completed_output_items_cleared_across_response_created_and_resets
         last_completed_response_id="resp_ws_1",
         last_completed_input_count=2,
         last_completed_output_items=(sig,),
+        last_completed_output_items_known=True,
     )
     websocket_helpers_module._retire_websocket_continuity_anchor(continuity_state)
     assert continuity_state.last_completed_output_items == ()
+    assert continuity_state.last_completed_output_items_known is False
 
     continuity_state.last_completed_output_items = (sig,)
+    continuity_state.last_completed_output_items_known = True
     websocket_helpers_module._record_websocket_continuity_completion(
         continuity_state,
         request_state=request_state,
         response_id=None,
     )
     assert continuity_state.last_completed_output_items == ()
+    assert continuity_state.last_completed_output_items_known is False
 
 
 @pytest.mark.asyncio

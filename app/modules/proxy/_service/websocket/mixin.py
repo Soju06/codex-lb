@@ -3599,14 +3599,15 @@ class _WebSocketMixin:
             trimmed_suffix = cast(list[JsonValue], responses_payload.input)
             if (
                 continuity_state is not None
-                and continuity_state.last_completed_output_items
+                and (continuity_state.last_completed_output_items_known or continuity_state.last_completed_output_items)
                 and responses_payload.previous_response_id == continuity_state.last_completed_response_id
             ):
                 trimmed_suffix = _trim_replayed_completed_output_prefix(
                     trimmed_suffix,
                     continuity_state.last_completed_output_items,
                 )
-            trimmed_suffix = _trim_websocket_previous_response_input_items(trimmed_suffix)
+            else:
+                trimmed_suffix = _trim_websocket_previous_response_input_items(trimmed_suffix)
             if trimmed_suffix != responses_payload.input:
                 responses_payload = responses_payload.model_copy(update={"input": trimmed_suffix})
         if (

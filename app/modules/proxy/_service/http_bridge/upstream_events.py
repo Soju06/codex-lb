@@ -1878,6 +1878,7 @@ async def _invalidate_denied_http_bridge_anchor(
                         session.last_completed_input_count = 0
                         session.last_completed_input_prefix_fingerprint = None
                         session.last_completed_output_items = ()
+                        session.last_completed_output_items_known = False
                         session.last_pending_tool_calls.clear()
                     if owner_matches_for_cleanup and (cleared or no_durable_owner) and unregister_succeeded:
                         session.denied_proxy_injected_anchor_ids.discard(denied_response_id)
@@ -4650,6 +4651,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # outputs instead of an upstream missing-tool-output 400.
                 session.last_pending_tool_calls = dict(terminal_request_state.pending_tool_call_types)
                 session.last_completed_output_items = tuple(terminal_request_state.completed_output_items)
+                session.last_completed_output_items_known = True
             # Prefix trimming is only meaningful for list-shaped inputs, so
             # keep the input-count / fingerprint update scoped to that path.
             if terminal_request_state.input_item_count > 0:

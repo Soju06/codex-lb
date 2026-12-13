@@ -141,9 +141,17 @@ async def test_native_websocket_acknowledges_send_before_final_fragment() -> Non
             assert first["type"] == "websocket_text" and first["more"]
             parts = [first["text"]]
             await send({"type": "websocket_send_text", "request_id": "ws", "command_id": "mid", "text": "during"})
+            await send({"type": "cancel", "request_id": "sync"})
             acknowledged = False
+            command_accepted = False
+            fragment_after_accept = False
+            after_event: dict[str, Any] | None = None
             while True:
                 event = await receive()
+                if event["request_id"] == "sync":
+                    assert event["type"] == "cancelled"
+                    command_accepted = True
+                    continue
                 assert event["request_id"] == "ws"
                 if event["type"] == "websocket_sent":
                     assert event["command_id"] == "mid" and not acknowledged
@@ -153,9 +161,28 @@ async def test_native_websocket_acknowledges_send_before_final_fragment() -> Non
                 parts.append(event["text"])
                 if not event.get("more"):
                     break
-            assert acknowledged
+                if command_accepted:
+                    fragment_after_accept = True
+            if fragment_after_accept:
+                assert acknowledged
+            while not (acknowledged and command_accepted):
+                event = await receive()
+                if event["request_id"] == "sync":
+                    assert event["type"] == "cancelled"
+                    command_accepted = True
+                elif event["type"] == "websocket_sent":
+                    assert event["request_id"] == "ws"
+                    assert event["command_id"] == "mid" and not acknowledged
+                    acknowledged = True
+                else:
+                    assert event["request_id"] == "ws"
+                    assert event["type"] == "websocket_text"
+                    assert after_event is None and not event.get("more")
+                    after_event = event
             assert "".join(parts) == text
-            assert (await receive())["text"] == "after"
+            if after_event is None:
+                after_event = await receive()
+            assert after_event["text"] == "after"
         finally:
             if worker.returncode is None:
                 worker.kill()

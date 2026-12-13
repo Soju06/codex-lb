@@ -857,6 +857,107 @@ for line in sys.stdin:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,field,partial",
+    [
+        ("text", "text", "partial"),
+        ("binary", "data", "cGFydA=="),
+    ],
+)
+async def test_native_websocket_local_close_between_fragments_discards_partial_message(
+    tmp_path: Path, kind: str, field: str, partial: str
+) -> None:
+    helper = tmp_path / "helper"
+    _write_helper(
+        helper,
+        f"""#!/usr/bin/env python3
+connect = json.loads(sys.stdin.readline())
+request_id = connect["request_id"]
+def event(kind, **fields):
+    print(json.dumps(dict(type=kind, request_id=request_id, **fields)), flush=True)
+event("websocket_open", status=101, headers=[])
+for line in sys.stdin:
+    command = json.loads(line)
+    if command["type"] == "websocket_send_text":
+        event("websocket_{kind}", more=True, {field}={partial!r})
+        event("websocket_sent", command_id=command["command_id"])
+    elif command["type"] == "websocket_close":
+        event("websocket_sent", command_id=command["command_id"])
+        event(
+            "websocket_close",
+            code=command["code"],
+            reason=command["reason"] or None,
+            close_frame_received=False,
+        )
+        break
+""",
+    )
+    client = SubprocessNativeEgressClient(helper)
+    try:
+        socket = await client.websocket(
+            NativeWebSocketRequest(
+                url="ws://example.invalid",
+                headers={},
+                connect_timeout_seconds=1,
+                max_message_bytes=1024,
+            )
+        )
+        await asyncio.wait_for(socket.send_text("start"), timeout=1)
+        await asyncio.wait_for(socket.close(code=1000, reason="done"), timeout=1)
+        assert await asyncio.wait_for(socket.receive(), timeout=1) == NativeWebSocketMessage(
+            kind="close",
+            close_code=1000,
+            close_reason="done",
+            close_frame_received=False,
+        )
+        with pytest.raises(NativeEgressTransportError, match="closed"):
+            await asyncio.wait_for(socket.receive(), timeout=1)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "interruption",
+    [
+        {"type": "websocket_close", "code": 1000, "reason": None, "close_frame_received": True},
+        {"type": "websocket_binary", "more": False, "data": "AA=="},
+    ],
+    ids=["unexpected-close", "interleaved-binary"],
+)
+async def test_native_websocket_rejects_interrupted_fragments(tmp_path: Path, interruption: dict[str, object]) -> None:
+    helper = tmp_path / "helper"
+    _write_helper(
+        helper,
+        f"""#!/usr/bin/env python3
+connect = json.loads(sys.stdin.readline())
+request_id = connect["request_id"]
+def event(kind, **fields):
+    print(json.dumps(dict(type=kind, request_id=request_id, **fields)), flush=True)
+event("websocket_open", status=101, headers=[])
+event("websocket_text", more=True, text="partial")
+event({interruption["type"]!r}, **{ {k: v for k, v in interruption.items() if k != "type"}!r})
+for line in sys.stdin:
+    pass
+""",
+    )
+    client = SubprocessNativeEgressClient(helper)
+    try:
+        socket = await client.websocket(
+            NativeWebSocketRequest(
+                url="ws://example.invalid",
+                headers={},
+                connect_timeout_seconds=1,
+                max_message_bytes=1024,
+            )
+        )
+        with pytest.raises(NativeEgressProtocolError, match="fragments were interrupted"):
+            await asyncio.wait_for(socket.receive(), timeout=1)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_native_websocket_routes_frames_and_send_acknowledgements(tmp_path: Path) -> None:
     helper = tmp_path / "native-helper"
     _write_helper(helper, _websocket_helper_source())

@@ -624,7 +624,11 @@ class NativeEgressWebSocket:
                         future.set_result(None)
                     continue
                 if fragment_type is not None and event_type != fragment_type:
-                    raise NativeEgressProtocolError("native websocket message fragments were interrupted")
+                    if event_type == "websocket_close" and self._closing:
+                        fragments.clear()
+                        fragment_type = None
+                    else:
+                        raise NativeEgressProtocolError("native websocket message fragments were interrupted")
                 if event_type in ("websocket_text", "websocket_binary"):
                     is_text = event_type == "websocket_text"
                     payload = item.get("text" if is_text else "data")

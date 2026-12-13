@@ -5121,8 +5121,14 @@ async def _select_responses_model_source_with_continuity(
             api_key=api_key,
             include_latest=True,
         )
-        if owner is not None and not (durable_lookup is not None and durable_lookup.continuity_abandoned):
+        continuity_abandoned = (
+            durable_lookup is not None and getattr(durable_lookup, "continuity_abandoned", False) is True
+        )
+        if owner is not None and not continuity_abandoned:
             payload._codex_lb_turn_state_owner_account_id = owner
+            payload._codex_lb_turn_state_owner_lookup_completed = True
+            return None, True
+        if continuity_abandoned:
             payload._codex_lb_turn_state_owner_lookup_completed = True
             return None, True
         if durable_lookup is not None or not proxy_affinity_module._is_synthesized_turn_state(turn_state):

@@ -672,10 +672,14 @@ class _CompactMixin:
         unregistered first-turn placeholder still allows weaker routing signals
         such as file ownership to run.
         """
-        owner, _ = await self._lookup_turn_state_owner(
+        owner, durable_lookup = await self._lookup_turn_state_owner(
             turn_state=turn_state,
             api_key=api_key,
         )
+        if durable_lookup is not None and getattr(durable_lookup, "continuity_abandoned", False) is True:
+            # Retirement proves the prior owner was deliberately abandoned so
+            # the request proceeds without a pinned turn-state owner.
+            return None
         if owner is not None or not fail_on_missing:
             return owner
         raise ProxyResponseError(

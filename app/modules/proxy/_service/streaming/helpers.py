@@ -5,9 +5,10 @@ import json
 import sys
 from collections.abc import Callable
 from copy import deepcopy
-from typing import Any, AsyncIterator, Literal, Mapping, cast
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Literal, Mapping, TypedDict, cast
 
-from app.core.balancer import PERMANENT_FAILURE_CODES
+from app.core.balancer import PERMANENT_FAILURE_CODES, reauth_reason_blocks_routing
 from app.core.balancer.types import ClassifiedFailure, UpstreamError
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
 from app.core.clients.files import finalize_file as core_finalize_file  # noqa: F401
@@ -67,7 +68,7 @@ from app.core.upstream_proxy import ResolvedUpstreamRoute, UpstreamProxyRouteErr
 from app.core.upstream_proxy.cache import get_upstream_route_cache
 from app.core.utils.request_id import get_request_id
 from app.core.utils.sse import CODEX_KEEPALIVE_FRAME as CODEX_KEEPALIVE_FRAME  # noqa: F401
-from app.core.utils.sse import ParsedSseBlock, format_sse_event, parse_sse_data_json
+from app.core.utils.sse import ParsedSseBlock, extract_sse_event_type, format_sse_event, parse_sse_data_json
 from app.core.utils.time import utcnow as utcnow
 from app.db.models import (
     Account,
@@ -310,6 +311,8 @@ from app.modules.proxy._service.support import (
     _RequestLogFailureMetadata,
     _signal_propagated_capacity_startup_ready,
     _StreamSettlement,
+    _TTFTReasoningDeltaState,
+    _verbatim_relay_event_type,
     _WebSocketRequestState,
 )
 from app.modules.proxy._service.support import (
@@ -430,6 +433,65 @@ from app.modules.proxy.http_bridge_forwarding import (
 )
 from app.modules.proxy.load_balancer import AccountSelection
 from app.modules.usage.updater import UsageUpdater
+
+
+class _HTTPPhaseLogFields(TypedDict):
+    latency_first_token_ms: int | None
+    latency_first_upstream_event_ms: int | None
+    latency_response_created_ms: int | None
+
+
+@dataclass(slots=True)
+class _HTTPPhaseLatencies:
+    first_token_ms: int | None = None
+    first_upstream_event_ms: int | None = None
+    response_created_ms: int | None = None
+
+    def parse_event(
+        self,
+        line: str,
+        started_at: float,
+        observed_at: Callable[[], float],
+        pending_reasoning_deltas: dict[tuple[str | None, int | None, int | None], _TTFTReasoningDeltaState],
+    ) -> tuple[dict[str, JsonValue] | None, str | None, bool]:
+        """Observe pending phases before authorizing a frame's verbatim relay."""
+        verbatim_type = _verbatim_relay_event_type(line, self.first_token_ms, pending_reasoning_deltas)
+        # A relay header cannot rule out created in the payload. Unicode escapes
+        # can encode its key or value, so those candidates still need parsing.
+        if (
+            self.first_upstream_event_ms is not None
+            and verbatim_type is not None
+            and (self.response_created_ms is not None or ("response.created" not in line and "\\u" not in line))
+        ):
+            return None, verbatim_type, True
+        payload = parse_sse_data_json(line)
+        event_type = classify_event_type(payload)
+        if (
+            payload is not None
+            and event_type != "codex.keepalive"
+            and not (isinstance(line, ParsedSseBlock) and (line.is_local or line.is_upstream_keepalive))
+            and payload.get(SYNTHETIC_TRANSPORT_FAILURE_MARKER) is not True
+            and (
+                self.first_upstream_event_ms is None
+                or (self.response_created_ms is None and event_type == "response.created")
+            )
+            and extract_sse_event_type(line) != "codex.keepalive"
+        ):
+            elapsed_ms = max(0, int((observed_at() - started_at) * 1000))
+            if self.first_upstream_event_ms is None:
+                self.first_upstream_event_ms = elapsed_ms
+            if self.response_created_ms is None and event_type == "response.created":
+                self.response_created_ms = elapsed_ms
+        if verbatim_type is not None:
+            return None, verbatim_type, True
+        return payload, event_type, False
+
+    def log_fields(self) -> _HTTPPhaseLogFields:
+        return {
+            "latency_first_token_ms": self.first_token_ms,
+            "latency_first_upstream_event_ms": self.first_upstream_event_ms,
+            "latency_response_created_ms": self.response_created_ms,
+        }
 
 
 def _facade() -> Any:
@@ -729,7 +791,11 @@ def _rewrite_previous_response_stream_error(
             None,
         )
     normalized_code = _normalize_error_code(error_code, error_type)
-    if preferred_account_id is not None and normalized_code in _facade()._ACCOUNT_RECOVERY_RETRY_CODES:
+    if (
+        preferred_account_id is not None
+        and normalized_code != "token_revoked"
+        and normalized_code in _facade()._ACCOUNT_RECOVERY_RETRY_CODES
+    ):
         _record_continuity_fail_closed(
             surface="http_stream",
             reason="owner_account_unavailable",
@@ -1179,6 +1245,56 @@ def _request_usage_refresh(proxy: Any, account_id: str) -> None:
     schedule(refresh, action="request_usage_refresh", request_id=get_request_id() or "unknown")
 
 
+def _credential_rotated(encryptor: Any, previous: bytes | None, current: bytes | None) -> bool:
+    if not previous or not current:
+        return False
+    if encryptor is not None:
+        try:
+            return encryptor.decrypt(previous) != encryptor.decrypt(current)
+        except Exception:
+            pass
+    return previous != current
+
+
+async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account) -> None:
+    from app.modules.proxy.account_cache import (
+        clear_account_routing_unavailable,
+        mark_account_routing_unavailable,
+    )
+
+    repo_factory = getattr(proxy._load_balancer, "_repo_factory", None)
+    if repo_factory is None:
+        return
+    async with repo_factory() as repos:
+        accounts_repo = repos.accounts
+        get_fresh = getattr(accounts_repo, "get_by_id_fresh", None) or accounts_repo.get_by_id
+        latest = await get_fresh(account.id)
+    if latest is None or getattr(latest, "delete_requested_at", None) is not None:
+        return
+    if latest.status in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED) or reauth_reason_blocks_routing(
+        getattr(latest, "deactivation_reason", None)
+    ):
+        mark_account_routing_unavailable(account.id)
+        return
+    if (
+        latest.status not in (AccountStatus.ACTIVE, AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED)
+        or getattr(latest, "deactivation_reason", None) is not None
+    ):
+        return
+    encryptor = getattr(proxy, "_encryptor", None) or getattr(proxy._load_balancer, "_encryptor", None)
+    repaired_credentials = _credential_rotated(
+        encryptor,
+        getattr(account, "refresh_token_encrypted", None),
+        getattr(latest, "refresh_token_encrypted", None),
+    ) or _credential_rotated(
+        encryptor,
+        getattr(account, "access_token_encrypted", None),
+        getattr(latest, "access_token_encrypted", None),
+    )
+    if repaired_credentials:
+        clear_account_routing_unavailable(account.id)
+
+
 async def _handle_stream_error(
     proxy: Any,
     account: Account,
@@ -1258,7 +1374,9 @@ async def _handle_stream_error(
     elif classified["failure_class"] == "quota":
         await proxy._load_balancer.mark_quota_exceeded(account, error)
     elif code in PERMANENT_FAILURE_CODES:
-        await proxy._load_balancer.mark_permanent_failure(account, code)
+        downgraded = await proxy._load_balancer.mark_permanent_failure(account, code)
+        if code == "token_revoked" and not downgraded:
+            await _clear_revoked_routing_block_if_repaired(proxy, account)
     else:
         await proxy._load_balancer.record_error(account)
         _facade().logger.info(
@@ -1380,7 +1498,7 @@ async def _finalize_stream_request_log(
     service_tier: str | None,
     requested_service_tier: str | None,
     actual_service_tier: str | None,
-    latency_first_token_ms: int | None,
+    latencies: _HTTPPhaseLatencies,
     latency_queue_ms: int,
     ttft_reasoning_deltas: dict[tuple[str | None, int | None, int | None], Any],
     clock: Clock,
@@ -1400,17 +1518,18 @@ async def _finalize_stream_request_log(
     """Derive usage/token totals, stamp the settlement, and emit the stream request log."""
     input_tokens = usage.input_tokens if usage else None
     output_tokens = usage.output_tokens if usage else None
-    cached_input_tokens = usage.input_tokens_details.cached_tokens if usage and usage.input_tokens_details else None
+    input_details = usage.input_tokens_details if usage else None
     reasoning_tokens = usage.output_tokens_details.reasoning_tokens if usage and usage.output_tokens_details else None
-    if latency_first_token_ms is None:
-        latency_first_token_ms = _finalize_ttft_latency_ms(
+    if latencies.first_token_ms is None:
+        latencies.first_token_ms = _finalize_ttft_latency_ms(
             ttft_reasoning_deltas, attempt_started_at, now=clock.monotonic()
         )
     settlement.status = status
     settlement.service_tier = service_tier
     settlement.input_tokens = input_tokens
     settlement.output_tokens = output_tokens
-    settlement.cached_input_tokens = cached_input_tokens
+    settlement.cached_input_tokens = input_details.cached_tokens if input_details else None
+    settlement.cache_write_input_tokens = input_details.cache_write_tokens if input_details else None
     if settlement.error_code is None:
         settlement.error_code = error_code
     settlement.error_message = error_message
@@ -1433,7 +1552,8 @@ async def _finalize_stream_request_log(
         error_message=error_message,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
-        cached_input_tokens=cached_input_tokens,
+        cached_input_tokens=settlement.cached_input_tokens,
+        cache_write_input_tokens=settlement.cache_write_input_tokens,
         reasoning_tokens=reasoning_tokens,
         reasoning_effort=reasoning_effort,
         transport=request_transport,
@@ -1441,7 +1561,7 @@ async def _finalize_stream_request_log(
         service_tier=service_tier,
         requested_service_tier=requested_service_tier,
         actual_service_tier=actual_service_tier,
-        latency_first_token_ms=latency_first_token_ms,
+        **latencies.log_fields(),
         latency_queue_ms=latency_queue_ms,
         latency_upstream_send_ms=0,
         latency_upstream_terminal_ms=_upstream_terminal_latency_ms(settlement, attempt_started_at),

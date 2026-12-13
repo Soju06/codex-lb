@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import ssl
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Mapping, NoReturn, Protocol, Sequence, cast
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
@@ -205,6 +205,7 @@ class UpstreamWebSocketMessage:
     payload: dict[str, JsonValue] | None = None
     routing: NativeWebSocketRoutingMetadata | None = None
     transport_ended: bool = False
+    payload_has_finite_numbers: bool | None = field(default=None, compare=False)
 
 
 # Helper phases are untrusted strings. Only stable transport classifications
@@ -506,6 +507,7 @@ class NativeUpstreamWebSocket:
             routing=message.routing,
             close_frame_received=message.close_frame_received,
             transport_ended=message.kind == "close",
+            payload_has_finite_numbers=message.payload_has_finite_numbers,
         )
 
     async def close(self, code: int = 1000, reason: str = "") -> None:

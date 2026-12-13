@@ -9,31 +9,17 @@
   without durable material must report an absent transcript and keep today's
   behaviour; a transport without the dedupe contract must not take the fenced
   lane. Add the negative tests for both.
-- [ ] New pure module `app/modules/proxy/replay_relocation.py`:
-  `RelocationInputs` / `RelocationVerdict` / `decide_relocation`. Decline order:
-  downstream-visible output, then ownership facts (`single_account`, file pin,
-  turn-state owner, session identity), then evidence, then the source ladder
-  (client full resend -> durable transcript -> unanchored), each ending in
-  `responses_payload_is_account_neutral_fresh_replay`. Closed vocabulary for
-  `decline_reason`. No lenient fallback projection.
-- [ ] `app/modules/proxy/replay_safety.py`: add the pure transcript rebuild —
-  parent-chain assembly oldest first (the order the repository returns), with each
-  turn superseding or appending per the classification above. There is no
-  prefix-overlap dedupe. **Delete the content-matching overlap search.** Three rounds of it
-  produced three different ways to delete a message the client had just sent,
-  because content equality cannot tell a restatement from a coincidence.
-  Implement the tail-overlap join: where the client's input matches the tail of
-  what the chain walk accumulated, discard that chain tail and append the
-  client's input verbatim. Same rule per chain turn as the walk accumulates.
-  **Never drop a client item; dropping chain items the client re-supplied is
-  free.** Do not classify the client's intent — full resend, delta and rolling
-  window are not distinguishable from the request, and every rule that tried
-  (`previous_response_id`, model-authored items, structural self-containment)
-  was wrong for one of the real shapes. In particular
-  `responses_input_items_are_self_contained_fresh_replay` is a safety predicate,
-  not a completeness test; using it as one inverts the outcome for the full
-  resends Codex actually sends (developer-instruction-led, tool-pair tail).
-  Still pass the anchor in so the walk can verify it terminates there.
+- [x] Implement `RelocationInputs`, `RelocationVerdict` and `decide_relocation`
+  in `app/modules/proxy/replay_relocation.py`. Check downstream-visible output,
+  account ownership and evidence in that order. An anchored request requires a
+  usable durable chain even when the client resends its full history. An
+  unanchored request uses its own input. Validate the resulting body for
+  account-neutral replay and return a specific decline reason on failure.
+- [x] Rebuild the transcript oldest first in `app/modules/proxy/replay_safety.py`
+  and verify that it ends at the requested anchor. For each stored turn and the
+  current request, replace only the matching tail of the accumulated chain and
+  append the supplied items in order. A coincidental match in the middle of the
+  chain leaves that history intact.
 - [ ] Build the comparison key from a POSITIVE enumeration of what identifies an
   item. Two rounds subtracted a hand-listed set of per-recording fields and each
   was defeated by a field nobody had listed — first `status`, then `phase` and
@@ -49,12 +35,12 @@
   independent checker the same breadth — it currently only ever sees plain text
   messages, so it validates nothing about the other item types the key claims to
   identify.
-- [ ] Exercise the transcript caps on the path production uses, not through the
+- [x] Exercise the transcript caps on the path production uses, not through the
   test file's own rebuild helpers.
-- [ ] Bound the item count alongside turns and bytes. Neither existing cap bounds
+- [x] Bound the item count alongside turns and bytes. Neither existing cap bounds
   items, so the worst legal input is the smallest legal item repeated until the
   byte budget is spent.
-- [ ] Compute the overlap on the PROJECTED form of both sides while dispatching
+- [x] Compute the overlap on the PROJECTED form of both sides while dispatching
   the client's verbatim items, and compute it in LINEAR time. Comparing
   projected chain items against verbatim client ones makes one allowlisted-field
   difference (an assistant message without `status`) collapse the overlap and
@@ -124,7 +110,7 @@
   `get_replayable_transcript` returns `None` after a reset.
 - [ ] `tests/unit/test_proxy_errors.py`: restore the classification cases the
   #2336 archive removed, in the new shape.
-- [ ] Guard the chain walk against a repeated `response_id`: the spec requires
+- [x] Guard the chain walk against a repeated `response_id`: the spec requires
   failing closed on a broken or cyclic parent chain, and the projection has no
   seen-id set of its own.
 - [ ] Fix the chain-order statement everywhere it is repeated: the repository

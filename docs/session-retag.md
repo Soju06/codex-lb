@@ -43,5 +43,9 @@ consumers must not interpret missing `complete` as success.
 Backups live under `backups/provider-retag/` in the selected home. A failure after
 backup creation reports the retained path. Changes may be partial across files
 and databases. There is no automatic rollback or cross-file transaction. Keep
-the client stopped and use the retained originals for recovery. Hard links do
-not protect against another process writing the old inode in place.
+the client stopped and use the retained originals for recovery. Restoring a
+backup overwrites the matched session files, `session_index.jsonl`, and
+`state_*.sqlite` databases with their pre-retag contents, so any later changes
+are lost; copy the current `sessions/` directory, `session_index.jsonl`, and
+`state_*.sqlite` files out of the selected `~/.codex` home before restoring.
+Hard links do not protect against another process writing the old inode in place.

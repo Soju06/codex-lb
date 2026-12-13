@@ -371,7 +371,11 @@ guide:
   sessions appear in provider-filtered history. Retagging applies to every
   session matching `--from`, including pre-existing ones; preview matches with
   `--dry-run` first and use the retained backup under
-  `~/.codex/backups/provider-retag/` if you need to undo a run. See
+  `~/.codex/backups/provider-retag/` if you need to undo a run. Restoring that
+  backup overwrites the matched session files, `session_index.jsonl`, and
+  `state_*.sqlite` databases with their pre-retag contents, so later changes
+  are lost; copy the current `sessions/` directory, `session_index.jsonl`, and
+  `state_*.sqlite` files out of `~/.codex` before restoring. See
   [Codex session retagging](../runtime-portability/context.md#codex-session-retagging)
   for command details and recovery limits.
 

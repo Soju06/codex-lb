@@ -234,6 +234,7 @@ const SettingsPayloadSchema = z.looseObject({
       "single_account",
     ])
     .optional(),
+  subagentAccountPreference: z.enum(["off", "parent_bound_only", "always"]).optional(),
   relativeAvailabilityPower: z.number().positive().optional(),
   relativeAvailabilityTopK: z.number().int().min(1).max(20).optional(),
   singleAccountId: z.string().nullable().optional(),
@@ -931,6 +932,10 @@ export const handlers = [
 
   http.get("/api/dashboard/projections", () => {
     return HttpResponse.json(createDashboardProjections());
+  }),
+
+  http.get("/api/dashboard/request-activity", () => {
+    return HttpResponse.json({ days: [] });
   }),
 
   http.get("/api/request-logs", ({ request }) => {

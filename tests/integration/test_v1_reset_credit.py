@@ -886,7 +886,8 @@ async def test_v1_reset_credit_post_force_refreshes_usage_and_invalidates_select
         def __init__(self, *args, **kwargs) -> None:
             del args, kwargs
 
-        async def force_refresh(self, account) -> bool:
+        async def wake_and_refresh(self, account, *, reset_credit_redemption) -> bool:
+            assert reset_credit_redemption is not None
             force_refresh_calls.append((account.id, account.status.value))
             return True
 
@@ -1188,7 +1189,7 @@ async def test_v1_reset_credit_post_holds_session_open_through_lock_and_upstream
         assert requested_account_id == account_id
         return None
 
-    async def fake_refresh_usage_after_redeem(refreshed_account_id: str) -> None:
+    async def fake_refresh_usage_after_redeem(refreshed_account_id: str, redemption) -> None:
         events.append("refresh_usage")
         assert refreshed_account_id == account_id
 
@@ -1305,7 +1306,7 @@ async def test_v1_reset_credit_post_preserves_success_when_post_redeem_usage_ref
             }
         )
 
-    async def fake_refresh_usage_after_redeem(refreshed_account_id: str) -> None:
+    async def fake_refresh_usage_after_redeem(refreshed_account_id: str, redemption) -> None:
         assert refreshed_account_id == account_id
         raise RuntimeError("usage refresh failed")
 

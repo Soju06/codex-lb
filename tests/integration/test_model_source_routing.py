@@ -3393,6 +3393,52 @@ async def test_source_chat_reasoning_allowlist_materializes_canonicalized_model_
 
 
 @pytest.mark.asyncio
+async def test_source_chat_persistent_string_thinking_materializes_reasoning_effort_disabled(
+    async_client,
+    source_upstream,
+):
+    await _enable_api_key_auth(async_client)
+    captured: dict[str, object] = {}
+
+    async def completion(request: web.Request) -> web.Response:
+        captured.update(await request.json())
+        return web.json_response(_chat_completion_body("source-persistent-thinking"))
+
+    base_url = await source_upstream(completion)
+    model = "source-persistent-thinking"
+    source_id = await _create_model_source(
+        async_client,
+        name="source-persistent-thinking",
+        model=model,
+        base_url=base_url,
+        raw_metadata_json='{"supports_reasoning": true}',
+    )
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "source-persistent-thinking-key",
+            "assignedSourceIds": [source_id],
+            "allowedReasoningEfforts": ["persistent"],
+        },
+    )
+    assert created.status_code == 200
+
+    response = await async_client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {created.json()['key']}"},
+        json={
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": "persistent",
+        },
+    )
+
+    assert response.status_code == 200
+    assert captured["reasoning_effort"] == "disabled"
+    assert "thinking" not in captured
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("with_allowlist", "reasoning", "enable_thinking", "thinking_effort"),
     [

@@ -4285,6 +4285,30 @@ upstream).
 - **WHEN** a client sends a Responses request with `reasoning: {"effort": "max"}`
 - **THEN** the forwarded upstream payload keeps `reasoning.effort: "max"`
 
+### Requirement: Persistent reasoning effort maps to disabled on the upstream wire
+
+Outbound upstream Responses payloads whose `reasoning.effort` resolves to
+`persistent` — whether client-requested or API-key-enforced — MUST forward
+`reasoning.effort: "disabled"`, while client-sent `disabled` MUST forward
+verbatim without altering `none`.
+
+#### Scenario: Client-requested persistent forwards as disabled
+
+- **WHEN** a client sends a Responses request with `reasoning: {"effort": "persistent"}`
+- **THEN** the forwarded upstream payload uses `reasoning.effort: "disabled"`
+
+#### Scenario: Wire disabled forwards verbatim
+
+- **WHEN** a client sends a Responses request with `reasoning: {"effort": "disabled"}`
+- **THEN** the forwarded upstream payload keeps `reasoning.effort: "disabled"`
+
+#### Scenario: Enforced persistent forwards as disabled
+
+- **GIVEN** an API key configured with `enforcedReasoningEffort: "persistent"`
+- **WHEN** a request is proxied with that API key
+- **THEN** the forwarded upstream payload uses `reasoning.effort: "disabled"`
+- **AND** a `configuration_update` item with `effort: "disabled"` is accepted without conflict
+
 ### Requirement: Source-routed Responses tools are capability-filtered
 
 When forwarding a Responses request to an OpenAI-compatible source, the proxy MUST forward `function` tools unchanged and MUST drop non-`function` tools the
@@ -11100,20 +11124,26 @@ When a Responses stream has observed and delivered a terminal event (`response.c
 
 When an authenticated API key has a non-null
 `allowedReasoningEfforts` policy, the proxy MUST derive the client-selected
-effort from an explicit `reasoning.effort` or a supported model alias before
+effort from an explicit `reasoning.effort`, a non-blank `configuration_update`
+effort, a supported model alias, or an enabled provider reasoning alias before
 performing wire-level normalization. Policy values remain exact client-plane
-choices: `xhigh` does not authorize `high`, and `ultra` does not authorize
-`max`, even where their downstream wire forms coincide. If the client-selected
-effort is not in the policy, the
-proxy MUST reject the request before quota reservation, account or source
-selection, or upstream dispatch. The rejection MUST use HTTP 403, OpenAI error type `permission_error`, code
-`reasoning_effort_not_allowed`, and parameter `reasoning.effort`.
+choices: `xhigh` does not authorize `high`, `ultra` does not authorize `max`,
+and `persistent` does not authorize `none`, even where downstream wire forms
+coincide. Because Codex CLI transmits `persistent` on the wire as `disabled`,
+wire `disabled` MUST map to client-plane `persistent` during policy evaluation:
+it MUST be allowed when `persistent` is in `allowedReasoningEfforts` and MUST be
+rejected when `persistent` is absent. If the client-selected effort is not in
+the policy, the proxy MUST reject the request before quota reservation, account
+or source selection, or upstream dispatch. The rejection MUST use HTTP 403,
+OpenAI error type `permission_error`, code `reasoning_effort_not_allowed`, and
+parameter `reasoning.effort`.
 
 The policy MUST apply to Responses, compact Responses, and WebSocket Responses
 requests. Its WebSocket error event MUST preserve the same error code and
 parameter. It MUST evaluate the client-plane effort before existing
-unsupported-effort fallback and `ultra` to `max` upstream-wire aliasing. A
-request that omits an effort MUST retain current default behavior.
+unsupported-effort fallback and `ultra` -> `max` / `persistent` -> `disabled`
+upstream-wire aliasing. A request that omits an effort MUST retain current
+default behavior.
 Applying the policy more than once to the same request, including across a
 signed internal HTTP bridge hop, MUST be idempotent and MUST NOT re-authorize
 an already-normalized wire value as though it were the original client choice.
@@ -11138,6 +11168,19 @@ their unrelated fields do not participate in effort authorization.
 - **WHEN** a Responses request explicitly supplies `reasoning.effort: "max"`
 - **THEN** the proxy returns `403` with code `reasoning_effort_not_allowed`
 - **AND** no API-key quota reservation or upstream request is created
+
+#### Scenario: Wire disabled is authorized when persistent is allowed
+
+- **GIVEN** an API key with `allowedReasoningEfforts: ["low", "persistent"]`
+- **WHEN** a Responses request or `configuration_update` supplies `effort: "disabled"`
+- **THEN** the proxy authorizes the request and forwards `disabled` upstream
+- **AND** a request with `reasoning.effort: "none"` is still rejected with `reasoning_effort_not_allowed`
+
+#### Scenario: Wire disabled and persistent are rejected when persistent is disallowed
+
+- **GIVEN** an API key with `allowedReasoningEfforts: ["low", "medium"]`
+- **WHEN** a Responses request supplies `reasoning.effort: "disabled"` or `"persistent"`
+- **THEN** the proxy rejects the request with HTTP 403 and code `reasoning_effort_not_allowed`
 
 #### Scenario: Alias effort is evaluated as the client-selected value
 

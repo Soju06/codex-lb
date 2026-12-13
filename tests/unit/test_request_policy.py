@@ -1452,8 +1452,25 @@ def test_reasoning_effort_allowlist_and_enforcement_with_disabled_configuration_
 
 def test_source_chat_reasoning_policy_maps_persistent_to_disabled_and_keeps_disabled() -> None:
     persistent_payload: dict[str, JsonValue] = {"thinking": "persistent"}
-    apply_api_key_enforcement_to_chat_payload(persistent_payload, None, allowed_reasoning_effort="persistent")
-    assert persistent_payload == {"thinking": "disabled"}
+    apply_api_key_enforcement_to_chat_payload(
+        persistent_payload,
+        None,
+        allowed_reasoning_effort="persistent",
+        materialize_allowed_reasoning_effort=True,
+    )
+    assert persistent_payload == {"reasoning_effort": "disabled"}
+
+    persistent_with_summary: dict[str, JsonValue] = {
+        "thinking": "persistent",
+        "reasoning": {"summary": "auto"},
+    }
+    apply_api_key_enforcement_to_chat_payload(
+        persistent_with_summary,
+        None,
+        allowed_reasoning_effort="persistent",
+        materialize_allowed_reasoning_effort=True,
+    )
+    assert persistent_with_summary == {"reasoning": {"summary": "auto", "effort": "disabled"}}
 
     disabled_payload: dict[str, JsonValue] = {"reasoning_effort": "disabled"}
     apply_api_key_enforcement_to_chat_payload(disabled_payload, None, allowed_reasoning_effort="disabled")

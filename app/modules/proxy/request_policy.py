@@ -633,6 +633,17 @@ def apply_api_key_enforcement_to_chat_payload(
                     )
                     if is_inactive or (selects_implicit_medium and wire_effort != "medium"):
                         payload.pop("thinking")
+            elif wire_effort == "disabled":
+                # String-form ``thinking: "disabled"`` is treated as an inactive
+                # toggle by ``_normalize_thinking_alias``; materialize canonical
+                # ``reasoning_effort`` instead of emitting an inactive toggle.
+                payload.pop("thinking", None)
+                if (
+                    "reasoning_effort" not in payload
+                    and "reasoningEffort" not in payload
+                    and not isinstance(payload.get("reasoning"), dict)
+                ):
+                    payload["reasoning_effort"] = wire_effort
             else:
                 payload["thinking"] = wire_effort
         if "enable_thinking" in payload:

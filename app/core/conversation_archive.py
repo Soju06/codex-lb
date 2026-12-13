@@ -11,6 +11,7 @@ import logging
 import os
 import queue
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -384,8 +385,9 @@ def _append_records(items: Sequence[tuple[Path, Mapping[str, Any], int]]) -> Non
             return
         for path, records in grouped.items():
             try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.parent.chmod(_ARCHIVE_DIR_MODE)
+                path.parent.mkdir(mode=_ARCHIVE_DIR_MODE, parents=True, exist_ok=True)
+                if stat.S_IMODE(path.parent.stat().st_mode) != _ARCHIVE_DIR_MODE:
+                    path.parent.chmod(_ARCHIVE_DIR_MODE)
                 with _archive_append_guard(path.parent) as sealing_enabled:
                     if sealing_enabled:
                         _recover_published_gzip(path, _zstd_path(path), require_opt_in=True)
@@ -571,7 +573,8 @@ def _write_gzip_jsonl_records(path: Path, records: list[Mapping[str, Any]]) -> N
         return
     fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, _ARCHIVE_FILE_MODE)
     try:
-        os.fchmod(fd, _ARCHIVE_FILE_MODE)
+        if stat.S_IMODE(os.fstat(fd).st_mode) != _ARCHIVE_FILE_MODE:
+            os.fchmod(fd, _ARCHIVE_FILE_MODE)
         with os.fdopen(fd, "ab") as fh:
             fd = -1
             with gzip.open(fh, "at", encoding="utf-8") as gzip_fh:

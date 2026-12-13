@@ -1993,11 +1993,16 @@ class _HTTPBridgeRequestSubmitMixin:
         # payload-too-large rejection cannot leave a submitted retry fence.
         text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
         record_operation = getattr(self._durable_bridge, "record_operation", None)
+        operation_has_owner_binding = (
+            request_state.operation_session_id is not None or request_state.operation_owner_epoch is not None
+        )
         operation_session_mismatch = (
-            request_state.operation_registered or request_state.operation_id is not None
-        ) and (
-            request_state.operation_session_id != session.durable_session_id
-            or request_state.operation_owner_epoch != session.durable_owner_epoch
+            (request_state.operation_registered or request_state.operation_id is not None)
+            and operation_has_owner_binding
+            and (
+                request_state.operation_session_id != session.durable_session_id
+                or request_state.operation_owner_epoch != session.durable_owner_epoch
+            )
         )
         requires_operation_rebind = request_state.operation_rebind_required or operation_session_mismatch
         if requires_operation_rebind and (
@@ -2991,6 +2996,14 @@ class _HTTPBridgeRequestSubmitMixin:
                             )
                     if request_state.operation_rebind_required or (
                         request_state.operation_id is not None
+                        and (
+                            operation_has_owner_binding
+                            or (
+                                callable(record_operation)
+                                and session.durable_session_id is not None
+                                and session.durable_owner_epoch is not None
+                            )
+                        )
                         and (
                             not request_state.operation_registered
                             or request_state.operation_session_id != session.durable_session_id
@@ -4481,7 +4494,11 @@ class _HTTPBridgeRequestSubmitMixin:
             caller_response_events_seen == 0 and (current_response_created or observed_new_completed_response)
         )
         should_close = False
-        async with self._http_bridge_lock:
+        bridge_lock = getattr(self, "_http_bridge_lock", None)
+        if bridge_lock is None:
+            session.closed = True
+            return
+        async with bridge_lock:
             if session.last_upstream_event_generation != baseline_event_generation:
                 became_healthy_during_suspend = True
             # A fence raised while this coroutine was suspended condemns the

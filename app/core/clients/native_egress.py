@@ -623,6 +623,19 @@ class NativeEgressWebSocket:
                     if future is not None and not future.done():
                         future.set_result(None)
                     continue
+                if event_type == "websocket_error":
+                    fragments.clear()
+                    fragment_type = None
+                    terminal_failure = _websocket_error_from_event(item)
+                    return
+                if event_type == "cancelled":
+                    fragments.clear()
+                    fragment_type = None
+                    terminal_failure = NativeEgressTransportError(
+                        "native websocket was cancelled",
+                        failure_phase="cancelled",
+                    )
+                    return
                 if fragment_type is not None and event_type != fragment_type:
                     if event_type == "websocket_close" and self._closing:
                         fragments.clear()
@@ -715,15 +728,6 @@ class NativeEgressWebSocket:
                         failure_phase="websocket_receive",
                     )
                     return
-                if event_type == "websocket_error":
-                    terminal_failure = _websocket_error_from_event(item)
-                    return
-                if event_type == "cancelled":
-                    terminal_failure = NativeEgressTransportError(
-                        "native websocket was cancelled",
-                        failure_phase="cancelled",
-                    )
-                    return
                 raise NativeEgressProtocolError(f"unexpected native websocket event: {event_type!r}")
         except asyncio.CancelledError:
             terminal_failure = NativeEgressTransportError(
@@ -739,6 +743,8 @@ class NativeEgressWebSocket:
                 self._events,
             )
         finally:
+            fragments.clear()
+            fragment_type = None
             if terminal_failure is None and not self._closing:
                 terminal_failure = NativeEgressTransportError(
                     "native websocket closed",

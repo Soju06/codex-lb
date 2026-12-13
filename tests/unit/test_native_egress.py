@@ -25,6 +25,7 @@ from app.core.clients.native_egress import (
     close_discovered_native_egress_client,
     discover_native_egress_client,
 )
+from app.core.clients.proxy_websocket import NativeUpstreamWebSocket
 from app.core.clients.stream_errors import StreamEventTooLargeError, StreamIdleTimeoutError
 
 _HELPER_PROTOCOL_PREAMBLE = r"""
@@ -953,6 +954,68 @@ for line in sys.stdin:
         )
         with pytest.raises(NativeEgressProtocolError, match="fragments were interrupted"):
             await asyncio.wait_for(socket.receive(), timeout=1)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,field,partial",
+    [
+        ("text", "text", "partial"),
+        ("binary", "data", "cGFydA=="),
+    ],
+)
+async def test_native_websocket_error_between_fragments_preserves_transport_classification(
+    tmp_path: Path, kind: str, field: str, partial: str
+) -> None:
+    helper = tmp_path / "helper"
+    _write_helper(
+        helper,
+        f"""#!/usr/bin/env python3
+connect = json.loads(sys.stdin.readline())
+request_id = connect["request_id"]
+def event(kind, **fields):
+    print(json.dumps(dict(type=kind, request_id=request_id, **fields)), flush=True)
+event("websocket_open", status=101, headers=[])
+event("websocket_{kind}", more=True, {field}={partial!r})
+command = json.loads(sys.stdin.readline())
+event(
+    "websocket_error",
+    command_id=command["command_id"],
+    message="websocket send failed",
+    failure_phase="websocket_send",
+    retryable_same_contract=False,
+    status=None,
+    headers=[],
+    body=None,
+)
+for line in sys.stdin:
+    pass
+""",
+    )
+    client = SubprocessNativeEgressClient(helper)
+    try:
+        socket = await client.websocket(
+            NativeWebSocketRequest(
+                url="ws://example.invalid",
+                headers={},
+                connect_timeout_seconds=1,
+                max_message_bytes=1024,
+            )
+        )
+        with pytest.raises(NativeEgressTransportError, match="websocket send failed") as send_exc:
+            await asyncio.wait_for(socket.send_text("outbound"), timeout=1)
+        assert send_exc.value.failure_phase == "websocket_send"
+
+        with pytest.raises(NativeEgressTransportError, match="websocket send failed") as recv_exc:
+            await asyncio.wait_for(socket.receive(), timeout=1)
+        assert recv_exc.value.failure_phase == "websocket_send"
+
+        upstream_message = await asyncio.wait_for(NativeUpstreamWebSocket(socket).receive(), timeout=1)
+        assert upstream_message.kind == "error"
+        assert upstream_message.transport_ended is True
+        assert upstream_message.failure_phase == "websocket_send"
     finally:
         await client.aclose()
 

@@ -11,6 +11,15 @@
   "commitConvention": "angular",
   "contributors": [
     {
+      "login": "foojanbabaeeian",
+      "name": "Fozhan Babaeiyan",
+      "avatar_url": "https://avatars.githubusercontent.com/u/79134873?v=4",
+      "profile": "https://github.com/foojanbabaeeian",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
       "login": "Aminkbi",
       "name": "Amin",
       "avatar_url": "https://avatars.githubusercontent.com/u/130156835?v=4",
@@ -53,6 +62,17 @@
       "profile": "https://github.com/CapCap",
       "contributions": [
         "code"
+      ]
+    },
+    {
+      "login": "dakixr",
+      "name": "Daniel",
+      "avatar_url": "https://avatars.githubusercontent.com/u/26521823?v=4",
+      "profile": "https://github.com/dakixr",
+      "contributions": [
+        "code",
+        "test",
+        "bug"
       ]
     },
     {
@@ -175,6 +195,17 @@
       ]
     },
     {
+      "login": "officialasishkumar",
+      "name": "Asish Kumar",
+      "avatar_url": "https://avatars.githubusercontent.com/u/87874775?v=4",
+      "profile": "https://github.com/officialasishkumar",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
+    },
+    {
       "login": "dwnmf",
       "name": "LYA⚚CAP⚚OCEAN",
       "avatar_url": "https://avatars.githubusercontent.com/u/56194792?v=4",
@@ -267,6 +298,17 @@
       "contributions": [
         "code",
         "test"
+      ]
+    },
+    {
+      "login": "snajpa",
+      "name": "Pavel Snajdr",
+      "avatar_url": "https://avatars.githubusercontent.com/u/1138828?v=4",
+      "profile": "https://github.com/snajpa",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
       ]
     },
     {
@@ -396,6 +438,15 @@
       ]
     },
     {
+      "login": "leojkwan",
+      "name": "Leo Kwan",
+      "avatar_url": "https://avatars.githubusercontent.com/u/10264891?v=4",
+      "profile": "https://github.com/leojkwan",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
       "login": "Daeroni",
       "name": "Teemu Koskinen",
       "avatar_url": "https://avatars.githubusercontent.com/u/1648961?v=4",
@@ -430,6 +481,17 @@
       "avatar_url": "https://avatars.githubusercontent.com/u/6128858?v=4",
       "profile": "https://github.com/SHAREN",
       "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
+      "login": "netguy204",
+      "name": "Brian Taylor",
+      "avatar_url": "https://avatars.githubusercontent.com/u/66466?v=4",
+      "profile": "https://github.com/netguy204",
+      "contributions": [
+        "bug",
         "code",
         "test"
       ]
@@ -475,6 +537,15 @@
         "code",
         "test",
         "ideas"
+      ]
+    },
+    {
+      "login": "pkhadson",
+      "name": "Patrick H Bertoldo",
+      "avatar_url": "https://avatars.githubusercontent.com/u/29266096?v=4",
+      "profile": "https://github.com/pkhadson",
+      "contributions": [
+        "code"
       ]
     },
     {
@@ -565,6 +636,15 @@
       ]
     },
     {
+      "login": "neikop",
+      "name": "Khac Kien",
+      "avatar_url": "https://avatars.githubusercontent.com/u/20613437?v=4",
+      "profile": "https://github.com/neikop",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
       "login": "JeffKandt",
       "name": "JeffKandt",
       "avatar_url": "https://avatars.githubusercontent.com/u/31992445?v=4",
@@ -606,6 +686,17 @@
       ]
     },
     {
+      "login": "glyzinie",
+      "name": "Wis",
+      "avatar_url": "https://avatars.githubusercontent.com/u/149991443?v=4",
+      "profile": "https://github.com/glyzinie",
+      "contributions": [
+        "code",
+        "translation",
+        "test"
+      ]
+    },
+    {
       "login": "AnobleSCM",
       "name": "Andrew Noble",
       "avatar_url": "https://avatars.githubusercontent.com/u/211227905?v=4",
@@ -642,6 +733,15 @@
       "profile": "https://github.com/timefox",
       "contributions": [
         "code",
+        "test"
+      ]
+    },
+    {
+      "login": "Bigbadboybob",
+      "name": "Lucas Klein",
+      "avatar_url": "https://avatars.githubusercontent.com/u/20326866?v=4",
+      "profile": "https://github.com/Bigbadboybob",
+      "contributions": [
         "test"
       ]
     },
@@ -910,6 +1010,15 @@
         "code",
         "test",
         "bug"
+      ]
+    },
+    {
+      "login": "AmeenP",
+      "name": "Ameen Patel",
+      "avatar_url": "https://avatars.githubusercontent.com/u/1284292?v=4",
+      "profile": "https://github.com/AmeenP",
+      "contributions": [
+        "code"
       ]
     },
     {
@@ -1386,6 +1495,15 @@
       ]
     },
     {
+      "login": "Irvinwop",
+      "name": "int63",
+      "avatar_url": "https://avatars.githubusercontent.com/u/74438277?v=4",
+      "profile": "https://github.com/Irvinwop",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
       "login": "kidclone3",
       "name": "DuyBui",
       "avatar_url": "https://avatars.githubusercontent.com/u/54184969?v=4",
@@ -1766,6 +1884,16 @@
       ]
     },
     {
+      "login": "Kiva007",
+      "name": "Kiva007",
+      "avatar_url": "https://avatars.githubusercontent.com/u/63098305?v=4",
+      "profile": "https://github.com/Kiva007",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
       "login": "luisleo526",
       "name": "Hao-Liang Wen",
       "avatar_url": "https://avatars.githubusercontent.com/u/20812494?v=4",
@@ -1796,6 +1924,15 @@
       ]
     },
     {
+      "login": "Irvinwop",
+      "name": "int63",
+      "avatar_url": "https://avatars.githubusercontent.com/u/74438277?v=4",
+      "profile": "https://github.com/Irvinwop",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
       "login": "mgoulart",
       "name": "Micah Goulart",
       "avatar_url": "https://avatars.githubusercontent.com/u/1581297?v=4",
@@ -1821,6 +1958,28 @@
       "name": "husan42",
       "avatar_url": "https://avatars.githubusercontent.com/u/9379637?v=4",
       "profile": "https://github.com/husan42",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
+    },
+    {
+      "login": "anhnt256",
+      "name": "Nguyễn Tuấn Anh",
+      "avatar_url": "https://avatars.githubusercontent.com/u/19179293?v=4",
+      "profile": "https://github.com/anhnt256",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
+    },
+    {
+      "login": "xa-btc",
+      "name": "xa-btc",
+      "avatar_url": "https://avatars.githubusercontent.com/u/359229975?v=4",
+      "profile": "https://github.com/xa-btc",
       "contributions": [
         "code",
         "test",

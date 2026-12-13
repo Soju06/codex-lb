@@ -65,7 +65,13 @@ class _HTTPBridgeServiceProtocol(Protocol):
     async def _next_websocket_receive_timeout(self, *args: Any, **kwargs: Any) -> Any: ...
     async def close_all_http_bridge_sessions(self) -> bool: ...
     async def _close_http_bridge_session_bounded(self, session: _HTTPBridgeSession, *, reason: str) -> None: ...
-    async def _close_http_bridge_session(self, session: _HTTPBridgeSession) -> None: ...
+    async def _close_http_bridge_session(
+        self,
+        session: _HTTPBridgeSession,
+        *,
+        turn_state_lock_held: bool = False,
+        release_durable_session: bool = True,
+    ) -> None: ...
     async def _drain_http_bridge_background_cleanup_tasks(self, *, reason: str) -> bool: ...
     async def _fail_http_bridge_inflight_session_creation(
         self,
@@ -78,6 +84,15 @@ class _HTTPBridgeServiceProtocol(Protocol):
         session: _HTTPBridgeSession,
         *,
         lock_wait_timeout_seconds: float | None = None,
+    ) -> bool: ...
+    async def _release_http_bridge_retry_circuit_half_open(
+        self,
+        session: _HTTPBridgeSession,
+        *,
+        detail: str,
+        probe_owner: object | None = None,
+        expected_half_open_until: float | None = None,
+        expected_half_open_generation: int | None = None,
     ) -> bool: ...
     async def _release_http_bridge_admission_preregistration(
         self,
@@ -115,6 +130,8 @@ class _HTTPBridgeServiceProtocol(Protocol):
         self,
         session: _HTTPBridgeSession,
         turn_state: str,
+        *,
+        synthesized: bool = False,
     ) -> bool: ...
     async def _register_http_bridge_turn_state_core(
         self,
@@ -122,6 +139,7 @@ class _HTTPBridgeServiceProtocol(Protocol):
         turn_state: str,
         *,
         reversible: bool,
+        synthesized: bool,
     ) -> tuple[bool, DurableBridgeAliasRegistrationReceipt | None]: ...
     async def _register_http_bridge_previous_response_id_impl(
         self,
@@ -164,4 +182,8 @@ class _HTTPBridgeServiceProtocol(Protocol):
     async def _release_websocket_reservation(self, *args: Any, **kwargs: Any) -> None: ...
     async def _release_websocket_request_state_reservation(self, *args: Any, **kwargs: Any) -> None: ...
     async def _drain_deferred_account_error_backoffs(self, *args: Any, **kwargs: Any) -> None: ...
+    async def _release_request_state_account_response_create_lease(
+        self, request_state: _WebSocketRequestState
+    ) -> None: ...
+
     def _schedule_cancel_safe_cleanup(self, *args: Any, **kwargs: Any) -> None: ...

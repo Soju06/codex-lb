@@ -739,7 +739,8 @@ async def test_codex_usage_exposes_reset_credit_availability(async_client, db_se
 
 
 @pytest.mark.asyncio
-async def test_codex_usage_reset_consume_forwards_and_refreshes(async_client, db_setup, monkeypatch):
+@pytest.mark.parametrize("refresh_fails", [False, True])
+async def test_codex_usage_reset_consume_forwards_and_refreshes(async_client, db_setup, monkeypatch, refresh_fails):
     raw_chatgpt_account_id = "workspace_reset_consume"
     async with SessionLocal() as session:
         accounts_repo = AccountsRepository(session)
@@ -764,13 +765,17 @@ async def test_codex_usage_reset_consume_forwards_and_refreshes(async_client, db
         def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
-        async def force_refresh(
+        async def wake_and_refresh(
             self,
             account: Account,
             *,
             access_token_override: str | None = None,
+            reset_credit_redemption=None,
         ) -> bool:
+            assert reset_credit_redemption is not None
             refreshed_account_ids.append(f"{account.id}:{access_token_override}")
+            if refresh_fails:
+                raise RuntimeError("synthetic refresh failure after successful redemption")
             return True
 
     monkeypatch.setattr("app.core.auth.dependencies.fetch_usage", stub_fetch_usage)
@@ -799,7 +804,8 @@ async def test_codex_usage_reset_consume_forwards_and_refreshes(async_client, db
         }
     ]
     assert refreshed_account_ids == ["acc_reset_consume:chatgpt-token"]
-    assert get_account_selection_cache().generation > cache_generation
+    if not refresh_fails:
+        assert get_account_selection_cache().generation > cache_generation
     assert get_rate_limit_reset_credits_store().get("acc_reset_consume") is None
 
 
@@ -839,11 +845,12 @@ async def test_codex_usage_reset_consume_refreshes_matched_workspace_account(asy
         def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
-        async def force_refresh(
+        async def wake_and_refresh(
             self,
             account: Account,
             *,
             access_token_override: str | None = None,
+            reset_credit_redemption=None,
         ) -> bool:
             assert access_token_override == "chatgpt-token"
             refreshed_account_ids.append(account.id)

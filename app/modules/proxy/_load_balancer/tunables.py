@@ -21,7 +21,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from app.core.balancer import RoutingStrategy
 from app.core.config.inheritable import resolve_inheritable
+from app.db.models import DashboardSettings
 from app.modules.proxy._load_balancer.types import AccountLeaseKind
 
 # Code defaults, kept in step with the ``Settings`` fields of the same name so
@@ -95,3 +97,24 @@ def account_lease_stale_ttl_seconds(
         float(getattr(settings, "http_responses_session_bridge_request_budget_seconds", ttl_seconds)),
     )
     return max(ttl_seconds, valid_stream_budget_seconds + _ACCOUNT_STREAM_LEASE_STALE_GRACE_SECONDS)
+
+
+def routing_strategy(settings: DashboardSettings) -> RoutingStrategy:
+    value = getattr(settings, "routing_strategy", None) or "capacity_weighted"
+    if value == "weekly_first":
+        return "weekly_first"
+    if value == "single_account":
+        return "single_account"
+    if value == "sequential_drain":
+        return "sequential_drain"
+    if value == "reset_drain":
+        return "reset_drain"
+    if value == "round_robin":
+        return "round_robin"
+    if value == "usage_weighted":
+        return "usage_weighted"
+    if value == "relative_availability":
+        return "relative_availability"
+    if value == "fill_first":
+        return "fill_first"
+    return "capacity_weighted"

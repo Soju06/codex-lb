@@ -8952,9 +8952,10 @@ async def test_stream_responses_honors_timeout_overrides(monkeypatch):
 
     seen: dict[str, object] = {}
 
-    async def fake_iter(resp, idle_timeout_seconds, max_event_bytes):
+    async def fake_iter(resp, idle_timeout_seconds, max_event_bytes, *, max_stream_bytes=None):
         seen["idle_timeout_seconds"] = idle_timeout_seconds
         seen["max_event_bytes"] = max_event_bytes
+        seen["max_stream_bytes"] = max_stream_bytes
         yield 'data: {"type":"response.completed","response":{"id":"resp_1"}}\n\n'
 
     monkeypatch.setattr(proxy_module, "get_settings", lambda: Settings())
@@ -8995,6 +8996,8 @@ async def test_stream_responses_honors_timeout_overrides(monkeypatch):
     assert 0 < timeout.total <= 4.5
     assert timeout.sock_connect == pytest.approx(2.5)
     assert seen["idle_timeout_seconds"] == pytest.approx(3.5)
+    assert seen["max_event_bytes"] == proxy_module.MAX_SSE_EVENT_BYTES
+    assert seen["max_stream_bytes"] is None
 
 
 @pytest.mark.asyncio

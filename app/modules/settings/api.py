@@ -249,6 +249,7 @@ def _dashboard_settings_response(settings, *, principal: DashboardPrincipal) -> 
         auto_redeem_reset_credits_before_expiry=settings.auto_redeem_reset_credits_before_expiry,
         show_reset_credit_expiry_badge=settings.show_reset_credit_expiry_badge,
         routing_strategy=settings.routing_strategy,
+        subagent_account_preference=settings.subagent_account_preference,
         relative_availability_power=settings.relative_availability_power,
         relative_availability_top_k=settings.relative_availability_top_k,
         single_account_id=settings.single_account_id,
@@ -320,6 +321,7 @@ def _dashboard_settings_response(settings, *, principal: DashboardPrincipal) -> 
         upstream_connect_timeout_seconds=settings.upstream_connect_timeout_seconds,
         proxy_request_budget_seconds=settings.proxy_request_budget_seconds,
         compact_request_budget_seconds=settings.compact_request_budget_seconds,
+        compact_request_budget_inherited_seconds=settings.compact_request_budget_inherited_seconds,
         transcription_request_budget_seconds=settings.transcription_request_budget_seconds,
         stream_idle_timeout_seconds=settings.stream_idle_timeout_seconds,
         proxy_downstream_websocket_idle_timeout_seconds=settings.proxy_downstream_websocket_idle_timeout_seconds,
@@ -844,6 +846,22 @@ def _proposed_timeout_settings(payload: DashboardSettingsUpdateRequest, current,
             proposed[name] = float(value)
         else:
             proposed[name] = float(getattr(current, name))
+    compact_name = "compact_request_budget_seconds"
+    if compact_name in payload.model_fields_set:
+        inherits_default = (
+            payload.compact_request_budget_seconds is None
+            and isinstance(startup_settings, settings_module.Settings)
+            and compact_name not in startup_settings.model_fields_set
+        )
+    else:
+        inherits_default = current.provenance[compact_name].source == "default" and (
+            not isinstance(startup_settings, settings_module.Settings)
+            or compact_name not in startup_settings.model_fields_set
+        )
+    if inherits_default:
+        proposed[compact_name] = settings_module.inherited_compact_budget_seconds(
+            proposed["proxy_account_lease_ttl_seconds"]
+        )
     return proposed
 
 
@@ -1252,6 +1270,9 @@ async def update_settings(
                     else current.show_reset_credit_expiry_badge
                 ),
                 routing_strategy=payload.routing_strategy or current.routing_strategy,
+                subagent_account_preference=(
+                    payload.subagent_account_preference or current.subagent_account_preference
+                ),
                 relative_availability_power=(
                     payload.relative_availability_power
                     if payload.relative_availability_power is not None
@@ -1537,6 +1558,7 @@ async def update_settings(
             "auto_redeem_reset_credits_before_expiry",
             "show_reset_credit_expiry_badge",
             "routing_strategy",
+            "subagent_account_preference",
             "relative_availability_power",
             "relative_availability_top_k",
             "single_account_id",

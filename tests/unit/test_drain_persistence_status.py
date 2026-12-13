@@ -7,8 +7,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 from starlette.requests import Request
+from starlette.types import Scope
 
 from app.core import shutdown as shutdown_state
+from app.core.socket_peer import _capture_raw_socket_peer
 from app.core.utils.time import utcnow
 from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
 from app.modules.health.api import internal_drain_status
@@ -18,14 +20,14 @@ pytestmark = pytest.mark.unit
 
 
 def _request(service: object) -> Request:
-    return Request(
-        {
-            "type": "http",
-            "client": ("127.0.0.1", 50000),
-            "headers": [],
-            "app": SimpleNamespace(state=SimpleNamespace(proxy_service=service)),
-        }
-    )
+    scope: Scope = {
+        "type": "http",
+        "client": ("127.0.0.1", 50000),
+        "headers": [],
+        "app": SimpleNamespace(state=SimpleNamespace(proxy_service=service)),
+    }
+    _capture_raw_socket_peer(scope)
+    return Request(scope)
 
 
 def _observe_now(request: Request) -> dict[str, str]:

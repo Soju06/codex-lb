@@ -28,7 +28,7 @@ describe("Accounts sort selector", () => {
     const user = userEvent.setup();
     render(<List />);
     expect(visibleOrder()).toEqual(["unknown", "high", "zero"]);
-    const sort = screen.getAllByRole("combobox")[1];
+    const sort = screen.getByRole("combobox", { name: "Sort accounts" });
     await user.click(sort);
     await user.click(await screen.findByRole("option", { name: "Monthly quota (lowest remaining)" }));
     expect(visibleOrder()).toEqual(["zero", "high", "unknown"]);

@@ -15,28 +15,37 @@ import base64
 import json
 import logging
 import time
-from unittest.mock import MagicMock
+from typing import cast
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
+from aiohttp.client_reqrep import ConnectionKey
 from sqlalchemy import select
 
+import app.core.clients.proxy as core_proxy
+import app.core.resilience.network_recovery as network_recovery
 import app.modules.proxy.account_cache as account_cache_module
 import app.modules.proxy.api as proxy_api_module
 import app.modules.proxy.service as proxy_module
 from app.core.auth import generate_unique_account_id
 from app.core.clients.proxy import ProxyResponseError
 from app.core.clock import RealScheduler
-from app.core.errors import openai_error
+from app.core.errors import OpenAIErrorEnvelope, openai_error
 from app.core.openai.models import CompactResponsePayload
 from app.core.usage.models import RateLimitPayload, UsagePayload, UsageWindow
 from app.core.utils.request_id import get_request_id
 from app.db.models import Account, AccountStatus, ApiKeyUsageReservation
 from app.db.session import SessionLocal
+from app.modules.api_keys.repository import ApiKeysRepository
+from app.modules.api_keys.service import ApiKeyCreateData, ApiKeysService, LimitRuleInput
+from app.modules.proxy._service import compact as compact_module
 from app.modules.proxy._service import observability as proxy_observability_module
+from app.modules.proxy._service.streaming import retry as streaming_retry_module
 from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.usage import updater as usage_updater_module
 from app.modules.usage.repository import UsageRepository
+from tests.unit._proxy_test_helpers import WindowsOSError
 
 pytestmark = pytest.mark.integration
 
@@ -528,11 +537,7 @@ async def test_stream_body_read_client_error_surfaces_without_replay(async_clien
             yield ""
         raise aiohttp.ServerDisconnectedError("Server disconnected")
 
-    async def fake_sleep(delay: float, result: None = None) -> None:
-        pass
-
     monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
-    monkeypatch.setattr(proxy_module.asyncio, "sleep", fake_sleep)
 
     payload = {"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
     async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as resp:
@@ -649,12 +654,8 @@ async def test_stream_pinned_previsible_close_exhaustion_surfaces_stream_incompl
             yield ""
         return
 
-    async def fake_sleep(delay: float, result: None = None) -> None:
-        pass
-
     monkeypatch.setattr(proxy_module.ProxyService, "_resolve_websocket_previous_response_owner", fake_owner)
     monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
-    monkeypatch.setattr(proxy_module.asyncio, "sleep", fake_sleep)
 
     payload = {
         "model": "gpt-5.1",
@@ -828,6 +829,103 @@ async def test_stream_http_500_exhausts_then_failover(async_client, monkeypatch)
     b_calls = [aid for aid in seen_account_ids if aid == "acc_h5fo_b"]
     assert len(a_calls) == 3
     assert len(b_calls) >= 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("winerror", [1231, 1232])
+@pytest.mark.parametrize("pre_dispatch", [False, True])
+async def test_stream_windows_route_recovery_preserves_replay_safety(async_client, monkeypatch, winerror, pre_dispatch):
+    account_id = await _import_account(async_client, "acc_windows_transport", "windows-transport@example.com")
+    error: OSError = WindowsOSError(winerror)
+    if pre_dispatch:
+        error = aiohttp.ClientConnectorError(ConnectionKey("example.invalid", 443, True, True, None, None, None), error)
+
+    class FailedSession:
+        def post(self, *args, **kwargs):
+            del args, kwargs
+            raise error
+
+    failed_session = FailedSession()
+    rotate = AsyncMock(return_value="rotated")
+    monkeypatch.setattr(network_recovery, "rotate_shared_http_transport", rotate)
+    monkeypatch.setattr(network_recovery, "backoff_seconds", lambda attempt: 0)
+    calls: list[str | None] = []
+
+    async def fake_stream(payload, headers, access_token, selected_account_id, **kwargs):
+        del kwargs
+        calls.append(selected_account_id)
+        if len(calls) == 1:
+            async for event in core_proxy.stream_responses(
+                payload,
+                headers,
+                access_token,
+                selected_account_id,
+                session=cast(aiohttp.ClientSession, failed_session),
+                upstream_stream_transport_override="http",
+                raise_for_status=True,
+            ):
+                yield event
+            return
+        yield _success_sse_event("resp_windows_recovered")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True},
+    )
+
+    rotate.assert_awaited_once()
+    assert rotate.call_args.kwargs["failed_session"] is failed_session
+    if pre_dispatch:
+        assert "response.completed" in response.text, response.text
+        assert calls == ["acc_windows_transport", "acc_windows_transport"]
+    else:
+        assert calls == ["acc_windows_transport"]
+        assert "response.completed" not in response.text
+        assert "proxy_network_unavailable" in response.text
+        async with SessionLocal() as session:
+            account = await session.get(Account, account_id)
+            assert account is not None
+            assert account.status == AccountStatus.ACTIVE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("winerror", [64, 121])
+async def test_stream_windows_reset_and_timeout_do_not_rotate_shared_transport(async_client, monkeypatch, winerror):
+    await _import_account(async_client, "acc_windows_endpoint", "windows-endpoint@example.com")
+
+    class FailedSession:
+        def post(self, *args, **kwargs):
+            del args, kwargs
+            raise WindowsOSError(winerror)
+
+    rotate = AsyncMock(return_value="rotated")
+    monkeypatch.setattr(network_recovery, "rotate_shared_http_transport", rotate)
+    monkeypatch.setattr(network_recovery, "backoff_seconds", lambda attempt: 0)
+
+    async def fake_stream(payload, headers, access_token, selected_account_id, **kwargs):
+        del kwargs
+        async for event in core_proxy.stream_responses(
+            payload,
+            headers,
+            access_token,
+            selected_account_id,
+            session=cast(aiohttp.ClientSession, FailedSession()),
+            upstream_stream_transport_override="http",
+            raise_for_status=True,
+        ):
+            yield event
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True},
+    )
+
+    rotate.assert_not_awaited()
+    assert "response.completed" not in response.text
+    assert "proxy_network_unavailable" not in response.text
+    assert "upstream_unavailable" in response.text, response.text
 
 
 @pytest.mark.asyncio
@@ -1011,6 +1109,66 @@ async def test_stream_connect_phase_429_usage_limit_transparent_failover(async_c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure_delivery", ["http_status", "sse_event"])
+async def test_stream_previsible_quota_failure_is_fail_closed_for_nonportable_replay(
+    async_client,
+    monkeypatch,
+    failure_delivery,
+):
+    """A dispatched nonportable body must not cross accounts after quota failure."""
+    await _import_account(async_client, "acc_stream_previsible_quota_a", "stream_previsible_quota_a@example.com")
+    await _import_account(async_client, "acc_stream_previsible_quota_b", "stream_previsible_quota_b@example.com")
+
+    seen_account_ids: list[str | None] = []
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen_account_ids.append(account_id)
+        if account_id == "acc_stream_previsible_quota_a":
+            if failure_delivery == "http_status":
+                raise ProxyResponseError(
+                    429,
+                    openai_error("usage_limit_reached", "usage limit reached"),
+                    failure_phase="status",
+                )
+            yield _sse_event(
+                {
+                    "type": "response.failed",
+                    "response": {
+                        "error": {
+                            "code": "usage_limit_reached",
+                            "message": "usage limit reached",
+                        },
+                    },
+                }
+            )
+            return
+        yield _success_sse_event("resp_previsible_quota_ok")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        json={
+            "model": "gpt-5.1",
+            "instructions": "continue this conversation",
+            "input": [
+                {
+                    "type": "message",
+                    "id": "prior-message-id",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "prior answer"}],
+                }
+            ],
+            "stream": True,
+            "prompt_cache_key": "previsible-quota-sticky",
+        },
+    )
+
+    assert response.status_code == (429 if failure_delivery == "http_status" else 200)
+    assert "response.completed" not in response.text
+    assert seen_account_ids == ["acc_stream_previsible_quota_a"]
+
+
 async def test_stream_code_less_429_retries_same_account_then_succeeds(async_client, monkeypatch):
     """Code-less 429 (upstream burst) on an owner-bound payload backs off and retries the owner.
 
@@ -1058,6 +1216,213 @@ async def test_stream_code_less_429_retries_same_account_then_succeeds(async_cli
         burst_account = await session.get(Account, account_a_id)
         assert burst_account is not None
         assert burst_account.status == AccountStatus.ACTIVE
+
+
+@pytest.mark.asyncio
+async def test_stream_owner_bound_capacity_429_keeps_its_same_account_retry(async_client, monkeypatch):
+    """The capacity carve-out answers where a request may go next, not whether it may retry.
+
+    An owner-bound request has nowhere to go: the dispatched payload binds it to
+    this account. A code-less 429 is still the burst rejection a short backoff
+    on the owner clears, and a capacity sentence in its body must not cost the
+    request that bounded retry and surface the rejection instead.
+    """
+    account_a_id = await _import_account(async_client, "acc_stream_cap_burst_a", "streamcapbursta@example.com")
+    await _import_account(async_client, "acc_stream_cap_burst_b", "streamcapburstb@example.com")
+
+    seen_account_ids: list[str | None] = []
+    slept = _record_burst_backoff_sleeps(monkeypatch)
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen_account_ids.append(account_id)
+        if len(seen_account_ids) == 1:
+            raise ProxyResponseError(
+                429,
+                {"error": {"message": "Selected model is at capacity. Please try a different model."}},
+                failure_phase="status",
+            )
+        yield _success_sse_event("resp_stream_cap_burst_ok")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    payload = {
+        "model": "gpt-5.1",
+        "instructions": "hi",
+        "input": [{"type": "reasoning", "id": "rs_stream_cap_burst", "encrypted_content": "owner-bound"}],
+        "stream": True,
+    }
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as resp:
+        assert resp.status_code == 200
+        lines = [line async for line in resp.aiter_lines() if line]
+
+    events = _extract_events(lines)
+    assert len([event for event in events if event.get("type") == "response.completed"]) == 1
+    assert [event for event in events if event.get("type") == "response.failed"] == []
+    assert seen_account_ids == ["acc_stream_cap_burst_a", "acc_stream_cap_burst_a"]
+    assert 1.0 in slept
+
+    async with SessionLocal() as session:
+        burst_account = await session.get(Account, account_a_id)
+        assert burst_account is not None
+        assert burst_account.status == AccountStatus.ACTIVE
+
+
+_STREAM_CAPACITY_500_ACCOUNTS = ("acc_stream_cap_walk_a", "acc_stream_cap_walk_b")
+_CAPACITY_500_BODY: OpenAIErrorEnvelope = {
+    "error": {"message": "Selected model is at capacity. Please try a different model."}
+}
+_CAPACITY_429_BODY: OpenAIErrorEnvelope = {
+    "error": {"message": "Selected model is at capacity. Please try a different model."}
+}
+_ORDINARY_500_BODY: OpenAIErrorEnvelope = {"error": {"message": "An error occurred while processing your request."}}
+
+
+async def _run_stream_status_pool_walk(
+    async_client, monkeypatch, body: OpenAIErrorEnvelope, status_code: int
+) -> tuple[list[str | None], list[dict]]:
+    """Reject every dispatch until both accounts have been walked, then succeed.
+
+    Whether the seventh dispatch happens at all is the question: it exists only
+    if an account the walk already gave up on stayed selectable.
+    """
+    for slug, email in zip(_STREAM_CAPACITY_500_ACCOUNTS, ("streamcapwalka", "streamcapwalkb"), strict=True):
+        await _import_account(async_client, slug, f"{email}@example.com")
+
+    seen_account_ids: list[str | None] = []
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen_account_ids.append(account_id)
+        if len(seen_account_ids) <= 6:
+            raise ProxyResponseError(status_code, body, failure_phase="status")
+        yield _success_sse_event("resp_stream_cap_walk_ok")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    payload = {"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as resp:
+        lines = [line async for line in resp.aiter_lines() if line]
+    return seen_account_ids, _extract_events(lines)
+
+
+async def _run_stream_500_pool_walk(
+    async_client, monkeypatch, body: OpenAIErrorEnvelope
+) -> tuple[list[str | None], list[dict]]:
+    return await _run_stream_status_pool_walk(async_client, monkeypatch, body, 500)
+
+
+@pytest.mark.asyncio
+async def test_stream_capacity_500_lets_the_walk_come_back_to_an_account(async_client, monkeypatch):
+    """A capacity rejection describes the model, so it must not spend the account.
+
+    Both accounts are at capacity for the requested model, and the pool has nowhere else to go.
+    Because neither rejection took its account out of the walk, the request gets a third attempt
+    on an account it already tried -- and capacity, unlike quota, is the kind of condition a
+    later attempt can find cleared.
+    """
+    seen_account_ids, events = await _run_stream_500_pool_walk(async_client, monkeypatch, _CAPACITY_500_BODY)
+
+    assert len(seen_account_ids) == 7
+    assert set(seen_account_ids) == set(_STREAM_CAPACITY_500_ACCOUNTS)
+    assert [event for event in events if event.get("type") == "response.failed"] == []
+    assert len([event for event in events if event.get("type") == "response.completed"]) == 1
+
+    from app.dependencies import get_proxy_service_for_app
+
+    balancer = get_proxy_service_for_app(async_client._transport.app)._load_balancer
+    recorded_failures = 0
+    for slug, email in zip(_STREAM_CAPACITY_500_ACCOUNTS, ("streamcapwalka", "streamcapwalkb"), strict=True):
+        runtime = balancer._runtime[generate_unique_account_id(slug, f"{email}@example.com")]
+        assert runtime.error_count == 0
+        recorded_failures += sum(failures for _, failures in (runtime.outcome_buckets or {}).values())
+    assert recorded_failures == 6
+
+
+@pytest.mark.asyncio
+async def test_stream_capacity_429_lets_the_walk_come_back_to_an_account(async_client, monkeypatch):
+    """The model-capacity carve-out must not depend on whether upstream chose 429 or 500."""
+    seen_account_ids, events = await _run_stream_status_pool_walk(async_client, monkeypatch, _CAPACITY_429_BODY, 429)
+
+    assert len(seen_account_ids) == 3
+    assert seen_account_ids[0] == seen_account_ids[2]
+    assert seen_account_ids[1] != seen_account_ids[0]
+    assert [event for event in events if event.get("type") == "response.completed"] == []
+
+
+@pytest.mark.asyncio
+async def test_stream_ordinary_500_spends_each_account_it_walks(async_client, monkeypatch):
+    """The carve-out is exactly the capacity case.
+
+    The same shape with an ordinary 5xx body: each account leaves the walk as it fails, the pool
+    runs out after two, and the seventh dispatch never happens.
+    """
+    seen_account_ids, events = await _run_stream_500_pool_walk(async_client, monkeypatch, _ORDINARY_500_BODY)
+
+    assert len(seen_account_ids) == 6
+    assert [event for event in events if event.get("type") == "response.completed"] == []
+
+
+async def _run_post_refresh_pool_walk(
+    async_client, monkeypatch, name: str, body: OpenAIErrorEnvelope
+) -> tuple[list[str | None], list[dict]]:
+    """Drive the dispatch that follows a forced token refresh.
+
+    A 401 sends the request through the refresh, and the attempt after it is a
+    separate path with its own failure handling. One account, so whether the
+    request survives is exactly the question of whether that path spent it.
+    """
+    await _import_account(async_client, f"acc_{name}", f"{name}@example.com")
+
+    seen_account_ids: list[str | None] = []
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen_account_ids.append(account_id)
+        if len(seen_account_ids) == 1:
+            raise ProxyResponseError(401, openai_error("invalid_api_key", "token expired"))
+        if len(seen_account_ids) == 2:
+            raise ProxyResponseError(429, body, failure_phase="status")
+        yield _success_sse_event(f"resp_{name}_ok")
+
+    async def fake_ensure_fresh(self, account, **kwargs):
+        del self, kwargs
+        return account
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh)
+
+    payload = {"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as resp:
+        lines = [line async for line in resp.aiter_lines() if line]
+    return seen_account_ids, _extract_events(lines)
+
+
+@pytest.mark.asyncio
+async def test_post_refresh_capacity_429_is_retried_on_the_same_account(async_client, monkeypatch):
+    """The post-refresh path needs no exclusion carve-out because a capacity rejection never
+    reaches its failover decision: the attempt turns one into a transient stream error and retries
+    the same account, which is what gets the third dispatch -- the one that succeeds. This pins
+    the reason the decision below it can keep excluding unconditionally; if the conversion ever
+    stopped, the only account would be spent here and this request would have nowhere to go.
+    """
+    seen_account_ids, events = await _run_post_refresh_pool_walk(
+        async_client, monkeypatch, "postrefreshcapwalk", _CAPACITY_429_BODY
+    )
+
+    assert len(seen_account_ids) == 3
+    assert len(set(seen_account_ids)) == 1
+    assert len([event for event in events if event.get("type") == "response.completed"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_post_refresh_ordinary_429_spends_the_account_it_walks(async_client, monkeypatch):
+    """The contrast: an ordinary code-less 429 is not converted, so it does reach the failover
+    decision after the refresh -- and there the account leaves the walk, as it always has.
+    """
+    seen_account_ids, events = await _run_post_refresh_pool_walk(
+        async_client, monkeypatch, "postrefreshplainwalk", {"error": {"message": "Rate limit exceeded"}}
+    )
+
+    assert len(seen_account_ids) == 2
+    assert [event for event in events if event.get("type") == "response.completed"] == []
 
 
 def _record_burst_backoff_sleeps(monkeypatch) -> list[float]:
@@ -1140,6 +1505,121 @@ async def test_native_codex_stream_code_less_429_exhaustion_surfaces_http_429_wi
 
 
 @pytest.mark.asyncio
+async def test_native_codex_stream_message_only_usage_limit_429_still_carries_retry_after(
+    async_client, monkeypatch, caplog
+):
+    """A 429 whose usage limit is proven by its message is not a burst, so it skips the bounded
+    same-account backoff -- but the client still gets told when to come back. The envelope carries
+    no ``resets_at``, so the locally stamped ``Retry-After`` is the only wait guidance left."""
+    await _import_account(async_client, "acc_stream_usage_msg", "streamusagemsg@example.com")
+    seen_account_ids: list[str | None] = []
+    slept = _record_burst_backoff_sleeps(monkeypatch)
+    caplog.set_level("INFO", logger="app.modules.proxy.service")
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen_account_ids.append(account_id)
+        raise ProxyResponseError(
+            429,
+            {"error": {"message": "The usage limit has been reached"}},
+            failure_phase="status",
+        )
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    async with async_client.stream(
+        "POST", "/backend-api/codex/responses", json=_BURST_OWNER_BOUND_PAYLOAD, headers=_NATIVE_CODEX_HEADERS
+    ) as resp:
+        body = json.loads(await resp.aread())
+        assert resp.status_code == 429
+        assert resp.headers["Retry-After"] == "5"
+
+    assert body == {"error": {"message": "The usage limit has been reached"}}
+    # Out of quota: waiting on the same account cannot succeed, so no backoff.
+    assert seen_account_ids == ["acc_stream_usage_msg"]
+    assert slept == []
+    assert "failure_class=rate_limit action=surface" in caplog.text
+    assert "action=retry_same_account" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_native_codex_stream_unbound_single_account_message_only_usage_limit_429_carries_retry_after(
+    async_client, monkeypatch, caplog
+):
+    """Unbound request on a single-account pool: message-only usage-limit 429 enters
+    ``failover_next``, exhausts selection, and still preserves ``Retry-After: 5``."""
+    await _import_account(async_client, "acc_stream_usage_msg_unbound", "streamusagemsgunbound@example.com")
+    seen_account_ids: list[str | None] = []
+    slept = _record_burst_backoff_sleeps(monkeypatch)
+    caplog.set_level("INFO", logger="app.modules.proxy.service")
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen_account_ids.append(account_id)
+        raise ProxyResponseError(
+            429,
+            {"error": {"message": "The usage limit has been reached"}},
+            failure_phase="status",
+        )
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    payload = {"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
+    async with async_client.stream(
+        "POST", "/backend-api/codex/responses", json=payload, headers=_NATIVE_CODEX_HEADERS
+    ) as resp:
+        body = json.loads(await resp.aread())
+        assert resp.status_code == 429
+        assert resp.headers["Retry-After"] == "5"
+
+    assert body == {"error": {"message": "The usage limit has been reached"}}
+    assert seen_account_ids == ["acc_stream_usage_msg_unbound"]
+    assert slept == []
+    assert "failure_class=rate_limit action=failover_next" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_native_codex_stream_post_refresh_unbound_single_account_usage_limit_429_carries_retry_after(
+    async_client, monkeypatch, caplog
+):
+    """Post-refresh failover on an unbound single-account pool must also preserve
+    ``Retry-After: 5`` on a message-only usage-limit 429."""
+    await _import_account(async_client, "acc_stream_pr_usage_msg", "streamprusage@example.com")
+    seen_account_ids: list[str | None] = []
+    caplog.set_level("INFO", logger="app.modules.proxy.service")
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen_account_ids.append(account_id)
+        if len(seen_account_ids) == 1:
+            raise ProxyResponseError(401, openai_error("invalid_api_key", "token expired"))
+        raise ProxyResponseError(
+            429,
+            {"error": {"message": "The usage limit has been reached"}},
+            failure_phase="status",
+        )
+        yield  # pragma: no cover - makes this an async generator
+
+    async def fake_ensure_fresh(self, account, **kwargs):
+        del self, kwargs
+        return account
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh)
+
+    payload = {"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
+    async with async_client.stream(
+        "POST", "/backend-api/codex/responses", json=payload, headers=_NATIVE_CODEX_HEADERS
+    ) as resp:
+        body = json.loads(await resp.aread())
+        assert resp.status_code == 429
+        assert resp.headers["Retry-After"] == "5"
+
+    assert body == {"error": {"message": "The usage limit has been reached"}}
+    assert len(seen_account_ids) == 2
+    assert "phase=post_refresh failure_class=rate_limit action=failover_next" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_native_codex_stream_code_less_429_exhaustion_preserves_upstream_retry_after(async_client, monkeypatch):
     await _import_account(async_client, "acc_stream_burst_native_ra", "streamburstnativera@example.com")
     _seen, slept = _install_always_burst_upstream(monkeypatch, retry_after_seconds=3, retry_after_header="3")
@@ -1181,6 +1661,305 @@ async def test_native_codex_stream_code_less_429_retry_success_emits_no_capacity
     assert all(e.get("status") != "waiting_for_account_capacity" for e in events)
     assert seen_account_ids == ["acc_stream_burst_native_ok", "acc_stream_burst_native_ok"]
     assert 1.0 in slept
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_delivery", ["sse", "status"])
+@pytest.mark.parametrize("failure_code", ["usage_limit_reached", "quota_exceeded"])
+async def test_stream_first_event_429_with_owner_state_transparently_fails_over(
+    async_client, monkeypatch, failure_delivery, failure_code
+):
+    """A rejected request must not pin its replay to the exhausted account."""
+    await _import_account(async_client, "acc_sticky_429_a", "sticky429a@example.com")
+    await _import_account(async_client, "acc_sticky_429_b", "sticky429b@example.com")
+
+    seen_account_ids: list[str | None] = []
+    seen_inputs: list[object] = []
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen_account_ids.append(account_id)
+        seen_inputs.append(payload.input)
+        assert payload.model == "gpt-5.6-sol"
+        assert payload.reasoning is not None
+        assert payload.reasoning.effort == "xhigh"
+        if account_id == "acc_sticky_429_a":
+            if failure_delivery == "status":
+                raise ProxyResponseError(
+                    429,
+                    openai_error(failure_code, "usage limit reached"),
+                    failure_phase="status",
+                )
+            yield _sse_event(
+                {
+                    "type": "response.failed",
+                    "response": {"error": {"code": failure_code, "message": "usage limit reached"}},
+                }
+            )
+            return
+        yield _success_sse_event("resp_sticky_429_ok")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    payload = {
+        "model": "gpt-5.6-sol",
+        "reasoning": {"effort": "xhigh"},
+        "prompt_cache_key": "sticky-usage-limit-failover",
+        "instructions": "hi",
+        "input": [
+            {
+                "type": "message",
+                "id": "msg_first_user",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "first question"}],
+            },
+            {
+                "type": "message",
+                "id": "msg_previous_answer",
+                "role": "assistant",
+                "status": "completed",
+                "phase": "final_answer",
+                "content": [{"type": "output_text", "text": "previous answer"}],
+            },
+            {
+                "type": "reasoning",
+                "id": "rs_owner",
+                "encrypted_content": "owner-bound",
+                "summary": [],
+            },
+            {
+                "type": "message",
+                "id": "msg_owner",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}],
+            },
+        ],
+        "stream": True,
+    }
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as resp:
+        assert resp.status_code == 200
+        lines = [line async for line in resp.aiter_lines() if line]
+
+    events = _extract_events(lines)
+    completed = [event for event in events if event.get("type") == "response.completed"]
+    failed = [event for event in events if event.get("type") == "response.failed"]
+    assert len(completed) == 1
+    assert len(failed) == 0
+    assert seen_account_ids[:2] == ["acc_sticky_429_a", "acc_sticky_429_b"]
+    first_input = seen_inputs[0]
+    second_input = seen_inputs[1]
+    assert isinstance(first_input, list)
+    assert isinstance(second_input, list)
+    assert [item.get("type") for item in first_input if isinstance(item, dict)] == [
+        "message",
+        "message",
+        "reasoning",
+        "message",
+    ]
+    assert [item.get("type") for item in second_input if isinstance(item, dict)] == [
+        "message",
+        "message",
+        "message",
+    ]
+    assert all(isinstance(item, dict) and "id" not in item for item in second_input)
+
+
+@pytest.mark.asyncio
+async def test_stream_previsible_429_does_not_replay_unanchored_delta_owner_state(async_client, monkeypatch):
+    """Owner bookkeeping alone is not evidence of a complete portable transcript."""
+    await _import_account(async_client, "acc_delta_429_a", "delta429a@example.com")
+    await _import_account(async_client, "acc_delta_429_b", "delta429b@example.com")
+
+    seen_account_ids: list[str | None] = []
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen_account_ids.append(account_id)
+        if account_id == "acc_delta_429_a":
+            raise ProxyResponseError(
+                429,
+                openai_error("usage_limit_reached", "usage limit reached"),
+                failure_phase="status",
+            )
+        yield _success_sse_event("resp_delta_should_not_replay")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    payload = {
+        "model": "gpt-5.6-sol",
+        "reasoning": {"effort": "xhigh"},
+        "prompt_cache_key": "sticky-delta-usage-limit",
+        "instructions": "hi",
+        "input": [
+            {
+                "type": "reasoning",
+                "id": "rs_owner",
+                "encrypted_content": "owner-bound",
+                "summary": [],
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "continue"}],
+            },
+        ],
+        "stream": True,
+    }
+    response = await async_client.post("/backend-api/codex/responses", json=payload)
+
+    assert response.status_code == 429
+    assert response.json().get("error", {}).get("code") == "usage_limit_reached"
+    assert seen_account_ids == ["acc_delta_429_a"]
+
+
+@pytest.mark.asyncio
+async def test_stream_previsible_429_replays_scheduled_heartbeat_on_another_account(async_client, monkeypatch):
+    """Codex host heartbeats are fresh input, not an orphaned upstream tool result."""
+    await _import_account(async_client, "acc_heartbeat_429_a", "heartbeat429a@example.com")
+    await _import_account(async_client, "acc_heartbeat_429_b", "heartbeat429b@example.com")
+
+    seen_account_ids: list[str | None] = []
+    seen_inputs: list[object] = []
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen_account_ids.append(account_id)
+        seen_inputs.append(payload.input)
+        if account_id == "acc_heartbeat_429_a":
+            raise ProxyResponseError(
+                429,
+                openai_error("usage_limit_reached", "usage limit reached"),
+                failure_phase="status",
+            )
+        yield _success_sse_event("resp_heartbeat_429_ok")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    def heartbeat_item(item_id: str, turn_id: str) -> dict:
+        return {
+            "type": "function_call_output",
+            "id": item_id,
+            "name": "automation_update",
+            "namespace": "codex_app",
+            "output": (
+                "<heartbeat><automation_id>follow-pr</automation_id>"
+                "<current_time_iso>2026-09-04T13:58:17Z</current_time_iso></heartbeat>"
+            ),
+            "internal_chat_message_metadata_passthrough": {
+                "turn_id": turn_id,
+                "create_time": 1_788_526_697,
+            },
+        }
+
+    payload = {
+        "model": "gpt-5.6-sol",
+        "reasoning": {"effort": "xhigh"},
+        "prompt_cache_key": "scheduled-heartbeat-failover",
+        "instructions": "monitor the pull request",
+        "input": [
+            {"type": "message", "id": "msg_user", "role": "user", "content": "monitor this"},
+            {
+                "type": "message",
+                "id": "msg_first_answer",
+                "role": "assistant",
+                "status": "completed",
+                "phase": "final_answer",
+                "content": [{"type": "output_text", "text": "No actionable change."}],
+            },
+            heartbeat_item("host_heartbeat_old", "turn_old"),
+            {
+                "type": "message",
+                "id": "msg_latest_answer",
+                "role": "assistant",
+                "status": "completed",
+                "phase": "final_answer",
+                "content": [{"type": "output_text", "text": "Still waiting."}],
+            },
+            {
+                "type": "reasoning",
+                "id": "rs_owner",
+                "encrypted_content": "owner-bound",
+                "summary": [],
+            },
+            heartbeat_item("host_heartbeat_current", "turn_current"),
+        ],
+        "stream": True,
+    }
+
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as resp:
+        assert resp.status_code == 200
+        lines = [line async for line in resp.aiter_lines() if line]
+
+    events = _extract_events(lines)
+    assert len([event for event in events if event.get("type") == "response.completed"]) == 1
+    assert not [event for event in events if event.get("type") == "response.failed"]
+    assert seen_account_ids[:2] == ["acc_heartbeat_429_a", "acc_heartbeat_429_b"]
+    replay_input = seen_inputs[1]
+    assert isinstance(replay_input, list)
+    assert all(isinstance(item, dict) and "id" not in item for item in replay_input)
+    assert all(item.get("type") != "reasoning" for item in replay_input if isinstance(item, dict))
+    replay_message_roles = [
+        item.get("role") for item in replay_input if isinstance(item, dict) and item.get("type") in (None, "message")
+    ]
+    assert replay_message_roles == ["user", "assistant", "assistant"]
+    replay_heartbeats = [
+        item for item in replay_input if isinstance(item, dict) and item.get("namespace") == "codex_app"
+    ]
+    assert len(replay_heartbeats) == 2
+
+
+@pytest.mark.asyncio
+async def test_stream_previsible_429_does_not_replay_malformed_scheduled_heartbeat(
+    async_client,
+    monkeypatch,
+):
+    await _import_account(async_client, "acc_bad_heartbeat_429_a", "bad-heartbeat429a@example.com")
+    await _import_account(async_client, "acc_bad_heartbeat_429_b", "bad-heartbeat429b@example.com")
+
+    seen_account_ids: list[str | None] = []
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen_account_ids.append(account_id)
+        if account_id == "acc_bad_heartbeat_429_a":
+            raise ProxyResponseError(
+                429,
+                openai_error("usage_limit_reached", "usage limit reached"),
+                failure_phase="status",
+            )
+        yield _success_sse_event("resp_bad_heartbeat_should_not_replay")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    payload = {
+        "model": "gpt-5.6-sol",
+        "reasoning": {"effort": "xhigh"},
+        "prompt_cache_key": "malformed-scheduled-heartbeat",
+        "instructions": "monitor the pull request",
+        "input": [
+            {"type": "message", "id": "msg_user", "role": "user", "content": "monitor this"},
+            {
+                "type": "message",
+                "id": "msg_answer",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "Still waiting."}],
+            },
+            {
+                "type": "function_call_output",
+                "id": "host_heartbeat_malformed",
+                "name": "automation_update",
+                "namespace": "codex_app",
+                "output": "<heartbeat></heartbeat>trailing-data",
+                "internal_chat_message_metadata_passthrough": {
+                    "turn_id": "turn_current",
+                    "create_time": 1_788_526_697,
+                },
+            },
+        ],
+        "stream": True,
+    }
+    response = await async_client.post("/backend-api/codex/responses", json=payload)
+
+    assert response.status_code == 429
+    assert response.json().get("error", {}).get("code") == "usage_limit_reached"
+    assert seen_account_ids == ["acc_bad_heartbeat_429_a"]
 
 
 @pytest.mark.asyncio
@@ -1452,6 +2231,7 @@ async def test_stream_rate_limit_on_last_attempt_returns_actual_error(async_clie
                     "error": {
                         "code": "rate_limit_exceeded",
                         "message": "slow down",
+                        "resets_at": 1_700_003_600,
                     },
                 },
             }
@@ -1469,6 +2249,48 @@ async def test_stream_rate_limit_on_last_attempt_returns_actual_error(async_clie
     last_event = events[-1] if events else {}
     error = last_event.get("response", {}).get("error", {})
     assert error.get("code") != "no_accounts", "Client received generic no_accounts instead of actual error"
+    assert error.get("resets_at") == 1_700_003_600
+
+
+@pytest.mark.asyncio
+async def test_stream_post_refresh_exhaustion_preserves_fractional_reset(async_client, monkeypatch):
+    await _import_account(async_client, "acc_fractional_reset", "fractional-reset@example.com")
+    refresh_forces: list[bool] = []
+    upstream_accounts: list[str | None] = []
+    resets_at = 1_700_003_600.5
+    message = "Selected model is at capacity. Please try a different model."
+
+    async def fake_ensure_fresh(self, account, *, force=False, **kwargs):
+        refresh_forces.append(force)
+        return account
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        upstream_accounts.append(account_id)
+        if len(upstream_accounts) == 1:
+            raise ProxyResponseError(401, openai_error("invalid_api_key", "expired"))
+        raise ProxyResponseError(
+            400, {"error": {"code": "invalid_request_error", "message": message, "resets_at": resets_at}}
+        )
+        yield ""  # pragma: no cover
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(proxy_module, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 1)
+    monkeypatch.setattr(proxy_module, "_MAX_TRANSIENT_SAME_ACCOUNT_RETRIES", 1)
+
+    payload = {"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload) as response:
+        assert response.status_code == 200
+        events = _extract_events([line async for line in response.aiter_lines() if line])
+
+    assert refresh_forces == [False, True]
+    assert upstream_accounts == ["acc_fractional_reset", "acc_fractional_reset"]
+    failed = [event for event in events if event["type"] == "response.failed"]
+    assert len(failed) == 1
+    error = failed[0]["response"]["error"]
+    assert error["code"] == "invalid_request_error"
+    assert error["message"] == message
+    assert error["resets_at"] == resets_at
 
 
 @pytest.mark.asyncio
@@ -1707,6 +2529,216 @@ async def test_compact_500_exhausts_retries_then_failover(async_client, monkeypa
     b_calls = [aid for aid in seen_account_ids if aid == "acc_cfo_b"]
     assert len(a_calls) == 3
     assert len(b_calls) >= 1
+
+
+async def _create_metered_proxy_key(async_client, name: str) -> str:
+    """A proxy key that reserves usage, which is what defers the error-health write.
+
+    A reserving key's account-health penalties are held until the reservation
+    settles at the end of the request, so nothing benches the account mid-walk
+    and the exclusion set is the only thing deciding where the next attempt may
+    go. That is the shape the compact carve-out exists for.
+    """
+    async with SessionLocal() as session:
+        created = await ApiKeysService(ApiKeysRepository(session)).create_key(
+            ApiKeyCreateData(
+                name=name,
+                allowed_models=None,
+                limits=[LimitRuleInput(limit_type="total_tokens", limit_window="daily", max_value=10_000_000)],
+            )
+        )
+    current = await async_client.get("/api/settings")
+    assert current.status_code == 200
+    settings_payload = current.json()
+    settings_payload["apiKeyAuthEnabled"] = True
+    assert (await async_client.put("/api/settings", json=settings_payload)).status_code == 200
+    return created.key
+
+
+async def _run_compact_500_pool_walk(
+    async_client, monkeypatch, name: str, body: OpenAIErrorEnvelope
+) -> tuple[int, list[str | None]]:
+    account_slug = f"acc_{name}"
+    await _import_account(async_client, account_slug, f"{name}@example.com")
+    key = await _create_metered_proxy_key(async_client, name)
+
+    seen_account_ids: list[str | None] = []
+
+    async def fake_compact(payload, headers, access_token, account_id):
+        seen_account_ids.append(account_id)
+        if len(seen_account_ids) <= 3:
+            raise ProxyResponseError(500, body, failure_phase="status")
+        return CompactResponsePayload.model_validate({"object": "response.compaction", "output": []})
+
+    monkeypatch.setattr(proxy_module, "core_compact_responses", fake_compact)
+
+    payload = {"model": "gpt-5.1", "instructions": "hi", "input": []}
+    response = await async_client.post(
+        "/backend-api/codex/responses/compact",
+        json=payload,
+        headers={"Authorization": f"Bearer {key}"},
+    )
+    return response.status_code, seen_account_ids
+
+
+@pytest.mark.asyncio
+async def test_compact_capacity_500_keeps_the_only_account_in_the_walk(async_client, monkeypatch):
+    """Compact answers this at the same point in its own loop, and must answer it the same way.
+
+    One account, at capacity for the requested model. Excluding it would leave the walk with no
+    candidate at all and turn a momentary model condition into a failed request; keeping it gives
+    the compact a second pass, which is the one that succeeds.
+    """
+    status_code, seen_account_ids = await _run_compact_500_pool_walk(
+        async_client, monkeypatch, "compactcapwalk", _CAPACITY_500_BODY
+    )
+
+    assert status_code == 200
+    assert len(seen_account_ids) == 4
+
+    from app.dependencies import get_proxy_service_for_app
+
+    account_id = generate_unique_account_id("acc_compactcapwalk", "compactcapwalk@example.com")
+    balancer = get_proxy_service_for_app(async_client._transport.app)._load_balancer
+    runtime = balancer._runtime[account_id]
+    assert runtime.error_count == 0
+    assert sum(failures for _, failures in (runtime.outcome_buckets or {}).values()) == 3
+
+
+@pytest.mark.asyncio
+async def test_compact_ordinary_500_spends_the_account_it_walks(async_client, monkeypatch):
+    """The same shape with an ordinary 5xx body: the account leaves the walk and the pool is out."""
+    status_code, seen_account_ids = await _run_compact_500_pool_walk(
+        async_client, monkeypatch, "compactplainwalk", _ORDINARY_500_BODY
+    )
+
+    assert status_code == 500
+    assert len(seen_account_ids) == 3
+
+
+async def _run_compact_429_pool_walk(
+    async_client, monkeypatch, name: str, body: OpenAIErrorEnvelope
+) -> tuple[int, list[str | None]]:
+    """The compact failover tail rather than its HTTP 500 branch.
+
+    A 429 skips the same-account transient loop the 500 branch owns and reaches
+    the failover decision at the end of the handler, which is where compact
+    makes its own account-selection answer for everything that is not a 500.
+    """
+    account_slug = f"acc_{name}"
+    await _import_account(async_client, account_slug, f"{name}@example.com")
+    key = await _create_metered_proxy_key(async_client, name)
+
+    seen_account_ids: list[str | None] = []
+
+    async def fake_compact(payload, headers, access_token, account_id):
+        seen_account_ids.append(account_id)
+        if len(seen_account_ids) == 1:
+            raise ProxyResponseError(429, body, failure_phase="status")
+        return CompactResponsePayload.model_validate({"object": "response.compaction", "output": []})
+
+    monkeypatch.setattr(proxy_module, "core_compact_responses", fake_compact)
+
+    payload = {"model": "gpt-5.1", "instructions": "hi", "input": []}
+    response = await async_client.post(
+        "/backend-api/codex/responses/compact",
+        json=payload,
+        headers={"Authorization": f"Bearer {key}"},
+    )
+    return response.status_code, seen_account_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 500, 503])
+@pytest.mark.parametrize("capacity", [False, True])
+async def test_compact_capacity_does_not_back_off_the_first_account(async_client, monkeypatch, status, capacity):
+    from app.core.balancer import ERROR_BACKOFF_THRESHOLD
+    from app.dependencies import get_proxy_service_for_app
+
+    account_ids = {
+        name: await _import_account(async_client, name, f"{name}@example.com")
+        for name in ("acc_capacity_first", "acc_capacity_second")
+    }
+    assert (await async_client.put("/api/settings", json={"routingStrategy": "sequential_drain"})).status_code == 200
+    balancer = get_proxy_service_for_app(async_client._transport.app)._load_balancer
+    seen: list[str | None] = []
+    health_before_success: list[tuple[int, float | None]] = []
+    failed_attempts = 3 if status == 500 else 1
+
+    async def fake_compact(payload, headers, access_token, account_id):
+        seen.append(account_id)
+        if len(seen) == 1:
+            runtime = balancer._runtime[account_ids[account_id]]
+            runtime.error_count = ERROR_BACKOFF_THRESHOLD - 1
+            runtime.last_error_at = balancer._clock.time()
+        if len(seen) <= failed_attempts:
+            body = _CAPACITY_500_BODY if capacity else _ORDINARY_500_BODY
+            raise ProxyResponseError(status, body, failure_phase="status")
+        first_account = seen[0]
+        assert first_account is not None
+        runtime = balancer._runtime[account_ids[first_account]]
+        health_before_success.append((runtime.error_count, runtime.burst_backoff_until))
+        return CompactResponsePayload.model_validate({"object": "response.compaction", "output": []})
+
+    monkeypatch.setattr(proxy_module, "core_compact_responses", fake_compact)
+    response = await async_client.post(
+        "/backend-api/codex/responses/compact",
+        json={"model": "gpt-5.1", "instructions": "hi", "input": []},
+    )
+
+    assert response.status_code == 200
+    first, *_, final = seen
+    assert first is not None and seen[:-1] == [first] * failed_attempts
+    assert (final == first) is capacity
+    outcomes = balancer._runtime[account_ids[first]].outcome_buckets
+    assert outcomes is not None and sum(failures for _, failures in outcomes.values()) == failed_attempts
+    [(error_count, burst_backoff_until)] = health_before_success
+    if capacity:
+        assert error_count == ERROR_BACKOFF_THRESHOLD - 1
+        assert burst_backoff_until is None
+    else:
+        assert error_count == ERROR_BACKOFF_THRESHOLD - 1 + failed_attempts
+        assert (burst_backoff_until is not None) is (status == 429)
+
+
+@pytest.mark.asyncio
+async def test_compact_capacity_429_keeps_the_only_account_in_the_walk(async_client, monkeypatch):
+    """The compact failover tail owes the same answer its 500 branch gives.
+
+    One account, rejected for the requested model rather than for itself. The tail is reached
+    only by rejections the 500 branch never sees, so the carve-out has to be made a second time
+    here -- and without it the single candidate is spent and the compact fails outright.
+    """
+    health_calls: list[str] = []
+    record_health = proxy_module.ProxyService._handle_stream_error
+
+    async def capture_health(self, account, error, code, **kwargs):
+        health_calls.append(account.chatgpt_account_id)
+        return await record_health(self, account, error, code, **kwargs)
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_stream_error", capture_health)
+    status_code, seen_account_ids = await _run_compact_429_pool_walk(
+        async_client, monkeypatch, "compactcap429walk", _CAPACITY_429_BODY
+    )
+
+    assert status_code == 200
+    assert len(seen_account_ids) == 2
+    assert health_calls == [seen_account_ids[0]]
+
+
+@pytest.mark.asyncio
+async def test_compact_ordinary_429_spends_the_account_it_walks(async_client, monkeypatch):
+    """The carve-out at the tail is exactly the capacity case.
+
+    A code-less 429 with an ordinary body is the burst rejection the walk moves off: the account
+    leaves the walk, the only candidate is gone, and the second dispatch never happens.
+    """
+    status_code, seen_account_ids = await _run_compact_429_pool_walk(
+        async_client, monkeypatch, "compactplain429walk", {"error": {"message": "Rate limit exceeded"}}
+    )
+
+    assert status_code != 200
+    assert len(seen_account_ids) == 1
 
 
 @pytest.mark.asyncio
@@ -2045,3 +3077,225 @@ async def test_stream_reasoning_replay_rejection_counted_once_for_status_and_ter
         assert len(terminal) == 1
 
     assert counter.inc.call_count == expected_increments
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keyed", [False, True])
+@pytest.mark.parametrize(
+    ("batch_kinds", "expected_ordinary_calls", "expected_capacity_calls", "expected_completed"),
+    [
+        (("ordinary", "ordinary", "capacity"), [2], [1], True),
+        (("capacity", "capacity", "ordinary"), [1], [2], False),
+    ],
+)
+async def test_stream_mixed_ordinary_and_capacity_500_batch_records_per_attempt_health(
+    async_client,
+    monkeypatch,
+    keyed: bool,
+    batch_kinds: tuple[str, str, str],
+    expected_ordinary_calls: list[int],
+    expected_capacity_calls: list[int],
+    expected_completed: bool,
+):
+    """Each same-account attempt in a mixed 500 batch must write its own health class
+    while the final attempt still decides walk exclusion."""
+    from app.dependencies import get_proxy_service_for_app
+
+    slug = f"stream_mixed_{int(keyed)}_{'_'.join(batch_kinds)}"
+    account_id = await _import_account(async_client, f"acc_{slug}", f"{slug}@example.com")
+    headers = {}
+    if keyed:
+        key = await _create_metered_proxy_key(async_client, slug)
+        headers["Authorization"] = f"Bearer {key}"
+
+    balancer = get_proxy_service_for_app(async_client._transport.app)._load_balancer
+    ordinary_counts: list[int] = []
+    capacity_counts: list[int] = []
+    orig_record_errors = balancer.record_errors
+    orig_record_capacity = balancer.record_model_capacity_errors
+
+    async def spy_record_errors(account, count: int, **kwargs):
+        if account.id == account_id:
+            ordinary_counts.append(count)
+        return await orig_record_errors(account, count, **kwargs)
+
+    async def spy_record_capacity(account, count: int = 1):
+        if account.id == account_id:
+            capacity_counts.append(count)
+        return await orig_record_capacity(account, count)
+
+    monkeypatch.setattr(balancer, "record_errors", spy_record_errors)
+    monkeypatch.setattr(balancer, "record_model_capacity_errors", spy_record_capacity)
+
+    seen_account_ids: list[str | None] = []
+
+    async def fake_stream(payload, req_headers, access_token, acct_id, base_url=None, raise_for_status=False):
+        seen_account_ids.append(acct_id)
+        attempt_idx = len(seen_account_ids) - 1
+        if attempt_idx < len(batch_kinds):
+            body = _CAPACITY_500_BODY if batch_kinds[attempt_idx] == "capacity" else _ORDINARY_500_BODY
+            raise ProxyResponseError(500, body, failure_phase="status")
+        yield _success_sse_event(f"resp_{slug}_ok")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(streaming_retry_module, "backoff_seconds", lambda _attempt: 0.0)
+
+    payload = {"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=payload, headers=headers) as resp:
+        if expected_completed:
+            assert resp.status_code == 200
+            lines = [line async for line in resp.aiter_lines() if line]
+            events = _extract_events(lines)
+            completed = [event for event in events if event.get("type") == "response.completed"]
+            assert len(completed) == 1
+        else:
+            await resp.aread()
+            assert resp.status_code == 500
+    assert len(seen_account_ids) == (4 if expected_completed else 3)
+    assert ordinary_counts == expected_ordinary_calls
+    assert capacity_counts == expected_capacity_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keyed", [False, True])
+@pytest.mark.parametrize(
+    ("batch_kinds", "expected_ordinary_calls", "expected_capacity_calls", "expected_status"),
+    [
+        (("ordinary", "ordinary", "capacity"), [2], [1], 200),
+        (("capacity", "capacity", "ordinary"), [1], [2], 500),
+    ],
+)
+async def test_compact_mixed_ordinary_and_capacity_500_batch_records_per_attempt_health(
+    async_client,
+    monkeypatch,
+    keyed: bool,
+    batch_kinds: tuple[str, str, str],
+    expected_ordinary_calls: list[int],
+    expected_capacity_calls: list[int],
+    expected_status: int,
+):
+    """Compact mixed 500 batches must flush ordinary and capacity retry counts separately."""
+    from app.dependencies import get_proxy_service_for_app
+
+    slug = f"compact_mixed_{int(keyed)}_{'_'.join(batch_kinds)}"
+    account_id = await _import_account(async_client, f"acc_{slug}", f"{slug}@example.com")
+    headers = {}
+    if keyed:
+        key = await _create_metered_proxy_key(async_client, slug)
+        headers["Authorization"] = f"Bearer {key}"
+
+    balancer = get_proxy_service_for_app(async_client._transport.app)._load_balancer
+    ordinary_counts: list[int] = []
+    capacity_counts: list[int] = []
+    orig_record_errors = balancer.record_errors
+    orig_record_capacity = balancer.record_model_capacity_errors
+
+    async def spy_record_errors(account, count: int, **kwargs):
+        if account.id == account_id:
+            ordinary_counts.append(count)
+        return await orig_record_errors(account, count, **kwargs)
+
+    async def spy_record_capacity(account, count: int = 1):
+        if account.id == account_id:
+            capacity_counts.append(count)
+        return await orig_record_capacity(account, count)
+
+    monkeypatch.setattr(balancer, "record_errors", spy_record_errors)
+    monkeypatch.setattr(balancer, "record_model_capacity_errors", spy_record_capacity)
+
+    seen_account_ids: list[str | None] = []
+
+    async def fake_compact(payload, req_headers, access_token, acct_id):
+        seen_account_ids.append(acct_id)
+        attempt_idx = len(seen_account_ids) - 1
+        if attempt_idx < len(batch_kinds):
+            body = _CAPACITY_500_BODY if batch_kinds[attempt_idx] == "capacity" else _ORDINARY_500_BODY
+            raise ProxyResponseError(500, body, failure_phase="status")
+        return CompactResponsePayload.model_validate({"object": "response.compaction", "output": []})
+
+    monkeypatch.setattr(proxy_module, "core_compact_responses", fake_compact)
+    monkeypatch.setattr(compact_module, "backoff_seconds", lambda _attempt: 0.0)
+
+    response = await async_client.post(
+        "/backend-api/codex/responses/compact",
+        json={"model": "gpt-5.1", "instructions": "hi", "input": []},
+        headers=headers,
+    )
+    assert response.status_code == expected_status
+    assert ordinary_counts == expected_ordinary_calls
+    assert capacity_counts == expected_capacity_calls
+
+
+@pytest.mark.asyncio
+async def test_post_refresh_mixed_ordinary_and_capacity_batch_records_per_attempt_health(
+    async_client,
+    monkeypatch,
+):
+    """Post-refresh mixed transient batch (ordinary connect + capacity + capacity) must
+    flush 1 ordinary error and 2 capacity errors without conflating them."""
+    from app.dependencies import get_proxy_service_for_app
+
+    slug = "stream_pr_mixed"
+    account_id = await _import_account(async_client, f"acc_{slug}", f"{slug}@example.com")
+    key = await _create_metered_proxy_key(async_client, slug)
+
+    balancer = get_proxy_service_for_app(async_client._transport.app)._load_balancer
+    ordinary_counts: list[int] = []
+    capacity_counts: list[int] = []
+    orig_record_errors = balancer.record_errors
+    orig_record_capacity = balancer.record_model_capacity_errors
+
+    async def spy_record_errors(account, count: int, **kwargs):
+        if account.id == account_id:
+            ordinary_counts.append(count)
+        return await orig_record_errors(account, count, **kwargs)
+
+    async def spy_record_capacity(account, count: int = 1):
+        if account.id == account_id:
+            capacity_counts.append(count)
+        return await orig_record_capacity(account, count)
+
+    monkeypatch.setattr(balancer, "record_errors", spy_record_errors)
+    monkeypatch.setattr(balancer, "record_model_capacity_errors", spy_record_capacity)
+
+    seen_account_ids: list[str | None] = []
+
+    async def fake_stream(payload, req_headers, access_token, acct_id, base_url=None, raise_for_status=False):
+        seen_account_ids.append(acct_id)
+        idx = len(seen_account_ids)
+        if idx == 1:
+            raise ProxyResponseError(401, openai_error("invalid_api_key", "token expired"))
+        if idx == 2:
+            raise ProxyResponseError(
+                500,
+                openai_error("server_error", "Internal server error"),
+                failure_phase="connect",
+            )
+        if idx in (3, 4):
+            raise ProxyResponseError(500, _CAPACITY_500_BODY, failure_phase="status")
+        yield _success_sse_event("resp_pr_mixed_ok")
+
+    async def fake_ensure_fresh(self, account, **kwargs):
+        del self, kwargs
+        return account
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh)
+    monkeypatch.setattr(streaming_retry_module, "backoff_seconds", lambda _attempt: 0.0)
+
+    payload = {"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json=payload,
+        headers={"Authorization": f"Bearer {key}"},
+    ) as resp:
+        assert resp.status_code == 200
+        lines = [line async for line in resp.aiter_lines() if line]
+    events = _extract_events(lines)
+    assert len([event for event in events if event.get("type") == "response.completed"]) == 1
+    assert len(seen_account_ids) == 5
+    # First 1 is the initial 401 before forced refresh; second 1 is the
+    # post-refresh retried ordinary connect failure flushed after settlement.
+    assert ordinary_counts == [1, 1]
+    assert capacity_counts == [1, 1]

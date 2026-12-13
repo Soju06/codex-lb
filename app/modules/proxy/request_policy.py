@@ -584,8 +584,15 @@ def sanitize_source_chat_payload(
             payload.pop(key, None)
 
 
+def _is_blank_chat_reasoning_effort(value: JsonValue) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
 def _materialize_disabled_chat_thinking(payload: dict[str, JsonValue]) -> None:
     """Replace string ``thinking`` with canonical ``reasoning_effort: "disabled"``."""
+    for key in ("reasoning_effort", "reasoningEffort"):
+        if key in payload and _is_blank_chat_reasoning_effort(payload[key]):
+            payload.pop(key, None)
     payload.pop("thinking", None)
     if (
         "reasoning_effort" not in payload
@@ -620,7 +627,7 @@ def _normalize_persistent_chat_wire_reasoning(payload: dict[str, JsonValue]) -> 
         reasoning = payload.get("reasoning")
         if "reasoning_effort" not in payload and "reasoningEffort" not in payload and isinstance(reasoning, dict):
             existing_effort = reasoning.get("effort")
-            if not (isinstance(existing_effort, str) and existing_effort.strip()):
+            if _is_blank_chat_reasoning_effort(existing_effort):
                 payload["reasoning"] = {**reasoning, "effort": "disabled"}
 
 

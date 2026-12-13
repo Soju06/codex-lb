@@ -1657,6 +1657,39 @@ def test_source_chat_persistent_wire_normalization_without_allowlist_preserves_d
     assert enforced_payload == {"reasoning_effort": "low", "reasoning": {"effort": "low"}}
 
 
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"reasoning_effort": "", "thinking": "persistent"}, {"reasoning_effort": "disabled"}),
+        ({"reasoningEffort": "  ", "thinking": "persistent"}, {"reasoning_effort": "disabled"}),
+        ({"reasoning_effort": None, "thinking": "persistent"}, {"reasoning_effort": "disabled"}),
+        ({"reasoning": {"effort": ""}, "thinking": "persistent"}, {"reasoning": {"effort": "disabled"}}),
+        (
+            {"reasoning_effort": "", "reasoning": {"effort": "low"}, "thinking": "persistent"},
+            {"reasoning": {"effort": "low"}},
+        ),
+        ({"reasoning_effort": "low", "thinking": "persistent"}, {"reasoning_effort": "low"}),
+    ],
+)
+def test_source_chat_persistent_wire_normalization_treats_blank_effort_aliases_as_absent(
+    payload: dict[str, JsonValue],
+    expected: dict[str, JsonValue],
+) -> None:
+    unrestricted_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-unrestricted-blank-effort",
+            enforced_model=None,
+            enforced_reasoning_effort=None,
+            allowed_reasoning_efforts=None,
+            enforced_service_tier=None,
+        ),
+    )
+
+    apply_api_key_enforcement_to_chat_payload(payload, unrestricted_key)
+    assert payload == expected
+
+
 def test_persistent_configuration_update_preserves_raw_tool_output_ids_for_replay_safety() -> None:
     request = ResponsesRequest.model_validate(
         {

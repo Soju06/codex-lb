@@ -62259,3 +62259,244 @@ async def test_compact_responses_native_dispatch_timeout_surfaces_account_neutra
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert request_logs.calls[0]["error_code"] == "proxy_network_unavailable"
     assert request_logs.calls[0]["account_id"] == account_one.id
+
+
+@pytest.mark.asyncio
+async def test_compact_api_key_quarantines_before_failover_and_upgrades_stale_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.test_proxy_load_balancer_refresh import (
+        StubAccountsRepository,
+        StubAdditionalUsageRepository,
+        StubStickySessionsRepository,
+        StubUsageRepository,
+    )
+
+    settings = _make_proxy_settings()
+    request_logs = _RequestLogsRecorder()
+    encryptor = TokenEncryptor()
+    rt_v1 = encryptor.encrypt("compact-rt-v1")
+    at_v1 = encryptor.encrypt("compact-at-v1")
+
+    db_account_a = _make_account("acc_compact_quarantine_a")
+    db_account_a.status = AccountStatus.REAUTH_REQUIRED
+    db_account_a.deactivation_reason = "Refresh token invalidated - re-login required"
+    db_account_a.refresh_token_encrypted = rt_v1
+    db_account_a.access_token_encrypted = at_v1
+
+    stale_account_a = _make_account("acc_compact_quarantine_a")
+    stale_account_a.status = AccountStatus.ACTIVE
+    stale_account_a.deactivation_reason = None
+    stale_account_a.refresh_token_encrypted = rt_v1
+    stale_account_a.access_token_encrypted = at_v1
+
+    account_b = _make_account("acc_compact_quarantine_b")
+    accounts_repo = StubAccountsRepository([db_account_a, account_b])
+
+    @asynccontextmanager
+    async def repo_factory() -> AsyncGenerator[ProxyRepositories]:
+        capability_lineage = AsyncMock(spec=CapabilityLineageRepository)
+        capability_lineage.is_required.return_value = False
+        yield ProxyRepositories(
+            accounts=accounts_repo,
+            usage=cast(UsageRepository, StubUsageRepository(primary={}, secondary={})),
+            request_logs=cast(RequestLogsRepository, request_logs),
+            sticky_sessions=cast(StickySessionsRepository, StubStickySessionsRepository()),
+            api_keys=cast(ApiKeysRepository, AsyncMock()),
+            additional_usage=cast(AdditionalUsageRepository, StubAdditionalUsageRepository()),
+            capability_lineage=capability_lineage,
+        )
+
+    service = proxy_service.ProxyService(repo_factory)
+    api_key = _make_api_key_data("key_compact_quarantine")
+    reservation = proxy_service.ApiKeyUsageReservationData(
+        reservation_id="resv_compact_quarantine",
+        key_id=api_key.id,
+        model="gpt-5.1",
+    )
+
+    timeline: list[str] = []
+    seen_excluded_account_ids: list[set[str]] = []
+    orig_quarantine = proxy_compact_service.quarantine_permanent_failure
+    orig_mark_perm = service._load_balancer.mark_permanent_failure
+
+    async def tracked_quarantine(load_balancer: Any, account: Account, code: str) -> bool:
+        result = await orig_quarantine(load_balancer, account, code)
+        timeline.append(f"quarantine:{account.id}:{code}:{result}")
+        return result
+
+    async def tracked_mark_perm(account: Account, code: str) -> bool:
+        result = await orig_mark_perm(account, code)
+        timeline.append(f"mark:{account.id}:{code}:{result}")
+        return result
+
+    async def settle_compact_api_key_usage(**_kwargs: object) -> None:
+        timeline.append("settle")
+
+    async def ensure_fresh(target: Account, **kwargs: object) -> Account:
+        if target.id == stale_account_a.id and kwargs.get("force"):
+            raise RefreshError("refresh_token_invalidated", "Refresh token was revoked", True)
+        return target
+
+    async def fake_compact(payload: object, headers: object, access_token: object, account_id: str | None) -> Any:
+        del payload, headers, access_token
+        if account_id == stale_account_a.chatgpt_account_id:
+            timeline.append("upstream_a_401")
+            raise proxy_module.ProxyResponseError(
+                401,
+                openai_error("token_expired", "access token expired"),
+                failure_phase="status",
+            )
+        # While replacement compact runs on B (before settlement!), A must already be
+        # locally quarantined AND upgraded in DB so concurrent requests cannot pick A.
+        assert account_cache_module.is_account_routing_unavailable(stale_account_a.id) is True
+        assert db_account_a.deactivation_reason == "Authentication token expired - re-login required"
+        concurrent_pick = await load_balancer_module.LoadBalancer(repo_factory).select_account()
+        assert concurrent_pick.account is not None
+        assert concurrent_pick.account.id == account_b.id
+        timeline.append("upstream_b_ok")
+        return CompactResponsePayload.model_validate({"object": "response.compaction", "output": []})
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_compact_service, "quarantine_permanent_failure", tracked_quarantine)
+    monkeypatch.setattr(service._load_balancer, "mark_permanent_failure", tracked_mark_perm)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(side_effect=ensure_fresh))
+    monkeypatch.setattr(service, "_settle_compact_api_key_usage", AsyncMock(side_effect=settle_compact_api_key_usage))
+    monkeypatch.setattr(proxy_service, "core_compact_responses", fake_compact)
+    _install_two_account_selection(monkeypatch, service, stale_account_a, account_b, seen_excluded_account_ids)
+
+    payload = ResponsesCompactRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": []})
+    try:
+        result = await service.compact_responses(
+            payload,
+            {"session_id": "sid-compact-quarantine"},
+            api_key=api_key,
+            api_key_reservation=reservation,
+        )
+        assert result.object == "response.compaction"
+        assert timeline == [
+            "upstream_a_401",
+            f"quarantine:{stale_account_a.id}:token_expired:True",
+            "upstream_b_ok",
+            "settle",
+            f"mark:{stale_account_a.id}:token_expired:True",
+        ]
+        assert db_account_a.status == AccountStatus.REAUTH_REQUIRED
+        assert db_account_a.deactivation_reason == "Authentication token expired - re-login required"
+        assert account_cache_module.is_account_routing_unavailable(stale_account_a.id) is True
+    finally:
+        account_cache_module.clear_account_routing_unavailable(stale_account_a.id)
+
+
+@pytest.mark.asyncio
+async def test_stream_with_retry_effective_code_upgrades_stale_snapshot_only_for_matching_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.test_proxy_load_balancer_refresh import (
+        StubAccountsRepository,
+        StubAdditionalUsageRepository,
+        StubStickySessionsRepository,
+        StubUsageRepository,
+    )
+
+    settings = _make_proxy_settings()
+    encryptor = TokenEncryptor()
+    rt_v1 = encryptor.encrypt("stream-rt-v1")
+    at_v1 = encryptor.encrypt("stream-at-v1")
+
+    for rotate_credentials in (False, True):
+        request_logs = _RequestLogsRecorder()
+        acc_id = f"acc_stream_stale_{'neg' if rotate_credentials else 'pos'}"
+        db_account_a = _make_account(acc_id)
+        db_account_a.status = AccountStatus.ACTIVE if rotate_credentials else AccountStatus.REAUTH_REQUIRED
+        db_account_a.deactivation_reason = (
+            None if rotate_credentials else "Refresh token invalidated - re-login required"
+        )
+        db_account_a.refresh_token_encrypted = encryptor.encrypt("stream-rt-v2") if rotate_credentials else rt_v1
+        db_account_a.access_token_encrypted = encryptor.encrypt("stream-at-v2") if rotate_credentials else at_v1
+
+        stale_account_a = _make_account(acc_id)
+        stale_account_a.status = AccountStatus.ACTIVE
+        stale_account_a.deactivation_reason = None
+        stale_account_a.refresh_token_encrypted = rt_v1
+        stale_account_a.access_token_encrypted = at_v1
+
+        account_b = _make_account(f"{acc_id}_b")
+        accounts_repo = StubAccountsRepository([db_account_a, account_b])
+
+        @asynccontextmanager
+        async def repo_factory() -> AsyncGenerator[ProxyRepositories]:
+            capability_lineage = AsyncMock(spec=CapabilityLineageRepository)
+            capability_lineage.is_required.return_value = False
+            yield ProxyRepositories(
+                accounts=accounts_repo,
+                usage=cast(UsageRepository, StubUsageRepository(primary={}, secondary={})),
+                request_logs=cast(RequestLogsRepository, request_logs),
+                sticky_sessions=cast(StickySessionsRepository, StubStickySessionsRepository()),
+                api_keys=cast(ApiKeysRepository, AsyncMock()),
+                additional_usage=cast(AdditionalUsageRepository, StubAdditionalUsageRepository()),
+                capability_lineage=capability_lineage,
+            )
+
+        service = proxy_service.ProxyService(repo_factory)
+
+        async def select_account(_deadline: float, **kwargs: object) -> AccountSelection:
+            excluded = cast(set[str], kwargs["exclude_account_ids"])
+            return AccountSelection(
+                account=account_b if stale_account_a.id in excluded else stale_account_a,
+                error_message=None,
+            )
+
+        async def ensure_fresh(target: Account, *, force: bool = False, **_kwargs: object) -> Account:
+            if target.id == stale_account_a.id and force:
+                raise RefreshError("refresh_token_invalidated", "Refresh token was revoked", True)
+            return target
+
+        async def fake_stream_once(account: Account, *_args: object, **_kwargs: object):
+            if account.id == stale_account_a.id:
+                raise proxy_module.ProxyResponseError(401, openai_error("token_expired", "expired access token"))
+            yield 'data: {"type":"response.completed","response":{"id":"resp_stream_stale_ok"}}\n\n'
+
+        monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+        monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+        monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 2)
+        monkeypatch.setattr(service, "_ensure_fresh_with_budget", ensure_fresh)
+        monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+        monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+
+        payload = ResponsesRequest.model_validate(
+            {
+                "model": "gpt-5.6-sol",
+                "instructions": "hi",
+                "input": [{"type": "message", "role": "user", "content": "hi"}],
+                "stream": True,
+            }
+        )
+        try:
+            chunks = [
+                chunk
+                async for chunk in service._stream_with_retry(
+                    payload,
+                    {"session_id": f"sid-stream-stale-{rotate_credentials}"},
+                    codex_session_affinity=False,
+                    propagate_http_errors=False,
+                    openai_cache_affinity=False,
+                    api_key=None,
+                    api_key_reservation=None,
+                    suppress_text_done_events=False,
+                    request_transport="http",
+                    upstream_stream_transport_override="http",
+                )
+            ]
+            assert json.loads(chunks[-1].split("data: ", 1)[1])["response"]["id"] == "resp_stream_stale_ok"
+            if rotate_credentials:
+                assert db_account_a.status == AccountStatus.ACTIVE
+                assert db_account_a.deactivation_reason is None
+                assert account_cache_module.is_account_routing_unavailable(acc_id) is False
+            else:
+                assert db_account_a.status == AccountStatus.REAUTH_REQUIRED
+                assert db_account_a.deactivation_reason == "Authentication token expired - re-login required"
+                assert account_cache_module.is_account_routing_unavailable(acc_id) is True
+        finally:
+            account_cache_module.clear_account_routing_unavailable(acc_id)

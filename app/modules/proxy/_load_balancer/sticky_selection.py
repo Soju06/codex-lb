@@ -932,7 +932,9 @@ async def run_sticky_selection_path(
                     # about an ambiguous conversation owner, not a locality
                     # preference, so a caller cannot waive it.
                     and not reallocate_sticky
-                    and any(state.account_id == sticky_existing_account_id for state in states)
+                    and any(
+                        state.account_id == sticky_existing_account_id and not state.blocks_routing for state in states
+                    )
                     and not any(state.account_id == sticky_existing_account_id for state in selection_states)
                 )
             )
@@ -954,15 +956,15 @@ async def run_sticky_selection_path(
                 # while its persisted status is still recoverable -- keeps its
                 # mapping. Same rule as bare-session cap spillover: serve the
                 # alternate for this request so the conversation returns to
-                # its warm owner next turn. A PAUSED/DEACTIVATED owner or one
-                # outside the request's continuity scope is still rebound.
-                # The PAUSED/DEACTIVATED half of that rule needs no test here:
-                # ``_selectable_accounts`` drops both before ``_build_states``,
-                # so such an owner never reaches ``states`` and this predicate
-                # is already false for it. Only the exclusion arm below can see
-                # an owner outside that filter, and it checks the status.
+                # its warm owner next turn. A PAUSED/DEACTIVATED owner, a
+                # routing-blocked REAUTH_REQUIRED owner, or one outside the
+                # request's continuity scope is still rebound.
+                # ``_selectable_accounts`` drops PAUSED/DEACTIVATED before
+                # ``_build_states``, while routing-blocked REAUTH_REQUIRED
+                # stays in ``states`` with ``state.blocks_routing = True``, so
+                # both arms must check routing-block state explicitly.
                 preserve_reason_request_local = any(
-                    state.account_id == sticky_existing_account_id for state in states
+                    state.account_id == sticky_existing_account_id and not state.blocks_routing for state in states
                 ) or (
                     sticky_existing_account_id in request.exclude_account_ids
                     and any(

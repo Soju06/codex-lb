@@ -20,6 +20,7 @@ from app.core.balancer import (
     RoutingStrategy,
     effective_forced_refresh_permanent_code,
     failover_decision,
+    permanent_failure_code_blocks_routing,
 )
 from app.core.clients.proxy import (
     ProxyResponseError,
@@ -56,7 +57,12 @@ from app.modules.api_keys.service import (
     ApiKeyRequestUsageBudget,
     ApiKeyUsageReservationData,
 )
-from app.modules.proxy._service.support import _request_log_client_fields, _RequestLogFailureMetadata
+from app.modules.proxy._load_balancer.quarantine import quarantine_permanent_failure
+from app.modules.proxy._service.support import (
+    _request_log_client_fields,
+    _RequestLogFailureMetadata,
+    is_claim_contention_unpenalized,
+)
 from app.modules.proxy.affinity import (
     _affinity_with_payload_continuity,
     _AffinityPolicy,
@@ -1102,6 +1108,11 @@ class _CompactMixin:
             failed_exc: ProxyResponseError,
         ) -> None:
             if api_key is not None and api_key_reservation is not None:
+                if not is_claim_contention_unpenalized(failed_exc):
+                    failed_code = _proxy_response_error_code(failed_exc)
+                    if permanent_failure_code_blocks_routing(failed_code):
+                        assert failed_code is not None
+                        await quarantine_permanent_failure(proxy._load_balancer, failed_account, failed_code)
                 deferred_proxy_health.append((failed_account, failed_exc))
                 return
             await proxy._handle_proxy_error(failed_account, failed_exc)
@@ -1111,6 +1122,12 @@ class _CompactMixin:
             failed_code: str,
         ) -> None:
             if api_key is not None and api_key_reservation is not None:
+                if permanent_failure_code_blocks_routing(failed_code):
+                    # Publish a guarded, reason-only quarantine before failover
+                    # so concurrent requests cannot select this account while
+                    # replacement processing runs. The final REAUTH_REQUIRED
+                    # health write remains owned by post-settlement flushing.
+                    await quarantine_permanent_failure(proxy._load_balancer, failed_account, failed_code)
                 deferred_permanent_health.append((failed_account, failed_code))
                 return
             await proxy._load_balancer.mark_permanent_failure(failed_account, failed_code)
@@ -1122,6 +1139,8 @@ class _CompactMixin:
             failed_status: int | None = None,
         ) -> None:
             if api_key is not None and api_key_reservation is not None:
+                if permanent_failure_code_blocks_routing(failed_code):
+                    await quarantine_permanent_failure(proxy._load_balancer, failed_account, failed_code)
                 deferred_stream_health.append((failed_account, failed_error, failed_code, failed_status))
                 return
             await proxy._handle_stream_error(
@@ -1808,8 +1827,11 @@ class _CompactMixin:
                                             # file. Retire the revoked account and
                                             # continue the same pre-visible request on
                                             # another healthy account. For API-key
-                                            # requests the health write is deferred
-                                            # until after usage settlement.
+                                            # requests, a routing-blocking
+                                            # failure publishes a guarded
+                                            # quarantine now while the final
+                                            # health write waits for usage
+                                            # settlement.
                                             await record_or_defer_permanent_health(
                                                 account,
                                                 effective_code,

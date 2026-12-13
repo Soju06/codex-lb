@@ -60916,3 +60916,127 @@ def test_http_bridge_session_promoted_alias_is_not_borrowed_as_synthesized() -> 
     assert http_bridge_helpers_module._http_bridge_session_knows_synthesized_turn_state(session, explicit) is False
     session.downstream_turn_state = generated
     assert http_bridge_helpers_module._http_bridge_session_knows_synthesized_turn_state(session, generated) is True
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_effective_code_upgrades_stale_snapshot_only_for_matching_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from app.core.crypto import TokenEncryptor
+    from app.modules.api_keys.repository import ApiKeysRepository
+    from app.modules.proxy import account_cache as account_cache_module
+    from app.modules.proxy.capability_lineage_repository import CapabilityLineageRepository
+    from app.modules.proxy.repo_bundle import ProxyRepositories
+    from app.modules.proxy.sticky_repository import StickySessionsRepository
+    from app.modules.request_logs.repository import RequestLogsRepository
+    from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
+    from tests.unit.test_proxy_load_balancer_refresh import (
+        StubAccountsRepository,
+        StubAdditionalUsageRepository,
+        StubStickySessionsRepository,
+        StubUsageRepository,
+        _make_account,
+    )
+
+    encryptor = TokenEncryptor()
+    rt_v1 = encryptor.encrypt("bridge-rt-v1")
+    at_v1 = encryptor.encrypt("bridge-at-v1")
+
+    for rotate_credentials in (False, True):
+        acc_id = f"acc-bridge-stale-{'neg' if rotate_credentials else 'pos'}"
+        db_account = _make_account(acc_id)
+        db_account.status = AccountStatus.ACTIVE if rotate_credentials else AccountStatus.REAUTH_REQUIRED
+        db_account.deactivation_reason = None if rotate_credentials else "Refresh token invalidated - re-login required"
+        db_account.refresh_token_encrypted = encryptor.encrypt("bridge-rt-v2") if rotate_credentials else rt_v1
+        db_account.access_token_encrypted = encryptor.encrypt("bridge-at-v2") if rotate_credentials else at_v1
+
+        stale_account = _make_account(acc_id)
+        stale_account.status = AccountStatus.ACTIVE
+        stale_account.deactivation_reason = None
+        stale_account.refresh_token_encrypted = rt_v1
+        stale_account.access_token_encrypted = at_v1
+
+        healthy_b = _make_account(f"{acc_id}-b")
+        accounts_repo = StubAccountsRepository([db_account, healthy_b])
+
+        @asynccontextmanager
+        async def repo_factory() -> AsyncGenerator[ProxyRepositories]:
+            capability_lineage = AsyncMock(spec=CapabilityLineageRepository)
+            capability_lineage.is_required.return_value = False
+            yield ProxyRepositories(
+                accounts=accounts_repo,
+                usage=cast(UsageRepository, StubUsageRepository(primary={}, secondary={})),
+                request_logs=cast(RequestLogsRepository, AsyncMock()),
+                sticky_sessions=cast(StickySessionsRepository, StubStickySessionsRepository()),
+                api_keys=cast(ApiKeysRepository, AsyncMock()),
+                additional_usage=cast(AdditionalUsageRepository, StubAdditionalUsageRepository()),
+                capability_lineage=capability_lineage,
+            )
+
+        service = proxy_service.ProxyService(repo_factory)
+
+        async def select_account(_deadline: float, **kwargs: object) -> proxy_service.AccountSelection:
+            excluded = cast(set[str], kwargs.get("exclude_account_ids") or set())
+            picked = healthy_b if stale_account.id in excluded else stale_account
+            return proxy_service.AccountSelection(account=picked, error_message=None, error_code=None)
+
+        async def ensure_fresh(target: Account, *, force: bool = False, **_kwargs: object) -> Account:
+            if target.id == stale_account.id and force:
+                raise RefreshError("refresh_token_invalidated", "Refresh token was revoked", True)
+            return target
+
+        async def open_upstream(target: Account, _headers: dict[str, str], **_kwargs: object) -> UpstreamWebSocket:
+            if target.id == stale_account.id:
+                raise ProxyResponseError(401, openai_error("token_expired", "expired access token"))
+            return cast(UpstreamWebSocket, SimpleNamespace(response_header=lambda _name: None, close=AsyncMock()))
+
+        monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+        monkeypatch.setattr(
+            proxy_service,
+            "get_settings_cache",
+            lambda: SimpleNamespace(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(
+                        prefer_earlier_reset_accounts=False,
+                        routing_strategy=None,
+                    )
+                )
+            ),
+        )
+        monkeypatch.setattr(service, "_select_account_with_budget_for_stream", select_account)
+        monkeypatch.setattr(service, "_ensure_fresh_with_budget", ensure_fresh)
+        monkeypatch.setattr(service, "_open_upstream_websocket_with_budget", open_upstream)
+        monkeypatch.setattr(service, "_relay_http_bridge_upstream_messages", AsyncMock())
+
+        try:
+            key = proxy_service._HTTPBridgeSessionKey(
+                "session_header",
+                f"sid-bridge-stale-{rotate_credentials}",
+                None,
+            )
+            session = await service._create_http_bridge_session(
+                key,
+                headers={"session_id": f"sid-bridge-stale-{rotate_credentials}"},
+                affinity=proxy_service._AffinityPolicy(
+                    key=f"sid-bridge-stale-{rotate_credentials}",
+                    kind=StickySessionKind.CODEX_SESSION,
+                ),
+                api_key=None,
+                request_model="gpt-5.4",
+                idle_ttl_seconds=120.0,
+            )
+            if session.upstream_reader is not None:
+                await session.upstream_reader
+            assert session.account.id == healthy_b.id
+            if rotate_credentials:
+                assert db_account.status == AccountStatus.ACTIVE
+                assert db_account.deactivation_reason is None
+                assert account_cache_module.is_account_routing_unavailable(acc_id) is False
+            else:
+                assert db_account.status == AccountStatus.REAUTH_REQUIRED
+                assert db_account.deactivation_reason == "Authentication token expired - re-login required"
+                assert account_cache_module.is_account_routing_unavailable(acc_id) is True
+        finally:
+            account_cache_module.clear_account_routing_unavailable(acc_id)

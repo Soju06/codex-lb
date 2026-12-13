@@ -16201,3 +16201,178 @@ def test_backend_responses_websocket_skips_token_expired_reauth_account_with_fut
     assert completed["type"] == "response.completed"
     assert completed["response"]["id"] == "resp_ws_acct_ws_reauth_expired"
     assert opened_accounts == ["acct_ws_reauth_expired"]
+
+
+@pytest.mark.parametrize("rotate_credentials", [False, True])
+def test_backend_responses_websocket_effective_code_upgrades_stale_snapshot_only_for_matching_generation(
+    app_instance,
+    monkeypatch,
+    rotate_credentials: bool,
+):
+    from app.core.auth.refresh import RefreshError
+    from app.db.models import StickySession, StickySessionKind
+
+    encryptor = TokenEncryptor()
+    rt_v1 = encryptor.encrypt("ws-stale-rt-v1")
+    at_v1 = encryptor.encrypt("ws-stale-at-v1")
+    stale_id = f"acct_ws_stale_{'neg' if rotate_credentials else 'pos'}"
+    healthy_id = f"acct_ws_stale_healthy_{'neg' if rotate_credentials else 'pos'}"
+
+    async def _seed() -> None:
+        async with SessionLocal() as session:
+            repo = AccountsRepository(session)
+            await repo.upsert(
+                Account(
+                    id=stale_id,
+                    chatgpt_account_id=stale_id,
+                    email=f"{stale_id}@example.com",
+                    plan_type="pro",
+                    access_token_encrypted=at_v1,
+                    refresh_token_encrypted=rt_v1,
+                    id_token_encrypted=encryptor.encrypt("ws-stale-id"),
+                    last_refresh=utcnow(),
+                    status=AccountStatus.ACTIVE,
+                    deactivation_reason=None,
+                )
+            )
+            await repo.upsert(
+                Account(
+                    id=healthy_id,
+                    chatgpt_account_id=healthy_id,
+                    email=f"{healthy_id}@example.com",
+                    plan_type="pro",
+                    access_token_encrypted=encryptor.encrypt("ws-healthy-at"),
+                    refresh_token_encrypted=encryptor.encrypt("ws-healthy-rt"),
+                    id_token_encrypted=encryptor.encrypt("ws-healthy-id"),
+                    last_refresh=utcnow(),
+                    status=AccountStatus.ACTIVE,
+                    deactivation_reason=None,
+                )
+            )
+            session.add(
+                StickySession(
+                    key="ws-stale-pcache",
+                    kind=StickySessionKind.PROMPT_CACHE,
+                    account_id=stale_id,
+                )
+            )
+            await session.commit()
+
+    asyncio.run(_seed())
+    opened_accounts: list[str] = []
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def fake_ensure_fresh(self, account, *, force: bool = False, timeout_seconds=None, **_kwargs):
+        del self, timeout_seconds
+        if account.id == stale_id and force:
+            async with SessionLocal() as session:
+                row = await session.get(Account, stale_id)
+                assert row is not None
+                if rotate_credentials:
+                    row.status = AccountStatus.ACTIVE
+                    row.deactivation_reason = None
+                    row.refresh_token_encrypted = encryptor.encrypt("ws-stale-rt-v2")
+                    row.access_token_encrypted = encryptor.encrypt("ws-stale-at-v2")
+                else:
+                    row.status = AccountStatus.REAUTH_REQUIRED
+                    row.deactivation_reason = "Refresh token invalidated - re-login required"
+                await session.commit()
+            raise RefreshError("refresh_token_invalidated", "Refresh token was revoked", True)
+        return account
+
+    async def fake_open_upstream(self, account, headers, *, timeout_seconds, request_state=None):
+        del self, headers, timeout_seconds, request_state
+        opened_accounts.append(account.id)
+        if account.id == stale_id:
+            raise proxy_module.ProxyResponseError(
+                401,
+                {
+                    "error": {
+                        "code": "token_expired",
+                        "type": "authentication_error",
+                        "message": "Provided authentication token is expired.",
+                    }
+                },
+            )
+        return _SequencedUpstreamWebSocket(
+            [],
+            deferred_message_batches=[
+                [
+                    _FakeUpstreamMessage(
+                        "text",
+                        text=json.dumps(
+                            {
+                                "type": "response.created",
+                                "response": {"id": f"resp_{account.id}", "status": "in_progress"},
+                            },
+                            separators=(",", ":"),
+                        ),
+                    ),
+                    _FakeUpstreamMessage(
+                        "text",
+                        text=json.dumps(
+                            {
+                                "type": "response.completed",
+                                "response": {
+                                    "id": f"resp_{account.id}",
+                                    "status": "completed",
+                                    "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3},
+                                },
+                            },
+                            separators=(",", ":"),
+                        ),
+                    ),
+                ]
+            ],
+        )
+
+    async def fake_write_request_log(self, **kwargs):
+        del self, kwargs
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh)
+    monkeypatch.setattr(proxy_module.ProxyService, "_open_upstream_websocket_with_budget", fake_open_upstream)
+    monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect("/backend-api/codex/responses") as websocket:
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "input": "hello",
+                        "stream": True,
+                        "prompt_cache_key": "ws-stale-pcache",
+                    }
+                )
+            )
+            failure_frame = json.loads(websocket.receive_text())
+
+    assert failure_frame["type"] == "error"
+    assert opened_accounts == [stale_id]
+
+    async def _read_final_row() -> Account:
+        async with SessionLocal() as session:
+            row = await session.get(Account, stale_id)
+            assert row is not None
+            return row
+
+    final_row = asyncio.run(_read_final_row())
+    if rotate_credentials:
+        assert final_row.status == AccountStatus.ACTIVE
+        assert final_row.deactivation_reason is None
+    else:
+        assert final_row.status == AccountStatus.REAUTH_REQUIRED
+        assert final_row.deactivation_reason == "Authentication token expired - re-login required"

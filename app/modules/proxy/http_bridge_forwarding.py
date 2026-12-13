@@ -17,6 +17,7 @@ from app.core.clients.proxy import (
     _SSE_SEPARATOR_OVERLAP,
     ProxyResponseError,
     _find_sse_separator,
+    _safe_retry_after_header,
     filter_inbound_headers,
 )
 from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler
@@ -461,6 +462,9 @@ class HTTPBridgeOwnerClient:
                             local_pre_dispatch_refusal=_bool_header(
                                 response.headers.get(HTTP_BRIDGE_LOCAL_PRE_DISPATCH_REFUSAL_HEADER)
                             ),
+                            # The retry delay is also only in the owner's
+                            # headers, so the origin can send it on (issue #2388).
+                            retry_after_header=_safe_retry_after_header(response.headers),
                         )
                     if on_response_ready is not None:
                         on_response_ready()

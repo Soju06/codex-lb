@@ -910,14 +910,76 @@ async def test_backend_responses_preserves_non_message_developer_directive(async
 
     event = _extract_first_event(lines)
     assert event["type"] == "response.completed"
-    # The plain developer message is still hoisted into instructions, while the
-    # typed directive is forwarded upstream byte-identical (including keys the
-    # interleaved-reasoning sanitizer strips from message items).
-    assert seen_payload["instructions"] == "follow the directive"
+    # Plain developer messages stay in input alongside typed directives (which
+    # remain byte-identical, including keys stripped from message items).
+    assert seen_payload["instructions"] == ""
     assert seen_payload["input"] == [
         developer_directive,
+        {"type": "message", "role": "developer", "content": "follow the directive"},
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
     ]
+
+
+@pytest.mark.asyncio
+async def test_backend_responses_chained_turn_keeps_developer_messages_in_input(async_client, monkeypatch):
+    """Developer messages on HTTP Responses turns stay in input across previous_response_id chains (#2563)."""
+    raw_account_id = "acc_http_chained_dev"
+    auth_json = _make_auth_json(raw_account_id, "http-chained-dev@example.com")
+    files = {"auth_json": ("auth.json", json.dumps(auth_json), "application/json")}
+    response = await async_client.post("/api/accounts/import", files=files)
+    assert response.status_code == 200
+
+    seen_payloads: list[dict[str, object]] = []
+    responses_iter = iter(["resp_http_turn_1", "resp_http_turn_2"])
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **kwargs):
+        del headers, access_token, account_id, base_url, raise_for_status, kwargs
+        seen_payloads.append(cast(dict[str, object], payload.to_payload()))
+        response_id = next(responses_iter)
+        yield (
+            f'data: {{"type":"response.completed","response":{{"id":"{response_id}",'
+            '"object":"response","status":"completed","usage":{"input_tokens":5,"output_tokens":2}}}\n\n'
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    developer_msg = {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "AGENTS.md: always run tests."}],
+    }
+    first_payload = {
+        "model": "gpt-5.4",
+        "instructions": "Base instructions",
+        "input": [
+            developer_msg,
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "start"}]},
+        ],
+        "stream": True,
+    }
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=first_payload) as resp:
+        assert resp.status_code == 200
+        _ = [line async for line in resp.aiter_lines() if line]
+
+    second_payload = {
+        "model": "gpt-5.4",
+        "instructions": "",
+        "previous_response_id": "resp_http_turn_1",
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "next"}]}],
+        "stream": True,
+    }
+    async with async_client.stream("POST", "/backend-api/codex/responses", json=second_payload) as resp:
+        assert resp.status_code == 200
+        _ = [line async for line in resp.aiter_lines() if line]
+
+    assert len(seen_payloads) == 2
+    assert seen_payloads[0]["instructions"] == "Base instructions"
+    assert seen_payloads[0]["input"] == [
+        developer_msg,
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "start"}]},
+    ]
+    assert seen_payloads[1]["previous_response_id"] == "resp_http_turn_1"
+    assert seen_payloads[1]["instructions"] == ""
 
 
 @pytest.mark.asyncio

@@ -11645,9 +11645,9 @@ async def test_http_bridge_owner_forward_failure_preserves_client_history_checkp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("with_late_developer", [True, False])
+@pytest.mark.parametrize("with_late_system", [True, False])
 async def test_internal_bridge_forward_preserves_hoisted_positions_for_owner_replay_proof(
-    async_client, app_instance, monkeypatch, with_late_developer
+    async_client, app_instance, monkeypatch, with_late_system
 ):
     from app.core.config.settings import get_settings
     from app.modules.proxy.http_bridge_forwarding import HTTPBridgeForwardContext, build_owner_forward_headers
@@ -11669,7 +11669,7 @@ async def test_internal_bridge_forward_preserves_hoisted_positions_for_owner_rep
     monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
     monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
 
-    session_id = f"fwd-hoist-session-{with_late_developer}"
+    session_id = f"fwd-hoist-session-{with_late_system}"
     history = [{"role": "user", "content": [{"type": "input_text", "text": "Inspect the workspace"}]}]
     first = await _collect_sse_events(
         async_client,
@@ -11693,8 +11693,8 @@ async def test_internal_bridge_forward_preserves_hoisted_positions_for_owner_rep
         {"type": "custom_tool_call_output", "call_id": call["call_id"], "output": "/workspace"},
         {"role": "user", "content": [{"type": "input_text", "text": "Continue the goal."}]},
     ]
-    if with_late_developer:
-        full_resend.append({"role": "developer", "content": "Follow the late instruction"})
+    if with_late_system:
+        full_resend.append({"role": "system", "content": "Follow the late instruction"})
 
     origin_payload = proxy_module.ResponsesRequest.model_validate(
         {
@@ -11704,7 +11704,7 @@ async def test_internal_bridge_forward_preserves_hoisted_positions_for_owner_rep
             "stream": True,
         }
     )
-    if with_late_developer:
+    if with_late_system:
         assert origin_payload._codex_lb_hoisted_instruction_positions == (4,)
     else:
         assert origin_payload._codex_lb_hoisted_instruction_positions == ()
@@ -11732,7 +11732,7 @@ async def test_internal_bridge_forward_preserves_hoisted_positions_for_owner_rep
         json=forward_body,
         headers=forward_headers,
     )
-    if with_late_developer:
+    if with_late_system:
         assert forwarded_response.status_code in (502, 503), forwarded_response.text
         assert connected == [owner.chatgpt_account_id]
         assert not replacement_upstream.sent_text

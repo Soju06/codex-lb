@@ -245,6 +245,8 @@
   "apiKeys.form.allowedModels": "許可するモデル",
   "apiKeys.form.allowedReasoningEfforts": "許可する推論レベル",
   "apiKeys.form.applyToCodexModel": "Codex の /model に適用",
+  "apiKeys.form.astraNotes": "実験的な Astra ノート",
+  "apiKeys.form.astraNotesDescription": "新しい GPT-6 Astra の会話で実験的なノートを自動的に有効にします。",
   "apiKeys.form.assignedAccounts": "割り当てるアカウント",
   "apiKeys.form.assignedModelSources": "割り当てるモデルソース",
   "apiKeys.form.currentUsage": "現在の使用量",

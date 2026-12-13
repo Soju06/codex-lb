@@ -3896,6 +3896,19 @@ class _HTTPBridgeUpstreamEventsMixin:
                 request_states=(status_request_state,),
             )
 
+        if (
+            status_request_state is not None
+            and not is_previous_response_not_found_event
+            and await self._retry_http_bridge_invalid_encrypted_content_request(
+                session,
+                status_request_state,
+                event_type=event_type,
+                payload=payload,
+                has_other_pending_requests=has_other_pending_requests,
+            )
+        ):
+            return
+
         retry_error_code = bridge_retry_error_code(
             status_request_state,
             has_other_pending_requests=has_other_pending_requests,

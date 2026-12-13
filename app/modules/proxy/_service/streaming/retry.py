@@ -2038,6 +2038,27 @@ class _StreamingRetryMixin:
                     if (
                         not account
                         and selection.error_code == "hard_affinity_saturated"
+                        and payload.previous_response_id is None
+                        and rewritten_file_account_id is None
+                        and (affinity.key is not None or preferred_account_id is not None)
+                    ):
+                        # Dead hard-affinity owner on a full-history request: break
+                        # sticky binding immediately (<1ms) and fail over to another
+                        # healthy account instead of spinning in the capacity-wait loop.
+                        if preferred_account_id is not None:
+                            excluded_account_ids.add(preferred_account_id)
+                        headers = {k: v for k, v in headers.items() if k.lower() != "x-codex-turn-state"}
+                        preferred_account_id = None
+                        require_preferred_account = False
+                        affinity = replace(affinity, key=None, kind=None, reallocate_sticky=True)
+                        _facade().logger.info(
+                            "hard_affinity_saturated_failover request_id=%s outcome=reallocate_immediately",
+                            request_id,
+                        )
+                        continue
+                    if (
+                        not account
+                        and selection.error_code == "hard_affinity_saturated"
                         and transient_failed_account_id is not None
                         and transient_failed_account_id in excluded_account_ids
                         and not hard_affinity_same_owner_retry_attempted

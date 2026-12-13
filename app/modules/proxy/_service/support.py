@@ -490,12 +490,11 @@ def _account_selection_recovery_sleep_seconds_from_message(
     if "hit your spend cap set by the owner of your workspace" in lowered:
         return _ACCOUNT_SELECTION_RECOVERY_DEFAULT_SLEEP_SECONDS
 
-    # A hard affinity row is an ownership constraint, so it must not spill to
-    # another account. Capacity/health transitions can nevertheless make the
-    # owner briefly unavailable; give that owner a short recovery window before
-    # surfacing a 503 rather than rebinding the logical session.
+    # Never spin for up to 7200s on hard_affinity_saturated when an owner is
+    # rate-limited/exhausted; return None so the caller fails over or surfaces
+    # immediately instead of hanging the client UI.
     if error_code == "hard_affinity_saturated":
-        return _HARD_AFFINITY_RECOVERY_SLEEP_SECONDS
+        return None
 
     if error_code in _LOCAL_ACCOUNT_CAP_ERROR_CODES:
         return _ACCOUNT_SELECTION_RECOVERY_DEFAULT_SLEEP_SECONDS

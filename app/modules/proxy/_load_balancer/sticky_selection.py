@@ -854,10 +854,23 @@ async def run_sticky_selection_path(
             )
             if hard_sticky:
                 # A resolved hard Codex mapping is an ownership
-                # constraint, not a preference. Scope, exclusions,
-                # health, and caps may make it unavailable, but must
-                # never delete or rebind it.
-                selection_states = [state for state in states if state.account_id == sticky_existing_account_id]
+                # constraint, not a preference. However, when the owner is
+                # persistently unavailable (rate-limited/quota-exhausted/paused)
+                # and other healthy accounts exist while no explicit preferred
+                # account is required, immediately reallocate to a healthy
+                # account instead of spinning in a multi-hour hard_affinity_saturated loop.
+                owner_states = [state for state in states if state.account_id == sticky_existing_account_id]
+                if not owner_states and states and not request.require_preferred_account:
+                    hard_sticky = False
+                    reallocate_sticky = True
+                    selection_states = _filter_states_for_account_caps(
+                        states,
+                        lease_kind=lease_kind,
+                        caps=caps,
+                        stream_reserve_slots=stream_reserve_slots,
+                    )
+                else:
+                    selection_states = owner_states
             elif bare_session_key and isinstance(sticky_existing_account_id, str) and not cap_spillover_allowed:
                 # Mobility was revoked by owner-bearing payload or
                 # recovery stage. Keep the old cap exception for this

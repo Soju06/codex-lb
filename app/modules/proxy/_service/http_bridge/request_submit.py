@@ -2916,6 +2916,12 @@ class _HTTPBridgeRequestSubmitMixin:
                                     _extract_model_class(session.request_model) if session.request_model else None
                                 ),
                             )
+                            # Like the denied-anchor fence above, this check
+                            # runs before the pending-request enqueue and the
+                            # upstream send, so the replay never left the
+                            # proxy. Mark it as our own refusal so a native
+                            # Codex client gets the 503 instead of an empty
+                            # 200 (issue #2388).
                             raise ProxyResponseError(
                                 503,
                                 openai_error(
@@ -2925,6 +2931,7 @@ class _HTTPBridgeRequestSubmitMixin:
                                     ),
                                 ),
                                 retry_after_seconds=suppressed_retry_after_seconds,
+                                local_pre_dispatch_refusal=True,
                             )
                     async with session.pending_lock:
                         session.pending_requests.append(request_state)

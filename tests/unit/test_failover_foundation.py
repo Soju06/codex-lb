@@ -415,6 +415,15 @@ class TestClassifyUpstreamFailure:
         )
         assert result["failure_class"] == "non_retryable"
 
+    def test_revoked_token_is_non_retryable_auth(self) -> None:
+        result = classify_upstream_failure(
+            error_code="token_revoked",
+            error=UpstreamError(message="Encountered invalidated oauth token for user, failing request"),
+            http_status=None,
+            phase="first_event",
+        )
+        assert result["failure_class"] == "non_retryable"
+
     def test_preserves_error_payload(self) -> None:
         error: UpstreamError = {"message": "Try again", "resets_at": 1234567890}
         result = classify_upstream_failure(
@@ -622,6 +631,17 @@ class TestClassifiedExcludesAccount:
         )
         assert result["failure_class"] == "rate_limit"
         assert result["excludes_account"] is True
+
+    def test_account_unavailable_excludes_the_account(self) -> None:
+        result = classify_upstream_failure(
+            error_code="deactivated_workspace",
+            error=UpstreamError(message="Your workspace has been deactivated"),
+            http_status=402,
+            phase="first_event",
+        )
+        assert result["failure_class"] == "account_unavailable"
+        assert result["excludes_account"] is True
+        assert keeps_account_in_the_walk(result) is False
 
     @pytest.mark.parametrize(
         ("error_code", "message", "http_status"),

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping
-from typing import Iterable, cast
+from typing import Iterable, TypeGuard, cast
 
 from pydantic import ValidationError
 
@@ -152,14 +153,14 @@ def _excludes_account(*, failure_class: FailureClass, message: str | None) -> bo
 
     A capacity rejection describes the requested model, so moving off the
     account for it would rotate the pool over a condition no account can serve
-    -- but that only holds while the account is still usable. A rate-limit or
-    quota classification benches it, and telling selection to keep an account
-    the health write just took away is not a carve-out, it is a contradiction.
-    The usage limit is account-scoped and outranks a capacity match on the class
-    that does not bench. ``non_retryable`` never excludes: the walk ends on it
-    rather than rotating the pool.
+    -- but that only holds while the account is still usable. A rate-limit,
+    quota, or account-unavailable classification excludes it: telling selection
+    to keep an account the health write just took away is not a carve-out, it
+    is a contradiction. The usage limit is account-scoped and outranks a
+    capacity match on the class that does not bench. ``non_retryable`` never
+    excludes: the walk ends on it rather than rotating the pool.
     """
-    if failure_class in _BENCHING_FAILURE_CLASSES:
+    if failure_class in _BENCHING_FAILURE_CLASSES or failure_class == "account_unavailable":
         return True
     if failure_class != "retryable_transient":
         return False
@@ -470,14 +471,20 @@ def _coerce_str(value: JsonValue) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _is_finite_number(value: object) -> TypeGuard[int | float]:
+    return (isinstance(value, int) and not isinstance(value, bool)) or (
+        isinstance(value, float) and math.isfinite(value)
+    )
+
+
 def _apply_error_metadata(target: OpenAIErrorDetail, error: OpenAIError | None) -> None:
     if not error:
         return
     if error.plan_type is not None:
         target["plan_type"] = error.plan_type
-    if error.resets_at is not None:
+    if _is_finite_number(error.resets_at):
         target["resets_at"] = error.resets_at
-    if error.resets_in_seconds is not None:
+    if _is_finite_number(error.resets_in_seconds):
         target["resets_in_seconds"] = error.resets_in_seconds
 
 

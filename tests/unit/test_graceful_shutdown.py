@@ -12,6 +12,7 @@ import pytest
 from app.core.shutdown import wait_for_tasks_to_drain
 from app.main import (
     InFlightMiddleware,
+    _close_http_client_within,
     _close_proxy_http_bridge_sessions_for_shutdown,
     _drain_detached_control_plane_tasks,
     _drain_proxy_persistence_tasks,
@@ -300,6 +301,111 @@ async def test_release_leader_lease_within_propagates_unsuccessful_release(
     # A completed release task can still report that detached work or the row
     # deletion was not durably completed; that result must suppress CLEAN.
     assert await _release_leader_lease_within(5) is False
+
+
+@pytest.mark.asyncio
+async def test_close_http_client_within_returns_when_close_wedged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Regression: close_http_client() force-closes every managed client and
+    # then waits on their closed events with no deadline. A stalled TLS or TCP
+    # teardown leaves one event unset, which stranded shutdown before
+    # mark_process_dead() and close_db() in the surrounding finally chain.
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    cancelled = False
+
+    async def wedged_close() -> None:
+        nonlocal cancelled
+        started.set()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    monkeypatch.setattr(app_main, "close_http_client", wedged_close)
+
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    await _close_http_client_within(0.2)
+    elapsed = loop.time() - start
+
+    assert 0.2 <= elapsed < 1.0
+    assert started.is_set()
+    # Abandoned rather than cancelled: each client owns its own close task, so
+    # cancelling the wait would only unwind the waiter.
+    assert cancelled is False
+
+    # The coordinator owns the abandoned wait until it completes.
+    retained = shutdown_state.pending_http_client_closes()
+    assert len(retained) == 1
+    gate.set()
+    await asyncio.gather(*retained)
+    await asyncio.sleep(0)
+    assert not shutdown_state.pending_http_client_closes()
+
+
+@pytest.mark.asyncio
+async def test_close_http_client_within_awaits_quick_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    closed = False
+
+    async def quick_close() -> None:
+        nonlocal closed
+        closed = True
+
+    monkeypatch.setattr(app_main, "close_http_client", quick_close)
+
+    await _close_http_client_within(5)
+
+    assert closed is True
+
+
+@pytest.mark.asyncio
+async def test_close_http_client_within_swallows_close_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def broken_close() -> None:
+        raise RuntimeError("transport gone")
+
+    monkeypatch.setattr(app_main, "close_http_client", broken_close)
+
+    # Must not raise: a failed client close must never fail shutdown.
+    await _close_http_client_within(5)
+
+
+@pytest.mark.asyncio
+async def test_close_http_client_within_swallows_self_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def cancelled_close() -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(app_main, "close_http_client", cancelled_close)
+    await _close_http_client_within(1)
+    assert not shutdown_state.pending_http_client_closes()
+
+
+@pytest.mark.asyncio
+async def test_abandoned_http_client_close_reports_late_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    gate = asyncio.Event()
+
+    async def delayed_failure() -> None:
+        await gate.wait()
+        raise RuntimeError("late close failure")
+
+    monkeypatch.setattr(app_main, "close_http_client", delayed_failure)
+    await _close_http_client_within(0)
+    retained = shutdown_state.pending_http_client_closes()
+    assert len(retained) == 1
+    with caplog.at_level(logging.WARNING, logger="app.main"):
+        gate.set()
+        await asyncio.gather(*retained, return_exceptions=True)
+        await asyncio.sleep(0)
+    assert "Managed HTTP client close finished with error" in caplog.text
+    assert not shutdown_state.pending_http_client_closes()
 
 
 @pytest.fixture(autouse=True)
@@ -1287,3 +1393,102 @@ async def test_clean_shutdown_is_not_recorded_when_disposal_does_not_complete(
         )
 
     assert marked is False
+
+
+@pytest.mark.asyncio
+async def test_independent_snapshot_stop_uses_existing_bounded_release_policy() -> None:
+    gate = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def snapshot_stop() -> bool:
+        await gate.wait()
+        finished.set()
+        return True
+
+    start = asyncio.get_running_loop().time()
+    assert await _release_leader_lease_within(0.05, snapshot_stop()) is False
+    assert asyncio.get_running_loop().time() - start < 0.5
+    gate.set()
+    await asyncio.wait_for(finished.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_read_snapshot_scheduler_stop_lets_in_flight_work_finish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Awaitable, Callable
+
+    from app.modules.read_snapshots import scheduler as snapshot_scheduler_module
+
+    scheduler = snapshot_scheduler_module.ReadSnapshotScheduler(tick_seconds=60)
+    in_flight_started = asyncio.Event()
+    allow_finish = asyncio.Event()
+    in_flight_finished = asyncio.Event()
+    cancelled = False
+    released = False
+
+    async def fake_run_if_leader(fn: Callable[[], Awaitable[None]]) -> None:
+        return await fn()
+
+    async def fake_release() -> bool:
+        nonlocal released
+        released = True
+        return True
+
+    async def fake_refresh_due(kinds: tuple[str, ...] = ("dashboard", "report-preset", "report-range")) -> None:
+        nonlocal cancelled
+        if kinds != ("dashboard",):
+            return
+        in_flight_started.set()
+        try:
+            await allow_finish.wait()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        in_flight_finished.set()
+
+    monkeypatch.setattr(scheduler.leader, "run_if_leader", fake_run_if_leader)
+    monkeypatch.setattr(scheduler.leader, "release", fake_release)
+    monkeypatch.setattr(scheduler, "refresh_due", fake_refresh_due)
+
+    await scheduler.start()
+    await asyncio.wait_for(in_flight_started.wait(), timeout=1)
+
+    stop_task = asyncio.create_task(scheduler.stop())
+    await asyncio.sleep(0.05)
+
+    assert not stop_task.done()
+    assert cancelled is False
+    assert released is False
+
+    allow_finish.set()
+    assert await asyncio.wait_for(stop_task, timeout=1) is True
+    assert in_flight_finished.is_set()
+    assert cancelled is False
+    assert released is True
+    assert scheduler._task is None
+
+
+@pytest.mark.asyncio
+async def test_read_snapshot_scheduler_refresh_due_stops_before_due_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.read_snapshots import scheduler as snapshot_scheduler_module
+
+    scheduler = snapshot_scheduler_module.ReadSnapshotScheduler(tick_seconds=60)
+    session_calls = 0
+
+    async def fake_seed() -> list[str]:
+        scheduler._stop.set()
+        return ["UTC"]
+
+    def unexpected_session() -> object:
+        nonlocal session_calls
+        session_calls += 1
+        raise AssertionError("due() session must not be opened after stop is requested")
+
+    monkeypatch.setattr(scheduler, "_seed", fake_seed)
+    monkeypatch.setattr(snapshot_scheduler_module, "get_background_session", unexpected_session)
+
+    await scheduler.refresh_due(("report-preset", "report-range"))
+    assert session_calls == 0

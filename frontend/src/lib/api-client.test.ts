@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
-import { ApiError, put, setStepUpHandlers } from "@/lib/api-client";
+import { ApiError, post, put, setStepUpHandlers } from "@/lib/api-client";
 
 const okSchema = z.object({ status: z.string() });
 
@@ -95,5 +95,85 @@ describe("api-client step-up", () => {
 
     await expect(put("/api/settings", okSchema, { body: {} })).rejects.toMatchObject({ code: "permission_required" });
     expect(onRequired).not.toHaveBeenCalled();
+  });
+});
+
+describe("api-client timeout", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("aborts stalled requests after timeoutMs and rejects with ApiError timeout", async () => {
+    vi.useFakeTimers();
+    let capturedSignal: AbortSignal | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init?: RequestInit) => {
+        capturedSignal = init?.signal ?? undefined;
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          });
+        });
+      }),
+    );
+
+    const pending = post("/api/sticky-sessions/reassign", okSchema, {
+      body: { key: "cache-thread" },
+      timeoutMs: 5000,
+    });
+    const assertion = expect(pending).rejects.toMatchObject({
+      name: "ApiError",
+      status: 0,
+      code: "timeout",
+      message: "Request timed out",
+    });
+
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(capturedSignal?.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(capturedSignal?.aborted).toBe(true);
+    await assertion;
+  });
+
+  it("clears the timeout timer when the request settles and forwards external aborts", async () => {
+    vi.useFakeTimers();
+    const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse({ status: "ok" }, 200)));
+
+    const result = await post("/api/sticky-sessions/reassign", okSchema, {
+      body: {},
+      timeoutMs: 5000,
+    });
+    expect(result).toEqual({ status: "ok" });
+    expect(clearTimeoutSpy).toHaveBeenCalled();
+
+    const external = new AbortController();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init?: RequestInit) => {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted by caller", "AbortError"));
+          });
+        });
+      }),
+    );
+
+    const aborted = post("/api/sticky-sessions/reassign", okSchema, {
+      body: {},
+      signal: external.signal,
+      timeoutMs: 5000,
+    });
+    const abortAssertion = expect(aborted).rejects.toMatchObject({
+      name: "ApiError",
+      status: 0,
+      code: "network_error",
+    });
+    external.abort();
+    await abortAssertion;
+    clearTimeoutSpy.mockRestore();
   });
 });

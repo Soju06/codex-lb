@@ -233,24 +233,29 @@ async def test_probe_account_refreshes_token_before_sending_probe(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_probe_rejects_a_different_account_after_token_refresh(monkeypatch):
+@pytest.mark.parametrize("mode", ["wakeup", "completion"])
+async def test_probe_stops_if_refresh_returns_another_account(monkeypatch, mode):
     refreshed = _make_account()
     refreshed.id = "other-account"
-    auth_manager = SimpleNamespace(ensure_fresh=AsyncMock(return_value=refreshed))
-    service = _build_service(_make_account(), auth_manager=auth_manager)
-    refresh_usage = AsyncMock()
-    monkeypatch.setattr(service, "_usage_updater", SimpleNamespace(force_refresh_result=refresh_usage))
+    service = _build_service(
+        _make_account(), auth_manager=SimpleNamespace(ensure_fresh=AsyncMock(return_value=refreshed))
+    )
     resolve_route = AsyncMock()
-    send_probe = AsyncMock(return_value=200)
+    wakeup = AsyncMock(return_value=200)
+    completion = AsyncMock()
+    usage = AsyncMock()
     monkeypatch.setattr(service, "_resolve_account_route", resolve_route)
-    monkeypatch.setattr(service, "_send_probe_request", send_probe)
+    monkeypatch.setattr(service, "_send_probe_request", wakeup)
+    monkeypatch.setattr("app.modules.accounts.service.send_completion_probe", completion)
+    monkeypatch.setattr(service, "_usage_updater", SimpleNamespace(force_refresh_result=usage))
 
     with pytest.raises(AccountNotProbableError, match="selected account"):
-        await service.probe_account(_ACCOUNT_ID)
+        await service.probe_account(_ACCOUNT_ID, mode=mode)
 
     resolve_route.assert_not_awaited()
-    send_probe.assert_not_awaited()
-    refresh_usage.assert_not_awaited()
+    wakeup.assert_not_awaited()
+    completion.assert_not_awaited()
+    usage.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -234,6 +234,7 @@ const SettingsPayloadSchema = z.looseObject({
       "single_account",
     ])
     .optional(),
+  subagentAccountPreference: z.enum(["off", "parent_bound_only", "always"]).optional(),
   relativeAvailabilityPower: z.number().positive().optional(),
   relativeAvailabilityTopK: z.number().int().min(1).max(20).optional(),
   singleAccountId: z.string().nullable().optional(),
@@ -264,6 +265,8 @@ const ModelSourceCreatePayloadSchema = z.looseObject({
   supportsResponses: z.boolean().optional(),
   supportsAudioTranscriptions: z.boolean().optional(),
   supportsEmbeddings: z.boolean().optional(),
+  supportsDecisions: z.boolean().optional(),
+  supportsSystemone: z.boolean().optional(),
   models: z
     .array(
       z.looseObject({
@@ -282,6 +285,8 @@ const ModelSourceCreatePayloadSchema = z.looseObject({
 const ModelSourceUpdatePayloadSchema = z.looseObject({
   isEnabled: z.boolean().optional(),
   supportsEmbeddings: z.boolean().optional(),
+  supportsDecisions: z.boolean().optional(),
+  supportsSystemone: z.boolean().optional(),
 });
 
 const QuotaPlannerSettingsPayloadSchema = z.looseObject({
@@ -927,6 +932,10 @@ export const handlers = [
 
   http.get("/api/dashboard/projections", () => {
     return HttpResponse.json(createDashboardProjections());
+  }),
+
+  http.get("/api/dashboard/request-activity", () => {
+    return HttpResponse.json({ days: [] });
   }),
 
   http.get("/api/request-logs", ({ request }) => {
@@ -2778,6 +2787,8 @@ export const handlers = [
       supportsResponses: payload?.supportsResponses ?? false,
       supportsAudioTranscriptions: payload?.supportsAudioTranscriptions ?? false,
       supportsEmbeddings: payload?.supportsEmbeddings ?? false,
+      supportsDecisions: payload?.supportsDecisions ?? false,
+      supportsSystemone: payload?.supportsSystemone ?? false,
       models: (payload?.models ?? [{ model: `model-${sequence}` }]).map(
         (model, index) => ({
           id: index + 1,
@@ -2819,6 +2830,12 @@ export const handlers = [
       ...(payload?.isEnabled !== undefined ? { isEnabled: payload.isEnabled } : {}),
       ...(payload?.supportsEmbeddings !== undefined
         ? { supportsEmbeddings: payload.supportsEmbeddings }
+        : {}),
+      ...(payload?.supportsDecisions !== undefined
+        ? { supportsDecisions: payload.supportsDecisions }
+        : {}),
+      ...(payload?.supportsSystemone !== undefined
+        ? { supportsSystemone: payload.supportsSystemone }
         : {}),
       updatedAt: new Date().toISOString(),
     });

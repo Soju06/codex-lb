@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <title>ChatGPT Dots ×3</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 48px;
+      overflow: hidden;
+      background: #171717;
+      color: #ececec;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      user-select: none;
+    }
+    .bar {
+      height: 48px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      gap: 8px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .tabs {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .tabs::-webkit-scrollbar { display: none; }
+    .tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      height: 34px;
+      padding: 0 12px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: #a3a3a3;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.12s, color 0.12s, border-color 0.12s;
+    }
+    .tab:hover { background: rgba(255,255,255,0.06); color: #fff; }
+    .tab.active {
+      background: #2a2a2a;
+      color: #fff;
+      border-color: rgba(255,255,255,0.12);
+    }
+    .orb {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: #10b981;
+      flex-shrink: 0;
+    }
+    .orb.warn { background: #f59e0b; }
+    .orb.low { background: #ef4444; }
+    .quota {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: rgba(255,255,255,0.06);
+      color: #d4d4d4;
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 32px;
+      padding: 0 11px;
+      border-radius: 9px;
+      border: 1px solid rgba(255,255,255,0.1);
+      background: #212121;
+      color: #d4d4d4;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.12s, color 0.12s;
+    }
+    .btn:hover { background: #2f2f2f; color: #fff; }
+    .btn.active {
+      background: #ececec;
+      color: #0d0d0d;
+      border-color: #ececec;
+    }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <div class="tabs" id="tabs"></div>
+    <div class="actions">
+      <button class="btn" id="btn-single" title="Ver 1 cuenta en pantalla completa">1 Vista</button>
+      <button class="btn" id="btn-split" title="Ver las 3 cuentas de ChatGPT / Dots a la vez">3 en Paralelo</button>
+      <button class="btn" id="btn-add" title="Añadir otra cuenta de ChatGPT">+ Cuenta</button>
+      <button class="btn" id="btn-dashboard" title="Abrir panel Codex LB">Codex LB</button>
+      <button class="btn" id="btn-reload" title="Recargar">↻</button>
+    </div>
+  </div>
+
+  <script>
+    let state = { slotKeys: ["1", "2", "3"], activeTab: "1", layoutMode: "single" };
+    let accounts = [];
+
+    function shortEmail(email, fallback) {
+      if (!email) return fallback;
+      const at = email.indexOf("@");
+      return at > 0 ? email.slice(0, at) : email;
+    }
+
+    function orbClass(p5) {
+      if (p5 === null || p5 === undefined) return "orb";
+      if (p5 >= 40) return "orb";
+      if (p5 >= 15) return "orb warn";
+      return "orb low";
+    }
+
+    function render() {
+      const container = document.getElementById("tabs");
+      container.innerHTML = "";
+
+      state.slotKeys.forEach((sk, idx) => {
+        const acc = accounts[idx] || null;
+        const p5 = acc?.usage?.primaryRemainingPercent ?? null;
+        const p7 = acc?.usage?.secondaryRemainingPercent ?? null;
+        const label = shortEmail(acc?.email, `Cuenta ${sk}`);
+        const isActive = state.layoutMode === "split"
+          ? idx < 3 && state.activeTab !== "dashboard"
+          : state.activeTab === sk;
+
+        const btn = document.createElement("button");
+        btn.className = "tab" + (isActive ? " active" : "");
+        btn.title = acc ? `${acc.email} — 5h: ${p5 ?? "—"}% | 7d: ${p7 ?? "—"}%` : `Dot #${sk}`;
+        btn.innerHTML = `
+          <span class="${orbClass(p5)}"></span>
+          <span>Dot ${sk} · ${label}</span>
+          ${p5 !== null ? `<span class="quota">${Math.round(p5)}% · ${Math.round(p7 ?? 0)}%</span>` : ""}
+        `;
+        btn.onclick = async () => {
+          const res = await window.dotsShell.selectTab(sk);
+          state.activeTab = res.activeTab;
+          state.layoutMode = res.layoutMode;
+          render();
+        };
+        container.appendChild(btn);
+      });
+
+      document.getElementById("btn-single").className =
+        "btn" + (state.layoutMode === "single" && state.activeTab !== "dashboard" ? " active" : "");
+      document.getElementById("btn-split").className =
+        "btn" + (state.layoutMode === "split" && state.activeTab !== "dashboard" ? " active" : "");
+      document.getElementById("btn-dashboard").className =
+        "btn" + (state.activeTab === "dashboard" ? " active" : "");
+    }
+
+    async function refreshQuotas() {
+      const ov = await window.dotsShell.fetchOverview();
+      if (ov && Array.isArray(ov.accounts)) {
+        accounts = ov.accounts;
+        render();
+      }
+    }
+
+    async function init() {
+      state = await window.dotsShell.getState();
+      render();
+      await refreshQuotas();
+      setInterval(refreshQuotas, 15000);
+    }
+
+    document.getElementById("btn-single").onclick = async () => {
+      const res = await window.dotsShell.setLayout("single");
+      state.activeTab = res.activeTab;
+      state.layoutMode = res.layoutMode;
+      render();
+    };
+    document.getElementById("btn-split").onclick = async () => {
+      const res = await window.dotsShell.setLayout("split");
+      state.activeTab = res.activeTab;
+      state.layoutMode = res.layoutMode;
+      render();
+    };
+    document.getElementById("btn-add").onclick = async () => {
+      const res = await window.dotsShell.addSlot();
+      state.slotKeys = res.slotKeys;
+      state.activeTab = res.activeTab;
+      state.layoutMode = res.layoutMode;
+      render();
+    };
+    document.getElementById("btn-dashboard").onclick = async () => {
+      const res = await window.dotsShell.selectTab("dashboard");
+      state.activeTab = res.activeTab;
+      state.layoutMode = res.layoutMode;
+      render();
+    };
+    document.getElementById("btn-reload").onclick = () => window.dotsShell.reloadActive();
+
+    init();
+  </script>
+</body>
+</html>

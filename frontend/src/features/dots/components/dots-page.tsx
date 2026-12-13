@@ -826,6 +826,22 @@ export function DotsPage() {
           </div>
 
           <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                const shell = (window as unknown as { dotsShell?: { setLayout?: (m: string) => Promise<unknown> } }).dotsShell;
+                if (shell?.setLayout) {
+                  void shell.setLayout("split");
+                } else {
+                  toast.info("Abre Abrir-3-Dots.cmd en tu carpeta codex-lb para ver las 3 cuentas reales de chatgpt.com a la vez.");
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-full border border-border/80 bg-muted/40 px-3 py-1 text-xs font-medium hover:bg-muted"
+              title="Abrir las 3 cuentas reales de chatgpt.com en paralelo"
+            >
+              <Layers className="h-3.5 w-3.5" />
+              3 ChatGPT Reales
+            </button>
             {selectedSlot && (
               <button
                 type="button"

@@ -1,0 +1,12 @@
+{
+  "name": "codex-lb-dots-desktop",
+  "version": "1.0.0",
+  "description": "3 cuentas reales de ChatGPT / Dots a la vez en una sola ventana con límites en vivo de codex-lb",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "dependencies": {
+    "electron": "^35.0.0"
+  }
+}

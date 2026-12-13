@@ -5385,7 +5385,12 @@ class _HTTPBridgeRequestSubmitMixin:
         # Keep the request in session.pending_requests if the replay raises
         # UpstreamWebSocketTransportError so the reader failure path can
         # publish its terminal event; only clean up on a normal False return.
-        retried = await self._retry_http_bridge_precreated_request(session, request_state=request_state)
+        previous_preserve_upstream_terminal = request_state.preserve_upstream_terminal_on_retry_failure
+        request_state.preserve_upstream_terminal_on_retry_failure = True
+        try:
+            retried = await self._retry_http_bridge_precreated_request(session, request_state=request_state)
+        finally:
+            request_state.preserve_upstream_terminal_on_retry_failure = previous_preserve_upstream_terminal
         if not retried:
             async with session.pending_lock:
                 if request_state in session.pending_requests:

@@ -85,6 +85,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _await_task_deferring_cancellation,
     _bind_http_bridge_proxy_injected_anchor,
     _capture_http_bridge_denied_anchor_fence,
+    _detach_http_bridge_session_retiring_locked,
     _effective_http_bridge_idle_ttl_seconds,
     _http_bridge_abandonment_may_settle_circuit,
     _http_bridge_continuity_bound_without_safe_replay,
@@ -109,7 +110,6 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_request_needs_unanchored_handoff,
     _http_bridge_request_stage,
     _http_bridge_requires_cluster_registration,
-    _http_bridge_retiring_on_detach,
     _http_bridge_retry_circuit_attempt_selection_for_pending_requests,
     _http_bridge_runtime_config,
     _http_bridge_should_attempt_local_bootstrap_rebind,
@@ -2144,12 +2144,13 @@ class _HTTPBridgeStreamingMixin:
                 if durable_full_resend_proof is not None and durable_full_resend_proof.matches(payload, durable_lookup)
                 else None
             )
+            replay_safety_input_items = payload.replay_safety_input()
             same_owner_quarantined_full_history = (
                 durable_anchor_trimmable
                 and durable_full_resend_anchor_count is not None
-                and isinstance(payload.input, list)
+                and isinstance(replay_safety_input_items, list)
                 and responses_untrimmed_suffix_has_same_owner_full_history_context(
-                    cast(list[JsonValue], payload.input),
+                    cast(list[JsonValue], replay_safety_input_items),
                     stored_count=durable_full_resend_anchor_count,
                     pending_tool_calls=durable_lookup.latest_pending_tool_calls,
                 )
@@ -4360,17 +4361,19 @@ class _HTTPBridgeStreamingMixin:
                                 initial_handoff_session,
                                 request_scope_id=initial_handoff_scope_id,
                             )
-                        retiring_with_visible_requests = _http_bridge_retiring_on_detach(session)
                         detached_session: _HTTPBridgeSession | None = None
+                        retiring_with_visible_requests = False
                         bridge_lock = getattr(self, "_http_bridge_lock", None)
                         if bridge_lock is not None and callable(
                             getattr(self, "_detach_http_bridge_session_locked", None)
                         ):
                             async with bridge_lock:
-                                detached_session = self._detach_http_bridge_session_locked(
-                                    session.key,
-                                    expected_session=session,
-                                    mark_closed=not retiring_with_visible_requests,
+                                detached_session, retiring_with_visible_requests = (
+                                    _detach_http_bridge_session_retiring_locked(
+                                        self,
+                                        session.key,
+                                        expected_session=session,
+                                    )
                                 )
                         if detached_session is not None and not retiring_with_visible_requests:
                             schedule_closes = getattr(self, "_schedule_http_bridge_session_closes", None)
@@ -4498,6 +4501,7 @@ class _HTTPBridgeStreamingMixin:
                     except Exception:
                         pass
                     session = replacement_session
+                    text_data = request_state.request_text or text_data
                     session_events = self._stream_http_bridge_session_events(
                         replacement_session,
                         request_state=request_state,
@@ -4650,14 +4654,15 @@ class _HTTPBridgeStreamingMixin:
                 effective_payload.previous_response_id is not None
                 and _http_bridge_should_attempt_local_previous_response_recovery(exc)
             )
+            untrimmed_replay_safety_input = untrimmed_effective_payload.replay_safety_input()
             proxy_injected_same_owner_full_history = bool(
                 request_state.proxy_injected_previous_response_id
-                and original_request_unanchored
+                and payload.previous_response_id is None
                 and not request_state.downstream_visible
                 and store_context_trim_applied
-                and isinstance(untrimmed_effective_payload.input, list)
+                and isinstance(untrimmed_replay_safety_input, list)
                 and responses_untrimmed_suffix_has_same_owner_full_history_context(
-                    cast(list[JsonValue], untrimmed_effective_payload.input),
+                    cast(list[JsonValue], untrimmed_replay_safety_input),
                     stored_count=stored_count,
                     pending_tool_calls=(
                         durable_lookup.latest_pending_tool_calls

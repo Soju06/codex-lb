@@ -7150,6 +7150,35 @@ def test_untrimmed_suffix_same_owner_full_history_allows_codex_developer_and_too
         responses_untrimmed_suffix_has_same_owner_full_history_context(
             [*prefix, *suffix],
             stored_count=len(prefix),
+            pending_tool_calls={},
+        )
+        is True
+    )
+    # Unknown manifest (pending_tool_calls=None) fails closed when tool calls follow
+    # the last assistant message, but accepts when a completed assistant message closes them.
+    assert (
+        responses_untrimmed_suffix_has_same_owner_full_history_context(
+            [*prefix, *suffix],
+            stored_count=len(prefix),
+            pending_tool_calls=None,
+        )
+        is False
+    )
+    assert (
+        responses_untrimmed_suffix_has_same_owner_full_history_context(
+            [
+                *prefix,
+                *suffix[:-1],
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Here is README.", "annotations": []}],
+                },
+                suffix[-1],
+            ],
+            stored_count=len(prefix),
+            pending_tool_calls=None,
         )
         is True
     )
@@ -7182,4 +7211,104 @@ def test_untrimmed_suffix_same_owner_full_history_rejects_user_only_and_response
             pending_tool_calls={"call_open": "custom_tool_call"},
         )
         is False
+    )
+
+
+def test_untrimmed_suffix_same_owner_full_history_rejects_automation_heartbeat_only() -> None:
+    prefix: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "monitor PR"}]},
+    ]
+    heartbeat: JsonValue = {
+        "type": "function_call_output",
+        "name": "automation_update",
+        "namespace": "codex_app",
+        "output": "<heartbeat><automation_id>follow-pr</automation_id></heartbeat>",
+        "internal_chat_message_metadata_passthrough": {
+            "turn_id": "turn_hb",
+            "create_time": 1_788_526_697.25,
+        },
+    }
+    user_followup: JsonValue = {"role": "user", "content": [{"type": "input_text", "text": "check status"}]}
+    assert (
+        responses_untrimmed_suffix_has_same_owner_full_history_context(
+            [*prefix, heartbeat, user_followup],
+            stored_count=len(prefix),
+        )
+        is False
+    )
+    assistant_msg: JsonValue = {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Monitoring.", "annotations": []}],
+    }
+    assert (
+        responses_untrimmed_suffix_has_same_owner_full_history_context(
+            [*prefix, assistant_msg, heartbeat, user_followup],
+            stored_count=len(prefix),
+        )
+        is True
+    )
+
+
+def test_untrimmed_suffix_same_owner_full_history_requires_settled_pending_tool_calls() -> None:
+    prefix: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "turn 1"}]},
+    ]
+    call_a: JsonValue = {"type": "custom_tool_call", "call_id": "call_a", "name": "shell", "input": "pwd"}
+    output_a: JsonValue = {"type": "custom_tool_call_output", "call_id": "call_a", "output": "/workspace"}
+    call_b: JsonValue = {"type": "custom_tool_call", "call_id": "call_b", "name": "shell", "input": "ls"}
+    output_b: JsonValue = {"type": "custom_tool_call_output", "call_id": "call_b", "output": "README.md"}
+    user_followup: JsonValue = {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}
+    assistant_msg: JsonValue = {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Done.", "annotations": []}],
+    }
+
+    # Failing example 1: manifest {A, B} with only A settled and B omitted.
+    assert (
+        responses_untrimmed_suffix_has_same_owner_full_history_context(
+            [*prefix, call_a, output_a, user_followup],
+            stored_count=len(prefix),
+            pending_tool_calls={"call_a": "custom_tool_call", "call_b": "custom_tool_call"},
+        )
+        is False
+    )
+    # Failing example 2: manifest {c} with assistant-only suffix missing call c and its output.
+    assert (
+        responses_untrimmed_suffix_has_same_owner_full_history_context(
+            [*prefix, assistant_msg, user_followup],
+            stored_count=len(prefix),
+            pending_tool_calls={"call_c": "custom_tool_call"},
+        )
+        is False
+    )
+    # Complete batch {A, B} both settled passes.
+    assert (
+        responses_untrimmed_suffix_has_same_owner_full_history_context(
+            [*prefix, call_a, call_b, output_a, output_b, user_followup],
+            stored_count=len(prefix),
+            pending_tool_calls={"call_a": "custom_tool_call", "call_b": "custom_tool_call"},
+        )
+        is True
+    )
+    # Calls already settled in the stored prefix do not satisfy the pending manifest.
+    assert (
+        responses_untrimmed_suffix_has_same_owner_full_history_context(
+            [*prefix, call_a, output_a, assistant_msg, user_followup],
+            stored_count=len(prefix) + 2,
+            pending_tool_calls={"call_a": "custom_tool_call"},
+        )
+        is False
+    )
+    # Prefix-pending call settled in suffix without response-owned id passes.
+    assert (
+        responses_untrimmed_suffix_has_same_owner_full_history_context(
+            [*prefix, call_a, output_a],
+            stored_count=len(prefix) + 1,
+            pending_tool_calls={"call_a": "custom_tool_call"},
+        )
+        is True
     )

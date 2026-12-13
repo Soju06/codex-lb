@@ -61183,3 +61183,758 @@ async def test_stream_via_http_bridge_replaces_retiring_session_preserving_accou
     assert get_or_create_calls[1]["preferred_account_id"] == "acc-sticky"
     assert "acc-sticky" not in (get_or_create_calls[1]["exclude_account_ids"] or set())
     retire_after_drain.assert_awaited_once_with(retiring_session)
+
+
+def _install_minimal_http_bridge_stream_stubs(
+    service: proxy_service.ProxyService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: cast(
+            Any,
+            SimpleNamespace(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(
+                        sticky_threads_enabled=False,
+                        openai_cache_affinity_max_age_seconds=1800,
+                        http_responses_session_bridge_prompt_cache_idle_ttl_seconds=3600,
+                        http_responses_session_bridge_gateway_safe_mode=False,
+                    )
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(
+        service._durable_bridge,
+        "reset_operation_event_spool",
+        AsyncMock(return_value=True),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        service._durable_bridge,
+        "clear_live_session_response_anchor_if_matches",
+        AsyncMock(return_value=None),
+        raising=False,
+    )
+    monkeypatch.setattr(service, "_reset_http_bridge_session_after_local_terminal_error", AsyncMock())
+
+
+@pytest.mark.asyncio
+async def test_stream_via_http_bridge_rejects_numeric_tool_output_id_at_same_owner_full_history_sites(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Site 1 (quarantined durable anchor) and Site 2 (proxy-injected anchor rejected on same owner)
+    # must inspect replay_safety_input() so numeric tool-role ids fail closed while id-less outputs
+    # still recover and dispatch normalized function_call_output items.
+    sticky_account = SimpleNamespace(id="acc-sticky", status=AccountStatus.ACTIVE, plan_type="plus")
+    prefix_items: list[proxy_service.JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "turn 1"}]},
+        {"type": "function_call", "call_id": "call_num_1", "name": "lookup", "arguments": "{}"},
+    ]
+
+    async def run_quarantined_case(tool_output_item: dict[str, Any]) -> tuple[int | None, list[dict[str, Any]]]:
+        service = proxy_service.ProxyService(cast(Any, nullcontext()))
+        _install_minimal_http_bridge_stream_stubs(service, monkeypatch)
+        key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-num-id-quarantine", None)
+        quarantine_dummy = _make_bridge_session(key=key, key_value="sid-num-id-quarantine")
+        http_bridge_quarantine_module._quarantine_http_bridge_session(
+            service,
+            quarantine_dummy,
+            reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+        )
+        lookup = DurableBridgeLookup(
+            session_id="dur-num-quarantine",
+            canonical_kind="session_header",
+            canonical_key="sid-num-id-quarantine",
+            api_key_scope="anonymous",
+            account_id="acc-sticky",
+            owner_instance_id="instance-remote",
+            owner_epoch=1,
+            lease_expires_at=datetime.now(timezone.utc) + timedelta(seconds=60),
+            state=HttpBridgeSessionState.ACTIVE,
+            latest_turn_state=None,
+            latest_response_id="resp-quarantined-num",
+            latest_input_item_count=len(prefix_items),
+            latest_input_full_fingerprint=proxy_service._fingerprint_input_items(prefix_items),
+            latest_pending_tool_calls={"call_num_1": "function_call"},
+        )
+        fresh_session = _make_bridge_session(key=key, key_value="sid-num-id-quarantine")
+        fresh_session.account = cast(Any, sticky_account)
+        fresh_session.codex_session = True
+        dispatched: list[dict[str, Any]] = []
+
+        async def fake_stream_events(
+            target_session: proxy_service._HTTPBridgeSession,
+            *,
+            request_state: proxy_service._WebSocketRequestState,
+            text_data: str,
+            queue_limit: int,
+            propagate_http_errors: bool,
+            downstream_turn_state: str | None,
+            request_deadline: float | None = None,
+        ):
+            del (
+                target_session,
+                request_state,
+                queue_limit,
+                propagate_http_errors,
+                downstream_turn_state,
+                request_deadline,
+            )
+            dispatched.append(json.loads(text_data))
+            yield 'data: {"type":"response.completed","response":{"id":"resp-quarantine-ok"}}\n\n'
+
+        monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=lookup))
+        monkeypatch.setattr(service, "_http_bridge_can_forward_to_active_owner", AsyncMock(return_value=False))
+        monkeypatch.setattr(service, "_http_bridge_has_live_local_session", AsyncMock(return_value=False))
+        monkeypatch.setattr(service, "_get_or_create_http_bridge_session", AsyncMock(return_value=fresh_session))
+        monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_events)
+
+        payload = proxy_service.ResponsesRequest.model_validate(
+            {
+                "model": "gpt-5.4",
+                "instructions": "hi",
+                "input": [
+                    *prefix_items,
+                    tool_output_item,
+                    {"role": "developer", "content": [{"type": "input_text", "text": "extra control"}]},
+                    {"role": "user", "content": [{"type": "input_text", "text": "follow up"}]},
+                ],
+            }
+        )
+        try:
+            async for _chunk in service._stream_via_http_bridge(
+                payload,
+                headers={"session_id": "sid-num-id-quarantine"},
+                codex_session_affinity=True,
+                propagate_http_errors=True,
+                openai_cache_affinity=True,
+                api_key=None,
+                api_key_reservation=None,
+                suppress_text_done_events=False,
+                idle_ttl_seconds=120.0,
+                codex_idle_ttl_seconds=1800.0,
+                max_sessions=8,
+                queue_limit=4,
+            ):
+                pass
+        except ProxyResponseError as exc:
+            return exc.status_code, dispatched
+        return None, dispatched
+
+    blocked_status, blocked_dispatched = await run_quarantined_case(
+        {"role": "tool", "tool_call_id": "call_num_1", "content": "ok", "id": 123}
+    )
+    assert blocked_status == 404
+    assert blocked_dispatched == []
+
+    ok_status, ok_dispatched = await run_quarantined_case(
+        {"role": "tool", "tool_call_id": "call_num_1", "content": "ok"}
+    )
+    assert ok_status is None
+    assert len(ok_dispatched) == 1
+    assert "previous_response_id" not in ok_dispatched[0]
+    assert {"type": "function_call_output", "call_id": "call_num_1", "output": "ok"} in ok_dispatched[0]["input"]
+
+    async def run_proxy_injected_case(tool_output_item: dict[str, Any]) -> list[tuple[str | None, dict[str, Any]]]:
+        service = proxy_service.ProxyService(cast(Any, nullcontext()))
+        _install_minimal_http_bridge_stream_stubs(service, monkeypatch)
+        initial_session = _make_bridge_session(key_value="sid-num-id-proxy-injected")
+        initial_session.account = cast(Any, sticky_account)
+        initial_session.codex_session = True
+        initial_session.durable_session_id = "dur-num-proxy"
+        initial_session.durable_owner_epoch = 1
+        initial_session.last_completed_response_id = "resp-proxy-num-2"
+        initial_session.last_completed_response_account_id = "acc-sticky"
+        initial_session.last_completed_input_count = len(prefix_items)
+        initial_session.last_completed_input_prefix_fingerprint = proxy_service._fingerprint_input_items(prefix_items)
+        initial_session.last_pending_tool_calls = {"call_num_1": "function_call"}
+
+        recovery_session = _make_bridge_session(key_value="sid-num-id-proxy-injected-recovery")
+        recovery_session.account = cast(Any, sticky_account)
+        recovery_session.durable_session_id = "dur-num-proxy"
+        recovery_session.durable_owner_epoch = 2
+
+        sessions = iter([initial_session, recovery_session])
+        calls: list[tuple[str | None, dict[str, Any]]] = []
+
+        async def fake_stream_events(
+            target_session: proxy_service._HTTPBridgeSession,
+            *,
+            request_state: proxy_service._WebSocketRequestState,
+            text_data: str,
+            queue_limit: int,
+            propagate_http_errors: bool,
+            downstream_turn_state: str | None,
+            request_deadline: float | None = None,
+        ):
+            del queue_limit, propagate_http_errors, downstream_turn_state, request_deadline
+            calls.append((request_state.previous_response_id, json.loads(text_data)))
+            if target_session is initial_session:
+                request_state.operation_id = "op-num-proxy"
+                request_state.operation_registered = True
+                raise ProxyResponseError(
+                    400,
+                    {
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": "previous_response_not_found",
+                            "message": "Previous response not found",
+                            "param": "previous_response_id",
+                        }
+                    },
+                )
+            yield 'data: {"type":"response.completed","response":{"id":"resp-proxy-num-ok"}}\n\n'
+
+        monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=None))
+        monkeypatch.setattr(service, "_http_bridge_local_owner_account_id", AsyncMock(return_value="acc-sticky"))
+        monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", AsyncMock(return_value="acc-sticky"))
+        monkeypatch.setattr(
+            service,
+            "_get_or_create_http_bridge_session",
+            AsyncMock(side_effect=lambda *_a, **_kw: next(sessions)),
+        )
+        monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_events)
+
+        payload = proxy_service.ResponsesRequest.model_validate(
+            {
+                "model": "gpt-5.4",
+                "instructions": "hi",
+                "input": [
+                    *prefix_items,
+                    tool_output_item,
+                    {"role": "developer", "content": [{"type": "input_text", "text": "extra control"}]},
+                    {"role": "user", "content": [{"type": "input_text", "text": "follow up"}]},
+                ],
+            }
+        )
+        async for _chunk in service._stream_via_http_bridge(
+            payload,
+            headers={"session_id": "sid-num-id-proxy-injected"},
+            codex_session_affinity=True,
+            propagate_http_errors=True,
+            openai_cache_affinity=True,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            idle_ttl_seconds=120.0,
+            codex_idle_ttl_seconds=1800.0,
+            max_sessions=8,
+            queue_limit=4,
+        ):
+            pass
+        return calls
+
+    rejected_calls = await run_proxy_injected_case(
+        {"role": "tool", "tool_call_id": "call_num_1", "content": "ok", "id": 456}
+    )
+    assert [prev_id for prev_id, _ in rejected_calls] == ["resp-proxy-num-2", "resp-proxy-num-2"]
+
+    recovered_calls = await run_proxy_injected_case({"role": "tool", "tool_call_id": "call_num_1", "content": "ok"})
+    assert [prev_id for prev_id, _ in recovered_calls] == ["resp-proxy-num-2", None]
+    assert "previous_response_id" not in recovered_calls[1][1]
+    assert {"type": "function_call_output", "call_id": "call_num_1", "output": "ok"} in recovered_calls[1][1]["input"]
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_detach_racing_liveness_revive_marks_closed_and_schedules_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A racing liveness revive can clear retire_after_drain while a replacement detach
+    # waits for _http_bridge_lock. Reading retirement state under _http_bridge_lock must
+    # mark the detached generation closed and schedule its close instead of leaking it.
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    _install_minimal_http_bridge_stream_stubs(service, monkeypatch)
+    sticky_account = SimpleNamespace(id="acc-sticky", status=AccountStatus.ACTIVE, plan_type="plus")
+    other_request = proxy_service._WebSocketRequestState(
+        request_id="req-visible-revive",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        transport="http",
+    )
+    retiring_session = _make_bridge_session(
+        key_value="sid-race-revive-detach",
+        pending_requests=deque([other_request]),
+        queued_request_count=1,
+    )
+    retiring_session.account = cast(Any, sticky_account)
+    retiring_session.codex_session = True
+    retiring_session.upstream_control.reconnect_requested = True
+    retiring_session.upstream_control.retire_after_drain = True
+    retiring_session.closed = True
+    cast(Any, service)._http_bridge_sessions[retiring_session.key] = retiring_session
+
+    replacement_session = _make_bridge_session(key_value="sid-race-revive-detach")
+    replacement_session.account = cast(Any, sticky_account)
+    replacement_session.codex_session = True
+
+    scheduled_closes: list[list[proxy_service._HTTPBridgeSession]] = []
+    monkeypatch.setattr(
+        service,
+        "_schedule_http_bridge_session_closes",
+        lambda sessions, **_kwargs: scheduled_closes.append(list(sessions)),
+    )
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_retire_http_bridge_after_drain_if_ready", AsyncMock(return_value=False))
+
+    revive_ready = asyncio.Event()
+
+    async def become_healthy_before_lock(*_args: Any, **_kwargs: Any) -> None:
+        async with retiring_session.pending_lock:
+            other_request.response_event_count = 1
+            retiring_session.last_upstream_event_generation += 1
+        revive_ready.set()
+
+    monkeypatch.setattr(service, "_record_http_bridge_retry_circuit_failure", become_healthy_before_lock)
+
+    first_attempt = True
+
+    async def fake_get_or_create(key: Any, **_kwargs: Any) -> proxy_service._HTTPBridgeSession:
+        del key
+        nonlocal first_attempt
+        if first_attempt:
+            first_attempt = False
+            return retiring_session
+        return replacement_session
+
+    async def fake_stream_events(
+        target_session: proxy_service._HTTPBridgeSession,
+        *,
+        request_state: proxy_service._WebSocketRequestState,
+        text_data: str,
+        queue_limit: int,
+        propagate_http_errors: bool,
+        downstream_turn_state: str | None,
+        request_deadline: float | None = None,
+    ):
+        del text_data, queue_limit, propagate_http_errors, downstream_turn_state, request_deadline
+        if target_session is retiring_session:
+            request_state.awaiting_response_created = False
+            raise ProxyResponseError(
+                502,
+                proxy_service.openai_error("upstream_unavailable", "HTTP responses session bridge is retiring"),
+                local_pre_dispatch_refusal=True,
+            )
+        yield 'data: {"type":"response.completed","response":{"id":"resp-race-ok"}}\n\n'
+
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", fake_get_or_create)
+    monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_events)
+
+    class _TrackedLock(asyncio.Lock):
+        def __init__(self) -> None:
+            super().__init__()
+            self.acquire_events: list[asyncio.Event] = []
+
+        async def acquire(self) -> Literal[True]:
+            if self.acquire_events:
+                self.acquire_events.pop(0).set()
+            return await super().acquire()
+
+    tracked_lock = _TrackedLock()
+    cast(Any, service)._http_bridge_lock = tracked_lock
+
+    await tracked_lock.acquire()
+    revive_acquiring = asyncio.Event()
+    detach_acquiring = asyncio.Event()
+    tracked_lock.acquire_events.extend([revive_acquiring, detach_acquiring])
+    revive_task = asyncio.create_task(
+        service._retire_stale_pending_http_bridge_session(
+            retiring_session,
+            detail="stream_incomplete",
+            response_events_seen=0,
+        )
+    )
+    await asyncio.wait_for(revive_ready.wait(), timeout=2.0)
+    await asyncio.wait_for(revive_acquiring.wait(), timeout=2.0)  # revive_task queued first on _http_bridge_lock
+
+    payload = proxy_service.ResponsesRequest.model_validate(
+        {"model": "gpt-5.4", "instructions": "hi", "input": "steer"}
+    )
+
+    async def run_stream() -> list[str]:
+        return [
+            chunk
+            async for chunk in service._stream_via_http_bridge(
+                payload,
+                headers={"session_id": "sid-race-revive-detach"},
+                codex_session_affinity=True,
+                propagate_http_errors=True,
+                openai_cache_affinity=True,
+                api_key=None,
+                api_key_reservation=None,
+                suppress_text_done_events=False,
+                idle_ttl_seconds=120.0,
+                codex_idle_ttl_seconds=1800.0,
+                max_sessions=8,
+                queue_limit=4,
+            )
+        ]
+
+    stream_task = asyncio.create_task(run_stream())
+    await asyncio.wait_for(detach_acquiring.wait(), timeout=2.0)  # stream_task queued second on _http_bridge_lock
+    tracked_lock.release()
+
+    await asyncio.wait_for(revive_task, timeout=2.0)
+    chunks = await asyncio.wait_for(stream_task, timeout=2.0)
+
+    assert chunks == ['data: {"type":"response.completed","response":{"id":"resp-race-ok"}}\n\n']
+    assert retiring_session.key not in service._http_bridge_sessions
+    assert retiring_session.closed is True
+    assert scheduled_closes == [[retiring_session]]
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_mixin_inflight_detach_racing_liveness_revive_marks_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    _install_minimal_http_bridge_stream_stubs(service, monkeypatch)
+    sticky_account = SimpleNamespace(id="acc-sticky", status=AccountStatus.ACTIVE, plan_type="plus")
+    scheduled_closes: list[list[proxy_service._HTTPBridgeSession]] = []
+    monkeypatch.setattr(
+        service,
+        "_schedule_http_bridge_session_closes",
+        lambda sessions, **_kwargs: scheduled_closes.append(list(sessions)),
+    )
+
+    class _TrackedLock(asyncio.Lock):
+        def __init__(self) -> None:
+            super().__init__()
+            self.acquire_events: list[asyncio.Event] = []
+
+        async def acquire(self) -> Literal[True]:
+            if self.acquire_events:
+                self.acquire_events.pop(0).set()
+            return await super().acquire()
+
+    tracked_lock = _TrackedLock()
+    cast(Any, service)._http_bridge_lock = tracked_lock
+
+    inflight_req = proxy_service._WebSocketRequestState(
+        request_id="req-visible-mixin-revive",
+        model="gpt-5.1",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        transport="http",
+    )
+    mixin_key = proxy_service._HTTPBridgeSessionKey("prompt_cache", "pc-race-mixin", None)
+    inflight_session = _make_bridge_session(
+        key=mixin_key,
+        key_value="pc-race-mixin",
+        pending_requests=deque([inflight_req]),
+        queued_request_count=1,
+    )
+    inflight_session.request_model = "gpt-5.4"
+    inflight_session.account = cast(Any, sticky_account)
+    inflight_session.upstream_control.reconnect_requested = True
+    inflight_session.upstream_control.retire_after_drain = True
+    inflight_session.closed = False
+    inflight_future: asyncio.Future[proxy_service._HTTPBridgeSession] = asyncio.get_running_loop().create_future()
+    cast(Any, service)._http_bridge_inflight_sessions[inflight_session.key] = inflight_future
+
+    mixin_revive_ready = asyncio.Event()
+    waiter_suspended = asyncio.Event()
+
+    async def become_healthy_mixin(*_args: Any, **_kwargs: Any) -> None:
+        async with inflight_session.pending_lock:
+            inflight_req.response_event_count = 1
+            inflight_session.last_upstream_event_generation += 1
+        mixin_revive_ready.set()
+
+    monkeypatch.setattr(service, "_record_http_bridge_retry_circuit_failure", become_healthy_mixin)
+    mixin_replacement = _make_bridge_session(key=mixin_key, key_value="pc-race-mixin")
+    mixin_replacement.request_model = "gpt-5.4"
+    mixin_replacement.account = cast(
+        Any,
+        SimpleNamespace(id="acc-other", status=AccountStatus.ACTIVE, plan_type="plus"),
+    )
+    monkeypatch.setattr(service, "_create_http_bridge_session", AsyncMock(return_value=mixin_replacement))
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(
+        http_bridge_mixin_module,
+        "_http_bridge_should_wait_for_registration",
+        AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(
+        http_bridge_mixin_module,
+        "_http_bridge_owner_instance",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        http_bridge_mixin_module,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+
+    orig_wait = service._await_http_bridge_registry_wait
+
+    async def tracked_wait(future: Any, *, timeout: float) -> Any:
+        waiter_suspended.set()
+        return await orig_wait(future, timeout=timeout)
+
+    monkeypatch.setattr(service, "_await_http_bridge_registry_wait", tracked_wait)
+
+    get_or_create_task = asyncio.create_task(
+        service._get_or_create_http_bridge_session(
+            inflight_session.key,
+            headers={},
+            affinity=proxy_service._AffinityPolicy(key="pc-race-mixin", kind=StickySessionKind.PROMPT_CACHE),
+            api_key=None,
+            request_model="gpt-5.4",
+            request_service_tier=None,
+            idle_ttl_seconds=120.0,
+            max_sessions=8,
+            previous_response_id=None,
+            gateway_safe_mode=False,
+            allow_forward_to_owner=False,
+            durable_lookup=None,
+            preferred_account_id="acc-other",
+            fallback_on_preferred_account_unavailable=False,
+        )
+    )
+    await asyncio.wait_for(waiter_suspended.wait(), timeout=2.0)
+
+    # Hold _http_bridge_lock, register inflight_session, queue revive first, then resolve
+    # inflight_future so get_or_create_task queues second at the line 1464 detach lock acquisition.
+    mixin_revive_acquiring = asyncio.Event()
+    mixin_detach_acquiring = asyncio.Event()
+    await tracked_lock.acquire()
+    cast(Any, service)._http_bridge_sessions[inflight_session.key] = inflight_session
+    tracked_lock.acquire_events.extend([mixin_revive_acquiring, mixin_detach_acquiring])
+
+    mixin_revive_task = asyncio.create_task(
+        service._retire_stale_pending_http_bridge_session(
+            inflight_session,
+            detail="stream_incomplete",
+            response_events_seen=0,
+        )
+    )
+    await asyncio.wait_for(mixin_revive_ready.wait(), timeout=2.0)
+    await asyncio.wait_for(mixin_revive_acquiring.wait(), timeout=2.0)
+
+    cast(Any, service)._http_bridge_inflight_sessions.pop(inflight_session.key, None)
+    inflight_future.set_result(inflight_session)
+    await asyncio.wait_for(mixin_detach_acquiring.wait(), timeout=2.0)
+    tracked_lock.release()
+
+    await asyncio.wait_for(mixin_revive_task, timeout=2.0)
+    created = await asyncio.wait_for(get_or_create_task, timeout=2.0)
+
+    assert created is mixin_replacement
+    assert service._http_bridge_sessions[inflight_session.key] is mixin_replacement
+    assert inflight_session.closed is True
+    assert scheduled_closes == [[inflight_session]]
+
+
+@pytest.mark.asyncio
+async def test_stream_via_http_bridge_retiring_replacement_preserves_rewritten_request_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    _install_minimal_http_bridge_stream_stubs(service, monkeypatch)
+    sticky_account = SimpleNamespace(id="acc-sticky", status=AccountStatus.ACTIVE, plan_type="plus")
+    retiring_session = _make_bridge_session(key_value="sid-steer-rewrite-anchor")
+    retiring_session.account = cast(Any, sticky_account)
+    retiring_session.codex_session = True
+    cast(Any, service)._http_bridge_sessions[retiring_session.key] = retiring_session
+
+    replacement_session = _make_bridge_session(key_value="sid-steer-rewrite-anchor")
+    replacement_session.account = cast(Any, sticky_account)
+    replacement_session.codex_session = True
+
+    sessions = iter([retiring_session, replacement_session])
+    sent_texts: list[tuple[proxy_service._HTTPBridgeSession, str]] = []
+
+    async def fake_stream_events(
+        target_session: proxy_service._HTTPBridgeSession,
+        *,
+        request_state: proxy_service._WebSocketRequestState,
+        text_data: str,
+        queue_limit: int,
+        propagate_http_errors: bool,
+        downstream_turn_state: str | None,
+        request_deadline: float | None = None,
+    ):
+        del queue_limit, propagate_http_errors, downstream_turn_state, request_deadline
+        sent_texts.append((target_session, text_data))
+        if target_session is retiring_session:
+            # Simulate completed-predecessor anchor rewrite (A -> B) during first submit
+            # before the session retires pre-enqueue.
+            rewritten = json.loads(text_data)
+            rewritten["previous_response_id"] = "resp-predecessor-B"
+            request_state.previous_response_id = "resp-predecessor-B"
+            request_state.request_text = json.dumps(rewritten)
+            retiring_session.upstream_control.reconnect_requested = True
+            retiring_session.upstream_control.retire_after_drain = True
+            retiring_session.closed = True
+            request_state.awaiting_response_created = False
+            raise ProxyResponseError(
+                502,
+                proxy_service.openai_error("upstream_unavailable", "HTTP responses session bridge is retiring"),
+                local_pre_dispatch_refusal=True,
+            )
+        yield 'data: {"type":"response.completed","response":{"id":"resp-rewritten-ok"}}\n\n'
+
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_http_bridge_local_owner_account_id", AsyncMock(return_value="acc-sticky"))
+    monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", AsyncMock(return_value="acc-sticky"))
+    monkeypatch.setattr(
+        service,
+        "_get_or_create_http_bridge_session",
+        AsyncMock(side_effect=lambda *_a, **_kw: next(sessions)),
+    )
+    monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_events)
+    monkeypatch.setattr(service, "_retire_http_bridge_after_drain_if_ready", AsyncMock(return_value=True))
+    monkeypatch.setattr(service, "_schedule_http_bridge_session_closes", lambda *_a, **_kw: None)
+
+    payload = proxy_service.ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "previous_response_id": "resp-predecessor-A",
+            "input": "follow-up",
+        }
+    )
+    chunks = [
+        chunk
+        async for chunk in service._stream_via_http_bridge(
+            payload,
+            headers={"session_id": "sid-steer-rewrite-anchor"},
+            codex_session_affinity=True,
+            propagate_http_errors=True,
+            openai_cache_affinity=True,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            idle_ttl_seconds=120.0,
+            codex_idle_ttl_seconds=1800.0,
+            max_sessions=8,
+            queue_limit=4,
+        )
+    ]
+
+    assert chunks == ['data: {"type":"response.completed","response":{"id":"resp-rewritten-ok"}}\n\n']
+    assert len(sent_texts) == 2
+    assert json.loads(sent_texts[0][1])["previous_response_id"] == "resp-predecessor-A"
+    assert json.loads(sent_texts[1][1])["previous_response_id"] == "resp-predecessor-B"
+
+
+@pytest.mark.asyncio
+async def test_stream_via_http_bridge_turn_state_header_without_body_anchor_recovers_same_owner_full_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    _install_minimal_http_bridge_stream_stubs(service, monkeypatch)
+    sticky_account = SimpleNamespace(id="acc-sticky", status=AccountStatus.ACTIVE, plan_type="plus")
+    prefix_items: list[proxy_service.JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "turn 1"}]},
+    ]
+    initial_session = _make_bridge_session(
+        key=proxy_service._HTTPBridgeSessionKey("turn_state_header", "turn-state-echoed", None),
+        key_value="turn-state-echoed",
+    )
+    initial_session.account = cast(Any, sticky_account)
+    initial_session.codex_session = True
+    initial_session.durable_session_id = "dur-turn-state-no-anchor"
+    initial_session.durable_owner_epoch = 1
+    initial_session.last_completed_response_id = "resp-session-injected"
+    initial_session.last_completed_response_account_id = "acc-sticky"
+    initial_session.last_completed_input_count = len(prefix_items)
+    initial_session.last_completed_input_prefix_fingerprint = proxy_service._fingerprint_input_items(prefix_items)
+
+    recovery_session = _make_bridge_session(key_value="turn-state-no-anchor-recovery")
+    recovery_session.account = cast(Any, sticky_account)
+    recovery_session.durable_session_id = "dur-turn-state-no-anchor"
+    recovery_session.durable_owner_epoch = 2
+
+    sessions = iter([initial_session, recovery_session])
+    stream_calls: list[tuple[proxy_service._HTTPBridgeSession, str | None, dict[str, Any]]] = []
+
+    async def fake_stream_events(
+        target_session: proxy_service._HTTPBridgeSession,
+        *,
+        request_state: proxy_service._WebSocketRequestState,
+        text_data: str,
+        queue_limit: int,
+        propagate_http_errors: bool,
+        downstream_turn_state: str | None,
+        request_deadline: float | None = None,
+    ):
+        del queue_limit, propagate_http_errors, downstream_turn_state, request_deadline
+        stream_calls.append((target_session, request_state.previous_response_id, json.loads(text_data)))
+        if target_session is initial_session:
+            request_state.operation_id = "op-turn-state-no-anchor"
+            request_state.operation_registered = True
+            raise ProxyResponseError(
+                400,
+                {
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "previous_response_not_found",
+                        "message": "Previous response not found",
+                        "param": "previous_response_id",
+                    }
+                },
+            )
+        yield 'data: {"type":"response.completed","response":{"id":"resp-turn-state-recovered"}}\n\n'
+
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_http_bridge_local_owner_account_id", AsyncMock(return_value="acc-sticky"))
+    monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", AsyncMock(return_value="acc-sticky"))
+    monkeypatch.setattr(
+        service,
+        "_get_or_create_http_bridge_session",
+        AsyncMock(side_effect=lambda *_a, **_kw: next(sessions)),
+    )
+    monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_events)
+
+    full_input: list[proxy_service.JsonValue] = [
+        *prefix_items,
+        {
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "partial", "annotations": []}],
+        },
+        {"role": "developer", "content": [{"type": "input_text", "text": "mid-turn developer"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "follow-up"}]},
+    ]
+    payload = proxy_service.ResponsesRequest.model_validate(
+        {"model": "gpt-5.4", "instructions": "hi", "input": full_input}
+    )
+    assert payload.previous_response_id is None
+
+    chunks = [
+        chunk
+        async for chunk in service._stream_via_http_bridge(
+            payload,
+            headers={
+                "session_id": "sid-turn-state-no-anchor",
+                "x-codex-turn-state": "turn-state-echoed",
+            },
+            codex_session_affinity=True,
+            propagate_http_errors=True,
+            openai_cache_affinity=True,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            idle_ttl_seconds=120.0,
+            codex_idle_ttl_seconds=1800.0,
+            max_sessions=8,
+            queue_limit=4,
+        )
+    ]
+
+    assert chunks == ['data: {"type":"response.completed","response":{"id":"resp-turn-state-recovered"}}\n\n']
+    assert [entry[0] for entry in stream_calls] == [initial_session, recovery_session]
+    assert [entry[1] for entry in stream_calls] == ["resp-session-injected", None]
+    assert "previous_response_id" not in stream_calls[1][2]
+    assert len(stream_calls[1][2]["input"]) > len(stream_calls[0][2]["input"])

@@ -2026,6 +2026,17 @@
         "test",
         "doc"
       ]
+    },
+    {
+      "login": "mintme-listings",
+      "name": "MintMe Listings",
+      "avatar_url": "https://avatars.githubusercontent.com/u/366956201?v=4",
+      "profile": "https://www.mintme.com/",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
     }
   ],
   "contributorsPerLine": 7,

@@ -88,6 +88,7 @@ _LOCAL_AUTHENTICATED_ROUTES: frozenset[_RouteKey] = frozenset(
     {
         ("HTTP", "GET", "/backend-api/codex/models"),
         ("HTTP", "GET", "/v1/models"),
+        ("HTTP", "GET", "/v1/models/{model_id:path}"),
         ("HTTP", "GET", "/v1/usage"),
         ("HTTP", "POST", "/v1/images/variations"),
         ("HTTP", "GET", "/v1/reset-credit"),
@@ -671,6 +672,7 @@ async def test_headerless_image_route_keeps_existing_validation_behavior(async_c
 _LOCAL_ROUTE_CASES = [
     pytest.param("GET", "/backend-api/codex/models", 200, id="native-models"),
     pytest.param("GET", "/v1/models", 200, id="v1-models"),
+    pytest.param("GET", "/v1/models/nonexistent-model", 404, id="v1-model-retrieve"),
     pytest.param("GET", "/v1/usage", 200, id="self-service-usage"),
     pytest.param("POST", "/v1/images/variations", 404, id="unsupported-image-variations"),
     pytest.param("GET", "/v1/reset-credit", 200, id="self-service-reset-credit-list"),

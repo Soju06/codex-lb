@@ -67,7 +67,7 @@ async function acceptTelemetryConsent(page: Page, consentDialog: Locator): Promi
     (response) =>
       new URL(response.url()).pathname === "/api/settings/telemetry" && response.request().method() === "PUT",
   );
-  await consentDialog.getByRole("button", { name: "Keep enabled" }).click();
+  await consentDialog.getByRole("button", { name: "Enable telemetry" }).click();
   expect((await consentDecision).ok()).toBe(true);
   await expect(consentDialog).toBeHidden();
 }
@@ -82,8 +82,8 @@ async function acceptTelemetryConsentIfShown(page: Page): Promise<void> {
 
 async function openLongSettingsPage(page: Page, scrollTop: number): Promise<void> {
   await page.goto("/settings", { waitUntil: "domcontentloaded" });
-  await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
   await acceptTelemetryConsentIfShown(page);
+  await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
 
   const advancedTrigger = page.getByRole("button", { name: "Show advanced settings" });
   await advancedTrigger.click();
@@ -182,6 +182,7 @@ test("the built dashboard accepts real backend responses", async ({ page }) => {
   // the dashboard underneath.
   const consentDialog = page.getByRole("dialog", { name: "Anonymous telemetry" });
   await expect(consentDialog).toBeVisible();
+  await consentDialog.getByRole("button", { name: "View what is sent" }).click();
   await expect(consentDialog.getByText('"instance_id"').first()).toBeVisible();
   await acceptTelemetryConsent(page, consentDialog);
 
@@ -347,7 +348,7 @@ test("the API key create dialog stays inside supported viewports", async ({ page
 
   const consentDialog = page.getByRole("dialog", { name: "Anonymous telemetry" });
   if (await consentDialog.isVisible()) {
-    await consentDialog.getByRole("button", { name: "Keep enabled" }).click();
+    await consentDialog.getByRole("button", { name: "Enable telemetry" }).click();
     await expect(consentDialog).toBeHidden();
   }
 
@@ -494,8 +495,8 @@ test("the model source dialogs stay inside supported viewports", async ({ page }
   ] as const;
 
   await page.goto("/settings", { waitUntil: "domcontentloaded" });
-  await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
   await acceptTelemetryConsentIfShown(page);
+  await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
 
   await page.getByRole("button", { name: "Show advanced settings" }).click();
   await expect(page.getByRole("heading", { name: "Model sources", exact: true })).toBeVisible();

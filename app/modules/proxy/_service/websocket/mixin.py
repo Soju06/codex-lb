@@ -504,7 +504,6 @@ from app.modules.proxy.helpers import (
     _normalize_error_code,
     _parse_openai_error,
     _upstream_error_from_openai,
-    is_model_scoped_upstream_rejection,
 )
 from app.modules.proxy.http_bridge_forwarding import (
     HTTPBridgeForwardContext as HTTPBridgeForwardContext,
@@ -4852,11 +4851,6 @@ class _WebSocketMixin:
         else:
             classified = await proxy._handle_websocket_connect_error(account, exc)
             failure_class = classified["failure_class"] if isinstance(classified, dict) else "non_retryable"
-        error = _parse_openai_error(exc.payload)
-        model_scoped_rejection = is_model_scoped_upstream_rejection(
-            error.message if error else None,
-            error_code=_normalize_error_code(error.code if error else None, error.type if error else None),
-        )
         candidates_remaining = max_attempts - attempt
         if confirmed_pre_dispatch:
             action = "surface" if require_preferred_account or candidates_remaining <= 0 else "failover_next"

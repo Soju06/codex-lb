@@ -6,8 +6,9 @@ import math
 import random
 import socket
 import time
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
-from typing import Collection, Iterable, Literal
+from typing import Literal
 
 from app.core.balancer.types import FailureClass, UpstreamError
 from app.core.usage import PLAN_CAPACITY_CREDITS_SECONDARY
@@ -287,6 +288,39 @@ def _planner_cost(state: AccountState, routing_costs: RoutingCostsByAccount | No
     if cost is None:
         return 0.0
     return float(cost.total)
+
+
+def _persisted_primary_used(state: AccountState) -> float:
+    value = (
+        state.priority_used_percent
+        if state.priority_used_percent is not None
+        else state.persisted_used_percent
+        if state.persisted_used_percent is not None
+        else state.used_percent
+    )
+    return value if value is not None else 0.0
+
+
+def _persisted_secondary_used(state: AccountState, primary_used: float | None = None) -> float:
+    if state.limit_scoped_usage and state.priority_secondary_used_percent is None:
+        return primary_used if primary_used is not None else _persisted_primary_used(state)
+    value = (
+        state.priority_secondary_used_percent
+        if state.priority_secondary_used_percent is not None
+        else state.persisted_secondary_used_percent
+        if state.persisted_secondary_used_percent is not None
+        else state.secondary_used_percent
+    )
+    if value is not None:
+        return value
+    return primary_used if primary_used is not None else _persisted_primary_used(state)
+
+
+def _persisted_usage_sort_key(state: AccountState) -> tuple[float, float, float, str]:
+    primary_used = _persisted_primary_used(state)
+    secondary_used = _persisted_secondary_used(state, primary_used)
+    last_selected = state.last_selected_at or 0.0
+    return secondary_used, primary_used, last_selected, state.account_id
 
 
 def _usage_sort_key(state: AccountState) -> tuple[float, float, float, str]:
@@ -1132,6 +1166,26 @@ def _log_relative_availability_winner(
     )
 
 
+def _select_relative_availability_fallback(
+    available: list[AccountState],
+    *,
+    current: float,
+    selection_seed: str | None,
+) -> AccountState:
+    winner = (
+        _seeded_least_used(available, selection_seed, sort_key=_persisted_usage_sort_key)
+        if selection_seed is not None
+        else min(available, key=_persisted_usage_sort_key)
+    )
+    _log_relative_availability_winner(
+        winner,
+        current=current,
+        weight=None,
+        raw_score=_relative_availability_raw_score(winner, current),
+    )
+    return winner
+
+
 def _select_relative_availability(
     available: list[AccountState],
     *,
@@ -1149,18 +1203,11 @@ def _select_relative_availability(
         membership_seed=selection_seed,
     )
     if not weighted_candidates:
-        winner = (
-            _seeded_least_used(available, selection_seed)
-            if selection_seed is not None
-            else min(available, key=_usage_sort_key)
-        )
-        _log_relative_availability_winner(
-            winner,
+        return _select_relative_availability_fallback(
+            available,
             current=current,
-            weight=None,
-            raw_score=_relative_availability_raw_score(winner, current),
+            selection_seed=selection_seed,
         )
-        return winner
     if deterministic_probe:
         winner, weight, raw_score = weighted_candidates[0]
         _log_relative_availability_winner(winner, current=current, weight=weight, raw_score=raw_score)
@@ -1171,18 +1218,11 @@ def _select_relative_availability(
     weights = [weight * _selection_weight_multiplier(state) for state, weight, _ in weighted_candidates]
     total = sum(weights)
     if total <= 0.0:
-        winner = (
-            _seeded_least_used(available, selection_seed)
-            if selection_seed is not None
-            else min(available, key=_usage_sort_key)
-        )
-        _log_relative_availability_winner(
-            winner,
+        return _select_relative_availability_fallback(
+            available,
             current=current,
-            weight=None,
-            raw_score=_relative_availability_raw_score(winner, current),
+            selection_seed=selection_seed,
         )
-        return winner
     if selection_seed is not None:
         # Inside the top-k the draw has already been narrowed by availability,
         # and membership is stable for a seeded caller (see
@@ -1213,7 +1253,12 @@ def _seeded_account(pool: list[AccountState], seed: str) -> AccountState:
     return min(pool, key=lambda state: _decorrelated_tie_breaker(state.account_id, seed))
 
 
-def _seeded_least_used(available: list[AccountState], seed: str) -> AccountState:
+def _seeded_least_used(
+    available: list[AccountState],
+    seed: str,
+    *,
+    sort_key: Callable[[AccountState], tuple[float, float, float, str]] = _usage_sort_key,
+) -> AccountState:
     """The exhausted-pool fallback, made stable for a seeded caller.
 
     ``min(available, key=_usage_sort_key)`` ends in ``last_selected_at``, so
@@ -1222,8 +1267,8 @@ def _seeded_least_used(available: list[AccountState], seed: str) -> AccountState
     caller's thread rotates through the tied accounts. Seed the tie instead,
     keeping the usage ordering that decides which accounts are tied at all.
     """
-    least_used = min(_usage_sort_key(state)[:2] for state in available)
-    return _seeded_account([state for state in available if _usage_sort_key(state)[:2] == least_used], seed)
+    least_used = min(sort_key(state)[:2] for state in available)
+    return _seeded_account([state for state in available if sort_key(state)[:2] == least_used], seed)
 
 
 def _stable_tie_breaker(account_id: str) -> str:

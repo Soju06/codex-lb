@@ -63,6 +63,10 @@ from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
 from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import Account, AccountStatus, AdditionalUsageHistory, StickySessionKind, UsageHistory
 from app.db.snapshot import clone_row
+from app.modules.api_keys.service import (
+    API_KEY_USAGE_RESERVATION_DEFAULT_OUTPUT_TOKENS,
+    API_KEY_USAGE_RESERVATION_MAX_TOKEN_BUDGET,
+)
 from app.modules.proxy._load_balancer import quota_recovery
 from app.modules.proxy._load_balancer.error_rate import (
     ErrorRateWeightingPolicy,
@@ -203,6 +207,10 @@ ADDITIONAL_QUOTA_DATA_UNAVAILABLE = "additional_quota_data_unavailable"
 ADDITIONAL_QUOTA_EXHAUSTED = "quota_exhausted"
 NO_ADDITIONAL_QUOTA_ELIGIBLE_ACCOUNTS = "no_additional_quota_eligible_accounts"
 _ROUTING_POLICY_NORMAL = "normal"
+_MAX_LEASE_TOKEN_ESTIMATE = float(
+    API_KEY_USAGE_RESERVATION_MAX_TOKEN_BUDGET + API_KEY_USAGE_RESERVATION_DEFAULT_OUTPUT_TOKENS
+)
+_PRESSURE_USED_PERCENT_CEILING = 99.9
 _ACCOUNT_ROUTING_POLICIES = frozenset({_ROUTING_POLICY_NORMAL, ROUTING_POLICY_BURN_FIRST, ROUTING_POLICY_PRESERVE})
 _ADDITIONAL_QUOTA_ROUTING_POLICIES = _ACCOUNT_ROUTING_POLICIES | frozenset({"inherit"})
 CONTINUITY_OWNER_UNAVAILABLE = "continuity_owner_unavailable"
@@ -2658,11 +2666,11 @@ def _state_from_account(
     if effective_secondary_entry is not None and effective_secondary_entry.window == "monthly":
         long_window_key = "monthly"
     capacity_credits = usage_core.capacity_for_plan(account.plan_type, long_window_key) or 0.0
-    if capacity_credits > 0.0 and runtime.leased_tokens > 0:
-        leased_token_pressure_pct = runtime.leased_tokens * tunables.lease_token_weight / capacity_credits * 100.0
+    if runtime.leased_tokens > 0.0:
+        leased_token_pressure_pct = tunables.lease_token_weight * runtime.leased_tokens / _MAX_LEASE_TOKEN_ESTIMATE
     pressure_pct = inflight_pressure_pct + leased_token_pressure_pct
-    effective_used_percent = None if used_percent is None else min(100.0, used_percent + pressure_pct)
-    effective_secondary_used_percent = None if secondary_used is None else min(100.0, secondary_used + pressure_pct)
+    effective_used_percent = _apply_runtime_pressure_pct(used_percent, pressure_pct)
+    effective_secondary_used_percent = _apply_runtime_pressure_pct(secondary_used, pressure_pct)
     usage_exhaustion_evidence_status = status in (AccountStatus.QUOTA_EXCEEDED, AccountStatus.RATE_LIMITED)
 
     return AccountState(
@@ -2696,6 +2704,17 @@ def _state_from_account(
             runtime, now, policy=ErrorRateWeightingPolicy(enabled=tunables.error_rate_weighting_enabled)
         ),
     )
+
+
+def _apply_runtime_pressure_pct(used_percent: float | None, pressure_pct: float) -> float | None:
+    """Add runtime pressure without letting pressure alone saturate below-100% usage to 100%."""
+    if used_percent is None:
+        return None
+    if used_percent >= 100.0:
+        return 100.0
+    if pressure_pct <= 0.0:
+        return used_percent
+    return min(max(used_percent, _PRESSURE_USED_PERCENT_CEILING), used_percent + pressure_pct)
 
 
 def _sync_runtime_health_tier(

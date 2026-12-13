@@ -36,6 +36,7 @@ from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler, clock_f
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.errors import (
     SYNTHETIC_TRANSPORT_FAILURE_CODES,
+    OpenAIErrorParam,
     ResponseFailedEvent,
     TransportRetryExhaustedSse,
     openai_error,
@@ -53,6 +54,7 @@ from app.core.resilience.network_recovery import (
     ProcessNetworkRecovery,
 )
 from app.core.resilience.toggles import bind_resilience_toggles, set_resilience_toggles
+from app.core.types import JsonValue
 from app.core.upstream_proxy import UpstreamProxyRouteError
 from app.core.utils.request_id import ensure_request_id
 from app.core.utils.retry import backoff_seconds
@@ -2159,9 +2161,6 @@ class _StreamingRetryMixin:
                     )
                     if propagate_http_errors and last_transient_exc is not None:
                         raise last_transient_exc
-                    if last_retryable_stream_error is None and last_transient_exc is not None:
-                        yield _render_http_stream_error(last_transient_exc)
-                        return
                     if isinstance(last_retryable_stream_error, ProxyResponseError):
                         yield _render_http_stream_error(last_retryable_stream_error)
                         return
@@ -2174,6 +2173,15 @@ class _StreamingRetryMixin:
                         )
                         if block is not None:
                             yield block
+                        return
+                    if last_security_work_retry_error is not None:
+                        yield await _render_security_work_exhaustion_terminal(
+                            last_security_work_retry_error,
+                            write_request_log=True,
+                        )
+                        return
+                    if last_transient_exc is not None:
+                        yield _render_http_stream_error(last_transient_exc)
                         return
                     if require_preferred_account and preferred_account_id is not None:
                         error_code = "previous_response_owner_unavailable"
@@ -2227,12 +2235,6 @@ class _StreamingRetryMixin:
                     # instead of returning a generic no_accounts event.
                     if propagate_http_errors and last_transient_exc is not None:
                         raise last_transient_exc
-                    if last_security_work_retry_error is not None:
-                        yield await _render_security_work_exhaustion_terminal(
-                            last_security_work_retry_error,
-                            write_request_log=True,
-                        )
-                        return
                     no_accounts_msg = selection.error_message or "No active accounts available"
                     error_code = selection.error_code or "no_accounts"
                     event = response_failed_event(
@@ -4211,9 +4213,6 @@ class _StreamingRetryMixin:
                 # a generated ``no_accounts`` response.
                 yield _render_http_stream_error(last_pre_dispatch_transport_error, pre_dispatch=True)
                 return
-            if last_transient_exc is not None and last_retryable_stream_error is None:
-                yield _render_http_stream_error(last_transient_exc)
-                return
             if isinstance(last_retryable_stream_error, ProxyResponseError):
                 yield _render_http_stream_error(last_retryable_stream_error)
                 return
@@ -4226,6 +4225,12 @@ class _StreamingRetryMixin:
                 )
                 if block is not None:
                     yield block
+                return
+            if last_security_work_retry_error is not None:
+                yield await _render_security_work_exhaustion_terminal(
+                    last_security_work_retry_error,
+                    write_request_log=not any_attempt_logged,
+                )
                 return
             if last_transient_exc is not None:
                 error = _parse_openai_error(last_transient_exc.payload)
@@ -4242,11 +4247,7 @@ class _StreamingRetryMixin:
                     _apply_error_metadata(event["response"]["error"], error)
                     yield format_sse_event(event)
                     return
-            if last_security_work_retry_error is not None:
-                yield await _render_security_work_exhaustion_terminal(
-                    last_security_work_retry_error,
-                    write_request_log=not any_attempt_logged,
-                )
+                yield _render_http_stream_error(last_transient_exc)
                 return
 
             retries_exhausted_msg = "No available accounts after retries"

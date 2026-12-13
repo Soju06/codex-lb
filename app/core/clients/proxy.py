@@ -2524,8 +2524,9 @@ def _format_normalized_stream_event(
             or extract_sse_event_type(source_block) == "codex.keepalive"
         )
     )
+    is_normalized_failed = normalized is not payload and normalized.get("type") == "response.failed"
     response_id_is_local = False
-    if normalized is not payload and normalized.get("type") == "response.failed":
+    if is_normalized_failed:
         # The normalizer keeps the upstream ID; only the formatter adds a local fallback.
         response = cast(ResponseFailedEvent, normalized)["response"]
         request_id = get_request_id() if not response.get("id") else None
@@ -2533,7 +2534,7 @@ def _format_normalized_stream_event(
             response["id"] = request_id
             response_id_is_local = True
     block = format_sse_event(normalized)
-    if response_id_is_local or is_upstream_keepalive:
+    if is_normalized_failed or is_upstream_keepalive:
         return ParsedSseBlock(
             block, normalized, response_id_is_local=response_id_is_local, is_upstream_keepalive=is_upstream_keepalive
         )

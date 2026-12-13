@@ -371,15 +371,18 @@ guide:
   sessions appear in provider-filtered history. Retagging applies to every
   session matching `--from`, including pre-existing ones; preview matches with
   `--dry-run` first and use the retained backup under
-  `~/.codex/backups/provider-retag/` if you need to undo a run. Restoring that
-  backup overwrites the matched session files, `session_index.jsonl`, and
-  `state_*.sqlite` databases with their pre-retag contents, so later changes
-  are lost; with Codex stopped, copy the current `sessions/` directory,
-  `session_index.jsonl`, and each `state_*.sqlite`, `state_*.sqlite-wal`, and
-  `state_*.sqlite-shm` file that exists out of `~/.codex` before restoring.
-  After that copy completes, remove any `state_*.sqlite-wal` and
-  `state_*.sqlite-shm` files from `~/.codex` before copying the backup
-  databases into place. See
+  `backups/provider-retag/` in the selected Codex home (`~/.codex` by default,
+  or the `--codex-home` directory passed to the command) if you need to undo a
+  run. Restoring that backup overwrites the matched session files,
+  `session_index.jsonl`, and `state_*.sqlite` databases with their pre-retag
+  contents, so later changes are lost; with Codex stopped, copy the current
+  `sessions/` directory, `session_index.jsonl`, and each `state_*.sqlite`,
+  `state_*.sqlite-wal`, and `state_*.sqlite-shm` file that exists out of the
+  selected Codex home before restoring. After that copy completes, for each
+  `state_*.sqlite` database present in the backup directory, remove only its
+  `state_<name>.sqlite-wal` and `state_<name>.sqlite-shm` files from the
+  selected Codex home before copying the backup database into place so
+  unmatched databases keep their live WAL and SHM sidecars. See
   [Codex session retagging](../runtime-portability/context.md#codex-session-retagging)
   for command details and recovery limits.
 

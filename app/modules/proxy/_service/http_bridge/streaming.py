@@ -3860,38 +3860,48 @@ class _HTTPBridgeStreamingMixin:
                             session.last_used_at = clock.monotonic()
                 return
         session = session_or_forward
-        if (
-            # A quarantine-suppressed anchor (#1534) must not be rehydrated
-            # into the session either: doing so would let the session-level
-            # injection below re-add the exact anchor the quarantine skipped
-            # and trim the prefix, rebuilding the wedged reattach.
-            not fresh_reattach_anchor_suppressed_quarantined
-            and not durable_full_resend_has_safe_fresh_context
-            and not (
-                durable_full_resend_proof is not None
-                and durable_full_resend_proof.matches(payload, durable_lookup)
+        async with session.lifecycle_lock:
+            if (
+                # A quarantine-suppressed anchor (#1534) must not be rehydrated
+                # into the session either: doing so would let the session-level
+                # injection below re-add the exact anchor the quarantine skipped
+                # and trim the prefix, rebuilding the wedged reattach.
+                not fresh_reattach_anchor_suppressed_quarantined
+                and not durable_full_resend_has_safe_fresh_context
+                and not (
+                    durable_full_resend_proof is not None
+                    and durable_full_resend_proof.matches(payload, durable_lookup)
+                    and durable_lookup is not None
+                    and durable_lookup.account_id == session.account.id
+                )
+                and durable_full_resend_anchor_count is not None
+                and durable_full_resend_anchor_fingerprint is not None
                 and durable_lookup is not None
-                and durable_lookup.account_id == session.account.id
+                and durable_lookup.latest_response_id is not None
+            ):
+                if durable_lookup.latest_response_id != session.last_completed_response_id:
+                    # The pending tool calls were recorded for the session's own
+                    # last completed response; a durable anchor pointing elsewhere
+                    # must not trigger interrupted-output injection.
+                    session.last_pending_tool_calls = {}
+                session.last_completed_response_id = durable_lookup.latest_response_id
+                # The durable anchor is owned by the durable session's account, which
+                # may differ from this session's account after a failover. Record the
+                # owner so the session-anchor injection below can refuse to replay a
+                # cross-account previous_response_id (upstream cannot resolve it and
+                # would stall with no response.created — a wedged response-create gate).
+                session.last_completed_response_account_id = durable_lookup.account_id
+                session.last_completed_input_count = durable_full_resend_anchor_count
+                session.last_completed_input_prefix_fingerprint = durable_full_resend_anchor_fingerprint
+            stored_response_id = session.last_completed_response_id
+            stored_response_account_id = session.last_completed_response_account_id
+            stored_count = session.last_completed_input_count
+            stored_fingerprint = session.last_completed_input_prefix_fingerprint
+            stored_pending_tool_calls = (
+                dict(session.last_pending_tool_calls)
+                if stored_response_id is not None and session.last_pending_tool_calls is not None
+                else None
             )
-            and durable_full_resend_anchor_count is not None
-            and durable_full_resend_anchor_fingerprint is not None
-            and durable_lookup is not None
-            and durable_lookup.latest_response_id is not None
-        ):
-            if durable_lookup.latest_response_id != session.last_completed_response_id:
-                # The pending tool calls were recorded for the session's own
-                # last completed response; a durable anchor pointing elsewhere
-                # must not trigger interrupted-output injection.
-                session.last_pending_tool_calls = {}
-            session.last_completed_response_id = durable_lookup.latest_response_id
-            # The durable anchor is owned by the durable session's account, which
-            # may differ from this session's account after a failover. Record the
-            # owner so the session-anchor injection below can refuse to replay a
-            # cross-account previous_response_id (upstream cannot resolve it and
-            # would stall with no response.created — a wedged response-create gate).
-            session.last_completed_response_account_id = durable_lookup.account_id
-            session.last_completed_input_count = durable_full_resend_anchor_count
-            session.last_completed_input_prefix_fingerprint = durable_full_resend_anchor_fingerprint
         # --- Session-level previous_response_id injection ---
         # If the client didn't send previous_response_id and the durable
         # lookup didn't inject one, but this bridge session is carrying
@@ -3911,12 +3921,10 @@ class _HTTPBridgeStreamingMixin:
         #   context and distorts output/cost. Gate injection so it only
         #   fires when the trim branch below would actually succeed.
         incoming_input_preview = effective_payload.input
-        stored_count_preview = session.last_completed_input_count
-        stored_fingerprint_preview = session.last_completed_input_prefix_fingerprint
         session_anchor_trimmable = _input_prefix_matches_stored_context(
             incoming_input_preview,
-            stored_count=stored_count_preview,
-            stored_fingerprint=stored_fingerprint_preview,
+            stored_count=stored_count,
+            stored_fingerprint=stored_fingerprint,
         )
         # A previous_response_id is account-scoped upstream: only the account that
         # created the response can resume it. If this session's serving account is
@@ -3926,8 +3934,7 @@ class _HTTPBridgeStreamingMixin:
         # then never emits response.created and the response-create gate wedges
         # ("idle timeout waiting for SSE"). Fall through to a full-history resend.
         session_anchor_account_owned = (
-            session.last_completed_response_account_id is not None
-            and session.last_completed_response_account_id == session.account.id
+            stored_response_account_id is not None and stored_response_account_id == session.account.id
         )
         recovery_session_can_anchor = is_http_bridge_account_neutral_replay(
             kind=session.key.affinity_kind,
@@ -3941,7 +3948,7 @@ class _HTTPBridgeStreamingMixin:
             and not proxy_injected_previous_response_id
             and effective_payload.previous_response_id is None
             and not effective_payload.conversation
-            and session.last_completed_response_id is not None
+            and stored_response_id is not None
             and (session_anchor_trimmable or recovery_session_can_anchor)
         )
         if session_anchor_candidate and not session_anchor_account_owned:
@@ -3952,8 +3959,8 @@ class _HTTPBridgeStreamingMixin:
                 model=effective_payload.model,
                 detail=(
                     "site=session_anchor, "
-                    f"response_id={session.last_completed_response_id}, "
-                    f"anchor_account_id={session.last_completed_response_account_id}, "
+                    f"response_id={stored_response_id}, "
+                    f"anchor_account_id={stored_response_account_id}, "
                     "outcome=full_history_resend"
                 ),
                 cache_key_family=session.key.affinity_kind,
@@ -3965,9 +3972,7 @@ class _HTTPBridgeStreamingMixin:
             session_level_payload_looks_like_full_resend = _http_bridge_payload_looks_like_full_resend(
                 effective_payload
             )
-            effective_payload = effective_payload.model_copy(
-                update={"previous_response_id": session.last_completed_response_id}
-            )
+            effective_payload = effective_payload.model_copy(update={"previous_response_id": stored_response_id})
             proxy_injected_previous_response_id = True
             request_state, text_data = prepare_bridge_request(effective_payload)
             request_state.enforce_openai_sdk_contract = enforce_openai_sdk_contract
@@ -4004,7 +4009,7 @@ class _HTTPBridgeStreamingMixin:
             logger.info(
                 "session_anchor_injected request_id=%s response_id=%s",
                 request_id,
-                session.last_completed_response_id,
+                stored_response_id,
             )
         # Trim already-stored prefix when previous_response_id anchors context.
         has_previous_response_id = (
@@ -4012,38 +4017,45 @@ class _HTTPBridgeStreamingMixin:
         )
         await reject_abandoned_delta(session, bridge_session_key, effective_payload, has_previous_response_id)
         incoming_input = effective_payload.input
-        async with session.lifecycle_lock:
-            stored_response_id = session.last_completed_response_id
-            stored_count = session.last_completed_input_count
-            stored_fingerprint = session.last_completed_input_prefix_fingerprint
-            stored_pending_tool_calls = (
-                dict(session.last_pending_tool_calls)
-                if stored_response_id is not None and session.last_pending_tool_calls is not None
-                else None
-            )
+        trim_stored_count = 0
+        trim_stored_fingerprint: str | None = None
+        if effective_payload.previous_response_id is not None:
+            if (
+                durable_lookup is not None
+                and durable_lookup.latest_response_id == effective_payload.previous_response_id
+                and durable_full_resend_anchor_count is not None
+                and durable_full_resend_anchor_fingerprint is not None
+            ):
+                trim_stored_count = durable_full_resend_anchor_count
+                trim_stored_fingerprint = durable_full_resend_anchor_fingerprint
+            elif stored_response_id is not None and stored_response_id == effective_payload.previous_response_id:
+                trim_stored_count = stored_count
+                trim_stored_fingerprint = stored_fingerprint
         submit_payload = effective_payload
         store_context_trim_applied = False
+        store_context_trimmed_prefix_count = 0
         store_context_original_count = 0
         store_context_original_fingerprint: str | None = None
         if (
             has_previous_response_id
-            and stored_count > 0
-            and stored_fingerprint is not None
+            and trim_stored_count > 0
+            and trim_stored_fingerprint is not None
             and isinstance(incoming_input, list)
-            and len(incoming_input) > stored_count
+            and len(incoming_input) > trim_stored_count
         ):
             incoming_input_list = cast(list[JsonValue], incoming_input)
-            incoming_prefix_fingerprint = _fingerprint_input_items(incoming_input_list[:stored_count])
-            if incoming_prefix_fingerprint == stored_fingerprint:
+            incoming_prefix_fingerprint = _fingerprint_input_items(incoming_input_list[:trim_stored_count])
+            if incoming_prefix_fingerprint == trim_stored_fingerprint:
                 store_context_trim_applied = True
+                store_context_trimmed_prefix_count = trim_stored_count
                 store_context_original_count = len(incoming_input_list)
                 store_context_original_fingerprint = _fingerprint_input_items(incoming_input_list)
-                submit_payload = effective_payload.model_copy(update={"input": incoming_input_list[stored_count:]})
+                submit_payload = effective_payload.model_copy(update={"input": incoming_input_list[trim_stored_count:]})
                 logger.info(
                     "store_context_input_trimmed request_id=%s original_items=%s trimmed_to=%s previous_response_id=%s",
                     request_id,
                     store_context_original_count,
-                    store_context_original_count - stored_count,
+                    store_context_original_count - trim_stored_count,
                     effective_payload.previous_response_id,
                 )
             else:
@@ -4052,7 +4064,7 @@ class _HTTPBridgeStreamingMixin:
                     "stored_items=%s previous_response_id=%s",
                     request_id,
                     len(incoming_input_list),
-                    stored_count,
+                    trim_stored_count,
                     effective_payload.previous_response_id,
                 )
         injected_input_items = _http_bridge_interrupted_tool_outputs_input(
@@ -4675,22 +4687,63 @@ class _HTTPBridgeStreamingMixin:
                 effective_payload.previous_response_id is not None or request_state.previous_response_id is not None
             ) and _http_bridge_should_attempt_local_previous_response_recovery(exc)
             untrimmed_replay_safety_input = untrimmed_effective_payload.replay_safety_input()
+            rejected_anchor_id = request_state.previous_response_id
+            rejected_anchor_pending_tool_calls: Mapping[str, str] | None = None
+            rejected_anchor_manifest_resolved = False
+            if (
+                explicit_previous_response_rejection
+                and request_state.proxy_injected_previous_response_id
+                and payload.previous_response_id is None
+                and not request_state.downstream_visible
+                and store_context_trim_applied
+                and rejected_anchor_id is not None
+            ):
+                if (
+                    durable_lookup is not None
+                    and durable_lookup.latest_response_id is not None
+                    and durable_lookup.latest_response_id == rejected_anchor_id
+                ):
+                    rejected_anchor_pending_tool_calls = durable_lookup.latest_pending_tool_calls
+                    rejected_anchor_manifest_resolved = True
+                elif stored_response_id is not None and stored_response_id == rejected_anchor_id:
+                    rejected_anchor_pending_tool_calls = stored_pending_tool_calls
+                    rejected_anchor_manifest_resolved = True
+                else:
+                    lookup_targets = getattr(self._durable_bridge, "lookup_request_targets", None)
+                    if callable(lookup_targets):
+                        try:
+                            refreshed_anchor_lookup = await lookup_targets(
+                                session_key_kind=bridge_session_key.affinity_kind,
+                                session_key_value=bridge_session_key.affinity_key,
+                                api_key_id=bridge_session_key.api_key_id,
+                                turn_state=None,
+                                session_header=None,
+                                previous_response_id=rejected_anchor_id,
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Failed to refresh durable pending tool manifest after anchor rebind",
+                                exc_info=True,
+                            )
+                            refreshed_anchor_lookup = None
+                        if (
+                            refreshed_anchor_lookup is not None
+                            and refreshed_anchor_lookup.latest_response_id == rejected_anchor_id
+                            and refreshed_anchor_lookup.account_id in (None, session.account.id)
+                        ):
+                            rejected_anchor_pending_tool_calls = refreshed_anchor_lookup.latest_pending_tool_calls
+                            rejected_anchor_manifest_resolved = True
             proxy_injected_same_owner_full_history = bool(
                 request_state.proxy_injected_previous_response_id
                 and payload.previous_response_id is None
                 and not request_state.downstream_visible
                 and store_context_trim_applied
+                and rejected_anchor_manifest_resolved
                 and isinstance(untrimmed_replay_safety_input, list)
                 and responses_untrimmed_suffix_has_same_owner_full_history_context(
                     cast(list[JsonValue], untrimmed_replay_safety_input),
-                    stored_count=stored_count,
-                    pending_tool_calls=(
-                        durable_lookup.latest_pending_tool_calls
-                        if durable_lookup is not None
-                        and durable_lookup.latest_response_id is not None
-                        and durable_lookup.latest_response_id == request_state.previous_response_id
-                        else stored_pending_tool_calls
-                    ),
+                    stored_count=store_context_trimmed_prefix_count,
+                    pending_tool_calls=rejected_anchor_pending_tool_calls,
                 )
             )
             previous_response_rejected_same_owner_full_resend = bool(

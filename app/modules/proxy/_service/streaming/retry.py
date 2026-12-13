@@ -35,6 +35,8 @@ from app.core.clients.thread_cache_identity import (
 from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler, clock_for, scheduler_for
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.errors import (
+    PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE,
+    PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_MESSAGE,
     SYNTHETIC_TRANSPORT_FAILURE_CODES,
     ResponseFailedEvent,
     TransportRetryExhaustedSse,
@@ -54,6 +56,7 @@ from app.core.resilience.network_recovery import (
 )
 from app.core.resilience.toggles import bind_resilience_toggles, set_resilience_toggles
 from app.core.upstream_proxy import UpstreamProxyRouteError
+from app.core.usage.refresh_activity import track_refresh_requests
 from app.core.utils.request_id import ensure_request_id
 from app.core.utils.retry import backoff_seconds
 from app.core.utils.shared_future import _await_task_deferring_cancellation
@@ -99,6 +102,7 @@ from app.modules.proxy.affinity import (
     _prompt_cache_key_from_request_model,
     _sticky_key_for_responses_request,
     _sticky_key_from_turn_state_header,
+    _turn_state_header_present,
     _websocket_continuity_key_from_headers,
 )
 from app.modules.proxy.affinity_observation import AffinityObservation
@@ -118,7 +122,11 @@ from app.modules.proxy.helpers import (
     keeps_account_in_the_walk,
 )
 from app.modules.proxy.http_continuation import http_continuation_signal
-from app.modules.proxy.load_balancer import AccountLease, AccountSelection
+from app.modules.proxy.load_balancer import (
+    SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED,
+    AccountLease,
+    AccountSelection,
+)
 from app.modules.proxy.replay_safety import (
     project_responses_input_for_account_neutral_fresh_replay,
     project_responses_input_retaining_prior_output,
@@ -126,7 +134,12 @@ from app.modules.proxy.replay_safety import (
     responses_payload_is_account_neutral_fresh_replay,
 )
 from app.modules.proxy.request_policy import client_reasoning_effort_for_log
-from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED, selection_failure_response
+from app.modules.proxy.selection_errors import (
+    USAGE_LIMIT_REACHED,
+    UnattemptedSelectorError,
+    UnattemptedSelectorEvent,
+    selection_failure_response,
+)
 
 _REQUEST_TRANSPORT_HTTP = "http"
 _REQUEST_TRANSPORT_WEBSOCKET = "websocket"
@@ -401,6 +414,7 @@ class _StreamingRetryMixin:
         rewritten_file_account_id: str | None = None,
         file_account_resolution_complete: bool = False,
         upstream_stream_transport_override: str | None = None,
+        synthesized_turn_state: str | None = None,
         client_ip: str | None = None,
         enforce_openai_sdk_contract: bool = True,
         bridge_required_account_id: str | None = None,
@@ -532,17 +546,24 @@ class _StreamingRetryMixin:
             openai_cache_affinity_max_age_seconds=settings.openai_cache_affinity_max_age_seconds,
             sticky_threads_enabled=settings.sticky_threads_enabled,
             api_key=api_key,
+            synthesized_turn_state=synthesized_turn_state,
         )
-        turn_state_owner_account_id = payload._codex_lb_turn_state_owner_account_id
+        turn_state_owner_account_id: str | None = payload._codex_lb_turn_state_owner_account_id
+        turn_state_owner_lookup_completed = payload._codex_lb_turn_state_owner_lookup_completed
+        turn_state_header_present = _turn_state_header_present(headers)
         turn_state = _sticky_key_from_turn_state_header(headers)
-        if turn_state is not None and not payload._codex_lb_turn_state_owner_lookup_completed:
+        turn_state_is_synthesized = turn_state is not None and _is_synthesized_turn_state(turn_state)
+        if turn_state is not None and not turn_state_owner_lookup_completed:
             # HTTP and WebSocket transports share the bridge turn-state index;
             # treating this as ordinary sticky input would cross replicas or
             # accounts when the token was minted by an HTTP bridge session.
             turn_state_owner_account_id = await proxy._resolve_compact_turn_state_owner(
                 turn_state=turn_state,
                 api_key=api_key,
-                fail_on_missing=not _is_synthesized_turn_state(turn_state),
+                # Synthetic markers are compatibility placeholders when their
+                # bridge alias is unavailable; non-synthetic and blank client
+                # values remain hard continuity constraints.
+                fail_on_missing=not turn_state_is_synthesized,
             )
         affinity_observation = AffinityObservation.from_policy(affinity)
         _maybe_log_proxy_request_shape(
@@ -560,6 +581,8 @@ class _StreamingRetryMixin:
         max_attempts = _facade()._STREAM_MAX_ACCOUNT_ATTEMPTS
         settled = False
         any_attempt_logged = False
+        # Selecting any account retires proof before freshness work can contact upstream.
+        selector_proof_unattempted = True
         upstream_transport_metric_status: str | None = None
         upstream_transport_metric_recorded = False
         network_recovery = ProcessNetworkRecovery(transport="stream", request_id=request_id)
@@ -1698,28 +1721,57 @@ class _StreamingRetryMixin:
             # still owned by the originating API startup guard.
             _signal_propagated_responses_service_cleanup_ready()
             previous_response_owner_account_id: str | None = None
-            if payload.previous_response_id is not None:
+            owner_miss_continuation = payload.previous_response_id is not None or (
+                turn_state_is_synthesized
+                and turn_state != synthesized_turn_state
+                and turn_state_owner_account_id is None
+                and rewritten_file_account_id is None
+                and not responses_payload_is_account_neutral_fresh_replay(payload.to_replay_safety_payload())
+            )
+            if owner_miss_continuation:
                 previous_response_lookup_session_id = _owner_lookup_session_id_from_headers(headers)
-                preferred_account_id = await proxy._resolve_websocket_previous_response_owner(
-                    previous_response_id=payload.previous_response_id,
-                    api_key=api_key,
-                    session_id=previous_response_lookup_session_id,
-                    surface="http_stream",
-                )
-                previous_response_owner_account_id = preferred_account_id
+                if payload.previous_response_id is not None:
+                    preferred_account_id = await proxy._resolve_websocket_previous_response_owner(
+                        previous_response_id=payload.previous_response_id,
+                        api_key=api_key,
+                        session_id=previous_response_lookup_session_id,
+                        surface="http_stream",
+                    )
+                    previous_response_owner_account_id = preferred_account_id
                 require_preferred_account = preferred_account_id is not None
                 # `previous_response_id` is a stored-object continuation, so it
                 # remains hard owner-bound even when the request also carries a
                 # soft prompt-cache affinity key. A different account may have a
                 # warmer cache, but it cannot safely resolve the stored response.
-                if preferred_account_id is None:
-                    selection_inputs = await proxy._load_balancer._load_selection_inputs(
-                        model=payload.model,
-                        additional_limit_name=None,
-                        account_ids=None,
-                    )
-                    if len(selection_inputs.accounts) != 1:
-                        message = "Previous response owner account is unavailable; retry later."
+                if preferred_account_id is None and turn_state_owner_account_id is None:
+                    # File pins and unresolved client turn-state are hard
+                    # continuity boundaries. A physically blank header still
+                    # counts as client input, while a synthetic-shaped marker
+                    # may use the compatibility fallback.
+                    if rewritten_file_account_id is not None or (
+                        turn_state_header_present and not turn_state_is_synthesized
+                    ):
+                        selection_candidates: tuple[Account, ...] = ()
+                    else:
+                        # Preserve the compatibility fallback for an owner miss
+                        # when exactly one subscription account is in scope.
+                        # Routing eligibility cannot identify a missing owner.
+                        try:
+                            selection_candidates = await proxy._load_balancer.list_continuity_owner_candidates(
+                                account_ids=(
+                                    api_key.assigned_account_ids
+                                    if api_key is not None and api_key.account_assignment_scope_enabled
+                                    else None
+                                ),
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Failed to list HTTP stream owner-miss candidates request_id=%s",
+                                request_id,
+                            )
+                            selection_candidates = ()
+                    if len(selection_candidates) != 1:
+                        message = PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_MESSAGE
                         _record_continuity_fail_closed(
                             surface="http_stream",
                             reason="owner_account_unavailable",
@@ -1728,11 +1780,10 @@ class _StreamingRetryMixin:
                             upstream_error_code="owner_lookup_miss",
                         )
                         event = response_failed_event(
-                            "previous_response_owner_unavailable",
+                            PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE,
                             message,
                             response_id=request_id,
                         )
-                        yield format_sse_event(event)
                         await proxy._write_request_log(
                             affinity_observation=affinity_observation,
                             account_id=None,
@@ -1741,7 +1792,7 @@ class _StreamingRetryMixin:
                             model=payload.model,
                             latency_ms=int((clock.monotonic() - start) * 1000),
                             status="error",
-                            error_code="previous_response_owner_unavailable",
+                            error_code=PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE,
                             error_message=message,
                             reasoning_effort=client_reasoning_effort_for_log(payload),
                             transport=request_transport,
@@ -1753,7 +1804,15 @@ class _StreamingRetryMixin:
                             conversation_id=conversation_id,
                             client_ip=client_ip,
                         )
+                        if propagate_http_errors:
+                            raise ProxyResponseError(
+                                502,
+                                openai_error(PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE, message),
+                            )
+                        yield format_sse_event(event)
                         return
+                    preferred_account_id = selection_candidates[0].id
+                    require_preferred_account = True
             # File and previous-response ownership are peers, not fallback
             # preferences. Resolve both before selection so a conflict cannot
             # be hidden by whichever source happened to run first. A hard turn
@@ -1810,33 +1869,34 @@ class _StreamingRetryMixin:
                         require_preferred_account or payload_replay_required_account_id is not None
                     )
                     try:
-                        selection = await proxy._select_account_with_budget_compatible(
-                            deadline,
-                            request_id=request_id,
-                            kind="stream",
-                            api_key=api_key,
-                            affinity_policy=affinity,
-                            prefer_earlier_reset_accounts=prefer_earlier_reset,
-                            prefer_earlier_reset_window=_facade()._prefer_earlier_reset_window(settings),
-                            routing_strategy=routing_strategy,
-                            model=payload.model,
-                            service_tier=payload.service_tier,
-                            exclude_account_ids=excluded_account_ids,
-                            preferred_account_id=effective_preferred_account_id,
-                            preferred_account_is_continuity_owner=(
-                                previous_response_owner_account_id is not None
-                                and effective_preferred_account_id == previous_response_owner_account_id
-                            ),
-                            require_security_work_authorized=require_security_work_authorized,
-                            lease_kind="stream",
-                            estimated_lease_tokens=estimated_lease_tokens,
-                            # Keep stored-object and file ownership strict. The
-                            # verified-fresh replay branch below removes its
-                            # anchor before it permits cross-account movement.
-                            fallback_on_preferred_account_unavailable=not (
-                                effective_require_preferred_account or file_required_preferred_account
-                            ),
-                        )
+                        with track_refresh_requests() as refresh_activity:
+                            selection = await proxy._select_account_with_budget_compatible(
+                                deadline,
+                                request_id=request_id,
+                                kind="stream",
+                                api_key=api_key,
+                                affinity_policy=affinity,
+                                prefer_earlier_reset_accounts=prefer_earlier_reset,
+                                prefer_earlier_reset_window=_facade()._prefer_earlier_reset_window(settings),
+                                routing_strategy=routing_strategy,
+                                model=payload.model,
+                                service_tier=payload.service_tier,
+                                exclude_account_ids=excluded_account_ids,
+                                preferred_account_id=effective_preferred_account_id,
+                                preferred_account_is_continuity_owner=(
+                                    previous_response_owner_account_id is not None
+                                    and effective_preferred_account_id == previous_response_owner_account_id
+                                ),
+                                require_security_work_authorized=require_security_work_authorized,
+                                lease_kind="stream",
+                                estimated_lease_tokens=estimated_lease_tokens,
+                                # Keep stored-object and file ownership strict. The
+                                # verified-fresh replay branch below removes its
+                                # anchor before it permits cross-account movement.
+                                fallback_on_preferred_account_unavailable=not (
+                                    effective_require_preferred_account or file_required_preferred_account
+                                ),
+                            )
                     except ProxyResponseError as exc:
                         await _drain_pending_post_refresh_penalty_on_terminal(settlement)
                         error = _parse_openai_error(exc.payload)
@@ -1875,13 +1935,19 @@ class _StreamingRetryMixin:
                         yield format_sse_event(event)
                         return
                     account = selection.account
+                    if account is not None or refresh_activity.requested:
+                        selector_proof_unattempted = False
                     current_account_lease = selection.lease
                     if selection.lease is not None:
                         account_leases.append(selection.lease)
                     if (
                         not account
                         and require_security_work_authorized
-                        and selection.error_code == _facade()._NO_SECURITY_WORK_AUTHORIZED_ACCOUNTS_CODE
+                        and selection.error_code
+                        in (
+                            _facade()._NO_SECURITY_WORK_AUTHORIZED_ACCOUNTS_CODE,
+                            SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED,
+                        )
                     ):
                         _facade().logger.info(
                             "No security-work-authorized account available for stream retry; "
@@ -2068,8 +2134,10 @@ class _StreamingRetryMixin:
                             client_ip=client_ip,
                         )
                         if propagate_http_errors:
-                            raise ProxyResponseError(status_code, error_payload)
-                        yield format_sse_event(
+                            raise (UnattemptedSelectorError if selector_proof_unattempted else ProxyResponseError)(
+                                status_code, error_payload
+                            )
+                        event = format_sse_event(
                             response_failed_event(
                                 USAGE_LIMIT_REACHED,
                                 no_accounts_msg,
@@ -2078,6 +2146,7 @@ class _StreamingRetryMixin:
                                 resets_at=selection.resets_at,
                             )
                         )
+                        yield UnattemptedSelectorEvent(event) if selector_proof_unattempted else event
                         return
                     if selection.error_code in _LOCAL_ACCOUNT_CAP_ERROR_CODES:
                         await _drain_pending_post_refresh_penalty_on_terminal(settlement)
@@ -2110,7 +2179,7 @@ class _StreamingRetryMixin:
                             client_ip=client_ip,
                         )
                         if propagate_http_errors:
-                            raise ProxyResponseError(
+                            raise (UnattemptedSelectorError if selector_proof_unattempted else ProxyResponseError)(
                                 429,
                                 openai_error(
                                     error_code,
@@ -2118,7 +2187,8 @@ class _StreamingRetryMixin:
                                     error_type="rate_limit_error",
                                 ),
                             )
-                        yield format_sse_event(event)
+                        line = format_sse_event(event)
+                        yield UnattemptedSelectorEvent(line) if selector_proof_unattempted else line
                         return
                     if (
                         require_preferred_account
@@ -2153,8 +2223,8 @@ class _StreamingRetryMixin:
                             yield block
                         return
                     if require_preferred_account and preferred_account_id is not None:
-                        error_code = "previous_response_owner_unavailable"
-                        message = "Previous response owner account is unavailable; retry later."
+                        error_code = PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE
+                        message = PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_MESSAGE
                         reason = "owner_account_unavailable"
                         upstream_error_code = "no_accounts"
                         if selection.error_code == "continuity_owner_conflict":
@@ -2172,12 +2242,6 @@ class _StreamingRetryMixin:
                             session_id=headers.get("x-codex-turn-state") or headers.get("session_id"),
                             upstream_error_code=upstream_error_code,
                         )
-                        event = response_failed_event(
-                            error_code,
-                            message,
-                            response_id=request_id,
-                        )
-                        yield format_sse_event(event)
                         await proxy._write_request_log(
                             affinity_observation=affinity_observation,
                             account_id=preferred_account_id,
@@ -2198,6 +2262,23 @@ class _StreamingRetryMixin:
                             conversation_id=conversation_id,
                             client_ip=client_ip,
                         )
+                        # Native Codex clients consume terminal SSE events on
+                        # the backend route. Preserve the established
+                        # continuity-conflict event shape there, while HTTP
+                        # compatibility callers still receive the 502
+                        # response required for preferred-owner failures.
+                        if (
+                            propagate_http_errors
+                            and bridge_required_account_id is None
+                            and (error_code != "continuity_owner_conflict" or enforce_openai_sdk_contract)
+                        ):
+                            raise ProxyResponseError(502, openai_error(error_code, message))
+                        event = response_failed_event(
+                            error_code,
+                            message,
+                            response_id=request_id,
+                        )
+                        yield format_sse_event(event)
                         return
                     # If a prior attempt stored a transient 500 and the caller
                     # expects HTTP error propagation, re-raise the original error
@@ -2220,7 +2301,8 @@ class _StreamingRetryMixin:
                         else "server_error",
                         response_id=request_id,
                     )
-                    yield format_sse_event(event)
+                    line = format_sse_event(event)
+                    yield UnattemptedSelectorEvent(line) if selector_proof_unattempted else line
                     await proxy._write_request_log(
                         affinity_observation=affinity_observation,
                         account_id=None,
@@ -2289,8 +2371,8 @@ class _StreamingRetryMixin:
                             request_id,
                         )
                     else:
-                        error_code = "previous_response_owner_unavailable"
-                        message = "Previous response owner account is unavailable; retry later."
+                        error_code = PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE
+                        message = PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_MESSAGE
                         reason = "owner_account_unavailable"
                         upstream_error_code = "upstream_unavailable"
                         if selection.error_code == "continuity_owner_conflict":
@@ -2308,12 +2390,6 @@ class _StreamingRetryMixin:
                             session_id=headers.get("x-codex-turn-state") or headers.get("session_id"),
                             upstream_error_code=upstream_error_code,
                         )
-                        event = response_failed_event(
-                            error_code,
-                            message,
-                            response_id=request_id,
-                        )
-                        yield format_sse_event(event)
                         await proxy._write_request_log(
                             affinity_observation=affinity_observation,
                             account_id=preferred_account_id,
@@ -2334,6 +2410,23 @@ class _StreamingRetryMixin:
                             conversation_id=conversation_id,
                             client_ip=client_ip,
                         )
+                        # Native Codex clients consume terminal SSE events on
+                        # the backend route. Preserve the established
+                        # continuity-conflict event shape there, while HTTP
+                        # compatibility callers still receive the 502
+                        # response required for preferred-owner failures.
+                        if (
+                            propagate_http_errors
+                            and bridge_required_account_id is None
+                            and (error_code != "continuity_owner_conflict" or enforce_openai_sdk_contract)
+                        ):
+                            raise ProxyResponseError(502, openai_error(error_code, message))
+                        event = response_failed_event(
+                            error_code,
+                            message,
+                            response_id=request_id,
+                        )
+                        yield format_sse_event(event)
                         return
                 try:
                     remaining_budget = proxy._remaining_budget_seconds(deadline)

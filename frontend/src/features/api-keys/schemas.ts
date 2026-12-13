@@ -143,6 +143,7 @@ export const ModelItemSchema = z.object({
   id: z.string(),
   name: z.string(),
   sourceOnly: z.boolean().default(false),
+  apiUnsupported: z.boolean().default(false),
   supportedReasoningEfforts: z.array(z.enum(REASONING_EFFORTS)).default([]),
   defaultReasoningEffort: z.enum(REASONING_EFFORTS).nullable().optional(),
 });

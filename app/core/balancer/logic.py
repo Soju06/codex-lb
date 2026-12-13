@@ -1327,11 +1327,13 @@ def _reset_drain_sort_key(state: AccountState, current: float) -> tuple[int, flo
         else 0.0
     )
     reset_at = _weekly_reset_timestamp(state, current)
-    reset_bucket_days = (
-        UNKNOWN_RESET_BUCKET_DAYS if reset_at == float("inf") else max(0, int((reset_at - current) // SECONDS_PER_DAY))
+    reset_bucket_hours = (
+        UNKNOWN_RESET_BUCKET_DAYS * 24
+        if reset_at == float("inf")
+        else max(0, int((reset_at - current) // SECONDS_PER_HOUR))
     )
     return (
-        reset_bucket_days,
+        reset_bucket_hours,
         -max(0.0, primary_remaining),
         -max(0.0, secondary_remaining),
         reset_at,

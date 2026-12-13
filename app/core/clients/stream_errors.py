@@ -6,7 +6,7 @@ class StreamIdleTimeoutError(Exception):
 
 
 class StreamEventTooLargeError(Exception):
-    def __init__(self, size_bytes: int, limit_bytes: int) -> None:
-        super().__init__(f"SSE event exceeded {limit_bytes} bytes (received {size_bytes} bytes)")
+    def __init__(self, size_bytes: int, limit_bytes: int, *, message: str | None = None) -> None:
+        super().__init__(message or f"SSE event exceeded {limit_bytes} bytes (received {size_bytes} bytes)")
         self.size_bytes = size_bytes
         self.limit_bytes = limit_bytes

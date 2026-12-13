@@ -44,7 +44,7 @@ _SENSITIVE_LOG_VALUE_PATTERNS = (
 # keeps a long blank run after the separator linear: the value must start with
 # a non-space character, so giving whitespace back can never produce a match.
 _FAIL_CLOSED_AUTHORIZATION_PATTERN = re.compile(
-    r"""(?i)(?P<json_redacted>"authorization"\s*+:\s*+"\[REDACTED\]")"""
+    r"""(?i)(?P<json_redacted>"[^"\\]*authorization"\s*+:\s*+"\[REDACTED\]")"""
     r"""|(?P<key>authorization"?\s*+[=:]\s*+)"""
     r"""(?!["']?\s*+(?:bearer\s+[A-Za-z0-9._~+/=:-]|basic\s+[A-Za-z0-9+/=]))\S.*"""
 )
@@ -62,7 +62,7 @@ _BASIC_TOKEN_PRECHECKS = ("Basic ", "basic ", "BASIC ")
 # possibly credential-bearing text.
 _REDACTION_FAILED_PLACEHOLDER = "[REDACTED: log redaction failed]"
 _JSON_SENSITIVE_LOG_VALUE_PATTERN = re.compile(
-    r'(?i)("(?:password|passwd|pwd|token|secret|api[_-]?key|authorization)"\s*:\s*")'
+    r'(?i)("[^"\\]*(?:password|passwd|pwd|token|secret|api[_-]?key|authorization)"\s*:\s*")'
     r'(?:\\.|[^"\\])*(?:\\(?=\Z))?("|(?=\Z))'
 )
 # ``scheme://user:pass@`` userinfo, e.g. aiohttp ConnectionKey proxy URL reprs.

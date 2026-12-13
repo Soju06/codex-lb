@@ -92,6 +92,7 @@ from app.modules.proxy._load_balancer.model_eligibility import (
 from app.modules.proxy._load_balancer.model_eligibility import (
     _mapped_model_has_registry_entry as _mapped_model_has_registry_entry_impl,
 )
+from app.modules.proxy._load_balancer.observations import account_routing_observation
 from app.modules.proxy._load_balancer.opportunistic_admission import (
     OPPORTUNISTIC_BURN_WINDOW_CLOSED,
     OpportunisticAdmissionRequest,
@@ -157,6 +158,7 @@ from app.modules.proxy._load_balancer.types import (
     AccountConcurrencyCaps,
     AccountLease,
     AccountLeaseKind,
+    AccountRoutingObservation,
     ProbeReservation,
     RuntimeState,
 )
@@ -207,6 +209,7 @@ _ACCOUNT_ROUTING_POLICIES = frozenset({_ROUTING_POLICY_NORMAL, ROUTING_POLICY_BU
 _ADDITIONAL_QUOTA_ROUTING_POLICIES = _ACCOUNT_ROUTING_POLICIES | frozenset({"inherit"})
 CONTINUITY_OWNER_UNAVAILABLE = "continuity_owner_unavailable"
 CONTINUITY_OWNER_POLICY_CONFLICT = "continuity_owner_policy_conflict"
+SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED = "security_work_authorized_accounts_exhausted"
 _AMBIGUOUS_CONVERSATION_OWNER_CODE = "conversation_owner_unavailable"
 _AMBIGUOUS_CONVERSATION_OWNER_MESSAGE = "Conversation owner cannot be determined from the eligible account pool"
 
@@ -292,6 +295,21 @@ class _SelectionInputs(SelectionInputsProtocol):
         return self.sticky_mutation_authority_account_ids
 
 
+def _security_work_excluded_selection_inputs(selection_inputs: _SelectionInputs) -> _SelectionInputs:
+    return _SelectionInputs(
+        accounts=[],
+        latest_primary={},
+        latest_secondary={},
+        latest_monthly=selection_inputs.latest_monthly,
+        continuity_owner_candidates=selection_inputs.effective_continuity_owner_candidates,
+        sticky_mutation_authority_account_ids=selection_inputs.effective_sticky_mutation_authority_account_ids,
+        quota_planner_settings=selection_inputs.quota_planner_settings,
+        runtime_accounts=selection_inputs.runtime_accounts,
+        error_message="All accounts marked as authorized for security work were excluded",
+        error_code=SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED,
+    )
+
+
 def _required_continuity_owner_failure(
     selection_inputs: _SelectionInputs,
     *,
@@ -346,6 +364,19 @@ class LoadBalancer:
     def current_routing_tunables(self) -> RoutingTunables:
         """Routing/overload knobs as of the most recent request-path snapshot."""
         return self._routing_tunables or effective_routing_tunables()
+
+    async def list_continuity_owner_candidates(
+        self,
+        *,
+        account_ids: Collection[str] | None = None,
+    ) -> tuple[Account, ...]:
+        """List possible owners in the assignment scope, independently of routing eligibility."""
+        async with self._repo_factory() as repos:
+            accounts = await repos.accounts.list_accounts()
+            allowed_ids = None if account_ids is None else set(account_ids)
+            return tuple(
+                _clone_account(account) for account in accounts if allowed_ids is None or account.id in allowed_ids
+            )
 
     async def release_account_lease(self, lease: AccountLease | None) -> None:
         if lease is None:
@@ -414,6 +445,9 @@ class LoadBalancer:
             if runtime is None:
                 return 0, 0, 0.0
             return runtime.inflight_response_creates, runtime.inflight_streams, runtime.leased_tokens
+
+    async def account_routing_observation(self, account_id: str) -> AccountRoutingObservation:
+        return await account_routing_observation(self, account_id)
 
     def _acquire_account_lease_locked(
         self,
@@ -777,6 +811,13 @@ class LoadBalancer:
                     continuity_owner_candidates=authorized_owner_candidates,
                     sticky_mutation_authority_account_ids=authorized_mutation_account_ids,
                 )
+            if (
+                require_security_work_authorized
+                and excluded_ids
+                and selection_inputs.accounts
+                and all(account.id in excluded_ids for account in selection_inputs.accounts)
+            ):
+                return _security_work_excluded_selection_inputs(selection_inputs)
             if routing_strategy == "weekly_first" and selection_inputs.accounts:
                 hard_sticky_owner_id = resolved_hard_sticky_owner_id(
                     sticky_key=sticky_key,
@@ -810,20 +851,7 @@ class LoadBalancer:
             if excluded_ids and selection_inputs.accounts:
                 filtered_accounts = [account for account in selection_inputs.accounts if account.id not in excluded_ids]
                 if require_security_work_authorized and not filtered_accounts:
-                    return _SelectionInputs(
-                        accounts=[],
-                        latest_primary={},
-                        latest_secondary={},
-                        latest_monthly=selection_inputs.latest_monthly,
-                        continuity_owner_candidates=selection_inputs.effective_continuity_owner_candidates,
-                        sticky_mutation_authority_account_ids=(
-                            selection_inputs.effective_sticky_mutation_authority_account_ids
-                        ),
-                        quota_planner_settings=selection_inputs.quota_planner_settings,
-                        runtime_accounts=selection_inputs.runtime_accounts,
-                        error_message="No accounts marked as authorized for security work",
-                        error_code="no_security_work_authorized_accounts",
-                    )
+                    return _security_work_excluded_selection_inputs(selection_inputs)
                 selection_inputs = replace(
                     selection_inputs,
                     accounts=filtered_accounts,
@@ -1834,22 +1862,12 @@ class LoadBalancer:
             handle_permanent_failure(state, error_code)
             self._sync_runtime_state(account, state)
             async with self._repo_factory() as repos:
-                # Guard the DB permanent-status downgrade on the refresh-token
-                # ciphertext this replica currently holds so a concurrent peer
-                # re-auth/import rotation (which changes the ciphertext) is never
-                # clobbered back to a permanent-failure status. On the refresh
-                # path AuthManager._handle_permanent_refresh_failure is the
-                # PRIMARY guarded authority: it has already CAS-written the
-                # downgrade and, in the single-caller case, mutated THIS object's
-                # status to the failure status, so the predicate inside
-                # _persist_state_if_current sees no status change and issues no
-                # redundant write (exactly one guarded downgrade total). This
-                # guarded write covers only the callers whose in-memory object
-                # did not go through that CAS -- an intra-process singleflight
-                # joiner sharing the winner's permanent error, and non-refresh
-                # permanent failures -- without reintroducing the unguarded
-                # update_status that would clobber a peer's ACTIVE/rotated repair
-                # and tear down its live sticky/bridge sessions.
+                # AuthManager._handle_permanent_refresh_failure already writes
+                # the guarded downgrade and updates the refresh caller's object,
+                # so _persist_state_if_current skips that redundant write.
+                # Singleflight joiners and callers outside refresh may still
+                # need the write. Guard it with the refresh-token ciphertext
+                # to preserve a peer's re-auth/import repair and live sessions.
                 downgraded = await self._persist_state_if_current(
                     repos.accounts,
                     account,
@@ -1863,6 +1881,15 @@ class LoadBalancer:
 
     async def record_error(self, account: Account) -> None:
         await self.record_errors(account, 1)
+
+    async def record_model_capacity_errors(self, account: Account, count: int = 1) -> None:
+        """Record failed outcomes without arming account-wide transient backoff."""
+        if count < 1:
+            return
+        lock = await self._get_account_lock(account.id)
+        async with lock:
+            runtime = self._runtime.setdefault(account.id, RuntimeState())
+            record_outcome_locked(runtime, self._clock.time(), success=False, count=count)
 
     async def record_error_backoff(self, account: Account) -> None:
         """Record one error and immediately enter the bounded transient backoff."""

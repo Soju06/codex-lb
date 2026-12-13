@@ -728,6 +728,41 @@ async def test_usage_limit_stream_error_requests_tracked_usage_refresh(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_message_derived_usage_limit_requests_the_same_usage_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An envelope whose usage limit is proven by its message records the same evidence a coded
+    one does: the refresh is gated on what the rejection means, not on the literal error code
+    upstream happened to attach."""
+    load_balancer = _stream_error_load_balancer()
+    schedule = MagicMock()
+    proxy = SimpleNamespace(_load_balancer=load_balancer, _schedule_cancel_safe_cleanup=schedule)
+    requested: list[str] = []
+    refresh = _sentinel_usage_refresh()
+
+    def fake_request_refresh(account_id: str):
+        requested.append(account_id)
+        return refresh
+
+    monkeypatch.setattr(UsageUpdater, "request_refresh", staticmethod(fake_request_refresh), raising=False)
+    try:
+        classified = await streaming_helpers_module._handle_stream_error(
+            proxy,
+            cast(Account, SimpleNamespace(id="acc-message-usage-limit")),
+            {"message": "The usage limit has been reached"},
+            "upstream_error",
+            429,
+        )
+    finally:
+        refresh.close()
+
+    assert classified["failure_class"] == "rate_limit"
+    load_balancer.mark_rate_limit.assert_awaited_once()
+    assert requested == ["acc-message-usage-limit"]
+    schedule.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_code_less_usage_limit_frame_requests_the_same_usage_refresh(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -841,6 +876,10 @@ async def test_usage_limit_stream_error_tolerates_proxy_without_cleanup_schedule
         # Quota codes already pin used_percent=100 in runtime state.
         ("insufficient_quota", 429, "You exceeded your current quota"),
         ("quota_exceeded", 429, "quota exceeded"),
+        # A quota code that repeats the usage-limit sentence stays a quota
+        # rejection: the refresh follows the classification, and widening it to
+        # the message alone would widen it to the quota class it excludes.
+        ("insufficient_quota", 429, "The usage limit has been reached"),
         # Account-neutral and model-scoped rejections never touch account health.
         ("invalid_request_error", 400, "No tool output found for function call call_abc."),
         (
@@ -5892,6 +5931,58 @@ async def test_compact_synthesized_turn_state_allows_file_pin_routing(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_compact_unregistered_synthesized_turn_state_uses_sole_owner_miss_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account = _make_account("acc_compact_unregistered_synth")
+    turn_state = "http_turn_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    owner_lookup = AsyncMock(return_value=None)
+    previous_owner_lookup = AsyncMock(return_value=None)
+    list_continuity_owner_candidates = AsyncMock(return_value=(account,))
+    select_account = AsyncMock(return_value=AccountSelection(account=account, error_message=None))
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service, "_resolve_compact_turn_state_owner", owner_lookup)
+    monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", previous_owner_lookup)
+    monkeypatch.setattr(service._load_balancer, "list_continuity_owner_candidates", list_continuity_owner_candidates)
+    monkeypatch.setattr(service._load_balancer, "select_account", select_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=account))
+    monkeypatch.setattr(service, "_settle_compact_api_key_usage", AsyncMock())
+    monkeypatch.setattr(
+        proxy_service,
+        "core_compact_responses",
+        AsyncMock(return_value=CompactResponsePayload.model_validate({"object": "response.compaction", "output": []})),
+    )
+
+    payload = ResponsesCompactRequest.model_validate(
+        {
+            "model": "gpt-5.1",
+            "instructions": "summarize",
+            "input": [],
+            "previous_response_id": "resp_missing_owner_synthesized",
+        }
+    )
+
+    result = await service.compact_responses(payload, {"x-codex-turn-state": turn_state})
+
+    assert result.model_extra == {"output": []}
+    owner_lookup.assert_awaited_once_with(
+        turn_state=turn_state,
+        api_key=None,
+        fail_on_missing=False,
+    )
+    previous_owner_lookup.assert_awaited_once()
+    list_continuity_owner_candidates.assert_awaited_once()
+    select_account.assert_awaited_once()
+    assert select_account.await_args is not None
+    assert select_account.await_args.kwargs["required_account_id"] == account.id
+    assert select_account.await_args.kwargs["required_account_is_ownership_constraint"] is True
+
+
+@pytest.mark.asyncio
 async def test_compact_file_pin_overrides_session_and_prompt_cache_locality(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5978,8 +6069,110 @@ async def test_compact_fails_closed_when_turn_state_and_file_owners_conflict(
 
 
 @pytest.mark.asyncio
-async def test_compact_owner_lookup_error_survives_settlement_failure(
+async def test_compact_owner_conflict_settles_api_key_reservation_before_raise(
     monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    turn_owner = _make_account("acc_compact_turn_reservation_conflict")
+    file_owner = _make_account("acc_compact_file_reservation_conflict")
+    api_key = _make_api_key_data("key_compact_owner_conflict")
+    reservation = proxy_service.ApiKeyUsageReservationData(
+        reservation_id="resv_compact_owner_conflict",
+        key_id=api_key.id,
+        model="gpt-5.1",
+    )
+    turn_state = "turn-compact-reservation-conflict"
+    alias_key = proxy_service._http_bridge_turn_state_alias_key(turn_state, api_key.id)
+    service._http_bridge_turn_state_index[alias_key] = "bridge-reservation-conflict"  # type: ignore[assignment]
+    service._http_bridge_sessions["bridge-reservation-conflict"] = SimpleNamespace(account=turn_owner)  # type: ignore[index]
+    service._durable_bridge = SimpleNamespace(lookup_turn_state_target=AsyncMock(return_value=None))
+    selection = AsyncMock()
+    settle_compact_usage = AsyncMock()
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", selection)
+    monkeypatch.setattr(service, "_resolve_file_account_for_responses", AsyncMock(return_value=file_owner.id))
+    monkeypatch.setattr(service, "_settle_compact_api_key_usage", settle_compact_usage)
+
+    payload = ResponsesCompactRequest.model_validate(
+        {
+            "model": "gpt-5.1",
+            "instructions": "hi",
+            "input": [{"type": "input_file", "file_id": "file_reservation_conflict"}],
+        }
+    )
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service.compact_responses(
+            payload,
+            {"x-codex-turn-state": turn_state},
+            api_key=api_key,
+            api_key_reservation=reservation,
+        )
+
+    assert _proxy_error_code(exc_info.value) == "continuity_owner_conflict"
+    selection.assert_not_awaited()
+    settle_compact_usage.assert_awaited_once()
+    assert settle_compact_usage.await_args is not None
+    assert settle_compact_usage.await_args.kwargs["api_key"] is api_key
+    assert settle_compact_usage.await_args.kwargs["api_key_reservation"] is reservation
+    assert settle_compact_usage.await_args.kwargs["response"] is None
+
+
+@pytest.mark.asyncio
+async def test_compact_forwarded_error_leaves_reservation_with_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    api_key = _make_api_key_data("key_compact_forwarded_error")
+    reservation = proxy_service.ApiKeyUsageReservationData(
+        reservation_id="resv_compact_forwarded_error",
+        key_id=api_key.id,
+        model="gpt-5.1",
+    )
+    selection = AsyncMock(
+        return_value=AccountSelection(
+            account=None,
+            error_message="No active accounts available",
+            error_code="no_accounts",
+        )
+    )
+    settle_compact_usage = AsyncMock()
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service, "_resolve_forwarded_file_account_for_responses", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", selection)
+    monkeypatch.setattr(service, "_settle_compact_api_key_usage", settle_compact_usage)
+
+    payload = ResponsesCompactRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": []})
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service.compact_responses(
+            payload,
+            {},
+            api_key=api_key,
+            api_key_reservation=reservation,
+            forwarded_request=True,
+        )
+
+    assert _proxy_error_code(exc_info.value) == "no_accounts"
+    settle_compact_usage.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reservation_released", "expected_code"),
+    [(False, "usage_settlement_failed"), (True, "file_owner_unavailable")],
+    ids=["unconfirmed-release", "confirmed-release"],
+)
+async def test_compact_owner_lookup_surfaces_unconfirmed_settlement_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    reservation_released: bool,
+    expected_code: str,
 ) -> None:
     settings = _make_proxy_settings()
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
@@ -6004,6 +6197,7 @@ async def test_compact_owner_lookup_error_survives_settlement_failure(
             502,
             openai_error("usage_settlement_failed", "Compact API key usage could not be settled"),
             failure_phase="usage_settlement",
+            reservation_released=reservation_released,
         )
 
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
@@ -6020,8 +6214,16 @@ async def test_compact_owner_lookup_error_survives_settlement_failure(
             api_key_reservation=reservation,
         )
 
-    assert exc_info.value is owner_error
-    assert _proxy_error_code(exc_info.value) == "file_owner_unavailable"
+    # An owner failure may be preserved only after the reservation release is
+    # confirmed. An unconfirmed settlement failure must take precedence so the
+    # caller cannot mistake an unresolved quota reservation for a settled one.
+    assert _proxy_error_code(exc_info.value) == expected_code
+    if reservation_released:
+        assert exc_info.value is owner_error
+    else:
+        assert exc_info.value is not owner_error
+        assert exc_info.value.failure_phase == "usage_settlement"
+        assert exc_info.value.reservation_released is False
 
 
 @pytest.mark.asyncio
@@ -8913,9 +9115,10 @@ async def test_stream_responses_honors_timeout_overrides(monkeypatch):
 
     seen: dict[str, object] = {}
 
-    async def fake_iter(resp, idle_timeout_seconds, max_event_bytes):
+    async def fake_iter(resp, idle_timeout_seconds, max_event_bytes, *, max_stream_bytes=None):
         seen["idle_timeout_seconds"] = idle_timeout_seconds
         seen["max_event_bytes"] = max_event_bytes
+        seen["max_stream_bytes"] = max_stream_bytes
         yield 'data: {"type":"response.completed","response":{"id":"resp_1"}}\n\n'
 
     monkeypatch.setattr(proxy_module, "get_settings", lambda: Settings())
@@ -8956,6 +9159,8 @@ async def test_stream_responses_honors_timeout_overrides(monkeypatch):
     assert 0 < timeout.total <= 4.5
     assert timeout.sock_connect == pytest.approx(2.5)
     assert seen["idle_timeout_seconds"] == pytest.approx(3.5)
+    assert seen["max_event_bytes"] == proxy_module.MAX_SSE_EVENT_BYTES
+    assert seen["max_stream_bytes"] is None
 
 
 @pytest.mark.asyncio
@@ -17366,12 +17571,11 @@ async def test_compact_responses_does_not_infer_previous_response_id_from_sessio
 
 
 @pytest.mark.asyncio
-async def test_compact_owner_miss_uses_api_key_scope_before_fail_closed(monkeypatch):
+async def test_compact_owner_miss_uses_one_scoped_candidate(monkeypatch):
     settings = _make_proxy_settings()
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
     account = _make_account("acc_compact_scoped_owner_miss")
-    seen_account_ids: list[list[str] | None] = []
 
     api_key = ApiKeyData(
         id="key_compact_scope",
@@ -17393,18 +17597,13 @@ async def test_compact_owner_miss_uses_api_key_scope_before_fail_closed(monkeypa
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
     monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", AsyncMock(return_value=None))
 
-    async def fake_load_selection_inputs(**kwargs):
-        seen_account_ids.append(kwargs.get("account_ids"))
-        return SimpleNamespace(accounts=[account])
-
-    monkeypatch.setattr(service._load_balancer, "_load_selection_inputs", fake_load_selection_inputs)
-    monkeypatch.setattr(
-        service._load_balancer,
-        "select_account",
-        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
-    )
+    list_continuity_owner_candidates = AsyncMock(return_value=(account,))
+    monkeypatch.setattr(service._load_balancer, "list_continuity_owner_candidates", list_continuity_owner_candidates)
+    select_account = AsyncMock(return_value=AccountSelection(account=account, error_message=None))
+    monkeypatch.setattr(service._load_balancer, "select_account", select_account)
     monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(return_value=account))
-    monkeypatch.setattr(service, "_settle_compact_api_key_usage", AsyncMock())
+    settle_compact_usage = AsyncMock()
+    monkeypatch.setattr(service, "_settle_compact_api_key_usage", settle_compact_usage)
 
     async def fake_compact(payload, headers, access_token, account_id):
         del payload, headers, access_token, account_id
@@ -17421,11 +17620,260 @@ async def test_compact_owner_miss_uses_api_key_scope_before_fail_closed(monkeypa
         }
     )
 
-    result = await service.compact_responses(payload, {"session_id": "turn_compact_scope"}, api_key=api_key)
+    reservation = ApiKeyUsageReservationData(
+        reservation_id="resv_compact_scope",
+        key_id=api_key.id,
+        model="gpt-5.4",
+    )
+    result = await service.compact_responses(
+        payload,
+        {"session_id": "turn_compact_scope"},
+        api_key=api_key,
+        api_key_reservation=reservation,
+    )
 
     assert result.object == "response.compaction"
     assert result.model_extra == {"output": []}
-    assert seen_account_ids == [[account.id]]
+    list_continuity_owner_candidates.assert_awaited_once()
+    assert list_continuity_owner_candidates.await_args is not None
+    assert list_continuity_owner_candidates.await_args.kwargs["account_ids"] == [account.id]
+    select_account.assert_awaited_once()
+    settle_compact_usage.assert_awaited_once()
+    assert settle_compact_usage.await_args is not None
+    assert settle_compact_usage.await_args.kwargs["api_key"] is api_key
+    assert settle_compact_usage.await_args.kwargs["api_key_reservation"] is reservation
+    assert settle_compact_usage.await_args.kwargs["response"] is result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("candidate_count", [0, 2])
+async def test_compact_owner_miss_fails_closed_and_settles_reservation(monkeypatch, candidate_count: int):
+    settings = _make_proxy_settings()
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account("acc_compact_owner_miss")
+    candidates = [account] if candidate_count in {1, 2} else []
+    if candidate_count == 2:
+        candidates.append(_make_account("acc_compact_owner_miss_second"))
+
+    api_key = ApiKeyData(
+        id="key_compact_owner_miss",
+        name="compact owner miss",
+        key_prefix="sk-clb-owner-miss",
+        allowed_models=None,
+        enforced_model=None,
+        enforced_reasoning_effort=None,
+        enforced_service_tier=None,
+        expires_at=None,
+        is_active=True,
+        created_at=utcnow(),
+        last_used_at=None,
+        account_assignment_scope_enabled=True,
+        assigned_account_ids=[candidate.id for candidate in candidates],
+    )
+    reservation = ApiKeyUsageReservationData(
+        reservation_id=f"resv_compact_owner_miss_{candidate_count}",
+        key_id=api_key.id,
+        model="gpt-5.4",
+    )
+    settlement_events: list[str] = []
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", AsyncMock(return_value=None))
+    list_continuity_owner_candidates = AsyncMock(return_value=tuple(candidates))
+    monkeypatch.setattr(service._load_balancer, "list_continuity_owner_candidates", list_continuity_owner_candidates)
+    select_account = AsyncMock(return_value=AccountSelection(account=account, error_message=None))
+    monkeypatch.setattr(service._load_balancer, "select_account", select_account)
+
+    async def settle_compact_usage(**kwargs: object) -> None:
+        del kwargs
+        settlement_events.append("settle")
+
+    monkeypatch.setattr(service, "_settle_compact_api_key_usage", settle_compact_usage)
+    monkeypatch.setattr(
+        proxy_service,
+        "_record_continuity_fail_closed",
+        lambda **kwargs: settlement_events.append("continuity"),
+    )
+
+    payload = ResponsesCompactRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "summarize",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "continue"}]}],
+            "previous_response_id": "resp_missing_owner_compact",
+        }
+    )
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service.compact_responses(
+            payload,
+            {"session_id": "turn_compact_owner_miss"},
+            api_key=api_key,
+            api_key_reservation=reservation,
+        )
+
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.payload["error"]["code"] == "previous_response_owner_unavailable"
+    assert exc_info.value.payload["error"]["message"] == "Previous response owner account is unavailable; retry later."
+    list_continuity_owner_candidates.assert_awaited_once()
+    assert list_continuity_owner_candidates.await_args is not None
+    assert list_continuity_owner_candidates.await_args.kwargs["account_ids"] == api_key.assigned_account_ids
+    select_account.assert_not_awaited()
+    assert settlement_events == ["settle", "continuity"]
+
+
+@pytest.mark.asyncio
+async def test_compact_owner_miss_does_not_record_health_when_settlement_is_unconfirmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    api_key = _make_api_key_data("key_compact_owner_miss_unconfirmed")
+    reservation = ApiKeyUsageReservationData(
+        reservation_id="resv_compact_owner_miss_unconfirmed",
+        key_id=api_key.id,
+        model="gpt-5.4",
+    )
+    owner_lookup = AsyncMock(return_value=None)
+    list_continuity_owner_candidates = AsyncMock(return_value=())
+    settlement_events: list[str] = []
+
+    async def fail_settlement(**kwargs: object) -> None:
+        del kwargs
+        settlement_events.append("settle:start")
+        raise proxy_module.ProxyResponseError(
+            502,
+            openai_error("usage_settlement_failed", "Compact API key usage could not be settled"),
+            failure_phase="usage_settlement",
+            reservation_released=False,
+        )
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", owner_lookup)
+    monkeypatch.setattr(service._load_balancer, "list_continuity_owner_candidates", list_continuity_owner_candidates)
+    monkeypatch.setattr(service, "_settle_compact_api_key_usage", fail_settlement)
+    monkeypatch.setattr(
+        proxy_service,
+        "_record_continuity_fail_closed",
+        lambda **kwargs: settlement_events.append("continuity"),
+    )
+
+    payload = ResponsesCompactRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "summarize",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "continue"}]}],
+            "previous_response_id": "resp_missing_owner_unconfirmed",
+        }
+    )
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service.compact_responses(
+            payload,
+            {"session_id": "turn_compact_owner_miss_unconfirmed"},
+            api_key=api_key,
+            api_key_reservation=reservation,
+        )
+
+    assert _proxy_error_code(exc_info.value) == "usage_settlement_failed"
+    assert exc_info.value.failure_phase == "usage_settlement"
+    assert exc_info.value.reservation_released is False
+    assert settlement_events == ["settle:start"]
+    owner_lookup.assert_awaited_once()
+    list_continuity_owner_candidates.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_compact_owner_candidate_lookup_failure_settles_reservation(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    api_key = _make_api_key_data("key_compact_owner_candidate_lookup")
+    reservation = ApiKeyUsageReservationData(
+        reservation_id="resv_compact_owner_candidate_lookup",
+        key_id=api_key.id,
+        model="gpt-5.4",
+    )
+    lookup_error = RuntimeError("selection catalog unavailable")
+    list_continuity_owner_candidates = AsyncMock(side_effect=lookup_error)
+    settle_compact_usage = AsyncMock()
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", AsyncMock(return_value=None))
+    monkeypatch.setattr(service._load_balancer, "list_continuity_owner_candidates", list_continuity_owner_candidates)
+    monkeypatch.setattr(service, "_settle_compact_api_key_usage", settle_compact_usage)
+
+    payload = ResponsesCompactRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "summarize",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "continue"}]}],
+            "previous_response_id": "resp_missing_owner_compact",
+        }
+    )
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service.compact_responses(
+            payload,
+            {},
+            api_key=api_key,
+            api_key_reservation=reservation,
+        )
+
+    assert exc_info.value.status_code == 502
+    assert _proxy_error_code(exc_info.value) == "previous_response_owner_unavailable"
+    assert _proxy_error_message(exc_info.value) == "Previous response owner account is unavailable; retry later."
+    list_continuity_owner_candidates.assert_awaited_once()
+    settle_compact_usage.assert_awaited_once()
+    assert settle_compact_usage.await_args is not None
+    assert settle_compact_usage.await_args.kwargs["api_key"] is api_key
+    assert settle_compact_usage.await_args.kwargs["api_key_reservation"] is reservation
+    assert settle_compact_usage.await_args.kwargs["response"] is None
+
+
+@pytest.mark.asyncio
+async def test_compact_unsupported_input_image_settles_reservation_before_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    api_key = _make_api_key_data("key_compact_unsupported_image")
+    reservation = ApiKeyUsageReservationData(
+        reservation_id="resv_compact_unsupported_image",
+        key_id=api_key.id,
+        model="gpt-5.4",
+    )
+    settle_compact_usage = AsyncMock()
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service, "_settle_compact_api_key_usage", settle_compact_usage)
+
+    payload = ResponsesCompactRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "summarize",
+            "input": [{"type": "input_image", "file_id": "file_unsupported_image"}],
+        }
+    )
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service.compact_responses(
+            payload,
+            {},
+            api_key=api_key,
+            api_key_reservation=reservation,
+        )
+
+    assert exc_info.value.status_code == 400
+    assert _proxy_error_code(exc_info.value) == "unsupported_input_image_format"
+    settle_compact_usage.assert_awaited_once()
+    assert settle_compact_usage.await_args is not None
+    assert settle_compact_usage.await_args.kwargs["api_key"] is api_key
+    assert settle_compact_usage.await_args.kwargs["api_key_reservation"] is reservation
+    assert settle_compact_usage.await_args.kwargs["response"] is None
 
 
 @pytest.mark.asyncio
@@ -18140,6 +18588,286 @@ async def test_stream_usage_limit_frame_after_a_visible_event_still_records_acco
     assert dispatched == [_TERMINAL_FRAME_SPENT_ACCOUNT_ID]
     assert [event["type"] for event in events if event.get("type") == "response.failed"] == ["response.failed"]
     assert health_writes == [_TERMINAL_FRAME_SPENT_ACCOUNT_ID]
+
+
+# An HTTP 500 never reaches the pre-visible classification: both transports take
+# it straight to the same-account transient retries, so the exhaustion behind
+# those retries is the only place left to decide whether the account stays in
+# this request's walk. These two messages are the two answers: the first names
+# the requested model, which the sibling cannot serve either; the second says
+# nothing about the model, so the sibling is worth trying.
+_CAPACITY_500_MESSAGE = "Selected model is at capacity. Please try a different model."
+_ORDINARY_500_MESSAGE = "Internal server error"
+_WALK_500_SATURATED_ACCOUNT_ID = "acc_500_walk_saturated"
+_WALK_500_SIBLING_ACCOUNT_ID = "acc_500_walk_sibling"
+
+
+def _http_500_rejection(message: str) -> proxy_module.ProxyResponseError:
+    return proxy_module.ProxyResponseError(
+        500,
+        proxy_module.openai_error("server_error", message, error_type="server_error"),
+        failure_phase="status",
+    )
+
+
+def _install_500_walk_selection(
+    monkeypatch: pytest.MonkeyPatch,
+    service: proxy_service.ProxyService,
+    saturated: Account,
+    sibling: Account,
+    selection_exclusions: list[set[str]],
+) -> None:
+    """Offer the sibling the moment the saturated account leaves the walk.
+
+    The exclusion set is what selection is actually told, so it -- not account
+    health, which penalizes the failing account either way -- is what separates
+    "moved off this account" from "kept it".
+    """
+
+    async def select_account(_deadline: float, **kwargs: object) -> AccountSelection:
+        excluded = set(cast(set[str], kwargs["exclude_account_ids"]))
+        selection_exclusions.append(excluded)
+        account = sibling if saturated.id in excluded else saturated
+        return AccountSelection(account=account, error_message=None)
+
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+
+
+async def _run_stream_500_walk(
+    monkeypatch: pytest.MonkeyPatch,
+    message: str,
+    rejection_factory: Any = _http_500_rejection,
+) -> tuple[list[set[str]], list[str], list[dict[str, Any]]]:
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(
+        _repo_factory(_RequestLogsRecorder()),
+        scheduler=_RecordingSleepScheduler(),
+    )
+    saturated = _make_account(_WALK_500_SATURATED_ACCOUNT_ID)
+    sibling = _make_account(_WALK_500_SIBLING_ACCOUNT_ID)
+    selection_exclusions: list[set[str]] = []
+    stream_accounts: list[str] = []
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    _install_500_walk_selection(monkeypatch, service, saturated, sibling, selection_exclusions)
+
+    async def fake_stream_once(account: Account, *_args: object, **_kwargs: object):
+        stream_accounts.append(account.id)
+        if account.id == saturated.id:
+            raise rejection_factory(message)
+        yield 'data: {"type":"response.completed","response":{"id":"resp_500_walk_sibling"}}\n\n'
+
+    monkeypatch.setattr(
+        service,
+        "_ensure_fresh_with_budget",
+        AsyncMock(side_effect=lambda account, **_kwargs: account),
+    )
+    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+    monkeypatch.setattr(service, "_write_request_log", AsyncMock())
+
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True})
+    chunks = [
+        chunk
+        async for chunk in service._stream_with_retry(
+            payload,
+            {"session_id": "sid-500-walk"},
+            codex_session_affinity=False,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            request_transport="http",
+            upstream_stream_transport_override="http",
+        )
+    ]
+    events = [json.loads(chunk.split("data: ", 1)[1]) for chunk in chunks]
+    return selection_exclusions, stream_accounts, events
+
+
+async def _run_compact_500_walk(
+    monkeypatch: pytest.MonkeyPatch,
+    message: str,
+) -> tuple[list[set[str]], list[str], CompactResponsePayload | proxy_module.ProxyResponseError]:
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    saturated = _make_account(_WALK_500_SATURATED_ACCOUNT_ID)
+    sibling = _make_account(_WALK_500_SIBLING_ACCOUNT_ID)
+    selection_exclusions: list[set[str]] = []
+    compact_accounts: list[str] = []
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    # One upstream call per account: the same-account backoff is not what is
+    # under test, and skipping it keeps this test off the wall clock.
+    monkeypatch.setattr(proxy_service, "_MAX_TRANSIENT_SAME_ACCOUNT_RETRIES", 1)
+    _install_500_walk_selection(monkeypatch, service, saturated, sibling, selection_exclusions)
+
+    async def fake_compact(_payload: object, _headers: object, _token: object, account_id: str) -> object:
+        compact_accounts.append(account_id)
+        if account_id == saturated.chatgpt_account_id:
+            raise _http_500_rejection(message)
+        return CompactResponsePayload.model_validate({"object": "response.compaction", "output": []})
+
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(side_effect=lambda account, **_kwargs: account))
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(side_effect=lambda account, **_kwargs: account))
+    monkeypatch.setattr(service, "_handle_proxy_error", AsyncMock())
+    monkeypatch.setattr(service._load_balancer, "record_errors", AsyncMock())
+    monkeypatch.setattr(proxy_service, "core_compact_responses", fake_compact)
+
+    payload = ResponsesCompactRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": []})
+    try:
+        outcome: CompactResponsePayload | proxy_module.ProxyResponseError = await service.compact_responses(
+            payload,
+            {"session_id": "sid-compact-500-walk"},
+        )
+    except proxy_module.ProxyResponseError as exc:
+        outcome = exc
+    return selection_exclusions, compact_accounts, outcome
+
+
+@pytest.mark.asyncio
+async def test_stream_with_retry_keeps_the_account_after_a_500_capacity_rejection(monkeypatch):
+    """The pool is not walked for a condition no account in it can serve.
+
+    The sibling is selectable throughout and would have succeeded; reaching it
+    would mean the request had rotated onto an account that is at capacity for
+    the same model.
+    """
+    selection_exclusions, stream_accounts, events = await _run_stream_500_walk(monkeypatch, _CAPACITY_500_MESSAGE)
+
+    assert selection_exclusions
+    assert all(_WALK_500_SATURATED_ACCOUNT_ID not in excluded for excluded in selection_exclusions)
+    assert set(stream_accounts) == {_WALK_500_SATURATED_ACCOUNT_ID}
+    assert [event for event in events if event.get("type") == "response.completed"] == []
+    assert events[-1]["type"] == "response.failed"
+
+
+@pytest.mark.asyncio
+async def test_stream_with_retry_excludes_the_account_after_an_ordinary_500(monkeypatch):
+    """The carve-out is exactly the capacity case: every other 500 still leaves the account behind."""
+    selection_exclusions, stream_accounts, events = await _run_stream_500_walk(monkeypatch, _ORDINARY_500_MESSAGE)
+
+    assert selection_exclusions[-1] == {_WALK_500_SATURATED_ACCOUNT_ID}
+    assert stream_accounts[-1] == _WALK_500_SIBLING_ACCOUNT_ID
+    assert events[-1]["type"] == "response.completed"
+
+
+def _http_429_rejection(message: str) -> proxy_module.ProxyResponseError:
+    return proxy_module.ProxyResponseError(
+        429,
+        proxy_module.openai_error("rate_limit_exceeded", message, error_type="rate_limit_exceeded"),
+        failure_phase="status",
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_with_retry_excludes_the_account_after_a_429_capacity_rate_limit(monkeypatch, caplog):
+    """A genuine 429 is a different decision than the 500 carve-out.
+
+    The model-capacity message under ``rate_limit_exceeded`` classifies as
+    ``rate_limit``, not ``retryable_transient``, so the keep-account carve-out
+    does not apply: the failing account leaves the walk and the sibling serves.
+    """
+    caplog.set_level(logging.INFO)
+    selection_exclusions, stream_accounts, events = await _run_stream_500_walk(
+        monkeypatch, _CAPACITY_500_MESSAGE, rejection_factory=_http_429_rejection
+    )
+
+    assert "failure_class=rate_limit" in caplog.text
+    assert selection_exclusions[-1] == {_WALK_500_SATURATED_ACCOUNT_ID}
+    assert stream_accounts[-1] == _WALK_500_SIBLING_ACCOUNT_ID
+    assert events[-1]["type"] == "response.completed"
+
+
+@pytest.mark.asyncio
+async def test_stream_with_retry_post_refresh_capacity_exhaustion_keeps_the_owner_selectable(monkeypatch):
+    """Capacity continuing past the post-refresh same-account retries must not walk
+    the pool even though another account remains: the sibling cannot serve the
+    model either, so the owner stays selectable throughout."""
+    settings = _make_proxy_settings()
+    scheduler = _RecordingSleepScheduler()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()), scheduler=scheduler)
+    owner = _make_account("acc_post_refresh_capacity_owner")
+    sibling = _make_account("acc_post_refresh_capacity_sibling")
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_MAX_TRANSIENT_SAME_ACCOUNT_RETRIES", 1)
+    selection_exclusions: list[set[str]] = []
+
+    async def select_account(_deadline: float, **kwargs: object) -> AccountSelection:
+        excluded = set(cast(set[str], kwargs["exclude_account_ids"]))
+        selection_exclusions.append(excluded)
+        return AccountSelection(account=sibling if owner.id in excluded else owner, error_message=None)
+
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(side_effect=lambda target, **_k: target))
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+    monkeypatch.setattr(service, "_write_request_log", AsyncMock())
+    stream_accounts: list[str] = []
+    stream_once_calls = 0
+
+    async def fake_stream_once(streamed: Account, *_args: object, **_kwargs: object):
+        nonlocal stream_once_calls
+        stream_once_calls += 1
+        stream_accounts.append(streamed.id)
+        if stream_once_calls == 1:
+            raise proxy_module.ProxyResponseError(
+                401,
+                proxy_module.openai_error("invalid_api_key", "expired", error_type="invalid_request_error"),
+            )
+        raise _http_500_rejection(_CAPACITY_500_MESSAGE)
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+
+    try:
+        events = [
+            json.loads(chunk.split("data: ", 1)[1])
+            async for chunk in service._stream_with_retry(
+                _burst_payload(_BURST_OWNER_BOUND_INPUT),
+                {"session_id": "sid-post-refresh-capacity"},
+                codex_session_affinity=False,
+                propagate_http_errors=True,
+                openai_cache_affinity=False,
+                api_key=None,
+                api_key_reservation=None,
+                suppress_text_done_events=False,
+                request_transport="http",
+                upstream_stream_transport_override="http",
+            )
+        ]
+        assert events[-1]["type"] == "response.failed"
+    except proxy_module.ProxyResponseError:
+        pass  # the propagated surface is fine; the walk decision is what is under test
+
+    assert selection_exclusions
+    assert all(owner.id not in excluded for excluded in selection_exclusions)
+    assert set(stream_accounts) == {owner.id}
+    assert stream_once_calls >= 3
+
+
+@pytest.mark.asyncio
+async def test_compact_keeps_the_account_after_a_500_capacity_rejection(monkeypatch):
+    """Compact decides this at the same point in its own loop, and must decide it the same way."""
+    selection_exclusions, compact_accounts, outcome = await _run_compact_500_walk(monkeypatch, _CAPACITY_500_MESSAGE)
+
+    assert selection_exclusions
+    assert all(_WALK_500_SATURATED_ACCOUNT_ID not in excluded for excluded in selection_exclusions)
+    assert set(compact_accounts) == {_WALK_500_SATURATED_ACCOUNT_ID}
+    assert isinstance(outcome, proxy_module.ProxyResponseError)
+    assert outcome.status_code == 500
+
+
+@pytest.mark.asyncio
+async def test_compact_excludes_the_account_after_an_ordinary_500(monkeypatch):
+    selection_exclusions, compact_accounts, outcome = await _run_compact_500_walk(monkeypatch, _ORDINARY_500_MESSAGE)
+
+    assert selection_exclusions[-1] == {_WALK_500_SATURATED_ACCOUNT_ID}
+    assert compact_accounts[-1] == _WALK_500_SIBLING_ACCOUNT_ID
+    assert isinstance(outcome, CompactResponsePayload)
 
 
 @pytest.mark.asyncio
@@ -19975,14 +20703,8 @@ async def test_stream_with_retry_post_refresh_transient_exhaustion_fails_over(
             account_id == account_a.id for account_id in stream_account_ids[1:]
         ):
             raise proxy_service._TransientStreamError(
-                "invalid_request_error",
-                cast(
-                    UpstreamError,
-                    {
-                        "message": "Selected model is at capacity. Please try a different model.",
-                        "code": "invalid_request_error",
-                    },
-                ),
+                "server_error",
+                {"message": "Upstream temporarily unavailable"},
             )
         if (
             account.id == account_b.id
@@ -19995,14 +20717,8 @@ async def test_stream_with_retry_post_refresh_transient_exhaustion_fails_over(
             )
         if account.id == account_b.id and replacement_outcome == "second_transient_exhaustion":
             raise proxy_service._TransientStreamError(
-                "invalid_request_error",
-                cast(
-                    UpstreamError,
-                    {
-                        "message": "Selected model is at capacity. Please try a different model.",
-                        "code": "invalid_request_error",
-                    },
-                ),
+                "server_error",
+                {"message": "Upstream temporarily unavailable"},
             )
         if account.id == account_b.id and replacement_outcome == "visible_surface":
             yield 'data: {"type":"response.created","response":{"id":"resp_replacement_visible"}}\n\n'
@@ -20074,14 +20790,12 @@ async def test_stream_with_retry_post_refresh_transient_exhaustion_fails_over(
     if replacement_outcome == "second_transient_exhaustion":
         expected_exclusions.append({account_a.id, account_b.id})
     assert excluded_snapshots == expected_exclusions
-    transient_penalties = [
-        call for call in handle_stream_error.await_args_list if call.args[2] == "invalid_request_error"
-    ]
+    transient_penalties = [call for call in handle_stream_error.await_args_list if call.args[2] == "server_error"]
     expected_penalty_accounts = [account_a] if settlement_confirmed else []
     if settlement_confirmed and replacement_outcome == "second_transient_exhaustion":
         expected_penalty_accounts.append(account_b)
     assert [call.args[0] for call in transient_penalties] == expected_penalty_accounts
-    expected_health_codes = ["invalid_request_error"] * len(expected_penalty_accounts)
+    expected_health_codes = ["server_error"] * len(expected_penalty_accounts)
     if settlement_confirmed and replacement_outcome in ("surface", "visible_surface"):
         expected_health_codes.append("replacement_failed")
     ordered_terminal_effects = [entry for entry in settlement_order if entry != "health:invalid_api_key"]
@@ -20960,13 +21674,17 @@ async def test_stream_with_retry_keyed_cancel_mid_deferred_health_flush_does_not
 
     async def fake_stream_once(account: Account, *_args: object, **_kwargs: object):
         if account.id == account_a.id:
+            # The deferred flush under test happens when the request settles on
+            # the sibling, so this rejection has to be one the request moves
+            # away from: a model-capacity message keeps the account in the walk
+            # instead, and the request never reaches ``account_b``.
             raise proxy_service._TransientStreamError(
-                "invalid_request_error",
+                "server_error",
                 cast(
                     UpstreamError,
                     {
-                        "message": "Selected model is at capacity. Please try a different model.",
-                        "code": "invalid_request_error",
+                        "message": "An error occurred while processing your request.",
+                        "code": "server_error",
                     },
                 ),
             )
@@ -21022,7 +21740,7 @@ async def test_stream_with_retry_keyed_cancel_mid_deferred_health_flush_does_not
     assert extra_error_total == 2
     assert settlement_order == [
         "settle",
-        f"health:{account_a.id}:invalid_request_error",
+        f"health:{account_a.id}:server_error",
         "extra:2",
     ]
     release_unsettled.assert_not_awaited()
@@ -22087,13 +22805,17 @@ async def test_stream_with_retry_keyed_transient_exhaustion_settles_before_accou
     async def fake_stream_once(account: Account, *_args: object, **_kwargs: object):
         stream_account_ids.append(account.id)
         if account.id == account_a.id:
+            # Settlement is what this test orders against, and it happens on the
+            # sibling, so the rejection has to be one the request moves away
+            # from: a model-capacity message keeps the account in the walk
+            # instead, and the request never reaches ``account_b``.
             raise proxy_service._TransientStreamError(
-                "invalid_request_error",
+                "server_error",
                 cast(
                     UpstreamError,
                     {
-                        "message": "Selected model is at capacity. Please try a different model.",
-                        "code": "invalid_request_error",
+                        "message": "An error occurred while processing your request.",
+                        "code": "server_error",
                     },
                 ),
             )
@@ -22140,7 +22862,7 @@ async def test_stream_with_retry_keyed_transient_exhaustion_settles_before_accou
     assert settlement_wait_flags == [True]
     assert settlement_order == [
         "settle",
-        f"health:{account_a.id}:invalid_request_error",
+        f"health:{account_a.id}:server_error",
         "extra:2",
     ]
     release_unsettled.assert_not_awaited()
@@ -22644,7 +23366,7 @@ async def test_stream_with_retry_post_refresh_capacity_exhaustion_preserves_orig
     release_account_lease = AsyncMock()
     select_account = AsyncMock(return_value=AccountSelection(account=account, error_message=None, lease=stream_lease))
     budget_exhausted = False
-    stream_once_calls = 0
+    streamed_account_ids: list[str] = []
 
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
@@ -22669,12 +23391,11 @@ async def test_stream_with_retry_post_refresh_capacity_exhaustion_preserves_orig
         if kwargs["emit_keepalives"]:
             yield 'data: {"type":"codex.keepalive","status":"waiting_for_account_capacity"}\n\n'
 
-    async def fake_stream_once(*_args: object, **kwargs: object):
-        nonlocal stream_once_calls
-        stream_once_calls += 1
+    async def fake_stream_once(streamed_account: Account, *_args: object, **kwargs: object):
+        streamed_account_ids.append(streamed_account.id)
         settlement = cast(proxy_service._StreamSettlement, kwargs["settlement"])
         assert release_account_lease.await_count == 0
-        if stream_once_calls == 1:
+        if len(streamed_account_ids) == 1:
             raise proxy_module.ProxyResponseError(
                 401,
                 proxy_module.openai_error("invalid_api_key", "expired", error_type="invalid_request_error"),
@@ -22742,7 +23463,8 @@ async def test_stream_with_retry_post_refresh_capacity_exhaustion_preserves_orig
         assert failed["response"]["error"]["code"] == "account_response_create_cap"
 
     assert select_account.await_count == 1
-    assert stream_once_calls == 2
+    assert select_account.await_args_list[0].kwargs["preferred_account_id"] == account.id
+    assert streamed_account_ids == [account.id, account.id]
     release_account_lease.assert_awaited_once_with(stream_lease)
 
 
@@ -24924,6 +25646,106 @@ async def test_stream_responses_missing_security_work_pool_preserves_failover_bu
 
 
 @pytest.mark.asyncio
+async def test_stream_responses_security_work_pool_exhaustion_falls_back_to_ordinary_account(monkeypatch):
+    """An exhausted authorized pool must reopen normal account failover."""
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    regular_account = _make_account("acc_regular_security_exhaustion")
+    authorized_account = _make_account("acc_authorized_security_exhaustion")
+    authorized_account.security_work_authorized = True
+    fallback_account = _make_account("acc_fallback_security_exhaustion")
+    cyber_message = (
+        "This chat was flagged for possible cybersecurity risk. "
+        "To get authorized for security work, join the Trusted Access for Cyber program. "
+        "https://chatgpt.com/cyber"
+    )
+    select_account = AsyncMock(
+        side_effect=[
+            AccountSelection(account=regular_account, error_message=None),
+            AccountSelection(account=authorized_account, error_message=None),
+            AccountSelection(
+                account=None,
+                error_message="All accounts marked as authorized for security work were excluded",
+                error_code=load_balancer_module.SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED,
+            ),
+            AccountSelection(account=fallback_account, error_message=None),
+        ]
+    )
+    attempted_account_ids: list[str] = []
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service._load_balancer, "select_account", select_account)
+    monkeypatch.setattr(service._load_balancer, "record_error", AsyncMock())
+    monkeypatch.setattr(service._load_balancer, "record_success", AsyncMock())
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(side_effect=lambda account, **kwargs: account))
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        del payload, headers, access_token, base_url, raise_for_status
+        attempted_account_ids.append(account_id)
+        if account_id == regular_account.chatgpt_account_id:
+            yield (
+                "data: "
+                + json.dumps(
+                    {
+                        "type": "response.failed",
+                        "response": {
+                            "id": "resp_cyber_exhaustion",
+                            "error": {
+                                "code": "invalid_request_error",
+                                "type": "invalid_request_error",
+                                "message": cyber_message,
+                            },
+                        },
+                    }
+                )
+                + "\n\n"
+            )
+            return
+        if account_id == authorized_account.chatgpt_account_id:
+            raise proxy_module.ProxyResponseError(
+                400,
+                openai_error(
+                    "account_response_create_cap",
+                    "Account response-create capacity is exhausted",
+                    error_type="server_error",
+                ),
+            )
+        yield 'data: {"type":"response.completed","response":{"id":"resp_ok_exhaustion"}}\n\n'
+
+    monkeypatch.setattr(proxy_service, "core_stream_responses", fake_stream)
+
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True})
+    chunks = [chunk async for chunk in service.stream_responses(payload, {"session_id": "sid-stream"})]
+
+    assert attempted_account_ids == [
+        regular_account.chatgpt_account_id,
+        authorized_account.chatgpt_account_id,
+        fallback_account.chatgpt_account_id,
+    ]
+    assert all(
+        json.loads(chunk.split("data: ", 1)[1])["type"] != "response.failed"
+        for chunk in chunks
+        if chunk.startswith("data: {")
+    )
+    assert json.loads(chunks[-1].split("data: ", 1)[1])["type"] == "response.completed"
+    assert [call.kwargs["require_security_work_authorized"] for call in select_account.await_args_list] == [
+        False,
+        True,
+        True,
+        False,
+    ]
+    assert select_account.await_args_list[2].kwargs["exclude_account_ids"] == {
+        regular_account.id,
+        authorized_account.id,
+    }
+    assert select_account.await_args_list[3].kwargs["exclude_account_ids"] == {
+        regular_account.id,
+        authorized_account.id,
+    }
+
+
+@pytest.mark.asyncio
 async def test_stream_responses_does_not_move_file_pinned_security_work_request(monkeypatch):
     settings = _make_proxy_settings()
     request_logs = _RequestLogsRecorder()
@@ -26882,6 +27704,173 @@ async def test_compact_responses_treats_missing_security_work_pool_as_optional(m
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert [call["account_id"] for call in request_logs.calls] == [fallback_account.id]
     assert request_logs.calls[0]["status"] == "success"
+
+
+@pytest.mark.asyncio
+async def test_compact_responses_security_work_pool_exhaustion_falls_back_to_ordinary_account(monkeypatch):
+    """An exhausted authorized pool must reopen normal compact failover."""
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    regular_account = _make_account("acc_compact_security_regular_exhaustion")
+    authorized_account = _make_account("acc_compact_security_authorized_exhaustion")
+    authorized_account.security_work_authorized = True
+    fallback_account = _make_account("acc_compact_security_fallback_exhaustion")
+    select_account = AsyncMock(
+        side_effect=[
+            AccountSelection(account=regular_account, error_message=None),
+            AccountSelection(account=authorized_account, error_message=None),
+            AccountSelection(
+                account=None,
+                error_message="All accounts marked as authorized for security work were excluded",
+                error_code=load_balancer_module.SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED,
+            ),
+            AccountSelection(account=fallback_account, error_message=None),
+        ]
+    )
+    cyber_message = (
+        "This chat was flagged for possible cybersecurity risk. "
+        "To get authorized for security work, join the Trusted Access for Cyber program. "
+        "https://chatgpt.com/cyber"
+    )
+    attempted_account_ids: list[str] = []
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service._load_balancer, "select_account", select_account)
+    monkeypatch.setattr(service._load_balancer, "record_error", AsyncMock())
+    monkeypatch.setattr(service._load_balancer, "record_success", AsyncMock())
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(side_effect=lambda account, **kwargs: account))
+    monkeypatch.setattr(service, "_settle_compact_api_key_usage", AsyncMock())
+
+    async def fake_compact(payload, headers, access_token, account_id):
+        del payload, headers, access_token
+        attempted_account_ids.append(account_id)
+        if account_id == regular_account.chatgpt_account_id:
+            raise proxy_module.ProxyResponseError(
+                400,
+                openai_error(
+                    "invalid_request_error",
+                    cyber_message,
+                    error_type="invalid_request_error",
+                ),
+            )
+        if account_id == authorized_account.chatgpt_account_id:
+            raise proxy_module.ProxyResponseError(
+                400,
+                openai_error(
+                    "account_response_create_cap",
+                    "Account response-create capacity is exhausted",
+                    error_type="server_error",
+                ),
+            )
+        return OpenAIResponsePayload.model_validate({"output": []})
+
+    monkeypatch.setattr(proxy_service, "core_compact_responses", fake_compact)
+
+    payload = ResponsesCompactRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": []})
+    result = await service.compact_responses(payload, {"session_id": "sid-compact"})
+
+    assert result.model_extra == {"output": []}
+    assert attempted_account_ids == [
+        regular_account.chatgpt_account_id,
+        authorized_account.chatgpt_account_id,
+        fallback_account.chatgpt_account_id,
+    ]
+    assert [call.kwargs["require_security_work_authorized"] for call in select_account.await_args_list] == [
+        False,
+        True,
+        True,
+        False,
+    ]
+    assert select_account.await_args_list[2].kwargs["exclude_account_ids"] == {
+        regular_account.id,
+        authorized_account.id,
+    }
+    assert select_account.await_args_list[3].kwargs["exclude_account_ids"] == {
+        regular_account.id,
+        authorized_account.id,
+    }
+
+
+@pytest.mark.asyncio
+async def test_compact_responses_consumes_security_fallback_budget_after_authorized_retry(monkeypatch):
+    """Repeated authorized failures cannot extend the bounded account budget."""
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    regular_account = _make_account("acc_compact_security_budget_regular")
+    authorized_account = _make_account("acc_compact_security_budget_authorized")
+    authorized_account.security_work_authorized = True
+    second_authorized_account = _make_account("acc_compact_security_budget_authorized_second")
+    second_authorized_account.security_work_authorized = True
+    fallback_account = _make_account("acc_compact_security_budget_fallback")
+    select_account = AsyncMock(
+        side_effect=[
+            AccountSelection(account=regular_account, error_message=None),
+            AccountSelection(account=authorized_account, error_message=None),
+            AccountSelection(account=second_authorized_account, error_message=None),
+            AccountSelection(
+                account=None,
+                error_message="All accounts marked as authorized for security work were excluded",
+                error_code=load_balancer_module.SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED,
+            ),
+            AccountSelection(account=fallback_account, error_message=None),
+        ]
+    )
+    cyber_message = (
+        "This chat was flagged for possible cybersecurity risk. "
+        "To get authorized for security work, join the Trusted Access for Cyber program. "
+        "https://chatgpt.com/cyber"
+    )
+    attempted_account_ids: list[str] = []
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service._load_balancer, "select_account", select_account)
+    monkeypatch.setattr(service._load_balancer, "record_error", AsyncMock())
+    monkeypatch.setattr(service._load_balancer, "record_success", AsyncMock())
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(side_effect=lambda account, **kwargs: account))
+    monkeypatch.setattr(service, "_settle_compact_api_key_usage", AsyncMock())
+
+    async def fake_compact(payload, headers, access_token, account_id):
+        del payload, headers, access_token
+        attempted_account_ids.append(account_id)
+        if account_id == regular_account.chatgpt_account_id:
+            raise proxy_module.ProxyResponseError(
+                400,
+                openai_error(
+                    "invalid_request_error",
+                    cyber_message,
+                    error_type="invalid_request_error",
+                ),
+            )
+        raise proxy_module.ProxyResponseError(
+            429,
+            openai_error(
+                "account_response_create_cap",
+                "Account response-create capacity is exhausted",
+                error_type="server_error",
+            ),
+        )
+
+    monkeypatch.setattr(proxy_service, "core_compact_responses", fake_compact)
+
+    payload = ResponsesCompactRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": []})
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service.compact_responses(payload, {"session_id": "sid-compact"})
+
+    assert _proxy_error_code(exc_info.value) == "account_response_create_cap"
+    assert attempted_account_ids == [
+        regular_account.chatgpt_account_id,
+        authorized_account.chatgpt_account_id,
+        second_authorized_account.chatgpt_account_id,
+    ]
+    assert [call.kwargs["require_security_work_authorized"] for call in select_account.await_args_list] == [
+        False,
+        True,
+        True,
+    ]
+    assert select_account.await_count == 3
 
 
 @pytest.mark.asyncio
@@ -29297,7 +30286,11 @@ async def test_proxy_responses_websocket_stops_queued_request_after_connect_fail
 
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
-    monkeypatch.setattr(ws_mixin, "responses_model_is_source_owned", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        ws_mixin,
+        "resolve_responses_model_source_ownership",
+        AsyncMock(return_value=ws_mixin.ResponsesModelSourceOwnership.NOT_SOURCE_OWNED),
+    )
     monkeypatch.setattr(
         service._load_balancer,
         "select_account",
@@ -29376,7 +30369,11 @@ async def test_proxy_responses_websocket_exits_on_disconnect_after_connect_failu
 
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
-    monkeypatch.setattr(ws_mixin, "responses_model_is_source_owned", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        ws_mixin,
+        "resolve_responses_model_source_ownership",
+        AsyncMock(return_value=ws_mixin.ResponsesModelSourceOwnership.NOT_SOURCE_OWNED),
+    )
     monkeypatch.setattr(
         service._load_balancer,
         "select_account",
@@ -29451,7 +30448,11 @@ async def test_proxy_responses_websocket_connect_failure_client_gone_skips_queue
 
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
-    monkeypatch.setattr(ws_mixin, "responses_model_is_source_owned", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        ws_mixin,
+        "resolve_responses_model_source_ownership",
+        AsyncMock(return_value=ws_mixin.ResponsesModelSourceOwnership.NOT_SOURCE_OWNED),
+    )
     monkeypatch.setattr(
         service._load_balancer,
         "select_account",
@@ -29527,7 +30528,11 @@ async def test_proxy_responses_websocket_connect_failure_send_success_continues_
 
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
-    monkeypatch.setattr(ws_mixin, "responses_model_is_source_owned", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        ws_mixin,
+        "resolve_responses_model_source_ownership",
+        AsyncMock(return_value=ws_mixin.ResponsesModelSourceOwnership.NOT_SOURCE_OWNED),
+    )
     monkeypatch.setattr(
         service._load_balancer,
         "select_account",
@@ -46395,6 +47400,79 @@ async def test_stream_prompt_cache_key_does_not_soften_previous_response_owner(m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("selection_case", ["empty", "alternate"])
+async def test_stream_preferred_owner_failure_propagates_http_error_after_logging(monkeypatch, selection_case: str):
+    """HTTP callers get the owner failure after the request log is recorded.
+
+    The empty-selection case exercises the terminal owner-unavailable branch;
+    the alternate-selection case exercises the guard that rejects a balancer
+    result which violates the required previous-response owner.
+    """
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    owner_account = _make_account("acc_stream_http_owner_failure")
+    alternate_account = _make_account("acc_stream_http_alternate_failure")
+    selected_account = None if selection_case == "empty" else alternate_account
+    log_calls: list[dict[str, object]] = []
+    selection = AsyncMock(
+        return_value=AccountSelection(
+            account=selected_account,
+            error_message="Previous-response owner is unavailable" if selected_account is None else None,
+        )
+    )
+
+    async def record_log(**kwargs: object) -> None:
+        log_calls.append(dict(kwargs))
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        service,
+        "_resolve_websocket_previous_response_owner",
+        AsyncMock(return_value=owner_account.id),
+    )
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", selection)
+    monkeypatch.setattr(service, "_write_request_log", record_log)
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", AsyncMock(return_value=True))
+
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.1",
+            "instructions": "hi",
+            "input": [],
+            "stream": True,
+            "previous_response_id": "resp_http_owner_failure",
+        }
+    )
+
+    stream = service._stream_with_retry(
+        payload,
+        {"session_id": "sid-http-owner-failure"},
+        codex_session_affinity=False,
+        propagate_http_errors=True,
+        openai_cache_affinity=False,
+        api_key=None,
+        api_key_reservation=None,
+        suppress_text_done_events=False,
+        request_transport="http",
+        file_account_resolution_complete=True,
+        upstream_stream_transport_override="http",
+    )
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        async for _chunk in stream:
+            pytest.fail("owner failure must propagate as an HTTP error")
+
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.payload["error"]["code"] == "previous_response_owner_unavailable"
+    assert exc_info.value.payload["error"]["message"] == "Previous response owner account is unavailable; retry later."
+    assert len(log_calls) == 1
+    assert log_calls[0]["account_id"] == owner_account.id
+    assert log_calls[0]["status"] == "error"
+    assert log_calls[0]["error_code"] == "previous_response_owner_unavailable"
+    selection.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_stream_selection_fail_closed_records_owner_unavailable_metric(monkeypatch, caplog):
     settings = _make_proxy_settings()
     request_logs = _RequestLogsRecorder()
@@ -46442,7 +47520,11 @@ async def test_stream_selection_fail_closed_records_owner_unavailable_metric(mon
 
 
 @pytest.mark.asyncio
-async def test_stream_previous_response_owner_miss_fails_closed_before_unpinned_selection(monkeypatch):
+@pytest.mark.parametrize("candidate_count", [0, 1, 2])
+async def test_stream_previous_response_owner_miss_uses_sole_candidate_or_fails_closed(
+    monkeypatch,
+    candidate_count: int,
+):
     settings = _make_proxy_settings()
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
@@ -46461,11 +47543,11 @@ async def test_stream_previous_response_owner_miss_fails_closed_before_unpinned_
     monkeypatch.setattr(proxy_service, "PROMETHEUS_AVAILABLE", True)
     monkeypatch.setattr(proxy_service, "continuity_fail_closed_total", counter, raising=False)
     monkeypatch.setattr(service._load_balancer, "select_account", select_account)
-    monkeypatch.setattr(
-        service._load_balancer,
-        "_load_selection_inputs",
-        AsyncMock(return_value=SimpleNamespace(accounts=[account_other, _make_account("acc_second_stream")])),
-    )
+    candidates = [] if candidate_count == 0 else [account_other]
+    if candidate_count == 2:
+        candidates.append(_make_account("acc_second_stream"))
+    list_continuity_owner_candidates = AsyncMock(return_value=tuple(candidates))
+    monkeypatch.setattr(service._load_balancer, "list_continuity_owner_candidates", list_continuity_owner_candidates)
     monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(return_value=account_other))
     monkeypatch.setattr(service, "_settle_stream_api_key_usage", AsyncMock(return_value=True))
     monkeypatch.setattr(proxy_service, "core_stream_responses", fake_stream)
@@ -46483,21 +47565,84 @@ async def test_stream_previous_response_owner_miss_fails_closed_before_unpinned_
     chunks = [chunk async for chunk in service.stream_responses(payload, {"session_id": "sid-stream"})]
 
     event = json.loads(chunks[0].split("data: ", 1)[1])
+    assert request_logs.lookup_calls == [("resp_missing_owner", None, "sid-stream")]
+    assert await service.drain_persistence_tasks(timeout_seconds=1)
+    if candidate_count == 1:
+        assert event["type"] == "response.completed"
+        assert event["response"]["id"] == "resp_wrong_account"
+        assert request_logs.calls[0]["status"] == "success"
+        assert request_logs.calls[0]["account_id"] == account_other.id
+        select_account.assert_awaited_once()
+        assert select_account.await_args is not None
+        assert select_account.await_args.kwargs["required_account_id"] == account_other.id
+        assert select_account.await_args.kwargs["required_account_is_ownership_constraint"] is True
+        assert stream_calls == [account_other.id]
+        assert counter.samples == []
+    else:
+        assert event["type"] == "response.failed"
+        assert event["response"]["error"]["code"] == "previous_response_owner_unavailable"
+        assert event["response"]["error"]["message"] == "Previous response owner account is unavailable; retry later."
+        assert request_logs.calls[0]["error_code"] == "previous_response_owner_unavailable"
+        assert request_logs.calls[0]["account_id"] is None
+        select_account.assert_not_awaited()
+        assert stream_calls == []
+        assert counter.samples == [
+            {
+                "labels": {"surface": "http_stream", "reason": "owner_account_unavailable"},
+                "value": 1.0,
+            }
+        ]
+
+
+@pytest.mark.asyncio
+async def test_stream_previous_response_owner_candidate_lookup_failure_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    settings = _make_proxy_settings()
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    select_account = AsyncMock(side_effect=AssertionError("selection must not follow lookup failure"))
+    stream_calls: list[str | None] = []
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **kwargs):
+        del payload, headers, access_token, account_id, base_url, raise_for_status, kwargs
+        stream_calls.append("unexpected")
+        yield 'data: {"type":"response.completed","response":{"id":"resp_unexpected"}}\n\n'
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service._load_balancer, "select_account", select_account)
+    monkeypatch.setattr(
+        service._load_balancer,
+        "list_continuity_owner_candidates",
+        AsyncMock(side_effect=RuntimeError("selection catalog unavailable")),
+    )
+    monkeypatch.setattr(proxy_service, "core_stream_responses", fake_stream)
+
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.1",
+            "instructions": "hi",
+            "input": [],
+            "stream": True,
+            "previous_response_id": "opaque-owner-miss",
+        }
+    )
+
+    caplog.set_level(logging.WARNING)
+    chunks = [chunk async for chunk in service.stream_responses(payload, {"session_id": "sid-stream"})]
+
+    event = json.loads(chunks[0].split("data: ", 1)[1])
     assert event["type"] == "response.failed"
     assert event["response"]["error"]["code"] == "previous_response_owner_unavailable"
     assert event["response"]["error"]["message"] == "Previous response owner account is unavailable; retry later."
-    assert request_logs.lookup_calls == [("resp_missing_owner", None, "sid-stream")]
+    assert request_logs.lookup_calls == [("opaque-owner-miss", None, "sid-stream")]
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert request_logs.calls[0]["error_code"] == "previous_response_owner_unavailable"
-    assert request_logs.calls[0]["account_id"] is None
     select_account.assert_not_awaited()
     assert stream_calls == []
-    assert counter.samples == [
-        {
-            "labels": {"surface": "http_stream", "reason": "owner_account_unavailable"},
-            "value": 1.0,
-        }
-    ]
+    assert "Failed to list HTTP stream owner-miss candidates" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -46558,7 +47703,8 @@ async def test_compact_usage_settlement_surfaces_when_fail_safe_release_fails(mo
         finalize_usage_reservation=AsyncMock(),
         release_usage_reservation=AsyncMock(side_effect=OSError("compact fail-safe release failed")),
     )
-    service_factory = MagicMock(side_effect=[primary_service, fail_safe_service])
+    retry_service = SimpleNamespace(release_usage_reservation=AsyncMock())
+    service_factory = MagicMock(side_effect=[primary_service, fail_safe_service, retry_service])
     monkeypatch.setattr(proxy_service, "ApiKeysService", service_factory)
 
     with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
@@ -46591,6 +47737,12 @@ async def test_compact_usage_settlement_surfaces_when_fail_safe_release_fails(mo
     primary_service.release_usage_reservation.assert_not_awaited()
     fail_safe_service.finalize_usage_reservation.assert_not_awaited()
     fail_safe_service.release_usage_reservation.assert_awaited_once_with(reservation.reservation_id)
+
+    assert not service._background_cleanup_tasks
+    assert await service.drain_persistence_tasks(timeout_seconds=0)
+    assert exc_info.value.reservation_released is False
+    assert service_factory.call_count == 2
+    retry_service.release_usage_reservation.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -46641,8 +47793,10 @@ async def test_compact_usage_settlement_marks_released_when_fail_safe_succeeds(m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
 async def test_compact_usage_settlement_signals_cleanup_ready_when_both_writes_fail(
     monkeypatch: pytest.MonkeyPatch,
+    cancelled: bool,
 ) -> None:
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     api_key = _make_api_key_data("key_compact_double_settlement_handoff")
@@ -46659,6 +47813,7 @@ async def test_compact_usage_settlement_signals_cleanup_ready_when_both_writes_f
             "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10},
         }
     )
+    retry_service = SimpleNamespace(release_usage_reservation=AsyncMock())
     service_factory = MagicMock(
         side_effect=[
             SimpleNamespace(
@@ -46669,24 +47824,34 @@ async def test_compact_usage_settlement_signals_cleanup_ready_when_both_writes_f
                 finalize_usage_reservation=AsyncMock(),
                 release_usage_reservation=AsyncMock(side_effect=OSError("compact fail-safe release failed")),
             ),
+            retry_service,
         ]
     )
     monkeypatch.setattr(proxy_service, "ApiKeysService", service_factory)
     cleanup_ready = asyncio.Event()
     token = proxy_support._bind_propagated_responses_service_cleanup_ready(cleanup_ready)
     try:
-        with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
-            await service._settle_compact_api_key_usage(
-                api_key=api_key,
-                api_key_reservation=reservation,
-                response=response,
-                request_service_tier=None,
-            )
+        with anyio.CancelScope() as scope:
+            if cancelled:
+                scope.cancel()
+            with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+                await service._settle_compact_api_key_usage(
+                    api_key=api_key,
+                    api_key_reservation=reservation,
+                    response=response,
+                    request_service_tier=None,
+                )
     finally:
         proxy_support._reset_propagated_responses_service_cleanup_ready(token)
 
     assert _proxy_error_code(exc_info.value) == "usage_settlement_failed"
     assert cleanup_ready.is_set()
+
+    assert not service._background_cleanup_tasks
+    assert await service.drain_persistence_tasks(timeout_seconds=0)
+    assert exc_info.value.reservation_released is False
+    assert service_factory.call_count == 2
+    retry_service.release_usage_reservation.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -61426,6 +62591,96 @@ async def test_stream_with_retry_post_refresh_owner_bound_burst_429_surfaces_wit
     assert excinfo.value.retry_after_seconds == 5
     assert stream_once_calls == 2
     assert scheduler.sleeps == [1.0]
+
+
+@pytest.mark.asyncio
+async def test_stream_with_retry_post_refresh_message_only_usage_limit_429_surfaces_with_retry_after(
+    monkeypatch, caplog
+):
+    """The post-refresh surface owes the same hint as the pre-visible one.
+
+    A 429 whose usage limit is proven only by its message is not a burst, so it
+    skips the same-account backoff that would otherwise have stamped the hint --
+    and its envelope carries neither an upstream ``Retry-After`` nor a
+    ``resets_at``. Reading the limit off the message must not leave this client
+    with nothing to wait on.
+    """
+    settings = _make_proxy_settings()
+    scheduler = _RecordingSleepScheduler()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()), scheduler=scheduler)
+    account = _make_account("acc_post_refresh_usage_limit_owner")
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    fallback = _make_account("acc_post_refresh_usage_limit_fallback")
+    selection_kwargs: list[dict[str, object]] = []
+
+    async def select_account(_deadline: float, **kwargs: object) -> AccountSelection:
+        selection_kwargs.append(kwargs)
+        # This path reuses the bound owner directly instead of re-selecting, so
+        # only a foreign owner preference rotates onto the distinct fallback:
+        # unintended rotation then fails the stream-account assertions below
+        # explicitly instead of silently reusing one fake account.
+        preference = kwargs.get("preferred_account_id")
+        if preference is not None and preference != account.id:
+            return AccountSelection(account=fallback, error_message=None)
+        return AccountSelection(account=account, error_message=None)
+
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(side_effect=lambda target, **_k: target))
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+    monkeypatch.setattr(service, "_write_request_log", AsyncMock())
+    stream_once_calls = 0
+    stream_account_ids: list[str] = []
+
+    async def fake_stream_once(streamed: Account, *_args: object, **_kwargs: object):
+        nonlocal stream_once_calls
+        stream_account_ids.append(streamed.id)
+        stream_once_calls += 1
+        if stream_once_calls == 1:
+            raise proxy_module.ProxyResponseError(
+                401,
+                proxy_module.openai_error("invalid_api_key", "expired", error_type="invalid_request_error"),
+            )
+        raise proxy_module.ProxyResponseError(
+            429,
+            cast(Any, {"error": {"message": "The usage limit has been reached"}}),
+            failure_phase="status",
+        )
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+    caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
+
+    with pytest.raises(proxy_module.ProxyResponseError) as excinfo:
+        [
+            chunk
+            async for chunk in service._stream_with_retry(
+                _burst_payload(_BURST_OWNER_BOUND_INPUT),
+                {"session_id": "sid-post-refresh-usage-limit-owner"},
+                codex_session_affinity=False,
+                propagate_http_errors=True,
+                openai_cache_affinity=False,
+                api_key=None,
+                api_key_reservation=None,
+                suppress_text_done_events=False,
+                request_transport="http",
+                upstream_stream_transport_override="http",
+            )
+        ]
+
+    assert excinfo.value.status_code == 429
+    assert excinfo.value.payload == {"error": {"message": "The usage limit has been reached"}}
+    assert excinfo.value.retry_after_seconds == 5
+    assert stream_once_calls == 2
+    assert "phase=post_refresh failure_class=rate_limit action=surface" in caplog.text
+    # Out of quota: no same-account backoff was spent waiting on this account.
+    assert scheduler.sleeps == []
+    # Owner binding survives the post-refresh retry: every selection that ran
+    # asked for this owner (or asked for no preference, which this path answers
+    # by reusing the bound owner), and both stream attempts used it.
+    assert selection_kwargs
+    assert all(call.get("preferred_account_id") in (None, account.id) for call in selection_kwargs)
+    assert stream_account_ids == [account.id, account.id]
 
 
 @pytest.mark.asyncio

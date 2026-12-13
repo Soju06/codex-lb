@@ -107,6 +107,9 @@ export function ModelMultiSelect({
               onSelect={(e) => e.preventDefault()}
             >
               {model.id}
+              {model.apiUnsupported ? (
+                <span className="ml-auto text-xs text-muted-foreground">{t("apiKeys.modelSelect.notInAll")}</span>
+              ) : null}
             </DropdownMenuCheckboxItem>
           ))}
           {filtered.length === 0 ? (

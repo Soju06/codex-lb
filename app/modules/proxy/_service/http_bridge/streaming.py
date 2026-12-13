@@ -262,11 +262,13 @@ from app.modules.proxy.affinity import (
     _AffinityPolicy,
     _codex_backend_identity,
     _extract_model_class,
+    _is_synthesized_turn_state,
     _prompt_cache_key_from_request_model,
     _request_allows_bare_session_cap_spillover,
     _sticky_key_for_responses_request,
     _sticky_key_from_session_header,
     _sticky_key_from_turn_state_header,
+    _turn_state_header_present,
 )
 from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
@@ -369,6 +371,18 @@ _HTTP_BRIDGE_CONTINUITY_OWNER_ERROR_CODES = frozenset(
         "continuity_owner_conflict",
     }
 )
+
+
+_DEAD_CLIENT_ANCHOR_CODE = "bridge_previous_response_not_found"
+_DEAD_CLIENT_ANCHOR_MESSAGE = (
+    "The account that owns this conversation is no longer available; "
+    "resend the full conversation history or start a new conversation."
+)
+
+
+class _DeadClientAnchorError(ProxyResponseError):
+    def __init__(self) -> None:
+        super().__init__(404, openai_error(_DEAD_CLIENT_ANCHOR_CODE, _DEAD_CLIENT_ANCHOR_MESSAGE))
 
 
 def _durable_full_resend_anchor_rejection(
@@ -1260,6 +1274,15 @@ class _HTTPBridgeStreamingMixin:
         capacity_startup_ready_event: asyncio.Event | None = None,
     ) -> AsyncIterator[str]:
         dashboard_settings = await _service_get_settings_cache().get()
+        fallback_synthesized_turn_state = (
+            downstream_turn_state
+            if (
+                downstream_turn_state_synthesized
+                if downstream_turn_state_synthesized is not None
+                else (not forwarded_request and not _turn_state_header_present(headers))
+            )
+            else None
+        )
         runtime_config = _http_bridge_runtime_config(dashboard_settings, _service_get_settings())
         bridge_configured_enabled = runtime_config.enabled
         if http_bridge_active is False:
@@ -1378,6 +1401,7 @@ class _HTTPBridgeStreamingMixin:
                 rewritten_file_account_id=rewritten_file_account_id,
                 file_account_resolution_complete=True,
                 upstream_stream_transport_override=force_upstream_stream_transport,
+                synthesized_turn_state=fallback_synthesized_turn_state,
                 client_ip=client_ip,
                 enforce_openai_sdk_contract=enforce_openai_sdk_contract,
                 **retry_kwargs,
@@ -1490,7 +1514,9 @@ class _HTTPBridgeStreamingMixin:
                     # an error row for a turn that then succeeded would corrupt
                     # the very error rate this row exists to show.
                     bridge_error_code, bridge_error_message = _proxy_error_code_message(exc)
-                    if bridge_error_code in _HTTP_BRIDGE_CONTINUITY_OWNER_ERROR_CODES:
+                    if bridge_error_code in _HTTP_BRIDGE_CONTINUITY_OWNER_ERROR_CODES or isinstance(
+                        exc, _DeadClientAnchorError
+                    ):
                         useragent, useragent_group, conversation_id = _request_log_client_fields(headers)
                         await self._write_stream_preflight_error(
                             account_id=None,
@@ -1569,6 +1595,7 @@ class _HTTPBridgeStreamingMixin:
             rewritten_file_account_id=rewritten_file_account_id,
             file_account_resolution_complete=True,
             upstream_stream_transport_override="http",
+            synthesized_turn_state=fallback_synthesized_turn_state,
             client_ip=client_ip,
             enforce_openai_sdk_contract=enforce_openai_sdk_contract,
         )
@@ -1712,7 +1739,8 @@ class _HTTPBridgeStreamingMixin:
             lifecycle.settlement_confirmed = True
             await self._drain_deferred_account_error_backoffs(lifecycle.pending_backoffs)
 
-        incoming_turn_state_header = _sticky_key_from_turn_state_header(headers) if not forwarded_request else None
+        raw_incoming_turn_state_header = _sticky_key_from_turn_state_header(headers)
+        incoming_turn_state_header = raw_incoming_turn_state_header if not forwarded_request else None
         incoming_session_header = _sticky_key_from_session_header(headers) if not forwarded_request else None
         if downstream_turn_state_synthesized is None:
             # Single owner of origin-side provenance: a turn-state minted for
@@ -1733,6 +1761,11 @@ class _HTTPBridgeStreamingMixin:
                         downstream_turn_state,
                         api_key.id if api_key is not None else None,
                     )
+        synthesized_turn_state = (
+            downstream_turn_state
+            if downstream_turn_state_synthesized and (forwarded_request or incoming_turn_state_header is None)
+            else None
+        )
         explicit_prompt_cache_key = _prompt_cache_key_from_request_model(payload)
         affinity = _sticky_key_for_responses_request(
             payload,
@@ -1742,6 +1775,7 @@ class _HTTPBridgeStreamingMixin:
             openai_cache_affinity_max_age_seconds=dashboard_settings.openai_cache_affinity_max_age_seconds,
             sticky_threads_enabled=dashboard_settings.sticky_threads_enabled,
             api_key=api_key,
+            synthesized_turn_state=synthesized_turn_state,
         )
         inbound_affinity_observation = AffinityObservation.from_policy(affinity)
         _maybe_log_proxy_request_shape(
@@ -2391,8 +2425,45 @@ class _HTTPBridgeStreamingMixin:
             and durable_model_transition_lookup.account_id is None
             and not durable_model_transition_lookup.continuity_abandoned
         )
+        owner_miss_continuation = request_state.previous_response_id is not None
+        if (
+            request_state.previous_response_id is None
+            and raw_incoming_turn_state_header is not None
+            and raw_incoming_turn_state_header != synthesized_turn_state
+            and _is_synthesized_turn_state(raw_incoming_turn_state_header)
+        ):
+            # The API may have resolved a live alias absent from durable lookup.
+            # Direct service callers must resolve that same registered owner.
+            turn_state_owner_account_id = payload._codex_lb_turn_state_owner_account_id
+            payload_is_account_neutral = _http_bridge_payload_is_account_neutral_fresh_replay(payload)
+            if not payload._codex_lb_turn_state_owner_lookup_completed and request_state.preferred_account_id is None:
+                if not forwarded_request and payload_is_account_neutral:
+                    # Non-forwarded requests already queried the durable turn-state
+                    # alias in ``_resolve_http_bridge_durable_targets``. Check the
+                    # live in-memory alias index without issuing a second DB read.
+                    api_key_id = api_key.id if api_key is not None else None
+                    async with self._http_bridge_lock:
+                        live_key = self._http_bridge_turn_state_index.get((raw_incoming_turn_state_header, api_key_id))
+                        live_session = self._http_bridge_sessions.get(live_key) if live_key is not None else None
+                        live_account = getattr(live_session, "account", None)
+                        live_account_id = getattr(live_account, "id", None)
+                        if isinstance(live_account_id, str) and live_account_id.strip():
+                            turn_state_owner_account_id = live_account_id
+                else:
+                    turn_state_owner_account_id = await self._resolve_compact_turn_state_owner(
+                        turn_state=raw_incoming_turn_state_header,
+                        api_key=api_key,
+                        fail_on_missing=False,
+                    )
+            request_state.preferred_account_id = resolve_required_account_id(
+                ("bridge", request_state.preferred_account_id),
+                ("registered turn state", turn_state_owner_account_id),
+            )
+            # Echoed placeholders can precede any upstream dispatch. A
+            # complete account-neutral body needs no missing owner recovered.
+            owner_miss_continuation = rewritten_file_account_id is None and not payload_is_account_neutral
         required_continuity_owner_missing = (
-            (request_state.previous_response_id is not None and request_state.preferred_account_id is None)
+            (owner_miss_continuation and request_state.preferred_account_id is None)
             or durable_owner_missing
             or model_transition_owner_missing
         )
@@ -2408,6 +2479,41 @@ class _HTTPBridgeStreamingMixin:
             and request_state.preferred_account_id == continuity_preferred_account_id
         )
         file_required_preferred_account = rewritten_file_account_id is not None
+        owner_miss_fallback_account_id: str | None = None
+        if (
+            required_continuity_owner_missing
+            and owner_miss_continuation
+            and request_state.preferred_account_id is None
+            and rewritten_file_account_id is None
+            and not durable_owner_missing
+            and not model_transition_owner_missing
+            and (
+                not _turn_state_header_present(headers)
+                or (
+                    raw_incoming_turn_state_header is not None
+                    and _is_synthesized_turn_state(raw_incoming_turn_state_header)
+                )
+            )
+        ):
+            selection_account_ids = (
+                api_key.assigned_account_ids
+                if api_key is not None and api_key.account_assignment_scope_enabled
+                else None
+            )
+            try:
+                selection_candidates = await self._load_balancer.list_continuity_owner_candidates(
+                    account_ids=selection_account_ids,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to list HTTP bridge owner-miss candidates request_id=%s",
+                    request_id,
+                )
+                selection_candidates = ()
+            if len(selection_candidates) == 1:
+                owner_miss_fallback_account_id = selection_candidates[0].id
+                request_state.preferred_account_id = owner_miss_fallback_account_id
+                required_continuity_owner_missing = False
         if proxy_injected_previous_response_id:
             request_state.proxy_injected_previous_response_id = True
             request_state.proxy_injected_anchor_had_full_resend_payload = payload_looks_like_full_resend
@@ -2723,6 +2829,70 @@ class _HTTPBridgeStreamingMixin:
             durable_lookup = None
             return True
 
+        async def retire_dead_client_anchor(exc: ProxyResponseError) -> ProxyResponseError | None:
+            """Tell the client its anchor is gone instead of asking it to retry forever.
+
+            ``retire_unavailable_continuity_owner`` handles the anchor the proxy
+            injected: it can drop that anchor itself and rebind. A
+            client-supplied ``previous_response_id`` is different — it names
+            upstream state that lived on the unavailable account, and when the
+            body also carries account-scoped state there is no replacement that
+            can serve this turn. Today that returns 502 "retry later", which is
+            untrue for an owner that is not coming back, and production shows
+            clients answering it with a retry burst (nine in five seconds on one
+            thread) that can never succeed.
+
+            So retire the owner and report the anchor as explicitly rejected,
+            reusing ``bridge_previous_response_not_found`` — the code this
+            module already uses for a proven-dead anchor that will not be
+            retried. The bare ``previous_response_not_found`` is deliberately
+            masked into a retryable ``stream_incomplete`` by the API layer,
+            because an anonymous stale anchor is usually the proxy's own
+            bookkeeping and must not be blamed on the client; this rejection is
+            attributable to the anchor the client itself sent, which is exactly
+            the case that code exists for. Its message tells the client to
+            resend the history or start fresh, and an anchor-free resend is
+            what the retirement above lets bind to a healthy account.
+            """
+            nonlocal owner_retirement_attempted
+
+            if owner_retirement_attempted:
+                return None
+            if not _http_bridge_is_previous_response_owner_unavailable(exc):
+                return None
+            client_anchor = payload.previous_response_id
+            if client_anchor is None or rewritten_file_account_id is not None:
+                return None
+            retiring_account_id = request_state.preferred_account_id
+            anchor_lookup = durable_lookup or durable_model_transition_lookup
+            if anchor_lookup is None or retiring_account_id is None:
+                return None
+            if anchor_lookup.account_id != retiring_account_id:
+                return None
+            owner_retirement_attempted = True
+            # Same horizon rule as the proxy-injected path: an owner returning
+            # inside this request's budget is worth waiting for, and rejecting
+            # its anchor would throw away recoverable continuity.
+            if not await self._durable_bridge.retire_continuity_owner_if_unavailable(
+                session_id=anchor_lookup.session_id,
+                expected_account_id=retiring_account_id,
+                recovery_deadline_epoch=int(
+                    clock.time() + max(0.0, request_deadline - clock.monotonic()),
+                ),
+            ):
+                return None
+            _log_http_bridge_event(
+                "dead_anchor_owner_retired",
+                bridge_session_key,
+                account_id=retiring_account_id,
+                model=payload.model,
+                detail="outcome=report_bridge_previous_response_not_found",
+                cache_key_family=bridge_session_key.affinity_kind,
+                model_class=_extract_model_class(payload.model) if payload.model else None,
+                owner_check_applied=True,
+            )
+            return _DeadClientAnchorError()
+
         def owner_unavailable_allows_account_neutral_replay(exc: ProxyResponseError) -> bool:
             if not _http_bridge_is_previous_response_owner_unavailable(exc):
                 return False
@@ -2862,6 +3032,33 @@ class _HTTPBridgeStreamingMixin:
             )
             switch_to_account_neutral_replay()
 
+        anchor_lookup = durable_lookup or durable_model_transition_lookup
+        if (
+            payload.previous_response_id is not None
+            and anchor_lookup is not None
+            and anchor_lookup.continuity_abandoned
+            and continuity_preferred_account_id in (None, anchor_lookup.retired_account_id)
+            and rewritten_file_account_id is None
+        ):
+            _log_http_bridge_event(
+                "dead_anchor_owner_already_retired",
+                bridge_session_key,
+                account_id=request_state.preferred_account_id,
+                model=payload.model,
+                detail="outcome=report_bridge_previous_response_not_found",
+                cache_key_family=bridge_session_key.affinity_kind,
+                model_class=_extract_model_class(payload.model) if payload.model else None,
+                owner_check_applied=True,
+            )
+            _record_continuity_fail_closed(
+                surface="http_bridge",
+                reason="dead_anchor_already_retired",
+                previous_response_id=request_state.previous_response_id,
+                session_id=request_state.session_id,
+                upstream_error_code="owner_lookup_abandoned",
+            )
+            raise _DeadClientAnchorError()
+
         if required_continuity_owner_missing:
             owner_unavailable = ProxyResponseError(
                 502,
@@ -2913,11 +3110,18 @@ class _HTTPBridgeStreamingMixin:
                     # row owned by the previous process epoch. Once the old
                     # owner is proven dead, let the initial continuation
                     # rebind locally; clustered deployments still route or
-                    # fail closed through the normal owner path.
+                    # fail closed through the normal owner path. A verified
+                    # sole-candidate owner miss can also create its first
+                    # session, without dropping the incoming response anchor.
                     allow_previous_response_recovery_rebind=(
                         request_state.previous_response_id is not None
-                        and dead_owner_anchor
-                        and not _http_bridge_requires_cluster_registration(settings)
+                        and (
+                            (dead_owner_anchor and not _http_bridge_requires_cluster_registration(settings))
+                            or (
+                                owner_miss_fallback_account_id is not None
+                                and request_state.preferred_account_id == owner_miss_fallback_account_id
+                            )
+                        )
                     ),
                     forwarded_request=forwarded_request,
                     forwarded_original_request_unanchored=original_request_unanchored,
@@ -2966,6 +3170,13 @@ class _HTTPBridgeStreamingMixin:
                 if not owner_unavailable_allows_account_neutral_replay(exc):
                     if await retire_unavailable_continuity_owner(exc):
                         continue
+                    dead_anchor_error = await retire_dead_client_anchor(exc)
+                    if dead_anchor_error is not None:
+                        # Deliberately not marked as a pre-submit failure: that
+                        # provenance is what admits a failure to the raw-HTTP
+                        # replay, and this is a terminal answer to the client
+                        # rather than a transport problem to route around.
+                        raise dead_anchor_error
                     exc_code, _exc_message = _proxy_error_code_message(exc)
                     if not unanchored_fork_spill_attempted and _http_bridge_unanchored_fork_can_spill_on_cap(
                         error_code=exc_code,
@@ -3147,6 +3358,11 @@ class _HTTPBridgeStreamingMixin:
                         default_message="HTTP bridge owner request failed",
                     )
                     return
+                if exc.status_code == 404 and _proxy_error_code_message(exc) == (
+                    _DEAD_CLIENT_ANCHOR_CODE,
+                    _DEAD_CLIENT_ANCHOR_MESSAGE,
+                ):
+                    raise
                 owner_forward_fresh_replay = owner_unavailable_allows_account_neutral_replay(exc)
                 if owner_forward_fresh_replay:
                     switch_to_account_neutral_replay()
@@ -3408,6 +3624,9 @@ class _HTTPBridgeStreamingMixin:
                             switch_to_account_neutral_replay()
                             owner_forward_fresh_replay = True
                             continue
+                        dead_anchor_error = await retire_dead_client_anchor(capacity_exc)
+                        if dead_anchor_error is not None:
+                            raise dead_anchor_error from capacity_exc
                         wait_plan = _http_bridge_capacity_wait_plan(
                             capacity_exc, request_deadline=request_deadline, now=clock.monotonic()
                         )

@@ -462,6 +462,10 @@ _BOOTSTRAP_STATIC_MODELS: tuple[UpstreamModel, ...] = (
     ),
 )
 
+# Telemetry allowlist: these slugs are shipped by the application and cannot
+# contain operator-configured models from the live registry snapshot.
+BOOTSTRAP_MODEL_SLUGS = frozenset(model.slug for model in _BOOTSTRAP_STATIC_MODELS)
+
 
 # Speed/service-tier metadata must aggregate (union) when the same slug is
 # fetched from multiple accounts/plans, rather than be overwritten
@@ -1082,9 +1086,15 @@ def get_model_registry() -> ModelRegistry:
     return _model_registry
 
 
+def is_codex_shell_command_model(model: UpstreamModel) -> bool:
+    return model.raw.get("shell_type") == "shell_command"
+
+
 def is_public_model(model: UpstreamModel, allowed_models: set[str] | None) -> bool:
-    if not model.supported_in_api:
-        return False
     if allowed_models is None:
-        return True
-    return model.slug in allowed_models
+        return model.supported_in_api
+    if model.slug not in allowed_models:
+        return False
+    # An explicit allowlist entry opts a Codex shell-command model in even when
+    # upstream flags it API-unsupported; "all models" keeps upstream's flag.
+    return model.supported_in_api or is_codex_shell_command_model(model)

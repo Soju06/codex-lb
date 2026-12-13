@@ -313,6 +313,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        replace_busy_codex_session: bool = False,
     ) -> "_HTTPBridgeSession": ...
     @overload
     async def _get_or_create_http_bridge_session(
@@ -347,6 +348,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        replace_busy_codex_session: bool = False,
     ) -> "_HTTPBridgeSession | _HTTPBridgeOwnerForward": ...
     async def _get_or_create_http_bridge_session(
         self,
@@ -380,6 +382,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        replace_busy_codex_session: bool = False,
     ) -> "_HTTPBridgeSession | _HTTPBridgeOwnerForward":
         settings = _service_get_settings()
         request_scope_id = ensure_request_scope_id()
@@ -443,6 +446,7 @@ class _HTTPBridgeMixin(
             else None
         )
         old_account_id: str | None = None
+        replaced_busy_codex_session = False
         force_durable_takeover_after_detach = used_session_header_fallback = False
         locally_owned_fork_key: _HTTPBridgeSessionKey | None = None
         model_transition_parent_key: _HTTPBridgeSessionKey | None = None
@@ -702,6 +706,35 @@ class _HTTPBridgeMixin(
                         preferred_account_id,
                         require_preferred_account,
                         request_service_tier,
+                    )
+                if (
+                    reusable
+                    and replace_busy_codex_session
+                    and existing is not None
+                    and existing.codex_session
+                    and not existing.closed
+                    and previous_response_id is None
+                    and (bool(existing.pending_requests) or existing.queued_request_count > 0)
+                ):
+                    reusable = False
+                    replaced_busy_codex_session = True
+                    existing.upstream_control.reconnect_requested = True
+                    existing.upstream_control.retire_after_drain = True
+                    if preferred_account_id is None:
+                        preferred_account_id = existing.account.id
+                    _log_http_bridge_event(
+                        "replace_busy_codex_session",
+                        key,
+                        account_id=existing.account.id,
+                        model=request_model,
+                        pending_count=self._http_bridge_pending_count_nowait(
+                            existing,
+                            context="busy_codex_steer_log",
+                        ),
+                        detail="reason=unanchored_full_resend_while_pending",
+                        cache_key_family=key.affinity_kind,
+                        model_class=_extract_model_class(request_model) if request_model else None,
+                        owner_check_applied=True,
                     )
                 if reusable:
                     assert existing is not None
@@ -1527,6 +1560,8 @@ class _HTTPBridgeMixin(
                         if optional_kwarg not in create_signature.parameters:
                             create_kwargs.pop(optional_kwarg, None)
                 created_session = await create_session(key, **create_kwargs)
+                if replaced_busy_codex_session:
+                    created_session.skip_durable_anchor_rehydration_once = True
                 await _raise_if_http_bridge_creation_superseded(self, key, inflight_future=inflight_future)
                 claim_kwargs: dict[str, Any] = {
                     # A drain rebind decided against a routing lookup that may be

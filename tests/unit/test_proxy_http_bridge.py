@@ -4514,6 +4514,105 @@ async def test_durable_verified_replay_alias_writes_do_not_serialize_unrelated_s
 
 
 @pytest.mark.asyncio
+async def test_get_or_create_http_bridge_session_respects_replace_busy_codex_session_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    key = proxy_service._HTTPBridgeSessionKey("thread_header", "busy-steer-unit", None)
+    existing = _make_bridge_session(key_value="busy-steer-unit")
+    existing.key = key
+    existing.codex_session = True
+    existing.request_model = "gpt-5.4"
+    existing.downstream_turn_state = "http_turn_busy_unit"
+    existing.downstream_turn_state_aliases.add("http_turn_busy_unit")
+    existing.pending_requests.append(
+        proxy_service._WebSocketRequestState(
+            request_id="req_busy_inflight",
+            model="gpt-5.4",
+            service_tier=None,
+            reasoning_effort=None,
+            api_key_reservation=None,
+            started_at=1.0,
+            event_queue=asyncio.Queue(),
+        )
+    )
+    existing.queued_request_count = 1
+    service._http_bridge_sessions[key] = existing
+    alias_key = proxy_service._http_bridge_turn_state_alias_key("http_turn_busy_unit", None)
+    service._http_bridge_turn_state_index[alias_key] = key
+    service._refresh_durable_http_bridge_session = AsyncMock()
+    replacement = _make_bridge_session(key_value="busy-steer-unit")
+    replacement.key = key
+    replacement.codex_session = True
+    replacement.request_model = "gpt-5.4"
+    create = AsyncMock(return_value=replacement)
+    claim = AsyncMock()
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", Mock(return_value=[]))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service, "_create_http_bridge_session", create)
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", claim)
+
+    # Negative control 1: replace_busy_codex_session=False reuses busy session.
+    reused = await service._get_or_create_http_bridge_session(
+        key,
+        headers={"x-codex-turn-state": "http_turn_busy_unit"},
+        affinity=proxy_service._AffinityPolicy(
+            key="busy-steer-unit", kind=proxy_service.StickySessionKind.CODEX_SESSION
+        ),
+        api_key=None,
+        request_model="gpt-5.4",
+        idle_ttl_seconds=120.0,
+        max_sessions=8,
+        replace_busy_codex_session=False,
+    )
+    assert reused is existing
+    assert existing.upstream_control.retire_after_drain is False
+    create.assert_not_awaited()
+
+    # Negative control 2: explicit previous_response_id reuses busy session even when flag=True.
+    reused_anchored = await service._get_or_create_http_bridge_session(
+        key,
+        headers={"x-codex-turn-state": "http_turn_busy_unit"},
+        affinity=proxy_service._AffinityPolicy(
+            key="busy-steer-unit", kind=proxy_service.StickySessionKind.CODEX_SESSION
+        ),
+        api_key=None,
+        request_model="gpt-5.4",
+        idle_ttl_seconds=120.0,
+        max_sessions=8,
+        previous_response_id="resp_existing_anchor",
+        replace_busy_codex_session=True,
+    )
+    assert reused_anchored is existing
+    assert existing.upstream_control.retire_after_drain is False
+    create.assert_not_awaited()
+
+    # Positive path: unanchored full-history steer replaces busy session cleanly.
+    resolved = await service._get_or_create_http_bridge_session(
+        key,
+        headers={"x-codex-turn-state": "http_turn_busy_unit"},
+        affinity=proxy_service._AffinityPolicy(
+            key="busy-steer-unit", kind=proxy_service.StickySessionKind.CODEX_SESSION
+        ),
+        api_key=None,
+        request_model="gpt-5.4",
+        idle_ttl_seconds=120.0,
+        max_sessions=8,
+        replace_busy_codex_session=True,
+    )
+    assert resolved is replacement
+    assert existing.upstream_control.retire_after_drain is True
+    assert existing.upstream_control.reconnect_requested is True
+    assert existing.closed is False
+    assert replacement.skip_durable_anchor_rehydration_once is True
+    create.assert_awaited_once()
+    assert create.await_args.kwargs["preferred_account_id"] == existing.account.id
+    claim.assert_awaited_once()
+    assert claim.await_args.kwargs["allow_takeover"] is True
+    assert claim.await_args.kwargs["force_owner_epoch_advance"] is True
+
+
+@pytest.mark.asyncio
 async def test_durable_verified_replay_alias_writes_serialize_within_one_session() -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     recovery = _make_bridge_session(key=_make_account_neutral_replay_session_key("serial-one-session"))

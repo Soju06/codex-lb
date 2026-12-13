@@ -5082,6 +5082,219 @@ async def test_v1_responses_http_bridge_reuses_upstream_websocket_and_preserves_
 
 
 @pytest.mark.asyncio
+async def test_v1_responses_http_bridge_replaces_busy_codex_session_on_unanchored_full_resend_steer(
+    async_client,
+    app_instance,
+    monkeypatch,
+) -> None:
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_busy_steer",
+        "http-bridge-busy-steer@example.com",
+    )
+    account = await _get_account(account_id)
+    upstreams = [
+        _FakeBridgeUpstreamWebSocket("resp_busy_t1"),
+        _FakeBridgeUpstreamWebSocket("resp_busy_steer_t2"),
+    ]
+    connect_calls: list[str | None] = []
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        upstream = upstreams[min(len(connect_calls), len(upstreams) - 1)]
+        connect_calls.append(account_id_header)
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    base_headers = {
+        "session_id": "busy-steer-integration-session",
+        "user-agent": "codex_exec/0.153.4",
+    }
+    first_input = [{"role": "user", "content": [{"type": "input_text", "text": "turn 1"}]}]
+    first_events, first_headers = await _collect_sse_events_with_headers(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "Return OK", "input": first_input, "stream": True},
+        headers=base_headers,
+    )
+    assert next(e["response"]["id"] for e in first_events if e["type"] == "response.completed") == "resp_busy_t1_1"
+    turn_state = first_headers.get("x-codex-turn-state")
+    assert turn_state is not None
+
+    service = get_proxy_service_for_app(app_instance)
+    assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
+    async with service._http_bridge_lock:
+        busy_session = next(iter(service._http_bridge_sessions.values()))
+
+    inflight_request = proxy_module._WebSocketRequestState(
+        request_id="req_busy_inflight",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=1.0,
+        event_queue=asyncio.Queue(),
+    )
+    async with busy_session.pending_lock:
+        busy_session.pending_requests.append(inflight_request)
+        busy_session.queued_request_count = 1
+    try:
+        steer_input = [
+            *first_input,
+            {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+            },
+            {"role": "user", "content": [{"type": "input_text", "text": "steer"}]},
+        ]
+        second_events, _ = await _collect_sse_events_with_headers(
+            async_client,
+            "/backend-api/codex/responses",
+            json_body={"model": "gpt-5.4", "instructions": "Return OK", "input": steer_input, "stream": True},
+            headers={**base_headers, "x-codex-turn-state": turn_state},
+        )
+    finally:
+        async with busy_session.pending_lock:
+            busy_session.pending_requests.clear()
+            busy_session.queued_request_count = 0
+
+    completed_id = next(e["response"]["id"] for e in second_events if e["type"] == "response.completed")
+    assert completed_id == "resp_busy_steer_t2_1"
+    assert connect_calls == [account.chatgpt_account_id, account.chatgpt_account_id]
+    assert busy_session.upstream_control.retire_after_drain is True
+    assert busy_session.closed is False
+    steer_frame = json.loads(upstreams[1].sent_text[0])
+    assert "previous_response_id" not in steer_frame
+    assert len(steer_frame["input"]) == len(steer_input)
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_lagging_durable_lookup_does_not_roll_back_live_anchor(
+    async_client,
+    app_instance,
+    monkeypatch,
+) -> None:
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_lagging_lookup",
+        "http-bridge-lagging-lookup@example.com",
+    )
+    fake_upstream = _FakeBridgeUpstreamWebSocket("resp_lag_live")
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        return fake_upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    headers = {
+        "session_id": "lagging-durable-lookup-session",
+        "user-agent": "codex_exec/0.153.4",
+    }
+    turn1_input = [{"role": "user", "content": [{"type": "input_text", "text": "t1"}]}]
+    turn1_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "Return OK", "input": turn1_input, "stream": True},
+        headers=headers,
+    )
+    assert next(e["response"]["id"] for e in turn1_events if e["type"] == "response.completed") == "resp_lag_live_1"
+
+    turn2_input = [
+        *turn1_input,
+        {
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "t2"}]},
+    ]
+    turn2_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "Return OK", "input": turn2_input, "stream": True},
+        headers=headers,
+    )
+    assert next(e["response"]["id"] for e in turn2_events if e["type"] == "response.completed") == "resp_lag_live_2"
+
+    service = get_proxy_service_for_app(app_instance)
+    assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
+    async with service._http_bridge_lock:
+        live_session = next(iter(service._http_bridge_sessions.values()))
+    assert live_session.last_completed_response_id == "resp_lag_live_2"
+    assert live_session.last_completed_input_count == 3
+
+    lagging_lookup = proxy_module.DurableBridgeLookup(
+        session_id=live_session.durable_session_id or "durable-lag-session",
+        canonical_kind=live_session.key.affinity_kind,
+        canonical_key=live_session.key.affinity_key,
+        api_key_scope="global",
+        account_id=account_id,
+        owner_instance_id=proxy_module.get_settings().http_responses_session_bridge_instance_id,
+        owner_epoch=live_session.durable_owner_epoch or 1,
+        lease_expires_at=None,
+        state=HttpBridgeSessionState.ACTIVE,
+        latest_turn_state=live_session.downstream_turn_state,
+        latest_response_id="resp_lag_live_1",
+        latest_input_item_count=len(turn1_input),
+        latest_input_full_fingerprint=proxy_module._fingerprint_input_items(cast(Any, turn1_input)),
+        model="gpt-5.4",
+    )
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=lagging_lookup))
+
+    turn3_input = [
+        *turn2_input,
+        {
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "t3"}]},
+    ]
+    turn3_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "Return OK", "input": turn3_input, "stream": True},
+        headers=headers,
+    )
+    assert next(e["response"]["id"] for e in turn3_events if e["type"] == "response.completed") == "resp_lag_live_3"
+    turn3_frame = json.loads(fake_upstream.sent_text[2])
+    assert turn3_frame["previous_response_id"] == "resp_lag_live_2"
+    assert len(turn3_frame["input"]) == 2
+
+
+@pytest.mark.asyncio
 async def test_v1_responses_http_bridge_reuses_quota_admitted_spark_then_rejects_current_plan_change(
     async_client,
     app_instance,

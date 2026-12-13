@@ -1580,6 +1580,10 @@ class _HTTPBridgeSession:
     # counter a pre-response bridge timeout cannot tell "upstream said nothing"
     # apart from "upstream spoke and our matching lost the frame".
     unmatched_upstream_liveness_count: int = 0
+    # One-shot flag set when a fresh replacement session supersedes a busy
+    # in-flight Codex bridge session for an unanchored full-history steer,
+    # preventing durable rehydration from injecting the superseded anchor.
+    skip_durable_anchor_rehydration_once: bool = False
 
     def replace_connection(
         self,

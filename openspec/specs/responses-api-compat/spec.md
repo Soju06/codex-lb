@@ -294,6 +294,13 @@ lapse mid-cooldown with the planning cache still fresh. Only a truly
 unchanged episode skips re-arming, which is what keeps ordinary loads from
 bumping the generation recovery fences observe.
 
+An unanchored full-history `codex_session` steer (`previous_response_id=None`,
+`payload_looks_like_full_resend`) arriving while the reusable bridge has
+`pending > 0` MUST retire that busy session on detach (`retire_after_drain=True`),
+open a same-account replacement without stale durable anchor rehydration, and
+dispatch full history unanchored. A lagging `durable_lookup` MUST NOT roll back
+a live session's newer `last_completed_response_id`.
+
 A confirmed durable anchor abandonment MUST settle the retry circuit for that
 key; a settlement that fails after the abandonment confirmed MUST be retried
 once immediately, and a settlement still owed after that retry MUST be

@@ -397,6 +397,7 @@ Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/e
     </tr>
     <tr>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/Bigbadboybob"><img src="https://avatars.githubusercontent.com/u/20326866?v=4?s=100" width="100px;" alt="Lucas Klein"/><br /><sub><b>Lucas Klein</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=Bigbadboybob" title="Tests">⚠️</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/pangxin12345"><img src="https://avatars.githubusercontent.com/u/4714571?v=4?s=100" width="100px;" alt="helen.jar"/><br /><sub><b>helen.jar</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=pangxin12345" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=pangxin12345" title="Tests">⚠️</a> <a href="https://github.com/Soju06/codex-lb/commits?author=pangxin12345" title="Documentation">📖</a></td>
     </tr>
   </tbody>
 </table>

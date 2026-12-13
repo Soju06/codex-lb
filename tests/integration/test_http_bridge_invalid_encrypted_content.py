@@ -10,6 +10,8 @@ import app.modules.proxy.service as proxy_module
 from app.core.clients.proxy import ProxyResponseError
 from app.core.clients.proxy_websocket import (
     UpstreamWebSocketMessage as _FakeUpstreamMessage,
+)
+from app.core.clients.proxy_websocket import (
     UpstreamWebSocketTransportError,
 )
 from app.core.errors import openai_error
@@ -242,9 +244,7 @@ async def test_other_errors_are_untouched(async_client, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_prefix_trimmed_rejection_does_not_blacklist_retained_history_ciphertext(
-    async_client, monkeypatch
-):
+async def test_prefix_trimmed_rejection_does_not_blacklist_retained_history_ciphertext(async_client, monkeypatch):
     upstream_session = _RejectsForeignCipherUpstream()
     replay_session = _RejectsForeignCipherUpstream()
     await _install(async_client, monkeypatch, [upstream_session, replay_session], "iec_prefix_trim")

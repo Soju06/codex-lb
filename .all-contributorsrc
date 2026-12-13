@@ -1985,6 +1985,17 @@
         "test",
         "doc"
       ]
+    },
+    {
+      "login": "pangxin12345",
+      "name": "helen.jar",
+      "avatar_url": "https://avatars.githubusercontent.com/u/4714571?v=4",
+      "profile": "https://github.com/pangxin12345",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
     }
   ],
   "contributorsPerLine": 7,

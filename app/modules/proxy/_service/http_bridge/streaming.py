@@ -2621,7 +2621,26 @@ class _HTTPBridgeStreamingMixin:
             if rewritten_file_account_id is not None:
                 return "file_bound"
             if not durable_full_resend_retains_required_context():
-                return durable_full_resend_context_rejection or "no_durable_lookup"
+                rejection_reason = durable_full_resend_context_rejection or "no_durable_lookup"
+                if (
+                    payload.previous_response_id is None
+                    and rejection_reason in ("prefix_fingerprint_mismatch", "no_durable_lookup", "missing_prior_output")
+                    and isinstance(payload.input, list)
+                    and len(payload.input) > 0
+                ):
+                    replay_projection = project_responses_input_for_account_neutral_fresh_replay(
+                        cast(list[JsonValue], payload.input),
+                        stored_count=len(payload.input),
+                    )
+                    if replay_projection is not None:
+                        candidate = _http_bridge_payload_without_previous_response_id(payload).model_copy(
+                            update={"input": replay_projection.input_items}
+                        )
+                        if _http_bridge_payload_is_account_neutral_fresh_replay(candidate):
+                            durable_full_resend_fresh_payload = candidate
+                            durable_full_resend_is_account_neutral = True
+                            return None
+                return rejection_reason
             if durable_full_resend_fresh_payload is None:
                 if not isinstance(payload.input, list) or durable_full_resend_anchor_count is None:
                     # Unreachable while the proof above holds; kept explicit so

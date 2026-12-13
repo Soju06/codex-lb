@@ -61799,11 +61799,15 @@ async def test_stream_with_retry_post_refresh_message_only_usage_limit_429_surfa
     monkeypatch.setattr(service, "_stream_once", fake_stream_once)
     caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
 
+    # Use an account-owned item reference rather than stateless reasoning so the
+    # request stays owner-bound across usage-limit rejections.
+    owner_bound_input = [{"type": "item_reference", "id": "item_post_refresh_usage_limit_owner"}]
+
     with pytest.raises(proxy_module.ProxyResponseError) as excinfo:
         [
             chunk
             async for chunk in service._stream_with_retry(
-                _burst_payload(_BURST_OWNER_BOUND_INPUT),
+                _burst_payload(owner_bound_input),
                 {"session_id": "sid-post-refresh-usage-limit-owner"},
                 codex_session_affinity=False,
                 propagate_http_errors=True,

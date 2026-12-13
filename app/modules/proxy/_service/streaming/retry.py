@@ -116,6 +116,7 @@ from app.modules.proxy.helpers import (
     is_message_derived_usage_limit_rejection,
     is_upstream_burst_rejection,
     is_upstream_model_capacity_error,
+    is_upstream_usage_limit_rejection,
     keeps_account_in_the_walk,
 )
 from app.modules.proxy.http_continuation import http_continuation_signal
@@ -133,6 +134,7 @@ from app.modules.proxy.selection_errors import (
     UnattemptedSelectorEvent,
     selection_failure_response,
 )
+from app.modules.proxy.stateless_replay import movable_affinity, quota_replay, quota_replay_block_reason
 
 _REQUEST_TRANSPORT_HTTP = "http"
 _REQUEST_TRANSPORT_WEBSOCKET = "websocket"
@@ -583,6 +585,7 @@ class _StreamingRetryMixin:
         excluded_account_ids: set[str] = set()
         transient_failed_account_id: str | None = None
         hard_affinity_same_owner_retry_attempted = False
+        stateless_selection_fallback_attempted = False
         # Owner-bound burst 429 same-account retries; reset when the counter's
         # account differs from the one being retried (see the closures below).
         burst_same_account_retries = 0
@@ -1254,6 +1257,46 @@ class _StreamingRetryMixin:
             )
             return True
 
+        def _move_verified_stateless_quota_replay(
+            account: Account,
+            code: str | None,
+            message: str | None = None,
+        ) -> bool:
+            nonlocal affinity, payload, payload_replay_required_account_id, max_attempts
+            is_quota_rejection = code in {"usage_limit_reached", "quota_exceeded", "insufficient_quota"} or (
+                is_upstream_usage_limit_rejection(error_code=code or "upstream_error", message=message)
+            )
+            if (
+                not is_quota_rejection
+                or not resilience.deterministic_failover_enabled
+                or settlement.downstream_visible
+                or require_preferred_account
+                or affinity.require_unambiguous_account
+                or file_preferred_account_id is not None
+                or turn_state is not None
+                or turn_state_owner_account_id is not None
+                or routing_strategy == "single_account"
+                or payload_replay_required_account_id not in (None, account.id)
+            ):
+                return False
+            reason = quota_replay_block_reason(payload)
+            if reason is not None:
+                logger.info("quota_replay_blocked request_id=%s reason=%s", request_id, reason)
+                return False
+            attempted = max(len(excluded_account_ids | {account.id}), attempt + 1)
+            max_attempts = min(64, max(max_attempts, attempted + 2))
+            affinity = movable_affinity(affinity)
+            if payload_replay_required_account_id is None:
+                return True
+            replacement = quota_replay(payload)
+            if replacement is None:
+                return False
+            payload = replacement
+            payload_replay_required_account_id = None
+            excluded_account_ids.add(account.id)
+            logger.info("previsible_quota_stateless_replay request_id=%s account_id=%s", request_id, account.id)
+            return True
+
         def _move_previsible_account_rejection_from_dispatch_owner(*, account_id: str, outcome: str) -> bool:
             """Move a rejected first-turn body after upstream rejected this account.
 
@@ -1778,7 +1821,9 @@ class _StreamingRetryMixin:
                 or bridge_required_account_id is not None
             )
             file_required_preferred_account = rewritten_file_account_id is not None
-            for attempt in range(max_attempts):
+            for attempt in range(64):
+                if attempt >= max_attempts:
+                    break
                 remaining_budget = proxy._remaining_budget_seconds(deadline)
                 if remaining_budget <= 0:
                     await _drain_pending_post_refresh_penalty_on_terminal(settlement)
@@ -1908,6 +1953,26 @@ class _StreamingRetryMixin:
                             )
                         )
                         require_security_work_authorized = False
+                        continue
+                    if (
+                        not account
+                        and attempt == 0
+                        and selection.unavailable_legacy_owner_in_scope
+                        and not affinity.abandon_unavailable_legacy_owner
+                        and not affinity.require_unambiguous_account
+                        and not stateless_selection_fallback_attempted
+                        and resilience.deterministic_failover_enabled
+                        and not settlement.downstream_visible
+                        and effective_preferred_account_id is None
+                        and not effective_require_preferred_account
+                        and not file_required_preferred_account
+                        and turn_state is None
+                        and routing_strategy != "single_account"
+                        and quota_replay_block_reason(payload) is None
+                    ):
+                        stateless_selection_fallback_attempted = True
+                        affinity = movable_affinity(affinity)
+                        logger.info("stateless_affinity_fallback request_id=%s", request_id)
                         continue
                     if not account and deferred_capacity_account is not None:
                         deferred_error = _parse_openai_error(last_transient_exc.payload) if last_transient_exc else None
@@ -3037,6 +3102,7 @@ class _StreamingRetryMixin:
                                     http_status=tex.status_code,
                                     phase="first_event",
                                 )
+                                _move_verified_stateless_quota_replay(account, code, error_message)
                                 permanent_account_rejection_replay = False
                                 if (
                                     resilience.deterministic_failover_enabled
@@ -3394,6 +3460,7 @@ class _StreamingRetryMixin:
                         await _release_tracked_stream_lease(current_account_lease)
                         current_account_lease = None
                         excluded_account_ids.add(account.id)
+                    _move_verified_stateless_quota_replay(account, exc.code, exc.error.get("message"))
                     failure_class = classify_upstream_failure(
                         error_code=exc.code,
                         error=exc.error,
@@ -3932,6 +3999,11 @@ class _StreamingRetryMixin:
                                 error=current_error_payload,
                                 http_status=retry_exc.status_code,
                                 phase="first_event",
+                            )
+                            _move_verified_stateless_quota_replay(
+                                account,
+                                current_error_code,
+                                current_error_payload.get("message"),
                             )
                             candidates_remaining = max_attempts - attempt - 1
                             burst = is_upstream_burst_rejection(

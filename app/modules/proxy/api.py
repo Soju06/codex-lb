@@ -1880,6 +1880,7 @@ async def models(
 
 
 @v1_router.get("/models", response_model=None)
+@v1_router.get("/models/", response_model=None, include_in_schema=False)
 async def v1_models(
     request: Request,
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
@@ -4385,7 +4386,6 @@ async def _build_v1_model_items(
 ) -> list[ModelListItem]:
     allowed_models = _allowed_models_for_api_key(api_key)
     exact_source_allowed_models = _exact_source_allowed_models_for_api_key(api_key)
-    created = int(time.time())
     context_window_overrides = await _effective_context_window_overrides()
 
     registry = get_model_registry()
@@ -4401,7 +4401,12 @@ async def _build_v1_model_items(
         if not is_public_model(model, allowed_models):
             continue
         items.append(
-            _to_model_list_item(slug, model, created=created, context_window_overrides=context_window_overrides)
+            _to_model_list_item(
+                slug,
+                model,
+                created=_model_list_created_at(model),
+                context_window_overrides=context_window_overrides,
+            )
         )
         seen_slugs.add(slug)
     for model in source_models:
@@ -4413,7 +4418,12 @@ async def _build_v1_model_items(
         elif not is_public_model(model, allowed_models):
             continue
         items.append(
-            _to_model_list_item(model.slug, model, created=created, context_window_overrides=context_window_overrides)
+            _to_model_list_item(
+                model.slug,
+                model,
+                created=_model_list_created_at(model),
+                context_window_overrides=context_window_overrides,
+            )
         )
         seen_slugs.add(model.slug)
     return items
@@ -4541,7 +4551,7 @@ def _to_model_list_item(
 def _model_list_created_at(model: UpstreamModel) -> int:
     for key in ("created", "created_at", "createdAt"):
         raw_value = model.raw.get(key)
-        if isinstance(raw_value, int):
+        if isinstance(raw_value, int) and not isinstance(raw_value, bool):
             return raw_value
         if isinstance(raw_value, float):
             return int(raw_value)

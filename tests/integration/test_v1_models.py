@@ -2215,9 +2215,8 @@ async def test_hidden_same_slug_source_does_not_shadow_retained_metadata_for_cod
 
 
 @pytest.mark.asyncio
-async def test_v1_model_retrieve_returns_exact_catalog_item_and_ignores_client_version(async_client, monkeypatch):
+async def test_v1_model_retrieve_returns_exact_catalog_item_and_ignores_client_version(async_client):
     await _populate_test_registry()
-    monkeypatch.setattr(proxy_api.time, "time", lambda: 1_700_000_000)
 
     list_resp = await async_client.get("/v1/models")
     assert list_resp.status_code == 200
@@ -2236,10 +2235,51 @@ async def test_v1_model_retrieve_returns_exact_catalog_item_and_ignores_client_v
 
 
 @pytest.mark.asyncio
-async def test_v1_model_retrieve_uses_bootstrap_catalog_when_registry_not_populated(async_client, monkeypatch):
+async def test_v1_models_trailing_slash_preserves_list_behavior(async_client):
+    await _populate_test_registry()
+
+    canonical_list = await async_client.get("/v1/models")
+    slash_list = await async_client.get("/v1/models/")
+    assert canonical_list.status_code == slash_list.status_code == 200
+    assert slash_list.json() == canonical_list.json()
+
+    canonical_codex = await async_client.get("/v1/models", params={"client_version": "0.144.1"})
+    slash_codex = await async_client.get("/v1/models/", params={"client_version": "0.144.1"})
+    assert canonical_codex.status_code == slash_codex.status_code == 200
+    assert slash_codex.json() == canonical_codex.json()
+
+
+@pytest.mark.asyncio
+async def test_v1_model_retrieve_created_timestamp_is_stable_across_clock_ticks(async_client, monkeypatch):
+    registry = get_model_registry()
+    models = [
+        _make_upstream_model("gpt-5.2"),
+        _make_upstream_model("gpt-5.3-codex", raw={"created": 1_700_000_123}),
+    ]
+    await registry.update({"plus": models, "pro": models})
+
+    times = iter([1_700_000_000.0, 1_700_000_005.0, 1_700_000_010.0])
+    monkeypatch.setattr(proxy_api.time, "time", lambda: next(times, 1_700_000_015.0))
+
+    list_resp = await async_client.get("/v1/models")
+    assert list_resp.status_code == 200
+    by_id = {item["id"]: item for item in list_resp.json()["data"]}
+    assert by_id["gpt-5.2"]["created"] == 0
+    assert by_id["gpt-5.3-codex"]["created"] == 1_700_000_123
+
+    first_single = await async_client.get("/v1/models/gpt-5.2")
+    assert first_single.status_code == 200
+    assert first_single.json() == by_id["gpt-5.2"]
+
+    second_single = await async_client.get("/v1/models/gpt-5.3-codex")
+    assert second_single.status_code == 200
+    assert second_single.json() == by_id["gpt-5.3-codex"]
+
+
+@pytest.mark.asyncio
+async def test_v1_model_retrieve_uses_bootstrap_catalog_when_registry_not_populated(async_client):
     registry = get_model_registry()
     registry._snapshot = None
-    monkeypatch.setattr(proxy_api.time, "time", lambda: 1_700_000_000)
 
     list_resp = await async_client.get("/v1/models")
     assert list_resp.status_code == 200
@@ -2312,10 +2352,9 @@ async def test_v1_model_retrieve_respects_api_key_allowlist(async_client):
 
 
 @pytest.mark.asyncio
-async def test_v1_model_retrieve_respects_source_assignment_and_slash_slugs(async_client, monkeypatch):
+async def test_v1_model_retrieve_respects_source_assignment_and_slash_slugs(async_client):
     first_source_id = await _create_model_source(async_client, name="org-visible", model="org/vllm-visible")
     await _create_model_source(async_client, name="org-hidden", model="org/vllm-hidden")
-    monkeypatch.setattr(proxy_api.time, "time", lambda: 1_700_000_000)
 
     settings = await async_client.put(
         "/api/settings",

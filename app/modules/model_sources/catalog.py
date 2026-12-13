@@ -39,6 +39,7 @@ def _to_upstream_model(source: ModelSource, source_model: ModelSourceModel) -> U
     # time (see source_model_request_overrides); it must never reach the
     # client-visible catalog payloads built from UpstreamModel.raw.
     raw.pop("source_request_overrides", None)
+    raw.pop("supports_compaction", None)
     context_window = source_model.context_window or DEFAULT_SOURCE_CONTEXT_WINDOW
     raw.setdefault("visibility", "list")
     raw.setdefault("shell_type", "shell_command")
@@ -70,10 +71,12 @@ def _to_upstream_model(source: ModelSource, source_model: ModelSourceModel) -> U
     default_reasoning_level = (
         _default_reasoning_level_from_metadata(raw, reasoning_levels) if reasoning_opted_in else None
     )
+    base_instructions = raw.get("base_instructions")
     return UpstreamModel(
         slug=source_model.model,
         display_name=display_name,
         description=display_name,
+        base_instructions=base_instructions if isinstance(base_instructions, str) else "",
         context_window=context_window,
         input_modalities=input_modalities,
         supported_reasoning_levels=reasoning_levels,
@@ -196,6 +199,12 @@ def source_model_supports_reasoning(source: ModelSource, model: str) -> bool:
     return _raw_metadata(entry).get("supports_reasoning") is True
 
 
+def source_model_supports_compaction(source: ModelSource, model: str) -> bool:
+    """Read the operator's explicit compact capability for the selected model."""
+    entry = _enabled_source_model(source, model)
+    return source.supports_responses and entry is not None and _raw_metadata(entry).get("supports_compaction") is True
+
+
 def source_model_request_overrides(source: ModelSource, model: str) -> dict[str, JsonValue]:
     """Operator-configured request overrides for a source model.
 
@@ -223,6 +232,9 @@ def source_model_supported_tool_types(source: ModelSource, model: str) -> frozen
     tool types are dropped unless the model opts in via
     ``"supports_search_tool": true`` (web search) or lists the tool type in
     ``"experimental_supported_tools"`` in ``raw_metadata_json``.
+    A declared ``"multi_agent_version"`` also implies support for the
+    ``"namespace"`` collaboration tool.
+
     """
     entry = next(
         (candidate for candidate in source.models if candidate.model == model and candidate.is_enabled),
@@ -237,6 +249,10 @@ def source_model_supported_tool_types(source: ModelSource, model: str) -> frozen
     experimental = raw.get("experimental_supported_tools")
     if is_json_list(experimental):
         supported.update(item for item in experimental if isinstance(item, str))
+    multi_agent_version = raw.get("multi_agent_version")
+    if isinstance(multi_agent_version, str) and multi_agent_version.strip():
+        supported.add("namespace")
+
     return frozenset(supported)
 
 

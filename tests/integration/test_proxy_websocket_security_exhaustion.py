@@ -12,6 +12,7 @@ from starlette.testclient import WebSocketTestSession
 
 import app.modules.proxy.api as proxy_api_module
 import app.modules.proxy.service as proxy_module
+from app.modules.proxy._service.websocket import mixin as websocket_mixin_module
 from app.modules.proxy.load_balancer import SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED
 from tests.integration.test_proxy_websocket_responses import (
     _FakeUpstreamMessage,
@@ -22,6 +23,12 @@ from tests.integration.test_proxy_websocket_responses import (
 )
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(autouse=True)
+def _mock_selected_accounts_are_available(monkeypatch):
+    monkeypatch.setattr(websocket_mixin_module, "is_account_routing_unavailable", lambda _account_id: False)
+
 
 SECURITY_MESSAGE = (
     "This chat was flagged for possible cybersecurity risk. "

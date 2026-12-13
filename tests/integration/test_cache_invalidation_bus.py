@@ -9,6 +9,7 @@ directly for determinism (no sleeps).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from sqlalchemy import event, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth.api_key_cache import ApiKeyCache, get_api_key_cache
 from app.core.cache.invalidation import (
     _NAMESPACE_LOG_LABELS,
     NAMESPACE_ACCOUNT_ROUTING,
@@ -91,9 +93,11 @@ async def _insert_account(account_id: str, status: AccountStatus = AccountStatus
         await session.commit()
 
 
-async def _set_account_status(account_id: str, status: AccountStatus) -> None:
+async def _set_account_status(account_id: str, status: AccountStatus, reason: str | None = None) -> None:
     async with SessionLocal() as session:
-        await session.execute(update(Account).where(Account.id == account_id).values(status=status))
+        await session.execute(
+            update(Account).where(Account.id == account_id).values(status=status, deactivation_reason=reason)
+        )
         await session.commit()
 
 
@@ -251,6 +255,120 @@ async def test_reauth_status_clears_legacy_local_routing_marker(db_setup, poller
 
 
 @pytest.mark.asyncio
+async def test_active_snapshot_does_not_clear_revoked_token_routing_mark(db_setup) -> None:
+    account_id = "acct-bus-revoked-settlement"
+    await _insert_account(account_id)
+    routing_cache = RoutingAvailabilityCache(SessionLocal)
+    await routing_cache.refresh_from_db()
+
+    routing_cache.mark_unavailable_pending_persist(account_id)
+    await routing_cache.refresh_from_db()
+
+    assert routing_cache.is_unavailable(account_id) is True
+
+    await _set_account_status(
+        account_id,
+        AccountStatus.REAUTH_REQUIRED,
+        "Authentication token revoked - re-login required",
+    )
+    await routing_cache.refresh_from_db()
+    assert routing_cache.is_unavailable(account_id) is True
+
+    await _set_account_status(account_id, AccountStatus.ACTIVE)
+    await routing_cache.refresh_from_db()
+    assert routing_cache.is_unavailable(account_id) is False
+
+    await _set_account_status(account_id, AccountStatus.ACTIVE, "Authentication token revoked - re-login required")
+    await routing_cache.refresh_from_db()
+    assert routing_cache.is_unavailable(account_id) is True
+
+
+@pytest.mark.asyncio
+async def test_remote_reauth_clears_pending_persist_mark_before_blocking_row_observed(db_setup) -> None:
+    account_id = "acct-bus-remote-reauth-pending"
+    await _insert_account(account_id)
+    routing_cache = RoutingAvailabilityCache(SessionLocal)
+    await routing_cache.refresh_from_db()
+
+    # Pre-quarantine snapshot with unchanged credentials keeps the quarantine active.
+    routing_cache.mark_unavailable_pending_persist(
+        account_id,
+        refresh_token_encrypted=b"refresh",
+        access_token_encrypted=b"access",
+    )
+    await routing_cache.refresh_from_db()
+    assert routing_cache.is_unavailable(account_id) is True
+
+    # Remote reauthentication rotates credentials while status remains ACTIVE;
+    # this replica must clear the completed quarantine without ever seeing REAUTH_REQUIRED.
+    async with SessionLocal() as session:
+        await session.execute(
+            update(Account)
+            .where(Account.id == account_id)
+            .values(
+                status=AccountStatus.ACTIVE,
+                deactivation_reason=None,
+                refresh_token_encrypted=b"reauth-refresh",
+                access_token_encrypted=b"reauth-access",
+            )
+        )
+        await session.commit()
+
+    await routing_cache.refresh_from_db()
+    assert routing_cache.is_unavailable(account_id) is False
+
+
+@pytest.mark.asyncio
+async def test_mark_unavailable_retires_pending_persist_mark_for_remote_repair(db_setup) -> None:
+    account_id = "acct-bus-retire-pending-on-persist"
+    await _insert_account(account_id)
+    routing_cache = RoutingAvailabilityCache(SessionLocal)
+    await routing_cache.refresh_from_db()
+
+    routing_cache.mark_unavailable_pending_persist(
+        account_id,
+        refresh_token_encrypted=b"refresh",
+        access_token_encrypted=b"access",
+    )
+    routing_cache.mark_unavailable(account_id)
+    assert routing_cache.is_unavailable(account_id) is True
+
+    await routing_cache.refresh_from_db()
+    assert routing_cache.is_unavailable(account_id) is False
+
+
+@pytest.mark.asyncio
+async def test_reauth_reason_controls_peer_routing_availability(db_setup, poller_slot) -> None:
+    account_id = "acct-bus-reauth-reason"
+    await _insert_account(account_id)
+    local_poller = CacheInvalidationPoller(SessionLocal)
+    routing_cache = RoutingAvailabilityCache(SessionLocal)
+    local_poller.on_invalidation(NAMESPACE_ACCOUNT_ROUTING, routing_cache.refresh_from_db)
+    set_cache_invalidation_poller(local_poller)
+    await routing_cache.refresh_from_db()
+    await local_poller._poll_once()
+
+    await _set_account_status(
+        account_id,
+        AccountStatus.REAUTH_REQUIRED,
+        "Authentication token revoked - re-login required",
+    )
+    remote_poller = CacheInvalidationPoller(SessionLocal)
+    assert await remote_poller.bump(NAMESPACE_ACCOUNT_ROUTING) is True
+    await local_poller._poll_once()
+    assert routing_cache.is_unavailable(account_id) is True
+
+    await _set_account_status(
+        account_id,
+        AccountStatus.REAUTH_REQUIRED,
+        "Refresh token was revoked - re-login required",
+    )
+    assert await remote_poller.bump(NAMESPACE_ACCOUNT_ROUTING) is True
+    await local_poller._poll_once()
+    assert routing_cache.is_unavailable(account_id) is False
+
+
+@pytest.mark.asyncio
 async def test_deleted_account_unroutable_on_peer_despite_stale_active_snapshot(db_setup, poller_slot) -> None:
     account_id = "acct-bus-delete"
     await _insert_account(account_id)
@@ -355,6 +473,108 @@ class _FlakySessionFactory:
         return SessionLocal()
 
 
+@pytest.mark.asyncio
+async def test_api_key_disable_retries_failed_notification_and_revokes_peer_auth(
+    async_client, db_setup, poller_slot, monkeypatch
+) -> None:
+    created = await async_client.post("/api/api-keys/", json={"name": "retrying-revocation"})
+    assert created.status_code == 200
+    key_id = created.json()["id"]
+    token = created.json()["key"]
+    key_hash = hashlib.sha256(token.encode()).hexdigest()
+    headers = {"Authorization": f"Bearer {token}"}
+    assert (await async_client.get("/v1/usage", headers=headers)).status_code == 200
+
+    local_cache = get_api_key_cache()
+    cached_auth = await local_cache.get(key_hash)
+    assert cached_auth is not None
+    peer_cache: ApiKeyCache[object] = ApiKeyCache(ttl_seconds=60)
+    peer = CacheInvalidationPoller(SessionLocal)
+    peer.on_invalidation(NAMESPACE_API_KEY, peer_cache.clear)
+    await peer.initialize()
+    await peer_cache.set(key_hash, cached_auth)
+
+    source = CacheInvalidationPoller(_FlakySessionFactory(failures=3))
+    set_cache_invalidation_poller(source)
+    updated = await async_client.patch(f"/api/api-keys/{key_id}", json={"isActive": False})
+    assert updated.status_code == 200
+    assert updated.json()["isActive"] is False
+    assert await local_cache.get(key_hash) is None
+    assert await peer_cache.get(key_hash) is cached_auth
+
+    # Drive the real usage route with the independent peer's auth cache. The
+    # stale cache still accepts the revoked key before notification recovery.
+    monkeypatch.setattr("app.core.auth.dependencies.get_api_key_cache", lambda: peer_cache)
+    assert (await async_client.get("/v1/usage", headers=headers)).status_code == 200
+
+    await source._poll_once()
+    await peer._poll_once()
+    assert await peer_cache.get(key_hash) is None
+    denied = await async_client.get("/v1/usage", headers=headers)
+    assert denied.status_code == 401
+    assert denied.json()["error"]["code"] == "invalid_api_key"
+    assert NAMESPACE_API_KEY not in source._pending_bumps
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publication", ["immediate", "coalesced"])
+@pytest.mark.parametrize("cancelled", [False, True], ids=["driver-error", "cancellation"])
+async def test_publication_interrupted_after_real_commit_retries_safely(
+    db_setup, monkeypatch, publication: str, cancelled: bool
+) -> None:
+    namespace = "test_ambiguous_commit"
+    poller = CacheInvalidationPoller(SessionLocal)
+    real_write = poller._bump_once
+
+    async def commit_then_interrupt(ns: str) -> None:
+        await real_write(ns)
+        if cancelled:
+            raise asyncio.CancelledError
+        raise RuntimeError("commit accepted but completion interrupted")
+
+    monkeypatch.setattr(poller, "_bump_once", commit_then_interrupt)
+    if publication == "coalesced":
+        poller.request_bump(namespace)
+    operation = poller.bump(namespace) if publication == "immediate" else poller._flush_pending_bumps()
+    if cancelled:
+        with pytest.raises(asyncio.CancelledError):
+            await operation
+    else:
+        result = await operation
+        if publication == "immediate":
+            assert result is False
+
+    assert await _namespace_version(namespace) == 1
+    assert namespace in poller._pending_bumps
+    monkeypatch.setattr(poller, "_bump_once", real_write)
+    await poller._poll_once()
+    assert await _namespace_version(namespace) == 2
+    assert namespace not in poller._pending_bumps
+
+
+@pytest.mark.asyncio
+async def test_pause_api_retries_failed_routing_notification_on_peer(async_client, db_setup, poller_slot) -> None:
+    account_id = "acct-bus-pause-retry"
+    await _insert_account(account_id)
+    peer_routing, peer = _make_replica_b_routing()
+    await peer.initialize()
+    await peer_routing.refresh_from_db()
+    assert peer_routing.is_unavailable(account_id) is False
+
+    source = CacheInvalidationPoller(_FlakySessionFactory(failures=3))
+    set_cache_invalidation_poller(source)
+    paused = await async_client.post(f"/api/accounts/{account_id}/pause")
+    assert paused.status_code == 200
+    async with SessionLocal() as session:
+        assert await session.scalar(select(Account.status).where(Account.id == account_id)) == AccountStatus.PAUSED
+    assert peer_routing.is_unavailable(account_id) is False
+
+    await source._poll_once()
+    await peer._poll_once()
+    assert peer_routing.is_unavailable(account_id) is True
+    assert NAMESPACE_ACCOUNT_ROUTING not in source._pending_bumps
+
+
 def _counter_value(counter, *label_values: str) -> float:
     metric = counter.labels(*label_values) if label_values else counter
     return metric._value.get()
@@ -382,6 +602,7 @@ async def test_bump_failure_is_observable_and_does_not_raise(db_setup, caplog) -
     if before is not None:
         assert _counter_value(cache_invalidation_bump_failures_total, namespace) == before + 1
     assert await _namespace_version(namespace) is None
+    assert namespace in poller._pending_bumps
 
 
 def test_namespace_log_labels_cover_all_namespaces() -> None:
@@ -412,13 +633,12 @@ async def test_pending_bump_survives_a_cancelled_flush(db_setup, monkeypatch) ->
     namespace = "test_flush_cancelled"
     started = asyncio.Event()
 
-    async def never_finishes(ns: str) -> bool:
+    async def never_finishes(_namespace: str) -> None:
         started.set()
         await asyncio.Event().wait()
-        return True
 
     poller = CacheInvalidationPoller(SessionLocal)
-    monkeypatch.setattr(poller, "bump", never_finishes)
+    monkeypatch.setattr(poller, "_bump_once", never_finishes)
     poller.request_bump(namespace)
 
     flush_task = asyncio.create_task(poller._flush_pending_bumps())
@@ -619,6 +839,62 @@ async def test_local_mark_during_inflight_refresh_survives(db_setup, poller_slot
     await _set_account_status(account_id, AccountStatus.ACTIVE)
     await cache.refresh_from_db()
     assert cache.is_unavailable(account_id) is False
+
+
+@pytest.mark.asyncio
+async def test_account_import_observations_follow_an_older_routing_refresh(db_setup) -> None:
+    account_id = "acct-bus-import-miss"
+    refresh_read = asyncio.Event()
+    release_refresh = asyncio.Event()
+    observations_started = asyncio.Event()
+    block_refresh = False
+    attempts = 0
+    point_reads = 0
+
+    class OrderedSession:
+        def __init__(self):
+            self.session = SessionLocal()
+
+        async def execute(self, statement):
+            result = await self.session.execute(statement)
+            if block_refresh:
+                refresh_read.set()
+                await release_refresh.wait()
+            return result
+
+        async def scalar(self, statement):
+            nonlocal point_reads
+            point_reads += 1
+            return await self.session.scalar(statement)
+
+        def __getattr__(self, name):
+            return getattr(self.session, name)
+
+    cache = RoutingAvailabilityCache(lambda: cast(AsyncSession, OrderedSession()))
+    await cache.refresh_from_db()
+    block_refresh = True
+
+    async def observe():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            observations_started.set()
+        await cache.observe_missing_status(account_id)
+
+    async with asyncio.TaskGroup() as group:
+        group.create_task(cache.refresh_from_db())
+        await refresh_read.wait()
+        try:
+            await _insert_account(account_id)
+            group.create_task(observe())
+            group.create_task(observe())
+            await observations_started.wait()
+            assert point_reads == 0
+        finally:
+            release_refresh.set()
+
+    assert point_reads == 1
+    assert not cache.is_unavailable(account_id)
 
 
 class _BrokenSession:

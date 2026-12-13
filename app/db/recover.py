@@ -5,14 +5,16 @@ import glob
 import logging
 import os
 import sqlite3
-from contextlib import contextmanager
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Sequence
 
 from app.core.config.settings import get_settings
-from app.db.sqlite_utils import IntegrityCheck, check_sqlite_integrity, sqlite_connection, sqlite_db_path_from_url
+from app.db.compact import acquire_sqlite_maintenance_lock, release_sqlite_maintenance_lock
+from app.db.sqlite_utils import IntegrityCheck, check_sqlite_integrity, sqlite_connection, sqlite_engine_db_path
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +97,7 @@ def _remove_sqlite_sidecars(db_path: Path) -> None:
 
 
 @contextmanager
-def _sqlite_recovery_lock(db_path: Path) -> Iterator[sqlite3.Connection]:
+def _sqlite_recovery_lock(db_path: Path) -> Generator[sqlite3.Connection]:
     """Fence source export and output import with an exclusive SQLite lock.
 
     The lock blocks active writers while the source dump is generated and the
@@ -169,38 +171,47 @@ def recover_sqlite_db(options: RecoveryOptions) -> RecoveryOutcome:
     if options.output.exists():
         raise FileExistsError(f"output database already exists: {options.output}")
 
-    integrity = check_sqlite_integrity(options.source)
-    if not integrity.ok:
-        logger.warning("SQLite integrity check failed details=%s", integrity.details)
-    else:
-        logger.info("SQLite integrity check OK. Proceeding with export/import.")
+    with ExitStack() as cleanup:
+        if options.replace:
+            if options.source.is_symlink():
+                raise RuntimeError("replacement recovery requires a direct SQLite database path, not a symbolic link")
+            lock_path, lock_descriptor = acquire_sqlite_maintenance_lock(options.source)
+            cleanup.callback(release_sqlite_maintenance_lock, lock_path, lock_descriptor)
 
-    _remove_sqlite_sidecars(options.output)
-    with _sqlite_recovery_lock(options.source) as source_connection:
-        dump = _load_dump(source_connection)
-        _write_dump(options.output, dump)
+        integrity = check_sqlite_integrity(options.source)
+        if not integrity.ok:
+            logger.warning("SQLite integrity check failed details=%s", integrity.details)
+        else:
+            logger.info("SQLite integrity check OK. Proceeding with export/import.")
 
-    if options.replace:
-        # Recovery-owned SQLite handles are closed before any sidecar unlink.
         _remove_sqlite_sidecars(options.output)
-        _remove_sqlite_sidecars(options.source)
-        backup = options.source.with_name(f"{options.source.name}.corrupt-{_timestamp()}")
-        _replace_recovered_database(options.source, options.output, backup)
+        with _sqlite_recovery_lock(options.source) as source_connection:
+            dump = _load_dump(source_connection)
+            _write_dump(options.output, dump)
+
+        if options.replace:
+            if not options.source.exists():
+                raise FileNotFoundError(f"sqlite database not found: {options.source}")
+            # Recovery-owned SQLite handles are closed before any sidecar unlink.
+            _remove_sqlite_sidecars(options.output)
+            _remove_sqlite_sidecars(options.source)
+            backup = options.source.with_name(f"{options.source.name}.corrupt-{_timestamp()}")
+            _replace_recovered_database(options.source, options.output, backup)
+            return RecoveryOutcome(
+                source=backup,
+                output=options.source,
+                replaced=True,
+                integrity=integrity,
+            )
+
+        _remove_sqlite_sidecars(options.output)
+
         return RecoveryOutcome(
-            source=backup,
-            output=options.source,
-            replaced=True,
+            source=options.source,
+            output=options.output,
+            replaced=False,
             integrity=integrity,
         )
-
-    _remove_sqlite_sidecars(options.output)
-
-    return RecoveryOutcome(
-        source=options.source,
-        output=options.output,
-        replaced=False,
-        integrity=integrity,
-    )
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -222,7 +233,7 @@ def _resolve_source_path(db_path: str | None) -> Path:
     if db_path:
         return Path(db_path).expanduser()
     settings = get_settings()
-    resolved = sqlite_db_path_from_url(settings.database_url)
+    resolved = sqlite_engine_db_path(settings.database_url)
     if resolved is None:
         raise RuntimeError("database_url is not a sqlite file path")
     return resolved

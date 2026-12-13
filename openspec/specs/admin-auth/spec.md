@@ -3,7 +3,9 @@
 ## Purpose
 
 Define dashboard authentication behavior so login, bootstrap, TOTP, and session handling stay secure and predictable.
+
 ## Requirements
+
 ### Requirement: Login rate limiting
 
 The system SHALL rate-limit failed password login attempts using the existing `TotpRateLimiter` pattern: maximum 8 failures per 60-second window. On rate limit breach, the system MUST return 429 with a `Retry-After` header. Requests rejected because password login is not configured MUST NOT consume that failed-login budget.
@@ -360,3 +362,58 @@ existing response contract including `actorIp`, `details`, and `requestId`.
 - **THEN** the request succeeds
 - **AND** actor IP, details, and request ID remain present
 
+### Requirement: Trusted-header authentication requires trusted socket provenance
+
+When dashboard trusted-header authentication is enabled, the system MUST
+authorize the configured identity header against the launcher-preserved raw
+socket peer. The raw peer MUST belong to a configured trusted-proxy CIDR and
+proxy-header trust MUST be enabled before the header can establish a dashboard
+principal. A projected client address MUST NOT replace this provenance check.
+If raw-peer capture is missing or the raw peer is untrusted, the identity
+header MUST be ignored and trusted-header authentication MUST NOT establish a
+dashboard principal. Before downstream HTTP handling, the identity-header
+sanitizer MUST remove the configured identity header whenever raw-peer capture
+is missing, the raw peer is untrusted, or proxy-header trust is disabled.
+
+#### Scenario: Trusted proxy supplies dashboard identity
+
+- **WHEN** the raw socket peer belongs to a configured trusted-proxy CIDR
+- **AND** proxy-header trust and trusted-header authentication are enabled
+- **AND** the proxy supplies the configured identity header
+- **THEN** the request is authenticated with that trusted-header principal
+- **AND** forwarded client projection remains available to downstream handling
+
+#### Scenario: Untrusted peer cannot project itself into the trusted network
+
+- **WHEN** the raw socket peer is outside every configured trusted-proxy CIDR
+- **AND** the request supplies a forwarded client address inside a trusted-proxy CIDR
+- **AND** the request supplies the configured identity header
+- **THEN** the configured identity header is removed before downstream HTTP handling
+- **AND** trusted-header authentication does not establish a dashboard principal
+
+#### Scenario: Missing raw-peer capture fails closed
+
+- **WHEN** trusted-header authentication receives a request without preserved
+  raw socket provenance
+- **THEN** the configured identity header is removed before downstream HTTP handling
+- **AND** trusted-header authentication does not establish a dashboard principal
+
+### Requirement: TOTP normalization accepts only ASCII digits
+
+The system SHALL reject TOTP input containing any non-ASCII decimal digit
+before applying formatting normalization. The normalized code MUST contain
+exactly six ASCII digits; invalid input MUST be rejected without raising a
+server error. Formatting tolerance, time-window verification, and replay
+protection MUST remain intact.
+
+#### Scenario: Unicode digits do not crash setup or verification
+
+- **GIVEN** an eligible password-authenticated session
+- **WHEN** TOTP setup confirmation or configured TOTP verification receives input containing any non-ASCII decimal digit
+- **THEN** the endpoint returns HTTP 400 with error code `invalid_totp_code`
+- **AND** no TOTP enrollment or replay counter is advanced
+
+#### Scenario: Formatted ASCII code remains valid
+
+- **WHEN** a current, unused ASCII TOTP code contains spaces or hyphens
+- **THEN** verification succeeds after existing formatting normalization

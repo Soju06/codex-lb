@@ -2,9 +2,7 @@
 
 ### Requirement: Stateless requests retain synthetic turn-state placeholder compatibility
 
-For HTTP and direct WebSocket Responses requests, an unregistered proxy-shaped turn-state marker without a previous-response anchor MUST NOT by itself establish an owner-miss continuation when the complete original request is proven account-neutral and self-contained. Such a request MUST use normal eligible account selection, including when multiple accounts are configured, and MUST preserve its complete input and controls without projection or dropping fields.
-
-The proof MUST reject opaque reasoning or compaction state, unresolved tool outputs, account-owned references, unsupported metadata and unknown fields. Registered marker ownership, previous-response ownership, durable bridge ownership, file pins and non-synthetic turn-state constraints MUST remain authoritative. Requests that do not satisfy the stateless proof MUST retain the existing fail-closed or sole-candidate continuation rule. Lookup failures and conflicting owners MUST NOT be treated as unregistered placeholders.
+For HTTP and direct WebSocket Responses requests, an unregistered proxy-shaped turn-state marker without a previous-response anchor MUST NOT establish an owner-miss continuation when the complete original request is proven account-neutral and self-contained. Such requests MUST use normal account selection without projecting or dropping fields; requests failing the proof MUST retain fail-closed or sole-candidate continuation handling, and known ownership MUST remain authoritative.
 
 #### Scenario: First request echoes an unregistered synthetic placeholder
 

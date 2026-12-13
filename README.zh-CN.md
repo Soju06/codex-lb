@@ -65,7 +65,7 @@ nix run github:Soju06/codex-lb
 将任意 OpenAI 兼容客户端指向 codex-lb 即可。以 Codex CLI 为例，`~/.codex/config.toml`：
 
 ```toml
-model = "gpt-5.6-sol"
+model = "gpt-6-astra"  # 需要 Codex CLI 0.153.0 或更高版本
 model_reasoning_effort = "xhigh"
 model_provider = "codex-lb"
 
@@ -74,6 +74,7 @@ name = "openai"  # 必填 —— 启用远程 /responses/compact。自 Codex 202
 base_url = "http://127.0.0.1:2455/backend-api/codex"
 wire_api = "responses"
 supports_websockets = true
+supports_standalone_web_search = true # 需要 codex-lb >= 1.22.0
 requires_openai_auth = true # codex 应用需要
 ```
 

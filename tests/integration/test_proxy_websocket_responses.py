@@ -6050,6 +6050,181 @@ def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previou
     ]
 
 
+def test_backend_responses_websocket_session_anchor_trims_replayed_completed_outputs(
+    app_instance,
+    monkeypatch,
+):
+    rs_1 = {"id": "rs_ws_sa_1", "type": "reasoning", "summary": []}
+    fc_1 = {
+        "id": "fc_ws_sa_1",
+        "type": "function_call",
+        "call_id": "call_ws_sa_1",
+        "name": "exec_command",
+        "arguments": '{"cmd":"date"}',
+    }
+    rs_2 = {"id": "rs_ws_sa_2", "type": "reasoning", "summary": []}
+    msg_2 = {
+        "id": "msg_ws_sa_2",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "It is Wednesday."}],
+    }
+    msg_3 = {
+        "id": "msg_ws_sa_3",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Confirmed."}],
+    }
+    fake_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            [
+                _ws_event({"type": "response.created", "response": {"id": "resp_ws_sa_1", "status": "in_progress"}}),
+                _ws_event(
+                    {
+                        "type": "response.output_item.done",
+                        "response_id": "resp_ws_sa_1",
+                        "output_index": 0,
+                        "item": rs_1,
+                    }
+                ),
+                _ws_event(
+                    {
+                        "type": "response.output_item.done",
+                        "response_id": "resp_ws_sa_1",
+                        "output_index": 1,
+                        "item": fc_1,
+                    }
+                ),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {"id": "resp_ws_sa_1", "status": "completed", "output": [rs_1, fc_1]},
+                    }
+                ),
+            ],
+            [
+                _ws_event({"type": "response.created", "response": {"id": "resp_ws_sa_2", "status": "in_progress"}}),
+                _ws_event(
+                    {
+                        "type": "response.output_item.done",
+                        "response_id": "resp_ws_sa_2",
+                        "output_index": 0,
+                        "item": rs_2,
+                    }
+                ),
+                _ws_event(
+                    {
+                        "type": "response.output_item.done",
+                        "response_id": "resp_ws_sa_2",
+                        "output_index": 1,
+                        "item": msg_2,
+                    }
+                ),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {"id": "resp_ws_sa_2", "status": "completed", "output": [rs_2, msg_2]},
+                    }
+                ),
+            ],
+            [
+                _ws_event({"type": "response.created", "response": {"id": "resp_ws_sa_3", "status": "in_progress"}}),
+                _ws_event(
+                    {
+                        "type": "response.output_item.done",
+                        "response_id": "resp_ws_sa_3",
+                        "output_index": 0,
+                        "item": msg_3,
+                    }
+                ),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {"id": "resp_ws_sa_3", "status": "completed", "output": [msg_3]},
+                    }
+                ),
+            ],
+            [
+                _ws_event({"type": "response.created", "response": {"id": "resp_ws_sa_4", "status": "in_progress"}}),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {"id": "resp_ws_sa_4", "status": "completed", "output": []},
+                    }
+                ),
+            ],
+        ],
+    )
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def fake_connect_proxy_websocket(self, headers, **kwargs):
+        del self, headers, kwargs
+        return SimpleNamespace(id="acct_ws_session_anchor_trim"), fake_upstream
+
+    async def fake_write_request_log(self, **kwargs):
+        del self, kwargs
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect_proxy_websocket)
+    monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+
+    user_1 = {"role": "user", "content": [{"type": "input_text", "text": "check date"}]}
+    fco_1 = {"type": "function_call_output", "call_id": "call_ws_sa_1", "output": "Wed"}
+    user_3 = {"role": "user", "content": [{"type": "input_text", "text": "thanks"}]}
+    synthetic_msg = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "local"}]}
+    user_4 = {"role": "user", "content": [{"type": "input_text", "text": "done"}]}
+
+    turn_1_input = [user_1]
+    turn_2_input = [*turn_1_input, rs_1, fc_1, fco_1]
+    turn_3_input = [*turn_2_input, rs_2, msg_2, user_3]
+    turn_4_input = [*turn_3_input, msg_3, synthetic_msg, user_4]
+
+    headers = {"session-id": "ws-session-anchor-trim-1", "thread-id": "ws-thread-anchor-trim-1"}
+    with TestClient(app_instance) as client:
+        with client.websocket_connect("/backend-api/codex/responses", headers=headers) as websocket:
+            for turn_input in (turn_1_input, turn_2_input, turn_3_input, turn_4_input):
+                websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "response.create",
+                            "model": "gpt-5.4",
+                            "instructions": "",
+                            "input": turn_input,
+                            "stream": True,
+                        }
+                    )
+                )
+                while json.loads(websocket.receive_text())["type"] != "response.completed":
+                    pass
+
+    assert len(fake_upstream.sent_text) == 4
+    sent_2 = json.loads(fake_upstream.sent_text[1])
+    assert sent_2["previous_response_id"] == "resp_ws_sa_1"
+    assert sent_2["input"] == [fco_1]
+
+    sent_3 = json.loads(fake_upstream.sent_text[2])
+    assert sent_3["previous_response_id"] == "resp_ws_sa_2"
+    assert sent_3["input"] == [user_3]
+
+    sent_4 = json.loads(fake_upstream.sent_text[3])
+    assert sent_4["previous_response_id"] == "resp_ws_sa_3"
+    assert sent_4["input"] == [synthetic_msg, user_4]
+
+
 def test_v1_responses_websocket_forwards_previous_response_id(app_instance, monkeypatch):
     fake_upstream = _FakeUpstreamWebSocket(
         [
@@ -15012,15 +15187,20 @@ def test_backend_responses_websocket_quota_replay_projects_verified_full_resend(
     assert len(first_upstream.sent_text) == 2
     anchored_payload = json.loads(first_upstream.sent_text[1])
     assert anchored_payload["previous_response_id"] == "resp_quota_anchor"
+    expected_anchored_input = (
+        [{"type": "item_reference", "id": "msg_elsewhere"}, assistant, failover.FOLLOW_UP_INPUT]
+        if resend_kind == "item_reference"
+        else [failover.FOLLOW_UP_INPUT]
+    )
     if resend_kind != "client_anchor":
-        assert anchored_payload["input"] == suffix
+        assert anchored_payload["input"] == expected_anchored_input
     if resend_kind in {"same_account_capacity", "same_account_close", "stale_anchor"}:
         _assert_ws_single_response_lifecycle_completed(events, disconnect)
         assert failover.connect_accounts == [failover.FIRST_ACCOUNT_ID, failover.FIRST_ACCOUNT_ID]
         replay = json.loads(recovered_upstream.sent_text[0])
         if resend_kind == "same_account_capacity":
             assert replay["previous_response_id"] == "resp_quota_anchor"
-            assert replay["input"] == suffix
+            assert replay["input"] == expected_anchored_input
             return
         assert "previous_response_id" not in replay
         assert replay["input"] == [failover.HISTORICAL_INPUT, *suffix]

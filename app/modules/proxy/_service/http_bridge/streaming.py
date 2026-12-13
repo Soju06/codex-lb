@@ -218,6 +218,7 @@ from app.modules.proxy._service.support import (
     _signal_propagated_capacity_startup_ready,
     _signal_propagated_capacity_startup_wait,
     _signal_propagated_responses_service_cleanup_ready,
+    _trim_replayed_completed_output_prefix,
     _ttft_event_visible_at,
     _WebSocketRequestState,
     configured_upstream_stream_transport,
@@ -3737,10 +3738,20 @@ class _HTTPBridgeStreamingMixin:
                         recovery_input = cast(list[JsonValue], recovery_payload.input)
                         recovery_anchor_input_count = len(recovery_input)
                         recovery_anchor_input_fingerprint = _fingerprint_input_items(recovery_input)
+                        recovery_suffix = recovery_input[durable_full_resend_anchor_count:]
+                        if (
+                            session.last_completed_output_items
+                            and durable_lookup.latest_response_id == session.last_completed_response_id
+                        ):
+                            recovery_suffix = _trim_replayed_completed_output_prefix(
+                                recovery_suffix,
+                                session.last_completed_output_items,
+                            )
+                        recovery_suffix = _trim_http_bridge_previous_response_input_items(recovery_suffix)
                         recovery_payload = recovery_payload.model_copy(
                             update={
                                 "previous_response_id": durable_lookup.latest_response_id,
-                                "input": recovery_input[durable_full_resend_anchor_count:],
+                                "input": recovery_suffix,
                             }
                         )
                         recovery_anchor_fence_response_id = durable_lookup.latest_response_id
@@ -3755,6 +3766,7 @@ class _HTTPBridgeStreamingMixin:
                         )
                         if durable_lookup.latest_response_id != session.last_completed_response_id:
                             session.last_pending_tool_calls = {}
+                            session.last_completed_output_items = ()
                         session.last_completed_response_id = durable_lookup.latest_response_id
                         session.last_completed_response_account_id = durable_lookup.account_id
                         session.last_completed_input_count = durable_full_resend_anchor_count
@@ -3915,6 +3927,7 @@ class _HTTPBridgeStreamingMixin:
                 # last completed response; a durable anchor pointing elsewhere
                 # must not trigger interrupted-output injection.
                 session.last_pending_tool_calls = {}
+                session.last_completed_output_items = ()
             session.last_completed_response_id = durable_lookup.latest_response_id
             # The durable anchor is owned by the durable session's account, which
             # may differ from this session's account after a failover. Record the
@@ -4063,12 +4076,22 @@ class _HTTPBridgeStreamingMixin:
                 store_context_trim_applied = True
                 store_context_original_count = len(incoming_input_list)
                 store_context_original_fingerprint = _fingerprint_input_items(incoming_input_list)
-                submit_payload = effective_payload.model_copy(update={"input": incoming_input_list[stored_count:]})
+                trimmed_suffix = incoming_input_list[stored_count:]
+                if (
+                    session.last_completed_output_items
+                    and effective_payload.previous_response_id == session.last_completed_response_id
+                ):
+                    trimmed_suffix = _trim_replayed_completed_output_prefix(
+                        trimmed_suffix,
+                        session.last_completed_output_items,
+                    )
+                trimmed_suffix = _trim_http_bridge_previous_response_input_items(trimmed_suffix)
+                submit_payload = effective_payload.model_copy(update={"input": trimmed_suffix})
                 logger.info(
                     "store_context_input_trimmed request_id=%s original_items=%s trimmed_to=%s previous_response_id=%s",
                     request_id,
                     store_context_original_count,
-                    store_context_original_count - stored_count,
+                    len(trimmed_suffix),
                     effective_payload.previous_response_id,
                 )
             else:

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import json
 import logging
 import re
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -85,6 +87,16 @@ _PENDING_TOOL_CALL_OUTPUT_ITEM_TYPE_BY_CALL_TYPE = {
 }
 _PENDING_TOOL_CALL_ITEM_TYPES = frozenset(_PENDING_TOOL_CALL_OUTPUT_ITEM_TYPE_BY_CALL_TYPE)
 _PENDING_TOOL_CALL_OUTPUT_ITEM_TYPES = frozenset(_PENDING_TOOL_CALL_OUTPUT_ITEM_TYPE_BY_CALL_TYPE.values())
+_COMPLETED_PREVIOUS_RESPONSE_OUTPUT_ITEM_TYPES = frozenset(
+    {
+        "reasoning",
+        "function_call",
+        "custom_tool_call",
+        "apply_patch_call",
+        "tool_search_call",
+        "web_search_call",
+    }
+)
 _TTFT_OUTPUT_ITEM_TYPES = _PENDING_TOOL_CALL_ITEM_TYPES - {"function_call"}
 # Upstream ``response.*`` events that prove the model already ran for a turn.
 # Both relay surfaces flip ``upstream_model_output_seen`` on them; in the
@@ -1060,6 +1072,14 @@ class _HTTPBridgeRetryCircuitAttemptSelection:
         return len(self.attempts) > 1
 
 
+@dataclass(frozen=True, slots=True)
+class _CompletedOutputItemSignature:
+    item_type: str
+    item_id: str | None
+    call_id: str | None
+    content_fingerprint: str | None
+
+
 @dataclass
 class _WebSocketRequestState:
     request_id: str
@@ -1374,6 +1394,7 @@ class _WebSocketRequestState:
     downstream_tool_call_identities: dict[str, str] = field(default_factory=dict)
     tool_call_manifest_invalid: bool = False
     seen_tool_call_keys: dict[ToolCallDedupeKey, None] = field(default_factory=dict)
+    completed_output_items: list[_CompletedOutputItemSignature] = field(default_factory=list)
     input_item_count: int = 0
     input_full_fingerprint: str | None = None
     api_key_reservation_last_touch_at: float = field(default_factory=time.monotonic)
@@ -1528,6 +1549,7 @@ class _HTTPBridgeSession:
     # ``last_completed_response_id`` at every setter.
     last_completed_response_account_id: str | None = None
     last_completed_input_prefix_fingerprint: str | None = None
+    last_completed_output_items: tuple[_CompletedOutputItemSignature, ...] = ()
     last_pending_tool_calls: dict[str, str] = field(default_factory=dict)
     durable_session_id: str | None = None
     durable_owner_epoch: int | None = None
@@ -1705,6 +1727,7 @@ class _WebSocketContinuityState:
     # context only when its request input covered it (see
     # ``_WebSocketRequestState.input_covers_anchor_context``).
     last_completed_input_covers_context: bool = False
+    last_completed_output_items: tuple[_CompletedOutputItemSignature, ...] = ()
     last_pending_function_call_ids: list[str] = field(default_factory=list)
     last_pending_tool_call_types: dict[str, str] = field(default_factory=dict)
     responses_lite_model: str | None = None
@@ -2291,3 +2314,200 @@ def configured_upstream_stream_transport(dashboard_settings: Any) -> str:
 def upstream_websocket_transport_recently_failed() -> bool:
     marked_at = _upstream_ws_transport_failure_at
     return marked_at is not None and time.monotonic() - marked_at < UPSTREAM_WS_TRANSPORT_FAILURE_TTL_SECONDS
+
+
+def _normalize_previous_response_output_item_type(item: Mapping[str, JsonValue]) -> str | None:
+    raw_type = item.get("type")
+    if raw_type is None:
+        return "message" if item.get("role") == "assistant" else None
+    if not isinstance(raw_type, str):
+        return None
+    if raw_type == "message":
+        return "message" if item.get("role") == "assistant" else None
+    if raw_type in _COMPLETED_PREVIOUS_RESPONSE_OUTPUT_ITEM_TYPES:
+        return raw_type
+    return None
+
+
+def _nonblank_output_item_identifier(value: JsonValue) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def _completed_output_item_content_fingerprint(
+    item: Mapping[str, JsonValue],
+    *,
+    item_type: str,
+) -> str | None:
+    content = item.get("content")
+    if content is None:
+        return None
+    role = item.get("role")
+    normalized_role = role if isinstance(role, str) else None
+    encoded = json.dumps(
+        [item_type, normalized_role, content],
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _completed_output_item_signature(item: JsonValue) -> _CompletedOutputItemSignature | None:
+    if not isinstance(item, Mapping):
+        return None
+    item_type = _normalize_previous_response_output_item_type(item)
+    if item_type is None:
+        return None
+    item_id = _nonblank_output_item_identifier(item.get("id"))
+    call_id = _nonblank_output_item_identifier(item.get("call_id"))
+    content_fingerprint = _completed_output_item_content_fingerprint(item, item_type=item_type)
+    return _CompletedOutputItemSignature(
+        item_type=item_type,
+        item_id=item_id,
+        call_id=call_id,
+        content_fingerprint=content_fingerprint,
+    )
+
+
+def _record_completed_output_item_done(
+    request_state: _WebSocketRequestState,
+    payload: Mapping[str, JsonValue] | None,
+) -> None:
+    if not isinstance(payload, Mapping):
+        return
+    signature = _completed_output_item_signature(payload.get("item"))
+    if signature is not None:
+        request_state.completed_output_items.append(signature)
+
+
+def _record_completed_output_items_from_response_payload(
+    request_state: _WebSocketRequestState,
+    payload: Mapping[str, JsonValue] | None,
+) -> None:
+    if not isinstance(payload, Mapping):
+        return
+    response = payload.get("response")
+    if not isinstance(response, Mapping):
+        return
+    output = response.get("output")
+    if not isinstance(output, list):
+        return
+    for item in output:
+        signature = _completed_output_item_signature(item)
+        if signature is not None:
+            request_state.completed_output_items.append(signature)
+
+
+def _input_item_matches_completed_output_signature(
+    item: JsonValue,
+    sig: _CompletedOutputItemSignature,
+) -> bool:
+    if not isinstance(item, dict):
+        return False
+    item_type = _normalize_previous_response_output_item_type(item)
+    if item_type != sig.item_type:
+        return False
+    item_id = _nonblank_output_item_identifier(item.get("id"))
+    call_id = _nonblank_output_item_identifier(item.get("call_id"))
+    if item_id is not None or call_id is not None:
+        if item_id is not None and sig.item_id is not None and item_id != sig.item_id:
+            return False
+        if call_id is not None and sig.call_id is not None and call_id != sig.call_id:
+            return False
+        id_matches = item_id is not None and item_id == sig.item_id
+        call_id_matches = call_id is not None and call_id == sig.call_id
+        return id_matches or call_id_matches
+    if sig.content_fingerprint is None:
+        return False
+    return _completed_output_item_content_fingerprint(item, item_type=item_type) == sig.content_fingerprint
+
+
+def _completed_output_tool_search_pairs_are_self_contained(
+    input_items: list[JsonValue],
+    prefix_end: int,
+) -> bool:
+    if not any(isinstance(item, dict) and item.get("type") == "tool_search_call" for item in input_items[:prefix_end]):
+        return True
+    suffix_call_ids = {
+        item.get("call_id")
+        for item in input_items[prefix_end:]
+        if isinstance(item, dict) and item.get("type") == "tool_search_call" and isinstance(item.get("call_id"), str)
+    }
+    first_suffix_call_output_index = len(input_items)
+    output_by_call_id: dict[str, tuple[int, dict[str, JsonValue]]] = {}
+    duplicate_output_call_ids: set[str] = set()
+    for output_index in range(prefix_end, len(input_items)):
+        output = input_items[output_index]
+        if not isinstance(output, dict) or output.get("type") != "tool_search_output":
+            continue
+        if "status" in output and not isinstance(output.get("status"), str):
+            return False
+        call_id = _nonblank_output_item_identifier(output.get("call_id"))
+        if call_id is None:
+            continue
+        if call_id in suffix_call_ids:
+            first_suffix_call_output_index = min(first_suffix_call_output_index, output_index)
+        if call_id in output_by_call_id:
+            duplicate_output_call_ids.add(call_id)
+        else:
+            output_by_call_id[call_id] = (output_index, output)
+
+    seen_call_ids: set[str] = set()
+    previous_output_index = -1
+    for call_index in range(prefix_end):
+        call = input_items[call_index]
+        if not isinstance(call, dict) or call.get("type") != "tool_search_call":
+            continue
+        if "status" in call and not isinstance(call.get("status"), str):
+            return False
+        if call.get("status") not in (None, "completed"):
+            return False
+        if call.get("execution") not in (None, "client"):
+            return False
+        call_id = _nonblank_output_item_identifier(call.get("call_id"))
+        if call_id is None or call_id in seen_call_ids or call_id in suffix_call_ids:
+            return False
+        seen_call_ids.add(call_id)
+        indexed_output = output_by_call_id.get(call_id)
+        if indexed_output is None or call_id in duplicate_output_call_ids:
+            return False
+        output_index, output = indexed_output
+        if not previous_output_index < output_index < first_suffix_call_output_index:
+            return False
+        previous_output_index = output_index
+        if output.get("status") not in (None, "completed", "failed"):
+            return False
+        if output.get("execution") not in (None, "client"):
+            return False
+    return True
+
+
+def _trim_replayed_completed_output_prefix(
+    input_items: list[JsonValue],
+    completed_output_items: Sequence[_CompletedOutputItemSignature],
+) -> list[JsonValue]:
+    """Strip replayed completed outputs from the head of an anchored input suffix."""
+    if not input_items or not completed_output_items:
+        return input_items
+    trim_end = 0
+    out_idx = 0
+    total_outputs = len(completed_output_items)
+    for item in input_items:
+        if out_idx >= total_outputs:
+            break
+        matched_idx: int | None = None
+        for candidate_idx in range(out_idx, total_outputs):
+            if _input_item_matches_completed_output_signature(item, completed_output_items[candidate_idx]):
+                matched_idx = candidate_idx
+                break
+        if matched_idx is None:
+            break
+        trim_end += 1
+        out_idx = matched_idx + 1
+    if trim_end == 0 or trim_end >= len(input_items):
+        return input_items
+    if not _completed_output_tool_search_pairs_are_self_contained(input_items, trim_end):
+        return input_items
+    return input_items[trim_end:]

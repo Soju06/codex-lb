@@ -3,7 +3,9 @@
 ## Purpose
 
 Define runtime portability contracts so resilience features degrade safely across supported operating systems.
+
 ## Requirements
+
 ### Requirement: Memory monitor startup remains portable across supported platforms
 
 The resilience memory monitor MUST NOT prevent application startup on platforms where Unix-specific standard-library modules are unavailable. The system MUST resolve RSS measurement through a platform-appropriate provider when one exists, and MUST fall back to treating memory pressure telemetry as unavailable instead of crashing when no provider is available.
@@ -91,3 +93,92 @@ The `codex-lb` server CLI SHALL accept integer main-listener ports in the inclus
 - **THEN** the CLI validates and forwards the flag value
 - **AND** the environment value does not replace it
 
+### Requirement: Read-only targeted session mismatch preview
+
+The CLI SHALL provide `codex-sessions metadata-mismatches --provider PROVIDER` with optional repeated `--session-id ID` and `--json`. It MUST accept only `openai` and `codex-lb`, compare session IDs in JSONL metadata under `sessions/` and `archived_sessions/` with `threads.id` and `threads.model_provider` in `state_*.sqlite`, and report sessions whose observed tags disagree. It MUST report unsupported observed tags without rewriting them. Preview MUST NOT create backups or change session files, database rows, or `config.toml`. Discovery MUST read at most 1 MiB per JSONL header and MUST NOT parse transcript bodies.
+
+#### Scenario: Preview cannot open a mounted SQLite database
+
+- **WHEN** a direct read reports that SQLite cannot open a state database
+- **THEN** preview MAY use a temporary read-only copy outside Codex home if it can hold SQLite-compatible locks on a clean rollback-mode source with its sidecars visible
+- **AND** preview MUST report the database path and fail if it cannot rule out a concurrent write or unincorporated journal state
+- **AND** confirmed repair MAY read the same verified snapshot when only the selected JSONL tags need correction
+- **AND** repair MUST stage required SQLite writes before changing session files
+- **AND** on a Linux directory mount that rejects a direct SQLite write, repair MAY update the selected rows on a verified rollback-mode copy and atomically replace the original while holding exclusive filesystem access
+- **AND** repair MUST refuse replacement if it cannot establish exclusive access, verify the original file identity, or rule out unincorporated journal state
+
+#### Scenario: Preview a split provider tag
+
+- **WHEN** a session has JSONL tag `openai` and SQLite tag `codex-lb` and the target is `codex-lb`
+- **THEN** preview reports the session ID and both observed tags without changing files
+- **AND** consistent unrelated sessions are absent from the mismatch list
+
+### Requirement: Confirmed session-scoped metadata repair
+
+The CLI SHALL provide `codex-sessions repair-metadata --provider PROVIDER --session-id ID --yes` with repeated session IDs and optional `--json`. Repair MUST require explicit `--yes`, reject missing IDs and unsupported observed tags before mutation, and modify only the selected sessions' provider fields. It MUST preserve transcript bytes, unrelated sessions and provider selection including `config.toml`. It MUST back up every planned JSONL file and SQLite database before any mutation, prefer hard-link JSONL backups with copy fallback, preserve exact pre-write JSONL bytes, and retain recoverable SQLite snapshots. It MUST abort when planned data changes, verify selected targets, and report failure with the backup location if a partial write occurs. JSON mode MUST emit one result on stdout and machine-readable phase progress on stderr during discovery, backup, rewrite, SQLite update and verification. Repair MUST NOT claim multi-file transactionality.
+
+#### Scenario: Repair only the selected session
+
+- **WHEN** a confirmed repair selects one inconsistent session
+- **THEN** all its supported observed tags equal the target after verification
+- **AND** exact pre-write backup evidence exists
+- **AND** unrelated sessions and configuration remain unchanged
+
+#### Scenario: Refuse unsafe inputs before writing
+
+- **WHEN** confirmation is absent, a selected ID is missing, an observed tag is unsupported, or a planned file changes before writing
+- **THEN** repair exits unsuccessfully without overwriting the unsafe target
+
+#### Scenario: Preserve recovery evidence on partial failure
+
+- **WHEN** a storage write or verification fails after backup
+- **THEN** repair exits unsuccessfully and identifies the retained backup location
+- **AND** it does not report successful repair
+
+### Requirement: Bounded whole-home retag plan
+
+Discovery MUST read at most 64 KiB per session and group SQLite provider counts once per eligible database. It MUST plan every consecutive leading provider record, including forked headers. If the metadata boundary cannot be established, retag MUST fail before writing. Dry runs MUST reuse counts. Writes MUST back up, atomically replace JSONL files, and verify only planned targets. Transcript bytes, configuration, unrelated sessions and WAL-aware backups MUST be preserved.
+
+#### Scenario: Large transcript dry run
+
+- **WHEN** retag previews a home containing supported leading metadata followed by large transcripts
+- **THEN** discovery reads at most 64 KiB from each JSONL file and one grouped count query from each eligible state database
+- **AND** discovery uses the existing `sessions` directory scope
+- **AND** the summary reports matching files and rows without a second scan or backup
+
+#### Scenario: Forked or resumed session with multiple headers
+
+- **GIVEN** a session starts with multiple provider-bearing headers
+- **WHEN** retag plans and applies that session
+- **THEN** all leading source-provider headers are replaced and the opaque tail is unchanged
+- **AND** an incomplete metadata prefix aborts discovery before backup or mutation
+
+#### Scenario: Confirmed planned mutation
+
+- **WHEN** an operator stops Codex and confirms retag
+- **THEN** the command creates recoverable JSONL and SQLite backups before writing
+- **AND** JSONL backups prefer hard links with a copy fallback
+- **AND** only planned metadata is rewritten and verified
+- **AND** transcript bytes, configuration and unrelated sessions remain unchanged
+
+### Requirement: Whole-home retag structured progress
+
+With `--progress-json`, retag MUST emit JSONL phase progress on stderr and keep the summary on stdout. After each phase begins or an item finishes, progress MUST report completed items and a total when known. Completion MUST use the planned target count. A closed reader MUST disable progress without interrupting writes. Failure after backup MUST report the retained path, using stdout if stderr closed, and MUST NOT report completion or automatic rollback.
+
+#### Scenario: Supervised retag
+
+- **WHEN** an operator runs retag with `--progress-json`
+- **THEN** stderr contains machine-readable phase progress without transcript contents
+- **AND** stdout retains the existing summary
+
+#### Scenario: Write failure after backup
+
+- **WHEN** a planned write fails after backups exist
+- **THEN** the command fails and reports the backup path for recovery
+- **AND** the diagnostic remains visible on stdout if the progress pipe closed
+
+#### Scenario: Progress reader closes
+
+- **WHEN** the structured-progress reader closes during a confirmed retag
+- **THEN** retag completes its planned writes and verification, preserves backups and prints its stdout summary
+- **AND** no further progress writes are attempted

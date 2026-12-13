@@ -16563,6 +16563,7 @@ def test_backend_responses_websocket_precreated_auth_replay_permanent_refresh_fa
     asyncio.run(_seed())
     opened_accounts: list[str] = []
     lease_events: list[tuple[str, str, str]] = []
+    stale_create_pressure_on_retry_select: list[tuple[int, int, float]] = []
     stale_create_pressure_when_healthy_acquired: list[tuple[int, int, float]] = []
 
     class _FakeSettingsCache:
@@ -16645,8 +16646,19 @@ def test_backend_responses_websocket_precreated_auth_replay_permanent_refresh_fa
             ],
         )
 
+    original_select = proxy_module.ProxyService._select_websocket_connect_account
     original_acquire = proxy_module.ProxyService._acquire_account_response_create_lease_or_overload
     original_release = proxy_module.LoadBalancer.release_account_lease
+
+    async def spy_select_connect_account(self, deadline, *, exclude_account_ids, **kwargs):
+        if stale_id in exclude_account_ids:
+            stale_create_pressure_on_retry_select.append(await self._load_balancer.account_pressure_snapshot(stale_id))
+        return await original_select(
+            self,
+            deadline,
+            exclude_account_ids=exclude_account_ids,
+            **kwargs,
+        )
 
     async def spy_acquire_create_lease(self, *, account_id, request_id, surface, concurrency_caps, **kwargs):
         lease = await original_acquire(
@@ -16676,6 +16688,11 @@ def test_backend_responses_websocket_precreated_auth_replay_permanent_refresh_fa
     monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
     monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
     monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh)
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_select_websocket_connect_account",
+        spy_select_connect_account,
+    )
     monkeypatch.setattr(proxy_module.ProxyService, "_open_upstream_websocket_with_budget", fake_open_upstream)
     monkeypatch.setattr(
         proxy_module.ProxyService,
@@ -16705,6 +16722,7 @@ def test_backend_responses_websocket_precreated_auth_replay_permanent_refresh_fa
     assert completed["type"] == "response.completed"
     assert completed["response"]["id"] == f"resp_{healthy_id}"
     assert opened_accounts == [stale_id, healthy_id]
+    assert stale_create_pressure_on_retry_select == [(0, 0, 0.0)]
     assert stale_create_pressure_when_healthy_acquired == [(0, 0, 0.0)]
     create_events = [(action, acct) for action, kind, acct in lease_events if kind == "response_create"]
     assert create_events == [

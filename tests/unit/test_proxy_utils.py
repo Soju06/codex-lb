@@ -29798,6 +29798,8 @@ async def test_connect_proxy_websocket_movable_forced_refresh_failover_releases_
     selected_accounts: list[str] = []
     opened_accounts: list[str] = []
     permanent_failures: list[tuple[str, str]] = []
+    first_create_pressure_on_retry_select: list[tuple[int, int, float]] = []
+    first_create_lease_on_retry_select: list[object | None] = []
 
     create_lease_a = await service._acquire_account_response_create_lease_or_overload(
         account_id=first_account.id,
@@ -29809,6 +29811,11 @@ async def test_connect_proxy_websocket_movable_forced_refresh_failover_releases_
 
     async def fake_select_connect_account(self, deadline, *, request_state, exclude_account_ids, **_rest):
         del self, deadline, _rest
+        if first_account.id in exclude_account_ids:
+            first_create_pressure_on_retry_select.append(
+                await service._load_balancer.account_pressure_snapshot(first_account.id)
+            )
+            first_create_lease_on_retry_select.append(request_state.account_response_create_lease)
         for candidate in (first_account, second_account):
             if candidate.id in exclude_account_ids:
                 continue
@@ -29880,6 +29887,8 @@ async def test_connect_proxy_websocket_movable_forced_refresh_failover_releases_
     assert selected_account == second_account
     assert selected_upstream is upstream
     assert selected_accounts == [first_account.id, second_account.id]
+    assert first_create_pressure_on_retry_select == [(0, 0, 0.0)]
+    assert first_create_lease_on_retry_select == [None]
     assert opened_accounts == [second_account.id]
     assert permanent_failures == expected_permanent_failures
     assert request_state.account_response_create_lease is None
@@ -29897,6 +29906,110 @@ async def test_connect_proxy_websocket_movable_forced_refresh_failover_releases_
     admission.release()
     response_create_gate.release()
     websocket_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_connect_proxy_websocket_failover_cancellation_while_releasing_create_lease_preserves_cleanup(
+    monkeypatch,
+):
+    """Cancellation while releasing A's create lease keeps request_state ownership so outer cleanup releases it."""
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    first_account = _make_account("acc_ws_cancel_create_lease_a")
+    create_lease_a = await service._acquire_account_response_create_lease_or_overload(
+        account_id=first_account.id,
+        request_id="ws_req_cancel_create_lease",
+        surface="websocket",
+        concurrency_caps=proxy_service.effective_account_concurrency_caps(),
+    )
+    assert create_lease_a is not None
+    assert await service._load_balancer.account_pressure_snapshot(first_account.id) == (1, 0, 0.0)
+
+    async def fake_select_connect_account(self, deadline, *, request_state, **_rest):
+        del self, deadline, _rest
+        request_state.websocket_stream_lease = await service._load_balancer.acquire_account_lease(
+            first_account.id,
+            kind="stream",
+            concurrency_caps=proxy_service.effective_account_concurrency_caps(),
+        )
+        return first_account
+
+    async def fake_ensure_fresh(account, *, force=False, timeout_seconds=None):
+        del timeout_seconds
+        if account.id == first_account.id and force:
+            raise proxy_service.RefreshError("refresh_token_invalidated", "Refresh token was revoked", True)
+        return account
+
+    original_release = service._load_balancer.release_account_lease
+    release_started = asyncio.Event()
+    allow_release = asyncio.Event()
+
+    async def blocking_release_account_lease(lease):
+        if lease is create_lease_a and not allow_release.is_set():
+            release_started.set()
+            await allow_release.wait()
+        await original_release(lease)
+
+    monkeypatch.setattr(proxy_service.ProxyService, "_select_websocket_connect_account", fake_select_connect_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", fake_ensure_fresh)
+    monkeypatch.setattr(service._load_balancer, "mark_permanent_failure", AsyncMock())
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", blocking_release_account_lease)
+
+    admission_gate = asyncio.Semaphore(1)
+    await admission_gate.acquire()
+    admission = AdmissionLease(admission_gate, stage="response_create", request_id="ws_req_cancel_create_lease")
+    response_create_gate = asyncio.Semaphore(1)
+    await response_create_gate.acquire()
+
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="ws_req_cancel_create_lease",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+        force_refresh_account_id=first_account.id,
+        preferred_account_id=first_account.id,
+        response_create_admission=admission,
+        response_create_gate=response_create_gate,
+        response_create_gate_acquired=True,
+        account_response_create_lease=create_lease_a,
+        account_response_create_release=service._load_balancer.release_account_lease,
+    )
+
+    websocket = cast(WebSocket, SimpleNamespace(send_text=AsyncMock()))
+    task = asyncio.create_task(
+        service._connect_proxy_websocket(
+            {},
+            sticky_key=None,
+            sticky_kind=None,
+            prefer_earlier_reset=False,
+            routing_strategy="usage_weighted",
+            model="gpt-5.4",
+            request_state=request_state,
+            api_key=None,
+            client_send_lock=anyio.Lock(),
+            websocket=websocket,
+        )
+    )
+    await asyncio.wait_for(release_started.wait(), timeout=1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert request_state.account_response_create_lease is create_lease_a
+    assert request_state.account_response_create_release is not None
+    assert await service._load_balancer.account_pressure_snapshot(first_account.id) == (1, 0, 0.0)
+
+    allow_release.set()
+    await websocket_mixin._release_websocket_response_create_ownership_for_cleanup(
+        request_state,
+        response_create_gate,
+    )
+    assert request_state.account_response_create_lease is None
+    assert request_state.account_response_create_release is None
+    assert await service._load_balancer.account_pressure_snapshot(first_account.id) == (0, 0, 0.0)
+    assert response_create_gate.locked() is False
+    assert admission_gate.locked() is False
 
 
 @pytest.mark.asyncio

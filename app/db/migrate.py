@@ -64,16 +64,30 @@ LEGACY_TO_REVISION: dict[str, str] = {
     migration_name: LEGACY_MIGRATION_TO_NEW_REVISION[migration_name] for migration_name in LEGACY_MIGRATION_ORDER
 }
 
-_BRANCHED_ENFORCEMENT_LEGACY_REVISION = "013_add_api_key_enforcement_fields"
-_BRANCHED_ENFORCEMENT_REPAIR_ANCESTOR = OLD_TO_NEW_REVISION_MAP[_BRANCHED_ENFORCEMENT_LEGACY_REVISION]
-_BRANCHED_ENFORCEMENT_DESCENDANT_REVISIONS = frozenset(
-    {
-        "20260225_000000_add_dashboard_settings_routing_strategy",
-        "20260228_020000_align_api_key_limit_enum_types",
-        "20260228_030000_add_api_firewall_allowlist",
-        "20260307_000000_add_api_key_enforcement_fields",
-    }
-)
+
+def _resolve_remapped_revisions(
+    script_directory: ScriptDirectory,
+    current_revisions: Sequence[str],
+) -> tuple[str, ...]:
+    remapped_set = {OLD_TO_NEW_REVISION_MAP.get(revision, revision) for revision in current_revisions}
+    if len(remapped_set) <= 1:
+        return tuple(sorted(remapped_set))
+
+    if not any(revision in OLD_TO_NEW_REVISION_MAP for revision in current_revisions):
+        return tuple(sorted(remapped_set))
+
+    # A legacy branch stamp that remaps to an ancestor of another active stamp
+    # overlaps in Alembic's upgrade planner unless collapsed to the surviving
+    # descendant.
+    strict_ancestors: set[str] = set()
+    for revision in remapped_set:
+        for ancestor in script_directory.iterate_revisions(revision, "base"):
+            if ancestor.revision and ancestor.revision != revision:
+                strict_ancestors.add(ancestor.revision)
+
+    return tuple(sorted(revision for revision in remapped_set if revision not in strict_ancestors))
+
+
 _MANUAL_DRIFT_INDEX_REQUIREMENTS: dict[str, frozenset[str]] = {
     "usage_history": frozenset(
         {
@@ -92,6 +106,7 @@ _MANUAL_DRIFT_INDEX_REQUIREMENTS: dict[str, frozenset[str]] = {
             "idx_logs_model_effort_time",
             "idx_logs_status_error_time",
             "idx_logs_source_requested_at",
+            "idx_logs_model_source_deleted",
             "idx_logs_dash_usage_covering",
             "idx_logs_missing_cost",
             "idx_logs_live_api_key",
@@ -484,16 +499,8 @@ def _remap_legacy_alembic_revisions(config: Config) -> tuple[str, ...]:
                 f"unsupported={','.join(unsupported)}"
             )
 
-        remapped_set = {OLD_TO_NEW_REVISION_MAP.get(revision, revision) for revision in current_revisions}
-
-        if (
-            _BRANCHED_ENFORCEMENT_LEGACY_REVISION in current_revisions
-            and _BRANCHED_ENFORCEMENT_REPAIR_ANCESTOR in remapped_set
-            and remapped_set & _BRANCHED_ENFORCEMENT_DESCENDANT_REVISIONS
-        ):
-            remapped_set.discard(_BRANCHED_ENFORCEMENT_REPAIR_ANCESTOR)
-
-        remapped = tuple(sorted(remapped_set))
+        script_directory = ScriptDirectory.from_config(config)
+        remapped = _resolve_remapped_revisions(script_directory, current_revisions)
         if remapped == current_revisions:
             return ()
 
@@ -757,9 +764,10 @@ def _pending_revisions(config: Config, current_revisions: Sequence[str], revisio
 
     script_directory = ScriptDirectory.from_config(config)
     known = _known_revisions(config)
-    resolved_current = tuple(_remapped(item) for item in current_revisions)
-    if any(item not in known for item in resolved_current):
+    mapped = {_remapped(item) for item in current_revisions}
+    if any(item not in known for item in mapped):
         return frozenset()
+    resolved_current = _resolve_remapped_revisions(script_directory, current_revisions)
     try:
         # Alembic annotates ``current_rev`` as ``str``, but ``command.upgrade``
         # itself hands it the migration context's *tuple* of heads and the
@@ -1197,6 +1205,16 @@ def _parse_args() -> argparse.Namespace:
     stamp_parser = subparsers.add_parser("stamp", help="Set current revision without running migrations.")
     stamp_parser.add_argument("revision")
 
+    compact_parser = subparsers.add_parser("compact", help="Plan or execute safe file-backed SQLite compaction.")
+    compact_mode = compact_parser.add_mutually_exclusive_group(required=True)
+    compact_mode.add_argument("--dry-run", action="store_true", help="Report reclaimable space without mutation.")
+    compact_mode.add_argument("--execute", action="store_true", help="Build, verify, and install a compacted database.")
+    compact_parser.add_argument(
+        "--confirm-stopped",
+        action="store_true",
+        help="Acknowledge that every codex-lb replica using the database is stopped.",
+    )
+
     return parser.parse_args()
 
 
@@ -1249,6 +1267,30 @@ def main() -> None:
     if args.command == "stamp":
         stamp_revision(database_url, args.revision)
         print(f"stamped={args.revision}")
+        return
+
+    if args.command == "compact":
+        from app.db.compact import execute_sqlite_compaction, plan_sqlite_compaction
+
+        if args.dry_run:
+            plan = plan_sqlite_compaction(database_url)
+            print(f"source={plan.source}")
+            print(f"source_bytes={plan.source_bytes}")
+            print(f"page_size={plan.page_size}")
+            print(f"page_count={plan.page_count}")
+            print(f"freelist_pages={plan.freelist_pages}")
+            print(f"reclaimable_bytes={plan.reclaimable_bytes}")
+            print(f"auto_vacuum={plan.auto_vacuum}")
+            print(f"free_bytes={plan.free_bytes}")
+            print(f"required_free_bytes={plan.required_free_bytes}")
+            return
+        outcome = execute_sqlite_compaction(
+            database_url,
+            confirm_stopped=bool(args.confirm_stopped),
+        )
+        print(f"backup={outcome.backup}")
+        print(f"source_bytes_after={outcome.source_bytes_after}")
+        print(f"reclaimed_bytes={outcome.reclaimed_bytes}")
         return
 
     if args.command == "wait-for-head":

@@ -89,7 +89,10 @@ def _input_items(body: dict[str, JsonValue] | None) -> list[JsonValue]:
 
 
 def _ciphertext(item: JsonValue) -> str | None:
-    if not isinstance(item, dict) or item.get("type") not in _ENCRYPTED_ITEM_TYPES:
+    if not isinstance(item, dict):
+        return None
+    item_type = item.get("type")
+    if not isinstance(item_type, str) or item_type not in _ENCRYPTED_ITEM_TYPES:
         return None
     value = item.get("encrypted_content")
     return value if isinstance(value, str) and value else None

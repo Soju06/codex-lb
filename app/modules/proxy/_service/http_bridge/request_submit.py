@@ -5378,7 +5378,8 @@ class _HTTPBridgeRequestSubmitMixin:
             )
             if not staged and added_to_pending and request_state in session.pending_requests:
                 session.pending_requests.remove(request_state)
-                session.queued_request_count = max(0, session.queued_request_count - 1)
+                if _http_bridge_request_counts_against_queue(request_state):
+                    session.queued_request_count = max(0, session.queued_request_count - 1)
         if not staged:
             return False
         _clear_websocket_deferred_reasoning_downstream_texts(request_state)
@@ -5395,7 +5396,8 @@ class _HTTPBridgeRequestSubmitMixin:
             async with session.pending_lock:
                 if request_state in session.pending_requests:
                     session.pending_requests.remove(request_state)
-                    session.queued_request_count = max(0, session.queued_request_count - 1)
+                    if _http_bridge_request_counts_against_queue(request_state):
+                        session.queued_request_count = max(0, session.queued_request_count - 1)
             (
                 request_state.response_id,
                 request_state.response_event_count,

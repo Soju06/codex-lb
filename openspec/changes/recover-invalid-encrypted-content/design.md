@@ -19,5 +19,5 @@ Non-goals: decrypting or re-encrypting reasoning, moving the conversation to ano
 ## Risks / Trade-offs
 
 - The model loses the dropped reasoning/compaction state for the affected turns; visible messages and tool calls are kept. A dropped compaction item loses the summary it carried.
-- The set is process-local. After a restart, or on another bridge instance, the first request fails once more and is then recovered by the replay.
+- The set is process-local. After a restart, or on another bridge instance, the first request fails once more and is then recovered by the replay unless staging or reconnecting the replay fails before sending, in which case the original `invalid_encrypted_content` error is returned (while the rejected digests remain recorded for later turns).
 - Tests use a fake upstream websocket; they prove routing, replay and stripping, not upstream cryptographic behavior.

@@ -8,6 +8,7 @@ from typing import Any, cast
 import aiohttp
 import pytest
 from aiohttp.client_reqrep import ConnectionKey
+from multidict import CIMultiDict
 from python_socks import ProxyType
 
 from app.core.clients import codex as codex_module
@@ -235,6 +236,108 @@ async def test_routed_request_prefers_native_single_endpoint_attempt(
     assert request.connect_timeout_seconds == 7
     assert request.response_head_timeout_seconds == 30
     assert request.sse is native_sse
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_available", [False, True])
+async def test_stream_without_headers_requests_identity(route: ResolvedUpstreamRoute, native_available: bool) -> None:
+    session = _Session()
+    native = _NativeClient(request_results=[] if native_available else [NativeEgressUnavailable("missing helper")])
+    client = CodexClient(session, native_egress_client=cast(Any, native))
+    await client.request_with_route_metadata(
+        "POST",
+        "https://upstream.test/responses",
+        route=route,
+        buffer_response=False,
+        native_sse=NativeSseOptions(3, 1024, interpret_responses=True),
+    )
+    headers = native.request_calls[0].headers if native_available else session.calls[0]["headers"]
+    assert CIMultiDict(headers or {}).getall("Accept-Encoding", []) == ["identity"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_multidict", [False, True])
+async def test_stream_fallback_preserves_repeated_headers(route: ResolvedUpstreamRoute, as_multidict: bool) -> None:
+    session = _Session()
+    client = CodexClient(session, native_egress_client=cast(Any, _NativeClient()))
+    headers = [("X-Tag", "first"), ("accept-encoding", "gzip"), ("x-tag", "second"), ("Accept-Encoding", "br")]
+    await client.request_with_route_metadata(
+        "POST",
+        "https://upstream.test/responses",
+        route=route,
+        headers=CIMultiDict(headers) if as_multidict else headers,
+        buffer_response=False,
+        native_sse=NativeSseOptions(3, 1024, interpret_responses=True),
+    )
+    forwarded = session.calls[0]["headers"]
+    assert len({name for name, _ in forwarded if name.lower() == "x-tag"}) == 1
+    sent = CIMultiDict(forwarded)
+    assert sent.getall("Accept-Encoding") == ["identity"]
+    assert sent.getall("X-Tag") == ["first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_routed_stream_request_uses_identity_response_encoding(
+    route: ResolvedUpstreamRoute,
+) -> None:
+    native = _NativeClient()
+    client = CodexClient(_Session(), native_egress_client=cast(Any, native))
+
+    await client.request_with_route_metadata(
+        "POST",
+        "https://upstream.test/responses",
+        route=route,
+        json={"input": "hello"},
+        headers={"Accept-Encoding": "gzip, br, zstd"},
+        buffer_response=False,
+        native_sse=NativeSseOptions(3, 1024, interpret_responses=True),
+    )
+
+    request = native.request_calls[0]
+    assert {name.lower(): value for name, value in request.headers.items()}["accept-encoding"] == "identity"
+
+
+@pytest.mark.asyncio
+async def test_routed_stream_fallback_uses_same_identity_headers(route: ResolvedUpstreamRoute) -> None:
+    session = _Session()
+    native = _NativeClient(request_results=[NativeEgressUnavailable("missing helper")])
+    client = CodexClient(session, native_egress_client=cast(Any, native))
+
+    await client.request_with_route_metadata(
+        "POST",
+        "https://upstream.test/responses",
+        route=route,
+        json={"input": "hello"},
+        headers={"Accept-Encoding": "gzip, br, zstd"},
+        buffer_response=False,
+        native_sse=NativeSseOptions(3, 1024, interpret_responses=True),
+    )
+
+    forwarded = session.calls[0]["headers"]
+    assert {name.lower(): value for name, value in forwarded.items()}["accept-encoding"] == "identity"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "native_sse",
+    [None, NativeSseOptions(3, 1024), NativeSseOptions(3, 1024, content_type_aware=True, collect_compact=True)],
+)
+async def test_non_responses_stream_requests_preserve_compression_header(
+    route: ResolvedUpstreamRoute, native_sse: NativeSseOptions | None
+) -> None:
+    native = _NativeClient()
+    client = CodexClient(_Session(), native_egress_client=cast(Any, native))
+
+    await client.request_with_route_metadata(
+        "POST",
+        "https://upstream.test/responses/compact",
+        route=route,
+        headers={"Accept-Encoding": "gzip"},
+        buffer_response=native_sse is None,
+        native_sse=native_sse,
+    )
+
+    assert native.request_calls[0].headers["Accept-Encoding"] == "gzip"
 
 
 @pytest.mark.asyncio
@@ -894,7 +997,9 @@ async def test_websocket_success_returns_caller_owned_entered_context(
     assert result.websocket is session.context.websocket
     assert result.context is session.context
 
-    await result.context.__aexit__(None, None, None)
+    context = result.context
+    assert context is not None
+    await context.__aexit__(None, None, None)
 
     assert session.context.exited is True
 
@@ -953,7 +1058,9 @@ async def test_socks_websocket_uses_proxy_connector_and_closes_session(
     assert "proxy" not in session.calls[0]
     assert result.websocket is session.context.websocket
 
-    await result.context.__aexit__(None, None, None)
+    context = result.context
+    assert context is not None
+    await context.__aexit__(None, None, None)
 
     assert session.context.exited is True
     assert session.closed is True
@@ -1077,3 +1184,131 @@ async def test_socks_proxy_connector_reuses_shared_ssl_context() -> None:
     finally:
         await connector.close()
         _reset_shared_ssl_context()
+
+
+@pytest.mark.asyncio
+async def test_routed_native_get_dispatch_timeout_never_falls_back(route: ResolvedUpstreamRoute) -> None:
+    session = _Session()
+    native = _NativeClient(
+        request_results=[
+            NativeEgressTransportError(
+                "native helper command dispatch timed out",
+                failure_phase="helper_write",
+                retryable_same_contract=False,
+                is_dispatch_timeout=True,
+            ),
+            _Response(headers={"content-type": "application/json"}),
+        ]
+    )
+    client = CodexClient(session, native_egress_client=cast(Any, native))
+
+    with pytest.raises(CodexTransportError) as exc_info:
+        await client.request_with_route_metadata("GET", "https://upstream.test/usage", route=route)
+
+    assert exc_info.value.failure_phase == "helper_write"
+    assert exc_info.value.error_code == "proxy_network_unavailable"
+    assert exc_info.value.is_dispatch_timeout is True
+    assert exc_info.value.retryable_same_contract is False
+    assert len(native.request_calls) == 1
+    assert len(session.calls) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("buffer_response", [False, True])
+async def test_request_via_socks_proxy_closes_session_on_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+    buffer_response: bool,
+) -> None:
+    close_calls = 0
+
+    class _FakeSession:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            raise asyncio.CancelledError
+
+        async def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+
+    monkeypatch.setattr(codex_module, "_socks_proxy_connector", lambda endpoint: object())
+    monkeypatch.setattr(codex_module.aiohttp, "ClientSession", _FakeSession)
+
+    endpoint = ResolvedProxyEndpoint("ep_1", "socks5h", "proxy.test", 1080)
+    with pytest.raises(asyncio.CancelledError):
+        await codex_module._request_via_socks_proxy(
+            "POST",
+            "https://api.example.test/responses",
+            endpoint,
+            buffer_response=buffer_response,
+        )
+
+    assert close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_request_via_socks_proxy_unbuffered_transfers_session_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    close_calls = 0
+    raw_response = object()
+
+    class _FakeSession:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            return raw_response
+
+        async def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+
+    monkeypatch.setattr(codex_module, "_socks_proxy_connector", lambda endpoint: object())
+    monkeypatch.setattr(codex_module.aiohttp, "ClientSession", _FakeSession)
+
+    endpoint = ResolvedProxyEndpoint("ep_1", "socks5h", "proxy.test", 1080)
+    response = await codex_module._request_via_socks_proxy(
+        "POST",
+        "https://api.example.test/responses",
+        endpoint,
+        buffer_response=False,
+    )
+
+    assert isinstance(response, codex_module._SessionOwnedResponse)
+    assert close_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_exhausted_fallback_transport_error_carries_last_attempted_route(
+    route: ResolvedUpstreamRoute,
+) -> None:
+    client = CodexClient(_ProxyConnectFailureSession(fail_all=True))
+
+    with pytest.raises(CodexTransportError) as exc_info:
+        await client.request_with_route_metadata(
+            "POST",
+            "https://upstream.test",
+            route=route,
+            buffer_response=False,
+            json={"x": 1},
+        )
+
+    assert exc_info.value.route is not None
+    assert exc_info.value.route.endpoint_id == "ep_2"
+    assert exc_info.value.fallback_used is True
+
+
+@pytest.mark.asyncio
+async def test_exhausted_websocket_fallback_transport_error_carries_last_attempted_route(
+    route: ResolvedUpstreamRoute,
+) -> None:
+    client = CodexClient(_WsFailSession())
+
+    with pytest.raises(CodexTransportError) as exc_info:
+        await client.open_ws_with_route_metadata("wss://upstream.test", route=route)
+
+    assert exc_info.value.route is not None
+    assert exc_info.value.route.endpoint_id == "ep_2"
+    assert exc_info.value.fallback_used is True

@@ -60,6 +60,14 @@
 - Emergency toggle:
   - `CODEX_LB_DATABASE_ALEMBIC_AUTO_REMAP_ENABLED=false` disables auto-remap.
 
+## Guarded image rollback guidance
+
+Issue #1470 separates recovery hints from the general data-phase runner. The unknown-revision error explains metadata-only stamping without changing the fail-closed upgrade guard. The stamp command must run in a build containing both revisions because Alembic resolves the current revision before changing it.
+
+An optional added column is a possible compatible example, after testing old-image reads and writes on a disposable copy. Added constraints, changed data meanings or incomplete backfills can still invalidate that route. Stamping cannot reverse those changes or end an interrupted database transaction. Preserve current data and encryption keys before recovery.
+
+The [operator sequence](../../../docs/database.md#recovering-an-image-rollback-with-an-unknown-revision) covers transaction completion, backup, compatibility proof, exact revision selection and verification before traffic resumes. See [the requirement](spec.md#requirement-guarded-recovery-guidance-for-unknown-revisions).
+
 ## September overflow and transport merge
 
 The subscription-overflow and transport-sentinel revisions both descended from

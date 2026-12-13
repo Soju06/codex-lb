@@ -6,6 +6,23 @@ This capability implements OpenAI-compatible behavior for `POST /v1/responses`, 
 
 See `openspec/specs/responses-api-compat/spec.md` for normative requirements.
 
+## Idle Codex upstream loss
+
+After a completed response, an idle physical upstream can lose the context
+that the client's next delta assumes. The proxy signals that loss by closing
+the Codex downstream with code 1012. A connection identity protects a newer
+shared continuity anchor from being retired by an older connection's close.
+Durable account ownership remains intact.
+
+For example, after response A completes, its upstream closes while no new
+request is pending. The downstream reconnects and sends the full conversation
+without an injected response-A anchor. This does not recover context that the
+client no longer has; a delta alone must still follow existing fail-closed
+continuity rules. Public OpenAI-compatible routes and active requests retain
+their existing lifecycle behavior.
+
+A turn received during an idle close may still be awaiting preparation or admission. Registration shares the pending lock with the close decision and checks the disconnected state before dispatch; the registered state then uses normal scope cleanup.
+
 ## Rationale and Decisions
 
 - **Responses as canonical wire format:** Internally we treat Responses as the source of truth to avoid divergent streaming semantics.
@@ -151,6 +168,20 @@ This distinction matters for quota and cost accounting: codex-lb prices the
 request from the effective billable `serviceTier`, not from the requested tier
 when upstream reports a different actual tier.
 
+## Live HTTP bridge event delivery
+
+Each bridge request can retain live events up to twice the existing upstream
+frame limit, within the shared 256 MiB process budget. The shared reader
+publishes synchronously and continues processing sibling requests. Overflow
+revokes the affected request's queue. The consumer can drain its retained
+prefix, an explicit failure, and EOS. Durable settlement and transcript replay
+retain their existing ownership and limits.
+
+Buffered reads remove their item synchronously. Empty reads use a future in
+the consumer task so a cancelled wake cannot lose an item. Explicit detachment
+releases unread payloads after the completion claimant finishes. Bridge
+WebSockets use ordinary native transport selection.
+
 ## Include Allowlist (Reference)
 
 - `code_interpreter_call.outputs`
@@ -158,8 +189,13 @@ when upstream reports a different actual tier.
 - `file_search_call.results`
 - `message.input_image.image_url`
 - `message.output_text.logprobs`
+- `output.encrypted_content`
 - `reasoning.encrypted_content`
 - `web_search_call.action.sources`
+
+The output selector is additive: clients may request it alongside reasoning encryption.
+The proxy forwards the selector unchanged and continues to reject unknown include values.
+The allowlist change does not alter encrypted item handling or account routing.
 
 ## Failure Modes
 
@@ -218,6 +254,53 @@ Because the delta cannot stand alone, codex-lb returns a sanitized
 retry once with full local history. If the original request already contained a
 self-contained full resend, codex-lb instead reconnects and replays that body
 without the rejected anchor.
+
+## Direct external compact forwarding
+
+Explicit compact requests use the configured Responses source when native
+continuity or an uploaded file does not pin the request to subscription accounts,
+provided the selected model declares `supports_compaction: true` (missing
+`supports_compaction: true` returns `400 compaction_unsupported` without
+contacting the source). Once forwarded, if the source lacks `/responses/compact`
+(returning 404 or 405), the proxy also translates that response into
+`400 compaction_unsupported` without fallback.
+For example, `/v1/responses/compact` for an external model can succeed with no
+subscription accounts when the model declares compact support and the source
+endpoint succeeds.
+
+The source receives conversation history, opaque compaction state, and tool
+definitions that survive the regular Responses capability filter. For example,
+`supports_search_tool: true` allows the current web-search tool definition.
+A completed web-search call in history remains available for compaction
+regardless of that flag. Admission uses the filtered outgoing payload. The
+existing source dispatcher owns concurrency, disconnect handling, settlement
+and redaction. Native compact ownership and serialization stay in the native
+service.
+
+Responses capability does not guarantee provider compact support. Source
+responses with status 404 or 405 are translated by the proxy into a `400
+compaction_unsupported` response without fallback, rather than returned as
+source errors. This feature covers explicit compact endpoints; terminal-trigger
+and overflow-pinned compaction retain their existing behavior. It supplies no
+provider history store or tool translator.
+See issue [#2318](https://github.com/Soju06/codex-lb/issues/2318) and the requirements
+in [spec.md](spec.md).
+
+## Subagent messages after HTTP bridge replacement
+
+Codex can append an `agent_message` when a subagent interrupts generation.
+Treating that input as an unsupported replay suffix caused complete cumulative
+requests to receive an old socket's `store=false` anchor. The replacement socket
+then rejected the anchor, even though the client had supplied enough history.
+
+The same-owner context proof recognizes a well-formed agent message after
+retained assistant output or an exactly settled durable tool-call manifest.
+For example, `[stored user input, custom call, matching output, agent message]`
+can start on a replacement socket using the original input and encrypted
+content. A missing output cannot be filled in by the agent message. The proof
+does not make the payload portable: unavailable-owner fallback and retirement
+cannot move that original body to another account. Account-neutral recovery
+retains its separate eligibility and projection rules.
 
 ## Previous-response replay owner fencing
 
@@ -283,6 +366,12 @@ OpenSpec change first.
 - Websocket/Codex CLI tier verification runbook: `openspec/specs/responses-api-compat/ops.md`
 
 
+## Scheduled retry cleanup races
+
+Scheduled cleanup compares the selected observation timestamp, admission generation, failure count and null-safe failure detail before deletion. For example, an old row at generation 3 survives if a replay claims generation 4 after cleanup selected it, even when the timestamp still meets the age cutoff. A conditional-delete miss ends that cleanup pass after its selected batch; the next scheduled pass applies the normal retention rules to the surviving state. See the scheduled cleanup requirement in [spec.md](spec.md).
+
+This uses existing columns and does not establish leased-receipt lifetime protection. The receipt lifecycle and stranded-owner and success-versus-claim policy decisions remain separate in #2271 and PR #1954.
+
 ## HTTP continuation promotion
 
 Healthy native HTTP requests use normal policy. The proxy cannot infer every
@@ -323,6 +412,47 @@ accepted or delivery-ambiguous owner forwards retain their settlement owner.
 Context bindings do not span yields because startup probes and consumers may
 advance the stream from different tasks.
 
+### Image-bypass requirement history
+
+Provenance of `Requirement: Responses input images bypass the HTTP bridge`,
+kept with the image-bypass description above. Each step narrowed or clarified
+the clause. None reversed an earlier one. The bypass trigger itself has changed
+only once, in `keep-replayed-history-images-on-http-bridge` (#2503).
+
+| Date | Commit | Change to `Requirement: Responses input images bypass the HTTP bridge` | Cause |
+|---|---|---|---|
+| 2026-06-03 | `bcd63c827` (#903) | Added: bypass for "any `input_image` part in top-level input items, nested message content, or tool output content", "over the raw HTTP Responses stream path" | Live beta: an invalid inline PNG held a bridge pending slot until timeout |
+| 2026-06-05 | `fb8800f46` (#930) | Code only: the bypass condition gains `image_generation_request` | Restore Codex image-generation tool |
+| 2026-07-13 | `07c6babe4` (#1252) | Synced into the main spec unchanged | Bulk archive |
+| 2026-09-11 | `cb21daaed` (#2386) | "raw HTTP" became "raw (non-bridge)"; added "MUST NOT by itself pin the upstream stream transport". The bypass trigger was unchanged | #2363: image threads pinned to upstream HTTP |
+| 2026-09-26 | `keep-replayed-history-images-on-http-bridge` (#2503) | Bypass trigger narrowed: external URL anywhere, any image in the current turn, or `image_generation` | Replayed history keeps a session off the bridge permanently; #2425 |
+
+Example: turn N of a full-history client. The screenshot came from a tool
+several turns ago:
+
+```json
+{"model": "gpt-6-luna", "prompt_cache_key": "k", "input": [
+  {"role": "user", "content": "look at the page"},
+  {"type": "function_call", "call_id": "c1", "name": "screenshot", "arguments": "{}"},
+  {"type": "function_call_output", "call_id": "c1",
+   "output": [{"type": "input_image", "image_url": "data:image/png;base64,iVBOR..."}]},
+  {"role": "assistant", "content": [{"type": "output_text", "text": "I see a form."}]},
+  {"role": "user", "content": "now submit it"}
+]}
+```
+
+- Before: `bypass reason=image`, raw path, and `upstream_transport='auto'` in
+  the request log. This repeats on every later turn.
+- After: the current turn is the final user message and holds no image, so the
+  request stays on the bridge. If the tool output with the screenshot were the
+  last item, that one request would bypass. The next turn would not.
+
+Failure modes kept with the clause: a client that sends new images without any
+model-output item before them (single-shot) still bypasses; this is the #903
+behavior. An external URL in history bypasses forever. This is intended: the
+upstream WebSocket does not accept it, and the bridge guard does not see nested
+URLs.
+
 ## Health persistence after a terminal response
 
 A failed account-error health write must not replace a Responses terminal that the client already received. For example, a quota failure followed by a database error must retain the original quota terminal and log the health failure. The retry loop contains ordinary post-terminal health exceptions after reservation settlement; it preserves cancellation and pre-terminal retry decisions. Issue #2033 has both a public `/v1/responses` regression and stream-handler coverage for keyed owner continuations. The implementation and excluded pre-terminal setups are recorded in `openspec/changes/archive/2026-09-10-fix-post-terminal-health-failures/context.md`.
@@ -337,9 +467,52 @@ Local failure events and locally assigned response IDs are separate facts. `Pars
 
 Canonical background JSON acknowledgements with status `queued` or `in_progress` carry the same authoritative response identity as SSE lifecycle events. The lifecycle parser includes both, and the HTTP relay keeps queued events on the parsed path. For example, a two-account request receiving a queued acknowledgement can immediately route a same-process continuation to its known account while its originating log is pending. An in-progress event following token output has the same ownership behavior. The provider still decides whether unfinished work can be continued.
 
+## Local quarantine cleanup and durable adoption
+
+The [cleanup requirements](spec.md#requirement-completion-cleanup-distinguishes-local-failures-from-durable-adoption) distinguish a response's local failure cutoff from the durable evidence it later adopts. A cutoff captured only after loading can erase a concurrent first strike; moving every fence earlier instead delays durable-only cleanup. Keeping both authorities preserves the existing settlement and registration timing.
+
+For example, a local poison arm at time 100 with deadline 700 keeps deadline 700 after a longer durable poison contribution is settled. A first strike recorded during the same completion remains count 1, so the next timeout can reach the existing threshold. A verified replay retains the origin's older cutoff, including when a same-key completion load revokes durable poison before final cleanup.
+
+This change retains the poison-preserving soft cap and TTL behavior. It does not classify unrelated keys as poisoned when the registry fills; broader overflow and unconditional memory-bound choices remain separate.
+
+## Owner-forward SSE framing
+
+The [owner-forward framing contract](spec.md#requirement-owner-forward-http-streams-preserve-sse-event-boundaries)
+uses the canonical CR/LF separator detector while retaining the bridge's own
+scheduler and request budget. For example, a created event ending in
+`\r\n\r\n` followed by a completed event now reaches the origin as two events
+before EOF. A trailing CR can dispatch immediately; the following LF, if any,
+belongs to that ending rather than the next event.
+
+Malformed UTF-8 decodes as U+FFFD, including final unterminated bytes; downstream
+JSON validation still applies. Valid multi-byte UTF-8 split across chunks was
+already buffered safely and remains intact. Ordinary owners emit LF, making
+this compatibility hardening for the receiver. No migration, operator setting,
+account-selection change, or new event-size policy is involved.
+
 ## Detached retirement sweep deadline
 
 Issue #2149 bounds aggregate detached-session lock waiting during request finalization. A sweep shares five seconds: if its first attempt consumes three seconds, the next receives two, and later attempts stop at expiry. Deferred generations remain tracked for later requests and their lifecycle owners. The deadline does not cancel resource-close owners or replace their existing close timeout.
+
+## Poisoned generated-turn-state fallback
+
+An exact turn-state alias can refer to an older same-account durable record
+while session acquisition falls back to the native thread key (or a legacy
+session key). The retry circuit's poison quarantine or abandonment tombstone
+on that destination must participate in full-resend anchor planning. Otherwise
+planning trims a complete client history against the old anchor and submission
+rejects it on the destination, causing the next full resend to repeat the loop.
+
+For example, old turn-state row T retains a 240-item prefix while thread B has
+abandoned that anchor. A verified 244-item full resend must reach the original
+account with all 244 items, without an injected anchor. A cumulative resend
+whose suffix omits the prior assistant output is not a safe fresh resend: it
+retains the anchor and fails closed rather than silently losing context. A
+delta still needs its prior context; explicit client anchors, sibling keys,
+and other API-key scopes retain their existing behavior. The submit-time fence
+still handles evidence that arrives after planning, including a recently
+cached miss; this change does not remove that final race check or merge
+historical durable records.
 
 ## Routed file transport failover
 
@@ -351,3 +524,11 @@ Finalization may issue several upstream polls within one downstream call. A refu
 ## Ready transcript backlog
 
 The background spooler continues bounded passes while eligible events remain, giving each operation one batch per pass. For example, 320 events queued before the first pass at batch size 32 require ten writes, without nine extra flush-interval waits. This changes backlog scheduling; paced-event coalescing and terminal persistence retain their existing behavior. See the [backlog regression coverage](../../changes/archive/2026-09-10-drain-ready-http-bridge-spool/verification.md#regression-proof).
+
+## Owner-bound native HTTP tool history
+
+The native tool resend requirement in [spec.md](spec.md) extends context verification on the same durable owner. For example, a completed assistant commentary followed by `function_call` and its matching `function_call_output` can accompany native timestamp metadata. When the persisted prefix fingerprint and complete response-bound call manifest match, a replacement HTTP bridge forwards the original history without reusing a dead response ID.
+
+The temporary validation view strips replayed namespace labels and native metadata only for tool-lifecycle checks. It is never sent upstream; reasoning, compaction, leading historical controls, metadata, instructions and cache identity remain in the original body. The normal wire serializer still applies. An unknown manifest, missing parallel result, malformed item or changed prefix does not qualify.
+
+This proof does not make the body account-neutral. An unavailable owner fails closed rather than falling back to another account, including when quarantine suppresses anchor injection. Explicit stale-anchor recovery retains the operation fence, no-visible-output check and single-replay limit. Agent-message suffixes and prefix-settled cross-account replay are separate concerns.

@@ -156,7 +156,12 @@ from app.core.openai.images import (
     V1ImagesEditsForm,
     V1ImagesGenerationsRequest,
 )
-from app.core.openai.model_registry import UpstreamModel, get_model_registry, is_public_model
+from app.core.openai.model_registry import (
+    UpstreamModel,
+    get_model_registry,
+    is_codex_shell_command_model,
+    is_public_model,
+)
 from app.core.openai.models import (
     CompactResponsePayload,
     CompactResponseResult,
@@ -1357,14 +1362,19 @@ async def responses(
         # The ordinary lookup itself missed (continuity suppression means an
         # enabled source claimed the model, so the disabled probe must not
         # override the recorded subscription anchor).
-        disabled_denial = await _disabled_model_source_denial(
-            request,
-            responses_payload.model,
-            api_key,
-            route="responses",
-            raw_model=raw_source_model,
-            require_streaming=not backend_non_streaming_requested,
-        )
+        try:
+            disabled_denial = await _disabled_model_source_denial(
+                request,
+                responses_payload.model,
+                api_key,
+                route="responses",
+                raw_model=raw_source_model,
+                require_streaming=not backend_non_streaming_requested,
+                context=context,
+                previous_response_id=responses_payload.previous_response_id,
+            )
+        except ProxyResponseError as exc:
+            return _logged_error_json_response(request, exc.status_code, exc.payload)
         if disabled_denial is not None:
             return disabled_denial
     if source is None:
@@ -1464,11 +1474,11 @@ async def responses_websocket(
         if transport_denial is not None:
             await websocket.send_denial_response(transport_denial)
             return
-    client_turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(websocket.headers)
+    turn_state_header_present = proxy_affinity_module._turn_state_header_present(websocket.headers)
     turn_state = proxy_affinity_module.ensure_downstream_turn_state(websocket.headers)
     await websocket.accept(headers=proxy_affinity_module.build_downstream_turn_state_accept_headers(turn_state))
     forwarded_headers = dict(websocket.headers)
-    if client_turn_state is None and CODEX_0150_RESPONSES_WEBSOCKET_WIRE_PROFILE.synthesized_turn_state_header:
+    if not turn_state_header_present and CODEX_0150_RESPONSES_WEBSOCKET_WIRE_PROFILE.synthesized_turn_state_header:
         forwarded_headers["x-codex-turn-state"] = turn_state
     await context.service.proxy_responses_websocket(
         websocket,
@@ -1477,7 +1487,7 @@ async def responses_websocket(
         openai_cache_affinity=True,
         api_key=api_key,
         client_ip=resolve_request_client_host(websocket),
-        synthesized_turn_state=turn_state if client_turn_state is None else None,
+        synthesized_turn_state=turn_state if not turn_state_header_present else None,
         capability_header_values=capability_header_values,
     )
 
@@ -1566,14 +1576,19 @@ async def v1_responses(
         # The ordinary lookup itself missed (continuity suppression means an
         # enabled source claimed the model, so the disabled probe must not
         # override the recorded subscription anchor).
-        disabled_denial = await _disabled_model_source_denial(
-            request,
-            responses_payload.model,
-            api_key,
-            route="responses",
-            raw_model=raw_source_model,
-            require_streaming=responses_payload.stream is True,
-        )
+        try:
+            disabled_denial = await _disabled_model_source_denial(
+                request,
+                responses_payload.model,
+                api_key,
+                route="responses",
+                raw_model=raw_source_model,
+                require_streaming=responses_payload.stream is True,
+                context=context,
+                previous_response_id=responses_payload.previous_response_id,
+            )
+        except ProxyResponseError as exc:
+            return _logged_error_json_response(request, exc.status_code, exc.payload)
         if disabled_denial is not None:
             return disabled_denial
     if source is None:
@@ -1854,11 +1869,11 @@ async def v1_responses_websocket(
         if transport_denial is not None:
             await websocket.send_denial_response(transport_denial)
             return
-    client_turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(websocket.headers)
+    turn_state_header_present = proxy_affinity_module._turn_state_header_present(websocket.headers)
     turn_state = proxy_affinity_module.ensure_downstream_turn_state(websocket.headers)
     await websocket.accept(headers=proxy_affinity_module.build_downstream_turn_state_accept_headers(turn_state))
     forwarded_headers = dict(websocket.headers)
-    if client_turn_state is None and CODEX_0150_RESPONSES_WEBSOCKET_WIRE_PROFILE.synthesized_turn_state_header:
+    if not turn_state_header_present and CODEX_0150_RESPONSES_WEBSOCKET_WIRE_PROFILE.synthesized_turn_state_header:
         forwarded_headers["x-codex-turn-state"] = turn_state
     await context.service.proxy_responses_websocket(
         websocket,
@@ -1867,7 +1882,7 @@ async def v1_responses_websocket(
         openai_cache_affinity=True,
         api_key=api_key,
         client_ip=resolve_request_client_host(websocket),
-        synthesized_turn_state=turn_state if client_turn_state is None else None,
+        synthesized_turn_state=turn_state if not turn_state_header_present else None,
         capability_header_values=capability_header_values,
     )
 
@@ -4265,7 +4280,7 @@ async def _build_codex_models_response_body(
             entry = _to_codex_model_entry(model, context_window_overrides=context_window_overrides)
             entries.append(entry)
             seen_slugs.add(slug)
-            if model.supported_in_api and entry.visibility == "list":
+            if is_public_model(model, allowed_models) and entry.visibility == "list":
                 data.append(
                     _to_model_list_item(
                         slug,
@@ -4282,7 +4297,7 @@ async def _build_codex_models_response_body(
         )
         entries.append(entry)
         seen_slugs.add(slug)
-        if model.supported_in_api and entry.visibility == "list":
+        if is_public_model(model, allowed_models) and entry.visibility == "list":
             data.append(
                 _to_model_list_item(
                     slug,
@@ -4493,9 +4508,7 @@ def _codex_model_visibility_allowed_models(api_key: ApiKeyData | None) -> set[st
 
 
 def _is_codex_backend_catalog_model(model: UpstreamModel) -> bool:
-    if model.supported_in_api:
-        return True
-    return model.raw.get("shell_type") == "shell_command"
+    return model.supported_in_api or is_codex_shell_command_model(model)
 
 
 _CODEX_WIRE_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
@@ -5093,10 +5106,10 @@ async def _select_responses_model_source_with_continuity(
     """Select a source unless recorded subscription continuity owns the anchor.
 
     Returns ``(selection, continuity_suppressed)``. ``continuity_suppressed``
-    is ``True`` only when an enabled source claimed the model but a recorded
-    subscription owner for ``previous_response_id`` pinned the turn to a
-    subscription account instead. Callers use it to tell that case apart from
-    a genuine lookup miss: only a genuine miss may consult the disabled-source
+    is ``True`` when a recorded subscription owner for the turn state or
+    ``previous_response_id`` pinned the turn to a subscription account instead
+    of an enabled model source. Callers use it to tell that case apart from a
+    genuine lookup miss: only a genuine miss may consult the disabled-source
     denial, because a continuity-suppressed turn already has a subscription
     anchor that must keep being served.
     """
@@ -5106,6 +5119,23 @@ async def _select_responses_model_source_with_continuity(
         raw_model=raw_model,
         require_streaming=require_streaming,
     )
+    if source_selection is None and payload.previous_response_id is None:
+        return None, False
+
+    turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(request.headers)
+    if turn_state is not None:
+        turn_state_owner_account_id = await context.service._resolve_compact_turn_state_owner(
+            turn_state=turn_state,
+            api_key=api_key,
+            # Synthetic markers are compatibility placeholders when their
+            # bridge alias is unavailable; non-synthetic client values remain
+            # hard continuity constraints.
+            fail_on_missing=not proxy_affinity_module._is_synthesized_turn_state(turn_state),
+        )
+        payload._codex_lb_turn_state_owner_account_id = turn_state_owner_account_id
+        payload._codex_lb_turn_state_owner_lookup_completed = True
+        if turn_state_owner_account_id is not None:
+            return None, True
     if source_selection is None or payload.previous_response_id is None:
         return source_selection, False
     if await _has_recorded_subscription_previous_response_owner(request, payload, context, api_key):
@@ -5247,6 +5277,8 @@ async def _disabled_model_source_denial(
     raw_model: str | None = None,
     require_streaming: bool = False,
     headers: Mapping[str, str] | None = None,
+    context: ProxyContext | None = None,
+    previous_response_id: str | None = None,
 ) -> JSONResponse | None:
     """Refuse a request whose model source exists but is switched off.
 
@@ -5283,6 +5315,25 @@ async def _disabled_model_source_denial(
     )
     if selection is None:
         return None
+    if route == "responses" and context is not None:
+        turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(request.headers)
+        if turn_state is not None:
+            turn_state_owner_account_id = await context.service._resolve_compact_turn_state_owner(
+                turn_state=turn_state,
+                api_key=api_key,
+                fail_on_missing=not proxy_affinity_module._is_synthesized_turn_state(turn_state),
+            )
+            if turn_state_owner_account_id is not None:
+                return None
+        if previous_response_id is not None:
+            owner_account_id = await context.service._resolve_websocket_previous_response_owner(
+                previous_response_id=previous_response_id,
+                api_key=api_key,
+                session_id=proxy_affinity_module._owner_lookup_session_id_from_headers(request.headers),
+                surface="http_source_route",
+            )
+            if owner_account_id is not None:
+                return None
     source, matched_model = selection
     # The source name is operator-facing configuration, not a client-visible
     # identifier, so the envelope names the model and the condition only.
@@ -9855,6 +9906,9 @@ async def _normalize_public_responses_stream(
             if normalized_payload is None:
                 continue
             event_type = classify_event_type(normalized_payload)
+            if enforce_openai_sdk_contract and event_type == "codex_lb.warning":
+                yield format_sse_event(normalized_payload)
+                continue
             synthetic_created = None
             if (
                 enforce_openai_sdk_contract
@@ -10282,6 +10336,7 @@ def _normalize_public_stream_payload(
         enforce_openai_sdk_contract
         and isinstance(event_type, str)
         and event_type != "error"
+        and event_type != "codex_lb.warning"
         and not event_type.startswith("response.")
     ):
         return None, None

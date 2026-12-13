@@ -237,6 +237,27 @@ export CODEX_LB_API_KEY="sk-clb-..."   # key from dashboard
 codex
 ```
 
+### Desktop app: restoring Dot (optional)
+
+Some Codex desktop builds hide the Dot sidebar entry when `model_provider` is set to a custom provider ID such as `codex-lb`. In [issue #2669](https://github.com/Soju06/codex-lb/issues/2669), a user reported that keeping the built-in `openai` provider ID and pointing it at codex-lb brought Dot back while coding requests still routed through codex-lb. See the [Responses API compatibility context](https://github.com/Soju06/codex-lb/blob/main/openspec/specs/responses-api-compat/context.md#codex-desktop-restoring-dot) for the owning capability notes.
+
+Use this only for a trusted, loopback-only proxy with API key auth disabled, with Codex signed in to ChatGPT. It does not carry over an API key or custom headers from the inactive provider block, so if you use [API key auth](api-keys.md), keep your existing configuration and do not disable authentication to apply this.
+
+1. Back up `~/.codex/config.toml`.
+2. Set these top-level keys, above any `[table]` header:
+
+   ```toml
+   model_provider = "openai"
+   openai_base_url = "http://127.0.0.1:2455/backend-api/codex"
+   ```
+
+3. Keep your existing `[model_providers.codex-lb]` block so you can roll back.
+4. Let active work finish, then fully quit and reopen the desktop app.
+
+To roll back, restore your previous `model_provider` and `openai_base_url` values and restart the app. Changing the provider ID affects provider-filtered history lists: when switching to this `openai` recipe, you can retag prior `codex-lb` sessions with `codex-lb codex-sessions retag --from codex-lb --to openai --dry-run`, review the match count, and then apply with `--yes`. If you roll back to `codex-lb`, note that running the reverse command (`--from openai --to codex-lb`) is not a selective undo: it retags **all** sessions tagged `openai`, including sessions that already had `openai` before this workaround (moving those to `codex-lb` and out of `openai`-filtered history). Always run `--dry-run` first and review the match count; a real `--yes` run creates a backup under `backups/provider-retag/` in the selected Codex home (`~/.codex` by default, or the `--codex-home` directory passed to the command) before changing any files, and restoring that backup undoes the entire run. Restoring the backup overwrites the matched session files, `session_index.jsonl`, and `state_*.sqlite` databases with their pre-retag contents, so any later changes are lost—with Codex stopped, copy the current `sessions/` directory, `session_index.jsonl`, and each `state_*.sqlite`, `state_*.sqlite-wal`, and `state_*.sqlite-shm` file that exists out of the selected Codex home before restoring; after that copy completes, for each `state_*.sqlite` database present in the backup directory, remove only its `state_<name>.sqlite-wal` and `state_<name>.sqlite-shm` files from the selected Codex home before copying that backup database into place so unmatched databases keep their live WAL and SHM sidecars. See [session retagging](#migrating-from-direct-openai-session-retagging) for backups and details.
+
+Reported on the macOS desktop app (build 26.1021.31345) with codex-lb 1.24.0. Not verified on other platforms or builds, and native voice was not tested.
+
 ### Verify WebSocket transport
 
 Use a one-off debug run:

@@ -46,6 +46,10 @@ and databases. There is no automatic rollback or cross-file transaction. Keep
 the client stopped and use the retained originals for recovery. Restoring a
 backup overwrites the matched session files, `session_index.jsonl`, and
 `state_*.sqlite` databases with their pre-retag contents, so any later changes
-are lost; copy the current `sessions/` directory, `session_index.jsonl`, and
-`state_*.sqlite` files out of the selected `~/.codex` home before restoring.
+are lost; with Codex stopped, copy the current `sessions/` directory,
+`session_index.jsonl`, and each `state_*.sqlite`, `state_*.sqlite-wal`, and
+`state_*.sqlite-shm` file that exists out of the selected `~/.codex` home before
+restoring. After that copy completes, remove any `state_*.sqlite-wal` and
+`state_*.sqlite-shm` files from `~/.codex` before copying the backup databases
+into place.
 Hard links do not protect against another process writing the old inode in place.

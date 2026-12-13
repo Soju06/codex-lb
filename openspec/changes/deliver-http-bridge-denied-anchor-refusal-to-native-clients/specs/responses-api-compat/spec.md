@@ -4,7 +4,8 @@
 
 For a native Codex HTTP/SSE Responses request, an upstream transport timeout or
 stream EOF without a terminal Responses event MUST terminate the downstream
-stream without synthesizing `response.failed`, `error`, or `[DONE]`. The proxy
+stream without synthesizing `response.failed`, `error`, or `[DONE]` when the
+retry policy has not confirmed give-up. The proxy
 MUST still execute reservation, request-log, account-health, and owned-resource
 cleanup before propagating the termination. Non-native and OpenAI-compatible
 clients MUST retain the existing stable terminal-error shaping.
@@ -31,7 +32,7 @@ deliberate, because not all of them are provably pre-dispatch.
 #### Scenario: Native Codex sees a truncated SSE lifecycle
 
 - **GIVEN** a native Codex HTTP request has received a non-terminal SSE event
-- **WHEN** upstream closes without a terminal event
+- **WHEN** upstream closes without a terminal event and the retry policy has not confirmed give-up
 - **THEN** downstream closes without a synthetic terminal event or `[DONE]`
 - **AND** proxy cleanup and failure accounting still complete
 

@@ -1996,6 +1996,16 @@
         "test",
         "doc"
       ]
+    },
+    {
+      "login": "infectiousstupidity",
+      "name": "infectiousstupidity",
+      "avatar_url": "https://avatars.githubusercontent.com/u/95038003?v=4",
+      "profile": "https://github.com/infectiousstupidity",
+      "contributions": [
+        "code",
+        "test"
+      ]
     }
   ],
   "contributorsPerLine": 7,

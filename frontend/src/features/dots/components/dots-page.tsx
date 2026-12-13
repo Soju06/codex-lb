@@ -1,18 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Bot,
+  ArrowUp,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   ExternalLink,
   Layers,
   Link2,
   Loader2,
+  PanelLeft,
   PlugZap,
   RefreshCw,
-  Send,
   Settings2,
   Sparkles,
-  Trash2,
+  Square,
+  SquarePen,
   Unplug,
   X,
   Zap,
@@ -95,32 +98,6 @@ type DotMessage = {
   updated_at: number;
 };
 
-const SLOT_ACCENTS = [
-  {
-    ring: "from-emerald-400 to-teal-500",
-    glow: "shadow-emerald-500/30",
-    pill: "bg-emerald-500/15 text-emerald-500 border-emerald-500/30",
-    dot: "bg-emerald-500",
-  },
-  {
-    ring: "from-sky-400 to-indigo-500",
-    glow: "shadow-sky-500/30",
-    pill: "bg-sky-500/15 text-sky-500 border-sky-500/30",
-    dot: "bg-sky-500",
-  },
-  {
-    ring: "from-violet-400 to-fuchsia-500",
-    glow: "shadow-violet-500/30",
-    pill: "bg-violet-500/15 text-violet-500 border-violet-500/30",
-    dot: "bg-violet-500",
-  },
-];
-
-function accentFor(slotKey: string) {
-  const idx = Math.max(0, (parseInt(slotKey, 10) || 1) - 1) % SLOT_ACCENTS.length;
-  return SLOT_ACCENTS[idx];
-}
-
 function readCookie(name: string): string | null {
   const match = document.cookie.match(new RegExp(`(?:^|; )${name}=([^;]*)`));
   return match ? decodeURIComponent(match[1]) : null;
@@ -162,78 +139,101 @@ function formatReset(iso: string | null): string {
   return `${remMins}m`;
 }
 
-function pctBarColor(pct: number | null): string {
-  if (pct === null) return "bg-muted-foreground/30";
+function shortEmail(email: string): string {
+  const at = email.indexOf("@");
+  return at > 0 ? email.slice(0, at) : email;
+}
+
+function pctBarTone(pct: number | null): string {
+  if (pct === null) return "bg-foreground/20";
   if (pct >= 50) return "bg-emerald-500";
   if (pct >= 20) return "bg-amber-500";
   return "bg-rose-500";
 }
 
-function DotOrb({
-  slotKey,
+/** Minimalist OpenAI-style breathing Dot emblem */
+function OpenAIDotEmblem({
   status,
   size = "md",
 }: {
-  slotKey: string;
-  status: DotSlot["connectionStatus"];
-  size?: "sm" | "md" | "lg";
+  status: DotSlot["connectionStatus"] | "pool";
+  size?: "xs" | "sm" | "md" | "lg";
 }) {
-  const accent = accentFor(slotKey);
-  const dims = size === "lg" ? "h-11 w-11" : size === "sm" ? "h-7 w-7" : "h-9 w-9";
-  const iconSize = size === "lg" ? "h-5 w-5" : size === "sm" ? "h-3.5 w-3.5" : "h-4 w-4";
-  const online = status === "ready" || status === "busy";
+  const dims =
+    size === "lg"
+      ? "h-11 w-11"
+      : size === "md"
+        ? "h-7 w-7"
+        : size === "sm"
+          ? "h-6 w-6"
+          : "h-4 w-4";
+  const inner =
+    size === "lg"
+      ? "h-4 w-4"
+      : size === "md"
+        ? "h-2.5 w-2.5"
+        : size === "sm"
+          ? "h-2 w-2"
+          : "h-1.5 w-1.5";
+
+  const isBusy = status === "busy";
+  const isReady = status === "ready" || status === "pool";
+  const isOAuth = status === "oauth_connected";
 
   return (
-    <div className={`relative inline-flex shrink-0 items-center justify-center rounded-full ${dims}`}>
-      {status === "busy" && (
-        <span className={`absolute inset-0 animate-ping rounded-full bg-gradient-to-tr ${accent.ring} opacity-35`} />
+    <span
+      className={`relative inline-flex shrink-0 items-center justify-center rounded-full border transition-all ${dims} ${
+        isReady || isBusy
+          ? "border-foreground/15 bg-foreground text-background shadow-xs"
+          : isOAuth
+            ? "border-sky-500/40 bg-sky-500/10 text-sky-500"
+            : "border-border bg-muted/60 text-muted-foreground"
+      }`}
+    >
+      {isBusy && (
+        <span className="absolute inset-0 animate-ping rounded-full bg-foreground/25" />
       )}
-      <div
-        className={`relative flex h-full w-full items-center justify-center rounded-full border ${
-          online
-            ? `border-transparent bg-gradient-to-tr ${accent.ring} text-white shadow-md ${accent.glow}`
-            : status === "oauth_connected"
-              ? "border-sky-500/40 bg-sky-500/15 text-sky-500"
-              : "border-border bg-muted/70 text-muted-foreground"
-        }`}
-      >
-        <Bot className={iconSize} />
-      </div>
       <span
-        className={`absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-card ${
-          status === "ready"
-            ? "bg-emerald-500"
-            : status === "busy"
-              ? "bg-amber-400 animate-pulse"
-              : status === "oauth_connected"
+        className={`rounded-full ${inner} ${
+          isBusy
+            ? "bg-emerald-400 animate-pulse"
+            : isReady
+              ? "bg-background"
+              : isOAuth
                 ? "bg-sky-500"
-                : "bg-muted-foreground/40"
+                : "bg-muted-foreground/45"
         }`}
       />
-    </div>
+      {(isReady || isBusy) && size !== "xs" && (
+        <span
+          className={`absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full border border-background ${
+            isBusy ? "bg-amber-400" : "bg-emerald-500"
+          }`}
+        />
+      )}
+    </span>
   );
 }
 
-function CopyRow({ label, value, mono = true }: { label: string; value: string; mono?: boolean }) {
+function CopyLine({ label, value, mono = true }: { label: string; value: string; mono?: boolean }) {
   const [copied, setCopied] = useState(false);
-  const onCopy = () => {
+  const copy = () => {
     void navigator.clipboard.writeText(value);
     setCopied(true);
-    toast.success(`${label} copiado`);
+    toast.success("Copiado al portapapeles");
     setTimeout(() => setCopied(false), 1400);
   };
   return (
-    <div className="space-y-1">
-      <div className="text-[11px] font-medium text-muted-foreground">{label}</div>
-      <div className="flex items-center gap-1.5 rounded-lg border bg-muted/40 px-2.5 py-1.5">
+    <div className="space-y-1.5">
+      <div className="text-xs font-medium text-muted-foreground">{label}</div>
+      <div className="flex items-center gap-2 rounded-xl border border-border/80 bg-muted/40 px-3 py-2">
         <span className={`flex-1 truncate text-xs ${mono ? "font-mono" : ""}`} title={value}>
           {value}
         </span>
         <button
           type="button"
-          onClick={onCopy}
-          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md hover:bg-muted"
-          title={`Copiar ${label}`}
+          onClick={copy}
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
         >
           {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
         </button>
@@ -242,12 +242,58 @@ function CopyRow({ label, value, mono = true }: { label: string; value: string; 
   );
 }
 
+function ThinkingAccordion({
+  progress,
+  active,
+}: {
+  progress: DotProgress[];
+  active: boolean;
+}) {
+  const [open, setOpen] = useState(active);
+  if (progress.length === 0 && !active) return null;
+
+  return (
+    <div className="mb-2">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition hover:text-foreground"
+      >
+        {active ? (
+          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+        ) : open ? (
+          <ChevronDown className="h-3.5 w-3.5" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5" />
+        )}
+        <span>
+          {active
+            ? progress.length > 0
+              ? progress[progress.length - 1].text
+              : "Pensando..."
+            : `Razonó en ${progress.length} ${progress.length === 1 ? "paso" : "pasos"}`}
+        </span>
+      </button>
+      {open && progress.length > 0 && (
+        <div className="mt-2 space-y-1.5 border-l border-border pl-3 text-xs text-muted-foreground">
+          {progress.map((p, idx) => (
+            <div key={p.idempotency_key || idx} className="leading-relaxed">
+              {p.text}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function DotsPage() {
   const [overview, setOverview] = useState<DotsOverview | null>(null);
   const [messages, setMessages] = useState<DotMessage[]>([]);
   const [loading, setLoading] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   const [publicUrlInput, setPublicUrlInput] = useState("");
-  const [showTunnelBar, setShowTunnelBar] = useState(false);
+  const [showUrlEdit, setShowUrlEdit] = useState(false);
   const [tunnelBusy, setTunnelBusy] = useState(false);
   const [showManualOAuth, setShowManualOAuth] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
@@ -257,6 +303,7 @@ export function DotsPage() {
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const loadAll = useCallback(async (silent = false) => {
     try {
@@ -267,7 +314,6 @@ export function DotsPage() {
       ]);
       setOverview(ov);
       setPublicUrlInput((prev) => (prev === "" && ov.config.publicBaseUrl ? ov.config.publicBaseUrl : prev));
-      if (!ov.config.publicBaseUrl && !silent) setShowTunnelBar(true);
       setMessages(msgs.messages);
     } catch (err) {
       if (!silent) toast.error(err instanceof Error ? err.message : "Error cargando Dots");
@@ -323,7 +369,7 @@ export function DotsPage() {
       });
       setOverview(ov);
       if (ov.config.publicBaseUrl) setPublicUrlInput(ov.config.publicBaseUrl);
-      toast.success(running ? "Túnel apagado" : `Túnel listo: ${ov.config.publicBaseUrl}`);
+      toast.success(running ? "Túnel detenido" : "Túnel HTTPS listo");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "No se pudo iniciar el túnel");
     } finally {
@@ -339,10 +385,10 @@ export function DotsPage() {
         body: JSON.stringify({ publicBaseUrl: publicUrlInput }),
       });
       setOverview(ov);
-      setShowTunnelBar(false);
-      toast.success("URL pública HTTPS guardada");
+      setShowUrlEdit(false);
+      toast.success("URL guardada");
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "No se pudo guardar");
+      toast.error(err instanceof Error ? err.message : "Error guardando URL");
     } finally {
       setSavingConfig(false);
     }
@@ -351,6 +397,7 @@ export function DotsPage() {
   const handleOpenSetup = (slot: DotSlot) => {
     setSetupSlotKey(slot.slotKey);
     setRedirectUriDraft(slot.redirectUri || "");
+    setShowManualOAuth(false);
   };
 
   const handleSaveSlot = async (slotKey: string) => {
@@ -360,9 +407,9 @@ export function DotsPage() {
         body: JSON.stringify({ redirectUri: redirectUriDraft }),
       });
       setOverview(ov);
-      toast.success(`Conector Dot #${slotKey} actualizado`);
+      toast.success(`Dot #${slotKey} actualizado`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Error guardando conector");
+      toast.error(err instanceof Error ? err.message : "Error guardando");
     }
   };
 
@@ -376,9 +423,8 @@ export function DotsPage() {
     }
   };
 
-  const handleSend = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    const text = prompt.trim();
+  const handleSend = async (customText?: string) => {
+    const text = (customText ?? prompt).trim();
     if (!text || sending) return;
     setSending(true);
     try {
@@ -386,7 +432,10 @@ export function DotsPage() {
         method: "POST",
         body: JSON.stringify({ text, target }),
       });
-      setPrompt("");
+      if (!customText) {
+        setPrompt("");
+        if (textareaRef.current) textareaRef.current.style.height = "auto";
+      }
       setMessages((prev) => {
         const ids = new Set(prev.map((m) => m.request_id));
         return [...prev, ...res.messages.filter((m) => !ids.has(m.request_id))];
@@ -401,9 +450,8 @@ export function DotsPage() {
   const handleCancel = async (requestId: string) => {
     try {
       await dotsFetch(`/api/dots/messages/${requestId}/cancel`, { method: "POST" });
-      toast.info("Solicitud cancelada");
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Error al cancelar");
+      toast.error(err instanceof Error ? err.message : "Error cancelando");
     }
   };
 
@@ -411,7 +459,7 @@ export function DotsPage() {
     try {
       await dotsFetch("/api/dots/messages", { method: "DELETE" });
       setMessages([]);
-      toast.success("Conversación limpiada");
+      toast.success("Nuevo hilo listo");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error limpiando");
     }
@@ -422,526 +470,608 @@ export function DotsPage() {
   const activeSetupSlot = slots.find((s) => s.slotKey === setupSlotKey) ?? null;
   const visibleMessages =
     target === "auto" || target === "all" ? messages : messages.filter((m) => m.slot_key === target);
+  const activeRequest = visibleMessages.find((m) => m.status === "pending" || m.status === "in_progress");
+
+  const renderComposer = (centered: boolean) => (
+    <div className={`w-full ${centered ? "max-w-2xl" : "mx-auto max-w-3xl"}`}>
+      <div className="rounded-[26px] border border-border/80 bg-muted/45 px-4 pt-3 pb-2.5 shadow-sm transition focus-within:border-foreground/25 focus-within:bg-muted/60">
+        <textarea
+          ref={textareaRef}
+          rows={1}
+          value={prompt}
+          onChange={(e) => {
+            setPrompt(e.target.value);
+            e.target.style.height = "auto";
+            e.target.style.height = `${Math.min(e.target.scrollHeight, 180)}px`;
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              void handleSend();
+            }
+          }}
+          placeholder={
+            target === "auto"
+              ? "Pregunta cualquier cosa (Auto elige el Dot con más cuota)..."
+              : target === "all"
+                ? "Envía una tarea a los 3 Dots a la vez..."
+                : `Escribe a Dot #${target} (${shortEmail(selectedSlot?.email ?? "")})...`
+          }
+          className="max-h-44 w-full resize-none bg-transparent text-[15px] leading-6 outline-none placeholder:text-muted-foreground/75"
+        />
+
+        <div className="mt-2 flex items-center justify-between gap-2">
+          {/* Compact OpenAI-style inline target pills */}
+          <div className="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setTarget("auto")}
+              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition ${
+                target === "auto"
+                  ? "bg-foreground text-background"
+                  : "text-muted-foreground hover:bg-muted hover:text-foreground"
+              }`}
+            >
+              <Zap className="h-3 w-3" />
+              Auto
+            </button>
+            {slots.map((s) => (
+              <button
+                key={s.slotKey}
+                type="button"
+                onClick={() => setTarget(s.slotKey)}
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition ${
+                  target === s.slotKey
+                    ? "bg-foreground text-background"
+                    : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    s.subscribed ? "bg-emerald-500" : "bg-muted-foreground/40"
+                  }`}
+                />
+                Dot {s.slotKey}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => setTarget("all")}
+              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition ${
+                target === "all"
+                  ? "bg-foreground text-background"
+                  : "text-muted-foreground hover:bg-muted hover:text-foreground"
+              }`}
+            >
+              <Layers className="h-3 w-3" />
+              ×3
+            </button>
+          </div>
+
+          {/* OpenAI circular Send / Stop button */}
+          {activeRequest && !prompt.trim() ? (
+            <button
+              type="button"
+              onClick={() => void handleCancel(activeRequest.request_id)}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-foreground text-background transition hover:opacity-85"
+              title="Detener"
+            >
+              <Square className="h-3.5 w-3.5 fill-current" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleSend()}
+              disabled={sending || !prompt.trim()}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-foreground text-background transition hover:opacity-85 disabled:opacity-25"
+              title="Enviar"
+            >
+              {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowUp className="h-4 w-4 stroke-[2.4]" />}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
 
   if (loading && !overview) {
     return (
-      <div className="flex h-64 items-center justify-center gap-2 text-sm text-muted-foreground">
+      <div className="flex h-[72vh] items-center justify-center gap-2 text-sm text-muted-foreground">
         <Loader2 className="h-4 w-4 animate-spin" />
-        Cargando tus Dots...
+        Cargando Dots...
       </div>
     );
   }
 
   return (
-    <div className="flex flex-col gap-4">
-      {/* Slim Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-tr from-primary to-indigo-500 text-primary-foreground shadow-sm">
-            <Sparkles className="h-4 w-4" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-base font-semibold tracking-tight">Dots Pool</h1>
-              <span className="rounded-full border bg-card px-2 py-0.5 text-[11px] font-medium">
-                {overview?.summary.readySlots ?? 0}/{overview?.summary.totalSlots ?? 0} bots activos
-              </span>
-            </div>
-            <p className="text-xs text-muted-foreground">
-              Tus 3 cuentas y sus bots Dot en una sola pestaña con límites estimados en vivo
-            </p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void handleToggleTunnel()}
-            disabled={tunnelBusy}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-              overview?.tunnel?.running
-                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/20"
-                : "bg-primary text-primary-foreground border-transparent hover:opacity-90"
-            }`}
-          >
-            {tunnelBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />}
-            {overview?.tunnel?.running ? "Túnel activo" : "Encender Túnel (1 clic)"}
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowTunnelBar((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-lg border bg-card px-2.5 py-1.5 text-xs font-medium hover:bg-muted"
-            title="Usar URL manual (ngrok / dominio propio)"
-          >
-            <Link2 className="h-3.5 w-3.5" />
-            URL
-          </button>
-          <button
-            type="button"
-            onClick={() => void loadAll(false)}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border bg-card hover:bg-muted"
-            title="Refrescar límites"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </div>
-
-      {/* Collapsible Tunnel URL Bar */}
-      {showTunnelBar && (
-        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-primary/30 bg-card p-3 shadow-xs">
-          <span className="text-xs font-medium text-muted-foreground">URL pública HTTPS (cloudflared / ngrok):</span>
-          <input
-            type="url"
-            value={publicUrlInput}
-            onChange={(e) => setPublicUrlInput(e.target.value)}
-            placeholder="https://tu-tunel.trycloudflare.com"
-            className="min-w-[260px] flex-1 rounded-lg border bg-background px-3 py-1.5 font-mono text-xs outline-none focus:border-primary"
-          />
-          <button
-            type="button"
-            onClick={handleSavePublicUrl}
-            disabled={savingConfig}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
-          >
-            {savingConfig ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
-            Guardar
-          </button>
-        </div>
-      )}
-
-      {/* Main Split Workspace: Left = 3 Accounts + Connected Bots | Right = Live Bot Stage */}
-      <div className="grid gap-4 lg:grid-cols-[360px_1fr]">
-        {/* Left Rail: Pool Modes + 3 Account-Dot Cards */}
-        <div className="flex flex-col gap-3">
-          {/* Quick Pool Mode Buttons */}
-          <div className="grid grid-cols-2 gap-2">
+    <div className="-mt-4 flex h-[calc(100dvh-132px)] min-h-[580px] overflow-hidden rounded-2xl border border-border/70 bg-background shadow-xs">
+      {/* Left OpenAI Sidebar */}
+      {sidebarOpen && (
+        <aside className="flex w-[272px] shrink-0 flex-col border-r border-border/70 bg-muted/20">
+          {/* Sidebar Header */}
+          <div className="flex items-center justify-between px-3 py-3">
             <button
               type="button"
-              onClick={() => setTarget("auto")}
-              className={`flex items-center gap-2 rounded-xl border p-2.5 text-left transition ${
-                target === "auto"
-                  ? "border-primary bg-primary/10 shadow-xs"
-                  : "bg-card hover:bg-muted/50"
-              }`}
+              onClick={() => setSidebarOpen(false)}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+              title="Ocultar barra lateral"
             >
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/15 text-primary">
-                <Zap className="h-4 w-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs font-semibold">Auto Pool</div>
-                <div className="truncate text-[10px] text-muted-foreground">Mejor cuota libre</div>
-              </div>
+              <PanelLeft className="h-4 w-4" />
             </button>
-
-            <button
-              type="button"
-              onClick={() => setTarget("all")}
-              className={`flex items-center gap-2 rounded-xl border p-2.5 text-left transition ${
-                target === "all"
-                  ? "border-primary bg-primary/10 shadow-xs"
-                  : "bg-card hover:bg-muted/50"
-              }`}
-            >
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-violet-500/15 text-violet-500">
-                <Layers className="h-4 w-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs font-semibold">Paralelo ×3</div>
-                <div className="truncate text-[10px] text-muted-foreground">Todos a la vez</div>
-              </div>
-            </button>
-          </div>
-
-          {/* Account + Bot Paired Cards */}
-          <div className="flex flex-col gap-2.5">
-            {slots.map((slot) => {
-              const isSelected = target === slot.slotKey;
-              const p5 = slot.usage.primaryRemainingPercent;
-              const p7 = slot.usage.secondaryRemainingPercent;
-              const accent = accentFor(slot.slotKey);
-              const statusText =
-                slot.connectionStatus === "ready"
-                  ? "Bot listo"
-                  : slot.connectionStatus === "busy"
-                    ? "Respondiendo..."
-                    : slot.connectionStatus === "oauth_connected"
-                      ? "Falta suscribir"
-                      : "Sin conectar";
-
-              return (
-                <div
-                  key={slot.slotKey}
-                  onClick={() => setTarget(slot.slotKey)}
-                  className={`cursor-pointer rounded-xl border p-3.5 transition ${
-                    isSelected
-                      ? "border-primary bg-card ring-1 ring-primary/30 shadow-sm"
-                      : "bg-card/80 hover:border-primary/40 hover:bg-card"
-                  }`}
-                >
-                  {/* Top Row: Bot Orb right next to Account identity */}
-                  <div className="flex items-center gap-3">
-                    <DotOrb slotKey={slot.slotKey} status={slot.connectionStatus} />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span className="truncate text-xs font-semibold" title={slot.email}>
-                          {slot.email}
-                        </span>
-                        <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium ${accent.pill}`}>
-                          Dot #{slot.slotKey}
-                        </span>
-                      </div>
-                      <div className="mt-0.5 flex items-center justify-between text-[11px] text-muted-foreground">
-                        <span>{statusText}</span>
-                        <span className="uppercase">{slot.planType}</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Live Estimated Limits Bars */}
-                  <div className="mt-3 grid grid-cols-2 gap-2.5 rounded-lg bg-muted/40 p-2">
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[10px]">
-                        <span className="text-muted-foreground">5h</span>
-                        <span className="font-mono font-semibold">
-                          {p5 !== null ? `${Math.round(p5)}%` : "—"}
-                          <span className="ml-1 font-normal text-muted-foreground">{formatReset(slot.resetAtPrimary)}</span>
-                        </span>
-                      </div>
-                      <div className="h-1.5 overflow-hidden rounded-full bg-muted">
-                        <div className={`h-full rounded-full ${pctBarColor(p5)}`} style={{ width: `${Math.max(0, Math.min(100, p5 ?? 0))}%` }} />
-                      </div>
-                    </div>
-
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[10px]">
-                        <span className="text-muted-foreground">7d</span>
-                        <span className="font-mono font-semibold">
-                          {p7 !== null ? `${Math.round(p7)}%` : "—"}
-                          <span className="ml-1 font-normal text-muted-foreground">{formatReset(slot.resetAtSecondary)}</span>
-                        </span>
-                      </div>
-                      <div className="h-1.5 overflow-hidden rounded-full bg-muted">
-                        <div className={`h-full rounded-full ${pctBarColor(p7)}`} style={{ width: `${Math.max(0, Math.min(100, p7 ?? 0))}%` }} />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Connector Action Row */}
-                  <div className="mt-2.5 flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                    <button
-                      type="button"
-                      onClick={() => handleOpenSetup(slot)}
-                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border bg-background px-2.5 py-1 text-[11px] font-medium hover:bg-muted"
-                    >
-                      <Settings2 className="h-3 w-3" />
-                      {slot.subscribed ? "Ver Conector" : "Conectar Bot"}
-                    </button>
-                    {(slot.oauthConnected || slot.subscribed) && (
-                      <button
-                        type="button"
-                        onClick={() => void handleDisconnect(slot.slotKey)}
-                        className="inline-flex items-center justify-center rounded-lg border border-rose-500/30 px-2 py-1 text-rose-500 hover:bg-rose-500/10"
-                        title="Desconectar"
-                      >
-                        <Unplug className="h-3 w-3" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Right Stage: Live Bot Reflection & Unified Chat */}
-        <div className="flex min-h-[540px] flex-col overflow-hidden rounded-2xl border bg-card shadow-xs">
-          {/* Bot Stage Header */}
-          <div className="flex items-center justify-between gap-3 border-b bg-muted/20 px-4 py-3">
-            <div className="flex items-center gap-3">
-              {selectedSlot ? (
-                <>
-                  <DotOrb slotKey={selectedSlot.slotKey} status={selectedSlot.connectionStatus} size="lg" />
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-semibold">Dot #{selectedSlot.slotKey}</span>
-                      <span className="text-xs text-muted-foreground">· {selectedSlot.email}</span>
-                    </div>
-                    <div className="text-[11px] text-muted-foreground">
-                      Cuota estimada: 5h {selectedSlot.usage.primaryRemainingPercent ?? "—"}% · 7d{" "}
-                      {selectedSlot.usage.secondaryRemainingPercent ?? "—"}%
-                    </div>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="flex -space-x-2">
-                    {slots.slice(0, 3).map((s) => (
-                      <DotOrb key={s.slotKey} slotKey={s.slotKey} status={s.connectionStatus} size="sm" />
-                    ))}
-                  </div>
-                  <div>
-                    <div className="text-sm font-semibold">
-                      {target === "all" ? "Los 3 Dots en Paralelo" : "Auto Pool (Balanceo por cuota)"}
-                    </div>
-                    <div className="text-[11px] text-muted-foreground">
-                      {target === "all"
-                        ? "Cada mensaje se envía simultáneamente a todos los bots conectados"
-                        : "Enruta automáticamente al Dot libre con mayor cuota estimada"}
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
-
             <button
               type="button"
               onClick={() => void handleClear()}
-              className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+              title="Nuevo hilo"
             >
-              <Trash2 className="h-3.5 w-3.5" />
-              Limpiar
+              <SquarePen className="h-3.5 w-3.5" />
+              Nuevo
             </button>
           </div>
 
-          {/* Messages / Bot Conversation Feed */}
-          <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-4">
-            {visibleMessages.length === 0 ? (
-              <div className="my-auto flex flex-col items-center justify-center gap-3 py-10 text-center">
-                {selectedSlot ? (
-                  <DotOrb slotKey={selectedSlot.slotKey} status={selectedSlot.connectionStatus} size="lg" />
-                ) : (
-                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-primary/10 text-primary">
-                    <Bot className="h-6 w-6" />
-                  </div>
-                )}
-                <div className="space-y-1">
-                  <h3 className="text-sm font-semibold">
-                    {selectedSlot
-                      ? selectedSlot.subscribed
-                        ? `Dot #${selectedSlot.slotKey} listo para trabajar`
-                        : `Conecta el Dot de ${selectedSlot.email}`
-                      : (overview?.summary.readySlots ?? 0) > 0
-                        ? "Pool Multi-Dot listo"
-                        : "Conecta tus 3 Dots en 1 minuto"}
-                  </h3>
-                  <p className="max-w-md text-xs text-muted-foreground">
-                    {selectedSlot && !selectedSlot.subscribed
-                      ? "Abre el asistente de conector de esta cuenta, pégalo en chatgpt.com/plugins y tu bot aparecerá vivo aquí al instante."
-                      : "Escribe abajo para enviar una tarea. Verás el progreso paso a paso y la respuesta final reflejada en vivo con la cuenta que respondió."}
-                  </p>
-                </div>
-                {selectedSlot && !selectedSlot.subscribed && (
-                  <button
-                    type="button"
-                    onClick={() => handleOpenSetup(selectedSlot)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3.5 py-2 text-xs font-medium text-primary-foreground hover:opacity-90"
-                  >
-                    <PlugZap className="h-3.5 w-3.5" />
-                    Configurar Conector Dot #{selectedSlot.slotKey}
-                  </button>
-                )}
-              </div>
-            ) : (
-              visibleMessages.map((m) => {
-                const slotMeta = slots.find((s) => s.slotKey === m.slot_key);
-                const accent = accentFor(m.slot_key);
-                const active = m.status === "pending" || m.status === "in_progress";
+          {/* Pool Views */}
+          <div className="space-y-0.5 px-2">
+            <button
+              type="button"
+              onClick={() => setTarget("auto")}
+              className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition ${
+                target === "auto" ? "bg-muted text-foreground" : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+              }`}
+            >
+              <Zap className="h-3.5 w-3.5 shrink-0" />
+              <span className="flex-1 truncate">Auto Pool</span>
+              <span className="font-mono text-[10px] opacity-70">
+                {overview?.summary.readySlots ?? 0}/{overview?.summary.totalSlots ?? 0}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTarget("all")}
+              className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition ${
+                target === "all" ? "bg-muted text-foreground" : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5 shrink-0" />
+              <span className="flex-1 truncate">Paralelo ×3</span>
+              <span className="text-[10px] opacity-70">Todos</span>
+            </button>
+          </div>
+
+          {/* Section: Connected Accounts & Bots */}
+          <div className="mt-4 flex-1 overflow-y-auto px-2">
+            <div className="px-2.5 pb-1.5 text-[11px] font-medium text-muted-foreground/80">
+              Tus Dots ({slots.length} cuentas)
+            </div>
+            <div className="space-y-1">
+              {slots.map((slot) => {
+                const active = target === slot.slotKey;
+                const p5 = slot.usage.primaryRemainingPercent;
+                const p7 = slot.usage.secondaryRemainingPercent;
                 return (
-                  <div key={m.request_id} className="space-y-2.5">
-                    {/* User Bubble */}
-                    {m.prompt_text && (
-                      <div className="flex justify-end">
-                        <div className="max-w-[82%] rounded-2xl rounded-tr-sm bg-primary px-3.5 py-2.5 text-sm text-primary-foreground shadow-xs whitespace-pre-wrap">
-                          {m.prompt_text}
+                  <div
+                    key={slot.slotKey}
+                    onClick={() => setTarget(slot.slotKey)}
+                    className={`group cursor-pointer rounded-xl px-2.5 py-2.5 transition ${
+                      active ? "bg-muted/90 text-foreground" : "hover:bg-muted/50"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <OpenAIDotEmblem status={slot.connectionStatus} size="sm" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate text-xs font-medium" title={slot.email}>
+                            {shortEmail(slot.email)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenSetup(slot);
+                            }}
+                            className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[10px] font-medium text-muted-foreground opacity-80 hover:bg-background hover:text-foreground group-hover:opacity-100"
+                            title="Conectar Dot"
+                          >
+                            {slot.subscribed ? (
+                              <Settings2 className="h-3 w-3" />
+                            ) : (
+                              <>
+                                <PlugZap className="h-3 w-3" />
+                                <span>Conectar</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <div className="mt-0.5 flex items-center justify-between text-[10px] text-muted-foreground">
+                          <span>
+                            Dot #{slot.slotKey} ·{" "}
+                            {slot.connectionStatus === "ready"
+                              ? "Listo"
+                              : slot.connectionStatus === "busy"
+                                ? "Pensando"
+                                : slot.connectionStatus === "oauth_connected"
+                                  ? "Falta activar"
+                                  : "Offline"}
+                          </span>
+                          <span className="font-mono">
+                            {p5 !== null ? `${Math.round(p5)}%` : "—"} · {p7 !== null ? `${Math.round(p7)}%` : "—"}
+                          </span>
                         </div>
                       </div>
-                    )}
+                    </div>
 
-                    {/* Bot Bubble */}
-                    <div className="flex items-start gap-2.5">
-                      <DotOrb
-                        slotKey={m.slot_key}
-                        status={active ? "busy" : slotMeta?.connectionStatus ?? "ready"}
-                        size="sm"
-                      />
-                      <div className="min-w-0 max-w-[86%] flex-1 space-y-2 rounded-2xl rounded-tl-sm border bg-muted/30 px-3.5 py-2.5">
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <div className="flex items-center gap-1.5">
-                            <span className={`rounded-full border px-1.5 py-0.2 font-semibold ${accent.pill}`}>
-                              Dot #{m.slot_key}
-                            </span>
-                            <span className="truncate text-muted-foreground">{m.account_email}</span>
-                            {m.direction === "push" && (
-                              <span className="rounded bg-sky-500/15 px-1.5 text-[10px] text-sky-500">Push</span>
-                            )}
-                          </div>
-                          {active && (
-                            <button
-                              type="button"
-                              onClick={() => void handleCancel(m.request_id)}
-                              className="rounded border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-muted"
-                            >
-                              Cancelar
-                            </button>
-                          )}
+                    {/* Ultra-thin 2px OpenAI-style quota hairlines */}
+                    <div className="mt-2 grid grid-cols-2 gap-1.5">
+                      <div className="space-y-0.5">
+                        <div className="h-[3px] overflow-hidden rounded-full bg-foreground/10">
+                          <div
+                            className={`h-full rounded-full ${pctBarTone(p5)}`}
+                            style={{ width: `${Math.max(0, Math.min(100, p5 ?? 0))}%` }}
+                          />
                         </div>
-
-                        {m.progress.length > 0 && (
-                          <div className="space-y-1 rounded-lg bg-background/60 px-2.5 py-1.5 text-[11px] text-muted-foreground">
-                            {m.progress.map((p, idx) => (
-                              <div key={p.idempotency_key || idx} className="flex items-start gap-1.5">
-                                <span className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${accent.dot}`} />
-                                <span>{p.text}</span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-
-                        {m.reply_text && (
-                          <div className="text-sm leading-relaxed whitespace-pre-wrap">{m.reply_text}</div>
-                        )}
-
-                        {m.error_message && (
-                          <div className="rounded-lg bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-500">
-                            {m.error_message}
-                          </div>
-                        )}
-
-                        {active && !m.reply_text && (
-                          <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            Dot #{m.slot_key} está pensando...
-                          </div>
-                        )}
+                        <div className="flex justify-between text-[9px] text-muted-foreground/80">
+                          <span>5h</span>
+                          <span>{formatReset(slot.resetAtPrimary)}</span>
+                        </div>
+                      </div>
+                      <div className="space-y-0.5">
+                        <div className="h-[3px] overflow-hidden rounded-full bg-foreground/10">
+                          <div
+                            className={`h-full rounded-full ${pctBarTone(p7)}`}
+                            style={{ width: `${Math.max(0, Math.min(100, p7 ?? 0))}%` }}
+                          />
+                        </div>
+                        <div className="flex justify-between text-[9px] text-muted-foreground/80">
+                          <span>7d</span>
+                          <span>{formatReset(slot.resetAtSecondary)}</span>
+                        </div>
                       </div>
                     </div>
                   </div>
                 );
-              })
-            )}
-            <div ref={chatEndRef} />
+              })}
+            </div>
           </div>
 
-          {/* Composer */}
-          <form onSubmit={handleSend} className="flex items-center gap-2 border-t bg-muted/15 p-3">
-            <input
-              type="text"
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              placeholder={
-                target === "auto"
-                  ? "Escribe al Pool Auto (elige el Dot con más cuota libre)..."
-                  : target === "all"
-                    ? "Escribe a los 3 Dots en paralelo..."
-                    : `Escribe directo a Dot #${target} (${selectedSlot?.email ?? ""})...`
-              }
-              className="flex-1 rounded-xl border bg-background px-3.5 py-2.5 text-sm outline-none focus:border-primary"
-            />
-            <button
-              type="submit"
-              disabled={sending || !prompt.trim()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-primary px-4 py-2.5 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
-            >
-              {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-              Enviar
-            </button>
-          </form>
-        </div>
-      </div>
-
-      {/* Clean Connector Setup Modal */}
-      {activeSetupSlot && overview && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-2xl rounded-2xl border bg-card p-5 shadow-xl">
-            <div className="mb-4 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5">
-                <DotOrb slotKey={activeSetupSlot.slotKey} status={activeSetupSlot.connectionStatus} />
-                <div>
-                  <h2 className="text-sm font-semibold">
-                    Conectar Dot #{activeSetupSlot.slotKey} ({activeSetupSlot.email})
-                  </h2>
-                  <p className="text-xs text-muted-foreground">
-                    Copia estos datos en tu cuenta de ChatGPT → Plugins MCP
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                <a
-                  href="https://chatgpt.com/plugins"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium hover:bg-muted"
-                >
-                  chatgpt.com/plugins
-                  <ExternalLink className="h-3 w-3" />
-                </a>
+          {/* Sidebar Footer: 1-Click Tunnel Status */}
+          <div className="border-t border-border/70 p-2.5">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handleToggleTunnel()}
+                disabled={tunnelBusy}
+                className="flex flex-1 items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition hover:bg-muted"
+              >
+                {tunnelBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
+                ) : (
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      overview?.tunnel?.running ? "bg-emerald-500" : "bg-muted-foreground/40"
+                    }`}
+                  />
+                )}
+                <span className="flex-1 truncate">
+                  {overview?.tunnel?.running ? "Túnel HTTPS activo" : "Encender Túnel"}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowUrlEdit((v) => !v)}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+                title="URL manual"
+              >
+                <Link2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            {showUrlEdit && (
+              <div className="mt-2 flex gap-1.5">
+                <input
+                  type="url"
+                  value={publicUrlInput}
+                  onChange={(e) => setPublicUrlInput(e.target.value)}
+                  placeholder="https://..."
+                  className="min-w-0 flex-1 rounded-lg border bg-background px-2 py-1 font-mono text-[11px] outline-none"
+                />
                 <button
                   type="button"
-                  onClick={() => setSetupSlotKey(null)}
-                  className="rounded-lg p-1.5 hover:bg-muted"
+                  onClick={() => void handleSavePublicUrl()}
+                  disabled={savingConfig}
+                  className="rounded-lg bg-foreground px-2.5 py-1 text-[11px] font-medium text-background"
                 >
-                  <X className="h-4 w-4" />
+                  OK
                 </button>
+              </div>
+            )}
+          </div>
+        </aside>
+      )}
+
+      {/* Right Main OpenAI Chat Canvas */}
+      <div className="flex min-w-0 flex-1 flex-col bg-background">
+        {/* Minimal OpenAI Top Bar */}
+        <header className="flex h-12 shrink-0 items-center justify-between px-4">
+          <div className="flex items-center gap-2">
+            {!sidebarOpen && (
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(true)}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+                title="Mostrar barra lateral"
+              >
+                <PanelLeft className="h-4 w-4" />
+              </button>
+            )}
+            <div className="inline-flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-sm font-semibold">
+              <span>
+                {selectedSlot
+                  ? `Dot #${selectedSlot.slotKey}`
+                  : target === "all"
+                    ? "Dots ×3"
+                    : "Dots"}
+              </span>
+              <span className="font-normal text-muted-foreground">
+                {selectedSlot
+                  ? shortEmail(selectedSlot.email)
+                  : target === "all"
+                    ? "Paralelo"
+                    : "Auto"}
+              </span>
+            </div>
+            {selectedSlot && (
+              <span className="hidden rounded-full border border-border/70 px-2.5 py-0.5 font-mono text-[11px] text-muted-foreground sm:inline-flex">
+                5h {selectedSlot.usage.primaryRemainingPercent ?? "—"}% · 7d{" "}
+                {selectedSlot.usage.secondaryRemainingPercent ?? "—"}%
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1">
+            {selectedSlot && (
+              <button
+                type="button"
+                onClick={() => handleOpenSetup(selectedSlot)}
+                className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <PlugZap className="h-3.5 w-3.5" />
+                {selectedSlot.subscribed ? "Conector" : "Conectar"}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void loadAll(false)}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+              title="Actualizar"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </header>
+
+        {/* Empty State (Exact OpenAI centered hero + composer) OR Thread */}
+        {visibleMessages.length === 0 ? (
+          <div className="flex flex-1 flex-col items-center justify-center px-4 pb-10">
+            <div className="mb-6 flex flex-col items-center gap-3 text-center">
+              <OpenAIDotEmblem
+                status={selectedSlot ? selectedSlot.connectionStatus : "pool"}
+                size="lg"
+              />
+              <h2 className="text-2xl font-medium tracking-tight">
+                {selectedSlot
+                  ? selectedSlot.subscribed
+                    ? `¿En qué te ayuda Dot #${selectedSlot.slotKey}?`
+                    : `Conecta Dot #${selectedSlot.slotKey}`
+                  : "¿En qué trabajamos hoy?"}
+              </h2>
+              {selectedSlot && !selectedSlot.subscribed && (
+                <button
+                  type="button"
+                  onClick={() => handleOpenSetup(selectedSlot)}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-foreground px-4 py-1.5 text-xs font-medium text-background transition hover:opacity-90"
+                >
+                  <PlugZap className="h-3.5 w-3.5" />
+                  Conectar {shortEmail(selectedSlot.email)} en 2 pasos
+                </button>
+              )}
+            </div>
+
+            {renderComposer(true)}
+
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              {[
+                "Resumen rápido del estado actual",
+                "Analiza esta idea y dame 3 opciones",
+                "Revisa mis tareas pendientes",
+              ].map((suggestion) => (
+                <button
+                  key={suggestion}
+                  type="button"
+                  onClick={() => void handleSend(suggestion)}
+                  className="rounded-full border border-border/70 px-3.5 py-1.5 text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                >
+                  {suggestion}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="flex-1 overflow-y-auto px-4 py-6">
+              <div className="mx-auto flex max-w-3xl flex-col gap-7">
+                {visibleMessages.map((m) => {
+                  const slotMeta = slots.find((s) => s.slotKey === m.slot_key);
+                  const active = m.status === "pending" || m.status === "in_progress";
+                  return (
+                    <div key={m.request_id} className="space-y-5">
+                      {/* User Message — exact ChatGPT soft right pill */}
+                      {m.prompt_text && (
+                        <div className="flex justify-end">
+                          <div className="max-w-[78%] rounded-3xl bg-muted px-5 py-3 text-[15px] leading-relaxed whitespace-pre-wrap">
+                            {m.prompt_text}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Assistant / Dot Message — clean open OpenAI typography */}
+                      <div className="group flex items-start gap-3.5">
+                        <div className="mt-0.5">
+                          <OpenAIDotEmblem
+                            status={active ? "busy" : slotMeta?.connectionStatus ?? "ready"}
+                            size="sm"
+                          />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="mb-1 flex items-center gap-2 text-xs text-muted-foreground">
+                            <span className="font-medium text-foreground">Dot #{m.slot_key}</span>
+                            <span>{shortEmail(m.account_email)}</span>
+                            {m.direction === "push" && (
+                              <span className="rounded-full bg-muted px-2 py-0.5 text-[10px]">Notificación</span>
+                            )}
+                          </div>
+
+                          <ThinkingAccordion progress={m.progress} active={active} />
+
+                          {m.reply_text && (
+                            <div className="text-[15px] leading-7 whitespace-pre-wrap text-foreground/95">
+                              {m.reply_text}
+                            </div>
+                          )}
+
+                          {m.error_message && (
+                            <div className="mt-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-500">
+                              {m.error_message}
+                            </div>
+                          )}
+
+                          {m.reply_text && (
+                            <div className="mt-2 flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void navigator.clipboard.writeText(m.reply_text ?? "");
+                                  toast.success("Respuesta copiada");
+                                }}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+                                title="Copiar"
+                              >
+                                <Copy className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+                <div ref={chatEndRef} />
               </div>
             </div>
 
+            {/* Bottom Floating OpenAI Composer */}
+            <div className="shrink-0 px-4 pt-2 pb-4">{renderComposer(false)}</div>
+          </>
+        )}
+      </div>
+
+      {/* Ultra-Clean OpenAI-Style Connector Modal */}
+      {activeSetupSlot && overview && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-lg rounded-2xl border border-border bg-card p-6 shadow-2xl">
+            <div className="mb-5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <OpenAIDotEmblem status={activeSetupSlot.connectionStatus} size="md" />
+                <div>
+                  <h3 className="text-sm font-semibold">
+                    Dot #{activeSetupSlot.slotKey} · {activeSetupSlot.email}
+                  </h3>
+                  <p className="text-xs text-muted-foreground">
+                    Conecta este Dot en 2 pasos (OAuth automático)
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSetupSlotKey(null)}
+                className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
             {!overview.config.publicBaseUrl && (
-              <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3">
-                <span className="text-xs text-amber-500">
-                  Primero enciende el túnel HTTPS automático con 1 clic para generar la URL de este Dot.
-                </span>
+              <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-border bg-muted/40 p-3">
+                <span className="text-xs text-muted-foreground">Enciende el túnel HTTPS para generar la URL:</span>
                 <button
                   type="button"
                   onClick={() => void handleToggleTunnel()}
                   disabled={tunnelBusy}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-foreground px-3.5 py-1.5 text-xs font-medium text-background"
                 >
-                  {tunnelBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />}
+                  {tunnelBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
                   Encender Túnel
                 </button>
               </div>
             )}
 
-            <div className="space-y-3">
-              <CopyRow
-                label="Paso 1 — Pega esta única URL en chatgpt.com/plugins (OAuth automático, solo dale Aprobar)"
-                value={activeSetupSlot.mcpUrl}
-              />
-              <CopyRow
-                label="Paso 2 — Pega esta frase 1 vez en el chat de tu Dot para activarlo aquí"
+            <div className="space-y-4">
+              <CopyLine label="1. Pega esta URL en chatgpt.com/plugins y dale Aprobar" value={activeSetupSlot.mcpUrl} />
+              <CopyLine
+                label="2. Pega esta frase 1 vez en el chat de tu Dot"
                 value={activeSetupSlot.subscribePrompt}
                 mono={false}
               />
 
-              <button
-                type="button"
-                onClick={() => setShowManualOAuth((v) => !v)}
-                className="text-[11px] font-medium text-muted-foreground underline-offset-2 hover:underline"
-              >
-                {showManualOAuth ? "Ocultar campos OAuth manuales" : "Mostrar campos OAuth manuales (solo si ChatGPT los pide)"}
-              </button>
+              <div className="flex items-center justify-between pt-1">
+                <a
+                  href="https://chatgpt.com/plugins"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-foreground px-4 py-2 text-xs font-medium text-background transition hover:opacity-90"
+                >
+                  Abrir chatgpt.com/plugins
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+
+                <div className="flex items-center gap-2">
+                  {(activeSetupSlot.oauthConnected || activeSetupSlot.subscribed) && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDisconnect(activeSetupSlot.slotKey)}
+                      className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs text-rose-500 hover:bg-rose-500/10"
+                    >
+                      <Unplug className="h-3.5 w-3.5" />
+                      Desconectar
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowManualOAuth((v) => !v)}
+                    className="text-xs text-muted-foreground hover:text-foreground"
+                  >
+                    {showManualOAuth ? "Ocultar avanzado" : "Avanzado"}
+                  </button>
+                </div>
+              </div>
 
               {showManualOAuth && (
-                <div className="space-y-3 rounded-xl border bg-muted/20 p-3">
-                  <div className="grid gap-2.5 sm:grid-cols-2">
-                    <CopyRow label="Client ID (auth=none, sin secret)" value={activeSetupSlot.clientId} />
-                    <CopyRow label="Scopes" value={activeSetupSlot.scopes} />
-                    <CopyRow label="Authorization URL" value={activeSetupSlot.authorizeUrl} />
-                    <CopyRow label="Token URL" value={activeSetupSlot.tokenUrl} />
+                <div className="space-y-2.5 rounded-xl border border-border/70 bg-muted/30 p-3">
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <CopyLine label="Client ID" value={activeSetupSlot.clientId} />
+                    <CopyLine label="Scopes" value={activeSetupSlot.scopes} />
+                    <CopyLine label="Authorize URL" value={activeSetupSlot.authorizeUrl} />
+                    <CopyLine label="Token URL" value={activeSetupSlot.tokenUrl} />
                   </div>
                   <div className="flex gap-2">
                     <input
                       type="url"
                       value={redirectUriDraft}
                       onChange={(e) => setRedirectUriDraft(e.target.value)}
-                      placeholder="Callback URI (opcional, se auto-captura)"
+                      placeholder="Callback URI (opcional)"
                       className="flex-1 rounded-lg border bg-background px-2.5 py-1.5 font-mono text-xs outline-none"
                     />
                     <button
                       type="button"
                       onClick={() => void handleSaveSlot(activeSetupSlot.slotKey)}
-                      className="rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:opacity-90"
+                      className="rounded-lg bg-foreground px-3 py-1.5 text-xs font-medium text-background"
                     >
                       Guardar
                     </button>

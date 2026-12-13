@@ -162,6 +162,23 @@ function parseApiErrorPayload(payload: unknown): {
   };
 }
 
+function toRequestFailureError(error: unknown, didTimeOut: boolean): ApiError {
+  if (didTimeOut) {
+    return new ApiError({
+      status: 0,
+      code: "timeout",
+      message: "Request timed out",
+      details: error,
+    });
+  }
+  return new ApiError({
+    status: 0,
+    code: "network_error",
+    message: error instanceof Error ? error.message : "Network request failed",
+    details: error,
+  });
+}
+
 function createRequestAbortState(
   signal?: AbortSignal,
   timeoutMs?: number,
@@ -236,29 +253,21 @@ async function request<T>(
         credentials: options?.credentials ?? "same-origin",
         cache: options?.cache,
       });
+    } catch (error) {
+      throw toRequestFailureError(error, abortState.didTimeOut());
+    }
+
+    if (response.status === 401 && !options?.suppressUnauthorizedHandler) {
+      unauthorizedHandler?.();
+    }
+
+    try {
       payload = await readJsonPayload(response);
     } catch (error) {
-      if (abortState.didTimeOut()) {
-        throw new ApiError({
-          status: 0,
-          code: "timeout",
-          message: "Request timed out",
-          details: error,
-        });
-      }
-      throw new ApiError({
-        status: 0,
-        code: "network_error",
-        message: error instanceof Error ? error.message : "Network request failed",
-        details: error,
-      });
+      throw toRequestFailureError(error, abortState.didTimeOut());
     }
   } finally {
     abortState.cleanup();
-  }
-
-  if (response.status === 401 && !options?.suppressUnauthorizedHandler) {
-    unauthorizedHandler?.();
   }
 
   if (!response.ok) {

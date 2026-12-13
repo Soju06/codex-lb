@@ -1599,3 +1599,107 @@ def test_configuration_update_persistent_without_request_reasoning_normalizes_it
     )
     shaped = _shape_source_responses_payload(request, source, api_key=None)
     assert shaped["input"] == [{"type": "configuration_update", "reasoning": {"effort": "disabled"}}]
+
+
+def test_source_chat_persistent_wire_normalization_without_allowlist_preserves_disabled_toggle() -> None:
+    unrestricted_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-unrestricted-persistent-chat",
+            enforced_model=None,
+            enforced_reasoning_effort=None,
+            allowed_reasoning_efforts=None,
+            enforced_service_tier=None,
+        ),
+    )
+
+    persistent_payload: dict[str, JsonValue] = {"thinking": "persistent"}
+    apply_api_key_enforcement_to_chat_payload(persistent_payload, unrestricted_key)
+    assert persistent_payload == {"reasoning_effort": "disabled"}
+
+    persistent_with_summary: dict[str, JsonValue] = {
+        "thinking": " PERSISTENT ",
+        "reasoning": {"summary": "auto"},
+    }
+    apply_api_key_enforcement_to_chat_payload(persistent_with_summary, None)
+    assert persistent_with_summary == {"reasoning": {"summary": "auto", "effort": "disabled"}}
+
+    persistent_aliases: dict[str, JsonValue] = {
+        "reasoning_effort": "persistent",
+        "reasoningEffort": "persistent",
+        "thinking": {"effort": "persistent", "summary": "auto"},
+        "reasoning": {"effort": "persistent", "summary": "auto"},
+    }
+    apply_api_key_enforcement_to_chat_payload(persistent_aliases, unrestricted_key)
+    assert persistent_aliases == {
+        "reasoning_effort": "disabled",
+        "reasoningEffort": "disabled",
+        "thinking": {"effort": "disabled", "summary": "auto"},
+        "reasoning": {"effort": "disabled", "summary": "auto"},
+    }
+
+    inactive_disabled_thinking: dict[str, JsonValue] = {"thinking": "disabled"}
+    apply_api_key_enforcement_to_chat_payload(inactive_disabled_thinking, unrestricted_key)
+    assert inactive_disabled_thinking == {"thinking": "disabled"}
+
+    enforced_low_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-enforced-low-persistent-chat",
+            enforced_model=None,
+            enforced_reasoning_effort="low",
+            allowed_reasoning_efforts=None,
+            enforced_service_tier=None,
+        ),
+    )
+    enforced_payload: dict[str, JsonValue] = {"thinking": "persistent"}
+    apply_api_key_enforcement_to_chat_payload(enforced_payload, enforced_low_key)
+    assert enforced_payload == {"reasoning_effort": "low", "reasoning": {"effort": "low"}}
+
+
+def test_persistent_configuration_update_preserves_raw_tool_output_ids_for_replay_safety() -> None:
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "input": [
+                _configuration_update_item("persistent"),
+                {"role": "tool", "tool_call_id": "call_1", "id": 42, "content": "done"},
+            ],
+        }
+    )
+
+    apply_api_key_enforcement(request, None)
+
+    assert request.input is request._codex_lb_raw_tool_output_input_ref
+    assert request.to_payload()["input"] == [
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+        {"type": "function_call_output", "call_id": "call_1", "output": "done"},
+    ]
+    assert request.replay_safety_input() == [
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+        {"type": "function_call_output", "call_id": "call_1", "output": "done", "id": 42},
+    ]
+    assert request.to_replay_safety_payload()["input"] == [
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+        {"type": "function_call_output", "call_id": "call_1", "output": "done", "id": 42},
+    ]
+
+    stale_request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "input": [
+                _configuration_update_item("persistent"),
+                {"role": "tool", "tool_call_id": "call_1", "id": 42, "content": "done"},
+            ],
+        }
+    )
+    stale_request.input = [_configuration_update_item("persistent")]
+
+    apply_api_key_enforcement(stale_request, None)
+
+    assert stale_request.input is not stale_request._codex_lb_raw_tool_output_input_ref
+    assert stale_request.replay_safety_input() == [
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+    ]

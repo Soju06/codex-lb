@@ -3393,9 +3393,21 @@ async def test_source_chat_reasoning_allowlist_materializes_canonicalized_model_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("allowed_efforts", "request_thinking", "expected_reasoning_effort", "expected_thinking"),
+    [
+        (["persistent"], "persistent", "disabled", None),
+        (None, "persistent", "disabled", None),
+        (None, "disabled", None, "disabled"),
+    ],
+)
 async def test_source_chat_persistent_string_thinking_materializes_reasoning_effort_disabled(
     async_client,
     source_upstream,
+    allowed_efforts,
+    request_thinking,
+    expected_reasoning_effort,
+    expected_thinking,
 ):
     await _enable_api_key_auth(async_client)
     captured: dict[str, object] = {}
@@ -3413,14 +3425,13 @@ async def test_source_chat_persistent_string_thinking_materializes_reasoning_eff
         base_url=base_url,
         raw_metadata_json='{"supports_reasoning": true}',
     )
-    created = await async_client.post(
-        "/api/api-keys/",
-        json={
-            "name": "source-persistent-thinking-key",
-            "assignedSourceIds": [source_id],
-            "allowedReasoningEfforts": ["persistent"],
-        },
-    )
+    key_payload: dict[str, object] = {
+        "name": "source-persistent-thinking-key",
+        "assignedSourceIds": [source_id],
+    }
+    if allowed_efforts is not None:
+        key_payload["allowedReasoningEfforts"] = allowed_efforts
+    created = await async_client.post("/api/api-keys/", json=key_payload)
     assert created.status_code == 200
 
     response = await async_client.post(
@@ -3429,13 +3440,13 @@ async def test_source_chat_persistent_string_thinking_materializes_reasoning_eff
         json={
             "model": model,
             "messages": [{"role": "user", "content": "hi"}],
-            "thinking": "persistent",
+            "thinking": request_thinking,
         },
     )
 
     assert response.status_code == 200
-    assert captured["reasoning_effort"] == "disabled"
-    assert "thinking" not in captured
+    assert captured.get("reasoning_effort") == expected_reasoning_effort
+    assert captured.get("thinking") == expected_thinking
 
 
 @pytest.mark.asyncio

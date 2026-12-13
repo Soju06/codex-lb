@@ -584,6 +584,46 @@ def sanitize_source_chat_payload(
             payload.pop(key, None)
 
 
+def _materialize_disabled_chat_thinking(payload: dict[str, JsonValue]) -> None:
+    """Replace string ``thinking`` with canonical ``reasoning_effort: "disabled"``."""
+    payload.pop("thinking", None)
+    if (
+        "reasoning_effort" not in payload
+        and "reasoningEffort" not in payload
+        and not isinstance(payload.get("reasoning"), dict)
+    ):
+        payload["reasoning_effort"] = "disabled"
+
+
+def _normalize_persistent_chat_wire_reasoning(payload: dict[str, JsonValue]) -> None:
+    """Rewrite client-plane ``persistent`` values to wire ``disabled`` on chat payloads."""
+    for key in ("reasoning_effort", "reasoningEffort"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip().lower() == "persistent":
+            payload[key] = "disabled"
+    reasoning = payload.get("reasoning")
+    if isinstance(reasoning, dict):
+        reasoning_effort = reasoning.get("effort")
+        if isinstance(reasoning_effort, str) and reasoning_effort.strip().lower() == "persistent":
+            reasoning = {**reasoning, "effort": "disabled"}
+            payload["reasoning"] = reasoning
+    thinking = payload.get("thinking")
+    if isinstance(thinking, dict):
+        thinking_effort = thinking.get("effort")
+        if isinstance(thinking_effort, str) and thinking_effort.strip().lower() == "persistent":
+            payload["thinking"] = {**thinking, "effort": "disabled"}
+    elif isinstance(thinking, str) and thinking.strip().lower() == "persistent":
+        # String-form ``thinking: "persistent"`` must become canonical
+        # ``reasoning_effort: "disabled"`` even for unrestricted keys, whereas
+        # inactive ``thinking: "disabled"`` stays untouched.
+        _materialize_disabled_chat_thinking(payload)
+        reasoning = payload.get("reasoning")
+        if "reasoning_effort" not in payload and "reasoningEffort" not in payload and isinstance(reasoning, dict):
+            existing_effort = reasoning.get("effort")
+            if not (isinstance(existing_effort, str) and existing_effort.strip()):
+                payload["reasoning"] = {**reasoning, "effort": "disabled"}
+
+
 def apply_api_key_enforcement_to_chat_payload(
     payload: dict[str, JsonValue],
     api_key: ApiKeyData | None,
@@ -638,13 +678,7 @@ def apply_api_key_enforcement_to_chat_payload(
                 # String-form ``thinking: "disabled"`` is treated as an inactive
                 # toggle by ``_normalize_thinking_alias``; materialize canonical
                 # ``reasoning_effort`` instead of emitting an inactive toggle.
-                payload.pop("thinking", None)
-                if (
-                    "reasoning_effort" not in payload
-                    and "reasoningEffort" not in payload
-                    and not isinstance(payload.get("reasoning"), dict)
-                ):
-                    payload["reasoning_effort"] = wire_effort
+                _materialize_disabled_chat_thinking(payload)
             else:
                 payload["thinking"] = wire_effort
         if "enable_thinking" in payload:
@@ -660,6 +694,8 @@ def apply_api_key_enforcement_to_chat_payload(
             for key in ("reasoning_effort", "reasoningEffort", "thinking", "enable_thinking", "reasoning")
         ):
             payload["reasoning_effort"] = wire_effort
+    else:
+        _normalize_persistent_chat_wire_reasoning(payload)
 
     if api_key is None:
         return
@@ -823,7 +859,13 @@ def normalize_unsupported_reasoning_effort(
     """
     normalized_input = normalize_configuration_update_wire_reasoning_efforts(payload.input)
     if normalized_input is not None:
-        payload.input = normalized_input
+        if isinstance(payload, ResponsesRequest):
+            raw_ref_is_current = payload.input is payload._codex_lb_raw_tool_output_input_ref
+            payload.input = normalized_input
+            if raw_ref_is_current:
+                payload._codex_lb_raw_tool_output_input_ref = normalized_input
+        else:
+            payload.input = normalized_input
         logger.info(
             "reasoning_effort_wire_aliased request_id=%s model=%s requested_effort=%s aliased_effort=%s",
             get_request_id(),

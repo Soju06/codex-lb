@@ -3895,8 +3895,8 @@ class _HTTPBridgeStreamingMixin:
                 session.last_completed_input_prefix_fingerprint = durable_full_resend_anchor_fingerprint
             stored_response_id = session.last_completed_response_id
             stored_response_account_id = session.last_completed_response_account_id
-            stored_count = session.last_completed_input_count
-            stored_fingerprint = session.last_completed_input_prefix_fingerprint
+            session_stored_count = session.last_completed_input_count
+            session_stored_fingerprint = session.last_completed_input_prefix_fingerprint
             stored_pending_tool_calls = (
                 dict(session.last_pending_tool_calls)
                 if stored_response_id is not None and session.last_pending_tool_calls is not None
@@ -3923,8 +3923,8 @@ class _HTTPBridgeStreamingMixin:
         incoming_input_preview = effective_payload.input
         session_anchor_trimmable = _input_prefix_matches_stored_context(
             incoming_input_preview,
-            stored_count=stored_count,
-            stored_fingerprint=stored_fingerprint,
+            stored_count=session_stored_count,
+            stored_fingerprint=session_stored_fingerprint,
         )
         # A previous_response_id is account-scoped upstream: only the account that
         # created the response can resume it. If this session's serving account is
@@ -4017,45 +4017,50 @@ class _HTTPBridgeStreamingMixin:
         )
         await reject_abandoned_delta(session, bridge_session_key, effective_payload, has_previous_response_id)
         incoming_input = effective_payload.input
-        trim_stored_count = 0
-        trim_stored_fingerprint: str | None = None
-        if effective_payload.previous_response_id is not None:
-            if (
-                durable_lookup is not None
-                and durable_lookup.latest_response_id == effective_payload.previous_response_id
-                and durable_full_resend_anchor_count is not None
-                and durable_full_resend_anchor_fingerprint is not None
-            ):
-                trim_stored_count = durable_full_resend_anchor_count
-                trim_stored_fingerprint = durable_full_resend_anchor_fingerprint
-            elif stored_response_id is not None and stored_response_id == effective_payload.previous_response_id:
-                trim_stored_count = stored_count
-                trim_stored_fingerprint = stored_fingerprint
+        stored_count = session.last_completed_input_count
+        stored_fingerprint = session.last_completed_input_prefix_fingerprint
         submit_payload = effective_payload
         store_context_trim_applied = False
-        store_context_trimmed_prefix_count = 0
+        if (
+            effective_payload.previous_response_id is not None
+            and durable_lookup is not None
+            and durable_lookup.latest_response_id == effective_payload.previous_response_id
+            and durable_full_resend_anchor_count is not None
+            and durable_full_resend_anchor_fingerprint is not None
+        ):
+            stored_count = durable_full_resend_anchor_count
+            stored_fingerprint = durable_full_resend_anchor_fingerprint
+        elif (
+            effective_payload.previous_response_id is not None
+            and stored_response_id is not None
+            and stored_response_id == effective_payload.previous_response_id
+        ):
+            stored_count = session_stored_count
+            stored_fingerprint = session_stored_fingerprint
+        else:
+            stored_count = 0
+            stored_fingerprint = None
         store_context_original_count = 0
         store_context_original_fingerprint: str | None = None
         if (
             has_previous_response_id
-            and trim_stored_count > 0
-            and trim_stored_fingerprint is not None
+            and stored_count > 0
+            and stored_fingerprint is not None
             and isinstance(incoming_input, list)
-            and len(incoming_input) > trim_stored_count
+            and len(incoming_input) > stored_count
         ):
             incoming_input_list = cast(list[JsonValue], incoming_input)
-            incoming_prefix_fingerprint = _fingerprint_input_items(incoming_input_list[:trim_stored_count])
-            if incoming_prefix_fingerprint == trim_stored_fingerprint:
+            incoming_prefix_fingerprint = _fingerprint_input_items(incoming_input_list[:stored_count])
+            if incoming_prefix_fingerprint == stored_fingerprint:
                 store_context_trim_applied = True
-                store_context_trimmed_prefix_count = trim_stored_count
                 store_context_original_count = len(incoming_input_list)
                 store_context_original_fingerprint = _fingerprint_input_items(incoming_input_list)
-                submit_payload = effective_payload.model_copy(update={"input": incoming_input_list[trim_stored_count:]})
+                submit_payload = effective_payload.model_copy(update={"input": incoming_input_list[stored_count:]})
                 logger.info(
                     "store_context_input_trimmed request_id=%s original_items=%s trimmed_to=%s previous_response_id=%s",
                     request_id,
                     store_context_original_count,
-                    store_context_original_count - trim_stored_count,
+                    store_context_original_count - stored_count,
                     effective_payload.previous_response_id,
                 )
             else:
@@ -4064,7 +4069,7 @@ class _HTTPBridgeStreamingMixin:
                     "stored_items=%s previous_response_id=%s",
                     request_id,
                     len(incoming_input_list),
-                    trim_stored_count,
+                    stored_count,
                     effective_payload.previous_response_id,
                 )
         injected_input_items = _http_bridge_interrupted_tool_outputs_input(
@@ -4074,6 +4079,7 @@ class _HTTPBridgeStreamingMixin:
         )
         if injected_input_items is not None:
             submit_payload = submit_payload.model_copy(update={"input": injected_input_items})
+        store_context_trimmed_prefix_count = stored_count if store_context_trim_applied else 0
         if store_context_trim_applied or injected_input_items is not None:
             # Re-prepare from the final upstream-shaped payload (post-trim,
             # post-injection) so the serialized request text, the slim/size

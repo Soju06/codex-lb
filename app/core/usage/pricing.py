@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from decimal import Decimal
 from fnmatch import fnmatchcase
 from typing import Iterable, Mapping
 
@@ -22,6 +23,9 @@ class ModelPrice:
     flex_input_per_1m: float | None = None
     flex_output_per_1m: float | None = None
     flex_cached_input_per_1m: float | None = None
+    ultrafast_input_per_1m: float | None = None
+    ultrafast_output_per_1m: float | None = None
+    ultrafast_cached_input_per_1m: float | None = None
     long_context_threshold_tokens: float | None = None
     long_context_input_per_1m: float | None = None
     long_context_output_per_1m: float | None = None
@@ -32,6 +36,17 @@ class ModelPrice:
     flex_long_context_input_per_1m: float | None = None
     flex_long_context_output_per_1m: float | None = None
     flex_long_context_cached_input_per_1m: float | None = None
+    ultrafast_long_context_input_per_1m: float | None = None
+    ultrafast_long_context_output_per_1m: float | None = None
+    ultrafast_long_context_cached_input_per_1m: float | None = None
+    cache_write_input_per_1m: float | None = None
+    priority_cache_write_input_per_1m: float | None = None
+    flex_cache_write_input_per_1m: float | None = None
+    ultrafast_cache_write_input_per_1m: float | None = None
+    long_context_cache_write_input_per_1m: float | None = None
+    priority_long_context_cache_write_input_per_1m: float | None = None
+    flex_long_context_cache_write_input_per_1m: float | None = None
+    ultrafast_long_context_cache_write_input_per_1m: float | None = None
 
 
 @dataclass(frozen=True)
@@ -39,6 +54,7 @@ class UsageTokens:
     input_tokens: float
     output_tokens: float
     cached_input_tokens: float = 0.0
+    cache_write_input_tokens: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -70,10 +86,14 @@ def _normalize_usage(usage: UsageTokens | ResponseUsage | None) -> UsageTokens |
         if input_tokens is None or output_tokens is None:
             return None
         cached_tokens = max(0.0, min(cached_tokens or 0.0, input_tokens))
+        cache_write_tokens = max(
+            0.0, min(_as_number(usage.cache_write_input_tokens) or 0.0, input_tokens - cached_tokens)
+        )
         return UsageTokens(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cached_input_tokens=cached_tokens,
+            cache_write_input_tokens=cache_write_tokens,
         )
     if not usage:
         return None
@@ -84,13 +104,17 @@ def _normalize_usage(usage: UsageTokens | ResponseUsage | None) -> UsageTokens |
     if input_tokens is None or output_tokens is None:
         return None
     cached_tokens = 0.0
+    cache_write_tokens = 0.0
     if usage.input_tokens_details is not None:
         cached_tokens = _as_number(usage.input_tokens_details.cached_tokens) or 0.0
+        cache_write_tokens = _as_number(usage.input_tokens_details.cache_write_tokens) or 0.0
     cached_tokens = max(0.0, min(cached_tokens, input_tokens))
+    cache_write_tokens = max(0.0, min(cache_write_tokens, input_tokens - cached_tokens))
     return UsageTokens(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cached_input_tokens=cached_tokens,
+        cache_write_input_tokens=cache_write_tokens,
     )
 
 
@@ -458,12 +482,17 @@ def _normalize_service_tier(service_tier: str | None) -> str | None:
     return stripped or None
 
 
+def _scale_rate(rate: float, multiplier: str | float) -> float:
+    return float(Decimal(str(rate)) * Decimal(str(multiplier)))
+
+
 def _effective_rates(
     usage: UsageTokens,
     price: ModelPrice,
     *,
     service_tier: str | None,
-) -> tuple[float, float, float]:
+) -> tuple[float, float, float, float]:
+    is_ultrafast = _normalize_service_tier(service_tier) == "ultrafast"
     is_long_context = (
         price.long_context_threshold_tokens is not None
         and price.long_context_threshold_tokens > 0
@@ -475,15 +504,43 @@ def _effective_rates(
     input_rate = price.input_per_1m
     cached_rate = price.cached_input_per_1m if price.cached_input_per_1m is not None else input_rate
     output_rate = price.output_per_1m
+    write_rate = price.cache_write_input_per_1m if price.cache_write_input_per_1m is not None else input_rate
 
     if is_long_context:
-        tier = "priority" if _uses_priority_tier(service_tier) else "flex" if _uses_flex_tier(service_tier) else None
+        tier = (
+            "ultrafast"
+            if is_ultrafast
+            else "priority"
+            if _uses_priority_tier(service_tier)
+            else "flex"
+            if _uses_flex_tier(service_tier)
+            else None
+        )
         if tier is not None:
             long_input = getattr(price, f"{tier}_long_context_input_per_1m")
             long_output = getattr(price, f"{tier}_long_context_output_per_1m")
             long_cached = getattr(price, f"{tier}_long_context_cached_input_per_1m")
+            long_write = getattr(price, f"{tier}_long_context_cache_write_input_per_1m")
             if long_input is not None and long_output is not None:
-                return long_input, long_cached if long_cached is not None else long_input, long_output
+                return (
+                    long_input,
+                    long_cached if long_cached is not None else long_input,
+                    long_output,
+                    long_write if long_write is not None else long_input,
+                )
+
+    if is_ultrafast and price.ultrafast_input_per_1m is not None and price.ultrafast_output_per_1m is not None:
+        ultrafast_cached = (
+            price.ultrafast_cached_input_per_1m
+            if price.ultrafast_cached_input_per_1m is not None
+            else price.ultrafast_input_per_1m
+        )
+        ultrafast_write = (
+            price.ultrafast_cache_write_input_per_1m
+            if price.ultrafast_cache_write_input_per_1m is not None
+            else price.ultrafast_input_per_1m
+        )
+        return price.ultrafast_input_per_1m, ultrafast_cached, price.ultrafast_output_per_1m, ultrafast_write
 
     if _uses_priority_tier(service_tier):
         if price.priority_input_per_1m is not None and price.priority_output_per_1m is not None:
@@ -492,22 +549,32 @@ def _effective_rates(
                 if price.priority_cached_input_per_1m is not None
                 else price.priority_input_per_1m
             )
-            return price.priority_input_per_1m, priority_cached, price.priority_output_per_1m
+            priority_write = (
+                price.priority_cache_write_input_per_1m
+                if price.priority_cache_write_input_per_1m is not None
+                else price.priority_input_per_1m
+            )
+            return price.priority_input_per_1m, priority_cached, price.priority_output_per_1m, priority_write
         if price.priority_multiplier is not None:
-            input_rate *= price.priority_multiplier
-            cached_rate *= price.priority_multiplier
-            output_rate *= price.priority_multiplier
-            return input_rate, cached_rate, output_rate
+            input_rate = _scale_rate(input_rate, price.priority_multiplier)
+            cached_rate = _scale_rate(cached_rate, price.priority_multiplier)
+            output_rate = _scale_rate(output_rate, price.priority_multiplier)
+            write_rate = _scale_rate(write_rate, price.priority_multiplier)
+            return input_rate, cached_rate, output_rate, write_rate
 
     if _uses_flex_tier(service_tier) and price.flex_input_per_1m is not None and price.flex_output_per_1m is not None:
         input_rate = price.flex_input_per_1m
         cached_rate = price.flex_cached_input_per_1m if price.flex_cached_input_per_1m is not None else input_rate
         output_rate = price.flex_output_per_1m
+        write_rate = (
+            price.flex_cache_write_input_per_1m if price.flex_cache_write_input_per_1m is not None else input_rate
+        )
         if is_long_context and has_standard_long_context:
-            input_rate *= 2.0
-            cached_rate *= 2.0
-            output_rate *= 1.5
-        return input_rate, cached_rate, output_rate
+            input_rate = _scale_rate(input_rate, "2")
+            cached_rate = _scale_rate(cached_rate, "2")
+            output_rate = _scale_rate(output_rate, "1.5")
+            write_rate = _scale_rate(write_rate, "2")
+        return input_rate, cached_rate, output_rate, write_rate
 
     if is_long_context and has_standard_long_context:
         assert price.long_context_input_per_1m is not None
@@ -517,8 +584,13 @@ def _effective_rates(
             price.long_context_cached_input_per_1m if price.long_context_cached_input_per_1m is not None else input_rate
         )
         output_rate = price.long_context_output_per_1m
+        write_rate = (
+            price.long_context_cache_write_input_per_1m
+            if price.long_context_cache_write_input_per_1m is not None
+            else input_rate
+        )
 
-    return input_rate, cached_rate, output_rate
+    return input_rate, cached_rate, output_rate, write_rate
 
 
 def calculate_cost_from_usage(
@@ -533,6 +605,35 @@ def calculate_cost_from_usage(
     return breakdown.total_usd
 
 
+def _cost_components_microdollars(
+    usage: UsageTokens,
+    price: ModelPrice,
+    *,
+    service_tier: str | None,
+) -> tuple[Decimal, Decimal, Decimal]:
+    uncached_tokens = max(0.0, usage.input_tokens - usage.cached_input_tokens - usage.cache_write_input_tokens)
+    input_rate, cached_rate, output_rate, write_rate = _effective_rates(usage, price, service_tier=service_tier)
+    # USD per million tokens equals microdollars per token.
+    input_cost = Decimal(str(uncached_tokens)) * Decimal(str(input_rate)) + Decimal(
+        str(usage.cache_write_input_tokens)
+    ) * Decimal(str(write_rate))
+    cached_cost = Decimal(str(usage.cached_input_tokens)) * Decimal(str(cached_rate))
+    output_cost = Decimal(str(max(0.0, usage.output_tokens))) * Decimal(str(output_rate))
+    return input_cost, cached_cost, output_cost
+
+
+def calculate_cost_microdollars_from_usage(
+    usage: UsageTokens | ResponseUsage | None,
+    price: ModelPrice,
+    *,
+    service_tier: str | None = None,
+) -> int | None:
+    normalized = _normalize_usage(usage)
+    if normalized is None:
+        return None
+    return int(sum(_cost_components_microdollars(normalized, price, service_tier=service_tier)))
+
+
 def calculate_cost_breakdown_from_usage(
     usage: UsageTokens | ResponseUsage | None,
     price: ModelPrice,
@@ -543,17 +644,10 @@ def calculate_cost_breakdown_from_usage(
     normalized = _normalize_usage(usage)
     if not normalized:
         return None
-    billable_input = max(0.0, normalized.input_tokens - normalized.cached_input_tokens)
-
-    input_rate, cached_rate, output_rate = _effective_rates(
-        normalized,
-        price,
-        service_tier=service_tier,
-    )
-
-    input_usd = (billable_input / 1_000_000) * input_rate
-    cached_input_usd = (normalized.cached_input_tokens / 1_000_000) * cached_rate
-    output_usd = (normalized.output_tokens / 1_000_000) * output_rate
+    input_cost, cached_cost, output_cost = _cost_components_microdollars(normalized, price, service_tier=service_tier)
+    input_usd = float(input_cost / 1_000_000)
+    cached_input_usd = float(cached_cost / 1_000_000)
+    output_usd = float(output_cost / 1_000_000)
 
     if precision is not None:
         input_usd = round(input_usd, precision)

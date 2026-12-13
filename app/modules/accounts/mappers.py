@@ -23,6 +23,8 @@ from app.modules.accounts.schemas import (
     AccountUsageTrend,
     UsageTrendPoint,
 )
+from app.modules.proxy._load_balancer.quota_recovery import standard_quota_status_from_account
+from app.modules.proxy._load_balancer.types import RuntimeState
 from app.modules.rate_limit_reset_credits.store import (
     RateLimitResetCreditsSnapshot,
     RateLimitResetCreditsStore,
@@ -46,6 +48,7 @@ def build_account_summaries(
     encryptor: TokenEncryptor,
     include_auth: bool = True,
     reset_credits_store: RateLimitResetCreditsStore | None = None,
+    routing_runtime: dict[str, RuntimeState] | None = None,
     redact_identity: bool = False,
 ) -> list[AccountSummary]:
     store = reset_credits_store or get_rate_limit_reset_credits_store()
@@ -63,6 +66,7 @@ def build_account_summaries(
             include_auth=include_auth,
             is_email_duplicate=_duplicate_detection_key(account) in duplicate_keys,
             reset_credits_snapshot=_reset_credits_snapshot_for_account(account, store),
+            routing_runtime=(routing_runtime or {}).get(account.id),
             redact_identity=redact_identity,
         )
         for account in accounts
@@ -111,6 +115,7 @@ def _account_to_summary(
     include_auth: bool = True,
     is_email_duplicate: bool = False,
     reset_credits_snapshot: RateLimitResetCreditsSnapshot | None = None,
+    routing_runtime: RuntimeState | None = None,
     redact_identity: bool = False,
 ) -> AccountSummary:
     plan_type = coerce_account_plan_type(account.plan_type, DEFAULT_PLAN)
@@ -240,6 +245,7 @@ def _account_to_summary(
     effective_status = _effective_status_from_usage(
         account,
         status_seed=status_seed,
+        now=now_epoch,
         primary_usage=status_primary_usage,
         primary_used_percent=status_primary_used_percent,
         secondary_usage=effective_secondary_usage,
@@ -252,6 +258,27 @@ def _account_to_summary(
         credits_balance=credits_balance,
         allow_missing_runtime_reset_recovery=allow_missing_runtime_reset_recovery,
     )
+    if (
+        (
+            account.status == AccountStatus.RATE_LIMITED
+            and (routing_runtime is not None or (account.reset_at is not None and account.reset_at <= now_epoch))
+        )
+        or (
+            account.status == AccountStatus.ACTIVE
+            and routing_runtime is not None
+            and routing_runtime.blocked_at is not None
+        )
+    ) and effective_status != AccountStatus.QUOTA_EXCEEDED:
+        # Routing normalizes the window values but keeps the original rows
+        # as evidence when deciding whether a cooldown can clear.
+        effective_status = standard_quota_status_from_account(
+            account,
+            primary_entry=primary_usage,
+            secondary_entry=secondary_usage,
+            monthly_entry=monthly_usage,
+            runtime=routing_runtime,
+            now=now_epoch,
+        )
     # Display-only expiry for the SHORT window: a primary sample whose reset
     # elapsed is not an active window — show it as absent instead of
     # freezing the stale sample (upstream may have stopped reporting the
@@ -354,6 +381,7 @@ def _effective_status_from_usage(
     account: Account,
     *,
     status_seed: AccountStatus,
+    now: float | None = None,
     primary_usage: UsageHistory | None,
     primary_used_percent: float | None,
     secondary_usage: UsageHistory | None,
@@ -366,6 +394,8 @@ def _effective_status_from_usage(
     credits_balance: float | None = None,
     allow_missing_runtime_reset_recovery: bool = False,
 ) -> AccountStatus:
+    if now is None:
+        now = datetime.now(timezone.utc).timestamp()
     long_window_usage = monthly_usage or secondary_usage
     long_window_used_percent = monthly_used_percent if monthly_usage is not None else secondary_used_percent
     if credits_has is None and credits_unlimited is None and credits_balance is None:
@@ -394,11 +424,7 @@ def _effective_status_from_usage(
             credits_balance=credits_balance,
         ):
             return status
-        if (
-            account.blocked_at is None
-            and account.reset_at is not None
-            and account.reset_at <= datetime.now(timezone.utc).timestamp()
-        ):
+        if account.blocked_at is None and account.reset_at is not None and account.reset_at <= now:
             return status
         return account.status
     return status

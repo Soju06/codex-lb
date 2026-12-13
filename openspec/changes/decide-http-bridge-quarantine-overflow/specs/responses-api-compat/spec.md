@@ -23,8 +23,9 @@ from a proven dead anchor.
 #### Scenario: The reserve is full
 
 - **WHEN** neither a primary slot nor a reserve slot is available
-- **THEN** the arm reports the capacity refusal and retains no new quarantine entry
+- **THEN** the arm reports the capacity refusal, logs the hashed key and reason without exposing the raw key, and retains no new quarantine entry
 - **AND** routing honors existing same-key retry-circuit poison evidence, if present
+- **AND** when no local circuit or durable record exists for that key, requests continue under existing evidence rules rather than returning a retryable refusal
 
 #### Scenario: A durable load sees a newly available slot
 

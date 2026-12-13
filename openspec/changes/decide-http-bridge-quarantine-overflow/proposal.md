@@ -19,5 +19,6 @@ that storage separately from evidence that an anchor is dead.
 
 ## Impact
 
-Implementation and draft saturation policy. Scope extracted from [#2276](https://github.com/Soju06/codex-lb/pull/2276),
+HTTP bridge quarantine admission, retry-circuit fallback, and bounded reserve policy.
+Scope extracted from [#2276](https://github.com/Soju06/codex-lb/pull/2276),
 original work by Yannic Charlon in `66789e130`. Cleanup is carried by #2345.

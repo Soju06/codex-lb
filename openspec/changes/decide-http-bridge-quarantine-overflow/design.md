@@ -15,16 +15,20 @@ actual registry entry when deciding whether to arm, so the same row can install
 a fence after a slot opens. Planning rechecks a known durable episode if the
 reserve record expires while its cache is fresh. Capacity alone cannot drop a continuity anchor.
 
-## Owner decisions
+## Decisions
 
-- What entry cap, reserve cap and maximum lifetime should take effect?
-- Where persistent state cannot be read or does not exist, should the affected
-  operation return a retryable capacity refusal or use the current poison-
-  preserving soft cap? The first cannot guarantee detection in a future request
-  unless some scoped state survives. The second cannot guarantee a hard bound.
-- What action should callers take when the reserve arm fails, and what retry
-  policy belongs at that operation's boundary?
-
-The unresolved case is an exhausted reserve with no recoverable evidence for
-the affected key. This candidate logs the failed admission and retains the
-existing boundary for subsequent requests. Keep the follow-up decision open.
+- **Capacity and lifetime:** Keep the 1,024-entry primary registry cap, a
+  128-entry key-scoped reserve for active poison admissions, and a fixed
+  1,200-second maximum reserve lifetime (one maximum retry-circuit cooldown plus
+  one half-open lease) locked at first reserve insertion.
+- **Exhausted reserve with existing evidence:** When both the primary registry and
+  reserve are full, admission fails without allocating a new entry and logs the
+  rejection with a hashed key and reason (without exposing the raw key). Existing
+  same-key retry-circuit poison evidence remains honored for planning and
+  submission, and a subsequent durable load installs a fence once capacity frees.
+- **Exhausted reserve without local or durable evidence:** When both the primary
+  registry and reserve are full and a key has neither a local retry circuit nor a
+  durable record, log the failed admission without exposing the raw key and allow
+  requests to continue under existing evidence rules rather than returning a
+  retryable refusal. This preserves hard memory bounds without blocking session
+  routing or leaking key material.

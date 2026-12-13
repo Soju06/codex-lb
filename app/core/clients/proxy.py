@@ -524,6 +524,7 @@ _UPSTREAM_TRACE_HEADER_ALLOWLIST = frozenset(
 _NATIVE_CODEX_ORIGINATORS = frozenset(
     {
         "Codex Desktop",
+        "ccodex-internal",
         "codex_atlas",
         "codex_chatgpt_desktop",
         "codex_cli_rs",

@@ -348,3 +348,45 @@ async def test_inline_mcp_and_computer_tool_history_can_move_on_quota(async_clie
     assert "resp_inline_moved" in response.text
     assert len(attempts) == 2 and attempts[0][0] != attempts[1][0]
     assert attempts[0][1] == attempts[1][1]
+
+
+@pytest.mark.asyncio
+async def test_quota_failover_budget_counts_prior_non_excluding_attempts(async_client, monkeypatch):
+    for n in range(4):
+        await _import_account(async_client, f"budget_{n}", f"budget{n}@example.com")
+    seen: list[str | None] = []
+
+    async def upstream(payload, headers, access_token, account_id, **kwargs):
+        seen.append(account_id)
+        if len(seen) <= 2:
+            raise ProxyResponseError(
+                503,
+                {"error": {"message": "Selected model is at capacity. Please try a different model."}},
+                failure_phase="status",
+            )
+        if len(seen) <= 5:
+            raise ProxyResponseError(
+                429,
+                openai_error("usage_limit_reached", "usage limit reached"),
+                failure_phase="status",
+            )
+        yield _success_sse_event("resp_budget_recovery")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", upstream)
+    body = {
+        "model": "gpt-5.6-sol",
+        "instructions": "work",
+        "input": [{"role": "user", "content": "hello"}],
+        "stream": True,
+    }
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        json=body,
+        headers={"session_id": "compacted-quota-budget"},
+    )
+    assert response.status_code == 200
+    events = _extract_events(response.text.splitlines())
+    assert any(e.get("type") == "response.completed" for e in events)
+    assert not any(e.get("type") == "response.failed" for e in events)
+    assert len(seen) == 6
+    assert len(set(seen)) == 4

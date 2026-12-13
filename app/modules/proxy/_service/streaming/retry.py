@@ -1283,7 +1283,7 @@ class _StreamingRetryMixin:
             if reason is not None:
                 logger.info("quota_replay_blocked request_id=%s reason=%s", request_id, reason)
                 return False
-            attempted = len(excluded_account_ids | {account.id})
+            attempted = max(len(excluded_account_ids | {account.id}), attempt + 1)
             max_attempts = min(64, max(max_attempts, attempted + 2))
             affinity = movable_affinity(affinity)
             if payload_replay_required_account_id is None:

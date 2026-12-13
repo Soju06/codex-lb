@@ -40,6 +40,7 @@ from app.core.utils.time import utcnow
 from app.db.models import Account, AccountStatus, ApiKeyUsageReservation, RequestLog, StickySessionKind
 from app.db.session import SessionLocal
 from app.modules.accounts.repository import AccountsRepository
+from app.modules.api_keys.pool_share import PoolShare
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import (
     ApiKeyCreateData,
@@ -16039,3 +16040,32 @@ def test_backend_responses_websocket_reused_socket_reconnects_unsent_turn_when_u
     assert len(parent_upstream_1.sent_text) == 1
     assert len(parent_upstream_2.sent_text) == 1
     assert asyncio.run(_read_subagent_ws_marker(marker_key)) == "acct_ws_parent_a"
+
+
+@pytest.mark.parametrize("path", ["/backend-api/codex/responses", "/v1/responses"])
+def test_pool_share_websocket_denies_empty_pool_before_forwarding(app_instance, path):
+    async def create_key() -> str:
+        async with SessionLocal() as session:
+            key = await ApiKeysService(ApiKeysRepository(session)).create_key(
+                ApiKeyCreateData(
+                    name="empty pool",
+                    allowed_models=None,
+                    limits=[
+                        LimitRuleInput(
+                            limit_type="total_tokens",
+                            limit_window="5h",
+                            max_value=1000,
+                            pool_share=PoolShare(percent=50, capacity_by_plan={"plus": 1000}),
+                        ),
+                    ],
+                )
+            )
+            return key.key
+
+    with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
+        assert client.portal is not None
+        headers = {"Authorization": f"Bearer {client.portal.call(create_key)}"}
+        with client.websocket_connect(f"ws://localhost{path}", headers=headers) as websocket:
+            websocket.send_json(_websocket_response_create("empty pool"))
+            event = websocket.receive_json()
+            assert event["error"]["code"] == "rate_limit_exceeded"

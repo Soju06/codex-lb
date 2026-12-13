@@ -37,7 +37,13 @@ from app.db.models import (
 from app.db.session import SessionLocal
 from app.modules.api_keys.last_used_coalescer import get_api_key_last_used_coalescer
 from app.modules.api_keys.repository import ApiKeysRepository
-from app.modules.api_keys.service import ApiKeyCreateData, ApiKeyInvalidError, ApiKeysService, LimitRuleInput
+from app.modules.api_keys.service import (
+    ApiKeyCreateData,
+    ApiKeyInvalidError,
+    ApiKeyRateLimitExceededError,
+    ApiKeysService,
+    LimitRuleInput,
+)
 from app.modules.model_sources.forwarding import (
     SourceChatCompletion,
     SourceResponsesStream,
@@ -3191,7 +3197,8 @@ async def test_stream_usage_logs_actual_service_tier_when_response_created_echoe
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("endpoint", ["/backend-api/codex/responses/compact", "/v1/responses/compact"])
-async def test_api_key_limit_applies_to_compact_responses(async_client, monkeypatch, endpoint):
+@pytest.mark.parametrize("pooled", [False, True])
+async def test_api_key_limit_applies_to_compact_responses(async_client, monkeypatch, endpoint, pooled):
     enable = await async_client.put(
         "/api/settings",
         json={
@@ -3208,7 +3215,14 @@ async def test_api_key_limit_applies_to_compact_responses(async_client, monkeypa
         json={
             "name": "compact-usage-limit",
             "limits": [
-                {"limitType": "total_tokens", "limitWindow": "weekly", "maxValue": 10},
+                {
+                    "limitType": "total_tokens",
+                    "limitWindow": "5h",
+                    "maxValue": 1000,
+                    "poolShare": {"percent": 50, "capacityByPlan": {"plus": 20}},
+                }
+                if pooled
+                else {"limitType": "total_tokens", "limitWindow": "weekly", "maxValue": 10},
             ],
         },
     )
@@ -5372,3 +5386,162 @@ async def test_stream_without_api_key_auth_skips_settlement(async_client, monkey
         assert response.status_code == 200
         lines = [line async for line in response.aiter_lines() if line]
         assert len(lines) >= 1  # stream completed without error
+
+
+@pytest.mark.asyncio
+async def test_pool_share_tracks_scope_and_blocks_proxy(async_client):
+    first = await _import_account(async_client, "pool-a", "pool-a@example.com")
+    second = await _import_account(async_client, "pool-b", "pool-b@example.com")
+    rule = {
+        "limitType": "total_tokens",
+        "limitWindow": "5h",
+        "maxValue": 900,
+        "poolShare": {"percent": 50, "capacityByPlan": {"plus": 1000}},
+    }
+    created = await async_client.post("/api/api-keys/", json={"name": "pooled", "limits": [rule]})
+    assert created.status_code == 200
+    key = created.json()
+    assert key["limits"][0]["poolShare"] == rule["poolShare"]
+    headers = {"Authorization": f"Bearer {key['key']}"}
+
+    async def maximum():
+        response = await async_client.get("/v1/usage", headers=headers)
+        assert response.status_code == 200
+        return response.json()["limits"][0]["max_value"]
+
+    assert await maximum() == 900
+    async with SessionLocal() as session:
+        service = ApiKeysService(ApiKeysRepository(session))
+        reservation = await service.enforce_limits_for_request(key["id"], request_model="gpt-5")
+        assert reservation is not None
+        await service.finalize_usage_reservation(
+            reservation.reservation_id, model="gpt-5", input_tokens=300, output_tokens=200
+        )
+    url = f"/api/api-keys/{key['id']}"
+    edited = await async_client.patch(url, json={"assignedAccountIds": [first]})
+    assert edited.status_code == 200
+    assert await maximum() == 500
+    for path in ("/v1/responses/compact", "/backend-api/codex/responses/compact"):
+        blocked = await async_client.post(
+            path, headers=headers, json={"model": "gpt-5", "instructions": "hi", "input": []}
+        )
+        assert blocked.status_code == 429
+        assert blocked.json()["error"]["code"] == "rate_limit_exceeded"
+    assert (await async_client.patch(url, json={"assignedAccountIds": [first, second]})).status_code == 200
+    assert await maximum() == 900
+
+
+@pytest.mark.asyncio
+async def test_pool_share_concurrent_reservations_and_independent_windows(async_client):
+    await _import_account(async_client, "pool", "pool@example.com")
+    rules = [
+        {
+            "limitType": "total_tokens",
+            "limitWindow": window,
+            "maxValue": 10000,
+            "poolShare": {"percent": 50, "capacityByPlan": {"plus": capacity}},
+        }
+        for window, capacity in [("5h", 200), ("7d", 400)]
+    ]
+    key = (await async_client.post("/api/api-keys/", json={"name": "shared", "limits": rules})).json()
+
+    async def reserve():
+        async with SessionLocal() as session:
+            service = ApiKeysService(ApiKeysRepository(session))
+            try:
+                return await service.enforce_limits_for_request(key["id"], request_model="gpt-5")
+            except ApiKeyRateLimitExceededError:
+                return None
+
+    held = [r for r in await asyncio.gather(reserve(), reserve()) if r is not None]
+    assert len(held) == 1
+    async with SessionLocal() as session:
+        service = ApiKeysService(ApiKeysRepository(session))
+        await service.release_usage_reservation(held[0].reservation_id)
+        for _ in range(2):
+            request = await reserve()
+            assert request is not None
+            await service.finalize_usage_reservation(
+                request.reservation_id, model="gpt-5", input_tokens=80, output_tokens=20
+            )
+            assert await reserve() is None
+            await session.execute(
+                update(ApiKeyLimit)
+                .where(ApiKeyLimit.api_key_id == key["id"], ApiKeyLimit.limit_window == LimitWindow.FIVE_HOURS)
+                .values(reset_at=utcnow() - timedelta(seconds=1))
+            )
+            await session.commit()
+        assert await reserve() is None
+    url = f"/api/api-keys/{key['id']}"
+    legacy = [{k: v for k, v in rule.items() if k != "poolShare"} for rule in rules]
+    edited = (await async_client.patch(url, json={"limits": legacy})).json()
+    assert all(limit["poolShare"]["percent"] == 50 for limit in edited["limits"])
+    assert await reserve() is None
+    cleared = (await async_client.patch(url, json={"limits": [{**rule, "poolShare": None} for rule in legacy]})).json()
+    assert all("poolShare" not in limit for limit in cleared["limits"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"poolShare": {"percent": 101, "capacityByPlan": {"plus": 100}}},
+        {"poolShare": {"percent": 0, "capacityByPlan": {"plus": 100}}},
+        {"poolShare": {"percent": 50, "capacityByPlan": {"plus": -1}}},
+        {"poolShare": {"percent": 50, "capacityByPlan": {}}},
+        {"limitType": "credits"},
+        {"modelFilter": "gpt-5"},
+        {"limitWindow": "monthly"},
+    ],
+)
+async def test_pool_share_invalid_rules(async_client, override):
+    rule = {
+        "limitType": "total_tokens",
+        "limitWindow": "5h",
+        "maxValue": 1000,
+        "poolShare": {"percent": 50, "capacityByPlan": {"plus": 100}},
+        **override,
+    }
+    result = await async_client.post("/api/api-keys/", json={"name": "invalid", "limits": [rule]})
+    assert result.status_code in (400, 422)
+
+
+@pytest.mark.asyncio
+async def test_pool_share_cost_uses_eligible_plans_and_rejects_unpriced_models(async_client):
+    first = await _import_account(async_client, "a", "a@example.com")
+    second = await _import_account(async_client, "b", "b@example.com")
+    rule = {
+        "limitType": "cost_usd",
+        "limitWindow": "7d",
+        "maxValue": 1000000,
+        "poolShare": {"percent": 50, "capacityByPlan": {"plus": 101, "pro": 300}},
+    }
+    key = (await async_client.post("/api/api-keys/", json={"name": "cost", "limits": [rule]})).json()
+    async with SessionLocal() as session:
+        service = ApiKeysService(ApiKeysRepository(session))
+        await session.execute(
+            update(Account).where(Account.id == first).values(plan_type="pro", status=AccountStatus.RATE_LIMITED)
+        )
+        await session.commit()
+
+        async def maximum():
+            usage = await service.get_key_usage_summary_for_self(key["id"])
+            assert usage is not None
+            return usage.limits[0].max_value
+
+        assert await maximum() == 200
+        with pytest.raises(ApiKeyRateLimitExceededError, match="priced model"):
+            await service.enforce_limits_for_request(key["id"], request_model="unpriced-model")
+        request = await service.enforce_limits_for_request(key["id"], request_model="gpt-5")
+        assert request is not None
+        await service.finalize_usage_reservation(
+            request.reservation_id, model="gpt-5", input_tokens=20, output_tokens=0, cost_microdollars=50
+        )
+        await session.execute(update(Account).where(Account.id == first).values(status=AccountStatus.REAUTH_REQUIRED))
+        await session.commit()
+        assert await maximum() == 50
+        with pytest.raises(ApiKeyRateLimitExceededError):
+            await service.enforce_limits_for_request(key["id"], request_model="gpt-5")
+        await session.execute(update(Account).where(Account.id == second).values(plan_type="unknown"))
+        await session.commit()
+        assert await maximum() == 0

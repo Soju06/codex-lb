@@ -72,6 +72,7 @@ def _to_response(row: ApiKeyData) -> ApiKeyResponse:
         limits=[
             LimitRuleResponse(
                 id=li.id,
+                pool_share=li.pool_share,
                 limit_type=li.limit_type,
                 limit_window=li.limit_window,
                 max_value=li.max_value,
@@ -107,6 +108,8 @@ def _build_limit_inputs(payload: ApiKeyCreateRequest | ApiKeyUpdateRequest) -> l
             limit_inputs.append(
                 LimitRuleInput(
                     limit_type=lr.limit_type,
+                    pool_share=lr.pool_share,
+                    pool_share_set="pool_share" in lr.model_fields_set,
                     limit_window=lr.limit_window,
                     max_value=lr.max_value,
                     model_filter=lr.model_filter,

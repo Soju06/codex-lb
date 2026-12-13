@@ -8,6 +8,7 @@ from typing import Any, cast
 import pytest
 
 from app.core.clients.proxy import UpstreamProxyRouteTrace
+from app.core.openai.models import ResponseUsage
 from app.core.upstream_proxy import ResolvedProxyEndpoint, ResolvedUpstreamRoute, UpstreamProxyRouteError
 from app.core.utils.time import utcnow
 from app.db.models import Account, AccountLimitWarmup, AccountStatus, DashboardSettings, UsageHistory
@@ -67,7 +68,7 @@ def _settings(**overrides: object) -> DashboardSettings:
         "limit_warmup_model": "gpt-5.1-codex-mini",
         "limit_warmup_prompt": "Say OK.",
         "limit_warmup_cooldown_seconds": 3600,
-        "limit_warmup_exhausted_threshold_percent": 99.0,
+        "limit_warmup_exhausted_threshold_percent": 0.0,
         "limit_warmup_idle_threshold_percent": 1.0,
         "limit_warmup_min_available_percent": 100.0,
         "limit_warmup_staggered_idle_enabled": False,
@@ -197,6 +198,7 @@ class FakeRequestLogsRepo:
         error_message: str | None = None,
         requested_at: datetime | None = None,
         cached_input_tokens: int | None = None,
+        cache_write_input_tokens: int | None = None,
         reasoning_tokens: int | None = None,
         reasoning_effort: str | None = None,
         service_tier: str | None = None,
@@ -238,6 +240,7 @@ class FakeRequestLogsRepo:
                 "error_message": error_message,
                 "requested_at": requested_at,
                 "cached_input_tokens": cached_input_tokens,
+                "cache_write_input_tokens": cache_write_input_tokens,
                 "reasoning_tokens": reasoning_tokens,
                 "reasoning_effort": reasoning_effort,
                 "service_tier": service_tier,
@@ -299,6 +302,7 @@ async def test_fake_request_logs_repo_accepts_request_log_metadata_fields() -> N
             "error_message": None,
             "requested_at": None,
             "cached_input_tokens": None,
+            "cache_write_input_tokens": None,
             "reasoning_tokens": None,
             "reasoning_effort": None,
             "service_tier": None,
@@ -694,7 +698,7 @@ async def test_reset_warms_after_pre_reset_99_percent_usage() -> None:
 
 
 @pytest.mark.asyncio
-async def test_reset_warms_regardless_of_pre_reset_usage() -> None:
+async def test_zero_threshold_warms_regardless_of_pre_reset_usage() -> None:
     repo = FakeWarmupRepo()
     sender = FakeSender()
     service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
@@ -702,7 +706,7 @@ async def test_reset_warms_regardless_of_pre_reset_usage() -> None:
 
     await service.run_after_usage_refresh(
         accounts=[account],
-        settings=_settings(limit_warmup_exhausted_threshold_percent=99.0),
+        settings=_settings(limit_warmup_exhausted_threshold_percent=0.0),
         before_primary={account.id: _usage(account.id, used_percent=15.0, reset_at=1000)},
         before_secondary={},
         after_primary={account.id: _usage(account.id, used_percent=0, reset_at=2000)},
@@ -711,6 +715,143 @@ async def test_reset_warms_regardless_of_pre_reset_usage() -> None:
 
     assert sender.calls == [(account.id, "gpt-5.1-codex-mini")]
     assert [(row.window, row.reset_at, row.status) for row in repo.rows] == [("primary", 2000, "succeeded")]
+
+
+@pytest.mark.asyncio
+async def test_reset_respects_configured_pre_reset_usage_threshold() -> None:
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    account = _account()
+
+    await service.run_after_usage_refresh(
+        accounts=[account],
+        settings=_settings(limit_warmup_exhausted_threshold_percent=50.0),
+        before_primary={account.id: _usage(account.id, used_percent=15.0, reset_at=1000)},
+        before_secondary={},
+        after_primary={account.id: _usage(account.id, used_percent=0, reset_at=2000)},
+        after_secondary={},
+    )
+
+    assert sender.calls == []
+    assert repo.rows == []
+
+
+@pytest.mark.asyncio
+async def test_reset_accepts_usage_at_configured_threshold() -> None:
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    account = _account()
+
+    await service.run_after_usage_refresh(
+        accounts=[account],
+        settings=_settings(limit_warmup_exhausted_threshold_percent=50.0),
+        before_primary={account.id: _usage(account.id, used_percent=50.0, reset_at=1000)},
+        before_secondary={},
+        after_primary={account.id: _usage(account.id, used_percent=0, reset_at=2000)},
+        after_secondary={},
+    )
+
+    assert sender.calls == [(account.id, "gpt-5.1-codex-mini")]
+    assert [(row.window, row.reset_at, row.status) for row in repo.rows] == [("primary", 2000, "succeeded")]
+
+
+@pytest.mark.asyncio
+async def test_positive_threshold_skips_below_threshold_free_reset_without_prior_attempt() -> None:
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    account = _account()
+    account.plan_type = "free"
+    refresh_started_at = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc).replace(tzinfo=None)
+    before_reset_at = int(refresh_started_at.replace(tzinfo=timezone.utc).timestamp()) - 60
+    monthly_reset_at = int(refresh_started_at.replace(tzinfo=timezone.utc).timestamp()) + 43_200 * 60
+
+    await service.run_after_usage_refresh(
+        accounts=[account],
+        settings=_settings(
+            limit_warmup_windows="secondary",
+            limit_warmup_exhausted_threshold_percent=50.0,
+        ),
+        before_primary={},
+        before_secondary={
+            account.id: _usage(
+                account.id,
+                used_percent=15.0,
+                reset_at=before_reset_at,
+                window="monthly",
+                recorded_at=refresh_started_at - timedelta(minutes=5),
+            )
+        },
+        after_primary={},
+        after_secondary={
+            account.id: _usage(
+                account.id,
+                used_percent=0.0,
+                reset_at=monthly_reset_at,
+                window="monthly",
+                recorded_at=refresh_started_at,
+            )
+        },
+        previous_plan_types={account.id: "free"},
+        refresh_started_at=refresh_started_at,
+    )
+
+    assert sender.calls == []
+    assert repo.rows == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior_used_percent", [None, 0.0], ids=["no-prior-sample", "zero-prior-sample"])
+async def test_initial_free_quota_warms_unused_account_under_positive_threshold(
+    prior_used_percent: float | None,
+) -> None:
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    account = _account()
+    account.plan_type = "free"
+    refresh_started_at = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc).replace(tzinfo=None)
+    monthly_reset_at = int(refresh_started_at.replace(tzinfo=timezone.utc).timestamp()) + 43_200 * 60
+    before_secondary = (
+        {}
+        if prior_used_percent is None
+        else {
+            account.id: _usage(
+                account.id,
+                used_percent=prior_used_percent,
+                reset_at=monthly_reset_at,
+                window="monthly",
+                recorded_at=refresh_started_at - timedelta(minutes=1),
+            )
+        }
+    )
+
+    await service.run_after_usage_refresh(
+        accounts=[account],
+        settings=_settings(
+            limit_warmup_windows="secondary",
+            limit_warmup_exhausted_threshold_percent=50.0,
+        ),
+        before_primary={},
+        before_secondary=before_secondary,
+        after_primary={},
+        after_secondary={
+            account.id: _usage(
+                account.id,
+                used_percent=0.0,
+                reset_at=monthly_reset_at,
+                window="monthly",
+                recorded_at=refresh_started_at,
+            )
+        },
+        previous_plan_types={account.id: "free"},
+        refresh_started_at=refresh_started_at,
+    )
+
+    assert sender.calls == [(account.id, "gpt-5.1-codex-mini")]
+    assert [(row.window, row.reset_at, row.status) for row in repo.rows] == [("monthly", monthly_reset_at, "succeeded")]
 
 
 @pytest.mark.asyncio
@@ -747,6 +888,32 @@ async def test_early_reset_reanchor_uses_sampling_interval() -> None:
 
     assert sender.calls == [(account.id, "gpt-5.1-codex-mini")]
     assert [(row.window, row.reset_at, row.status) for row in repo.rows] == [("primary", 19_000, "succeeded")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary,expected", [(999, False), (1015, True), (1028, True), (1031, False)])
+async def test_warmup_covers_both_request_intervals(boundary: int, expected: bool) -> None:
+    def at(epoch: int) -> datetime:
+        return datetime.fromtimestamp(epoch, timezone.utc).replace(tzinfo=None)
+
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    account = _account()
+    before = _usage(account.id, used_percent=100, reset_at=boundary, recorded_at=at(1000))
+    before.response_received_at = at(1020)
+    after = _usage(account.id, used_percent=0, reset_at=boundary + 18_000, recorded_at=at(1025))
+    after.response_received_at = at(1030)
+    await service.run_after_usage_refresh(
+        accounts=[account],
+        settings=_settings(),
+        before_primary={account.id: before},
+        before_secondary={},
+        after_primary={account.id: after},
+        after_secondary={},
+    )
+    assert len(sender.calls) == int(expected)
+    assert len(repo.rows) == int(expected)
 
 
 @pytest.mark.asyncio
@@ -893,6 +1060,30 @@ async def test_warmup_request_log_persists_route_metadata() -> None:
     assert logs.logs[0]["upstream_proxy_pool_id"] == "pool_1"
     assert logs.logs[0]["upstream_proxy_endpoint_id"] == "ep_1"
     assert logs.logs[0]["upstream_proxy_fallback_used"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write_tokens", [37_000, None])
+async def test_warmup_request_log_preserves_cache_write_usage(write_tokens: int | None) -> None:
+    logs = FakeRequestLogsRepo()
+    service = LimitWarmupService(FakeWarmupRepo(), logs, sender=FakeSender())
+    await service._record_request_log(
+        account=_account(),
+        model="gpt-6-astra",
+        result=LimitWarmupSendResult(
+            request_id="warmup-writes",
+            success=True,
+            latency_ms=12,
+            usage=ResponseUsage.model_validate(
+                {
+                    "input_tokens": 100_000,
+                    "output_tokens": 0,
+                    "input_tokens_details": {"cached_tokens": 20_000, "cache_write_tokens": write_tokens},
+                }
+            ),
+        ),
+    )
+    assert logs.logs[0]["cache_write_input_tokens"] == write_tokens
 
 
 @pytest.mark.asyncio
@@ -1425,6 +1616,76 @@ async def test_confirmed_paid_to_free_transition_warms_fresh_monthly_window() ->
 
     assert sender.calls == [(account.id, "gpt-5.1-codex-mini")]
     assert [(row.window, row.reset_at, row.status) for row in repo.rows] == [("monthly", monthly_reset_at, "succeeded")]
+
+
+@pytest.mark.asyncio
+async def test_paid_to_free_transition_respects_pre_reset_usage_threshold() -> None:
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    account = _account()
+    account.plan_type = "free"
+    refresh_started_at = datetime(2026, 8, 18, 18, 8, tzinfo=timezone.utc).replace(tzinfo=None)
+
+    await service.run_after_usage_refresh(
+        accounts=[account],
+        settings=_settings(
+            limit_warmup_windows="secondary",
+            limit_warmup_exhausted_threshold_percent=50.0,
+        ),
+        before_primary={},
+        before_secondary={account.id: _usage(account.id, used_percent=37, reset_at=10_000, window="secondary")},
+        after_primary={},
+        after_secondary={
+            account.id: _usage(
+                account.id,
+                used_percent=0,
+                reset_at=2_000_000_000,
+                window="monthly",
+                recorded_at=refresh_started_at,
+            )
+        },
+        previous_plan_types={account.id: "plus"},
+        refresh_started_at=refresh_started_at,
+    )
+
+    assert sender.calls == []
+    assert repo.rows == []
+
+
+@pytest.mark.asyncio
+async def test_paid_to_free_transition_does_not_use_non_monthly_history_for_threshold() -> None:
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    account = _account()
+    account.plan_type = "free"
+    refresh_started_at = datetime(2026, 8, 18, 18, 8, tzinfo=timezone.utc).replace(tzinfo=None)
+
+    await service.run_after_usage_refresh(
+        accounts=[account],
+        settings=_settings(
+            limit_warmup_windows="secondary",
+            limit_warmup_exhausted_threshold_percent=50.0,
+        ),
+        before_primary={},
+        before_secondary={account.id: _usage(account.id, used_percent=75, reset_at=10_000, window="secondary")},
+        after_primary={},
+        after_secondary={
+            account.id: _usage(
+                account.id,
+                used_percent=0,
+                reset_at=2_000_000_000,
+                window="monthly",
+                recorded_at=refresh_started_at,
+            )
+        },
+        previous_plan_types={account.id: "plus"},
+        refresh_started_at=refresh_started_at,
+    )
+
+    assert sender.calls == []
+    assert repo.rows == []
 
 
 @pytest.mark.asyncio

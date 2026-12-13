@@ -1296,6 +1296,19 @@ def test_is_public_model_requires_supported_in_api_true():
     assert not is_public_model(hidden, {"model-hidden", "model-public"})
 
 
+def test_is_public_model_admits_unsupported_codex_shell_model_only_when_allowlisted():
+    from app.core.openai.model_registry import is_public_model
+
+    shell_only = replace(
+        _model_with_support("model-shell", supported_in_api=False),
+        raw={"shell_type": "shell_command"},
+    )
+
+    assert is_public_model(shell_only, {"model-shell"})
+    assert not is_public_model(shell_only, None)
+    assert not is_public_model(shell_only, {"model-public"})
+
+
 @pytest.mark.asyncio
 async def test_plan_models_reverse_index():
     registry = ModelRegistry(ttl_seconds=60.0)

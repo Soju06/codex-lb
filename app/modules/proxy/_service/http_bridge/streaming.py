@@ -4627,9 +4627,8 @@ class _HTTPBridgeStreamingMixin:
                         pass
                 return
             explicit_previous_response_rejection = (
-                effective_payload.previous_response_id is not None
-                and _http_bridge_is_explicit_previous_response_rejection(exc)
-            )
+                effective_payload.previous_response_id is not None or request_state.previous_response_id is not None
+            ) and _http_bridge_is_explicit_previous_response_rejection(exc)
             if explicit_previous_response_rejection and (
                 request_state.replay_count > 0
                 or request_state.response_event_count > 0
@@ -4651,9 +4650,8 @@ class _HTTPBridgeStreamingMixin:
                 key=bridge_session_key,
             )
             should_attempt_previous_response_recovery = (
-                effective_payload.previous_response_id is not None
-                and _http_bridge_should_attempt_local_previous_response_recovery(exc)
-            )
+                effective_payload.previous_response_id is not None or request_state.previous_response_id is not None
+            ) and _http_bridge_should_attempt_local_previous_response_recovery(exc)
             untrimmed_replay_safety_input = untrimmed_effective_payload.replay_safety_input()
             proxy_injected_same_owner_full_history = bool(
                 request_state.proxy_injected_previous_response_id
@@ -4712,7 +4710,9 @@ class _HTTPBridgeStreamingMixin:
             )
             should_attempt_context_overflow_fresh_turn_recovery = (
                 is_context_overflow
-                and effective_payload.previous_response_id is not None
+                and (
+                    effective_payload.previous_response_id is not None or request_state.previous_response_id is not None
+                )
                 and bridge_session_key.strength != "hard"
             )
             if (
@@ -4889,7 +4889,20 @@ class _HTTPBridgeStreamingMixin:
                     preserve_error=exc,
                 )
                 recovery_path = "local_previous_response_error"
+                retry_previous_response_id = request_state.previous_response_id
                 retry_payload = effective_payload
+                if retry_payload.previous_response_id != retry_previous_response_id:
+                    if retry_previous_response_id is None:
+                        raise ProxyResponseError(
+                            502,
+                            openai_error(
+                                "bridge_continuity_persistence_failed",
+                                "HTTP response recovery anchor mismatch; retry the request.",
+                            ),
+                        ) from exc
+                    retry_payload = retry_payload.model_copy(
+                        update={"previous_response_id": retry_previous_response_id}
+                    )
                 # The failed session object still carries the pending
                 # tool-call state recorded for its last completed response,
                 # so re-run synthetic interrupted-output injection for the
@@ -5161,6 +5174,36 @@ class _HTTPBridgeStreamingMixin:
                 retry_request_state.request_stage = retry_request_stage
                 retry_request_state.preferred_account_id = retry_preferred_account_id
                 retry_request_state.excluded_account_ids.update(request_state.excluded_account_ids)
+
+                if retry_request_state.previous_response_id != retry_previous_response_id:
+                    raise ProxyResponseError(
+                        502,
+                        openai_error(
+                            "bridge_continuity_persistence_failed",
+                            "HTTP response recovery anchor mismatch; retry the request.",
+                        ),
+                    )
+                try:
+                    parsed_retry_body = json.loads(retry_text_data)
+                except (TypeError, json.JSONDecodeError) as parse_exc:
+                    raise ProxyResponseError(
+                        502,
+                        openai_error(
+                            "bridge_continuity_persistence_failed",
+                            "HTTP response recovery payload is invalid; retry the request.",
+                        ),
+                    ) from parse_exc
+                if not isinstance(parsed_retry_body, dict) or (
+                    "previous_response_id" in parsed_retry_body
+                    and parsed_retry_body.get("previous_response_id") != retry_previous_response_id
+                ):
+                    raise ProxyResponseError(
+                        502,
+                        openai_error(
+                            "bridge_continuity_persistence_failed",
+                            "HTTP response recovery anchor mismatch; retry the request.",
+                        ),
+                    )
 
                 retry_events: AsyncGenerator[str, None] = self._stream_http_bridge_session_events(
                     session,

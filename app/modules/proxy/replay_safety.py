@@ -966,7 +966,7 @@ def responses_untrimmed_suffix_has_same_owner_full_history_context(
             if item_type in (None, "message") and item.get("role") == "assistant":
                 if open_suffix_calls:
                     return False
-                retained_assistant_after_tools = True
+                retained_assistant_after_tools = item.get("status") in (None, "completed")
                 continue
             if not isinstance(item_type, str):
                 continue
@@ -983,8 +983,6 @@ def responses_untrimmed_suffix_has_same_owner_full_history_context(
                     return False
                 open_suffix_calls.pop(cast(str, call_id), None)
         return retained_assistant_after_tools and not open_suffix_calls
-    if not pending_tool_calls:
-        return not prefix_pending_calls
     expected = {call_id: _manifest_call_type(value) for call_id, value in pending_tool_calls.items()}
     if prefix_pending_calls:
         if prefix_pending_calls != expected:
@@ -992,6 +990,7 @@ def responses_untrimmed_suffix_has_same_owner_full_history_context(
     elif prefix_seen_call_ids & expected.keys():
         return False
     pending_in_suffix = dict(prefix_pending_calls)
+    open_manifest_calls: set[str] = {call_id for call_id in prefix_pending_calls if call_id in expected}
     seen_manifest_calls: dict[str, str] = {}
     settled_manifest_calls: dict[str, str] = {}
     for item in suffix:
@@ -999,13 +998,15 @@ def responses_untrimmed_suffix_has_same_owner_full_history_context(
             continue
         item_type = item.get("type")
         if item_type in (None, "message") and item.get("role") == "assistant":
-            if any(call_id in expected for call_id in pending_in_suffix):
+            if open_manifest_calls:
                 return False
             continue
         if not isinstance(item_type, str):
             continue
         call_id = item.get("call_id")
         if not _is_nonblank_string(call_id):
+            if item_type in _TOOL_CALL_TYPES:
+                return False
             continue
         call_id_str = cast(str, call_id)
         if item_type in _TOOL_CALL_TYPES:
@@ -1018,6 +1019,7 @@ def responses_untrimmed_suffix_has_same_owner_full_history_context(
                 ):
                     return False
                 seen_manifest_calls[call_id_str] = item_type
+                open_manifest_calls.add(call_id_str)
             pending_in_suffix[call_id_str] = item_type
         elif (resolved_call_type := _TOOL_CALL_TYPE_BY_OUTPUT_TYPE.get(item_type)) is not None and not (
             _is_host_automation_heartbeat_input(item)
@@ -1032,8 +1034,11 @@ def responses_untrimmed_suffix_has_same_owner_full_history_context(
                     if call_id_str in settled_manifest_calls:
                         return False
                     settled_manifest_calls[call_id_str] = resolved_call_type
+                    open_manifest_calls.discard(call_id_str)
             elif call_id_str in expected:
                 return False
+    if pending_in_suffix:
+        return False
     if prefix_pending_calls:
         return settled_manifest_calls == expected
     return seen_manifest_calls == expected and settled_manifest_calls == expected

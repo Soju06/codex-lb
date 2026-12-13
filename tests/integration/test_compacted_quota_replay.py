@@ -119,6 +119,45 @@ async def test_compacted_history_survives_five_quota_failovers(async_client, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["status", "sse"])
+async def test_compacted_history_survives_five_message_only_quota_failovers(async_client, monkeypatch, delivery):
+    for n in range(6):
+        await _import_account(async_client, f"msg_quota_{n}", f"msg-quota{n}@example.com")
+    seen = []
+
+    async def upstream(payload, headers, access_token, account_id, **kwargs):
+        seen.append((account_id, copy.deepcopy(payload.input)))
+        if len(seen) <= 5:
+            if delivery == "status":
+                raise ProxyResponseError(
+                    429,
+                    {"error": {"message": "You have hit your usage limit. Try again later."}},
+                    failure_phase="status",
+                )
+            yield _sse_event(
+                {
+                    "type": "response.failed",
+                    "response": {"error": {"message": "You have hit your usage limit. Try again later."}},
+                }
+            )
+        else:
+            yield _success_sse_event("resp_msg_quota_recovery")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", upstream)
+    body = {"model": "gpt-5.6-sol", "instructions": "work", "input": compacted_input(True), "stream": True}
+    response = await async_client.post(
+        "/backend-api/codex/responses", json=body, headers={"session_id": "compacted-msg-quota"}
+    )
+    assert response.status_code == 200
+    events = _extract_events(response.text.splitlines())
+    assert any(e.get("type") == "response.completed" for e in events)
+    assert not any(e.get("type") == "response.failed" for e in events)
+    assert len(seen) == 6 and len({account for account, _ in seen}) == 6
+    assert all(items == seen[0][1] for _, items in seen)
+    assert all(any(i.get("encrypted_content") == "opaque-task-must-not-be-lost" for i in items) for _, items in seen)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["visible", "unauthorized", "invalid_ciphertext", "disabled", "explicit_container"])
 async def test_compacted_replay_never_broadens_retry_conditions(async_client, monkeypatch, failure):
     await _import_account(async_client, "guard_a", "guard-a@example.com")

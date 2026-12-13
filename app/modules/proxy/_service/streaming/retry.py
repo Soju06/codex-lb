@@ -115,6 +115,7 @@ from app.modules.proxy.helpers import (
     is_message_derived_usage_limit_rejection,
     is_upstream_burst_rejection,
     is_upstream_model_capacity_error,
+    is_upstream_usage_limit_rejection,
     keeps_account_in_the_walk,
 )
 from app.modules.proxy.http_continuation import http_continuation_signal
@@ -1248,10 +1249,17 @@ class _StreamingRetryMixin:
             )
             return True
 
-        def _move_verified_stateless_quota_replay(account: Account, code: str | None) -> bool:
+        def _move_verified_stateless_quota_replay(
+            account: Account,
+            code: str | None,
+            message: str | None = None,
+        ) -> bool:
             nonlocal affinity, payload, payload_replay_required_account_id, max_attempts
+            is_quota_rejection = code in {"usage_limit_reached", "quota_exceeded", "insufficient_quota"} or (
+                is_upstream_usage_limit_rejection(error_code=code or "upstream_error", message=message)
+            )
             if (
-                code not in {"usage_limit_reached", "quota_exceeded", "insufficient_quota"}
+                not is_quota_rejection
                 or not resilience.deterministic_failover_enabled
                 or settlement.downstream_visible
                 or require_preferred_account
@@ -3078,7 +3086,7 @@ class _StreamingRetryMixin:
                                     http_status=tex.status_code,
                                     phase="first_event",
                                 )
-                                _move_verified_stateless_quota_replay(account, code)
+                                _move_verified_stateless_quota_replay(account, code, error_message)
                                 permanent_account_rejection_replay = False
                                 if (
                                     resilience.deterministic_failover_enabled
@@ -3436,7 +3444,7 @@ class _StreamingRetryMixin:
                         await _release_tracked_stream_lease(current_account_lease)
                         current_account_lease = None
                         excluded_account_ids.add(account.id)
-                    _move_verified_stateless_quota_replay(account, exc.code)
+                    _move_verified_stateless_quota_replay(account, exc.code, exc.error.get("message"))
                     failure_class = classify_upstream_failure(
                         error_code=exc.code,
                         error=exc.error,
@@ -3976,7 +3984,11 @@ class _StreamingRetryMixin:
                                 http_status=retry_exc.status_code,
                                 phase="first_event",
                             )
-                            _move_verified_stateless_quota_replay(account, current_error_code)
+                            _move_verified_stateless_quota_replay(
+                                account,
+                                current_error_code,
+                                current_error_payload.get("message"),
+                            )
                             candidates_remaining = max_attempts - attempt - 1
                             burst = is_upstream_burst_rejection(
                                 failure_class=classified["failure_class"],

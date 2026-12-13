@@ -3024,6 +3024,14 @@ class _StreamingRetryMixin:
                                         attempt + 1,
                                     )
                                     break
+                                if tex.status_code == 401 and code == "token_expired":
+                                    # Pre-refresh ``401 token_expired`` means the
+                                    # upstream resource rejected the access token;
+                                    # let the outer ``exc.status_code == 401``
+                                    # forced-refresh handler run first instead of
+                                    # prematurely retiring the account or failing
+                                    # over before refresh is attempted.
+                                    raise
                                 classified = classify_upstream_failure(
                                     error_code=code,
                                     error=_upstream_error_from_openai(error),

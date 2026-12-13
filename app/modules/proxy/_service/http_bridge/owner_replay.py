@@ -36,7 +36,12 @@ def retains_owner_bound_tool_context(
     projection = project_responses_input_for_account_neutral_fresh_replay(
         normalized_input, stored_count=stored_count, preserve_developer_message_ids=True
     )
-    if projection is None:
+    if (
+        projection is None
+        or projection.omitted_tool_in_suffix
+        or projection.omitted_tool_after_followup
+        or projection.omitted_tool_after_retained_output
+    ):
         return False
     items: list[JsonValue] = []
     for item in projection.input_items:

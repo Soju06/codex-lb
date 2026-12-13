@@ -28,7 +28,7 @@ from app.core.upstream_proxy import (
     UpstreamProxyRouteError,
 )
 from app.core.utils.sse import CODEX_KEEPALIVE_FRAME, SSE_KEEPALIVE_FRAME
-from app.db.models import Account, AccountStatus, RequestLog, StickySession, StickySessionKind
+from app.db.models import Account, AccountStatus, RequestLog, StickySession, StickySessionKind, UsageHistory
 from app.db.session import SessionLocal
 from app.dependencies import ProxyContext, get_proxy_service_for_app
 from app.modules.accounts.repository import AccountsRepository
@@ -2956,6 +2956,45 @@ async def test_codex_agent_identity_jwks_routes_forward_upstream(async_client, m
     )
     assert isinstance(calls[0][6], float)
     assert calls[0][6] > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan", ["free", "pro"])
+async def test_weekly_first_routes_with_plan_aware_primary_capacity(async_client, monkeypatch, plan):
+    account_id = await _import_account(async_client, "acc_weekly", "weekly@example.com")
+    async with SessionLocal() as session:
+        account = await session.get(Account, account_id)
+        assert account is not None
+        account.plan_type = plan
+        session.add_all(
+            [
+                UsageHistory(account_id=account_id, window="primary", window_minutes=300, used_percent=100),
+                UsageHistory(account_id=account_id, window="secondary", window_minutes=10080, used_percent=20),
+            ]
+        )
+        await session.commit()
+
+    settings = await async_client.put("/api/settings", json={"routingStrategy": "weekly_first"})
+    assert settings.status_code == 200
+    dispatched = []
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        dispatched.append(account_id)
+        yield _sse_event({"type": "response.completed", "response": {"id": "resp_weekly", "status": "completed"}})
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    response = await async_client.post(
+        "/backend-api/codex/responses", json={"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
+    )
+    if plan == "free":
+        assert response.status_code == 200
+        assert _extract_first_event(response.text.splitlines())["type"] == "response.completed"
+        assert dispatched == ["acc_weekly"]
+    else:
+        failure = _extract_first_event(response.text.splitlines())
+        assert failure["type"] == "response.failed"
+        assert failure["response"]["error"]["code"] == "no_accounts"
+        assert dispatched == []
 
 
 @pytest.mark.asyncio

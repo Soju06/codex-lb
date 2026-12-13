@@ -385,7 +385,7 @@ async def test_probe_route_omits_unsupported_output_limit(async_client, monkeypa
 
     record_probe_result = AsyncMock()
     proxy_service = type("_ProbeRecorder", (), {"record_account_probe_result": record_probe_result})()
-    monkeypatch.setattr("app.modules.accounts.service.lease_http_session", lambda: _Lease())
+    monkeypatch.setattr("app.core.clients.usage_probe.lease_http_session", lambda: _Lease())
     monkeypatch.setattr(UsageUpdater, "force_refresh_result", _force_refresh_fetches_without_writing)
     monkeypatch.setattr(accounts_api, "get_proxy_service_for_app", lambda app: proxy_service)
 

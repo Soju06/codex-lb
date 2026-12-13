@@ -8,7 +8,7 @@ import hmac
 import json
 import re
 from collections.abc import AsyncIterator, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import cast
 
 import aiohttp
@@ -90,6 +90,7 @@ HTTP_BRIDGE_AFFINITY_KEY_HEADER = "x-codex-bridge-affinity-key"
 # the decoded key.
 HTTP_BRIDGE_AFFINITY_KEY_B64_HEADER = "x-codex-bridge-affinity-key-b64"
 HTTP_BRIDGE_FILE_OWNER_HEADER = "x-codex-bridge-file-owner"
+HTTP_BRIDGE_HOISTED_INSTRUCTION_POSITIONS_HEADER = "x-codex-bridge-hoisted-instruction-positions"
 HTTP_BRIDGE_ORIGINAL_UNANCHORED_HEADER = "x-codex-bridge-original-unanchored"
 HTTP_BRIDGE_SIGNATURE_VERSION_HEADER = "x-codex-bridge-signature-version"
 HTTP_BRIDGE_CLIENT_IP_HEADER = "x-codex-bridge-client-ip"
@@ -129,6 +130,7 @@ class HTTPBridgeForwardContext:
     original_affinity_kind: str | None = None
     original_affinity_key: str | None = None
     file_owner_account_id: str | None = None
+    hoisted_instruction_positions: tuple[int, ...] = ()
     client_ip: str | None = None
     reservation: ApiKeyUsageReservationData | None = None
     signature_version: str | None = None
@@ -301,6 +303,27 @@ def _decode_thread_selection_key(value: str) -> str | None:
     return key
 
 
+_HOISTED_INSTRUCTION_POSITIONS_PATTERN = re.compile(r"\d+(?:,\d+)*")
+
+
+def _encode_hoisted_instruction_positions(positions: tuple[int, ...]) -> str:
+    return ",".join(str(position) for position in positions)
+
+
+def _decode_hoisted_instruction_positions(value: str) -> tuple[int, ...] | None:
+    if not value or _HOISTED_INSTRUCTION_POSITIONS_PATTERN.fullmatch(value) is None:
+        return None
+    try:
+        parsed = tuple(int(part) for part in value.split(","))
+    except ValueError:
+        return None
+    if _encode_hoisted_instruction_positions(parsed) != value:
+        return None
+    if any(earlier > later for earlier, later in zip(parsed, parsed[1:])):
+        return None
+    return parsed
+
+
 def _bridge_header_name_has_illegal_control_char(name: str) -> bool:
     return any(ord(char) < 32 or ord(char) == 127 for char in name)
 
@@ -343,6 +366,18 @@ def _validate_bridge_forward_context_headers(context: HTTPBridgeForwardContext) 
         (HTTP_BRIDGE_CLIENT_IP_HEADER, context.client_ip),
     ):
         _reject_illegal_bridge_header_value(name, value)
+    if any(pos < 0 for pos in context.hoisted_instruction_positions) or any(
+        earlier > later
+        for earlier, later in zip(context.hoisted_instruction_positions, context.hoisted_instruction_positions[1:])
+    ):
+        raise ProxyResponseError(
+            400,
+            openai_error(
+                "bridge_forward_invalid",
+                "Internal bridge forward metadata is not safe to forward",
+                error_type="invalid_request_error",
+            ),
+        )
     if context.reservation is None:
         return
     for name, value in (
@@ -494,10 +529,15 @@ def build_owner_forward_headers(
     payload: ResponsesRequest,
     context: HTTPBridgeForwardContext,
 ) -> dict[str, str]:
+    effective_context = (
+        context
+        if context.hoisted_instruction_positions or not payload._codex_lb_hoisted_instruction_positions
+        else replace(context, hoisted_instruction_positions=payload._codex_lb_hoisted_instruction_positions)
+    )
     # WebSocket client metadata is reconstructed as a header mapping without
     # passing through an HTTP parser. Validate it before signing so aiohttp is
     # never the first component to discover illegal wire bytes.
-    _validate_bridge_forward_context_headers(context)
+    _validate_bridge_forward_context_headers(effective_context)
     filtered = filter_inbound_headers(headers)
     # Per the hop-by-hop contract, also drop any header named by the inbound
     # Connection header in addition to the fixed unsafe set.
@@ -531,37 +571,48 @@ def build_owner_forward_headers(
     if authorization is not None and not _bridge_header_has_illegal_control_char("authorization", authorization):
         forwarded["authorization"] = authorization
     forwarded[HTTP_BRIDGE_FORWARDED_HEADER] = "1"
-    forwarded[HTTP_BRIDGE_ORIGIN_INSTANCE_HEADER] = context.origin_instance
-    forwarded[HTTP_BRIDGE_TARGET_INSTANCE_HEADER] = context.target_instance
-    forwarded[HTTP_BRIDGE_CODEX_AFFINITY_HEADER] = "1" if context.codex_session_affinity else "0"
-    signature_version = _HTTP_BRIDGE_SIGNATURE_VERSION_V2 if context.original_request_unanchored else None
+    forwarded[HTTP_BRIDGE_ORIGIN_INSTANCE_HEADER] = effective_context.origin_instance
+    forwarded[HTTP_BRIDGE_TARGET_INSTANCE_HEADER] = effective_context.target_instance
+    forwarded[HTTP_BRIDGE_CODEX_AFFINITY_HEADER] = "1" if effective_context.codex_session_affinity else "0"
+    signature_version = _HTTP_BRIDGE_SIGNATURE_VERSION_V2 if effective_context.original_request_unanchored else None
     if signature_version is not None:
         forwarded[HTTP_BRIDGE_SIGNATURE_VERSION_HEADER] = signature_version
         forwarded[HTTP_BRIDGE_ORIGINAL_UNANCHORED_HEADER] = "1"
-    if context.original_affinity_kind and context.original_affinity_key:
-        forwarded[HTTP_BRIDGE_AFFINITY_KIND_HEADER] = context.original_affinity_kind
-        if _is_thread_selection_affinity(context.original_affinity_kind, context.original_affinity_key):
-            forwarded[HTTP_BRIDGE_AFFINITY_KEY_B64_HEADER] = _encode_thread_selection_key(context.original_affinity_key)
+    if effective_context.original_affinity_kind and effective_context.original_affinity_key:
+        forwarded[HTTP_BRIDGE_AFFINITY_KIND_HEADER] = effective_context.original_affinity_kind
+        if _is_thread_selection_affinity(
+            effective_context.original_affinity_kind, effective_context.original_affinity_key
+        ):
+            forwarded[HTTP_BRIDGE_AFFINITY_KEY_B64_HEADER] = _encode_thread_selection_key(
+                effective_context.original_affinity_key
+            )
         else:
-            forwarded[HTTP_BRIDGE_AFFINITY_KEY_HEADER] = context.original_affinity_key
-    if context.file_owner_account_id:
+            forwarded[HTTP_BRIDGE_AFFINITY_KEY_HEADER] = effective_context.original_affinity_key
+    if effective_context.file_owner_account_id:
         # This proof is accepted only with the full-context signature below;
         # the legacy primary signature intentionally remains byte-compatible.
-        forwarded[HTTP_BRIDGE_FILE_OWNER_HEADER] = context.file_owner_account_id
-    if context.client_ip:
-        forwarded[HTTP_BRIDGE_CLIENT_IP_HEADER] = context.client_ip
-        forwarded[HTTP_BRIDGE_CLIENT_IP_SIGNATURE_HEADER] = _bridge_forward_signature(
-            payload=payload,
-            context=context,
-            include_client_ip=True,
-            signature_version=signature_version,
+        forwarded[HTTP_BRIDGE_FILE_OWNER_HEADER] = effective_context.file_owner_account_id
+    if effective_context.hoisted_instruction_positions:
+        # Authenticated solely by HTTP_BRIDGE_SIGNATURE_V2_HEADER so a receiver
+        # cannot drop or ignore late-instruction evidence via the legacy shim.
+        forwarded[HTTP_BRIDGE_HOISTED_INSTRUCTION_POSITIONS_HEADER] = _encode_hoisted_instruction_positions(
+            effective_context.hoisted_instruction_positions
         )
-    if context.downstream_turn_state:
-        forwarded["x-codex-turn-state"] = context.downstream_turn_state
-    if context.reservation is not None:
-        forwarded[HTTP_BRIDGE_RESERVATION_ID_HEADER] = context.reservation.reservation_id
-        forwarded[HTTP_BRIDGE_RESERVATION_KEY_ID_HEADER] = context.reservation.key_id
-        forwarded[HTTP_BRIDGE_RESERVATION_MODEL_HEADER] = context.reservation.model
+    if effective_context.client_ip:
+        forwarded[HTTP_BRIDGE_CLIENT_IP_HEADER] = effective_context.client_ip
+        if not effective_context.hoisted_instruction_positions:
+            forwarded[HTTP_BRIDGE_CLIENT_IP_SIGNATURE_HEADER] = _bridge_forward_signature(
+                payload=payload,
+                context=effective_context,
+                include_client_ip=True,
+                signature_version=signature_version,
+            )
+    if effective_context.downstream_turn_state:
+        forwarded["x-codex-turn-state"] = effective_context.downstream_turn_state
+    if effective_context.reservation is not None:
+        forwarded[HTTP_BRIDGE_RESERVATION_ID_HEADER] = effective_context.reservation.reservation_id
+        forwarded[HTTP_BRIDGE_RESERVATION_KEY_ID_HEADER] = effective_context.reservation.key_id
+        forwarded[HTTP_BRIDGE_RESERVATION_MODEL_HEADER] = effective_context.reservation.model
     # ROLLOUT SHIM (#1203, remove with HTTP_BRIDGE_SIGNATURE_V2_HEADER
     # follow-up): keep sending the primary signature computed over the plain
     # ``model_dump`` (with synthesized ``"tools": []``) so owners running code
@@ -569,19 +620,22 @@ def build_owner_forward_headers(
     # updated origins during a rolling upgrade. New-code receivers verify the
     # tamper-proofing header below first and fall back to this primary
     # signature only when the tamper-proofing header does not validate.
-    forwarded[HTTP_BRIDGE_SIGNATURE_HEADER] = _bridge_forward_signature(
-        payload=payload,
-        context=context,
-        include_client_ip=False,
-        signature_version=signature_version,
-    )
+    # Forwards carrying hoisted-instruction positions omit the legacy shim so
+    # older receivers fail closed rather than dropping the positions.
+    if not effective_context.hoisted_instruction_positions:
+        forwarded[HTTP_BRIDGE_SIGNATURE_HEADER] = _bridge_forward_signature(
+            payload=payload,
+            context=effective_context,
+            include_client_ip=False,
+            signature_version=signature_version,
+        )
     # Additive tamper-proofing signature bound to the exact posted forwarding
     # body; covers the full authenticated context (including the unanchored /
     # signature-version domain) so it cannot be replayed against a different
     # forward. Its wire bytes stay byte-compatible with pre-provenance owners.
     tools_bound_signature = _bridge_forward_tools_bound_signature(
         payload=payload,
-        context=context,
+        context=effective_context,
         signature_version=signature_version,
     )
     forwarded[HTTP_BRIDGE_SIGNATURE_V2_HEADER] = tools_bound_signature
@@ -635,6 +689,14 @@ def parse_forwarded_request(
     original_affinity_key, affinity_key_error = _forwarded_affinity_key(headers, affinity_kind=original_affinity_kind)
     if affinity_key_error is not None:
         return None, affinity_key_error
+    raw_hoisted_positions = headers.get(HTTP_BRIDGE_HOISTED_INSTRUCTION_POSITIONS_HEADER)
+    if raw_hoisted_positions is None:
+        hoisted_instruction_positions: tuple[int, ...] = ()
+    else:
+        decoded_positions = _decode_hoisted_instruction_positions(raw_hoisted_positions.strip())
+        if decoded_positions is None:
+            return None, _invalid_bridge_forward_hoisted_positions_error()
+        hoisted_instruction_positions = decoded_positions
     context = HTTPBridgeForwardContext(
         origin_instance=headers.get(HTTP_BRIDGE_ORIGIN_INSTANCE_HEADER, "").strip() or "unknown",
         target_instance=target_instance,
@@ -645,6 +707,7 @@ def parse_forwarded_request(
         original_affinity_kind=original_affinity_kind,
         original_affinity_key=original_affinity_key,
         file_owner_account_id=_optional_header(headers.get(HTTP_BRIDGE_FILE_OWNER_HEADER)),
+        hoisted_instruction_positions=hoisted_instruction_positions,
         client_ip=client_ip,
         reservation=_reservation_from_headers(headers),
         signature_version=signature_version,
@@ -674,11 +737,16 @@ def parse_forwarded_request(
             context=context,
             authenticated_body_signature=tools_bound_signature if tools_bound_valid else None,
         )
-    if context.file_owner_account_id is not None or extract_input_file_ids(payload.input):
+    if (
+        context.file_owner_account_id is not None
+        or extract_input_file_ids(payload.input)
+        or context.hoisted_instruction_positions
+    ):
         # The rolling-upgrade primary signature does not bind the additive
-        # file-owner proof. Never allow a stripped/forged proof to downgrade to
-        # it, and never allow payloads with file references to fall back after a
-        # stripped proof made the owner value look absent.
+        # file-owner proof or hoisted-instruction positions. Never allow a
+        # stripped/forged proof to downgrade to it, and never allow payloads
+        # with file references to fall back after a stripped proof made the
+        # owner value look absent.
         return None, _invalid_bridge_forward_signature_error()
     # ROLLOUT SHIM (#1203, remove with HTTP_BRIDGE_SIGNATURE_V2_HEADER
     # follow-up): fall back to the primary signature (#1169's versioned /
@@ -745,6 +813,17 @@ def _invalid_bridge_forward_affinity_key_error() -> ProxyResponseError:
         openai_error(
             "bridge_forward_invalid",
             "Internal bridge forward affinity key is invalid",
+            error_type="invalid_request_error",
+        ),
+    )
+
+
+def _invalid_bridge_forward_hoisted_positions_error() -> ProxyResponseError:
+    return ProxyResponseError(
+        400,
+        openai_error(
+            "bridge_forward_invalid",
+            "Internal bridge forward hoisted instruction positions are invalid",
             error_type="invalid_request_error",
         ),
     )
@@ -990,32 +1069,35 @@ def _structured_bridge_signing_payload(
     # Canonical structured encoding: object boundaries make field re-packing
     # impossible, the client-IP mode is itself authenticated, and ``protocol``
     # domain-separates the primary and tamper-proofing signatures.
+    signing_object: dict[str, object] = {
+        "body_digest": body_digest,
+        "client_ip": context.client_ip if include_client_ip else None,
+        "client_ip_present": context.client_ip is not None,
+        "codex_session_affinity": context.codex_session_affinity,
+        "downstream_turn_state": context.downstream_turn_state,
+        "file_owner_account_id": context.file_owner_account_id,
+        "include_client_ip": include_client_ip,
+        "origin_instance": context.origin_instance,
+        "original_affinity_key": context.original_affinity_key,
+        "original_affinity_kind": context.original_affinity_kind,
+        "original_request_unanchored": context.original_request_unanchored,
+        "protocol": protocol,
+        "reservation": (
+            {
+                "id": context.reservation.reservation_id,
+                "key_id": context.reservation.key_id,
+                "model": context.reservation.model,
+            }
+            if context.reservation is not None
+            else None
+        ),
+        "signature_version": signature_version,
+        "target_instance": context.target_instance,
+    }
+    if context.hoisted_instruction_positions:
+        signing_object["hoisted_instruction_positions"] = list(context.hoisted_instruction_positions)
     return json.dumps(
-        {
-            "body_digest": body_digest,
-            "client_ip": context.client_ip if include_client_ip else None,
-            "client_ip_present": context.client_ip is not None,
-            "codex_session_affinity": context.codex_session_affinity,
-            "downstream_turn_state": context.downstream_turn_state,
-            "file_owner_account_id": context.file_owner_account_id,
-            "include_client_ip": include_client_ip,
-            "origin_instance": context.origin_instance,
-            "original_affinity_key": context.original_affinity_key,
-            "original_affinity_kind": context.original_affinity_kind,
-            "original_request_unanchored": context.original_request_unanchored,
-            "protocol": protocol,
-            "reservation": (
-                {
-                    "id": context.reservation.reservation_id,
-                    "key_id": context.reservation.key_id,
-                    "model": context.reservation.model,
-                }
-                if context.reservation is not None
-                else None
-            ),
-            "signature_version": signature_version,
-            "target_instance": context.target_instance,
-        },
+        signing_object,
         ensure_ascii=True,
         sort_keys=True,
         separators=(",", ":"),

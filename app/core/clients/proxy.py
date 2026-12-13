@@ -74,6 +74,7 @@ from app.core.errors import (
     OpenAIErrorDetail,
     OpenAIErrorEnvelope,
     ResponseFailedEvent,
+    is_upstream_usage_limit_message,
     openai_error,
     response_failed_event,
     synthetic_stream_failure_event,
@@ -120,6 +121,7 @@ from app.core.utils.request_id import get_request_id
 from app.core.utils.shared_future import _await_cleanup_deferring_cancellation, _await_task_deferring_cancellation
 from app.core.utils.sse import (
     ParsedSseBlock,
+    extract_sse_event_type,
     format_local_sse_event,
     format_sse_event,
     parse_sse_data_json,
@@ -563,9 +565,12 @@ _WEBSOCKET_HANDSHAKE_ERROR_HINTS = (
     ("usage_not_included", "usage not included"),
     ("insufficient_quota", "insufficient quota"),
     ("quota_exceeded", "quota exceeded"),
-    ("usage_limit_reached", "usage limit reached"),
-    ("rate_limit_exceeded", "rate limit"),
 )
+# The generic throttling substring, kept out of the table above so the
+# account-scoped usage limit -- read by ``is_upstream_usage_limit_message``, so
+# the handshake and the failure classifier agree on what upstream said -- is
+# tried first. It is the weaker reading of a sentence that carries both.
+_WEBSOCKET_RATE_LIMIT_HINT = "rate limit"
 
 _EDGE_CHALLENGE_BODY_MARKERS = (
     "cf-chl-",
@@ -1479,6 +1484,10 @@ def _infer_websocket_handshake_error_code(status: int | None, message: str) -> s
     for code, hint in _WEBSOCKET_HANDSHAKE_ERROR_HINTS:
         if hint in lowered:
             return code
+    if is_upstream_usage_limit_message(message):
+        return "usage_limit_reached"
+    if _WEBSOCKET_RATE_LIMIT_HINT in lowered:
+        return "rate_limit_exceeded"
     if status == 401:
         return "invalid_api_key"
     if status == 404:
@@ -2504,11 +2513,24 @@ def _normalize_stream_event_payload(payload: dict[str, JsonValue]) -> dict[str, 
     return payload
 
 
-def _format_normalized_stream_event(payload: dict[str, JsonValue], normalized: dict[str, JsonValue]) -> str:
+def _format_normalized_stream_event(
+    payload: dict[str, JsonValue], normalized: dict[str, JsonValue], *, source_block: str | None = None
+) -> str:
     block = format_sse_event(normalized)
+    is_upstream_keepalive = payload.get("type") == "codex.keepalive" or (
+        source_block is not None
+        and (
+            isinstance(source_block, ParsedSseBlock)
+            and source_block.is_upstream_keepalive
+            or extract_sse_event_type(source_block) == "codex.keepalive"
+        )
+    )
     # Error normalization creates a local response ID, but upstream activity occurred.
-    if normalized is not payload and normalized.get("type") == "response.failed":
-        return ParsedSseBlock(block, normalized, response_id_is_local=True)
+    response_id_is_local = normalized is not payload and normalized.get("type") == "response.failed"
+    if response_id_is_local or is_upstream_keepalive:
+        return ParsedSseBlock(
+            block, normalized, response_id_is_local=response_id_is_local, is_upstream_keepalive=is_upstream_keepalive
+        )
     return block
 
 
@@ -2550,7 +2572,7 @@ def _normalize_stream_payload_for_http_block(
         return event_block, event_type if isinstance(event_type, str) else None
     normalized_type = normalized.get("type")
     event_type = normalized_type if isinstance(normalized_type, str) else None
-    return _format_normalized_stream_event(payload, normalized), event_type
+    return _format_normalized_stream_event(payload, normalized, source_block=event_block), event_type
 
 
 def _non_streaming_response_event(payload: JsonValue) -> tuple[str, str]:

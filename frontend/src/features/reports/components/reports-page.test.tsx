@@ -148,7 +148,7 @@ describe("ReportsPage", () => {
     getBrowserReportsTimeZoneMock.mockReset();
     window.localStorage.clear();
     listAccountsMock.mockResolvedValue({ accounts: [] });
-    getRequestLogOptionsMock.mockResolvedValue({ accountIds: [], apiKeys: [], modelOptions: [], statuses: [] });
+    getRequestLogOptionsMock.mockResolvedValue({ accountIds: [], apiKeys: [], modelOptions: [], statuses: [], upstreams: [] });
     getBrowserReportsTimeZoneMock.mockReturnValue("America/Los_Angeles");
   });
 
@@ -254,6 +254,19 @@ describe("ReportsPage", () => {
       }),
       "America/Los_Angeles",
     );
+  });
+
+  it("keeps the published as-of time and status while a fresh snapshot refreshes", () => {
+    useReportsMock.mockReturnValue(asUseReportsResult({
+      data: { ...EMPTY_REPORT, generatedAt: "2026-10-23T00:00:00Z", snapshot: {
+        generatedAt: "2026-10-23T00:00:00Z", stale: false, refreshing: true,
+        lastError: null, generation: 1, refreshIntervalSeconds: 300,
+      } },
+      isLoading: false, isError: false, refetch: vi.fn(),
+    }));
+    renderWithProviders(<ReportsPage />);
+    expect(screen.getByText(/As of/)).toBeInTheDocument();
+    expect(screen.getByTestId("read-snapshot-status")).toBeInTheDocument();
   });
 
   it("shows the loading label without duplicating ellipsis punctuation", () => {
@@ -925,7 +938,7 @@ describe("ReportsPage", () => {
     );
     getRequestLogOptionsMock
       .mockRejectedValueOnce(new Error("api keys backend timeout"))
-      .mockResolvedValueOnce({ accountIds: [], apiKeys: [], modelOptions: [], statuses: [] });
+      .mockResolvedValueOnce({ accountIds: [], apiKeys: [], modelOptions: [], statuses: [], upstreams: [] });
 
     renderWithProviders(<ReportsPage />);
 
@@ -969,6 +982,7 @@ describe("ReportsPage", () => {
       ],
       modelOptions: [],
       statuses: [],
+      upstreams: [],
     });
 
     renderWithProviders(<ReportsPage />);

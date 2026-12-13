@@ -30,12 +30,16 @@ from app.core import shutdown as shutdown_state
 from app.core.auth.refresh import RefreshError
 from app.core.clients.proxy_websocket import (
     UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
+    UpstreamWebSocketTransportError,
     WebsocketsUpstreamWebSocket,
 )
 from app.core.config.settings_cache import get_settings_cache
+from app.core.crypto import TokenEncryptor
 from app.core.utils.request_id import get_request_id
-from app.db.models import Account, AccountStatus, ApiKeyUsageReservation, RequestLog
+from app.core.utils.time import utcnow
+from app.db.models import Account, AccountStatus, ApiKeyUsageReservation, RequestLog, StickySessionKind
 from app.db.session import SessionLocal
+from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import (
     ApiKeyCreateData,
@@ -44,12 +48,18 @@ from app.modules.api_keys.service import (
     ApiKeyUsageReservationData,
     LimitRuleInput,
 )
+from app.modules.proxy import subagent_preference as subagent_preference_module
 from app.modules.proxy._service.websocket import mixin as websocket_mixin_module
-from app.modules.proxy.affinity import _codex_session_selection_key
+from app.modules.proxy.affinity import (
+    _codex_backend_identity,
+    _codex_session_selection_key,
+    _response_bound_thread_marker_key,
+)
 from app.modules.proxy.capability_routing import (
     REQUIRED_CAPABILITY_HEADER,
     _capability_lineage_unavailable_error,
 )
+from app.modules.proxy.sticky_repository import StickySessionsRepository
 
 pytestmark = pytest.mark.integration
 
@@ -15539,3 +15549,493 @@ def test_backend_responses_websocket_re_sends_an_anchored_accepted_failure_in_a_
     assert "previous_response_id" not in replayed_payload
     assert replayed_payload["input"] == [failover.HISTORICAL_INPUT, failover.FOLLOW_UP_INPUT]
     assert other_account_upstream.sent_text == []
+
+
+async def _seed_subagent_ws_accounts(*account_ids: str) -> None:
+    encryptor = TokenEncryptor()
+    async with SessionLocal() as session:
+        repo = AccountsRepository(session)
+        for account_id in account_ids:
+            await repo.upsert(
+                Account(
+                    id=account_id,
+                    email=f"{account_id}@example.com",
+                    plan_type="plus",
+                    access_token_encrypted=encryptor.encrypt("access"),
+                    refresh_token_encrypted=encryptor.encrypt("refresh"),
+                    id_token_encrypted=encryptor.encrypt("id"),
+                    last_refresh=utcnow(),
+                    status=AccountStatus.ACTIVE,
+                    deactivation_reason=None,
+                )
+            )
+
+
+async def _read_subagent_ws_marker(marker_key: str) -> str | None:
+    async with SessionLocal() as session:
+        return await StickySessionsRepository(session).get_account_id(
+            marker_key,
+            kind=StickySessionKind.CODEX_SESSION,
+        )
+
+
+@pytest.mark.parametrize(
+    ("preference_mode", "expected_child_account", "expected_child_exclusions"),
+    [
+        pytest.param("parent_bound_only", "acct_ws_child_b", {"acct_ws_parent_a"}, id="parent-bound-excludes-parent"),
+        pytest.param("off", "acct_ws_parent_a", set(), id="off-gate-skips-marker-and-exclusion"),
+    ],
+)
+def test_backend_responses_websocket_reused_socket_records_parent_marker_and_excludes_for_child(
+    app_instance,
+    monkeypatch,
+    preference_mode: str,
+    expected_child_account: str,
+    expected_child_exclusions: set[str],
+):
+    parent_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            [
+                _ws_event(
+                    {"type": "response.created", "response": {"id": "resp_ws_parent_1", "status": "in_progress"}}
+                ),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_ws_parent_1",
+                            "status": "completed",
+                            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                        },
+                    }
+                ),
+            ],
+            [
+                _ws_event(
+                    {"type": "response.created", "response": {"id": "resp_ws_parent_2", "status": "in_progress"}}
+                ),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_ws_parent_2",
+                            "status": "completed",
+                            "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3},
+                        },
+                    }
+                ),
+            ],
+        ],
+    )
+    child_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            [
+                _ws_event({"type": "response.created", "response": {"id": "resp_ws_child_1", "status": "in_progress"}}),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_ws_child_1",
+                            "status": "completed",
+                            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                        },
+                    }
+                ),
+            ]
+        ],
+    )
+    selection_calls: list[dict[str, object]] = []
+    open_calls: list[str] = []
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings(subagent_account_preference=preference_mode)
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def fake_select_account_with_budget(
+        self,
+        _deadline: float,
+        *,
+        exclude_account_ids=None,
+        preferred_account_id=None,
+        **kwargs,
+    ):
+        del self, kwargs
+        excluded = set(exclude_account_ids or ())
+        selection_calls.append({"excluded": excluded, "preferred": preferred_account_id})
+        if preferred_account_id is not None:
+            selected_id = preferred_account_id
+        elif "acct_ws_parent_a" not in excluded:
+            selected_id = "acct_ws_parent_a"
+        else:
+            selected_id = "acct_ws_child_b"
+        return proxy_module.AccountSelection(
+            account=cast(Any, SimpleNamespace(id=selected_id, security_work_authorized=False)),
+            error_message=None,
+        )
+
+    async def fake_open_connect(self, selected_account, headers, **kwargs):
+        del self, headers, kwargs
+        open_calls.append(selected_account.id)
+        upstream = (
+            parent_upstream if selected_account.id == "acct_ws_parent_a" and len(open_calls) == 1 else child_upstream
+        )
+        return selected_account, upstream
+
+    async def fake_previous_response_owner(
+        self,
+        *,
+        previous_response_id,
+        api_key,
+        session_id=None,
+        surface,
+        request_state=None,
+        **kwargs,
+    ):
+        del self, api_key, session_id, surface, request_state, kwargs
+        if previous_response_id == "resp_ws_parent_1":
+            return "acct_ws_parent_a"
+        return None
+
+    async def fake_write_request_log(self, **kwargs):
+        del self, kwargs
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(subagent_preference_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_try_open_websocket_connect_attempt", fake_open_connect)
+    monkeypatch.setattr(
+        proxy_module.ProxyService, "_resolve_websocket_previous_response_owner", fake_previous_response_owner
+    )
+    monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+
+    parent_headers = {
+        "session-id": "proc-ws-reused",
+        "thread-id": "parent-ws-thread",
+    }
+    child_headers = {
+        "session-id": "proc-ws-reused",
+        "thread-id": "child-ws-thread",
+        "x-openai-subagent": "collab_spawn",
+        "x-codex-parent-thread-id": "parent-ws-thread",
+    }
+    parent_key = _codex_backend_identity(parent_headers).thread_selection_key
+    assert parent_key is not None
+    marker_key = _response_bound_thread_marker_key(parent_key)
+    asyncio.run(_seed_subagent_ws_accounts("acct_ws_parent_a", "acct_ws_child_b"))
+
+    with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
+        with client.websocket_connect(
+            "ws://localhost/backend-api/codex/responses", headers=parent_headers
+        ) as ws_parent:
+            turn_1 = _websocket_response_create("parent turn 1")
+            turn_1["model"] = "gpt-5.6-sol"
+            ws_parent.send_text(json.dumps(turn_1))
+            assert json.loads(ws_parent.receive_text())["type"] == "response.created"
+            assert json.loads(ws_parent.receive_text())["type"] == "response.completed"
+
+            # Unanchored turn 1 must not write a response-bound marker.
+            assert asyncio.run(_read_subagent_ws_marker(marker_key)) is None
+
+            turn_2 = _websocket_response_create("parent turn 2")
+            turn_2.update({"model": "gpt-5.6-sol", "previous_response_id": "resp_ws_parent_1"})
+            ws_parent.send_text(json.dumps(turn_2))
+            assert json.loads(ws_parent.receive_text())["type"] == "response.created"
+            assert json.loads(ws_parent.receive_text())["type"] == "response.completed"
+
+        # Socket reuse means upstream was only opened once for both parent turns.
+        assert open_calls == ["acct_ws_parent_a"]
+        expected_marker = "acct_ws_parent_a" if preference_mode == "parent_bound_only" else None
+        assert asyncio.run(_read_subagent_ws_marker(marker_key)) == expected_marker
+
+        with client.websocket_connect("ws://localhost/backend-api/codex/responses", headers=child_headers) as ws_child:
+            child_turn = _websocket_response_create("child turn 1")
+            child_turn["model"] = "gpt-5.6-sol"
+            ws_child.send_text(json.dumps(child_turn))
+            assert json.loads(ws_child.receive_text())["type"] == "response.created"
+            assert json.loads(ws_child.receive_text())["type"] == "response.completed"
+
+    assert open_calls == ["acct_ws_parent_a", expected_child_account]
+    assert selection_calls[-1]["excluded"] == expected_child_exclusions
+
+
+def test_backend_responses_websocket_reused_socket_hard_owner_conflict_records_no_marker(
+    app_instance,
+    monkeypatch,
+):
+    parent_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            [
+                _ws_event(
+                    {"type": "response.created", "response": {"id": "resp_ws_parent_1", "status": "in_progress"}}
+                ),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_ws_parent_1",
+                            "status": "completed",
+                            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                        },
+                    }
+                ),
+            ]
+        ],
+    )
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings(subagent_account_preference="parent_bound_only")
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def fake_select_account_with_budget(self, _deadline: float, **kwargs):
+        del self, kwargs
+        return proxy_module.AccountSelection(
+            account=cast(Any, SimpleNamespace(id="acct_ws_parent_a", security_work_authorized=False)),
+            error_message=None,
+        )
+
+    async def fake_open_connect(self, selected_account, headers, **kwargs):
+        del self, headers, kwargs
+        return selected_account, parent_upstream
+
+    async def fake_previous_response_owner(
+        self,
+        *,
+        previous_response_id,
+        api_key,
+        session_id=None,
+        surface,
+        request_state=None,
+        **kwargs,
+    ):
+        del self, api_key, session_id, surface, request_state, kwargs
+        return "acct_ws_parent_a" if previous_response_id == "resp_ws_parent_1" else None
+
+    file_owners = deque([None, "acct_ws_conflict_b"])
+
+    async def fake_resolve_file_account(self, payload, headers):
+        del self, payload, headers
+        return file_owners.popleft()
+
+    async def fake_write_request_log(self, **kwargs):
+        del self, kwargs
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(subagent_preference_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_try_open_websocket_connect_attempt", fake_open_connect)
+    monkeypatch.setattr(
+        proxy_module.ProxyService, "_resolve_websocket_previous_response_owner", fake_previous_response_owner
+    )
+    monkeypatch.setattr(proxy_module.ProxyService, "_resolve_file_account_for_responses", fake_resolve_file_account)
+    monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+
+    parent_headers = {
+        "session-id": "proc-ws-conflict",
+        "thread-id": "parent-ws-conflict-thread",
+    }
+    parent_key = _codex_backend_identity(parent_headers).thread_selection_key
+    assert parent_key is not None
+    marker_key = _response_bound_thread_marker_key(parent_key)
+    asyncio.run(_seed_subagent_ws_accounts("acct_ws_parent_a"))
+
+    with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
+        with client.websocket_connect(
+            "ws://localhost/backend-api/codex/responses", headers=parent_headers
+        ) as ws_parent:
+            turn_1 = _websocket_response_create("parent turn 1")
+            turn_1["model"] = "gpt-5.6-sol"
+            ws_parent.send_text(json.dumps(turn_1))
+            assert json.loads(ws_parent.receive_text())["type"] == "response.created"
+            assert json.loads(ws_parent.receive_text())["type"] == "response.completed"
+
+            turn_2 = _websocket_response_create("parent turn 2 conflicting")
+            turn_2.update({"model": "gpt-5.6-sol", "previous_response_id": "resp_ws_parent_1"})
+            ws_parent.send_text(json.dumps(turn_2))
+            terminal = json.loads(ws_parent.receive_text())
+            assert terminal["type"] == "response.failed"
+
+    assert len(parent_upstream.sent_text) == 1
+    assert asyncio.run(_read_subagent_ws_marker(marker_key)) is None
+
+
+def test_backend_responses_websocket_reused_socket_reconnects_unsent_turn_when_upstream_retires_during_marker_write(
+    app_instance,
+    monkeypatch,
+):
+    class _RetiringOnClosedSendUpstream(_SequencedUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            if self.closed:
+                raise UpstreamWebSocketTransportError("send on retired upstream", error_code="upstream_unavailable")
+            await super().send_text(text)
+
+    parent_upstream_1 = _RetiringOnClosedSendUpstream(
+        [],
+        deferred_message_batches=[
+            [
+                _ws_event(
+                    {"type": "response.created", "response": {"id": "resp_ws_parent_1", "status": "in_progress"}}
+                ),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_ws_parent_1",
+                            "status": "completed",
+                            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                        },
+                    }
+                ),
+            ]
+        ],
+    )
+    parent_upstream_2 = _RetiringOnClosedSendUpstream(
+        [],
+        deferred_message_batches=[
+            [
+                _ws_event(
+                    {"type": "response.created", "response": {"id": "resp_ws_parent_2", "status": "in_progress"}}
+                ),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_ws_parent_2",
+                            "status": "completed",
+                            "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3},
+                        },
+                    }
+                ),
+            ]
+        ],
+    )
+    upstreams = deque([parent_upstream_1, parent_upstream_2])
+    open_calls: list[str] = []
+    marker_writes = 0
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings(subagent_account_preference="parent_bound_only")
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def fake_select_account_with_budget(
+        self,
+        _deadline: float,
+        *,
+        preferred_account_id=None,
+        **kwargs,
+    ):
+        del self, kwargs
+        return proxy_module.AccountSelection(
+            account=cast(
+                Any,
+                SimpleNamespace(id=preferred_account_id or "acct_ws_parent_a", security_work_authorized=False),
+            ),
+            error_message=None,
+        )
+
+    async def fake_open_connect(self, selected_account, headers, **kwargs):
+        del self, headers, kwargs
+        open_calls.append(selected_account.id)
+        return selected_account, upstreams.popleft()
+
+    async def fake_previous_response_owner(
+        self,
+        *,
+        previous_response_id,
+        api_key,
+        session_id=None,
+        surface,
+        request_state=None,
+        **kwargs,
+    ):
+        del self, api_key, session_id, surface, request_state, kwargs
+        return "acct_ws_parent_a" if previous_response_id == "resp_ws_parent_1" else None
+
+    async def fake_write_request_log(self, **kwargs):
+        del self, kwargs
+
+    original_record_marker = websocket_mixin_module.record_response_bound_thread_marker
+
+    async def retiring_record_marker(*args, **kwargs):
+        nonlocal marker_writes
+        marker_writes += 1
+        result = await original_record_marker(*args, **kwargs)
+        if marker_writes == 1:
+            parent_upstream_1._messages.put_nowait(_FakeUpstreamMessage("close", close_code=1000))
+            for _ in range(100):
+                if parent_upstream_1.closed:
+                    break
+                await asyncio.sleep(0.005)
+            assert parent_upstream_1.closed
+        return result
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(subagent_preference_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(websocket_mixin_module, "record_response_bound_thread_marker", retiring_record_marker)
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_try_open_websocket_connect_attempt", fake_open_connect)
+    monkeypatch.setattr(
+        proxy_module.ProxyService, "_resolve_websocket_previous_response_owner", fake_previous_response_owner
+    )
+    monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+
+    parent_headers = {
+        "session-id": "proc-ws-retire-during-marker",
+        "thread-id": "parent-ws-retire-during-marker",
+    }
+    parent_key = _codex_backend_identity(parent_headers).thread_selection_key
+    assert parent_key is not None
+    marker_key = _response_bound_thread_marker_key(parent_key)
+    asyncio.run(_seed_subagent_ws_accounts("acct_ws_parent_a"))
+
+    with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
+        with client.websocket_connect(
+            "ws://localhost/backend-api/codex/responses", headers=parent_headers
+        ) as ws_parent:
+            turn_1 = _websocket_response_create("parent turn 1")
+            turn_1["model"] = "gpt-5.6-sol"
+            ws_parent.send_text(json.dumps(turn_1))
+            assert json.loads(ws_parent.receive_text())["type"] == "response.created"
+            assert json.loads(ws_parent.receive_text())["type"] == "response.completed"
+
+            turn_2 = _websocket_response_create("parent turn 2")
+            turn_2.update({"model": "gpt-5.6-sol", "previous_response_id": "resp_ws_parent_1"})
+            ws_parent.send_text(json.dumps(turn_2))
+            created = json.loads(ws_parent.receive_text())
+            completed = json.loads(ws_parent.receive_text())
+            assert created["type"] == "response.created"
+            assert created["response"]["id"] == "resp_ws_parent_2"
+            assert completed["type"] == "response.completed"
+            assert completed["response"]["id"] == "resp_ws_parent_2"
+
+    assert marker_writes == 1
+    assert open_calls == ["acct_ws_parent_a", "acct_ws_parent_a"]
+    assert len(parent_upstream_1.sent_text) == 1
+    assert len(parent_upstream_2.sent_text) == 1
+    assert asyncio.run(_read_subagent_ws_marker(marker_key)) == "acct_ws_parent_a"

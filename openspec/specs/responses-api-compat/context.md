@@ -255,6 +255,37 @@ retry once with full local history. If the original request already contained a
 self-contained full resend, codex-lb instead reconnects and replays that body
 without the rejected anchor.
 
+## Direct external compact forwarding
+
+Explicit compact requests use the configured Responses source when native
+continuity or an uploaded file does not pin the request to subscription accounts,
+provided the selected model declares `supports_compaction: true` (missing
+`supports_compaction: true` returns `400 compaction_unsupported` without
+contacting the source). Once forwarded, if the source lacks `/responses/compact`
+(returning 404 or 405), the proxy also translates that response into
+`400 compaction_unsupported` without fallback.
+For example, `/v1/responses/compact` for an external model can succeed with no
+subscription accounts when the model declares compact support and the source
+endpoint succeeds.
+
+The source receives conversation history, opaque compaction state, and tool
+definitions that survive the regular Responses capability filter. For example,
+`supports_search_tool: true` allows the current web-search tool definition.
+A completed web-search call in history remains available for compaction
+regardless of that flag. Admission uses the filtered outgoing payload. The
+existing source dispatcher owns concurrency, disconnect handling, settlement
+and redaction. Native compact ownership and serialization stay in the native
+service.
+
+Responses capability does not guarantee provider compact support. Source
+responses with status 404 or 405 are translated by the proxy into a `400
+compaction_unsupported` response without fallback, rather than returned as
+source errors. This feature covers explicit compact endpoints; terminal-trigger
+and overflow-pinned compaction retain their existing behavior. It supplies no
+provider history store or tool translator.
+See issue [#2318](https://github.com/Soju06/codex-lb/issues/2318) and the requirements
+in [spec.md](spec.md).
+
 ## Subagent messages after HTTP bridge replacement
 
 Codex can append an `agent_message` when a subagent interrupts generation.
@@ -315,6 +346,45 @@ examples against the existing contract, not separate compatibility surfaces:
 - **Hermes Agent** (Nous Research) — named custom provider with
   `api_mode: codex_responses` against `/v1`; the responses transport carries
   reasoning state across turns like the OpenCode path.
+
+### Codex Desktop: restoring Dot
+
+Some Codex desktop builds hide the Dot sidebar entry when `model_provider` is
+set to a custom provider ID such as `codex-lb`
+([issue #2669](https://github.com/Soju06/codex-lb/issues/2669)). Keeping the
+built-in `model_provider = "openai"` and setting top-level
+`openai_base_url = "http://127.0.0.1:2455/backend-api/codex"` routes coding
+requests through codex-lb without adding or changing proxy behavior (rendered
+guide:
+[Desktop app: restoring Dot](../../../docs/client-setup.md#desktop-app-restoring-dot-optional)).
+
+- **Constraints:** Trusted, loopback-only proxy with API-key auth disabled and
+  Codex signed in to ChatGPT. Because the built-in `openai` provider does not
+  inherit `env_key`, `http_headers`, or `model_catalog_url` from an inactive
+  `[model_providers.codex-lb]` block, deployments requiring API-key auth or
+  capability headers (such as Daybreak Blue) must not disable auth to use this
+  recipe.
+- **Verification limits:** Reported on macOS desktop build `26.1021.31345` with
+  `codex-lb` 1.24.0; other platforms, newer builds, and native voice are
+  unverified.
+- **Session history and rollback:** Changing `model_provider` changes which
+  sessions appear in provider-filtered history. Retagging applies to every
+  session matching `--from`, including pre-existing ones; preview matches with
+  `--dry-run` first and use the retained backup under
+  `backups/provider-retag/` in the selected Codex home (`~/.codex` by default,
+  or the `--codex-home` directory passed to the command) if you need to undo a
+  run. Restoring that backup overwrites the matched session files,
+  `session_index.jsonl`, and `state_*.sqlite` databases with their pre-retag
+  contents, so later changes are lost; with Codex stopped, copy the current
+  `sessions/` directory, `session_index.jsonl`, and each `state_*.sqlite`,
+  `state_*.sqlite-wal`, and `state_*.sqlite-shm` file that exists out of the
+  selected Codex home before restoring. After that copy completes, for each
+  `state_*.sqlite` database present in the backup directory, remove only its
+  `state_<name>.sqlite-wal` and `state_<name>.sqlite-shm` files from the
+  selected Codex home before copying the backup database into place so
+  unmatched databases keep their live WAL and SHM sidecars. See
+  [Codex session retagging](../runtime-portability/context.md#codex-session-retagging)
+  for command details and recovery limits.
 
 New client guides added to `docs/client-setup.md` should stay configuration-only
 examples of this contract; anything needing new proxy behavior requires its own
@@ -462,6 +532,26 @@ account-selection change, or new event-size policy is involved.
 ## Detached retirement sweep deadline
 
 Issue #2149 bounds aggregate detached-session lock waiting during request finalization. A sweep shares five seconds: if its first attempt consumes three seconds, the next receives two, and later attempts stop at expiry. Deferred generations remain tracked for later requests and their lifecycle owners. The deadline does not cancel resource-close owners or replace their existing close timeout.
+
+## Poisoned generated-turn-state fallback
+
+An exact turn-state alias can refer to an older same-account durable record
+while session acquisition falls back to the native thread key (or a legacy
+session key). The retry circuit's poison quarantine or abandonment tombstone
+on that destination must participate in full-resend anchor planning. Otherwise
+planning trims a complete client history against the old anchor and submission
+rejects it on the destination, causing the next full resend to repeat the loop.
+
+For example, old turn-state row T retains a 240-item prefix while thread B has
+abandoned that anchor. A verified 244-item full resend must reach the original
+account with all 244 items, without an injected anchor. A cumulative resend
+whose suffix omits the prior assistant output is not a safe fresh resend: it
+retains the anchor and fails closed rather than silently losing context. A
+delta still needs its prior context; explicit client anchors, sibling keys,
+and other API-key scopes retain their existing behavior. The submit-time fence
+still handles evidence that arrives after planning, including a recently
+cached miss; this change does not remove that final race check or merge
+historical durable records.
 
 ## Routed file transport failover
 

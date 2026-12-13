@@ -186,6 +186,8 @@ class UsageHistory(Base):
     input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     reset_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    response_received_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reset_at_is_absolute: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     window_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     credits_has: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     credits_unlimited: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
@@ -724,6 +726,28 @@ class AuditLog(Base):
     target_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
     target_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     severity: Mapped[str] = mapped_column(String(16), nullable=False, server_default=text("'info'"))
+
+
+class ReadSnapshot(Base):
+    """Published analytical values; TTL never erases the last complete payload."""
+
+    __tablename__ = "read_snapshots"
+    __table_args__ = (Index("idx_read_snapshot_due", "kind", "schema_version", "refresh_at"),)
+
+    snapshot_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    schema_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    parameters_json: Mapped[str] = mapped_column(Text, nullable=False)
+    payload_json: Mapped[str | None] = mapped_column(Text(), nullable=True)
+    generation: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    published_generation: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    generated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    refresh_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    refresh_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    requested_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    pinned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    last_error: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    duration_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class SchedulerLeader(Base):
@@ -1401,6 +1425,12 @@ class DashboardSettings(Base):
         server_default=text("'capacity_weighted'"),
         nullable=False,
     )
+    subagent_account_preference: Mapped[str] = mapped_column(
+        String,
+        default="off",
+        server_default=text("'off'"),
+        nullable=False,
+    )
     relative_availability_power: Mapped[float] = mapped_column(
         Float,
         default=2.0,
@@ -1497,6 +1527,8 @@ class DashboardSettings(Base):
     )
     telemetry_instance_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     telemetry_private_key_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    telemetry_notice_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    telemetry_day_acknowledged_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     http_responses_session_bridge_prompt_cache_idle_ttl_seconds: Mapped[int] = mapped_column(
         Integer,
         default=3600,
@@ -2879,6 +2911,7 @@ Index("idx_accounts_chatgpt_account_id", Account.chatgpt_account_id)
 Index("idx_api_keys_name", ApiKey.name)
 Index("idx_logs_account_time", RequestLog.account_id, RequestLog.requested_at)
 Index("idx_logs_model_source_time", RequestLog.model_source_id, RequestLog.requested_at)
+Index("idx_logs_model_source_deleted", RequestLog.model_source_id, RequestLog.deleted_at)
 Index("idx_logs_api_key_time", RequestLog.api_key_id, RequestLog.requested_at.desc(), RequestLog.id.desc())
 Index("idx_logs_request_kind_time", RequestLog.request_kind, RequestLog.requested_at.desc(), RequestLog.id.desc())
 Index(

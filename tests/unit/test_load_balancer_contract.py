@@ -4,7 +4,7 @@ import asyncio
 import time
 from collections.abc import AsyncGenerator, Collection
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -12,9 +12,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 import app.modules.proxy.load_balancer as load_balancer_module
+from app.core.balancer import AccountState
 from app.db.models import Account, AccountStatus, StickySession, StickySessionKind, UsageHistory
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
+from app.modules.proxy._load_balancer.quota_selection import weekly_quota
+from app.modules.proxy._load_balancer.sticky_selection import _select_account_preferring_budget_safe
 from app.modules.proxy.account_cache import AccountSelectionCache
 from app.modules.proxy.load_balancer import AccountConcurrencyCaps, AccountSelection, LoadBalancer
 from app.modules.proxy.repo_bundle import ProxyRepositories
@@ -1103,3 +1106,104 @@ async def test_non_sticky_cache_generation_change_reselects_and_releases_once(
 
     await balancer.release_account_lease(selection.lease)
     assert await balancer.account_pressure_snapshot(account.id) == (0, 0, 0.0)
+
+
+@pytest.mark.parametrize(("plan", "full"), [("free", False), ("pro", True)])
+def test_weekly_quota_respects_short_window_capacity(plan: str, full: bool) -> None:
+    account = Account(id="acct", plan_type=plan, status=AccountStatus.ACTIVE)
+    recorded_at = datetime.fromtimestamp(1_000, UTC)
+    primary = UsageHistory(
+        recorded_at=recorded_at, account_id="acct", window="primary", window_minutes=300, used_percent=100
+    )
+    weekly = UsageHistory(
+        recorded_at=recorded_at, account_id="acct", window="secondary", window_minutes=10080, used_percent=20
+    )
+
+    quota = weekly_quota(account, primary, weekly, now_epoch=1_000)
+
+    assert quota.used == 20
+    assert quota.short_window_full is full
+
+
+@pytest.mark.parametrize("slot", ["primary", "secondary"])
+@pytest.mark.parametrize(("monthly_delay", "expected_weekly"), [(-30, 100), (5, 100), (6, None)])
+def test_weekly_evidence_survives_only_until_a_later_monthly_snapshot(slot, monthly_delay, expected_weekly):
+    account = Account(id="team", plan_type="team", status=AccountStatus.ACTIVE)
+    recorded_at = datetime.fromtimestamp(1_000, UTC)
+    weekly = UsageHistory(
+        recorded_at=recorded_at, account_id="team", window=slot, window_minutes=10080, used_percent=100
+    )
+    monthly = UsageHistory(
+        recorded_at=recorded_at + timedelta(seconds=monthly_delay),
+        account_id="team",
+        window="monthly",
+        window_minutes=43200,
+        used_percent=10,
+    )
+    primary, secondary = (weekly, None) if slot == "primary" else (None, weekly)
+    quota = weekly_quota(account, primary, secondary, monthly=monthly, now_epoch=1_030)
+    assert quota.used == expected_weekly
+
+
+def test_weekly_first_budget_safe_forwards_virtual_clock_and_hard_owner_pool() -> None:
+    virtual_now = 1_700_000_000.0
+    state_a = AccountState(
+        account_id="a",
+        status=AccountStatus.ACTIVE,
+        used_percent=0.0,
+        weekly_subscription_used=10.0,
+        cooldown_until=virtual_now + 30.0,
+    )
+    state_b = AccountState(
+        account_id="b",
+        status=AccountStatus.ACTIVE,
+        used_percent=0.0,
+        weekly_subscription_used=20.0,
+    )
+
+    clock_result = _select_account_preferring_budget_safe(
+        [state_a, state_b],
+        prefer_earlier_reset=False,
+        routing_strategy="weekly_first",
+        budget_threshold_pct=95.0,
+        now=virtual_now,
+    )
+    assert clock_result.account is not None
+    assert clock_result.account.account_id == "b"
+
+    backed_off_owner = AccountState(
+        account_id="owner",
+        status=AccountStatus.ACTIVE,
+        used_percent=0.0,
+        weekly_subscription_used=20.0,
+        error_count=3,
+        last_error_at=virtual_now - 5.0,
+    )
+    owner_result = _select_account_preferring_budget_safe(
+        [backed_off_owner],
+        prefer_earlier_reset=False,
+        routing_strategy="weekly_first",
+        budget_threshold_pct=95.0,
+        hard_owner_pool=True,
+        now=virtual_now,
+    )
+    assert owner_result.account is not None
+    assert owner_result.account.account_id == "owner"
+
+    paused_owner = AccountState(
+        account_id="paused-owner",
+        status=AccountStatus.PAUSED,
+        used_percent=0.0,
+        weekly_subscription_used=20.0,
+        error_count=3,
+        last_error_at=virtual_now - 5.0,
+    )
+    paused_result = _select_account_preferring_budget_safe(
+        [paused_owner],
+        prefer_earlier_reset=False,
+        routing_strategy="weekly_first",
+        budget_threshold_pct=95.0,
+        hard_owner_pool=True,
+        now=virtual_now,
+    )
+    assert paused_result.account is None

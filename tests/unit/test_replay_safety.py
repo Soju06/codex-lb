@@ -29,11 +29,14 @@ from app.modules.proxy.replay_safety import (
     _tail_overlap_length,
     _terminal_response_output_items,
     _transcript_turn_input_items,
+    durable_tool_call_identity,
     project_durable_transcript_for_account_neutral_fresh_replay,
     project_responses_input_for_account_neutral_fresh_replay,
+    responses_input_suffix_has_response_owned_prefix_settling_output_ids,
     responses_input_suffix_matches_pending_tool_calls,
     responses_input_suffix_retains_prior_output,
     responses_payload_is_account_neutral_fresh_replay,
+    responses_replay_projection_retains_required_context,
     responses_request_frame_payload,
 )
 
@@ -921,6 +924,1004 @@ def test_full_resend_suffix_accepts_only_self_contained_tool_loops(
             pending_tool_calls=pending_tool_calls,
         )
         is expected
+    )
+
+
+def test_full_resend_tool_manifest_accepts_goal_followup_after_all_results() -> None:
+    stored_input: list[JsonValue] = [{"role": "user", "content": "Inspect the workspace"}]
+    suffix: list[JsonValue] = [
+        {"type": "function_call", "call_id": "call_inspect", "name": "inspect", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_inspect", "output": "Inspection complete"},
+        {
+            "type": "message",
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": '<codex_internal_context source="goal">Continue the goal.</codex_internal_context>',
+                }
+            ],
+        },
+    ]
+
+    assert responses_input_suffix_matches_pending_tool_calls(
+        [*stored_input, *suffix],
+        stored_count=len(stored_input),
+        pending_tool_calls={"call_inspect": "function_call"},
+    )
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "missing-call",
+        "missing-output",
+        "wrong-call-type",
+        "duplicate-output",
+        "omitted-parallel-call",
+        "leading-user",
+        "interleaved-user",
+        "later-call",
+        "later-developer",
+        "later-assistant",
+        "developer-interleave",
+        "opaque-compaction",
+        "malformed-type",
+    ],
+)
+def test_goal_followup_keeps_exact_tool_manifest_fences(changed: str) -> None:
+    stored: list[JsonValue] = [{"role": "user", "content": "Inspect"}]
+    call: dict[str, JsonValue] = {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"}
+    output: dict[str, JsonValue] = {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"}
+    followup: dict[str, JsonValue] = {"role": "user", "content": [{"type": "input_text", "text": "Continue"}]}
+    developer: dict[str, JsonValue] = {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "Follow the current task"}],
+        "internal_chat_message_metadata_passthrough": {"turn_id": "turn_current"},
+    }
+    suffix: list[JsonValue] = [call, output, followup]
+    manifest = {"call_1": "custom_tool_call"}
+    if changed == "missing-call":
+        suffix.remove(call)
+    elif changed == "missing-output":
+        suffix.remove(output)
+    elif changed == "wrong-call-type":
+        manifest["call_1"] = "function_call"
+    elif changed == "duplicate-output":
+        suffix.insert(2, output)
+    elif changed == "omitted-parallel-call":
+        manifest["call_2"] = "custom_tool_call"
+    elif changed == "leading-user":
+        suffix.insert(0, followup)
+    elif changed == "interleaved-user":
+        suffix.insert(1, followup)
+    elif changed == "later-call":
+        suffix.append({**call, "call_id": "call_2"})
+    elif changed == "later-developer":
+        suffix.append(developer)
+    elif changed == "later-assistant":
+        suffix.append({"role": "assistant", "content": "Earlier output must precede the new instruction"})
+    elif changed == "developer-interleave":
+        suffix.insert(1, developer)
+    elif changed == "opaque-compaction":
+        suffix.append({"type": "compaction", "encrypted_content": "opaque_owner_checkpoint"})
+    elif changed == "malformed-type":
+        followup["type"] = []
+
+    assert not responses_input_suffix_matches_pending_tool_calls(
+        [*stored, *suffix],
+        stored_count=len(stored),
+        pending_tool_calls=manifest,
+    )
+
+
+@pytest.mark.parametrize(
+    ("suffix", "pending_tool_calls", "expected"),
+    [
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+                {"type": "tool_search_call", "call_id": "later_search", "status": "completed"},
+            ],
+            None,
+            False,
+            id="retained-output-omitted-tool-after-followup-no-manifest",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"type": "tool_search_call", "call_id": "mid_search", "status": "completed"},
+                {"role": "user", "content": "continue"},
+            ],
+            None,
+            False,
+            id="retained-output-omitted-tool-after-assistant-before-followup",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "custom_tool_call", "call_2": "custom_tool_call"},
+            False,
+            id="retained-output-missing-manifest-call",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "turn 1"}],
+                },
+                {"type": "custom_tool_call", "call_id": "call_2", "name": "shell", "input": "ls"},
+                {"type": "custom_tool_call_output", "call_id": "call_2", "output": "a.py"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "turn 2"}],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "custom_tool_call", "call_2": "custom_tool_call"},
+            False,
+            id="retained-output-manifest-call-deferred-past-first-assistant",
+        ),
+        pytest.param(
+            [
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+                {"type": "tool_search_call", "call_id": "search_1", "status": "completed"},
+                {"type": "tool_search_output", "call_id": "search_1", "status": "completed", "tools": []},
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "function_call"},
+            False,
+            id="pending-tools-omitted-tool-search-before-followup",
+        ),
+        pytest.param(
+            [
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+                {"type": "tool_search_call", "call_id": "search_1", "status": "completed"},
+                {"type": "tool_search_output", "call_id": "search_1", "status": "completed", "tools": []},
+            ],
+            {"call_1": "function_call"},
+            False,
+            id="pending-tools-omitted-tool-search-without-followup",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "custom_tool_call"},
+            True,
+            id="retained-output-exact-manifest-before-assistant",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {"type": "custom_tool_call", "call_id": "call_2", "name": "shell", "input": "ls"},
+                {"type": "custom_tool_call_output", "call_id": "call_2", "output": "a.py"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "custom_tool_call"},
+            False,
+            id="retained-output-rejects-extra-pair-before-assistant",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {"type": "custom_tool_call", "call_id": "call_2", "name": "shell", "input": "ls"},
+                {"type": "custom_tool_call_output", "call_id": "call_2", "output": "a.py"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "custom_tool_call", "call_2": "custom_tool_call"},
+            True,
+            id="retained-output-settles-full-parallel-manifest",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {"type": "tool_search_call", "call_id": "search_1", "status": "completed"},
+                {"type": "tool_search_output", "call_id": "search_1", "status": "completed", "tools": []},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "custom_tool_call"},
+            True,
+            id="retained-output-strips-bookkeeping-before-assistant-when-manifest-settled",
+        ),
+        pytest.param(
+            [
+                {"type": "reasoning", "id": "rs_1", "encrypted_content": "opaque", "summary": []},
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "custom_tool_call"},
+            True,
+            id="pending-tools-omitted-reasoning-allowed",
+        ),
+    ],
+)
+def test_projection_context_proof_guards_omitted_tools_and_manifest_settlement(
+    suffix: list[JsonValue],
+    pending_tool_calls: dict[str, str] | None,
+    expected: bool,
+) -> None:
+    stored: list[JsonValue] = [{"role": "user", "content": "Inspect"}]
+    projection = project_responses_input_for_account_neutral_fresh_replay(
+        [*stored, *suffix],
+        stored_count=len(stored),
+        preserve_developer_message_ids=True,
+    )
+    assert projection is not None
+    assert (
+        responses_replay_projection_retains_required_context(
+            projection,
+            pending_tool_calls=pending_tool_calls,
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("extra_position", "expected"),
+    [
+        ("before-prefix", True),
+        ("after-followup", False),
+        ("before-batch", False),
+    ],
+)
+def test_exact_manifest_replay_rejects_hoisted_instruction_in_suffix(
+    extra_position: str,
+    expected: bool,
+) -> None:
+    from app.core.openai.requests import ResponsesRequest
+
+    stored: list[JsonValue] = [{"role": "user", "content": "Inspect"}]
+    call: dict[str, JsonValue] = {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"}
+    output: dict[str, JsonValue] = {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"}
+    followup: dict[str, JsonValue] = {"role": "user", "content": [{"type": "input_text", "text": "Continue"}]}
+    late_developer: dict[str, JsonValue] = {"role": "developer", "content": "Follow the late instruction"}
+
+    if extra_position == "before-prefix":
+        raw_input: list[JsonValue] = [late_developer, *stored, call, output, followup]
+    elif extra_position == "before-batch":
+        raw_input = [*stored, late_developer, call, output, followup]
+    else:
+        raw_input = [*stored, call, output, followup, late_developer]
+
+    request = ResponsesRequest.model_validate(
+        {"model": "gpt-5.4", "instructions": "Base instructions", "input": raw_input}
+    )
+    assert isinstance(request.input, list)
+    projection = project_responses_input_for_account_neutral_fresh_replay(
+        cast(list[JsonValue], request.input),
+        stored_count=len(stored),
+        preserve_developer_message_ids=True,
+        hoisted_instruction_positions=request._codex_lb_hoisted_instruction_positions,
+    )
+    assert projection is not None
+    assert (
+        responses_replay_projection_retains_required_context(
+            projection,
+            pending_tool_calls={"call_1": "custom_tool_call"},
+        )
+        is expected
+    )
+
+
+def test_full_resend_suffix_accepts_outputs_for_pending_calls_in_stored_prefix() -> None:
+    stored_input: list[JsonValue] = [
+        {"role": "user", "content": "first question"},
+        {
+            "type": "function_call",
+            "call_id": "call_current",
+            "name": "lookup",
+            "arguments": "{}",
+        },
+    ]
+    suffix: list[JsonValue] = [
+        {"type": "function_call_output", "call_id": "call_current", "output": "result"},
+    ]
+
+    manifest = {"call_current": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[1])))}
+    assert not responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+        [*stored_input, *suffix], stored_count=len(stored_input), pending_tool_calls=manifest
+    )
+    assert responses_input_suffix_matches_pending_tool_calls(
+        [*stored_input, *suffix], stored_count=len(stored_input), pending_tool_calls=manifest
+    )
+
+
+def test_prefix_settlement_requires_exact_durable_call_identity() -> None:
+    call: dict[str, JsonValue] = {"type": "function_call", "call_id": "c", "name": "lookup", "arguments": "{}"}
+    output: JsonValue = {"type": "function_call_output", "call_id": "c", "output": "ok"}
+    identity = cast(str, durable_tool_call_identity(call))
+    assert responses_input_suffix_matches_pending_tool_calls(
+        [call, output], stored_count=1, pending_tool_calls={"c": identity}
+    )
+    assert not responses_input_suffix_matches_pending_tool_calls(
+        [call, output], stored_count=1, pending_tool_calls={"c": "function_call"}
+    )
+    changed = {**call, "arguments": '{"x":1}'}
+    assert not responses_input_suffix_matches_pending_tool_calls(
+        [changed, output], stored_count=1, pending_tool_calls={"c": identity}
+    )
+
+
+def test_settled_historical_nondirect_call_does_not_block_retained_answer() -> None:
+    items: list[JsonValue] = [
+        {"type": "function_call", "call_id": "c", "caller": {"type": "program"}},
+        {"type": "function_call_output", "call_id": "c", "output": "ok"},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "answer"}]},
+        {"role": "user", "content": "next"},
+    ]
+    assert responses_input_suffix_retains_prior_output(items, stored_count=2)
+
+
+def test_tool_role_normalization_preserves_id_evidence() -> None:
+    string_request = ResponsesRequest.model_validate(
+        {
+            "model": "test",
+            "instructions": "",
+            "input": [
+                {"role": "tool", "tool_call_id": "c", "content": "ok", "id": "item"},
+            ],
+        }
+    )
+    assert isinstance(string_request.input, list)
+    assert string_request.input[0] == {"type": "function_call_output", "call_id": "c", "output": "ok", "id": "item"}
+    assert string_request.to_payload()["input"] == [
+        {"type": "function_call_output", "call_id": "c", "output": "ok", "id": "item"}
+    ]
+    assert string_request.to_replay_safety_payload()["input"] == [
+        {"type": "function_call_output", "call_id": "c", "output": "ok", "id": "item"}
+    ]
+
+
+@pytest.mark.parametrize("raw_id", [123, None, True, {"raw": 1}])
+def test_tool_role_normalization_omits_non_string_id_outbound_while_preserving_replay_guard(
+    raw_id: JsonValue,
+) -> None:
+    stored_call: dict[str, JsonValue] = {
+        "type": "function_call",
+        "call_id": "c",
+        "name": "lookup",
+        "arguments": "{}",
+    }
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "test",
+            "instructions": "",
+            "input": [
+                {"role": "user", "content": "first question"},
+                stored_call,
+                {"role": "tool", "tool_call_id": "c", "content": "ok", "id": raw_id},
+            ],
+        }
+    )
+    expected_outbound_output = {"type": "function_call_output", "call_id": "c", "output": "ok"}
+    assert isinstance(request.input, list)
+    assert request.input[2] == expected_outbound_output
+    assert request.model_dump_for_forwarding()["input"] == [
+        {"role": "user", "content": "first question"},
+        stored_call,
+        expected_outbound_output,
+    ]
+    assert request.to_payload()["input"] == [
+        {"role": "user", "content": "first question"},
+        stored_call,
+        expected_outbound_output,
+    ]
+    expected_replay_output = {"type": "function_call_output", "call_id": "c", "output": "ok", "id": raw_id}
+    replay_payload = request.to_replay_safety_payload()
+    assert replay_payload["input"] == [
+        {"role": "user", "content": "first question"},
+        stored_call,
+        expected_replay_output,
+    ]
+    if raw_id is not None:
+        assert responses_payload_is_account_neutral_fresh_replay(replay_payload) is False
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            cast(list[JsonValue], request.replay_safety_input()),
+            stored_count=2,
+            pending_tool_calls={"c": cast(str, durable_tool_call_identity(stored_call))},
+        )
+        is True
+    )
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            cast(list[JsonValue], request.replay_safety_input()),
+            stored_count=2,
+            pending_tool_calls={"c": cast(str, durable_tool_call_identity(stored_call))},
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("caller", {"type": "program"}, id="non-direct-caller"),
+        pytest.param("arguments", ["not", "a string"], id="malformed-call-payload"),
+    ],
+)
+def test_full_resend_prefix_pending_call_requires_self_contained_shape(field: str, value: JsonValue) -> None:
+    stored_call: dict[str, JsonValue] = {
+        "type": "function_call",
+        "call_id": "call_current",
+        "name": "lookup",
+        "arguments": "{}",
+    }
+    manifest = {"call_current": cast(str, durable_tool_call_identity(stored_call))}
+    suffix: list[JsonValue] = [
+        {"type": "function_call_output", "call_id": "call_current", "output": "result"},
+    ]
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            [{"role": "user", "content": "first question"}, stored_call, *suffix],
+            stored_count=2,
+            pending_tool_calls=manifest,
+        )
+        is True
+    )
+
+    mutated_call = dict(stored_call)
+    mutated_call[field] = value
+    stored_input: list[JsonValue] = [
+        {"role": "user", "content": "first question"},
+        mutated_call,
+    ]
+
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            [*stored_input, *suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls=manifest,
+        )
+        is False
+    )
+
+
+def test_full_resend_suffix_rejects_out_of_order_prefix_settling_outputs() -> None:
+    stored_input: list[JsonValue] = [
+        {"role": "user", "content": "first question"},
+        {"type": "function_call", "call_id": "call_a", "name": "lookup", "arguments": "{}"},
+        {"type": "function_call", "call_id": "call_b", "name": "lookup", "arguments": "{}"},
+    ]
+    manifest = {
+        "call_a": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[1]))),
+        "call_b": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[2]))),
+    }
+    in_order_suffix: list[JsonValue] = [
+        {"type": "function_call_output", "call_id": "call_a", "output": "result a"},
+        {"type": "function_call_output", "call_id": "call_b", "output": "result b"},
+    ]
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            [*stored_input, *in_order_suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls=manifest,
+        )
+        is True
+    )
+    suffix: list[JsonValue] = [
+        {"type": "function_call_output", "call_id": "call_b", "output": "result b"},
+        {"type": "function_call_output", "call_id": "call_a", "output": "result a"},
+    ]
+
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            [*stored_input, *suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls=manifest,
+        )
+        is False
+    )
+
+
+def test_full_resend_suffix_rejects_outputs_without_matching_pending_prefix_call() -> None:
+    stored_input: list[JsonValue] = [{"role": "user", "content": "first question"}]
+    suffix: list[JsonValue] = [
+        {"type": "function_call_output", "call_id": "call_current", "output": "orphan"},
+    ]
+
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            [*stored_input, *suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls={"call_current": "function_call"},
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        pytest.param(
+            [
+                {"type": "function_call_output", "call_id": "call_current", "output": "wrong"},
+                {"type": "function_call_output", "call_id": "call_current", "output": "right"},
+            ],
+            id="duplicate-output-overwrite",
+        ),
+        pytest.param(
+            [
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_current",
+                    "output": "result",
+                    "id": "response-owned-output-id",
+                },
+            ],
+            id="response-owned-output-field",
+        ),
+        pytest.param(
+            [{"type": "function_call_output", "output": "result"}],
+            id="missing-call-id",
+        ),
+        pytest.param(
+            [{"type": "function_call_output", "call_id": "call_current"}],
+            id="missing-output",
+        ),
+        pytest.param(
+            [{"type": "function_call_output", "call_id": "call_current", "output": []}],
+            id="malformed-output",
+        ),
+        pytest.param(
+            [
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_current",
+                    "output": "result",
+                    "internal_chat_message_metadata_passthrough": {"turn_id": ""},
+                }
+            ],
+            id="malformed-internal-metadata",
+        ),
+    ],
+)
+def test_full_resend_suffix_validates_prefix_settling_outputs(suffix: list[JsonValue]) -> None:
+    stored_input: list[JsonValue] = [
+        {"role": "user", "content": "first question"},
+        {
+            "type": "function_call",
+            "call_id": "call_current",
+            "name": "lookup",
+            "arguments": "{}",
+        },
+    ]
+    manifest = {
+        "call_current": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[1]))),
+    }
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            [*stored_input, {"type": "function_call_output", "call_id": "call_current", "output": "result"}],
+            stored_count=len(stored_input),
+            pending_tool_calls=manifest,
+        )
+        is True
+    )
+
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            [*stored_input, *suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls=manifest,
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize("status", ["completed", "failed"])
+def test_full_resend_suffix_accepts_prefix_settling_output_status(status: str) -> None:
+    stored_input: list[JsonValue] = [
+        {"role": "user", "content": "apply this patch"},
+        {
+            "type": "apply_patch_call",
+            "call_id": "call_current",
+            "input": "*** Begin Patch\n*** End Patch\n",
+            "status": "completed",
+            "caller": {"type": "direct"},
+        },
+    ]
+    suffix: list[JsonValue] = [
+        {
+            "type": "apply_patch_call_output",
+            "call_id": "call_current",
+            "output": None,
+            "status": status,
+            "caller": {"type": "direct"},
+            "internal_chat_message_metadata_passthrough": {"turn_id": "turn_current"},
+        }
+    ]
+
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            [*stored_input, *suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls={
+                "call_current": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[1])))
+            },
+        )
+        is True
+    )
+
+
+def test_full_resend_suffix_rejects_whitespace_prefix_settling_call_ids() -> None:
+    stored_input: list[JsonValue] = [
+        {"role": "user", "content": "first question"},
+        {
+            "type": "function_call",
+            "call_id": "   ",
+            "name": "lookup",
+            "arguments": "{}",
+        },
+    ]
+    suffix: list[JsonValue] = [
+        {"type": "function_call_output", "call_id": "   ", "output": "result"},
+    ]
+
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            [*stored_input, *suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls={"   ": "function_call"},
+        )
+        is False
+    )
+
+
+def test_full_resend_raw_suffix_preserves_prefix_settling_output_id_evidence() -> None:
+    stored_input: list[JsonValue] = [
+        {"role": "user", "content": "first question"},
+        {
+            "type": "function_call",
+            "id": "fc_old",
+            "call_id": "call_current",
+            "name": "lookup",
+            "arguments": "{}",
+        },
+    ]
+    suffix: list[JsonValue] = [
+        {
+            "type": "function_call_output",
+            "id": "response-owned-output-id",
+            "call_id": "call_current",
+            "output": "result",
+        },
+    ]
+    projection = project_responses_input_for_account_neutral_fresh_replay(
+        [*stored_input, *suffix],
+        stored_count=len(stored_input),
+    )
+
+    assert projection is not None
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls={"call_current": "function_call"},
+        )
+        is True
+    )
+    assert (
+        responses_input_suffix_matches_pending_tool_calls(
+            projection.input_items,
+            stored_count=projection.stored_prefix_count,
+            pending_tool_calls={
+                "call_current": cast(str, durable_tool_call_identity(cast(dict[str, JsonValue], stored_input[1])))
+            },
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("pending_tool_calls", [None, {"call_current": "function_call"}])
+def test_full_resend_raw_suffix_detects_prefix_settling_output_id_behind_canonical_lite_prefix(
+    pending_tool_calls: dict[str, str] | None,
+) -> None:
+    """The raw guard must recompute the canonical Responses-Lite developer slot itself."""
+
+    stored_input: list[JsonValue] = [
+        {
+            "type": "additional_tools",
+            "role": "developer",
+            "tools": [{"type": "custom", "name": "shell"}],
+        },
+        {"type": "message", "role": "developer", "content": "stored control"},
+        {
+            "type": "function_call",
+            "call_id": "call_current",
+            "name": "lookup",
+            "arguments": "{}",
+        },
+    ]
+    response_owned_suffix: list[JsonValue] = [
+        {
+            "type": "function_call_output",
+            "id": "response-owned-output-id",
+            "call_id": "call_current",
+            "output": "result",
+        },
+    ]
+    clean_suffix: list[JsonValue] = [
+        {"type": "function_call_output", "call_id": "call_current", "output": "result"},
+    ]
+    projection = project_responses_input_for_account_neutral_fresh_replay(
+        [*stored_input, *response_owned_suffix],
+        stored_count=len(stored_input),
+        preserve_developer_message_ids=True,
+    )
+
+    assert projection is not None
+    assert projection.canonical_lite_developer_index == 1
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *response_owned_suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls=pending_tool_calls,
+        )
+        is True
+    )
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *clean_suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls=pending_tool_calls,
+        )
+        is False
+    )
+
+
+def test_full_resend_raw_suffix_guard_fails_closed_on_unparseable_prefix() -> None:
+    stored_input: list[JsonValue] = [
+        "not an item",
+        {
+            "type": "function_call",
+            "call_id": "call_current",
+            "name": "lookup",
+            "arguments": "{}",
+        },
+    ]
+    suffix: list[JsonValue] = [
+        {"type": "function_call_output", "call_id": "call_current", "output": "result"},
+    ]
+
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls={"call_current": "function_call"},
+        )
+        is True
+    )
+
+
+def test_full_resend_raw_suffix_guard_rejects_recorded_only_id_without_fresh_call() -> None:
+    """Do not lose the recorded-manifest ID rejection when no fresh call is supplied."""
+
+    stored_input: list[JsonValue] = [{"role": "user", "content": "first question"}]
+    recorded_only_suffix: list[JsonValue] = [
+        {
+            "type": "function_call_output",
+            "id": "response-owned-output-id",
+            "call_id": "call_recorded",
+            "output": "result",
+        },
+    ]
+    fresh_call_suffix: list[JsonValue] = [
+        {"type": "function_call", "call_id": "call_recorded", "name": "lookup", "arguments": "{}"},
+        {
+            "type": "function_call_output",
+            "id": "response-owned-output-id",
+            "call_id": "call_recorded",
+            "output": "result",
+        },
+    ]
+    pending = {"call_recorded": "function_call"}
+
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *recorded_only_suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls=pending,
+        )
+        is True
+    )
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *fresh_call_suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls=pending,
+        )
+        is False
+    )
+
+
+def test_full_resend_raw_suffix_guard_fails_closed_on_pending_manifest_mismatch() -> None:
+    """A parsed prefix whose pending calls differ from the durable record is not provably clean."""
+
+    stored_input: list[JsonValue] = [
+        {"role": "user", "content": "first question"},
+        {
+            "type": "function_call",
+            "call_id": "call_current",
+            "name": "lookup",
+            "arguments": "{}",
+        },
+    ]
+    suffix: list[JsonValue] = [
+        {
+            "type": "function_call_output",
+            "id": "response-owned-output-id",
+            "call_id": "call_current",
+            "output": "result",
+        },
+    ]
+
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *suffix],
+            stored_count=len(stored_input),
+            # The durable record disagrees with the parsed prefix's pending call.
+            pending_tool_calls={"call_other": "function_call"},
+        )
+        is True
+    )
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *suffix],
+            stored_count=len(stored_input),
+            pending_tool_calls={"call_current": "function_call"},
+        )
+        is True
+    )
+
+
+def test_full_resend_raw_suffix_guard_fails_closed_on_manifest_mismatch_with_fresh_call_present() -> None:
+    """Conflicting durable metadata refuses replay independently of the output IDs."""
+
+    stored_input: list[JsonValue] = [
+        {"role": "user", "content": "first question"},
+        {
+            "type": "function_call",
+            "call_id": "call_prefix",
+            "name": "lookup",
+            "arguments": "{}",
+        },
+    ]
+
+    def build_suffix(*, response_owned: bool) -> list[JsonValue]:
+        prefix_settling_output: dict[str, JsonValue] = {
+            "type": "function_call_output",
+            "call_id": "call_prefix",
+            "output": "result",
+        }
+        if response_owned:
+            prefix_settling_output["id"] = "response-owned-output-id"
+        return [
+            {
+                "type": "function_call",
+                "call_id": "call_fresh",
+                "name": "lookup",
+                "arguments": "{}",
+            },
+            prefix_settling_output,
+            {"type": "function_call_output", "call_id": "call_fresh", "output": "result"},
+        ]
+
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *build_suffix(response_owned=True)],
+            stored_count=len(stored_input),
+            # The durable record disagrees with the parsed prefix's pending call.
+            pending_tool_calls={"call_recorded": "function_call"},
+        )
+        is True
+    )
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *build_suffix(response_owned=False)],
+            stored_count=len(stored_input),
+            pending_tool_calls={"call_recorded": "function_call"},
+        )
+        is True
+    )
+    recorded_output: list[JsonValue] = [
+        {
+            "type": "function_call_output",
+            "id": "response-owned-output-id",
+            "call_id": "call_recorded",
+            "output": "result",
+        },
+    ]
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *build_suffix(response_owned=False), *recorded_output],
+            stored_count=len(stored_input),
+            pending_tool_calls={"call_recorded": "function_call"},
+        )
+        is True
+    )
+    recorded_output_without_id: list[JsonValue] = [
+        {"type": "function_call_output", "call_id": "call_recorded", "output": "result"},
+    ]
+    assert (
+        responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+            [*stored_input, *build_suffix(response_owned=False), *recorded_output_without_id],
+            stored_count=len(stored_input),
+            pending_tool_calls={"call_recorded": "function_call"},
+        )
+        is True
     )
 
 
@@ -1850,6 +2851,54 @@ def test_full_resend_retained_output_tolerates_fresh_developer_after_user() -> N
             stored_count=projection.stored_prefix_count,
         )
         is True
+    )
+
+
+@pytest.mark.parametrize(
+    "trailing_item",
+    [
+        pytest.param(
+            {
+                "type": "message",
+                "id": "msg_stray",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "next question"}],
+            },
+            id="trailing-message-with-id",
+        ),
+        pytest.param(
+            {
+                "type": "message",
+                "role": "user",
+                "unexpected_field": "x",
+                "content": [{"type": "input_text", "text": "next question"}],
+            },
+            id="trailing-message-with-unknown-field",
+        ),
+    ],
+)
+def test_full_resend_retained_output_rejects_trailing_item_with_id_or_unknown_field(
+    trailing_item: dict[str, JsonValue],
+) -> None:
+    stored_input: list[JsonValue] = [{"role": "user", "content": "first question"}]
+    suffix: list[JsonValue] = [
+        {
+            "type": "message",
+            "id": "msg_answer",
+            "role": "assistant",
+            "phase": "final_answer",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "prior answer"}],
+        },
+        trailing_item,
+    ]
+
+    assert (
+        responses_input_suffix_retains_prior_output(
+            [*stored_input, *suffix],
+            stored_count=len(stored_input),
+        )
+        is False
     )
 
 

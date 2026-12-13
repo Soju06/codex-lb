@@ -29692,6 +29692,81 @@ async def test_connect_proxy_websocket_pinned_forced_refresh_transient_error_sta
 
 
 @pytest.mark.asyncio
+async def test_connect_proxy_websocket_movable_post_401_permanent_refresh_exhaustion_emits_401(monkeypatch):
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    only_account = _make_account("acc_ws_perm_exhaust_only")
+    selected_accounts: list[str] = []
+    released_lease_account_ids: list[str | None] = []
+    permanent_failures: list[tuple[str, str]] = []
+
+    async def fake_select_connect_account(self, deadline, *, request_state, exclude_account_ids, **_rest):
+        del self, deadline, _rest
+        if only_account.id in exclude_account_ids:
+            return None
+        selected_accounts.append(only_account.id)
+        request_state.websocket_stream_lease = SimpleNamespace(account_id=only_account.id)
+        return only_account
+
+    async def fake_ensure_fresh(account, *, force=False, timeout_seconds=None):
+        del timeout_seconds
+        if force:
+            raise proxy_service.RefreshError("refresh_token_invalidated", "Refresh token was revoked", True)
+        return account
+
+    async def fake_open_upstream(account, headers, *, timeout_seconds, request_state=None):
+        del account, headers, timeout_seconds, request_state
+        raise proxy_module.ProxyResponseError(401, openai_error("token_expired", "access token expired"))
+
+    async def spy_release_account_lease(lease):
+        released_lease_account_ids.append(getattr(lease, "account_id", None) if lease is not None else None)
+
+    async def fake_mark_permanent_failure(account, error_code):
+        permanent_failures.append((account.id, error_code))
+
+    monkeypatch.setattr(proxy_service.ProxyService, "_select_websocket_connect_account", fake_select_connect_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", fake_ensure_fresh)
+    monkeypatch.setattr(service, "_open_upstream_websocket_with_budget", fake_open_upstream)
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", spy_release_account_lease)
+    monkeypatch.setattr(service._load_balancer, "mark_permanent_failure", fake_mark_permanent_failure)
+
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="ws_req_perm_exhaust",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+    )
+    websocket_send = AsyncMock()
+    websocket = cast(WebSocket, SimpleNamespace(send_text=websocket_send))
+
+    selected_account, selected_upstream = await service._connect_proxy_websocket(
+        {},
+        sticky_key=None,
+        sticky_kind=None,
+        prefer_earlier_reset=False,
+        routing_strategy="usage_weighted",
+        model="gpt-5.4",
+        request_state=request_state,
+        api_key=None,
+        client_send_lock=anyio.Lock(),
+        websocket=websocket,
+    )
+
+    assert selected_account is None
+    assert selected_upstream is None
+    assert selected_accounts == [only_account.id]
+    assert only_account.id in released_lease_account_ids
+    assert permanent_failures == [(only_account.id, "token_expired")]
+    websocket_send.assert_awaited_once()
+    assert websocket_send.await_args is not None
+    sent_payload = json.loads(websocket_send.await_args.args[0])
+    assert sent_payload["status"] == 401
+    assert sent_payload["error"]["code"] == "invalid_api_key"
+    assert sent_payload["error"]["message"] == "Refresh token was revoked"
+
+
+@pytest.mark.asyncio
 async def test_connect_proxy_websocket_cancellation_before_handoff_releases_stream_lease(monkeypatch):
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     account = _make_account("acc_ws_cancel_handoff")

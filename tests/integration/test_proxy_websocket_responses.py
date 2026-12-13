@@ -16358,10 +16358,13 @@ def test_backend_responses_websocket_effective_code_upgrades_stale_snapshot_only
                     }
                 )
             )
-            failure_frame = json.loads(websocket.receive_text())
+            created = json.loads(websocket.receive_text())
+            completed = json.loads(websocket.receive_text())
 
-    assert failure_frame["type"] == "error"
-    assert opened_accounts == [stale_id]
+    assert created["type"] == "response.created"
+    assert completed["type"] == "response.completed"
+    assert completed["response"]["id"] == f"resp_{healthy_id}"
+    assert opened_accounts == [stale_id, healthy_id]
 
     async def _read_final_row() -> Account:
         async with SessionLocal() as session:
@@ -16376,3 +16379,130 @@ def test_backend_responses_websocket_effective_code_upgrades_stale_snapshot_only
     else:
         assert final_row.status == AccountStatus.REAUTH_REQUIRED
         assert final_row.deactivation_reason == "Authentication token expired - re-login required"
+
+
+def test_backend_responses_websocket_post_401_permanent_refresh_failure_pinned_fails_closed(
+    app_instance,
+    monkeypatch,
+):
+    """Hard-pinned requests (previous_response_id owner) stay fail-closed on post-401 permanent refresh failure."""
+    encryptor = TokenEncryptor()
+    owner_id = "acct_ws_pinned_perm_owner"
+    healthy_id = "acct_ws_pinned_perm_healthy"
+    previous_response_id = "resp_ws_pinned_perm_prev"
+
+    async def _seed() -> None:
+        async with SessionLocal() as session:
+            repo = AccountsRepository(session)
+            await repo.upsert(
+                Account(
+                    id=owner_id,
+                    chatgpt_account_id=owner_id,
+                    email=f"{owner_id}@example.com",
+                    plan_type="pro",
+                    access_token_encrypted=encryptor.encrypt("ws-pinned-at-v1"),
+                    refresh_token_encrypted=encryptor.encrypt("ws-pinned-rt-v1"),
+                    id_token_encrypted=encryptor.encrypt("ws-pinned-id"),
+                    last_refresh=utcnow(),
+                    status=AccountStatus.ACTIVE,
+                    deactivation_reason=None,
+                )
+            )
+            await repo.upsert(
+                Account(
+                    id=healthy_id,
+                    chatgpt_account_id=healthy_id,
+                    email=f"{healthy_id}@example.com",
+                    plan_type="pro",
+                    access_token_encrypted=encryptor.encrypt("ws-pinned-healthy-at"),
+                    refresh_token_encrypted=encryptor.encrypt("ws-pinned-healthy-rt"),
+                    id_token_encrypted=encryptor.encrypt("ws-pinned-healthy-id"),
+                    last_refresh=utcnow(),
+                    status=AccountStatus.ACTIVE,
+                    deactivation_reason=None,
+                )
+            )
+            session.add(
+                RequestLog(
+                    account_id=owner_id,
+                    request_id=previous_response_id,
+                    model="gpt-5.4",
+                    status="success",
+                )
+            )
+            await session.commit()
+
+    asyncio.run(_seed())
+    opened_accounts: list[str] = []
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def fake_ensure_fresh(self, account, *, force: bool = False, timeout_seconds=None, **_kwargs):
+        del self, timeout_seconds
+        if account.id == owner_id and force:
+            raise RefreshError("refresh_token_invalidated", "Refresh token was revoked", True)
+        return account
+
+    async def fake_open_upstream(self, account, headers, *, timeout_seconds, request_state=None):
+        del self, headers, timeout_seconds, request_state
+        opened_accounts.append(account.id)
+        if account.id == owner_id:
+            raise proxy_module.ProxyResponseError(
+                401,
+                {
+                    "error": {
+                        "code": "token_expired",
+                        "type": "authentication_error",
+                        "message": "Provided authentication token is expired.",
+                    }
+                },
+            )
+        raise AssertionError("hard-pinned request must never open another account")
+
+    async def fake_write_request_log(self, **kwargs):
+        del self, kwargs
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh)
+    monkeypatch.setattr(proxy_module.ProxyService, "_open_upstream_websocket_with_budget", fake_open_upstream)
+    monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect("/backend-api/codex/responses") as websocket:
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "previous_response_id": previous_response_id,
+                        "input": "continue",
+                        "stream": True,
+                    }
+                )
+            )
+            failure_frame = json.loads(websocket.receive_text())
+
+    assert failure_frame["type"] == "error"
+    assert failure_frame["status"] == 401
+    assert failure_frame["error"]["code"] == "invalid_api_key"
+    assert opened_accounts == [owner_id]
+
+    async def _read_owner_row() -> Account:
+        async with SessionLocal() as session:
+            row = await session.get(Account, owner_id)
+            assert row is not None
+            return row
+
+    owner_row = asyncio.run(_read_owner_row())
+    assert owner_row.status == AccountStatus.REAUTH_REQUIRED
+    assert owner_row.deactivation_reason == "Authentication token expired - re-login required"

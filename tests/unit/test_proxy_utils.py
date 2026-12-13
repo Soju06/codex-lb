@@ -29767,6 +29767,139 @@ async def test_connect_proxy_websocket_movable_post_401_permanent_refresh_exhaus
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refresh_error", "expected_permanent_failures"),
+    [
+        (
+            proxy_service.RefreshError("refresh_token_invalidated", "Refresh token was revoked", True),
+            [("acc_ws_replay_create_lease_a", "refresh_token_invalidated")],
+        ),
+        (
+            proxy_service.RefreshError(
+                "refresh_claim_timeout",
+                "refresh claim held by another replica",
+                False,
+                transport_error=True,
+            ),
+            [],
+        ),
+    ],
+)
+async def test_connect_proxy_websocket_movable_forced_refresh_failover_releases_old_create_lease(
+    monkeypatch,
+    refresh_error: proxy_service.RefreshError,
+    expected_permanent_failures: list[tuple[str, str]],
+):
+    """Forced-refresh failover releases A's account create lease while preserving gate and admission."""
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    first_account = _make_account("acc_ws_replay_create_lease_a")
+    second_account = _make_account("acc_ws_replay_create_lease_b")
+    upstream = SimpleNamespace()
+    selected_accounts: list[str] = []
+    opened_accounts: list[str] = []
+    permanent_failures: list[tuple[str, str]] = []
+
+    create_lease_a = await service._acquire_account_response_create_lease_or_overload(
+        account_id=first_account.id,
+        request_id="ws_req_replay_create_lease",
+        surface="websocket",
+        concurrency_caps=proxy_service.effective_account_concurrency_caps(),
+    )
+    assert await service._load_balancer.account_pressure_snapshot(first_account.id) == (1, 0, 0.0)
+
+    async def fake_select_connect_account(self, deadline, *, request_state, exclude_account_ids, **_rest):
+        del self, deadline, _rest
+        for candidate in (first_account, second_account):
+            if candidate.id in exclude_account_ids:
+                continue
+            selected_accounts.append(candidate.id)
+            request_state.websocket_stream_lease = await service._load_balancer.acquire_account_lease(
+                candidate.id,
+                kind="stream",
+                concurrency_caps=proxy_service.effective_account_concurrency_caps(),
+            )
+            return candidate
+        return None
+
+    async def fake_ensure_fresh(account, *, force=False, timeout_seconds=None):
+        del timeout_seconds
+        if account.id == first_account.id and force:
+            raise refresh_error
+        return account
+
+    async def fake_open_upstream(account, headers, *, timeout_seconds, request_state=None):
+        del headers, timeout_seconds, request_state
+        opened_accounts.append(account.id)
+        return upstream
+
+    async def fake_mark_permanent_failure(account, error_code):
+        permanent_failures.append((account.id, error_code))
+
+    monkeypatch.setattr(proxy_service.ProxyService, "_select_websocket_connect_account", fake_select_connect_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", fake_ensure_fresh)
+    monkeypatch.setattr(service, "_open_upstream_websocket_with_budget", fake_open_upstream)
+    monkeypatch.setattr(service._load_balancer, "mark_permanent_failure", fake_mark_permanent_failure)
+
+    admission_gate = asyncio.Semaphore(1)
+    await admission_gate.acquire()
+    admission = AdmissionLease(admission_gate, stage="response_create", request_id="ws_req_replay_create_lease")
+    response_create_gate = asyncio.Semaphore(1)
+    await response_create_gate.acquire()
+
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="ws_req_replay_create_lease",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+        force_refresh_account_id=first_account.id,
+        preferred_account_id=first_account.id,
+        response_create_admission=admission,
+        response_create_gate=response_create_gate,
+        response_create_gate_acquired=True,
+        account_response_create_lease=create_lease_a,
+        account_response_create_release=service._load_balancer.release_account_lease,
+    )
+
+    websocket_send = AsyncMock()
+    websocket = cast(WebSocket, SimpleNamespace(send_text=websocket_send))
+    selected_account, selected_upstream = await service._connect_proxy_websocket(
+        {},
+        sticky_key=None,
+        sticky_kind=None,
+        prefer_earlier_reset=False,
+        routing_strategy="usage_weighted",
+        model="gpt-5.4",
+        request_state=request_state,
+        api_key=None,
+        client_send_lock=anyio.Lock(),
+        websocket=websocket,
+    )
+
+    assert selected_account == second_account
+    assert selected_upstream is upstream
+    assert selected_accounts == [first_account.id, second_account.id]
+    assert opened_accounts == [second_account.id]
+    assert permanent_failures == expected_permanent_failures
+    assert request_state.account_response_create_lease is None
+    assert request_state.account_response_create_release is None
+    assert await service._load_balancer.account_pressure_snapshot(first_account.id) == (0, 0, 0.0)
+    # Global create gate and work admission stay attached to the request state.
+    assert request_state.response_create_admission is admission
+    assert request_state.response_create_gate is response_create_gate
+    assert request_state.response_create_gate_acquired is True
+    assert response_create_gate.locked() is True
+    assert admission_gate.locked() is True
+    if refresh_error.is_permanent:
+        assert request_state.force_refresh_account_id is None
+        assert request_state.preferred_account_id is None
+    admission.release()
+    response_create_gate.release()
+    websocket_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_connect_proxy_websocket_cancellation_before_handoff_releases_stream_lease(monkeypatch):
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     account = _make_account("acc_ws_cancel_handoff")

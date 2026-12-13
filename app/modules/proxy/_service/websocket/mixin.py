@@ -3932,6 +3932,9 @@ class _WebSocketMixin:
                 request_state.force_refresh_account_id = None
                 if request_state.preferred_account_id == forced_refresh_account_id:
                     request_state.preferred_account_id = None
+            held_create_lease = request_state.account_response_create_lease
+            if held_create_lease is not None and getattr(held_create_lease, "account_id", account.id) != account.id:
+                await proxy._release_request_state_account_response_create_lease(request_state)
 
             selected_account_model_replacement = (
                 request_state.precreated_replay_reason == _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
@@ -4014,6 +4017,8 @@ class _WebSocketMixin:
                         request_state.force_refresh_account_id = None
                     if request_state.preferred_account_id == failover.account_id:
                         request_state.preferred_account_id = None
+                if request_state.account_response_create_lease is not None:
+                    await proxy._release_request_state_account_response_create_lease(request_state)
                 excluded_account_ids.add(failover.account_id)
                 last_failover_exc = refresh_failure
                 last_failover_account = account
@@ -4053,6 +4058,8 @@ class _WebSocketMixin:
                     # failed connection attempt.
                     await proxy._load_balancer.release_account_lease(selected_stream_lease)
                     selected_stream_lease = None
+                    if request_state.account_response_create_lease is not None:
+                        await proxy._release_request_state_account_response_create_lease(request_state)
                     if confirmed_pre_dispatch:
                         await _record_or_defer_confirmed_route_backoff(account)
                     last_failover_exc = exc
@@ -6468,6 +6475,8 @@ class _WebSocketMixin:
             failure_code = _facade()._WEBSOCKET_AUTH_INVALIDATED_FAILURE_CODE
 
         await proxy._load_balancer.mark_permanent_failure(account, failure_code)
+        if request_state.account_response_create_lease is not None:
+            await proxy._release_request_state_account_response_create_lease(request_state)
         request_state.force_refresh_account_id = None
         request_state.preferred_account_id = None
         request_state.excluded_account_ids.add(account.id)

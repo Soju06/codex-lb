@@ -16506,3 +16506,210 @@ def test_backend_responses_websocket_post_401_permanent_refresh_failure_pinned_f
     owner_row = asyncio.run(_read_owner_row())
     assert owner_row.status == AccountStatus.REAUTH_REQUIRED
     assert owner_row.deactivation_reason == "Authentication token expired - re-login required"
+
+
+def test_backend_responses_websocket_precreated_auth_replay_permanent_refresh_failover_releases_create_lease(
+    app_instance,
+    monkeypatch,
+):
+    """Pre-created auth replay that fails permanent refresh releases A's create lease before acquiring B's."""
+    from app.core.auth.refresh import RefreshError
+    from app.db.models import StickySession, StickySessionKind
+
+    encryptor = TokenEncryptor()
+    stale_id = "acct_ws_auth_replay_perm_a"
+    healthy_id = "acct_ws_auth_replay_perm_b"
+
+    async def _seed() -> None:
+        async with SessionLocal() as session:
+            repo = AccountsRepository(session)
+            await repo.upsert(
+                Account(
+                    id=stale_id,
+                    chatgpt_account_id=stale_id,
+                    email=f"{stale_id}@example.com",
+                    plan_type="pro",
+                    access_token_encrypted=encryptor.encrypt("ws-auth-replay-at-a"),
+                    refresh_token_encrypted=encryptor.encrypt("ws-auth-replay-rt-a"),
+                    id_token_encrypted=encryptor.encrypt("ws-auth-replay-id-a"),
+                    last_refresh=utcnow(),
+                    status=AccountStatus.ACTIVE,
+                    deactivation_reason=None,
+                )
+            )
+            await repo.upsert(
+                Account(
+                    id=healthy_id,
+                    chatgpt_account_id=healthy_id,
+                    email=f"{healthy_id}@example.com",
+                    plan_type="pro",
+                    access_token_encrypted=encryptor.encrypt("ws-auth-replay-at-b"),
+                    refresh_token_encrypted=encryptor.encrypt("ws-auth-replay-rt-b"),
+                    id_token_encrypted=encryptor.encrypt("ws-auth-replay-id-b"),
+                    last_refresh=utcnow(),
+                    status=AccountStatus.ACTIVE,
+                    deactivation_reason=None,
+                )
+            )
+            session.add(
+                StickySession(
+                    key="ws-auth-replay-perm-lease",
+                    kind=StickySessionKind.PROMPT_CACHE,
+                    account_id=stale_id,
+                )
+            )
+            await session.commit()
+
+    asyncio.run(_seed())
+    opened_accounts: list[str] = []
+    lease_events: list[tuple[str, str, str]] = []
+    stale_create_pressure_when_healthy_acquired: list[tuple[int, int, float]] = []
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def fake_ensure_fresh(self, account, *, force: bool = False, timeout_seconds=None, **_kwargs):
+        del self, timeout_seconds
+        if account.id == stale_id and force:
+            async with SessionLocal() as session:
+                row = await session.get(Account, stale_id)
+                assert row is not None
+                row.status = AccountStatus.REAUTH_REQUIRED
+                row.deactivation_reason = "Refresh token invalidated - re-login required"
+                await session.commit()
+            raise RefreshError("refresh_token_invalidated", "Refresh token was revoked", True)
+        return account
+
+    async def fake_open_upstream(self, account, headers, *, timeout_seconds, request_state=None):
+        del self, headers, timeout_seconds, request_state
+        opened_accounts.append(account.id)
+        if account.id == stale_id:
+            return _SequencedUpstreamWebSocket(
+                [],
+                deferred_message_batches=[
+                    [
+                        _FakeUpstreamMessage(
+                            "text",
+                            text=json.dumps(
+                                {
+                                    "type": "error",
+                                    "status": 401,
+                                    "error": {
+                                        "type": "authentication_error",
+                                        "code": "invalid_api_key",
+                                        "message": "token invalidated",
+                                    },
+                                },
+                                separators=(",", ":"),
+                            ),
+                        )
+                    ]
+                ],
+            )
+        return _SequencedUpstreamWebSocket(
+            [],
+            deferred_message_batches=[
+                [
+                    _FakeUpstreamMessage(
+                        "text",
+                        text=json.dumps(
+                            {
+                                "type": "response.created",
+                                "response": {"id": f"resp_{account.id}", "status": "in_progress"},
+                            },
+                            separators=(",", ":"),
+                        ),
+                    ),
+                    _FakeUpstreamMessage(
+                        "text",
+                        text=json.dumps(
+                            {
+                                "type": "response.completed",
+                                "response": {
+                                    "id": f"resp_{account.id}",
+                                    "status": "completed",
+                                    "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3},
+                                },
+                            },
+                            separators=(",", ":"),
+                        ),
+                    ),
+                ]
+            ],
+        )
+
+    original_acquire = proxy_module.ProxyService._acquire_account_response_create_lease_or_overload
+    original_release = proxy_module.LoadBalancer.release_account_lease
+
+    async def spy_acquire_create_lease(self, *, account_id, request_id, surface, concurrency_caps, **kwargs):
+        lease = await original_acquire(
+            self,
+            account_id=account_id,
+            request_id=request_id,
+            surface=surface,
+            concurrency_caps=concurrency_caps,
+            **kwargs,
+        )
+        lease_events.append(("acquire", lease.kind, lease.account_id))
+        if account_id == healthy_id:
+            stale_create_pressure_when_healthy_acquired.append(
+                await self._load_balancer.account_pressure_snapshot(stale_id)
+            )
+        return lease
+
+    async def spy_release_lease(self, lease):
+        if lease is not None:
+            lease_events.append(("release", lease.kind, lease.account_id))
+        await original_release(self, lease)
+
+    async def fake_write_request_log(self, **kwargs):
+        del self, kwargs
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh)
+    monkeypatch.setattr(proxy_module.ProxyService, "_open_upstream_websocket_with_budget", fake_open_upstream)
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_acquire_account_response_create_lease_or_overload",
+        spy_acquire_create_lease,
+    )
+    monkeypatch.setattr(proxy_module.LoadBalancer, "release_account_lease", spy_release_lease)
+    monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect("/backend-api/codex/responses") as websocket:
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "input": "hello",
+                        "stream": True,
+                        "prompt_cache_key": "ws-auth-replay-perm-lease",
+                    }
+                )
+            )
+            created = json.loads(websocket.receive_text())
+            completed = json.loads(websocket.receive_text())
+
+    assert created["type"] == "response.created"
+    assert completed["type"] == "response.completed"
+    assert completed["response"]["id"] == f"resp_{healthy_id}"
+    assert opened_accounts == [stale_id, healthy_id]
+    assert stale_create_pressure_when_healthy_acquired == [(0, 0, 0.0)]
+    create_events = [(action, acct) for action, kind, acct in lease_events if kind == "response_create"]
+    assert create_events == [
+        ("acquire", stale_id),
+        ("release", stale_id),
+        ("acquire", healthy_id),
+        ("release", healthy_id),
+    ]

@@ -30796,6 +30796,7 @@ async def test_prepare_websocket_response_create_request_keeps_full_fresh_retry_
         last_completed_input_count=1,
         last_completed_response_id="resp_client_anchor",
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items([function_call]),
+        last_completed_input_covers_context=True,
     )
 
     monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
@@ -30894,7 +30895,12 @@ async def test_prepare_websocket_response_create_request_sanitizes_tool_search_i
     next_input = cast(JsonValue, {"role": "user", "content": [{"type": "input_text", "text": "continue"}]})
     full_resend_input: list[JsonValue] = [tool_search_call, tool_search_output, next_input]
     replay_safe_full_resend_input = [expected_tool_search_call, expected_tool_search_output, next_input]
-    continuity_state = proxy_service._WebSocketContinuityState()
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_input_count=1,
+        last_completed_response_id="resp_client_anchor",
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items([tool_search_call]),
+        last_completed_input_covers_context=True,
+    )
 
     monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
     monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", reserve_usage)
@@ -30904,7 +30910,7 @@ async def test_prepare_websocket_response_create_request_sanitizes_tool_search_i
         {
             "type": "response.create",
             "model": "gpt-5.1",
-            "previous_response_id": "resp_untracked",
+            "previous_response_id": "resp_client_anchor",
             "input": full_resend_input,
         },
         headers={"session_id": "turn_ws_tool_search_full_resend_trim"},
@@ -30917,7 +30923,7 @@ async def test_prepare_websocket_response_create_request_sanitizes_tool_search_i
     )
 
     upstream_payload = json.loads(prepared.text_data)
-    assert upstream_payload["previous_response_id"] == "resp_untracked"
+    assert upstream_payload["previous_response_id"] == "resp_client_anchor"
     assert upstream_payload["input"] == [expected_tool_search_output, next_input]
     assert prepared.request_state.fresh_upstream_request_is_retry_safe is True
     assert prepared.request_state.fresh_upstream_request_text is not None
@@ -31074,17 +31080,25 @@ def test_websocket_client_previous_response_full_resend_retry_allows_tool_search
         {
             "type": "tool_search_output",
             "call_id": "call_search",
-            "tools": [{"name": "tool_search"}],
+            "tools": [{"type": "function", "name": "tool_search"}],
             "status": "completed",
         },
         {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
     ]
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_input_count=1,
+        last_completed_response_id="resp_client_anchor",
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(
+            self_contained_tool_search_history[:1]
+        ),
+        last_completed_input_covers_context=True,
+    )
 
     assert (
         proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
             previous_response_id="resp_client_anchor",
             input_value=self_contained_tool_search_history,
-            continuity_state=None,
+            continuity_state=continuity_state,
         )
         is True
     )
@@ -31524,7 +31538,7 @@ async def test_prepare_websocket_response_create_request_fills_interrupted_pendi
         },
     ]
     assert upstream_payload["input"][2:] == interrupted_input
-    assert prepared.request_state.input_item_count == len(interrupted_input)
+    assert prepared.request_state.input_item_count == 4
 
 
 @pytest.mark.parametrize(

@@ -1914,6 +1914,20 @@ def _relocation_comparison_key(item: JsonValue) -> object:
         return ("message", "user", (_relocation_content_part_identity(item),))
     if item_type == "additional_tools":
         return (item_type, item.get("role"), _relocation_declared_tools_identity(item.get("tools")))
+    if item_type == "tool_search_call":
+        return (
+            item_type,
+            item.get("call_id"),
+            item.get("execution"),
+            _relocation_tool_search_arguments_identity(item.get("arguments")),
+        )
+    if item_type == "tool_search_output":
+        return (
+            item_type,
+            item.get("call_id"),
+            item.get("execution"),
+            _relocation_tool_search_tools_identity(item.get("tools")),
+        )
     if item_type in _TOOL_CALL_TYPES:
         return (item_type, item.get("call_id"), item.get("name"), _relocation_call_arguments_identity(item))
     if item_type in _TOOL_CALL_TYPE_BY_OUTPUT_TYPE:
@@ -1921,6 +1935,44 @@ def _relocation_comparison_key(item: JsonValue) -> object:
         outcome = item.get("status") if item_type == "apply_patch_call_output" and output is None else None
         return (item_type, item.get("call_id"), _relocation_tool_result_identity(output), outcome)
     return object()
+
+
+def _relocation_tool_search_arguments_identity(value: JsonValue | None) -> object:
+    """Canonical hashable identity for ``tool_search_call.arguments``."""
+
+    if value is None or isinstance(value, (bool, float, int, str)):
+        return (type(value).__name__, value)
+    if isinstance(value, list):
+        return tuple(_relocation_tool_search_arguments_identity(entry) for entry in value)
+    if isinstance(value, Mapping):
+        return tuple(
+            sorted((str(key), _relocation_tool_search_arguments_identity(nested)) for key, nested in value.items())
+        )
+    return object()
+
+
+def _relocation_tool_search_tools_identity(tools: JsonValue | None) -> object:
+    if not isinstance(tools, list):
+        return object()
+    return tuple(_relocation_loadable_tool_identity(tool, allow_namespace=True) for tool in tools)
+
+
+def _relocation_loadable_tool_identity(tool: JsonValue, *, allow_namespace: bool) -> object:
+    if not isinstance(tool, Mapping):
+        return object()
+    tool_type = tool.get("type")
+    if tool_type == "namespace":
+        nested_tools = tool.get("tools")
+        if not allow_namespace or not isinstance(nested_tools, list):
+            return object()
+        return (
+            "namespace",
+            tool.get("name"),
+            tuple(_relocation_loadable_tool_identity(nested, allow_namespace=False) for nested in nested_tools),
+        )
+    if not _is_one_of(tool_type, _ACCOUNT_NEUTRAL_TOOL_SEARCH_LOADABLE_TOOL_TYPES):
+        return object()
+    return (tool_type, tool.get("name"))
 
 
 def _relocation_declared_tools_identity(tools: JsonValue | None) -> object:

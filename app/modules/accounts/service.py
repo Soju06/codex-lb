@@ -291,10 +291,13 @@ class AccountsService:
         payload = await self._fetch_usage_payload_for_reset_credits(account)
         reset_credits = payload.rate_limit_reset_credits
         available_count = reset_credits.available_count if reset_credits is not None else None
+        normalized_count = max(0, int(available_count or 0))
+        if available_count is not None:
+            await get_rate_limit_reset_credits_store().seed_available_count(account.id, normalized_count)
         return AccountUsageResetCreditsResponse(
             account_id=account.id,
             rate_limit_reset_credits=AccountUsageResetCredits(
-                available_count=max(0, int(available_count or 0)),
+                available_count=normalized_count,
             ),
         )
 

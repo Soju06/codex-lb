@@ -38,6 +38,7 @@ from app.db.session import get_background_session
 from app.modules.accounts.auth_manager import AccountsRepositoryPort, AuthManager, _clean_optional
 from app.modules.accounts.background_repository import BackgroundAccountsRepository
 from app.modules.proxy.account_cache import get_account_selection_cache, mark_account_routing_unavailable
+from app.modules.rate_limit_reset_credits.store import get_rate_limit_reset_credits_store
 from app.modules.usage.additional_quota_keys import canonicalize_additional_quota_key
 from app.modules.usage.background_repository import BackgroundAdditionalUsageRepository, BackgroundUsageRepository
 from app.modules.usage.plan_downgrade_observations import (
@@ -845,6 +846,15 @@ class UsageUpdater:
                 get_request_id(),
             )
             return AccountRefreshResult(usage_written=False, fetch_succeeded=False)
+
+        if (
+            payload.rate_limit_reset_credits is not None
+            and payload.rate_limit_reset_credits.available_count is not None
+        ):
+            await get_rate_limit_reset_credits_store().seed_available_count(
+                account.id,
+                payload.rate_limit_reset_credits.available_count,
+            )
 
         now_epoch = _now_epoch()
         if self._additional_usage_repo is not None:

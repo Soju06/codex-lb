@@ -31,6 +31,22 @@ class RateLimitResetCreditsStore:
             self._snapshots[account_id] = snapshot
             self._bump_account_generation(account_id)
 
+    async def seed_available_count(self, account_id: str, available_count: int) -> None:
+        count = max(0, int(available_count))
+        async with self._lock:
+            existing = self._snapshots.get(account_id)
+            if existing is None:
+                self._snapshots[account_id] = RateLimitResetCreditsSnapshot(available_count=count)
+                self._bump_account_generation(account_id)
+                return
+            if existing.available_count == count:
+                return
+            if count == 0:
+                self._snapshots[account_id] = RateLimitResetCreditsSnapshot(available_count=0)
+            else:
+                self._snapshots[account_id] = existing.model_copy(update={"available_count": count})
+            self._bump_account_generation(account_id)
+
     def generation(self, account_id: str) -> int:
         return self._generation_for(account_id)
 

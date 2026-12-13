@@ -109,6 +109,7 @@ from app.modules.dashboard_auth import api as dashboard_auth_api
 from app.modules.dashboard_roles import api as dashboard_roles_api
 from app.modules.dashboard_users import api as dashboard_users_api
 from app.modules.dashboard_users.identity_resolver import get_identity_resolution_cache
+from app.modules.dots import api as dots_api
 from app.modules.firewall import api as firewall_api
 from app.modules.fleet import api as fleet_api
 from app.modules.health import api as health_api
@@ -1282,6 +1283,9 @@ def create_app() -> FastAPI:
     app.include_router(automations_api.router)
     app.include_router(api_keys_api.router)
     app.include_router(model_sources_api.router)
+    app.include_router(dots_api.mcp_router)
+    app.include_router(dots_api.dashboard_router)
+    app.include_router(dots_api.openai_router)
     app.include_router(health_api.router)
 
     static_dir = Path(__file__).parent / "static"

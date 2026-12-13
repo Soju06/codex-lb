@@ -1055,6 +1055,7 @@
   "modelSources.validation.modelsRequired": "Model은 하나 이상 필요합니다",
   "modelSources.validation.nameRequired": "이름은 필수입니다",
   "nav.accounts": "Accounts",
+  "nav.dots": "Dots",
   "nav.adminSignIn": "관리자 로그인",
   "nav.account.myPassword": "내 비밀번호",
   "nav.account.myTwoFactor": "내 2단계 인증",

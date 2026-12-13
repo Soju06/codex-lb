@@ -3589,23 +3589,26 @@ class _WebSocketMixin:
             original_input_item_count = len(original_input_items)
             original_input_fingerprint = _facade()._fingerprint_input_items(original_input_items)
             original_full_resend_payload = responses_payload
-            trimmed_input_items = original_input_items[session_anchor.stored_input_item_count :]
-            if (
-                continuity_state is not None
-                and continuity_state.last_completed_output_items
-                and session_anchor.previous_response_id == continuity_state.last_completed_response_id
-            ):
-                trimmed_input_items = _trim_replayed_completed_output_prefix(
-                    trimmed_input_items,
-                    continuity_state.last_completed_output_items,
-                )
-            trimmed_input_items = _trim_websocket_previous_response_input_items(trimmed_input_items)
             responses_payload = responses_payload.model_copy(
                 update={
                     "previous_response_id": session_anchor.previous_response_id,
-                    "input": trimmed_input_items,
+                    "input": original_input_items[session_anchor.stored_input_item_count :],
                 }
             )
+        if session_anchor is not None and isinstance(responses_payload.input, list):
+            trimmed_suffix = cast(list[JsonValue], responses_payload.input)
+            if (
+                continuity_state is not None
+                and continuity_state.last_completed_output_items
+                and responses_payload.previous_response_id == continuity_state.last_completed_response_id
+            ):
+                trimmed_suffix = _trim_replayed_completed_output_prefix(
+                    trimmed_suffix,
+                    continuity_state.last_completed_output_items,
+                )
+            trimmed_suffix = _trim_websocket_previous_response_input_items(trimmed_suffix)
+            if trimmed_suffix != responses_payload.input:
+                responses_payload = responses_payload.model_copy(update={"input": trimmed_suffix})
         if (
             continuity_state is not None
             and responses_payload.previous_response_id is not None

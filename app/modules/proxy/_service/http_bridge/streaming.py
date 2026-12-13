@@ -4076,24 +4076,34 @@ class _HTTPBridgeStreamingMixin:
                 store_context_trim_applied = True
                 store_context_original_count = len(incoming_input_list)
                 store_context_original_fingerprint = _fingerprint_input_items(incoming_input_list)
-                trimmed_suffix = incoming_input_list[stored_count:]
-                if (
-                    session.last_completed_output_items
-                    and effective_payload.previous_response_id == session.last_completed_response_id
-                ):
-                    trimmed_suffix = _trim_replayed_completed_output_prefix(
-                        trimmed_suffix,
-                        session.last_completed_output_items,
-                    )
-                trimmed_suffix = _trim_http_bridge_previous_response_input_items(trimmed_suffix)
-                submit_payload = effective_payload.model_copy(update={"input": trimmed_suffix})
+                submit_payload = effective_payload.model_copy(update={"input": incoming_input_list[stored_count:]})
                 logger.info(
                     "store_context_input_trimmed request_id=%s original_items=%s trimmed_to=%s previous_response_id=%s",
                     request_id,
                     store_context_original_count,
-                    len(trimmed_suffix),
+                    store_context_original_count - stored_count,
                     effective_payload.previous_response_id,
                 )
+                if isinstance(submit_payload.input, list):
+                    trimmed_suffix = cast(list[JsonValue], submit_payload.input)
+                    if (
+                        session.last_completed_output_items
+                        and effective_payload.previous_response_id == session.last_completed_response_id
+                    ):
+                        trimmed_suffix = _trim_replayed_completed_output_prefix(
+                            trimmed_suffix,
+                            session.last_completed_output_items,
+                        )
+                    trimmed_suffix = _trim_http_bridge_previous_response_input_items(trimmed_suffix)
+                    if trimmed_suffix != submit_payload.input:
+                        submit_payload = submit_payload.model_copy(update={"input": trimmed_suffix})
+                        logger.info(
+                            "store_context_replayed_outputs_trimmed request_id=%s "
+                            "trimmed_to=%s previous_response_id=%s",
+                            request_id,
+                            len(trimmed_suffix),
+                            effective_payload.previous_response_id,
+                        )
             else:
                 logger.warning(
                     "store_context_input_trim_skipped_prefix_mismatch request_id=%s incoming_items=%s "

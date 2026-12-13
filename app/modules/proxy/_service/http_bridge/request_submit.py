@@ -89,6 +89,7 @@ from app.modules.proxy._service.http_bridge import rejected_encrypted_content
 from app.modules.proxy._service.http_bridge.accepted_replay import (
     _claim_websocket_replay_create_gate,
     _http_bridge_accepted_replay_may_exclude_account,
+    _stage_websocket_request_state_for_replay,
 )
 from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_COOLDOWN_SUPPRESSION_ATTR,
@@ -449,6 +450,7 @@ async def _send_http_bridge_request_text_with_archive_id(
         request_state.response_create_attempt = attempt
         request_state.response_create_sent_at = clock.monotonic()
         session.upstream_reader_wakeup.set()
+        request_state.last_dispatched_request_text = text_data
         try:
             await session.upstream.send_text(text_data)
         except BaseException:
@@ -4297,9 +4299,9 @@ class _HTTPBridgeRequestSubmitMixin:
         """
         if not rejected_encrypted_content.is_invalid_encrypted_content_event(event_type, payload):
             return False
+        dispatched_text = request_state.last_dispatched_request_text or request_state.request_text
         recorded = rejected_encrypted_content.record_rejected(
-            request_state.request_text,
-            request_state.fresh_upstream_request_text,
+            dispatched_text,
             clock=clock_for(self),
         )
         can_retry = (
@@ -4325,29 +4327,58 @@ class _HTTPBridgeRequestSubmitMixin:
             request_state.response_id,
             request_state.response_event_count,
             request_state.awaiting_response_created,
+            request_state.replay_downstream_response_id,
+            request_state.suppress_next_created_downstream,
+            request_state.suppress_next_in_progress_downstream,
+            request_state.response_create_admission_reacquire_required,
+            request_state.error_http_status_override,
+            request_state.error_code_override,
+            request_state.error_message_override,
+            request_state.error_type_override,
+            request_state.error_param_override,
         )
-        _clear_websocket_deferred_reasoning_downstream_texts(request_state)
+        previous_deferred_reasoning_texts = list(request_state.deferred_reasoning_downstream_texts)
         async with session.pending_lock:
-            if request_state not in session.pending_requests:
+            added_to_pending = request_state not in session.pending_requests
+            if added_to_pending:
                 session.pending_requests.appendleft(request_state)
                 session.queued_request_count += 1
-            request_state.awaiting_response_created = True
-            request_state.response_id = None
-            request_state.response_event_count = 0
-        retried = False
-        try:
-            retried = await self._retry_http_bridge_precreated_request(session, request_state=request_state)
-        finally:
-            if not retried:
-                async with session.pending_lock:
-                    if request_state in session.pending_requests:
-                        session.pending_requests.remove(request_state)
-                        session.queued_request_count = max(0, session.queued_request_count - 1)
-                (
-                    request_state.response_id,
-                    request_state.response_event_count,
-                    request_state.awaiting_response_created,
-                ) = previous
+            staged = await _stage_websocket_request_state_for_replay(
+                request_state,
+                create_gate=session.response_create_gate,
+                surface="http_bridge",
+                trigger="invalid_encrypted_content",
+            )
+            if not staged and added_to_pending and request_state in session.pending_requests:
+                session.pending_requests.remove(request_state)
+                session.queued_request_count = max(0, session.queued_request_count - 1)
+        if not staged:
+            return False
+        _clear_websocket_deferred_reasoning_downstream_texts(request_state)
+        # Keep the request in session.pending_requests if the replay raises
+        # UpstreamWebSocketTransportError so the reader failure path can
+        # publish its terminal event; only clean up on a normal False return.
+        retried = await self._retry_http_bridge_precreated_request(session, request_state=request_state)
+        if not retried:
+            async with session.pending_lock:
+                if request_state in session.pending_requests:
+                    session.pending_requests.remove(request_state)
+                    session.queued_request_count = max(0, session.queued_request_count - 1)
+            (
+                request_state.response_id,
+                request_state.response_event_count,
+                request_state.awaiting_response_created,
+                request_state.replay_downstream_response_id,
+                request_state.suppress_next_created_downstream,
+                request_state.suppress_next_in_progress_downstream,
+                request_state.response_create_admission_reacquire_required,
+                request_state.error_http_status_override,
+                request_state.error_code_override,
+                request_state.error_message_override,
+                request_state.error_type_override,
+                request_state.error_param_override,
+            ) = previous
+            request_state.deferred_reasoning_downstream_texts = previous_deferred_reasoning_texts
         return retried
 
     async def _retry_http_bridge_security_work_request(

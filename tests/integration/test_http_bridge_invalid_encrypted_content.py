@@ -7,7 +7,12 @@ import json
 import pytest
 
 import app.modules.proxy.service as proxy_module
-from app.core.clients.proxy_websocket import UpstreamWebSocketMessage as _FakeUpstreamMessage
+from app.core.clients.proxy import ProxyResponseError
+from app.core.clients.proxy_websocket import (
+    UpstreamWebSocketMessage as _FakeUpstreamMessage,
+    UpstreamWebSocketTransportError,
+)
+from app.core.errors import openai_error
 from app.modules.proxy._service.http_bridge import rejected_encrypted_content as iec
 from app.modules.proxy.load_balancer import AccountSelection
 from tests.integration.test_http_responses_bridge import (
@@ -109,8 +114,14 @@ async def _install(async_client, monkeypatch, upstreams: list[_FakeBridgeUpstrea
     return owner, spare, connects
 
 
-async def _stream(async_client, body: dict) -> tuple[int, list[dict], str]:
-    async with async_client.stream("POST", "/v1/responses", json=body) as response:
+async def _stream(
+    async_client,
+    body: dict,
+    *,
+    path: str = "/v1/responses",
+    headers: dict[str, str] | None = None,
+) -> tuple[int, list[dict], str]:
+    async with async_client.stream("POST", path, json=body, headers=headers) as response:
         raw = (await response.aread()).decode()
         status = response.status_code
     events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: ") and line[6:] != "[DONE]"]
@@ -142,6 +153,11 @@ async def test_rejected_ciphertext_is_stripped_and_replayed_once_on_same_account
     assert status == 200, raw
     assert events[-1]["type"] == "response.completed", raw
     assert "invalid_encrypted_content" not in raw
+    if failed_style:
+        created_events = [event for event in events if event.get("type") == "response.created"]
+        assert len(created_events) == 1, raw
+        assert created_events[0]["response"]["id"] == "resp_bad_1", raw
+        assert events[-1]["response"]["id"] == "resp_bad_1", raw
     sent = first.sent_text + second.sent_text
     assert len(sent) == 2
     assert _input_ciphers(sent[0]) == [FOREIGN_CIPHER, OWN_CIPHER]
@@ -213,9 +229,127 @@ async def test_other_errors_are_untouched(async_client, monkeypatch):
     upstream = _OtherError()
     _, _, connects = await _install(async_client, monkeypatch, [upstream], "iec_other")
 
-    status, _events, raw = await _stream(async_client, _body("iec-other"))
+    status, events, raw = await _stream(async_client, _body("iec-other"))
 
-    assert status == 400 or "invalid_value" in raw, raw
+    assert status == 400, raw
+    error = events[-1]["response"]["error"] if events else json.loads(raw)["error"]
+    assert error["code"] == "invalid_value", raw
+    assert error["type"] == "invalid_request_error", raw
+    assert error["message"] == "bad", raw
     assert len(upstream.sent_text) == 1
     assert len(connects) == 1
     assert iec.strip_rejected(json.dumps(_body("x")))[1] == 0
+
+
+@pytest.mark.asyncio
+async def test_prefix_trimmed_rejection_does_not_blacklist_retained_history_ciphertext(
+    async_client, monkeypatch
+):
+    upstream_session = _RejectsForeignCipherUpstream()
+    replay_session = _RejectsForeignCipherUpstream()
+    await _install(async_client, monkeypatch, [upstream_session, replay_session], "iec_prefix_trim")
+
+    def message(role: str, text: str) -> dict:
+        kind = "input_text" if role == "user" else "output_text"
+        return {"role": role, "content": [{"type": kind, "text": text}]}
+
+    def reasoning(ciphertext: str) -> dict:
+        return {"type": "reasoning", "summary": [], "encrypted_content": ciphertext}
+
+    body1 = {
+        "model": "gpt-5.5",
+        "instructions": "Answer briefly.",
+        "input": [message("user", "q1"), reasoning(OWN_CIPHER), message("user", "q1b")],
+        "prompt_cache_key": "iec-prefix-trim",
+        "stream": True,
+    }
+    headers = {"session_id": "sess-prefix-trim"}
+    path = "/backend-api/codex/responses"
+    status1, events1, raw1 = await _stream(async_client, body1, path=path, headers=headers)
+    assert status1 == 200, raw1
+    assert events1[-1]["type"] == "response.completed", raw1
+
+    body2 = {
+        "model": "gpt-5.5",
+        "instructions": "Answer briefly.",
+        "input": [
+            message("user", "q1"),
+            reasoning(OWN_CIPHER),
+            message("user", "q1b"),
+            message("assistant", "OK"),
+            reasoning(FOREIGN_CIPHER),
+            message("user", "q2"),
+        ],
+        "prompt_cache_key": "iec-prefix-trim",
+        "stream": True,
+    }
+    status2, events2, raw2 = await _stream(async_client, body2, path=path, headers=headers)
+    assert status2 == 200, raw2
+    assert events2[-1]["type"] == "response.completed", raw2
+
+    # Prefix trimming dispatched only FOREIGN_CIPHER on the rejected turn;
+    # OWN_CIPHER in retained fresh_upstream_request_text must NOT be blacklisted.
+    assert len(upstream_session.sent_text) == 2
+    assert _input_ciphers(upstream_session.sent_text[1]) == [FOREIGN_CIPHER]
+    assert iec.strip_rejected(json.dumps({"input": [reasoning(OWN_CIPHER)]}))[1] == 0
+    assert iec.strip_rejected(json.dumps({"input": [reasoning(FOREIGN_CIPHER)]}))[1] == 1
+
+
+@pytest.mark.asyncio
+async def test_transport_error_during_replay_publishes_terminal_failure(async_client, monkeypatch):
+    class _TransportErrorOnSend(_FakeBridgeUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            self.sent_text.append(text)
+            raise UpstreamWebSocketTransportError("replay send failed", error_code="upstream_websocket_transport_error")
+
+    first = _RejectsForeignCipherUpstream(failed_style=True)
+    second = _TransportErrorOnSend()
+    await _install(async_client, monkeypatch, [first, second], "iec_transport_err")
+
+    status, events, raw = await _stream(async_client, _body("iec-transport-err"))
+
+    assert status == 200, raw
+    assert events[-1]["type"] == "response.failed", raw
+    assert events[-1]["response"]["id"] == "resp_bad_1", raw
+    assert len(second.sent_text) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_reconnect_during_retry_preserves_original_rejection(async_client, monkeypatch):
+    upstream = _RejectsForeignCipherUpstream(failed_style=False)
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner = await _get_account(await _import_account(async_client, "acc_iec_reconn", "iec-reconn@example.com"))
+
+    async def fake_select(self, deadline, **kwargs):
+        del self, deadline, kwargs
+        return AccountSelection(account=owner, error_message=None, error_code=None)
+
+    async def fake_fresh(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    connect_calls = 0
+
+    async def fake_connect(headers, access_token, account_id_header, **kwargs):
+        del headers, access_token, account_id_header, kwargs
+        nonlocal connect_calls
+        connect_calls += 1
+        if connect_calls == 1:
+            return upstream
+        raise ProxyResponseError(
+            502,
+            openai_error("upstream_unavailable", "reconnect failed", error_type="server_error"),
+        )
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_fresh)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect)
+
+    status, events, raw = await _stream(async_client, _body("iec-reconn-fail"))
+
+    assert status == 400, raw
+    error = events[-1]["response"]["error"] if events else json.loads(raw)["error"]
+    assert error["code"] == "invalid_encrypted_content", raw
+    assert error["type"] == "invalid_request_error", raw
+    assert "could not be verified" in error["message"], raw
+    assert connect_calls == 2

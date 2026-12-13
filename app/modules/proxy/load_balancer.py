@@ -293,6 +293,21 @@ class _SelectionInputs(SelectionInputsProtocol):
         return self.sticky_mutation_authority_account_ids
 
 
+def _security_work_excluded_selection_inputs(selection_inputs: _SelectionInputs) -> _SelectionInputs:
+    return _SelectionInputs(
+        accounts=[],
+        latest_primary={},
+        latest_secondary={},
+        latest_monthly=selection_inputs.latest_monthly,
+        continuity_owner_candidates=selection_inputs.effective_continuity_owner_candidates,
+        sticky_mutation_authority_account_ids=selection_inputs.effective_sticky_mutation_authority_account_ids,
+        quota_planner_settings=selection_inputs.quota_planner_settings,
+        runtime_accounts=selection_inputs.runtime_accounts,
+        error_message="All accounts marked as authorized for security work were excluded",
+        error_code=SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED,
+    )
+
+
 def _required_continuity_owner_failure(
     selection_inputs: _SelectionInputs,
     *,
@@ -791,29 +806,13 @@ class LoadBalancer:
                     continuity_owner_candidates=authorized_owner_candidates,
                     sticky_mutation_authority_account_ids=authorized_mutation_account_ids,
                 )
-            if excluded_ids and selection_inputs.accounts:
-                filtered_accounts = [account for account in selection_inputs.accounts if account.id not in excluded_ids]
-                if require_security_work_authorized and not filtered_accounts:
-                    return _SelectionInputs(
-                        accounts=[],
-                        latest_primary={},
-                        latest_secondary={},
-                        latest_monthly=selection_inputs.latest_monthly,
-                        continuity_owner_candidates=selection_inputs.effective_continuity_owner_candidates,
-                        sticky_mutation_authority_account_ids=(
-                            selection_inputs.effective_sticky_mutation_authority_account_ids
-                        ),
-                        quota_planner_settings=selection_inputs.quota_planner_settings,
-                        runtime_accounts=selection_inputs.runtime_accounts,
-                        error_message="All accounts marked as authorized for security work were excluded",
-                        error_code=SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED,
-                    )
-                selection_inputs = replace(
-                    selection_inputs,
-                    accounts=filtered_accounts,
-                    continuity_owner_candidates=selection_inputs.effective_continuity_owner_candidates,
-                    sticky_mutation_authority_account_ids=selection_inputs.effective_sticky_mutation_authority_account_ids,
-                )
+            if (
+                require_security_work_authorized
+                and excluded_ids
+                and selection_inputs.accounts
+                and all(account.id in excluded_ids for account in selection_inputs.accounts)
+            ):
+                return _security_work_excluded_selection_inputs(selection_inputs)
             if routing_strategy == "weekly_first" and selection_inputs.accounts:
                 hard_sticky_owner_id = resolved_hard_sticky_owner_id(
                     sticky_key=sticky_key,
@@ -844,6 +843,16 @@ class LoadBalancer:
                     return replace(
                         selection_inputs, error_message="No confirmed subscription quota or eligible purchased credits"
                     )
+            if excluded_ids and selection_inputs.accounts:
+                filtered_accounts = [account for account in selection_inputs.accounts if account.id not in excluded_ids]
+                if require_security_work_authorized and not filtered_accounts:
+                    return _security_work_excluded_selection_inputs(selection_inputs)
+                selection_inputs = replace(
+                    selection_inputs,
+                    accounts=filtered_accounts,
+                    continuity_owner_candidates=selection_inputs.effective_continuity_owner_candidates,
+                    sticky_mutation_authority_account_ids=selection_inputs.effective_sticky_mutation_authority_account_ids,
+                )
             if required_continuity_owner:
                 assert required_account_id is not None
                 failure = _required_continuity_owner_failure(

@@ -347,6 +347,34 @@ examples against the existing contract, not separate compatibility surfaces:
   `api_mode: codex_responses` against `/v1`; the responses transport carries
   reasoning state across turns like the OpenCode path.
 
+### Codex Desktop: restoring Dot
+
+Some Codex desktop builds hide the Dot sidebar entry when `model_provider` is
+set to a custom provider ID such as `codex-lb`
+([issue #2669](https://github.com/Soju06/codex-lb/issues/2669)). Keeping the
+built-in `model_provider = "openai"` and setting top-level
+`openai_base_url = "http://127.0.0.1:2455/backend-api/codex"` routes coding
+requests through codex-lb without adding or changing proxy behavior (rendered
+guide:
+[Desktop app: restoring Dot](../../../docs/client-setup.md#desktop-app-restoring-dot-optional)).
+
+- **Constraints:** Trusted, loopback-only proxy with API-key auth disabled and
+  Codex signed in to ChatGPT. Because the built-in `openai` provider does not
+  inherit `env_key`, `http_headers`, or `model_catalog_url` from an inactive
+  `[model_providers.codex-lb]` block, deployments requiring API-key auth or
+  capability headers (such as Daybreak Blue) must not disable auth to use this
+  recipe.
+- **Verification limits:** Reported on macOS desktop build `26.1021.31345` with
+  `codex-lb` 1.24.0; other platforms, newer builds, and native voice are
+  unverified.
+- **Session history and rollback:** Changing `model_provider` changes which
+  sessions appear in provider-filtered history. Retagging applies to every
+  session matching `--from`, including pre-existing ones; preview matches with
+  `--dry-run` first and use the retained backup under
+  `~/.codex/backups/provider-retag/` if you need to undo a run. See
+  [Codex session retagging](../runtime-portability/context.md#codex-session-retagging)
+  for command details and recovery limits.
+
 New client guides added to `docs/client-setup.md` should stay configuration-only
 examples of this contract; anything needing new proxy behavior requires its own
 OpenSpec change first.

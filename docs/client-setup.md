@@ -239,7 +239,7 @@ codex
 
 ### Desktop app: restoring Dot (optional)
 
-Some Codex desktop builds hide the Dot sidebar entry when `model_provider` is set to a custom provider ID such as `codex-lb`. In [issue #2669](https://github.com/Soju06/codex-lb/issues/2669), a user reported that keeping the built-in `openai` provider ID and pointing it at codex-lb brought Dot back while coding requests still routed through codex-lb.
+Some Codex desktop builds hide the Dot sidebar entry when `model_provider` is set to a custom provider ID such as `codex-lb`. In [issue #2669](https://github.com/Soju06/codex-lb/issues/2669), a user reported that keeping the built-in `openai` provider ID and pointing it at codex-lb brought Dot back while coding requests still routed through codex-lb. See the [Responses API compatibility context](https://github.com/Soju06/codex-lb/blob/main/openspec/specs/responses-api-compat/context.md#codex-desktop-restoring-dot) for the owning capability notes.
 
 Use this only for a trusted, loopback-only proxy with API key auth disabled, with Codex signed in to ChatGPT. It does not carry over an API key or custom headers from the inactive provider block, so if you use [API key auth](api-keys.md), keep your existing configuration and do not disable authentication to apply this.
 
@@ -254,7 +254,7 @@ Use this only for a trusted, loopback-only proxy with API key auth disabled, wit
 3. Keep your existing `[model_providers.codex-lb]` block so you can roll back.
 4. Let active work finish, then fully quit and reopen the desktop app.
 
-To roll back, restore your previous `model_provider` and `openai_base_url` values and restart the app. Changing the provider ID affects provider-filtered history lists: when switching to this `openai` recipe, retag prior `codex-lb` sessions with `--from codex-lb --to openai` (`codex-lb codex-sessions retag --from codex-lb --to openai --dry-run`, then `--yes`); if you roll back to `codex-lb`, use the opposite direction (`--from openai --to codex-lb`). See [session retagging](#migrating-from-direct-openai-session-retagging) for backups and details.
+To roll back, restore your previous `model_provider` and `openai_base_url` values and restart the app. Changing the provider ID affects provider-filtered history lists: when switching to this `openai` recipe, you can retag prior `codex-lb` sessions with `codex-lb codex-sessions retag --from codex-lb --to openai --dry-run`, review the match count, and then apply with `--yes`. If you roll back to `codex-lb`, note that running the reverse command (`--from openai --to codex-lb`) is not a selective undo: it retags **all** sessions tagged `openai`, including sessions that already had `openai` before this workaround (moving those to `codex-lb` and out of `openai`-filtered history). Always run `--dry-run` first and review the match count; a real `--yes` run creates a backup under `~/.codex/backups/provider-retag/` before changing any files, and restoring that backup undoes the entire run. See [session retagging](#migrating-from-direct-openai-session-retagging) for backups and details.
 
 Reported on the macOS desktop app (build 26.1021.31345) with codex-lb 1.24.0. Not verified on other platforms or builds, and native voice was not tested.
 

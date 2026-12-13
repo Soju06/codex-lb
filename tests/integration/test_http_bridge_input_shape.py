@@ -15,17 +15,17 @@ pytestmark = pytest.mark.integration
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("input_shape", "retains_anchor"),
+    ("input_shape", "expected_status", "retains_anchor"),
     [
-        ("parallel_outputs", True),
-        ("short_raw_string", True),
-        ("large_single_output", True),
-        ("long_raw_string", False),
-        ("mixed_history", False),
+        ("parallel_outputs", 200, True),
+        ("short_raw_string", 200, True),
+        ("large_single_output", 200, True),
+        ("long_raw_string", 404, False),
+        ("mixed_history", 200, False),
     ],
 )
 async def test_quarantined_http_continuation_classifies_anchor(
-    async_client, app_instance, monkeypatch, input_shape, retains_anchor
+    async_client, app_instance, monkeypatch, input_shape, expected_status, retains_anchor
 ):
     bridge._install_bridge_settings_with_limits(monkeypatch, enabled=True, instance_id=socket.gethostname())
     account_id = await bridge._import_account(async_client, "shape-account", "shape@example.com")
@@ -70,14 +70,19 @@ async def test_quarantined_http_continuation_classifies_anchor(
             "large_single_output": [{"type": "function_call_output", "call_id": "call_a", "output": "x" * 4096}],
             "mixed_history": [
                 {"role": "user", "content": [{"type": "input_text", "text": "first question"}]},
-                {"type": "function_call_output", "call_id": "call_a", "output": "a"},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK"}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "next question"}]},
             ],
         }
         continuation = continuations[input_shape]
         response = await async_client.post(
             "/v1/responses", json={"model": "gpt-5.1", "input": continuation}, headers=headers
         )
-        assert response.status_code == 200, response.text
+        assert response.status_code == expected_status, response.text
+        if expected_status == 404:
+            assert response.json()["error"]["code"] == "bridge_previous_response_not_found"
+            assert len(connected) == 1
+            return
         assert len(connected) == 2
         sent = json.loads(upstreams[1].sent_text[0])
         assert sent.get("previous_response_id") == (first_id if retains_anchor else None)

@@ -2453,7 +2453,8 @@ class _HTTPBridgeStreamingMixin:
                     turn_state_owner_account_id = await self._resolve_compact_turn_state_owner(
                         turn_state=raw_incoming_turn_state_header,
                         api_key=api_key,
-                        fail_on_missing=False,
+                        fail_on_missing=payload._codex_lb_turn_state_owner_required,
+                        allow_retired_owner_recovery=True,
                     )
             request_state.preferred_account_id = resolve_required_account_id(
                 ("bridge", request_state.preferred_account_id),

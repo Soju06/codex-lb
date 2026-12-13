@@ -5773,17 +5773,56 @@ async def test_compact_turn_state_owner_allows_recovery_on_retired_row_and_fails
         )
     )
 
+    # Compact callers (default allow_retired_owner_recovery=False) remain owner-bound
+    # when a stale live owner still exists, and fail closed once retirement removed it.
     assert (
         await service._resolve_compact_turn_state_owner(
             turn_state=turn_state,
             api_key=None,
             fail_on_missing=True,
         )
+        == "account-retired"
+    )
+    # HTTP Responses callers (allow_retired_owner_recovery=True) recover cleanly.
+    assert (
+        await service._resolve_compact_turn_state_owner(
+            turn_state=turn_state,
+            api_key=None,
+            fail_on_missing=True,
+            allow_retired_owner_recovery=True,
+        )
         is None
     )
 
     service._http_bridge_turn_state_index.clear()
     service._http_bridge_sessions.clear()
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service._resolve_compact_turn_state_owner(
+            turn_state=turn_state,
+            api_key=None,
+            fail_on_missing=True,
+        )
+    assert _proxy_error_code(exc_info.value) == "turn_state_owner_unavailable"
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service._resolve_compact_turn_state_owner(
+            turn_state="http_turn_retired_registered",
+            api_key=None,
+            fail_on_missing=False,
+        )
+    assert _proxy_error_code(exc_info.value) == "turn_state_owner_unavailable"
+
+    assert (
+        await service._resolve_compact_turn_state_owner(
+            turn_state=turn_state,
+            api_key=None,
+            fail_on_missing=True,
+            allow_retired_owner_recovery=True,
+        )
+        is None
+    )
+
     service._durable_bridge = SimpleNamespace(
         lookup_turn_state_target=AsyncMock(
             return_value=SimpleNamespace(
@@ -5795,14 +5834,26 @@ async def test_compact_turn_state_owner_allows_recovery_on_retired_row_and_fails
         )
     )
 
-    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
-        await service._resolve_compact_turn_state_owner(
-            turn_state="opaque-ownerless-turn-state",
-            api_key=None,
-            fail_on_missing=True,
-        )
+    for fail_on_missing, allow_retired in ((True, False), (False, False), (False, True)):
+        with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+            await service._resolve_compact_turn_state_owner(
+                turn_state="http_turn_ownerless_registered" if not fail_on_missing else "opaque-ownerless-turn-state",
+                api_key=None,
+                fail_on_missing=fail_on_missing,
+                allow_retired_owner_recovery=allow_retired,
+            )
+        assert _proxy_error_code(exc_info.value) == "turn_state_owner_unavailable"
 
-    assert _proxy_error_code(exc_info.value) == "turn_state_owner_unavailable"
+    # An unregistered synthesized placeholder (no durable row) preserves fallback.
+    service._durable_bridge = SimpleNamespace(lookup_turn_state_target=AsyncMock(return_value=None))
+    assert (
+        await service._resolve_compact_turn_state_owner(
+            turn_state="http_turn_unregistered_placeholder",
+            api_key=None,
+            fail_on_missing=False,
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio

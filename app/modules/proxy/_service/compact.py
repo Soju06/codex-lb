@@ -183,6 +183,7 @@ class _CompactServiceProtocol(Protocol):
         turn_state: str,
         api_key: ApiKeyData | None,
         fail_on_missing: bool = True,
+        allow_retired_owner_recovery: bool = False,
     ) -> str | None: ...
 
     async def _compact_owner_selection_loss_is_quota_caused(self, account_id: str) -> bool: ...
@@ -662,6 +663,7 @@ class _CompactMixin:
         turn_state: str,
         api_key: ApiKeyData | None,
         fail_on_missing: bool = True,
+        allow_retired_owner_recovery: bool = False,
     ) -> str | None:
         """Resolve a turn-state token to its API-key-scoped HTTP bridge owner.
 
@@ -676,18 +678,29 @@ class _CompactMixin:
         registered bridge aliases on later turns.  Callers may pass
         ``fail_on_missing=False`` only for those synthetic placeholders so an
         unregistered first-turn placeholder still allows weaker routing signals
-        such as file ownership to run.
+        such as file ownership to run; once a durable record exists, an
+        unretired ownerless alias still fails closed.
+
+        Only HTTP Responses callers pass ``allow_retired_owner_recovery=True``
+        so retired rows allow fresh selection on HTTP Responses while compact
+        requests stay owner-bound or fail closed.
         """
         owner, durable_lookup = await self._lookup_turn_state_owner(
             turn_state=turn_state,
             api_key=api_key,
         )
-        if durable_lookup is not None and getattr(durable_lookup, "continuity_abandoned", False) is True:
+        if (
+            allow_retired_owner_recovery
+            and durable_lookup is not None
+            and getattr(durable_lookup, "continuity_abandoned", False) is True
+        ):
             # Retirement proves the prior owner was deliberately abandoned so
-            # the request proceeds without a pinned turn-state owner.
+            # HTTP Responses callers proceed without a pinned turn-state owner.
             return None
-        if owner is not None or not fail_on_missing:
+        if owner is not None:
             return owner
+        if not fail_on_missing and durable_lookup is None:
+            return None
         raise ProxyResponseError(
             502,
             openai_error(

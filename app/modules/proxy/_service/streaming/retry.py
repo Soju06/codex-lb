@@ -561,9 +561,11 @@ class _StreamingRetryMixin:
                 turn_state=turn_state,
                 api_key=api_key,
                 # Synthetic markers are compatibility placeholders when their
-                # bridge alias is unavailable; non-synthetic and blank client
-                # values remain hard continuity constraints.
-                fail_on_missing=not turn_state_is_synthesized,
+                # bridge alias is unavailable; non-synthetic, blank client, and
+                # registered unretired durable values remain hard continuity
+                # constraints.
+                fail_on_missing=(not turn_state_is_synthesized or payload._codex_lb_turn_state_owner_required),
+                allow_retired_owner_recovery=True,
             )
         affinity_observation = AffinityObservation.from_policy(affinity)
         _maybe_log_proxy_request_shape(

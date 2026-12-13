@@ -5151,7 +5151,10 @@ async def _select_responses_model_source_with_continuity(
         if durable_lookup is not None or not proxy_affinity_module._is_synthesized_turn_state(turn_state):
             # The bridge applies the full continuity policy, including retired
             # owners, request aliases and fresh reattaches. An opaque unresolved
-            # token must not enter source routing or bypass the direct-path guard.
+            # token or an unretired ownerless durable record must not enter
+            # source routing or bypass the direct-path guard.
+            if durable_lookup is not None and not continuity_abandoned:
+                payload._codex_lb_turn_state_owner_required = True
             return None, True
         payload._codex_lb_turn_state_owner_lookup_completed = True
     if source_selection is None or payload.previous_response_id is None:
@@ -5340,6 +5343,7 @@ async def _disabled_model_source_denial(
                 turn_state=turn_state,
                 api_key=api_key,
                 fail_on_missing=not proxy_affinity_module._is_synthesized_turn_state(turn_state),
+                allow_retired_owner_recovery=True,
             )
             if turn_state_owner_account_id is not None:
                 return None

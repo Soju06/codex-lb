@@ -481,20 +481,15 @@ def test_snapshot_build_does_not_repeat_the_transition_log(caplog: pytest.LogCap
 
 
 def test_observe_only_admission_builds_without_transition_logging() -> None:
-    live = {"acc": _runtime_with_samples([1_700] * 8)}
+    owner = LoadBalancer(_mock_repo_factory, clock=VirtualClock(epoch_value=_NOW))
+    live = _runtime_with_samples([1_700] * 8)
+    owner._runtime["acc"] = live
     seen: dict[str, Any] = {}
 
     def build_states(**kwargs: Any) -> tuple[list[AccountState], dict[str, Account]]:
         seen.update(kwargs)
         return [], {}
 
-    owner = SimpleNamespace(
-        _clock=VirtualClock(epoch_value=_NOW),
-        _encryptor=None,
-        _detached_runtime_snapshot=lambda *, routing_tunables: detached_runtime_snapshot(
-            live, now=_NOW, stale_lease_ttl_seconds=lambda _kind: 60.0
-        ),
-    )
     selection_inputs = SimpleNamespace(
         accounts=[],
         latest_primary={},
@@ -504,10 +499,10 @@ def test_observe_only_admission_builds_without_transition_logging() -> None:
         ignore_standard_quota_account_ids=frozenset(),
     )
     _observe_selection_states(
-        cast(Any, owner),
+        owner,
         cast(Any, selection_inputs),
         build_states=cast(Any, build_states),
         routing_tunables=RoutingTunables(),
     )
     assert seen["log_weight_transitions"] is False
-    assert seen["runtime"]["acc"] is not live["acc"]
+    assert seen["runtime"]["acc"] is not live

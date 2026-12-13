@@ -9,7 +9,7 @@ import math
 import os
 import shutil
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Protocol, cast
@@ -146,6 +146,7 @@ class NativeEgressTransportError(NativeEgressError):
         failure_phase: str = "request",
         retryable_same_contract: bool = False,
         is_tls_verification_failure: bool = False,
+        is_dispatch_timeout: bool = False,
         status_code: int | None = None,
         headers: tuple[tuple[str, str], ...] = (),
         body: bytes | None = None,
@@ -154,6 +155,7 @@ class NativeEgressTransportError(NativeEgressError):
         self.failure_phase = failure_phase
         self.retryable_same_contract = retryable_same_contract
         self.is_tls_verification_failure = is_tls_verification_failure
+        self.is_dispatch_timeout = is_dispatch_timeout
         self.status_code = status_code
         self.headers = headers
         self.body = body
@@ -211,6 +213,7 @@ class NativeWebSocketMessage:
     payload: dict[str, JsonValue] | None = None
     routing: NativeWebSocketRoutingMetadata | None = None
     close_frame_received: bool = False
+    payload_has_finite_numbers: bool | None = field(default=None, compare=False)
 
 
 def _websocket_message_payload_size(item: NativeWebSocketMessage | BaseException) -> int:
@@ -627,6 +630,7 @@ class NativeEgressWebSocket:
                     payload = item.get("payload")
                     response_id = item.get("payload_response_id")
                     sequence = item.get("sequence_number")
+                    payload_has_finite_numbers = item.get("payload_has_finite_numbers")
                     if (
                         not isinstance(text, str)
                         or "event_type" not in item
@@ -636,6 +640,7 @@ class NativeEgressWebSocket:
                         or (response_id is not None and not isinstance(response_id, str))
                         or "sequence_number" not in item
                         or (sequence is not None and type(sequence) is not int)
+                        or (payload_has_finite_numbers is not None and type(payload_has_finite_numbers) is not bool)
                     ):
                         raise NativeEgressProtocolError("native Responses websocket event is invalid")
                     self._queue_message(
@@ -646,6 +651,7 @@ class NativeEgressWebSocket:
                             event_type=kind,
                             payload=cast(dict[str, JsonValue], payload),
                             routing=NativeWebSocketRoutingMetadata(response_id, sequence),
+                            payload_has_finite_numbers=payload_has_finite_numbers,
                         )
                     )
                     continue
@@ -1079,17 +1085,34 @@ class SubprocessNativeEgressClient:
         generation: int,
         command: Mapping[str, object],
     ) -> None:
-        async with self._write_lock:
-            if process is not self._process or generation != self._generation or process.returncode is not None:
-                raise NativeEgressTransportError("native helper exited before command dispatch")
-            stdin = process.stdin
-            if stdin is None:
-                raise NativeEgressTransportError("native helper stdin is unavailable")
-            try:
-                stdin.write(json.dumps(command, separators=(",", ":")).encode("utf-8") + b"\n")
+        write_started = False
+        try:
+            async with asyncio.timeout(_NATIVE_CANCEL_TIMEOUT_SECONDS), self._write_lock:
+                if process is not self._process or generation != self._generation or process.returncode is not None:
+                    raise NativeEgressTransportError("native helper exited before command dispatch")
+                stdin = process.stdin
+                if stdin is None:
+                    raise NativeEgressTransportError("native helper stdin is unavailable")
+                encoded = json.dumps(command, separators=(",", ":")).encode("utf-8") + b"\n"
+                write_started = True
+                stdin.write(encoded)
                 await stdin.drain()
-            except (BrokenPipeError, ConnectionResetError) as exc:
-                raise NativeEgressTransportError("native helper closed during command dispatch") from exc
+        except TimeoutError as exc:
+            failure = NativeEgressTransportError(
+                "native helper command dispatch timed out",
+                failure_phase="helper_write",
+                retryable_same_contract=False,
+                is_dispatch_timeout=True,
+            )
+            if write_started:
+                # The old helper may still consume queued commands. Retire its
+                # generation without replaying any in-flight operation.
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                self._fail_generation(generation, failure)
+            raise failure from exc
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            raise NativeEgressTransportError("native helper closed during command dispatch") from exc
 
     async def _read_process(self, process: asyncio.subprocess.Process, generation: int) -> None:
         stdout = process.stdout
@@ -1154,25 +1177,28 @@ class SubprocessNativeEgressClient:
         if state != (generation, events):
             return
         process = self._process
-        if process is not None and generation == self._generation and process.returncode is None:
-            try:
-                await self._send_command(
-                    process,
-                    generation,
-                    {"type": "cancel", "request_id": request_id},
-                )
-                while True:
-                    item = await asyncio.wait_for(events.get(), timeout=_NATIVE_CANCEL_TIMEOUT_SECONDS)
-                    if isinstance(item, BaseException) or item.get("type") in {
-                        "cancelled",
-                        "end",
-                        "error",
-                        "sse_event_too_large",
-                    }:
-                        break
-            except (TimeoutError, NativeEgressError):
-                pass
-        self._finish_request(request_id, generation, events)
+        try:
+            if process is not None and generation == self._generation and process.returncode is None:
+                try:
+                    await self._send_command(
+                        process,
+                        generation,
+                        {"type": "cancel", "request_id": request_id},
+                    )
+                    async with asyncio.timeout(_NATIVE_CANCEL_TIMEOUT_SECONDS):
+                        while True:
+                            item = await events.get()
+                            if isinstance(item, BaseException) or item.get("type") in {
+                                "cancelled",
+                                "end",
+                                "error",
+                                "sse_event_too_large",
+                            }:
+                                break
+                except (TimeoutError, NativeEgressError):
+                    pass
+        finally:
+            self._finish_request(request_id, generation, events)
 
     async def _cancel_orphaned_request(
         self,
@@ -1312,17 +1338,49 @@ def _websocket_error_from_event(event: Mapping[str, object]) -> NativeEgressErro
     )
 
 
+_NON_FINITE_JSON_CONSTANTS = {
+    "NaN": math.nan,
+    "Infinity": math.inf,
+    "-Infinity": -math.inf,
+}
+
+
 async def _read_event(stdout: asyncio.StreamReader) -> dict[str, object]:
     line = await stdout.readline()
     if not line:
         raise NativeEgressProtocolError("native helper closed its stream unexpectedly")
+    non_finite_number = False
     try:
-        value = json.loads(line)
+        if b'"websocket_responses_text"' in line:
+            # Inspect every float token before duplicate keys collapse while
+            # leaving other IPC event types on the unhooked fast path.
+            def _track_float(raw: str) -> float:
+                nonlocal non_finite_number
+                parsed = float(raw)
+                if not math.isfinite(parsed):
+                    non_finite_number = True
+                return parsed
+
+            def _track_constant(raw: str) -> float:
+                nonlocal non_finite_number
+                non_finite_number = True
+                return _NON_FINITE_JSON_CONSTANTS[raw]
+
+            value = json.loads(
+                line,
+                parse_float=_track_float,
+                parse_constant=_track_constant,
+            )
+        else:
+            value = json.loads(line)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise NativeEgressProtocolError("native helper emitted invalid JSON") from exc
     if not isinstance(value, dict):
         raise NativeEgressProtocolError("native helper event must be a JSON object")
-    return cast(dict[str, object], value)
+    result = cast(dict[str, object], value)
+    if result.get("type") == "websocket_responses_text":
+        result["payload_has_finite_numbers"] = not non_finite_number
+    return result
 
 
 async def _stop_process(process: asyncio.subprocess.Process) -> None:

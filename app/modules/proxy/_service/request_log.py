@@ -176,6 +176,7 @@ class _RequestLogMixin:
         output_tokens: int | None = None,
         cached_input_tokens: int | None = None,
         reasoning_tokens: int | None = None,
+        cache_write_input_tokens: int | None = None,
         reasoning_effort: str | None = None,
         transport: str | None = None,
         upstream_transport: str | None = None,
@@ -244,6 +245,7 @@ class _RequestLogMixin:
                 output_tokens=output_tokens,
                 cached_input_tokens=cached_input_tokens,
                 reasoning_tokens=reasoning_tokens,
+                cache_write_input_tokens=cache_write_input_tokens,
                 reasoning_effort=reasoning_effort,
                 transport=transport,
                 upstream_transport=upstream_transport,
@@ -351,6 +353,13 @@ class _RequestLogMixin:
             retried=upstream_retried,
         )
 
+    def request_persistence_pending_nowait(self) -> int:
+        """Count registered persistence owners, including queued done callbacks."""
+        proxy = cast(_RequestLogServiceProtocol, self)
+        # A completed settlement can still transfer ownership to release work
+        # in its done callback. Keep it visible until that callback unregisters it.
+        return sum(_is_persistence_task(task) for task in (proxy._request_log_tasks | proxy._background_cleanup_tasks))
+
     async def drain_persistence_tasks(
         self,
         timeout_seconds: float,
@@ -454,6 +463,7 @@ class _RequestLogMixin:
         output_tokens: int | None = None,
         cached_input_tokens: int | None = None,
         reasoning_tokens: int | None = None,
+        cache_write_input_tokens: int | None = None,
         reasoning_effort: str | None = None,
         transport: str | None = None,
         upstream_transport: str | None = None,
@@ -496,6 +506,7 @@ class _RequestLogMixin:
                     output_tokens=output_tokens,
                     cached_input_tokens=cached_input_tokens,
                     reasoning_tokens=reasoning_tokens,
+                    cache_write_input_tokens=cache_write_input_tokens,
                     reasoning_effort=reasoning_effort,
                     transport=transport,
                     upstream_transport=upstream_transport,

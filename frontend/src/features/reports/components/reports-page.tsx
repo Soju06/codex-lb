@@ -1,3 +1,5 @@
+import { ReadSnapshotStatus } from "@/components/read-snapshot-status";
+import { isSnapshotWarming } from "@/schemas/read-snapshot";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -12,7 +14,9 @@ import {
   useThreadIdentity,
 } from "@/features/reports/hooks/use-reports";
 import { useReportChartVisibility } from "@/features/reports/hooks/use-report-chart-visibility";
+import { useDateDisplayFormatStore } from "@/hooks/use-date-format";
 import { getErrorMessageOrNull } from "@/utils/errors";
+import { formatDateTimeInline } from "@/utils/formatters";
 import { ReportsFilters, type ReportsFiltersState } from "./reports-filters";
 import { ReportsSummaryCards } from "./reports-summary-cards";
 import type { CostPerDayChartProps } from "./cost-per-day-chart";
@@ -87,6 +91,7 @@ export type ReportsPageProps = {
 
 export function ReportsPage({ initialFilters }: ReportsPageProps = {}) {
   const { t } = useTranslation();
+  const dateDisplayFormat = useDateDisplayFormatStore((state) => state.dateDisplayFormat);
   const [filters, setFilters] = useState<ReportsFiltersState>(() => ({
     ...createDefaultFilters(),
     ...initialFilters,
@@ -188,11 +193,12 @@ export function ReportsPage({ initialFilters }: ReportsPageProps = {}) {
     [filterCatalogQuery.data],
   );
 
-  const mainReportsError = getErrorMessageOrNull(reportsQuery.error);
-  const sharedOptionsError = getErrorMessageOrNull(filterCatalogQuery.error);
+  const reportsWarming = isSnapshotWarming(reportsQuery.error);
+  const mainReportsError = reportsWarming ? null : getErrorMessageOrNull(reportsQuery.error);
+  const sharedOptionsError = (isSnapshotWarming(filterCatalogQuery.error) ? null : getErrorMessageOrNull(filterCatalogQuery.error));
   const accountOptionsError = getErrorMessageOrNull(accountsError);
   const apiKeyOptionsError = getErrorMessageOrNull(apiKeysError);
-  const threadIdentityError = getErrorMessageOrNull(threadIdentityQuery.error);
+  const threadIdentityError = (isSnapshotWarming(threadIdentityQuery.error) ? null : getErrorMessageOrNull(threadIdentityQuery.error));
 
   const hasAnyError = Boolean(
     mainReportsError || sharedOptionsError || accountOptionsError || apiKeyOptionsError,
@@ -315,7 +321,11 @@ export function ReportsPage({ initialFilters }: ReportsPageProps = {}) {
 
       <div className="flex items-center justify-end gap-3">
         {reportsQuery.data?.generatedAt ? (
-          <span className="text-xs text-muted-foreground">{t("reports.asOf", { time: new Date(reportsQuery.data.generatedAt).toLocaleString() })}</span>
+          <span className="text-xs text-muted-foreground">
+            {t("reports.asOf", {
+              time: formatDateTimeInline(reportsQuery.data.generatedAt, dateDisplayFormat),
+            })}
+          </span>
         ) : null}
         <Button variant="outline" size="sm"
           disabled={reportsQuery.isFetching || filterCatalogQuery.isFetching || !isReportDateRangeValid(filters.startDate, filters.endDate)}
@@ -323,10 +333,11 @@ export function ReportsPage({ initialFilters }: ReportsPageProps = {}) {
           {t("reports.refresh")}
         </Button>
       </div>
+      <ReadSnapshotStatus snapshot={reportsQuery.data?.snapshot} warming={reportsWarming} />
       {reportsQuery.data?.speedMetricsAvailable === false ? (
         <p className="text-sm text-muted-foreground">{t("reports.speedUnavailable", { days: reportsQuery.data.speedMetricsMaxDays ?? 7 })}</p>
       ) : null}
-      {reportsQuery.isLoading ? (
+      {(reportsQuery.isLoading || reportsWarming) && !reportsQuery.data ? (
         <div className="flex items-center justify-center py-20 text-sm text-muted-foreground">
           {t("common.loading")}
         </div>

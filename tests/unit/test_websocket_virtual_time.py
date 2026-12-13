@@ -77,10 +77,11 @@ class _OpenHarness(websocket_mixin._WebSocketMixin):
         headers: dict[str, str],
         *,
         request_state: _WebSocketRequestState | None = None,
+        use_native_egress: bool = True,
         connect_progress: websocket_mixin._WebSocketConnectProgress | None = None,
         max_message_bytes: int | None = None,
     ) -> UpstreamWebSocket:
-        del account, headers, request_state
+        del account, headers, request_state, use_native_egress
         if connect_progress is not None:
             connect_progress.direct_upstream_connect_started = True
         return await self._opener(max_message_bytes)

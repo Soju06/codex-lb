@@ -3,7 +3,9 @@
 ## Purpose
 
 Define migration, drift detection, and Alembic governance contracts so deployments fail closed on schema mismatch.
+
 ## Requirements
+
 ### Requirement: Alembic as migration source of truth
 
 The system SHALL use Alembic as the only runtime migration mechanism and SHALL NOT execute custom migration runners. Dashboard settings schema changes, including weekly pace working days, MUST be represented by Alembic revisions and ORM metadata so startup drift detection can verify them.
@@ -41,6 +43,31 @@ After startup migrations report success, the system SHALL verify that the live d
 - **WHEN** application startup continues
 - **THEN** the system logs the drift details as an error
 - **AND** it does not silently suppress the drift context
+
+### Requirement: Guarded recovery guidance for unknown revisions
+
+Upgrade and migration-disabled startup MUST explain metadata-only stamping when they reject an unknown revision. The diagnostic MUST offer a matching or newer image, require verified compatibility, ended migration transactions, a recoverable database backup and encryption key, and explain the need for a build containing both revisions. Failed upgrade MUST leave migration metadata and application data untouched. Guidance MUST be available from published documentation.
+
+#### Scenario: Upgrade against a newer revision
+
+- **GIVEN** a database records a revision unknown to the running build
+- **WHEN** the operator runs the migration upgrade CLI
+- **THEN** the command fails with the unknown-revision diagnostic and guarded stamp guidance
+- **AND** the recorded revision, schema and application data remain unchanged
+
+#### Scenario: Unknown revision cannot be stamped by the old build
+
+- **GIVEN** the current revision is absent from the running build
+- **WHEN** the operator runs the existing stamp CLI to a locally known revision
+- **THEN** the command fails without changing the revision
+- **AND** documentation directs the operator to a build containing both revisions instead of deleting or purging migration metadata
+
+#### Scenario: Rollback image reports expected schema drift
+
+- **GIVEN** a disposable copy proved read and write compatibility with the rollback image
+- **WHEN** checks after stamping report exactly the schema drift seen in rehearsal
+- **THEN** the runbook explains the temporary override allowed by the Startup schema drift guard, including the effect on migration failures
+- **AND** it requires startup and read/write verification before traffic resumes and restores fail-fast after a matching image is redeployed and schema alignment is verified
 
 ### Requirement: Request-log account deletion preserves historical rows
 
@@ -202,6 +229,27 @@ sidecar WAL file.
 - **WHEN** the pre-migration backup is created
 - **THEN** those rows are queryable from the backup database
 - **AND** the backup passes SQLite integrity checking
+
+### Requirement: Online migration revision progress
+
+Online upgrades MUST log each revision and direction before execution and its elapsed seconds on completion or failure. Progress MUST omit SQL, parameters, DSNs, revision descriptions and exception text. CLI upgrades MUST use configured text or JSON output. Completion MUST NOT claim transaction commit. Failures MUST propagate and prevent later revisions. No-op upgrades MUST omit execution events.
+
+#### Scenario: Pending revisions execute
+
+- **WHEN** an online upgrade executes pending revisions
+- **THEN** each revision has an ordered start and execution-complete event with nonnegative elapsed seconds
+- **AND** the start event is available before the revision runs
+
+#### Scenario: A revision fails
+
+- **WHEN** revision execution raises an exception
+- **THEN** a failure event identifies the revision and elapsed seconds without the exception text
+- **AND** the original failure propagates and no later revision starts
+
+#### Scenario: Database is current
+
+- **WHEN** an upgrade has no pending revisions
+- **THEN** no revision start or completion events are emitted
 
 ### Requirement: Startup migrations are mutually exclusive across processes
 
@@ -511,3 +559,37 @@ remain for operator recovery.
 - **THEN** recovery MUST fail before deleting sidecars, writing output, or
   moving the source
 
+### Requirement: Container startup migrations own termination signals
+
+During a startup migration, a shipped entrypoint MUST handle SIGTERM and SIGINT, forward each handler-observed signal to the active migration child, and reap that child before exit or handoff. The first termination handler invocation determines the `128 + signal` exit status; pending signals can coalesce or be dispatched out of arrival order. Once a handler runs, startup MUST NOT launch the application even if the child succeeds.
+
+A migration that exits without parent interruption MUST preserve its status: a positive nonzero status MUST be returned unchanged, a signal termination MUST be normalized to `128 + signal`, and only status zero MAY continue to application startup.
+
+#### Scenario: SIGTERM interrupts startup migration
+
+- **WHEN** a shipped container entrypoint receives SIGTERM while its startup-migration child is active
+- **THEN** the same signal is delivered to the migration child
+- **AND** the child is reaped before the supervisor exits
+- **AND** the supervisor exits with status `143`
+- **AND** the application is not launched
+
+#### Scenario: SIGINT interrupts startup migration
+
+- **WHEN** a shipped container entrypoint receives SIGINT while its startup-migration child is active
+- **THEN** the same signal is delivered to the migration child
+- **AND** the child is reaped before the supervisor exits
+- **AND** the supervisor exits with status `130`
+- **AND** the application is not launched
+
+#### Scenario: Startup migration succeeds
+
+- **WHEN** the startup-migration child exits with status zero and the supervisor received no termination signal
+- **THEN** the child is reaped
+- **AND** the application launch continues exactly once
+
+#### Scenario: Startup migration fails
+
+- **WHEN** the startup-migration child exits nonzero and the supervisor received no termination signal
+- **THEN** the child is reaped
+- **AND** the supervisor returns the child's positive status unchanged or normalizes its terminating signal to `128 + signal`
+- **AND** the application is not launched

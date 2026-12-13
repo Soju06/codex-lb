@@ -325,6 +325,36 @@ async def test_shutdown_forces_process_exit_when_uvicorn_cleanup_absorbs_cancell
 
 
 @pytest.mark.asyncio
+async def test_shutdown_deadline_covers_close_left_pending_by_lifespan(monkeypatch: pytest.MonkeyPatch) -> None:
+    class ForcedProcessExit(Exception):
+        pass
+
+    close_gate = asyncio.Event()
+
+    async def close_client() -> None:
+        await close_gate.wait()
+
+    close_task = asyncio.create_task(close_client())
+
+    async def complete_lifespan(_server: uvicorn.Server, sockets: list[object] | None = None) -> None:
+        shutdown_state.track_http_client_close(close_task)
+
+    def force_exit(_signum: int) -> None:
+        raise ForcedProcessExit
+
+    monkeypatch.setattr(uvicorn.Server, "shutdown", complete_lifespan)
+    monkeypatch.setattr("app.core.server._force_process_exit", force_exit)
+    server = _server(drain_timeout_seconds=0, post_drain_cleanup_timeout_seconds=0.01)
+    try:
+        with pytest.raises(ForcedProcessExit):
+            await asyncio.wait_for(server.shutdown(), timeout=1)
+        assert not close_task.done()
+    finally:
+        close_gate.set()
+        await close_task
+
+
+@pytest.mark.asyncio
 async def test_shutdown_cancellation_propagates_before_connection_shutdown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

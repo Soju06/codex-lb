@@ -112,3 +112,23 @@ def test_http_bridge_rejects_expired_reauth_session() -> None:
     )
 
     assert not _http_bridge_session_account_active(cast(Any, session))
+
+
+@pytest.mark.parametrize(
+    "raw_payload",
+    [
+        b'{"exp":1e309}',
+        b'{"exp":-1e309}',
+        b'{"exp":1e306}',
+        b'{"exp":NaN}',
+        b'{"exp":"' + (b"9" * 400) + b'"}',
+        b'{"exp":"' + (b"9" * 5000) + b'"}',
+    ],
+)
+def test_stored_access_token_expiry_treats_numeric_overflow_as_unknown(raw_payload: bytes) -> None:
+    encryptor = TokenEncryptor()
+    header = base64.urlsafe_b64encode(b'{"alg":"none"}').rstrip(b"=").decode()
+    body = base64.urlsafe_b64encode(raw_payload).rstrip(b"=").decode()
+    token = f"{header}.{body}."
+
+    assert stored_access_token_expires_at(encryptor.encrypt(token), encryptor) is None

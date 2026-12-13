@@ -4690,9 +4690,12 @@ class _HTTPBridgeStreamingMixin:
             rejected_anchor_id = request_state.previous_response_id
             rejected_anchor_pending_tool_calls: Mapping[str, str] | None = None
             rejected_anchor_manifest_resolved = False
+            rejected_anchor_stored_count = store_context_trimmed_prefix_count
+            rejected_anchor_prefix_valid = True
             if (
                 explicit_previous_response_rejection
                 and request_state.proxy_injected_previous_response_id
+                and not request_state.anchor_advanced_from_completed_operation
                 and payload.previous_response_id is None
                 and not request_state.downstream_visible
                 and store_context_trim_applied
@@ -4733,22 +4736,33 @@ class _HTTPBridgeStreamingMixin:
                         ):
                             rejected_anchor_pending_tool_calls = refreshed_anchor_lookup.latest_pending_tool_calls
                             rejected_anchor_manifest_resolved = True
+                            if refreshed_anchor_lookup.latest_input_item_count is not None:
+                                rejected_anchor_stored_count = refreshed_anchor_lookup.latest_input_item_count
+                                if refreshed_anchor_lookup.latest_input_full_fingerprint is not None:
+                                    rejected_anchor_prefix_valid = _input_prefix_matches_stored_context(
+                                        untrimmed_replay_safety_input,
+                                        stored_count=rejected_anchor_stored_count,
+                                        stored_fingerprint=refreshed_anchor_lookup.latest_input_full_fingerprint,
+                                    )
             proxy_injected_same_owner_full_history = bool(
                 request_state.proxy_injected_previous_response_id
+                and not request_state.anchor_advanced_from_completed_operation
                 and payload.previous_response_id is None
                 and not request_state.downstream_visible
                 and store_context_trim_applied
                 and rejected_anchor_manifest_resolved
+                and rejected_anchor_prefix_valid
                 and isinstance(untrimmed_replay_safety_input, list)
                 and responses_untrimmed_suffix_has_same_owner_full_history_context(
                     cast(list[JsonValue], untrimmed_replay_safety_input),
-                    stored_count=store_context_trimmed_prefix_count,
+                    stored_count=rejected_anchor_stored_count,
                     pending_tool_calls=rejected_anchor_pending_tool_calls,
                 )
             )
             previous_response_rejected_same_owner_full_resend = bool(
                 explicit_previous_response_rejection
                 and verified_stale_anchor_operation_fenced
+                and not request_state.anchor_advanced_from_completed_operation
                 and request_state.response_event_count == 0
                 and request_state.replay_count == 0
                 and (
@@ -4765,6 +4779,7 @@ class _HTTPBridgeStreamingMixin:
             previous_response_rejected_full_resend = (
                 explicit_previous_response_rejection
                 and verified_stale_anchor_operation_fenced
+                and not request_state.anchor_advanced_from_completed_operation
                 and request_state.response_event_count == 0
                 and request_state.replay_count == 0
                 and durable_full_resend_allows_account_neutral_replay()
@@ -4772,6 +4787,7 @@ class _HTTPBridgeStreamingMixin:
             previous_response_rejected_full_resend_without_operation_fence = bool(
                 explicit_previous_response_rejection
                 and not verified_stale_anchor_operation_fenced
+                and not request_state.anchor_advanced_from_completed_operation
                 and request_state.response_event_count == 0
                 and request_state.replay_count == 0
                 and (
@@ -5205,6 +5221,9 @@ class _HTTPBridgeStreamingMixin:
                 # false there and cannot describe an id the retry never sends.
                 retry_request_state.proxy_injected_previous_response_id = (
                     request_state.proxy_injected_previous_response_id and retry_previous_response_id is not None
+                )
+                retry_request_state.anchor_advanced_from_completed_operation = (
+                    request_state.anchor_advanced_from_completed_operation and retry_previous_response_id is not None
                 )
                 retry_request_state.denied_proxy_injected_anchor_fence_generation_at_prepare = (
                     request_state.denied_proxy_injected_anchor_fence_generation_at_prepare

@@ -2147,6 +2147,7 @@ class _HTTPBridgeRequestSubmitMixin:
                             response_id=terminal_hard_turn_response_id,
                         )
                         request_state.hard_continuity_anchor = True
+                        request_state.anchor_advanced_from_completed_operation = True
                         operation_parent_response_id = terminal_hard_turn_response_id
                         operation_fingerprint = durable_bridge_operation_fingerprint(
                             api_key_scope=api_key_scope,
@@ -2203,6 +2204,7 @@ class _HTTPBridgeRequestSubmitMixin:
                                 hard_turn_chain_advanced = True
                                 seen_hard_turn_response_ids.add(completed_response_id)
                                 request_state.hard_continuity_anchor = True
+                                request_state.anchor_advanced_from_completed_operation = True
                                 operation_fingerprint = durable_bridge_operation_fingerprint(
                                     api_key_scope=api_key_scope,
                                     request_text=_text_without_account_installation_id(text_data),

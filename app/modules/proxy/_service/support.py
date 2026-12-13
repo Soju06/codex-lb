@@ -1166,6 +1166,11 @@ class _WebSocketRequestState:
     # explicit turn-state header guarantees continuity for stale recovery.
     hard_continuity_anchor: bool = False
     proxy_injected_previous_response_id: bool = False
+    # Set when submit-time completed-operation lookup advances
+    # ``previous_response_id`` from the prepared anchor A to a newer completed
+    # response B; the original untrimmed client payload lacks B's completed
+    # output and must never fall back to an anchorless replay.
+    anchor_advanced_from_completed_operation: bool = False
     # Whether this request's input restates the whole context its response
     # builds on: no anchor, a proxy-injected anchor (the original full body is
     # retained), or a client full resend proven against stored context. A

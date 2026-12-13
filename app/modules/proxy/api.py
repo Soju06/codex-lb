@@ -5156,7 +5156,17 @@ async def _select_responses_model_source_with_continuity(
             if durable_lookup is not None and not continuity_abandoned:
                 payload._codex_lb_turn_state_owner_required = True
             return None, True
+        # Preserve the _resolve_compact_turn_state_owner hook for callers/tests
+        # that resolve a synthesized turn-state owner via that seam.
+        turn_state_owner_account_id = await context.service._resolve_compact_turn_state_owner(
+            turn_state=turn_state,
+            api_key=api_key,
+            fail_on_missing=False,
+        )
+        payload._codex_lb_turn_state_owner_account_id = turn_state_owner_account_id
         payload._codex_lb_turn_state_owner_lookup_completed = True
+        if turn_state_owner_account_id is not None:
+            return None, True
     if source_selection is None or payload.previous_response_id is None:
         return source_selection, False
     if await _has_recorded_subscription_previous_response_owner(request, payload, context, api_key):

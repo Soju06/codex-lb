@@ -134,6 +134,7 @@ _BOOTSTRAP_AVAILABLE_IN_PLANS = frozenset(
         "free",
         "free_workspace",
         "quorum",
+        "self_serve_business_prolite",
         "self_serve_business_usage_based",
         "enterprise_cbp_usage_based",
     }
@@ -147,7 +148,7 @@ _BOOTSTRAP_CORE_AVAILABLE_IN_PLANS = frozenset(
 # (codex-rs/models-manager/models.json at rust-v0.145.0).
 _BOOTSTRAP_GPT56_AVAILABLE_IN_PLANS = frozenset(
     {
-        *_BOOTSTRAP_AVAILABLE_IN_PLANS,
+        *(plan for plan in _BOOTSTRAP_AVAILABLE_IN_PLANS if plan != "self_serve_business_prolite"),
         "edu_plus",
         "edu_pro",
         "enterprise_cbp_automation",

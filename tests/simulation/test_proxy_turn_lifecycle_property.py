@@ -87,6 +87,7 @@ from app.core.utils.shared_future import wait_on_shared_future
 from app.db.models import AccountStatus
 from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
 from app.modules.proxy import service as proxy_service
+from app.modules.proxy._load_balancer.types import AccountLease
 from app.modules.proxy._service.websocket.helpers import _release_websocket_response_create_gate
 from app.modules.proxy.work_admission import AdmissionLease, WorkAdmissionController
 from tests.simulation.test_anyio_lock_cancelled_waiter import (
@@ -763,7 +764,12 @@ class _RetryReacquiresAfterSettlementBridgeTurn(_ProductionBridgeTurn):
             request_state.event_queue = asyncio.Queue()
             request_state.replay_count = 0
             request_state.response_create_admission_reacquire_required = True
-            request_state.account_response_create_lease = cast(Any, "retry-account-create-lease")
+            request_state.account_response_create_lease = AccountLease(
+                lease_id="retry-account-create-lease",
+                account_id=self.session.account.id,
+                kind="response_create",
+                acquired_at=0.0,
+            )
             request_state.account_response_create_release = self.service._release_retry_account_lease
             retried = await self.service._retry_http_bridge_precreated_request(
                 self.session,

@@ -5,11 +5,18 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import { useAuthStore } from "@/features/auth/hooks/use-auth";
 import { TelemetryConsentDialog } from "@/features/settings/components/telemetry-consent-dialog";
-import i18n from "@/i18n";
 import type { TelemetryConsent } from "@/features/settings/schemas";
+import i18n from "@/i18n";
 import { createTelemetryConsent, createTelemetryPreview } from "@/test/mocks/factories";
 import { server } from "@/test/mocks/server";
 import { renderWithProviders } from "@/test/utils";
+
+const INSTANCE_ID = "00000000-0000-4000-8000-000000000000";
+const OTHER_INSTANCE_ID = "00000000-0000-4000-8000-000000000001";
+
+function telemetryDismissalKey(instanceId: string): string {
+  return `codex-lb.telemetry-consent-dismissed.${instanceId}`;
+}
 
 function undecidedConsent() {
   return createTelemetryConsent({ state: "undecided", source: "default", active: false });
@@ -29,6 +36,11 @@ function reinformedConsent(state: "enabled" | "disabled") {
 describe("TelemetryConsentDialog", () => {
   beforeEach(() => {
     useAuthStore.setState({ canWrite: true });
+    // Dismissal is remembered per browser, so every case starts from a browser
+    // that has not been asked yet.
+    window.localStorage.removeItem(telemetryDismissalKey(INSTANCE_ID));
+    window.localStorage.removeItem(telemetryDismissalKey(OTHER_INSTANCE_ID));
+    window.localStorage.removeItem("codex-lb.telemetry-consent-dismissed");
     server.use(
       http.post("/api/settings/telemetry/notice-ack", () =>
         HttpResponse.json(createTelemetryConsent({ preview: null })),
@@ -36,12 +48,25 @@ describe("TelemetryConsentDialog", () => {
     );
   });
 
-  it("shows both transmitted bodies with both decision actions while undecided", async () => {
+  it("summarizes without dumping the envelope, and reveals both transmitted bodies on request", async () => {
+    const user = userEvent.setup();
     server.use(http.get("/api/settings/telemetry", () => HttpResponse.json(undecidedConsent())));
 
     renderWithProviders(<TelemetryConsentDialog />);
 
     const dialog = await screen.findByRole("dialog", { name: "Anonymous telemetry" });
+    expect(
+      within(dialog).getByText(i18n.t("settings.telemetry.consentDialog.description")),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(i18n.t("settings.telemetry.retentionNotice")),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText(/opt-out notice with this installation/)).toBeVisible();
+    // The wall of JSON stays collapsed until the operator asks for it.
+    expect(within(dialog).queryByText(/"schema_version": 2/)).not.toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "View what is sent" }));
+
     // The heartbeat is the exact transmitted envelope: top-level instance_id
     // and timestamp plus the snapshot under metrics.
     const heartbeat = within(dialog).getByRole("region", { name: "Heartbeat" });
@@ -55,10 +80,6 @@ describe("TelemetryConsentDialog", () => {
     const day = within(dialog).getByRole("region", { name: "Completed day" });
     expect(day).toHaveTextContent('"utc_date": "2026-08-05"');
     expect(day).toHaveTextContent('"sample_count": 3');
-    expect(within(dialog).getByText(i18n.t("settings.telemetry.optOutNotice"))).toBeInTheDocument();
-    expect(
-      within(dialog).getByText(i18n.t("settings.telemetry.retentionNotice")),
-    ).toBeInTheDocument();
     expect(within(dialog).getByRole("button", { name: "Enable telemetry" })).toBeInTheDocument();
     expect(within(dialog).getByRole("button", { name: "Disable telemetry" })).toBeInTheDocument();
     expect(within(dialog).queryByRole("button", { name: "Got it" })).not.toBeInTheDocument();
@@ -67,7 +88,20 @@ describe("TelemetryConsentDialog", () => {
     ).toBeInTheDocument();
   });
 
-  it("persists enabled=true when the operator keeps telemetry enabled", async () => {
+  it("presents both decision actions with equal prominence", async () => {
+    server.use(http.get("/api/settings/telemetry", () => HttpResponse.json(undecidedConsent())));
+
+    renderWithProviders(<TelemetryConsentDialog />);
+
+    const dialog = await screen.findByRole("dialog", { name: "Anonymous telemetry" });
+    const enable = within(dialog).getByRole("button", { name: "Enable telemetry" });
+    const disable = within(dialog).getByRole("button", { name: "Disable telemetry" });
+    // Neither action may be styled as the favoured one: opting out must not
+    // cost more attention than enabling.
+    expect(disable.className).toBe(enable.className);
+  });
+
+  it("persists enabled=true when the operator enables telemetry", async () => {
     const user = userEvent.setup();
     let putBody: unknown = null;
     server.use(
@@ -109,7 +143,7 @@ describe("TelemetryConsentDialog", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 
-  it("closes without persisting a decision when dismissed with Escape", async () => {
+  it("remembers an Escape dismissal without persisting a decision", async () => {
     const user = userEvent.setup();
     let putCalled = false;
     server.use(
@@ -120,13 +154,35 @@ describe("TelemetryConsentDialog", () => {
       }),
     );
 
-    renderWithProviders(<TelemetryConsentDialog />);
+    const { unmount } = renderWithProviders(<TelemetryConsentDialog />);
 
     await screen.findByRole("dialog");
     await user.keyboard("{Escape}");
 
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    // Dismissal is not a decision: consent stays undecided on the backend.
     expect(putCalled).toBe(false);
+    expect(window.localStorage.getItem(telemetryDismissalKey(INSTANCE_ID))).toBe("1");
+
+    unmount();
+    const { queryClient } = renderWithProviders(<TelemetryConsentDialog />);
+
+    // Re-entering the same installation does not ask again.
+    await waitFor(() =>
+      expect(queryClient.getQueryState(["settings", "telemetry"])?.status).toBe("success"),
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("asks again when the browser previously dismissed another installation", async () => {
+    window.localStorage.setItem(telemetryDismissalKey(OTHER_INSTANCE_ID), "1");
+    // The original browser-wide marker must also be ignored.
+    window.localStorage.setItem("codex-lb.telemetry-consent-dismissed", "1");
+    server.use(http.get("/api/settings/telemetry", () => HttpResponse.json(undecidedConsent())));
+
+    renderWithProviders(<TelemetryConsentDialog />);
+
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
   });
 
   it.each(["enabled", "disabled"] as const)(
@@ -143,7 +199,9 @@ describe("TelemetryConsentDialog", () => {
         }),
         http.post("/api/settings/telemetry/notice-ack", async ({ request }) => {
           ackCalled = (await request.json()) !== undefined;
-          return HttpResponse.json(createTelemetryConsent({ state, source: "persisted", active: state === "enabled" }));
+          return HttpResponse.json(
+            createTelemetryConsent({ state, source: "persisted", active: state === "enabled" }),
+          );
         }),
       );
 
@@ -163,7 +221,9 @@ describe("TelemetryConsentDialog", () => {
         '"utc_date": "2026-08-05"',
       );
       // No decision is offered: the persisted one stands as recorded.
-      expect(within(dialog).queryByRole("button", { name: "Enable telemetry" })).not.toBeInTheDocument();
+      expect(
+        within(dialog).queryByRole("button", { name: "Enable telemetry" }),
+      ).not.toBeInTheDocument();
       expect(
         within(dialog).queryByRole("button", { name: "Disable telemetry" }),
       ).not.toBeInTheDocument();
@@ -182,12 +242,17 @@ describe("TelemetryConsentDialog", () => {
     server.use(
       http.get("/api/settings/telemetry", () => {
         reads += 1;
-        // Building the first preview acknowledges the notice server-side, so
-        // every later read of the same installation carries preview: null.
+        // Building the first preview does not acknowledge the notice server-side,
+        // and any later read returning preview: null keeps the latched notice open.
         return HttpResponse.json(
           reads === 1
             ? reinformedConsent("enabled")
-            : createTelemetryConsent({ state: "enabled", source: "persisted", active: true, preview: null }),
+            : createTelemetryConsent({
+                state: "enabled",
+                source: "persisted",
+                active: true,
+                preview: null,
+              }),
         );
       }),
     );
@@ -218,7 +283,12 @@ describe("TelemetryConsentDialog", () => {
     server.use(
       http.get("/api/settings/telemetry", () =>
         HttpResponse.json(
-          createTelemetryConsent({ state: "enabled", source: "persisted", active: true, preview: null }),
+          createTelemetryConsent({
+            state: "enabled",
+            source: "persisted",
+            active: true,
+            preview: null,
+          }),
         ),
       ),
     );
@@ -235,7 +305,12 @@ describe("TelemetryConsentDialog", () => {
     server.use(
       http.get("/api/settings/telemetry", () =>
         HttpResponse.json(
-          createTelemetryConsent({ state: "undecided", source: "default", active: false, preview: null }),
+          createTelemetryConsent({
+            state: "undecided",
+            source: "default",
+            active: false,
+            preview: null,
+          }),
         ),
       ),
     );
@@ -259,7 +334,12 @@ describe("TelemetryConsentDialog", () => {
       server.use(
         http.get("/api/settings/telemetry", () =>
           HttpResponse.json(
-            createTelemetryConsent({ state, source: "env", active, preview: createTelemetryPreview() }),
+            createTelemetryConsent({
+              state,
+              source: "env",
+              active,
+              preview: createTelemetryPreview(),
+            }),
           ),
         ),
       );
@@ -295,8 +375,12 @@ describe("TelemetryConsentDialog", () => {
     expect(requested).toBe(true);
     expect(within(dialog).getByRole("region", { name: "Heartbeat" })).toBeInTheDocument();
     expect(within(dialog).getByRole("region", { name: "Completed day" })).toBeInTheDocument();
-    expect(within(dialog).queryByRole("button", { name: "Enable telemetry" })).not.toBeInTheDocument();
-    expect(within(dialog).queryByRole("button", { name: "Disable telemetry" })).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: "Enable telemetry" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: "Disable telemetry" }),
+    ).not.toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Got it" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(putCalled).toBe(false);

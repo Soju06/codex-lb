@@ -21,7 +21,7 @@ import contextvars
 from collections.abc import Generator, Mapping
 from typing import TYPE_CHECKING, Final
 
-from app.core.config.settings import Settings
+from app.core.config.settings import Settings, inherited_compact_budget_seconds
 
 if TYPE_CHECKING:
     from app.db.models import DashboardSettings
@@ -64,7 +64,10 @@ DASHBOARD_MODE_SETTINGS: Final[tuple[str, ...]] = ("thread_cache_identity_mode",
 # through ``SettingsService``, and the resilience toggles their own task-bound
 # ``ResilienceToggles``; neither is overlaid here).
 DASHBOARD_OVERRIDE_SETTINGS: Final[tuple[str, ...]] = (
-    DASHBOARD_TIMEOUT_SETTINGS + DASHBOARD_SWITCH_SETTINGS + DASHBOARD_MODE_SETTINGS
+    DASHBOARD_TIMEOUT_SETTINGS
+    + DASHBOARD_SWITCH_SETTINGS
+    + DASHBOARD_MODE_SETTINGS
+    + ("proxy_account_lease_ttl_seconds",)
 )
 
 type DashboardOverrideValue = float | bool | str
@@ -100,6 +103,11 @@ class DashboardOverlay:
         if self._applied is not None and self._base is base:
             return self._applied
         applied = base.model_copy(update=dict(self.overrides))
+        if "proxy_account_lease_ttl_seconds" in self.overrides and "compact_request_budget_seconds" not in (
+            applied.model_fields_set
+        ):
+            budget = inherited_compact_budget_seconds(applied.proxy_account_lease_ttl_seconds)
+            object.__setattr__(applied, "compact_request_budget_seconds", budget)
         self._base = base
         self._applied = applied
         return applied

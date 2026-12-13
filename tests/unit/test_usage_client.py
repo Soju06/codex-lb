@@ -4,6 +4,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any, cast
 
 import pytest
@@ -697,6 +698,48 @@ async def test_fetch_usage_retries_resolved_codex_route_retryable_status(monkeyp
     assert len(client.calls) == 2
     assert client.calls[0]["route"] is route
     assert client.calls[1]["route"] is route
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["python", "native", "codex"])
+async def test_fetch_usage_records_successful_attempt_start(monkeypatch, transport) -> None:
+    start = datetime(2026, 11, 30, 12)
+    retry_start = start + timedelta(seconds=1)
+    now = start
+
+    async def sleep(_delay: float) -> None:
+        nonlocal now
+        now = retry_start
+
+    monkeypatch.setattr("app.core.clients.usage.utcnow", lambda: now)
+    monkeypatch.setattr("app.core.clients.usage.asyncio.sleep", sleep)
+    kwargs: dict[str, Any] = {}
+    if transport == "python":
+        kwargs["client"] = StubRetryClient(
+            [StubResponse(503, {}, ""), StubResponse(200, _usage_payload(), "")],
+            UsageClientState(),
+        )
+    elif transport == "native":
+        native = StubNativeClient([StubNativeResponse(503, {}), StubNativeResponse(200, _usage_payload())])
+        monkeypatch.setattr("app.core.clients.usage.discover_native_egress_client", lambda: native)
+    else:
+        kwargs["route"] = ResolvedUpstreamRoute(
+            mode="account_bound",
+            pool_id="pool_1",
+            endpoint=ResolvedProxyEndpoint("ep_1", "http", "proxy.test", 8080),
+        )
+        kwargs["codex_client"] = StubCodexClient([StubCodexResponse(503, {}), StubCodexResponse()])
+
+    data = await fetch_usage(
+        access_token="access-token",
+        account_id="acc_test",
+        base_url="http://usage.test",
+        max_retries=1,
+        allow_direct_egress=True,
+        **kwargs,
+    )
+    assert data.plan_type == "plus"
+    assert data.request_started_at == retry_start
 
 
 @pytest.mark.asyncio

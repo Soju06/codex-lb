@@ -3740,14 +3740,13 @@ class _HTTPBridgeStreamingMixin:
                         recovery_anchor_input_fingerprint = _fingerprint_input_items(recovery_input)
                         recovery_suffix = recovery_input[durable_full_resend_anchor_count:]
                         if (
-                            session.last_completed_output_items_known or session.last_completed_output_items
-                        ) and durable_lookup.latest_response_id == session.last_completed_response_id:
+                            session.last_completed_output_items
+                            and durable_lookup.latest_response_id == session.last_completed_response_id
+                        ):
                             recovery_suffix = _trim_replayed_completed_output_prefix(
                                 recovery_suffix,
                                 session.last_completed_output_items,
                             )
-                        else:
-                            recovery_suffix = _trim_http_bridge_previous_response_input_items(recovery_suffix)
                         recovery_payload = recovery_payload.model_copy(
                             update={
                                 "previous_response_id": durable_lookup.latest_response_id,
@@ -3767,7 +3766,6 @@ class _HTTPBridgeStreamingMixin:
                         if durable_lookup.latest_response_id != session.last_completed_response_id:
                             session.last_pending_tool_calls = {}
                             session.last_completed_output_items = ()
-                            session.last_completed_output_items_known = False
                         session.last_completed_response_id = durable_lookup.latest_response_id
                         session.last_completed_response_account_id = durable_lookup.account_id
                         session.last_completed_input_count = durable_full_resend_anchor_count
@@ -3929,7 +3927,6 @@ class _HTTPBridgeStreamingMixin:
                 # must not trigger interrupted-output injection.
                 session.last_pending_tool_calls = {}
                 session.last_completed_output_items = ()
-                session.last_completed_output_items_known = False
             session.last_completed_response_id = durable_lookup.latest_response_id
             # The durable anchor is owned by the durable session's account, which
             # may differ from this session's account after a failover. Record the
@@ -4089,14 +4086,13 @@ class _HTTPBridgeStreamingMixin:
                 if isinstance(submit_payload.input, list):
                     trimmed_suffix = cast(list[JsonValue], submit_payload.input)
                     if (
-                        session.last_completed_output_items_known or session.last_completed_output_items
-                    ) and effective_payload.previous_response_id == session.last_completed_response_id:
+                        session.last_completed_output_items
+                        and effective_payload.previous_response_id == session.last_completed_response_id
+                    ):
                         trimmed_suffix = _trim_replayed_completed_output_prefix(
                             trimmed_suffix,
                             session.last_completed_output_items,
                         )
-                    else:
-                        trimmed_suffix = _trim_http_bridge_previous_response_input_items(trimmed_suffix)
                     if trimmed_suffix != submit_payload.input:
                         submit_payload = submit_payload.model_copy(update={"input": trimmed_suffix})
                         logger.info(

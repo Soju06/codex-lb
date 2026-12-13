@@ -31,6 +31,7 @@ from app.core.errors import OpenAIErrorEnvelope, OpenAIErrorParam, openai_error
 from app.core.openai.model_registry import get_model_registry
 from app.core.openai.models import OpenAIEvent
 from app.core.openai.parsing import classify_event_type
+from app.core.openai.requests import _normalize_assistant_content
 from app.core.plan_types import account_plan_matches_allowed
 from app.core.resilience.network_recovery import PROCESS_NETWORK_UNAVAILABLE_CODE
 from app.core.resilience.overload import is_local_overload_error_code
@@ -1550,7 +1551,6 @@ class _HTTPBridgeSession:
     last_completed_response_account_id: str | None = None
     last_completed_input_prefix_fingerprint: str | None = None
     last_completed_output_items: tuple[_CompletedOutputItemSignature, ...] = ()
-    last_completed_output_items_known: bool = False
     last_pending_tool_calls: dict[str, str] = field(default_factory=dict)
     durable_session_id: str | None = None
     durable_owner_epoch: int | None = None
@@ -1729,7 +1729,6 @@ class _WebSocketContinuityState:
     # ``_WebSocketRequestState.input_covers_anchor_context``).
     last_completed_input_covers_context: bool = False
     last_completed_output_items: tuple[_CompletedOutputItemSignature, ...] = ()
-    last_completed_output_items_known: bool = False
     last_pending_function_call_ids: list[str] = field(default_factory=list)
     last_pending_tool_call_types: dict[str, str] = field(default_factory=dict)
     responses_lite_model: str | None = None
@@ -2347,8 +2346,11 @@ def _completed_output_item_content_fingerprint(
         return None
     role = item.get("role")
     normalized_role = role if isinstance(role, str) else None
+    normalized_content = (
+        _normalize_assistant_content(content) if item_type == "message" and normalized_role == "assistant" else content
+    )
     encoded = json.dumps(
-        [item_type, normalized_role, content],
+        [item_type, normalized_role, normalized_content],
         ensure_ascii=True,
         sort_keys=True,
         separators=(",", ":"),

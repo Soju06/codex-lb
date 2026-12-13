@@ -10540,6 +10540,23 @@ def test_trim_replayed_completed_output_prefix_matching_priority_and_negative_co
     ]
     assert proxy_service._trim_replayed_completed_output_prefix(untyped_msg_items, (msg_sig,)) == untyped_msg_items[1:]
 
+    # Upstream output_text parts often include `"annotations": []`, which request
+    # validation strips on client replay; content_fingerprint must match across both.
+    annotated_msg_sig = proxy_service._completed_output_item_signature(
+        {
+            "id": "msg_annotated",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "hello", "annotations": []}],
+        }
+    )
+    assert annotated_msg_sig is not None
+    assert (
+        proxy_service._trim_replayed_completed_output_prefix(untyped_msg_items, (annotated_msg_sig,))
+        == untyped_msg_items[1:]
+    )
+
     # Input item carrying a different non-empty id must NOT fall back to content_fingerprint.
     mismatched_id_msg: list[proxy_service.JsonValue] = [
         {
@@ -10715,21 +10732,17 @@ async def test_completed_output_items_cleared_across_response_created_and_resets
         last_completed_response_id="resp_ws_1",
         last_completed_input_count=2,
         last_completed_output_items=(sig,),
-        last_completed_output_items_known=True,
     )
     websocket_helpers_module._retire_websocket_continuity_anchor(continuity_state)
     assert continuity_state.last_completed_output_items == ()
-    assert continuity_state.last_completed_output_items_known is False
 
     continuity_state.last_completed_output_items = (sig,)
-    continuity_state.last_completed_output_items_known = True
     websocket_helpers_module._record_websocket_continuity_completion(
         continuity_state,
         request_state=request_state,
         response_id=None,
     )
     assert continuity_state.last_completed_output_items == ()
-    assert continuity_state.last_completed_output_items_known is False
 
 
 @pytest.mark.asyncio

@@ -775,7 +775,6 @@ def _retire_websocket_continuity_anchor(continuity_state: _WebSocketContinuitySt
     continuity_state.last_completed_input_prefix_fingerprint = None
     continuity_state.last_completed_input_covers_context = False
     continuity_state.last_completed_output_items = ()
-    continuity_state.last_completed_output_items_known = False
     continuity_state.last_pending_function_call_ids = []
     continuity_state.last_pending_tool_call_types = {}
 
@@ -941,7 +940,6 @@ def _record_websocket_continuity_completion(
         continuity_state.last_completed_input_count = 0
         continuity_state.last_completed_input_prefix_fingerprint = None
     continuity_state.last_completed_output_items = tuple(request_state.completed_output_items)
-    continuity_state.last_completed_output_items_known = True
     continuity_state.last_pending_function_call_ids = list(request_state.pending_function_call_ids)
     continuity_state.last_pending_tool_call_types = dict(request_state.pending_tool_call_types)
 

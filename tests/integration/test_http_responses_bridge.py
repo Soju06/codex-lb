@@ -6808,7 +6808,7 @@ async def test_v1_responses_http_bridge_session_anchor_non_tool_and_negative_con
 
 
 @pytest.mark.asyncio
-async def test_v1_responses_http_bridge_durable_reattach_fallback_and_interrupted_tool_trim(
+async def test_v1_responses_http_bridge_durable_reattach_preserves_unproven_suffix_and_trims_interrupted_tool(
     async_client,
     app_instance,
     monkeypatch,
@@ -6924,7 +6924,8 @@ async def test_v1_responses_http_bridge_durable_reattach_fallback_and_interrupte
     )
 
     # Evict the in-memory session while preserving durable state so Turn 2 reattaches
-    # with session.last_completed_output_items == () and relies on fallback trimming.
+    # with session.last_completed_output_items == () and fails closed by preserving
+    # unproven suffix items rather than running heuristic id-based trimming.
     service = get_proxy_service_for_app(app_instance)
     assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
     async with service._http_bridge_lock:
@@ -6954,7 +6955,7 @@ async def test_v1_responses_http_bridge_durable_reattach_fallback_and_interrupte
     )
     turn_2_payload = json.loads(fake_upstream.sent_text[1])
     assert turn_2_payload["previous_response_id"] == "resp_durable_trim_1"
-    assert turn_2_payload["input"] == [ctc_output, user_2]
+    assert turn_2_payload["input"] == [replayed_ctc, ctc_output, user_2]
 
     # Turn 3 interrupts Turn 2's function_call: replayed function_call must be trimmed
     # before the synthetic interrupted function_call_output is injected.

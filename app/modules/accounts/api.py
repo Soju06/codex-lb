@@ -98,11 +98,13 @@ _ACCOUNT_IMPORT_OPENAPI_EXTRA = {
 
 @router.get("", response_model=AccountsResponse)
 async def list_accounts(
+    request: Request,
     principal: DashboardPrincipal = Depends(validate_dashboard_session),
     context: AccountsContext = Depends(get_accounts_context),
 ) -> AccountsResponse:
     accounts = await context.service.list_accounts(
         redact_identity=not principal.has(Permission.ACCOUNTS_WRITE),
+        runtime_provider=get_proxy_service_for_app(request.app).account_runtime_snapshot,
     )
     return AccountsResponse(accounts=accounts)
 
@@ -308,6 +310,11 @@ async def probe_account(
         raise DashboardConflictError(
             f"Probe could not refresh account credentials: {exc.message}",
             code="account_probe_refresh_failed",
+        ) from exc
+    except UpstreamProxyRouteError as exc:
+        raise DashboardUpstreamError(
+            f"Unable to resolve upstream proxy route for account probe: {exc.reason}",
+            code="upstream_proxy_unavailable",
         ) from exc
     if result is None:
         raise DashboardNotFoundError("Account not found", code="account_not_found")

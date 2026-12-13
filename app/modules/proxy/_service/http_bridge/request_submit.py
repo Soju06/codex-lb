@@ -260,6 +260,7 @@ from app.modules.proxy.helpers import (
     _parse_openai_error,
 )
 from app.modules.proxy.load_balancer import (
+    SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED,
     AccountConcurrencyCaps,
     effective_account_concurrency_caps,
     effective_routing_tunables,
@@ -5620,7 +5621,10 @@ class _HTTPBridgeRequestSubmitMixin:
             if isinstance(exc, ProxyResponseError):
                 error = _parse_openai_error(exc.payload)
                 code = _normalize_error_code(error.code if error else None, error.type if error else None)
-                if code == _NO_SECURITY_WORK_AUTHORIZED_ACCOUNTS_CODE and request_state.event_queue is not None:
+                if request_state.event_queue is not None and code in {
+                    _NO_SECURITY_WORK_AUTHORIZED_ACCOUNTS_CODE,
+                    SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED,
+                }:
                     await _enqueue_http_bridge_event(
                         request_state,
                         request_state.event_queue,

@@ -5119,7 +5119,12 @@ async def _select_responses_model_source_with_continuity(
         raw_model=raw_model,
         require_streaming=require_streaming,
     )
-    if source_selection is None:
+    requires_opaque_anchored_turn_state_check = (
+        payload.previous_response_id is not None
+        and turn_state is not None
+        and not proxy_affinity_module._is_synthesized_turn_state(turn_state)
+    )
+    if source_selection is None and not requires_opaque_anchored_turn_state_check:
         if _source_probe_is_guaranteed_miss(api_key, payload.model, raw_model=raw_model):
             return None, False
         disabled = await _select_responses_model_source(
@@ -5155,6 +5160,14 @@ async def _select_responses_model_source_with_continuity(
             # source routing or bypass the direct-path guard.
             if durable_lookup is not None and not continuity_abandoned:
                 payload._codex_lb_turn_state_owner_required = True
+            elif requires_opaque_anchored_turn_state_check:
+                turn_state_owner_account_id = await context.service._resolve_compact_turn_state_owner(
+                    turn_state=turn_state,
+                    api_key=api_key,
+                    fail_on_missing=True,
+                )
+                payload._codex_lb_turn_state_owner_account_id = turn_state_owner_account_id
+                payload._codex_lb_turn_state_owner_lookup_completed = True
             return None, True
         # Preserve the _resolve_compact_turn_state_owner hook for callers/tests
         # that resolve a synthesized turn-state owner via that seam.

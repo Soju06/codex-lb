@@ -894,6 +894,66 @@ def responses_input_suffix_has_response_owned_prefix_settling_output_ids(
     )
 
 
+def responses_untrimmed_suffix_has_same_owner_full_history_context(
+    input_items: list[JsonValue],
+    *,
+    stored_count: int,
+    pending_tool_calls: Mapping[str, str] | None = None,
+) -> bool:
+    """Return whether an untrimmed suffix extending a stored prefix retains prior context.
+
+    Used when codex-lb itself injected ``previous_response_id`` onto an
+    unanchored request and trimmed the matching stored prefix: normal Codex
+    multi-turn histories with mid-conversation developer controls, output
+    annotations, or parallel tool calls can fail the strict account-neutral
+    prefix parser even though the client sent the full history. User-only
+    resends without prior assistant/reasoning/tool-output context still fail
+    closed, and suffix tool outputs settling prefix or manifest calls with
+    response-owned ``id`` fields remain rejected.
+    """
+
+    if stored_count <= 0 or len(input_items) <= stored_count:
+        return False
+    suffix = input_items[stored_count:]
+    has_prior_context = any(
+        isinstance(item, dict)
+        and (
+            (item.get("type") in (None, "message") and item.get("role") == "assistant")
+            or item.get("type") in _TOOL_CALL_TYPE_BY_OUTPUT_TYPE
+            or item.get("type") in {"reasoning", "compaction", "agent_message"}
+        )
+        for item in suffix
+    )
+    if not has_prior_context:
+        return False
+    if _suffix_has_response_owned_prefix_settling_output_ids(
+        suffix,
+        prefix_pending={},
+        pending_tool_calls=pending_tool_calls,
+    ):
+        return False
+    prefix_pending_calls: dict[str, str] = {}
+    for item in input_items[:stored_count]:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        call_id = item.get("call_id")
+        if not isinstance(item_type, str) or not _is_nonblank_string(call_id):
+            continue
+        if item_type in _TOOL_CALL_TYPES:
+            prefix_pending_calls[cast(str, call_id)] = item_type
+        elif (resolved_call_type := _TOOL_CALL_TYPE_BY_OUTPUT_TYPE.get(item_type)) is not None:
+            if prefix_pending_calls.get(cast(str, call_id)) == resolved_call_type:
+                prefix_pending_calls.pop(cast(str, call_id), None)
+    if prefix_pending_calls and _suffix_has_response_owned_prefix_settling_output_ids(
+        suffix,
+        prefix_pending=prefix_pending_calls,
+        pending_tool_calls=pending_tool_calls,
+    ):
+        return False
+    return True
+
+
 def _is_same_owner_agent_message(item: JsonValue) -> bool:
     """Recognize opaque Codex subagent input without claiming account portability."""
     if not isinstance(item, dict) or item.get("type") != "agent_message":

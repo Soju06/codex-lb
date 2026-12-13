@@ -2380,9 +2380,11 @@ class _HTTPBridgeRequestSubmitMixin:
             await self._release_http_bridge_admission_preregistration(session, request_state=request_state)
             if not session.upstream_close_attempted:
                 await self._retire_http_bridge_after_drain_if_ready(session)
+            request_state.awaiting_response_created = False
             raise ProxyResponseError(
                 502,
                 openai_error("upstream_unavailable", "HTTP responses session bridge is retiring"),
+                local_pre_dispatch_refusal=True,
             )
         if session.closed:
             async with session.lifecycle_lock:
@@ -2407,9 +2409,11 @@ class _HTTPBridgeRequestSubmitMixin:
                             cache_key_family=session.key.affinity_kind,
                             model_class=_extract_model_class(session.request_model) if session.request_model else None,
                         )
+                        request_state.awaiting_response_created = False
                         raise ProxyResponseError(
                             502,
                             openai_error("upstream_unavailable", "HTTP responses session bridge is closed"),
+                            local_pre_dispatch_refusal=True,
                         )
                     if current_session is not session:
                         _log_http_bridge_event(
@@ -2452,9 +2456,11 @@ class _HTTPBridgeRequestSubmitMixin:
                             cache_key_family=session.key.affinity_kind,
                             model_class=_extract_model_class(session.request_model) if session.request_model else None,
                         )
+                        request_state.awaiting_response_created = False
                         raise ProxyResponseError(
                             502,
                             openai_error("upstream_unavailable", "HTTP responses session bridge is closed"),
+                            local_pre_dispatch_refusal=True,
                         )
         text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
         request_state.session_previous_gap_ms = int(max(0.0, request_state.started_at - session.last_used_at) * 1000)
@@ -2657,6 +2663,7 @@ class _HTTPBridgeRequestSubmitMixin:
                     raise ProxyResponseError(
                         502,
                         openai_error("upstream_unavailable", "HTTP responses session bridge is closed"),
+                        local_pre_dispatch_refusal=True,
                     )
                 recovery_receipt: DurableBridgeAliasRegistrationReceipt | None = None
                 upstream_send_started = False
@@ -3597,6 +3604,13 @@ class _HTTPBridgeRequestSubmitMixin:
             await _release_websocket_response_create_gate(
                 request_state, session.response_create_gate, scheduler=scheduler_for(self)
             )
+        elif (
+            not request_enqueued
+            and not request_state.response_create_gate_acquired
+            and request_state.response_id is None
+            and request_state.response_event_count == 0
+        ):
+            request_state.awaiting_response_created = False
         if retire_closed_session:
             await self._retire_stale_pending_http_bridge_session(
                 session,
@@ -3725,9 +3739,12 @@ class _HTTPBridgeRequestSubmitMixin:
             _, cancellation = await _await_task_deferring_cancellation(release_task)
             if cancellation is not None:
                 raise cancellation
+            if request_state is not None:
+                request_state.awaiting_response_created = False
             raise ProxyResponseError(
                 502,
                 openai_error("upstream_unavailable", "HTTP responses session bridge is closed"),
+                local_pre_dispatch_refusal=True,
             )
         session.account_lease = lease
 

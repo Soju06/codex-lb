@@ -38,6 +38,7 @@ from app.modules.proxy.replay_safety import (
     responses_payload_is_account_neutral_fresh_replay,
     responses_replay_projection_retains_required_context,
     responses_request_frame_payload,
+    responses_untrimmed_suffix_has_same_owner_full_history_context,
 )
 
 
@@ -7124,3 +7125,61 @@ def test_the_join_canonicalizes_each_item_once_rather_than_once_per_comparison(
     # The chain's questions and its answer, then the client's copy of both plus
     # the new question: one key each, and not one more.
     assert keys_built == (500 + 1) + (500 + 2)
+
+
+def test_untrimmed_suffix_same_owner_full_history_allows_codex_developer_and_tool_history() -> None:
+    prefix: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "start"}]},
+        {"role": "developer", "content": [{"type": "input_text", "text": "<permissions instructions>"}]},
+        {"type": "custom_tool_call", "call_id": "call_pref", "name": "shell", "input": "pwd"},
+        {"type": "custom_tool_call_output", "call_id": "call_pref", "output": "/workspace"},
+    ]
+    suffix: list[JsonValue] = [
+        {
+            "type": "message",
+            "role": "assistant",
+            "phase": "commentary",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Checking files.", "annotations": []}],
+        },
+        {"type": "custom_tool_call", "call_id": "call_new", "name": "shell", "input": "ls"},
+        {"type": "custom_tool_call_output", "call_id": "call_new", "output": "README.md"},
+        {"role": "user", "content": [{"type": "input_text", "text": "mid-turn steer"}]},
+    ]
+    assert (
+        responses_untrimmed_suffix_has_same_owner_full_history_context(
+            [*prefix, *suffix],
+            stored_count=len(prefix),
+        )
+        is True
+    )
+
+
+def test_untrimmed_suffix_same_owner_full_history_rejects_user_only_and_response_owned_output_ids() -> None:
+    prefix: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "turn 1"}]},
+        {"type": "custom_tool_call", "call_id": "call_open", "name": "shell", "input": "pwd"},
+    ]
+    assert (
+        responses_untrimmed_suffix_has_same_owner_full_history_context(
+            [*prefix, {"role": "user", "content": [{"type": "input_text", "text": "turn 2"}]}],
+            stored_count=len(prefix),
+        )
+        is False
+    )
+    assert (
+        responses_untrimmed_suffix_has_same_owner_full_history_context(
+            [
+                *prefix,
+                {
+                    "type": "custom_tool_call_output",
+                    "id": "cto_response_owned",
+                    "call_id": "call_open",
+                    "output": "/workspace",
+                },
+            ],
+            stored_count=len(prefix),
+            pending_tool_calls={"call_open": "custom_tool_call"},
+        )
+        is False
+    )

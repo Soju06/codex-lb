@@ -254,7 +254,7 @@ Use this only for a trusted, loopback-only proxy with API key auth disabled, wit
 3. Keep your existing `[model_providers.codex-lb]` block so you can roll back.
 4. Let active work finish, then fully quit and reopen the desktop app.
 
-To roll back, restore your previous `model_provider` and `openai_base_url` values and restart the app. Changing the provider ID can affect provider-filtered history lists; see [session retagging](#migrating-from-direct-openai-session-retagging).
+To roll back, restore your previous `model_provider` and `openai_base_url` values and restart the app. Changing the provider ID affects provider-filtered history lists: when switching to this `openai` recipe, retag prior `codex-lb` sessions with `--from codex-lb --to openai` (`codex-lb codex-sessions retag --from codex-lb --to openai --dry-run`, then `--yes`); if you roll back to `codex-lb`, use the opposite direction (`--from openai --to codex-lb`). See [session retagging](#migrating-from-direct-openai-session-retagging) for backups and details.
 
 Reported on the macOS desktop app (build 26.1021.31345) with codex-lb 1.24.0. Not verified on other platforms or builds, and native voice was not tested.
 

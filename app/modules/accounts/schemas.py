@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from datetime import datetime
-from typing import List, Literal
+from datetime import date, datetime
+from typing import Annotated, List, Literal
 
-from pydantic import Field, PrivateAttr, field_validator
+from pydantic import AnyUrl, Field, PrivateAttr, TypeAdapter, UrlConstraints, field_validator
 
 from app.modules.shared.schemas import DashboardModel
 
@@ -80,6 +80,8 @@ class AccountAdditionalQuota(DashboardModel):
 
 
 class AccountSummary(DashboardModel):
+    subscription_expires_on: date | None = None
+    seller_url: str | None = None
     account_id: str
     chatgpt_account_id: str | None = None
     email: str
@@ -317,6 +319,42 @@ class AccountAuthExportResponse(DashboardModel):
     tokens: AccountAuthExportTokens
     codex_auth_json: CodexAuthJson
     opencode_auth_json: OpenCodeAuthJson
+
+
+class AccountSubscriptionInfoRequest(DashboardModel):
+    subscription_expires_on: date | None
+    seller_url: str | None = Field(max_length=4096)
+
+    @field_validator("subscription_expires_on", mode="before")
+    @classmethod
+    def validate_date_only(cls, value: object) -> date | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or len(value) != 10:
+            raise ValueError("Expected a date in YYYY-MM-DD format")
+        parsed = date.fromisoformat(value)
+        if parsed.isoformat() != value:
+            raise ValueError("Expected a date in YYYY-MM-DD format")
+        return parsed
+
+    @field_validator("seller_url")
+    @classmethod
+    def validate_seller_url(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        value = value.strip()
+        url = TypeAdapter(
+            Annotated[AnyUrl, UrlConstraints(max_length=4096, allowed_schemes=["http", "https"], host_required=True)]
+        ).validate_python(value)
+        if url.username is not None or url.password is not None:
+            raise ValueError("URL must not contain credentials")
+        return str(url)
+
+
+class AccountSubscriptionInfoResponse(DashboardModel):
+    account_id: str
+    subscription_expires_on: date | None
+    seller_url: str | None
 
 
 class AccountAliasRequest(DashboardModel):

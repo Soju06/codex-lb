@@ -4,7 +4,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Literal, cast
 from uuid import uuid4
 
@@ -709,6 +709,14 @@ class AccountsService:
                 await poller.bump(NAMESPACE_API_KEY)
             request_account_deletion_run()
         return result
+
+    async def set_subscription_info(
+        self,
+        account_id: str,
+        subscription_expires_on: date | None,
+        seller_url: str | None,
+    ) -> bool:
+        return await self._repo.update_subscription_info(account_id, subscription_expires_on, seller_url)
 
     async def set_account_alias(self, account_id: str, alias: str | None) -> bool:
         normalized = alias.strip() if isinstance(alias, str) else None

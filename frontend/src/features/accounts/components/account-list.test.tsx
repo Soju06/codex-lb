@@ -526,7 +526,7 @@ describe("AccountList", () => {
     const scrollRegion = screen.getByTestId("account-list-scroll-region");
 
     expect(scrollRegion).toHaveClass("overflow-y-auto");
-    expect(scrollRegion.parentElement).toHaveClass("max-h-[calc(100dvh-15rem)]");
+    expect(scrollRegion.parentElement).toHaveClass("max-h-[calc(100dvh-14rem)]");
     expect(scrollRegion).not.toHaveClass("max-h-[calc(100dvh-23rem)]");
     expect(scrollRegion).not.toHaveClass("lg:max-h-none");
   });

@@ -35,6 +35,7 @@ from app.core.clients.proxy import (
     _slim_historical_response_content,
     _ws_transport_payload_budget_bytes,
     apply_codex_installation_metadata,
+    sanitize_corrupt_inline_media_in_payload,
 )
 from app.core.config.settings import DEFAULT_HOME_DIR, get_settings
 from app.core.openai.requests import ResponsesRequest
@@ -300,6 +301,7 @@ def _response_create_text(
             or _payload_has_responses_lite_websocket_marker(upstream_payload)
         ),
     )
+    upstream_payload, _corrupt_media_summary = sanitize_corrupt_inline_media_in_payload(upstream_payload)
     return json.dumps(upstream_payload, ensure_ascii=True, separators=(",", ":"))
 
 
@@ -330,6 +332,14 @@ def _response_create_text_with_size_guard(
             or _payload_has_responses_lite_websocket_marker(upstream_payload)
         ),
     )
+    upstream_payload, corrupt_media_summary = sanitize_corrupt_inline_media_in_payload(upstream_payload)
+    if corrupt_media_summary:
+        logger.warning(
+            "Sanitized corrupt inline media in response.create request_id=%s transport=%s %s",
+            request_state.request_id,
+            transport,
+            corrupt_media_summary,
+        )
     text_data = json.dumps(upstream_payload, ensure_ascii=True, separators=(",", ":"))
     payload_size = len(text_data.encode("utf-8"))
     max_bytes = _upstream_response_create_max_bytes()

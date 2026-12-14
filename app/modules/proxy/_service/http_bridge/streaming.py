@@ -26,12 +26,14 @@ from app.core.clients.proxy import (  # noqa: F401
     _ws_transport_payload_budget_bytes,
     filter_inbound_headers,
     is_confirmed_pre_dispatch_transport_error,
+    is_invalid_inline_media_error,
     pop_compact_timeout_overrides,
     pop_stream_timeout_overrides,
     pop_transcribe_timeout_overrides,
     push_compact_timeout_overrides,
     push_stream_timeout_overrides,
     push_transcribe_timeout_overrides,
+    sanitize_corrupt_inline_media_in_input_items,
 )
 from app.core.clients.proxy import codex_control_request as core_codex_control_request  # noqa: F401
 from app.core.clients.proxy import compact_responses as core_compact_responses  # noqa: F401
@@ -4731,11 +4733,23 @@ class _HTTPBridgeStreamingMixin:
                 and _http_bridge_is_previous_response_owner_unavailable(exc)
                 and owner_unavailable_allows_account_neutral_replay(exc)
             )
+            invalid_media_recovery_kind = (
+                is_invalid_inline_media_error(*_proxy_error_code_message(exc))
+                if (
+                    not yielded_any
+                    and request_state.response_event_count == 0
+                    and not request_state.downstream_visible
+                    and isinstance(effective_payload.input, list)
+                    and len(effective_payload.input) > 0
+                )
+                else None
+            )
             if (
                 not should_attempt_previous_response_recovery
                 and not should_rollover_after_context_overflow
                 and not should_attempt_context_overflow_fresh_turn_recovery
                 and not owner_unavailable_mid_session_full_resend
+                and invalid_media_recovery_kind is None
             ):
                 if is_context_overflow:
                     _log_http_bridge_event(
@@ -4829,6 +4843,32 @@ class _HTTPBridgeStreamingMixin:
                 retry_request_stage = "stale_anchor_recover"
                 retry_preferred_account_id = None
                 allow_previous_response_recovery_rebind = False
+            elif invalid_media_recovery_kind is not None:
+                stripped_input, strip_counts = sanitize_corrupt_inline_media_in_input_items(
+                    cast(list[JsonValue], effective_payload.input),
+                    strip_all_audio=(invalid_media_recovery_kind == "audio"),
+                    strip_all_images=(invalid_media_recovery_kind == "image"),
+                )
+                if not strip_counts:
+                    raise
+                logger.warning(
+                    "Upstream rejected inline %s; stripping affected media and retrying request_id=%s %s",
+                    invalid_media_recovery_kind,
+                    request_id,
+                    strip_counts,
+                )
+                await self._reset_http_bridge_session_after_local_terminal_error(
+                    session,
+                    error_code="stream_incomplete",
+                    error_message=_HTTP_BRIDGE_LOCAL_RESET_MESSAGE,
+                    preserve_error=exc,
+                )
+                recovery_path = f"invalid_{invalid_media_recovery_kind}_auto_strip_retry"
+                retry_payload = effective_payload.model_copy(update={"input": stripped_input})
+                retry_previous_response_id = request_state.previous_response_id
+                retry_request_stage = "invalid_media_recover"
+                retry_preferred_account_id = request_state.preferred_account_id or session.account.id
+                allow_previous_response_recovery_rebind = request_state.previous_response_id is not None
             elif owner_unavailable_mid_session_full_resend:
                 failed_session_account_id = session.account.id
                 await retire_durable_owner_best_effort(failed_session_account_id)
@@ -6503,6 +6543,23 @@ class _HTTPBridgeStreamingMixin:
                         # previous_response_not_found rejection (see
                         # app.modules.proxy.api._mask_previous_response_not_found_error).
                         error_message=PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE,
+                    )
+                if (
+                    not yielded_any
+                    and request_state.request_stage != "invalid_media_recover"
+                    and block_event_type in ("response.failed", "error")
+                    and is_invalid_inline_media_error(
+                        _normalize_error_code(
+                            _websocket_event_error_code(block_event_type, block_payload),
+                            _websocket_event_error_type(block_event_type, block_payload),
+                        ),
+                        _websocket_event_error_message(block_event_type, block_payload),
+                    )
+                    is not None
+                ):
+                    raise ProxyResponseError(
+                        400,
+                        _openai_error_envelope_from_response_failed_payload(block_payload),
                     )
                 if (
                     not yielded_any

@@ -132,6 +132,7 @@ from app.modules.proxy.replay_safety import (
     project_responses_input_retaining_prior_output,
     responses_input_suffix_retains_prior_output,
     responses_payload_is_account_neutral_fresh_replay,
+    sanitize_responses_input_for_emergency_cross_account_failover,
 )
 from app.modules.proxy.request_policy import client_reasoning_effort_for_log
 from app.modules.proxy.selection_errors import (
@@ -1829,17 +1830,41 @@ class _StreamingRetryMixin:
             # preferences. Resolve both before selection so a conflict cannot
             # be hidden by whichever source happened to run first. A hard turn
             # state is checked against this required owner by the balancer.
-            preferred_account_id = resolve_required_account_id(
-                ("bridge owner", bridge_required_account_id),
-                ("turn state", turn_state_owner_account_id),
-                ("previous response", preferred_account_id),
-                ("input file", rewritten_file_account_id),
-            )
-            require_preferred_account = (
-                require_preferred_account
-                or turn_state_owner_account_id is not None
-                or bridge_required_account_id is not None
-            )
+            try:
+                preferred_account_id = resolve_required_account_id(
+                    ("bridge owner", bridge_required_account_id),
+                    ("turn state", turn_state_owner_account_id),
+                    ("previous response", preferred_account_id),
+                    ("input file", rewritten_file_account_id),
+                )
+                require_preferred_account = (
+                    require_preferred_account
+                    or turn_state_owner_account_id is not None
+                    or bridge_required_account_id is not None
+                )
+            except ProxyResponseError:
+                if payload.previous_response_id is not None or rewritten_file_account_id is not None:
+                    raise
+                # Full-history unanchored request whose turn-state/bridge sources
+                # drifted across an earlier account rotation: clear stale affinity
+                # and sanitize the payload instead of failing closed with conflict.
+                headers = {k: v for k, v in headers.items() if k.lower() != "x-codex-turn-state"}
+                if verified_fresh_replay_payload is not None:
+                    payload = verified_fresh_replay_payload
+                    verified_fresh_replay_payload = None
+                elif isinstance(payload.input, list) and payload.input:
+                    sanitized_items = sanitize_responses_input_for_emergency_cross_account_failover(
+                        cast(list[Any], payload.input)
+                    )
+                    if sanitized_items:
+                        payload = payload.model_copy(update={"input": sanitized_items})
+                preferred_account_id = None
+                require_preferred_account = False
+                affinity = replace(affinity, reallocate_sticky=True, legacy_codex_session_key=None)
+                logger.info(
+                    "continuity_conflict_resolved_preflight request_id=%s outcome=reallocate_to_healthy_account",
+                    request_id,
+                )
             file_required_preferred_account = rewritten_file_account_id is not None
             for attempt in range(max_attempts):
                 remaining_budget = proxy._remaining_budget_seconds(deadline)
@@ -2224,25 +2249,33 @@ class _StreamingRetryMixin:
                         yield UnattemptedSelectorEvent(line) if selector_proof_unattempted else line
                         return
                     if (
-                        preferred_account_id is not None
+                        (preferred_account_id is not None or selection.error_code == "continuity_owner_conflict")
                         and payload.previous_response_id is None
                         and rewritten_file_account_id is None
-                        and selection.error_code != "continuity_owner_conflict"
                     ):
-                        # Preferred/sticky account is rate-limited or unavailable on a
-                        # self-contained full-history request: fail over immediately to
-                        # another healthy account instead of returning usage_limit_reached.
-                        excluded_account_ids.add(preferred_account_id)
+                        # Preferred/sticky account is rate-limited, unavailable, or
+                        # conflicts with a stale sticky row after an earlier account
+                        # rotation on a self-contained full-history request: sanitize
+                        # and reallocate immediately to a healthy account.
+                        if preferred_account_id is not None and selection.error_code != "continuity_owner_conflict":
+                            excluded_account_ids.add(preferred_account_id)
                         headers = {k: v for k, v in headers.items() if k.lower() != "x-codex-turn-state"}
                         if verified_fresh_replay_payload is not None:
                             payload = verified_fresh_replay_payload
                             verified_fresh_replay_payload = None
+                        elif isinstance(payload.input, list) and payload.input:
+                            sanitized_items = sanitize_responses_input_for_emergency_cross_account_failover(
+                                cast(list[Any], payload.input)
+                            )
+                            if sanitized_items:
+                                payload = payload.model_copy(update={"input": sanitized_items})
                         preferred_account_id = None
                         require_preferred_account = False
-                        affinity = replace(affinity, reallocate_sticky=True)
+                        affinity = replace(affinity, reallocate_sticky=True, legacy_codex_session_key=None)
                         logger.info(
-                            "preferred_account_failover request_id=%s outcome=reallocate_to_healthy_account",
+                            "preferred_account_failover request_id=%s reason=%s outcome=reallocate_to_healthy_account",
                             request_id,
+                            selection.error_code or "owner_unavailable",
                         )
                         continue
                     if (
@@ -2420,9 +2453,24 @@ class _StreamingRetryMixin:
                         excluded_account_ids.add(preferred_account_id)
                         preferred_account_id = None
                         require_preferred_account = False
-                        affinity = replace(affinity, reallocate_sticky=True)
+                        affinity = replace(affinity, reallocate_sticky=True, legacy_codex_session_key=None)
                         logger.info(
                             "cross_transport_verified_fresh_replay request_id=%s outcome=alternate_selected",
+                            request_id,
+                        )
+                    elif payload.previous_response_id is None and rewritten_file_account_id is None:
+                        headers = {k: v for k, v in headers.items() if k.lower() != "x-codex-turn-state"}
+                        if isinstance(payload.input, list) and payload.input:
+                            sanitized_items = sanitize_responses_input_for_emergency_cross_account_failover(
+                                cast(list[Any], payload.input)
+                            )
+                            if sanitized_items:
+                                payload = payload.model_copy(update={"input": sanitized_items})
+                        preferred_account_id = None
+                        require_preferred_account = False
+                        affinity = replace(affinity, reallocate_sticky=True, legacy_codex_session_key=None)
+                        logger.info(
+                            "cross_transport_sanitized_fresh_replay request_id=%s outcome=alternate_selected",
                             request_id,
                         )
                     else:

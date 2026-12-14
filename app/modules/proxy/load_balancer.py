@@ -903,7 +903,7 @@ class LoadBalancer:
                 continuity_owner_no_longer_exists=selection_inputs.error_code == CONTINUITY_OWNER_UNAVAILABLE,
             )
 
-        if owner_lookups.legacy_owner_conflict:
+        if owner_lookups.legacy_owner_conflict and not reallocate_sticky:
             # The required owner came from a file/response/bridge index,
             # while the raw row may be legacy turn-state ownership. Neither
             # source can be discarded or rewritten to resolve a conflict.

@@ -2456,10 +2456,20 @@ class _HTTPBridgeStreamingMixin:
                         api_key=api_key,
                         fail_on_missing=False,
                     )
-            request_state.preferred_account_id = resolve_required_account_id(
-                ("bridge", request_state.preferred_account_id),
-                ("registered turn state", turn_state_owner_account_id),
-            )
+            try:
+                request_state.preferred_account_id = resolve_required_account_id(
+                    ("bridge", request_state.preferred_account_id),
+                    ("registered turn state", turn_state_owner_account_id),
+                )
+            except ProxyResponseError:
+                if payload.previous_response_id is not None or rewritten_file_account_id is not None:
+                    raise
+                # Unanchored full-history turn whose bridge/turn-state owners
+                # drifted across an earlier account rotation: drop stale turn-state
+                # and allow healthy account selection.
+                incoming_turn_state_header = None
+                request_state.preferred_account_id = None
+                turn_state_owner_account_id = None
             # Echoed placeholders can precede any upstream dispatch. A
             # complete account-neutral body needs no missing owner recovered.
             owner_miss_continuation = rewritten_file_account_id is None and not payload_is_account_neutral
@@ -2943,7 +2953,13 @@ class _HTTPBridgeStreamingMixin:
             return _DeadClientAnchorError()
 
         def owner_unavailable_allows_account_neutral_replay(exc: ProxyResponseError) -> bool:
-            if not _http_bridge_is_previous_response_owner_unavailable(exc):
+            is_owner_unavailable = _http_bridge_is_previous_response_owner_unavailable(exc)
+            is_unanchored_owner_conflict = (
+                _proxy_error_code_message(exc)[0] == "continuity_owner_conflict"
+                and payload.previous_response_id is None
+                and rewritten_file_account_id is None
+            )
+            if not is_owner_unavailable and not is_unanchored_owner_conflict:
                 return False
             rejection = classify_account_neutral_replay_rejection()
             if rejection is None:

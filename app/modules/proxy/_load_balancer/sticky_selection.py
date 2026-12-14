@@ -804,8 +804,13 @@ async def run_sticky_selection_path(
                 and not sticky_existing_is_legacy
             )
             cap_spillover_allowed = spill_bare_session_on_account_cap and lease_kind is not None and bare_session_key
-            hard_sticky = isinstance(sticky_existing_account_id, str) and (
-                sticky_existing_is_legacy or (sticky_kind == StickySessionKind.CODEX_SESSION and not bare_session_key)
+            hard_sticky = (
+                not reallocate_sticky
+                and isinstance(sticky_existing_account_id, str)
+                and (
+                    sticky_existing_is_legacy
+                    or (sticky_kind == StickySessionKind.CODEX_SESSION and not bare_session_key)
+                )
             )
             if hard_sticky and required_account_id is not None and sticky_existing_account_id != required_account_id:
                 return _direct_error(

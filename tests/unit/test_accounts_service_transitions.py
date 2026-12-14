@@ -120,9 +120,7 @@ async def test_get_usage_reset_credits_validates_workspace_and_generation(
     # 2. Matching workspace with stale generation (invalidated mid-fetch) skips seeding.
     async def fetch_matching_after_invalidation(_acc: Any) -> UsagePayload:
         await store.invalidate("acc_ws_check")
-        return UsagePayload.model_validate(
-            {"workspace_id": "ws-a", "rate_limit_reset_credits": {"available_count": 3}}
-        )
+        return UsagePayload.model_validate({"workspace_id": "ws-a", "rate_limit_reset_credits": {"available_count": 3}})
 
     monkeypatch.setattr(service, "_fetch_usage_payload_for_reset_credits", fetch_matching_after_invalidation)
     resp2 = await service.get_usage_reset_credits("acc_ws_check")

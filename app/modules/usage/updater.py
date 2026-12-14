@@ -759,8 +759,10 @@ class UsageUpdater:
         before = await self._reset_baseline(account) if check_rollover_reset or allow_rollover_wake else {}
         access_token = access_token_override or self._encryptor.decrypt(account.access_token_encrypted)
         payload: UsagePayload | None = None
+        reset_credits_store = get_rate_limit_reset_credits_store()
         try:
             route = await _resolve_upstream_route_for_account(account, operation="usage_refresh")
+            reset_credits_generation = reset_credits_store.generation(account.id)
             fetch_started_at = utcnow()
             payload = await fetch_usage(
                 access_token=access_token,
@@ -794,6 +796,7 @@ class UsageUpdater:
             access_token = self._encryptor.decrypt(account.access_token_encrypted)
             try:
                 route = await _resolve_upstream_route_for_account(account, operation="usage_refresh")
+                reset_credits_generation = reset_credits_store.generation(account.id)
                 fetch_started_at = utcnow()
                 payload = await fetch_usage(
                     access_token=access_token,
@@ -851,9 +854,10 @@ class UsageUpdater:
             payload.rate_limit_reset_credits is not None
             and payload.rate_limit_reset_credits.available_count is not None
         ):
-            await get_rate_limit_reset_credits_store().seed_available_count(
+            await reset_credits_store.seed_available_count(
                 account.id,
                 payload.rate_limit_reset_credits.available_count,
+                expected_generation=reset_credits_generation,
             )
 
         now_epoch = _now_epoch()

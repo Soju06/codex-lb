@@ -2159,6 +2159,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     ),
                 )
         finally:
+            originating_reader = asyncio.current_task()
             if session.admission_waiter_count > 0 and not force_retire:
                 retry_circuit_detail = None
                 if close_classification == "clean":
@@ -2231,6 +2232,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                             )
                             return False
                         await self._http_bridge_mark_poison_anchor_cleared(session, episode=poison_episode)
+                        if session.upstream_reader is originating_reader:
+                            session.upstream_reader = None
                         await self._retire_stale_pending_http_bridge_session(
                             session,
                             detail=poison_candidate_detail,
@@ -2317,6 +2320,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # no remaining request lifecycle to retry them. Defer
                 # cancellation across the whole retirement like the
                 # admission-waiter branch above, then re-raise it.
+                if session.upstream_reader is originating_reader:
+                    session.upstream_reader = None
                 waiterless_retirement_task = scheduler.create_task(
                     waiterless_retirement,
                     name=f"http-bridge-waiterless-retirement-{session.durable_session_id}",

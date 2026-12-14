@@ -43881,6 +43881,91 @@ async def test_http_bridge_reader_failure_retires_without_waiters_when_notificat
 
 
 @pytest.mark.asyncio
+async def test_http_bridge_reader_failure_clears_self_reader_before_deferred_retirement(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="bridge-reader-self-cancel")
+    session.upstream_reader = asyncio.current_task()
+    service._http_bridge_sessions[session.key] = session
+
+    async def fail_if_called(*args: Any, **kwargs: Any) -> bool:
+        raise AssertionError(f"_await_cancelled_task should not be awaited on self reader: {args} {kwargs}")
+
+    monkeypatch.setattr(http_bridge_helpers_module, "_await_cancelled_task", fail_if_called)
+
+    with caplog.at_level(logging.WARNING):
+        await service._fail_http_bridge_reader_and_maybe_retire(
+            session,
+            error_code="stream_incomplete",
+            error_message="closed",
+        )
+
+    assert session.upstream_reader is None
+    assert session.closed is True
+    assert session.key not in service._http_bridge_sessions
+    assert "Timed out waiting for http bridge upstream reader cancellation" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_reader_failure_poison_task_clears_self_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    pending_state = proxy_service._WebSocketRequestState(
+        request_id="req-reader-poison-self-cancel",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        awaiting_response_created=True,
+        event_queue=asyncio.Queue(),
+        request_text='{"type":"response.create","model":"gpt-5.4","input":"hello"}',
+        transport="http",
+        skip_request_log=True,
+    )
+    session = _make_bridge_session(
+        key_value="bridge-reader-poison-self-cancel",
+        pending_requests=cast(Any, deque([pending_state])),
+        queued_request_count=1,
+    )
+    session.admission_waiter_count = 1
+    session.upstream_reader = asyncio.current_task()
+    service._http_bridge_sessions[session.key] = session
+
+    monkeypatch.setattr(
+        service, "_record_http_bridge_retry_circuit_failure_for_attempt_selection", AsyncMock(return_value=3)
+    )
+    monkeypatch.setattr(
+        service, "_http_bridge_effective_anchor_poison_detail", AsyncMock(return_value="stream_incomplete")
+    )
+    monkeypatch.setattr(service, "_http_bridge_poison_anchor_clear_owed", AsyncMock(return_value=("ep-1", None)))
+    monkeypatch.setattr(
+        http_bridge_upstream_events_module, "_abandon_durable_http_bridge_continuity", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(service, "_http_bridge_mark_poison_anchor_cleared", AsyncMock())
+
+    retire_saw_reader: list[asyncio.Task[None] | None] = []
+
+    async def fake_retire(target: Any, **kwargs: Any) -> None:
+        del kwargs
+        retire_saw_reader.append(target.upstream_reader)
+
+    monkeypatch.setattr(service, "_retire_stale_pending_http_bridge_session", fake_retire)
+
+    await service._fail_http_bridge_reader_and_maybe_retire(
+        session,
+        error_code="stream_incomplete",
+        error_message="closed",
+    )
+
+    assert retire_saw_reader == [None]
+    assert session.upstream_reader is None
+
+
+@pytest.mark.asyncio
 async def test_http_bridge_reader_retirement_skips_concurrent_prewarm_waiter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -46127,6 +46212,51 @@ async def test_prune_idle_http_bridge_sessions_is_a_noop_on_an_empty_registry() 
 
     assert await service.prune_idle_http_bridge_sessions() == 0
     assert not service._background_cleanup_tasks
+
+
+@pytest.mark.asyncio
+async def test_prune_idle_http_bridge_sessions_rotates_aged_sockets_even_when_recently_used() -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    now = time.monotonic()
+
+    aged_idle = _make_bridge_session(key_value="aged-idle-ws")
+    aged_idle.last_used_at = now
+    aged_idle.connected_at = now - (http_bridge_helpers_module._HTTP_BRIDGE_MAX_CONNECTION_AGE_SECONDS + 5.0)
+
+    aged_busy = _make_bridge_session(key_value="aged-busy-ws", queued_request_count=1)
+    aged_busy.last_used_at = now
+    aged_busy.connected_at = now - (http_bridge_helpers_module._HTTP_BRIDGE_MAX_CONNECTION_AGE_SECONDS + 5.0)
+
+    young_idle = _make_bridge_session(key_value="young-idle-ws")
+    young_idle.last_used_at = now
+    young_idle.connected_at = now - 60.0
+
+    synthetic_idle = _make_bridge_session(key_value="synthetic-no-connected-at")
+    synthetic_idle.last_used_at = now
+    synthetic_idle.connected_at = None
+
+    service._http_bridge_sessions[aged_idle.key] = aged_idle
+    service._http_bridge_sessions[aged_busy.key] = aged_busy
+    service._http_bridge_sessions[young_idle.key] = young_idle
+    service._http_bridge_sessions[synthetic_idle.key] = synthetic_idle
+
+    pruned_count = await service.prune_idle_http_bridge_sessions()
+    await asyncio.gather(*service._background_cleanup_tasks)
+
+    assert pruned_count == 1
+    assert aged_idle.key not in service._http_bridge_sessions
+    assert aged_busy.key in service._http_bridge_sessions
+    assert young_idle.key in service._http_bridge_sessions
+    assert synthetic_idle.key in service._http_bridge_sessions
+
+    young_idle.replace_connection(
+        young_idle.account,
+        young_idle.headers,
+        young_idle.upstream,
+        young_idle.access_token_expires_at,
+        connected_at=now + 100.0,
+    )
+    assert young_idle.connected_at == now + 100.0
 
 
 @pytest.mark.asyncio

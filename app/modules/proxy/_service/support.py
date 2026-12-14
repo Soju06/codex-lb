@@ -1487,6 +1487,10 @@ class _HTTPBridgeSession:
     queued_request_count: int
     last_used_at: float
     idle_ttl_seconds: float
+    # Monotonic timestamp when the current upstream WebSocket connected.
+    # Kept ``None`` by default so synthetic unit-test sessions without an
+    # explicit connection timestamp are not unexpectedly age-evicted.
+    connected_at: float | None = None
     # Wakes a reader that began an unbounded receive before the first request
     # was enqueued. The reader keeps one receive task alive across wakeups.
     upstream_reader_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
@@ -1587,12 +1591,16 @@ class _HTTPBridgeSession:
         headers: dict[str, str],
         upstream: UpstreamWebSocket,
         access_token_expires_at: float | None,
+        *,
+        connected_at: float | None = None,
     ) -> None:
         """Replace account-bound transport state as one in-memory operation."""
         self.account = account
         self.headers = headers
         self.upstream = upstream
         self.access_token_expires_at = access_token_expires_at
+        if connected_at is not None:
+            self.connected_at = connected_at
 
     def claim_liveness_settlement(self) -> bool:
         """Claim whole-deque settlement for a liveness-failed submitter.

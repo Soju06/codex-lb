@@ -1930,8 +1930,9 @@ class _HTTPBridgeMixin(
             response_create_gate=asyncio.Semaphore(1),
             queued_request_count=0,
             lifecycle_lock=fast_lock(),
-            last_used_at=clock_for(self).monotonic(),
+            last_used_at=(created_at := clock_for(self).monotonic()),
             idle_ttl_seconds=idle_ttl_seconds,
+            connected_at=created_at,
             codex_session=(affinity.kind == StickySessionKind.CODEX_SESSION or key.affinity_kind == "thread_header"),
             access_token_expires_at=_token_expiry(account, self._encryptor),
             prewarm_lock=fast_lock(),
@@ -2389,7 +2390,13 @@ class _HTTPBridgeMixin(
                     await self._load_balancer.release_account_lease(old_lease)
                     session.account_lease = None
             session.account_lease = selected_account_lease
-            session.replace_connection(account, connect_headers, upstream, _token_expiry(account, self._encryptor))
+            session.replace_connection(
+                account,
+                connect_headers,
+                upstream,
+                _token_expiry(account, self._encryptor),
+                connected_at=clock_for(self).monotonic(),
+            )
             session.catalog_omission_quota_admission = selection.catalog_omission_quota_admission
             session.upstream_control = _WebSocketUpstreamControl()
             session.closed = False

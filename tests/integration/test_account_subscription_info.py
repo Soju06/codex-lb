@@ -59,6 +59,7 @@ async def test_subscription_save_read_clear_and_isolation(async_client):
         (None, "/relative"),
         (None, "https://"),
         (None, "https://user:pass@example.com"),
+        (None, "https://example.com/" + "界" * 600),
     ],
 )
 async def test_subscription_rejects_invalid_input_atomically(async_client, expires, url):
@@ -73,6 +74,7 @@ async def test_subscription_rejects_invalid_input_atomically(async_client, expir
     assert response.status_code == 422, response.text
     async with SessionLocal() as session:
         account = await session.get(Account, account_id)
+        assert account is not None
         assert account.subscription_expires_on is None
         assert account.seller_url is None
 
@@ -82,6 +84,7 @@ async def test_subscription_pending_delete_and_missing(async_client):
     account_id = await seed_account()
     async with SessionLocal() as session:
         account = await session.get(Account, account_id)
+        assert account is not None
         account.delete_requested_at = datetime(2026, 11, 26)
         await session.commit()
     for target in [account_id, "missing"]:
@@ -102,6 +105,7 @@ async def test_subscription_metadata_survives_credential_replacement(async_clien
     account_id = await seed_account()
     async with SessionLocal() as session:
         account = await session.get(Account, account_id)
+        assert account is not None
         account.subscription_expires_on = date(2026, 12, 15)
         account.seller_url = "https://example.com/cabinet"
         await session.commit()
@@ -226,6 +230,8 @@ async def test_subscription_canonical_wins_and_separate_import_starts_empty(asyn
     async with SessionLocal() as session:
         canonical = await session.get(Account, canonical_id)
         duplicate = await session.get(Account, duplicate_id)
+        assert canonical is not None
+        assert duplicate is not None
         for account in (canonical, duplicate):
             account.chatgpt_account_id = "shared-identity"
             account.email = "same@example.com"
@@ -234,15 +240,19 @@ async def test_subscription_canonical_wins_and_separate_import_starts_empty(asyn
         duplicate.seller_url = "https://example.com/duplicate"
         await session.commit()
 
+        access_token_encrypted = canonical.access_token_encrypted
+        refresh_token_encrypted = canonical.refresh_token_encrypted
+        id_token_encrypted = canonical.id_token_encrypted
+
         def credential() -> Account:
             return Account(
                 id=canonical_id,
                 chatgpt_account_id="shared-identity",
                 email="same@example.com",
                 plan_type="plus",
-                access_token_encrypted=canonical.access_token_encrypted,
-                refresh_token_encrypted=canonical.refresh_token_encrypted,
-                id_token_encrypted=canonical.id_token_encrypted,
+                access_token_encrypted=access_token_encrypted,
+                refresh_token_encrypted=refresh_token_encrypted,
+                id_token_encrypted=id_token_encrypted,
                 last_refresh=datetime(2026, 11, 27),
                 status=AccountStatus.ACTIVE,
             )

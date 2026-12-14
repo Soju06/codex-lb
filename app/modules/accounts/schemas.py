@@ -348,7 +348,10 @@ class AccountSubscriptionInfoRequest(DashboardModel):
         ).validate_python(value)
         if url.username is not None or url.password is not None:
             raise ValueError("URL must not contain credentials")
-        return str(url)
+        normalized = str(url)
+        if len(normalized) > 4096:
+            raise ValueError("Normalized URL exceeds maximum length of 4096 characters")
+        return normalized
 
 
 class AccountSubscriptionInfoResponse(DashboardModel):

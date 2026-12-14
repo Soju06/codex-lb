@@ -10,10 +10,18 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("accounts", sa.Column("subscription_expires_on", sa.Date(), nullable=True))
-    op.add_column("accounts", sa.Column("seller_url", sa.Text(), nullable=True))
+    inspector = sa.inspect(op.get_bind())
+    existing_columns = {column["name"] for column in inspector.get_columns("accounts")}
+    if "subscription_expires_on" not in existing_columns:
+        op.add_column("accounts", sa.Column("subscription_expires_on", sa.Date(), nullable=True))
+    if "seller_url" not in existing_columns:
+        op.add_column("accounts", sa.Column("seller_url", sa.Text(), nullable=True))
 
 
 def downgrade() -> None:
-    op.drop_column("accounts", "seller_url")
-    op.drop_column("accounts", "subscription_expires_on")
+    inspector = sa.inspect(op.get_bind())
+    existing_columns = {column["name"] for column in inspector.get_columns("accounts")}
+    if "seller_url" in existing_columns:
+        op.drop_column("accounts", "seller_url")
+    if "subscription_expires_on" in existing_columns:
+        op.drop_column("accounts", "subscription_expires_on")

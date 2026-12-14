@@ -210,3 +210,21 @@ async def test_set_if_generation_accepts_compatible_count_seed_and_rejects_incom
     await store.invalidate("acc_c")
     assert not await store.set_if_generation("acc_c", detailed, gen3)
     assert store.get("acc_c") is None
+
+
+@pytest.mark.asyncio
+async def test_seed_available_count_clears_stale_non_available_credits_when_positive() -> None:
+    store = RateLimitResetCreditsStore()
+    await store.set(
+        "acc_a",
+        RateLimitResetCreditsSnapshot(
+            available_count=0,
+            credits=[_credit("old_redeemed", expires_at="2026-06-20T00:00:00Z", status="redeemed")],
+        ),
+    )
+
+    assert await store.seed_available_count("acc_a", 1)
+    seeded = store.get("acc_a")
+    assert seeded is not None
+    assert seeded.available_count == 1
+    assert seeded.credits == []

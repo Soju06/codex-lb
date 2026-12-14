@@ -53,7 +53,7 @@ class RateLimitResetCreditsStore:
                 base_generation = prior_window[0]
             else:
                 base_generation = current_generation
-            if existing is None or count == 0:
+            if existing is None or count == 0 or not any(credit.status == "available" for credit in existing.credits):
                 self._snapshots[account_id] = RateLimitResetCreditsSnapshot(available_count=count)
             else:
                 self._snapshots[account_id] = existing.model_copy(update={"available_count": count})

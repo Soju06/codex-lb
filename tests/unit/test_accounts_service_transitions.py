@@ -144,3 +144,37 @@ async def test_get_usage_reset_credits_validates_workspace_and_generation(
     cached = store.get("acc_ws_check")
     assert cached is not None
     assert cached.available_count == 2
+
+    # 4. Legacy account without workspace_id skips seeding if another account owns the slot.
+    legacy_account = SimpleNamespace(
+        id="acc_legacy",
+        email="legacy@example.com",
+        status=AccountStatus.ACTIVE,
+        chatgpt_account_id="cgpt-1",
+        workspace_id=None,
+        delete_requested_at=None,
+    )
+    repo.get_by_id.return_value = legacy_account
+    repo.workspace_slot_taken = AsyncMock(return_value=True)
+    monkeypatch.setattr(
+        service,
+        "_fetch_usage_payload_for_reset_credits",
+        AsyncMock(
+            return_value=UsagePayload.model_validate(
+                {"workspace_id": "ws-taken", "rate_limit_reset_credits": {"available_count": 4}}
+            )
+        ),
+    )
+    resp4 = await service.get_usage_reset_credits("acc_legacy")
+    assert resp4 is not None
+    assert resp4.rate_limit_reset_credits.available_count == 4
+    assert store.get("acc_legacy") is None
+
+    # 5. Legacy account without workspace_id seeds when slot is unclaimed.
+    repo.workspace_slot_taken = AsyncMock(return_value=False)
+    resp5 = await service.get_usage_reset_credits("acc_legacy")
+    assert resp5 is not None
+    assert resp5.rate_limit_reset_credits.available_count == 4
+    legacy_cached = store.get("acc_legacy")
+    assert legacy_cached is not None
+    assert legacy_cached.available_count == 4

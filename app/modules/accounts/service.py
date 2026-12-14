@@ -299,6 +299,15 @@ class AccountsService:
         workspace_matches = not (
             account_workspace_id and payload_workspace_id and account_workspace_id != payload_workspace_id
         )
+        if workspace_matches and payload_workspace_id and not account_workspace_id:
+            workspace_slot_taken = getattr(self._repo, "workspace_slot_taken", None)
+            if callable(workspace_slot_taken) and await workspace_slot_taken(
+                account_id=account.id,
+                email=account.email,
+                chatgpt_account_id=account.chatgpt_account_id,
+                workspace_id=payload_workspace_id,
+            ):
+                workspace_matches = False
         if available_count is not None:
             if workspace_matches:
                 await reset_credits_store.seed_available_count(

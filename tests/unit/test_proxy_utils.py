@@ -51672,6 +51672,39 @@ def test_owner_forward_failure_allows_local_recovery_only_for_safe_outcomes() ->
     )
 
 
+@pytest.mark.parametrize(
+    ("retry_after_header", "retry_after_seconds"),
+    [("12", 12), (None, None)],
+)
+def test_owner_forward_request_error_keeps_retry_after(
+    retry_after_header: str | None,
+    retry_after_seconds: int | None,
+) -> None:
+    """The service wrapper keeps the owner's retry delay (issue #2388)."""
+    from app.modules.proxy._service.http_bridge.owner_forwarding import (
+        _OwnerForwardOutcome,
+        _OwnerForwardRequestError,
+    )
+
+    source = proxy_module.ProxyResponseError(
+        503,
+        openai_error("upstream_request_timeout", "Stale-anchor replay was suppressed; retry the request."),
+        failure_phase="owner_forward_status",
+        failure_detail="owner_forward_non_200",
+        upstream_status_code=503,
+        local_pre_dispatch_refusal=True,
+        retry_after_seconds=retry_after_seconds,
+        retry_after_header=retry_after_header,
+    )
+
+    wrapped = _OwnerForwardRequestError(source, outcome=_OwnerForwardOutcome.RECEIVER_REJECTED)
+
+    assert wrapped.status_code == 503
+    assert wrapped.local_pre_dispatch_refusal is True
+    assert wrapped.retry_after_header == retry_after_header
+    assert wrapped.retry_after_seconds == retry_after_seconds
+
+
 @pytest.mark.asyncio
 async def test_forwarded_receiver_cleanup_handoff_timeout_returns_503() -> None:
     async def never_ready() -> AsyncIterator[str]:

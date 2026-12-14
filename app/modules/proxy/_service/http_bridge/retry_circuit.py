@@ -564,6 +564,7 @@ class _HTTPBridgeRetryCircuitMixin:
                 state = self._http_bridge_retry_circuits.get(key)
                 if (
                     state is not None
+                    and state.last_detail != _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
                     and clock_for(self).monotonic() - state.last_durable_load_monotonic
                     <= _HTTP_BRIDGE_RETRY_CIRCUIT_BASE_BACKOFF_SECONDS
                 ):
@@ -2702,6 +2703,48 @@ class _HTTPBridgeRetryCircuitMixin:
         finally:
             key_lock.release()
 
+    async def _reconcile_local_transitional_tombstone(
+        self: Any,
+        key: _HTTPBridgeSessionKey,
+        *,
+        expected_updated_at_epoch: float | None,
+        expected_consecutive_failures: int | None,
+        new_detail: str | None,
+    ) -> None:
+        """Align cached local circuit state after a transitional tombstone settles."""
+        if key.strength != "hard":
+            return
+        async with self._http_bridge_retry_circuit_lock:
+            now_monotonic = clock_for(self).monotonic()
+            self._http_bridge_retry_circuit_reconcile_watermarks[key] = now_monotonic
+            state = self._http_bridge_retry_circuits.get(key)
+            if state is None or state.last_detail != _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL:
+                return
+            if state.last_failure_monotonic > state.last_durable_load_monotonic:
+                return
+            if expected_updated_at_epoch is not None and state.persisted_updated_at_epoch not in (
+                0.0,
+                expected_updated_at_epoch,
+            ):
+                return
+            if (
+                expected_consecutive_failures is not None
+                and state.consecutive_failures != expected_consecutive_failures
+            ):
+                return
+            if (
+                new_detail is None
+                and state.consecutive_failures == 0
+                and not self._http_bridge_retry_circuit_has_active_half_open_lease(state, now=now_monotonic)
+            ):
+                self._http_bridge_retry_circuits.pop(key, None)
+                self._http_bridge_retry_circuit_loaded_keys.discard(key)
+                self._http_bridge_retry_circuit_persisted_keys.discard(key)
+                return
+            state.last_detail = new_detail
+            if new_detail is None:
+                state.durable_reset_generation += 1
+
     async def _http_bridge_reconcile_transitional_tombstone(self: Any, session: _HTTPBridgeSession) -> None:
         """Rewrite a lingering transitional tombstone off the row's own values.
 
@@ -2722,7 +2765,16 @@ class _HTTPBridgeRetryCircuitMixin:
                     api_key_id=session.key.api_key_id,
                 )
                 if row is None or row.last_detail != _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL:
+                    await self._reconcile_local_transitional_tombstone(
+                        session.key,
+                        expected_updated_at_epoch=None,
+                        expected_consecutive_failures=None,
+                        new_detail=row.last_detail if row is not None else None,
+                    )
                     return
+                new_detail = (
+                    None if row.consecutive_failures == 0 else _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_SUPERSEDED_DETAIL
+                )
                 rewrote = await self._durable_bridge.supersede_retry_circuit_detail(
                     session_key_kind=session.key.affinity_kind,
                     session_key_value=session.key.affinity_key,
@@ -2730,11 +2782,15 @@ class _HTTPBridgeRetryCircuitMixin:
                     expected_updated_at_epoch=row.updated_at_epoch,
                     expected_consecutive_failures=row.consecutive_failures,
                     expected_last_detail=_HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL,
-                    last_detail=(
-                        None if row.consecutive_failures == 0 else _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_SUPERSEDED_DETAIL
-                    ),
+                    last_detail=new_detail,
                 )
                 if rewrote:
+                    await self._reconcile_local_transitional_tombstone(
+                        session.key,
+                        expected_updated_at_epoch=row.updated_at_epoch,
+                        expected_consecutive_failures=row.consecutive_failures,
+                        new_detail=new_detail,
+                    )
                     return
             except Exception:
                 if reconcile_attempt == 0:
@@ -2782,6 +2838,13 @@ class _HTTPBridgeRetryCircuitMixin:
                     # would leave the freshly committed anchor rejected on
                     # every replica. Reconcile on the row's own values.
                     await self._http_bridge_reconcile_transitional_tombstone(session)
+                elif promoted:
+                    await self._reconcile_local_transitional_tombstone(
+                        session.key,
+                        expected_updated_at_epoch=base_epoch,
+                        expected_consecutive_failures=base_count,
+                        new_detail=_HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_SUPERSEDED_DETAIL,
+                    )
                 return
             except Exception:
                 # One immediate retry covers a transient durable blip: a

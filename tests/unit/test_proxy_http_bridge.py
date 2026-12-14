@@ -54254,6 +54254,92 @@ async def test_the_tombstone_erase_retries_a_transient_failure(
 
 
 @pytest.mark.asyncio
+async def test_reconcile_transitional_tombstone_clears_cached_in_memory_tombstone() -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="bridge-reconcile-clears-local-tombstone")
+    row_epoch = time.time() - 10.0
+    state = http_bridge_retry_circuit_module._HTTPBridgeRetryCircuitState(last_touched_monotonic=time.monotonic())
+    state.consecutive_failures = 0
+    state.last_detail = "anchor_abandoned"
+    state.persisted_updated_at_epoch = row_epoch
+    cast(Any, service)._http_bridge_retry_circuits[session.key] = state
+    cast(Any, service)._http_bridge_retry_circuit_loaded_keys.add(session.key)
+    cast(Any, service)._http_bridge_retry_circuit_persisted_keys.add(session.key)
+    settled_row = SimpleNamespace(
+        consecutive_failures=0,
+        cooldown_until_epoch=0.0,
+        last_detail="anchor_abandoned",
+        updated_at_epoch=row_epoch,
+    )
+    supersede = AsyncMock(return_value=True)
+    service._durable_bridge = SimpleNamespace(
+        lookup_retry_circuit=AsyncMock(return_value=settled_row),
+        supersede_retry_circuit_detail=supersede,
+    )
+
+    await service._http_bridge_reconcile_transitional_tombstone(session)
+
+    supersede.assert_awaited_once()
+    assert session.key not in cast(Any, service)._http_bridge_retry_circuits
+    assert session.key not in cast(Any, service)._http_bridge_retry_circuit_loaded_keys
+    assert cast(Any, service)._http_bridge_retry_circuit_reconcile_watermarks[session.key] > 0.0
+
+
+@pytest.mark.asyncio
+async def test_promote_transitional_supersession_updates_local_tombstone_detail() -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="bridge-promote-updates-local-tombstone")
+    row_epoch = time.time() - 15.0
+    state = http_bridge_retry_circuit_module._HTTPBridgeRetryCircuitState(last_touched_monotonic=time.monotonic())
+    state.consecutive_failures = 2
+    state.last_detail = "anchor_abandoned"
+    state.persisted_updated_at_epoch = row_epoch
+    cast(Any, service)._http_bridge_retry_circuits[session.key] = state
+    supersede = AsyncMock(return_value=True)
+    service._durable_bridge = SimpleNamespace(supersede_retry_circuit_detail=supersede)
+
+    await service._http_bridge_promote_transitional_supersession(
+        session,
+        (state, "stream_incomplete", None, row_epoch, 2, True),
+    )
+
+    supersede.assert_awaited_once()
+    assert state.last_detail == "anchor_superseded"
+    assert cast(Any, service)._http_bridge_retry_circuit_reconcile_watermarks[session.key] > 0.0
+
+
+@pytest.mark.asyncio
+async def test_planning_load_bypasses_cache_for_transitional_tombstone() -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="bridge-planning-bypasses-tombstone-cache")
+    now_monotonic = time.monotonic()
+    row_epoch = time.time() - 5.0
+    state = http_bridge_retry_circuit_module._HTTPBridgeRetryCircuitState(last_touched_monotonic=now_monotonic)
+    state.consecutive_failures = 1
+    state.last_detail = "anchor_abandoned"
+    state.persisted_updated_at_epoch = row_epoch
+    state.last_durable_load_monotonic = now_monotonic
+    cast(Any, service)._http_bridge_retry_circuits[session.key] = state
+    cast(Any, service)._http_bridge_retry_circuit_loaded_keys.add(session.key)
+    promoted_row = SimpleNamespace(
+        consecutive_failures=1,
+        cooldown_until_epoch=0.0,
+        last_detail="anchor_superseded",
+        updated_at_epoch=row_epoch + 1.0,
+    )
+    lookup = AsyncMock(return_value=promoted_row)
+    service._durable_bridge = SimpleNamespace(
+        lookup_retry_circuit=lookup,
+        persist_retry_circuit=AsyncMock(return_value=None),
+    )
+
+    await service._ensure_http_bridge_retry_circuit_loaded_for_key(session.key, request_model="gpt-5.4")
+
+    lookup.assert_awaited_once()
+    assert cast(Any, service)._http_bridge_retry_circuits[session.key].last_detail == "anchor_superseded"
+
+
+@pytest.mark.asyncio
 async def test_a_failed_internal_retry_hands_the_claimed_probe_back() -> None:
     # The retry path's admission gate can claim the half-open probe; a
     # retry that then finds no retryable candidate (or fails before any

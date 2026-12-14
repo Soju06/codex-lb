@@ -4428,11 +4428,22 @@ class _HTTPBridgeUpstreamEventsMixin:
                 )
             if alias_registered and anchor_advance_supersession is not None:
                 await self._http_bridge_promote_transitional_supersession(session, anchor_advance_supersession)
-            if alias_registered and not completion_circuit_settlement_failed and completion_settles_onto_tombstone:
+            upgraded_to_tombstone = False
+            pending_reconcile = getattr(self, "_http_bridge_retry_circuit_pending_tombstone_reconcile_keys", None)
+            if pending_reconcile is not None:
+                async with self._http_bridge_retry_circuit_lock:
+                    upgraded_to_tombstone = session.key in pending_reconcile
+                    pending_reconcile.discard(session.key)
+            if (
+                alias_registered
+                and not completion_circuit_settlement_failed
+                and (completion_settles_onto_tombstone or upgraded_to_tombstone)
+            ):
                 # The fresh anchor committed: erase the transitional
-                # tombstone the settle left, fenced on the row's own
-                # values, with one reconcile round covering both a
-                # transient durable blip and a CAS miss under a sticky
+                # tombstone the settle left (whether seen pre-settle or
+                # upgraded inside ``_clear_http_bridge_retry_circuit``), fenced
+                # on the row's own values, with one reconcile round covering
+                # both a transient durable blip and a CAS miss under a sticky
                 # concurrent strike.
                 await self._http_bridge_reconcile_transitional_tombstone(session)
             if (

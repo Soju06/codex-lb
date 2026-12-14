@@ -253,6 +253,7 @@ def _initialize_http_bridge_retry_circuit(service: Any, reset_transient_cache: A
     # began before the settlement cannot adopt the pre-settlement row into
     # a fresh state and resurrect the settled cooldown.
     service._http_bridge_retry_circuit_reconcile_watermarks = {}
+    service._http_bridge_retry_circuit_pending_tombstone_reconcile_keys = set()
     # Timestamped negative cache for confirmed durable misses: healthy hard
     # keys have no circuit row, and without this every planning pass pays a
     # durable read on top of the submit-time load. Entries live for the
@@ -2710,15 +2711,17 @@ class _HTTPBridgeRetryCircuitMixin:
         expected_updated_at_epoch: float | None,
         expected_consecutive_failures: int | None,
         new_detail: str | None,
+        observed_at_monotonic: float | None = None,
     ) -> None:
         """Align cached local circuit state after a transitional tombstone settles."""
         if key.strength != "hard":
             return
         async with self._http_bridge_retry_circuit_lock:
             now_monotonic = clock_for(self).monotonic()
-            self._http_bridge_retry_circuit_reconcile_watermarks[key] = now_monotonic
             state = self._http_bridge_retry_circuits.get(key)
             if state is None or state.last_detail != _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL:
+                return
+            if observed_at_monotonic is not None and state.last_durable_load_monotonic > observed_at_monotonic:
                 return
             if state.last_failure_monotonic > state.last_durable_load_monotonic:
                 return
@@ -2732,6 +2735,7 @@ class _HTTPBridgeRetryCircuitMixin:
                 and state.consecutive_failures != expected_consecutive_failures
             ):
                 return
+            self._http_bridge_retry_circuit_reconcile_watermarks[key] = now_monotonic
             if (
                 new_detail is None
                 and state.consecutive_failures == 0
@@ -2759,6 +2763,7 @@ class _HTTPBridgeRetryCircuitMixin:
         """
         for reconcile_attempt in range(2):
             try:
+                lookup_started_monotonic = clock_for(self).monotonic()
                 row = await self._durable_bridge.lookup_retry_circuit(
                     session_key_kind=session.key.affinity_kind,
                     session_key_value=session.key.affinity_key,
@@ -2770,6 +2775,7 @@ class _HTTPBridgeRetryCircuitMixin:
                         expected_updated_at_epoch=None,
                         expected_consecutive_failures=None,
                         new_detail=row.last_detail if row is not None else None,
+                        observed_at_monotonic=lookup_started_monotonic,
                     )
                     return
                 new_detail = (
@@ -2907,6 +2913,10 @@ class _HTTPBridgeRetryCircuitMixin:
         local_failure_fence: int | None = None,
     ) -> bool:
         key = session.key
+        pending_reconcile = getattr(self, "_http_bridge_retry_circuit_pending_tombstone_reconcile_keys", None)
+        if pending_reconcile is not None:
+            async with self._http_bridge_retry_circuit_lock:
+                pending_reconcile.discard(key)
         durable_load_succeeded = await self._load_http_bridge_retry_circuit(
             session, local_failure_fence=local_failure_fence
         )
@@ -3034,6 +3044,7 @@ class _HTTPBridgeRetryCircuitMixin:
             # reserved for a worker that at least carries a local episode;
             # with nothing observed, the settlement stays owed.
             return False
+        tombstone_stranded = False
         try:
             # Clearing is idempotent and must be attempted even when the
             # preceding lookup failed; a successful request should settle
@@ -3047,6 +3058,8 @@ class _HTTPBridgeRetryCircuitMixin:
                 expected_consecutive_failures=expected_consecutive_failures,
                 reset_detail=settled_detail,
             )
+            if reset_matched and settled_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL:
+                tombstone_stranded = True
             if reset_matched is False and expected_updated_at_epoch is not None:
                 # The fenced reset matched no row: another writer moved it
                 # after this worker's lookup. This settlement carries the
@@ -3063,6 +3076,8 @@ class _HTTPBridgeRetryCircuitMixin:
                 if moved is None or moved.consecutive_failures <= 0:
                     # The moved row was purged or already reset: settled.
                     reset_matched = True
+                    if moved is not None and moved.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL:
+                        tombstone_stranded = True
                 elif (
                     expected_admission_generation is not None
                     and moved.updated_at_epoch == expected_updated_at_epoch
@@ -3098,6 +3113,15 @@ class _HTTPBridgeRetryCircuitMixin:
                     # whose own evidence outranks any concurrent strike.
                     pass
                 else:
+                    if (
+                        settled_detail is None
+                        and not settled_detail_authoritative
+                        and (
+                            _http_bridge_anchor_poison_detail(moved.last_detail) is not None
+                            or moved.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
+                        )
+                    ):
+                        settled_detail = _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
                     reset_matched = await self._durable_bridge.clear_retry_circuit(
                         session_key_kind=key.affinity_kind,
                         session_key_value=key.affinity_key,
@@ -3107,6 +3131,8 @@ class _HTTPBridgeRetryCircuitMixin:
                         expected_consecutive_failures=moved.consecutive_failures,
                         reset_detail=settled_detail,
                     )
+                    if reset_matched and settled_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL:
+                        tombstone_stranded = True
             if reset_matched is False and expected_updated_at_epoch is not None:
                 # Two fenced attempts both matched nothing: the row is
                 # moving faster than this settlement can chase it, so
@@ -3140,6 +3166,11 @@ class _HTTPBridgeRetryCircuitMixin:
                     # or reset by another writer while this settlement was
                     # missing its fences.
                     reset_matched = True
+                    if (
+                        surviving is not None
+                        and surviving.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
+                    ):
+                        tombstone_stranded = True
                 else:
                     async with self._http_bridge_retry_circuit_lock:
                         if state is not None and self._http_bridge_retry_circuits.get(key) is None:
@@ -3215,6 +3246,8 @@ class _HTTPBridgeRetryCircuitMixin:
             # state present here was resurrected by exactly such a load —
             # drop it with the same fence.
             self._http_bridge_retry_circuit_reconcile_watermarks[key] = clock_for(self).monotonic()
+            if pending_reconcile is not None and tombstone_stranded:
+                pending_reconcile.add(key)
             resurrected = self._http_bridge_retry_circuits.get(key)
             if (
                 resurrected is not None

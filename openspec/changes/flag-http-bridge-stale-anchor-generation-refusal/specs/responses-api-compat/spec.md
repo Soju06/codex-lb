@@ -26,3 +26,5 @@ Delivery to native clients follows the existing local refusal rule.
 - **GIVEN** the suppression is raised on the owner instance of a forwarded turn
 - **WHEN** the origin instance rebuilds the owner's error response
 - **THEN** the rebuilt error carries the owner's `Retry-After` value
+- **AND** the error the owner forward raises to the origin's service keeps
+  that value

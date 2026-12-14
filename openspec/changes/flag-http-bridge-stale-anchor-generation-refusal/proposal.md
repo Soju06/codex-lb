@@ -34,8 +34,9 @@ never left the process.
   suppression. Status, code, message, `Retry-After`, and the
   `stale_anchor_replay_generation_suppressed` log event are unchanged.
 - When an internal bridge forward rebuilds an owner's non-200 response, keep
-  the owner's `Retry-After` header on the rebuilt error. Without it, a
-  suppression raised on the owner reaches the origin's client as a 503 with
+  the owner's `Retry-After` header on the rebuilt error, and carry it through
+  the owner-forward service wrapper (`_OwnerForwardRequestError`). Without it,
+  a suppression raised on the owner reaches the origin's client as a 503 with
   no retry delay.
 
 ## Capabilities
@@ -47,10 +48,12 @@ never left the process.
 
 ## Impact
 
-`app/modules/proxy/_service/http_bridge/request_submit.py` and
-`app/modules/proxy/http_bridge_forwarding.py`, with unit regressions in
-`tests/unit/test_proxy_http_bridge.py` and
-`tests/unit/test_http_bridge_forwarding.py`. Delivery of flagged errors to
+`app/modules/proxy/_service/http_bridge/request_submit.py`,
+`app/modules/proxy/http_bridge_forwarding.py`, and
+`app/modules/proxy/_service/http_bridge/owner_forwarding.py`, with unit
+regressions in `tests/unit/test_proxy_http_bridge.py`,
+`tests/unit/test_http_bridge_forwarding.py`, and
+`tests/unit/test_proxy_utils.py`. Delivery of flagged errors to
 native clients, both before and after the downstream commit and across the
 internal owner forward, already exists from #2387 and is not changed here.
 

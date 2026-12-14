@@ -1847,10 +1847,10 @@ async def test_owner_forward_non_200_carries_local_refusal_provenance(
 
 
 @pytest.mark.parametrize(
-    ("owner_headers", "expected_retry_after"),
+    ("owner_headers", "expected_retry_after", "expected_retry_after_seconds"),
     [
-        ({HTTP_BRIDGE_LOCAL_PRE_DISPATCH_REFUSAL_HEADER: "1", "Retry-After": "12"}, "12"),
-        ({HTTP_BRIDGE_LOCAL_PRE_DISPATCH_REFUSAL_HEADER: "1"}, None),
+        ({HTTP_BRIDGE_LOCAL_PRE_DISPATCH_REFUSAL_HEADER: "1", "Retry-After": "12"}, "12", 12),
+        ({HTTP_BRIDGE_LOCAL_PRE_DISPATCH_REFUSAL_HEADER: "1"}, None, None),
     ],
 )
 @pytest.mark.asyncio
@@ -1858,6 +1858,7 @@ async def test_owner_forward_non_200_carries_retry_after(
     monkeypatch: pytest.MonkeyPatch,
     owner_headers: dict[str, str],
     expected_retry_after: str | None,
+    expected_retry_after_seconds: int | None,
 ) -> None:
     """A rebuilt owner refusal keeps the owner's Retry-After (issue #2388).
 
@@ -1923,6 +1924,7 @@ async def test_owner_forward_non_200_carries_retry_after(
     assert exc_info.value.payload["error"]["code"] == "upstream_request_timeout"
     assert exc_info.value.local_pre_dispatch_refusal is True
     assert exc_info.value.retry_after_header == expected_retry_after
+    assert exc_info.value.retry_after_seconds == expected_retry_after_seconds
 
 
 @pytest.mark.asyncio

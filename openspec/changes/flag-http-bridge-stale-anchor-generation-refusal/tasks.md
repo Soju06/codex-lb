@@ -7,6 +7,7 @@
       status, code, message, and `Retry-After` unchanged.
 - [x] 1.3 Keep the owner's `Retry-After` when an internal bridge forward
       rebuilds the owner's non-200 response.
+- [x] 1.4 Carry the retry delay through `_OwnerForwardRequestError`.
 
 ## 2. Coverage
 
@@ -14,5 +15,7 @@
       upstream, and the request is not enqueued.
 - [x] 2.3 Unit regression: a rebuilt owner refusal carries the owner's
       `Retry-After`.
+- [x] 2.4 Unit regression: the owner-forward service wrapper keeps the retry
+      delay.
 - [x] 2.2 Pass the bridge, owner-forwarding, and proxy-utils suites, ruff, and
       strict OpenSpec validation of this change.

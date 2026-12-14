@@ -17,6 +17,7 @@ from app.core.clients.proxy import (
     _SSE_SEPARATOR_OVERLAP,
     ProxyResponseError,
     _find_sse_separator,
+    _retry_after_seconds_from_header,
     _safe_retry_after_header,
     filter_inbound_headers,
 )
@@ -447,6 +448,7 @@ class HTTPBridgeOwnerClient:
                                 upstream_status_code=response.status,
                             )
                         payload_text = await response.text()
+                        retry_after_header = _safe_retry_after_header(response.headers)
                         raise ProxyResponseError(
                             response.status,
                             _owner_forward_error_payload(status_code=response.status, payload_text=payload_text),
@@ -464,7 +466,8 @@ class HTTPBridgeOwnerClient:
                             ),
                             # The retry delay is also only in the owner's
                             # headers, so the origin can send it on (issue #2388).
-                            retry_after_header=_safe_retry_after_header(response.headers),
+                            retry_after_seconds=_retry_after_seconds_from_header(retry_after_header),
+                            retry_after_header=retry_after_header,
                         )
                     if on_response_ready is not None:
                         on_response_ready()

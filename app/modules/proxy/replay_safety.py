@@ -56,6 +56,7 @@ _ACCOUNT_NEUTRAL_INPUT_ITEM_TYPES = frozenset(
         "custom_tool_call_output",
         "function_call",
         "function_call_output",
+        "input_audio",
         "input_file",
         "input_image",
         "input_text",
@@ -63,16 +64,17 @@ _ACCOUNT_NEUTRAL_INPUT_ITEM_TYPES = frozenset(
     }
 )
 _ACCOUNT_NEUTRAL_MESSAGE_CONTENT_TYPES = frozenset(
-    {"input_file", "input_image", "input_text", "output_text", "refusal", "text"}
+    {"input_audio", "input_file", "input_image", "input_text", "output_text", "refusal", "text"}
 )
 # The content parts a client may send as input items in their own right, rather
 # than inside a message. Both readings mean the same thing -- this is the user's
 # content -- and the relocation key relies on that.
-_ACCOUNT_NEUTRAL_BARE_INPUT_PART_TYPES = frozenset({"input_file", "input_image", "input_text"})
+_ACCOUNT_NEUTRAL_BARE_INPUT_PART_TYPES = frozenset({"input_audio", "input_file", "input_image", "input_text"})
 _ACCOUNT_NEUTRAL_MESSAGE_FIELDS = frozenset(
     {"content", "id", _INTERNAL_CHAT_MESSAGE_METADATA_FIELD, "phase", "role", "status", "type"}
 )
 _ACCOUNT_NEUTRAL_CONTENT_FIELDS = {
+    "input_audio": frozenset({"audio_url", "data", "format", "type"}),
     "input_file": frozenset({"file_data", "file_id", "file_url", "filename", "type"}),
     "input_image": frozenset({"detail", "file_id", "image_url", "type"}),
     "input_text": frozenset({"text", "type"}),
@@ -118,9 +120,13 @@ _ACCOUNT_NEUTRAL_APPLY_PATCH_OPERATION_FIELDS = {
     "delete_file": frozenset({"path", "type"}),
     "update_file": frozenset({"diff", "path", "type"}),
 }
-_ACCOUNT_NEUTRAL_REASONING_CONFIG_FIELDS = frozenset({"effort", "summary"})
+_ACCOUNT_NEUTRAL_REASONING_CONFIG_FIELDS = frozenset({"context", "effort", "summary"})
 _ACCOUNT_NEUTRAL_CLIENT_METADATA_FIELDS = frozenset(
     {
+        "root_turn_id",
+        "session_id",
+        "thread_id",
+        "turn_id",
         "ws_request_header_x_openai_internal_codex_responses_lite",
         "x-codex-installation-id",
         "x-codex-parent-thread-id",
@@ -1003,7 +1009,7 @@ def _direct_tool_call_prefix_state(
             continue
         if pending_calls and (
             (item_type in (None, "message") and _is_one_of(item.get("role"), _ACCOUNT_NEUTRAL_MESSAGE_ROLES))
-            or item_type in {"input_file", "input_image", "input_text"}
+            or item_type in {"input_audio", "input_file", "input_image", "input_text"}
         ):
             return None
         # Call-like items outside the supported direct tool-call vocabulary
@@ -1514,6 +1520,10 @@ def _input_content_part_is_self_contained(
         return _is_nonblank_string(part.get("text"))
     if allow_output and part_type == "refusal":
         return _is_nonblank_string(part.get("refusal"))
+    if part_type == "input_audio":
+        return (part.get("format") is None or isinstance(part.get("format"), str)) and (
+            _url_is_account_neutral(part.get("audio_url"), allow_data=True) or _is_nonblank_string(part.get("data"))
+        )
     if part_type == "input_image":
         return (part.get("detail") is None or isinstance(part.get("detail"), str)) and (
             _url_is_account_neutral(part.get("image_url"), allow_data=True) or _is_nonblank_string(part.get("file_id"))
@@ -1572,7 +1582,7 @@ def _mapping_has_account_scoped_reference(value: Mapping[str, JsonValue]) -> boo
             return True
     if value.get("encrypted_content") not in (None, ""):
         return True
-    for url_field, allow_data in (("image_url", True), ("file_url", False)):
+    for url_field, allow_data in (("audio_url", True), ("image_url", True), ("file_url", False)):
         url_value = value.get(url_field)
         if url_value not in (None, "") and not _url_is_account_neutral(url_value, allow_data=allow_data):
             return True
@@ -1924,6 +1934,8 @@ def _relocation_content_part_identity(part: JsonValue) -> object:
         return ("text", part.get("text"))
     if part_type == "refusal":
         return ("refusal", part.get("refusal"))
+    if part_type == "input_audio":
+        return ("input_audio", part.get("audio_url"), part.get("data"), part.get("format"))
     if part_type == "input_image":
         return ("input_image", part.get("file_id"), part.get("image_url"))
     if part_type == "input_file":
@@ -2122,3 +2134,96 @@ def _terminal_response_output_items(events: object) -> list[JsonValue] | None:
             if isinstance(item, dict):
                 completed_items.append(cast(JsonValue, item))
     return None
+
+
+_EMERGENCY_FAILOVER_DROPPED_ITEM_TYPES = frozenset(
+    {
+        "agent_message",
+        "compaction",
+        "compaction_summary",
+        "item_reference",
+        "reasoning",
+        "tool_search_call",
+        "tool_search_output",
+        "web_search_call",
+    }
+)
+
+
+def sanitize_responses_input_for_emergency_cross_account_failover(
+    input_items: list[JsonValue],
+) -> list[JsonValue] | None:
+    """Strip account-bound bookkeeping from a full-history input for emergency failover.
+
+    Used only when the original continuity owner account is unavailable (e.g.,
+    rate-limited or quota-exhausted) and the client sent a full unanchored
+    history (``previous_response_id is None``) without uploaded OpenAI file IDs.
+    Drops opaque account-scoped items (such as ``reasoning``, ``web_search_call``,
+    ``agent_message`` carrying ``encrypted_content``, and ``compaction``), strips
+    server-assigned ``id`` fields and ``annotations`` from surviving items, and
+    preserves all conversational messages and tool call/output history.
+    """
+    if not input_items or extract_input_file_ids(input_items):
+        return None
+
+    sanitized: list[JsonValue] = []
+    for item in input_items:
+        if not isinstance(item, dict):
+            sanitized.append(item)
+            continue
+        item_type = item.get("type")
+        if isinstance(item_type, str):
+            if item_type in _EMERGENCY_FAILOVER_DROPPED_ITEM_TYPES:
+                continue
+            if item_type in _ACCOUNT_SCOPED_HOSTED_INPUT_TYPES or item_type.startswith("mcp_"):
+                continue
+            if (
+                (item_type.endswith("_call") or item_type.endswith("_call_output"))
+                and item_type not in _TOOL_CALL_TYPES
+                and item_type not in _TOOL_CALL_TYPE_BY_OUTPUT_TYPE
+            ):
+                continue
+        if item.get("encrypted_content") not in (None, ""):
+            continue
+
+        cleaned = {key: value for key, value in item.items() if key not in ("id", "encrypted_content")}
+        content = cleaned.get("content")
+        if isinstance(content, list):
+            cleaned_parts: list[JsonValue] = []
+            for part in content:
+                if not isinstance(part, dict):
+                    cleaned_parts.append(part)
+                    continue
+                if part.get("type") == "encrypted_content" or part.get("encrypted_content") not in (None, ""):
+                    continue
+                cleaned_part = {
+                    key: value
+                    for key, value in part.items()
+                    if key not in (_ANNOTATIONS_FIELD, "encrypted_content")
+                }
+                cleaned_parts.append(cleaned_part)
+            if not cleaned_parts:
+                continue
+            cleaned["content"] = cast(JsonValue, cleaned_parts)
+
+        output = cleaned.get("output")
+        if isinstance(output, list):
+            cleaned_outputs: list[JsonValue] = []
+            for part in output:
+                if not isinstance(part, dict):
+                    cleaned_outputs.append(part)
+                    continue
+                if part.get("type") == "encrypted_content" or part.get("encrypted_content") not in (None, ""):
+                    continue
+                cleaned_outputs.append(
+                    {
+                        key: value
+                        for key, value in part.items()
+                        if key not in (_ANNOTATIONS_FIELD, "encrypted_content")
+                    }
+                )
+            cleaned["output"] = cast(JsonValue, cleaned_outputs)
+
+        sanitized.append(cast(JsonValue, cleaned))
+
+    return sanitized if sanitized else None

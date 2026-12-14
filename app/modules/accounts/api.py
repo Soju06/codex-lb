@@ -41,6 +41,8 @@ from app.modules.accounts.schemas import (
     AccountRoutingPolicyUpdateRequest,
     AccountRoutingPolicyUpdateResponse,
     AccountsResponse,
+    AccountSubscriptionInfoRequest,
+    AccountSubscriptionInfoResponse,
     AccountTrendsResponse,
     AccountUpdateRequest,
     AccountUpdateResponse,
@@ -401,6 +403,27 @@ async def pause_account(
     if not success:
         raise DashboardNotFoundError("Account not found", code="account_not_found")
     return AccountPauseResponse(status="paused")
+
+
+@router.put("/{account_id}/subscription", response_model=AccountSubscriptionInfoResponse)
+async def set_account_subscription_info(
+    account_id: str,
+    payload: AccountSubscriptionInfoRequest,
+    _write_access=Depends(require_dashboard_permission(Permission.ACCOUNTS_WRITE)),
+    context: AccountsContext = Depends(get_accounts_context),
+) -> AccountSubscriptionInfoResponse:
+    success = await context.service.set_subscription_info(
+        account_id,
+        payload.subscription_expires_on,
+        payload.seller_url,
+    )
+    if not success:
+        raise DashboardNotFoundError("Account not found", code="account_not_found")
+    return AccountSubscriptionInfoResponse(
+        account_id=account_id,
+        subscription_expires_on=payload.subscription_expires_on,
+        seller_url=payload.seller_url,
+    )
 
 
 @router.put("/{account_id}/alias", response_model=AccountAliasResponse)

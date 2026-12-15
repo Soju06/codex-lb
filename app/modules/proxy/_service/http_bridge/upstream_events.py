@@ -4405,6 +4405,20 @@ class _HTTPBridgeUpstreamEventsMixin:
         ):
             registered_response_id = response_id
             registered_request_state = matched_request_state
+            upgraded_to_tombstone = False
+            pending_reconcile = getattr(self, "_http_bridge_retry_circuit_pending_tombstone_reconcile_keys", None)
+            if pending_reconcile is not None:
+                async with self._http_bridge_retry_circuit_lock:
+                    upgraded_to_tombstone = session.key in pending_reconcile
+                    pending_reconcile.discard(session.key)
+            needs_tombstone_reconcile = not completion_circuit_settlement_failed and (
+                completion_settles_onto_tombstone or upgraded_to_tombstone
+            )
+            needs_deferred_registration_cleanup = (
+                completion_circuit_settlement_failed
+                or needs_tombstone_reconcile
+                or (not completion_circuit_settlement_failed and completion_pre_settle_poison_detail is not None)
+            )
 
             async def _complete_anchor_registration() -> bool:
                 anchor_advance_supersession = None
@@ -4440,17 +4454,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     )
                 if registered and anchor_advance_supersession is not None:
                     await self._http_bridge_promote_transitional_supersession(session, anchor_advance_supersession)
-                upgraded_to_tombstone = False
-                pending_reconcile = getattr(self, "_http_bridge_retry_circuit_pending_tombstone_reconcile_keys", None)
-                if pending_reconcile is not None:
-                    async with self._http_bridge_retry_circuit_lock:
-                        upgraded_to_tombstone = session.key in pending_reconcile
-                        pending_reconcile.discard(session.key)
-                if (
-                    registered
-                    and not completion_circuit_settlement_failed
-                    and (completion_settles_onto_tombstone or upgraded_to_tombstone)
-                ):
+                if registered and needs_tombstone_reconcile:
                     # The fresh anchor committed: erase the transitional
                     # tombstone the settle left (whether seen pre-settle or
                     # upgraded inside ``_clear_http_bridge_retry_circuit``), fenced
@@ -4475,16 +4479,23 @@ class _HTTPBridgeUpstreamEventsMixin:
                     )
                 return registered
 
-            # Keep post-settle registration + tombstone reconcile/restore
-            # shielded from reader cancellation: closing a session on a
-            # sibling request's error cancels ``session.upstream_reader`` and
-            # would otherwise leave a newly written ``anchor_abandoned`` row
-            # permanently stranded behind the committed anchor.
-            registration_task = scheduler.create_task(
-                _complete_anchor_registration(),
-                name=f"http-bridge-anchor-registration-{session.durable_session_id}",
-            )
-            alias_registered, registration_cancellation = await _await_task_deferring_cancellation(registration_task)
+            if needs_deferred_registration_cleanup:
+                # Keep post-settle registration + tombstone reconcile/restore
+                # shielded from reader cancellation: closing a session on a
+                # sibling request's error cancels ``session.upstream_reader`` and
+                # would otherwise leave a newly written ``anchor_abandoned`` row
+                # permanently stranded behind the committed anchor. Normal
+                # completions stay cancellable so aborting an idle/wedged
+                # bookkeeping write still settles the API-key reservation (#1594).
+                registration_task = scheduler.create_task(
+                    _complete_anchor_registration(),
+                    name=f"http-bridge-anchor-registration-{session.durable_session_id}",
+                )
+                alias_registered, registration_cancellation = await _await_task_deferring_cancellation(
+                    registration_task
+                )
+            else:
+                alias_registered = await _complete_anchor_registration()
             completion_anchor_registration_confirmed = alias_registered
             if not alias_registered and is_http_bridge_account_neutral_replay(
                 kind=session.key.affinity_kind,

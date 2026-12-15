@@ -100,6 +100,7 @@ from app.modules.proxy._service.http_bridge.quarantine import (
 )
 from app.modules.proxy._service.http_bridge.retry_circuit import (
     _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL,
+    _HTTP_BRIDGE_RETRY_CIRCUIT_FAILURE_THRESHOLD,
     _POISON_ANCHOR_CAPTURE_UNAVAILABLE,
     _http_bridge_anchor_poison_detail,
 )
@@ -4303,7 +4304,10 @@ class _HTTPBridgeUpstreamEventsMixin:
                             )
                     completion_pre_settle_poison_detail = (
                         pre_settle_state.last_detail
-                        if _http_bridge_anchor_poison_detail(pre_settle_state.last_detail) is not None
+                        if (
+                            pre_settle_state.consecutive_failures >= _HTTP_BRIDGE_RETRY_CIRCUIT_FAILURE_THRESHOLD
+                            and _http_bridge_anchor_poison_detail(pre_settle_state.last_detail) is not None
+                        )
                         else pre_settle_state.owed_poison_detail
                     )
                     # An episode already carrying the fail-closed tombstone
@@ -4392,75 +4396,96 @@ class _HTTPBridgeUpstreamEventsMixin:
         # then would leave the old poisoned anchor as the stored one for the
         # next reattach.
         completion_anchor_registration_confirmed = False
+        registration_cancellation: asyncio.CancelledError | None = None
         if (
             response_id is not None
             and matched_request_state is not None
             and event_type == "response.completed"
             and not completed_empty_prewarm
         ):
-            anchor_advance_supersession = None
-            if completion_circuit_settlement_failed:
-                # Applied BEFORE the fresh anchor is published: a concurrent
-                # funnel's consult whose continuity read lands between the
-                # publication and a later suppression would validate the old
-                # poison row and fence its rebind on the anchor just
-                # registered, deleting it. The suppression is transitional —
-                # rolled back below when the registration fails, so the old
-                # anchor never becomes uncleareable.
-                anchor_advance_supersession = await self._http_bridge_suppress_poison_clear_after_anchor_advance(
-                    session
+            registered_response_id = response_id
+            registered_request_state = matched_request_state
+
+            async def _complete_anchor_registration() -> bool:
+                anchor_advance_supersession = None
+                if completion_circuit_settlement_failed:
+                    # Applied BEFORE the fresh anchor is published: a concurrent
+                    # funnel's consult whose continuity read lands between the
+                    # publication and a later suppression would validate the old
+                    # poison row and fence its rebind on the anchor just
+                    # registered, deleting it. The suppression is transitional —
+                    # rolled back below when the registration fails, so the old
+                    # anchor never becomes uncleareable.
+                    anchor_advance_supersession = await self._http_bridge_suppress_poison_clear_after_anchor_advance(
+                        session
+                    )
+                registered = await self._register_http_bridge_previous_response_id(
+                    session,
+                    registered_response_id,
+                    input_item_count=(
+                        registered_request_state.input_item_count
+                        if registered_request_state.input_item_count > 0
+                        else None
+                    ),
+                    input_full_fingerprint=(
+                        registered_request_state.input_full_fingerprint
+                        if registered_request_state.input_item_count > 0
+                        else None
+                    ),
+                    pending_tool_calls=_durable_pending_tool_call_manifest(registered_request_state, payload),
                 )
-            alias_registered = await self._register_http_bridge_previous_response_id(
-                session,
-                response_id,
-                input_item_count=(
-                    matched_request_state.input_item_count if matched_request_state.input_item_count > 0 else None
-                ),
-                input_full_fingerprint=(
-                    matched_request_state.input_full_fingerprint if matched_request_state.input_item_count > 0 else None
-                ),
-                pending_tool_calls=_durable_pending_tool_call_manifest(matched_request_state, payload),
+                if not registered and anchor_advance_supersession is not None:
+                    await self._http_bridge_restore_poison_clear_after_failed_anchor_advance(
+                        session, anchor_advance_supersession
+                    )
+                if registered and anchor_advance_supersession is not None:
+                    await self._http_bridge_promote_transitional_supersession(session, anchor_advance_supersession)
+                upgraded_to_tombstone = False
+                pending_reconcile = getattr(self, "_http_bridge_retry_circuit_pending_tombstone_reconcile_keys", None)
+                if pending_reconcile is not None:
+                    async with self._http_bridge_retry_circuit_lock:
+                        upgraded_to_tombstone = session.key in pending_reconcile
+                        pending_reconcile.discard(session.key)
+                if (
+                    registered
+                    and not completion_circuit_settlement_failed
+                    and (completion_settles_onto_tombstone or upgraded_to_tombstone)
+                ):
+                    # The fresh anchor committed: erase the transitional
+                    # tombstone the settle left (whether seen pre-settle or
+                    # upgraded inside ``_clear_http_bridge_retry_circuit``), fenced
+                    # on the row's own values, with one reconcile round covering
+                    # both a transient durable blip and a CAS miss under a sticky
+                    # concurrent strike.
+                    await self._http_bridge_reconcile_transitional_tombstone(session)
+                if (
+                    not registered
+                    and not completion_circuit_settlement_failed
+                    and completion_pre_settle_poison_detail is not None
+                ):
+                    # The settle-before-registration ordering already zeroed the
+                    # durable circuit, but the registration failure means the
+                    # OLD poisoned anchor is still the stored one. Without
+                    # durable evidence the next planning load revokes the kept
+                    # local quarantine as a disproved episode and other replicas
+                    # never arm; re-seed the row so the poison protection holds
+                    # everywhere until a real recovery lands.
+                    await self._http_bridge_restore_poison_row_after_failed_registration(
+                        session, completion_pre_settle_poison_detail
+                    )
+                return registered
+
+            # Keep post-settle registration + tombstone reconcile/restore
+            # shielded from reader cancellation: closing a session on a
+            # sibling request's error cancels ``session.upstream_reader`` and
+            # would otherwise leave a newly written ``anchor_abandoned`` row
+            # permanently stranded behind the committed anchor.
+            registration_task = scheduler.create_task(
+                _complete_anchor_registration(),
+                name=f"http-bridge-anchor-registration-{session.durable_session_id}",
             )
+            alias_registered, registration_cancellation = await _await_task_deferring_cancellation(registration_task)
             completion_anchor_registration_confirmed = alias_registered
-            if not alias_registered and anchor_advance_supersession is not None:
-                await self._http_bridge_restore_poison_clear_after_failed_anchor_advance(
-                    session, anchor_advance_supersession
-                )
-            if alias_registered and anchor_advance_supersession is not None:
-                await self._http_bridge_promote_transitional_supersession(session, anchor_advance_supersession)
-            upgraded_to_tombstone = False
-            pending_reconcile = getattr(self, "_http_bridge_retry_circuit_pending_tombstone_reconcile_keys", None)
-            if pending_reconcile is not None:
-                async with self._http_bridge_retry_circuit_lock:
-                    upgraded_to_tombstone = session.key in pending_reconcile
-                    pending_reconcile.discard(session.key)
-            if (
-                alias_registered
-                and not completion_circuit_settlement_failed
-                and (completion_settles_onto_tombstone or upgraded_to_tombstone)
-            ):
-                # The fresh anchor committed: erase the transitional
-                # tombstone the settle left (whether seen pre-settle or
-                # upgraded inside ``_clear_http_bridge_retry_circuit``), fenced
-                # on the row's own values, with one reconcile round covering
-                # both a transient durable blip and a CAS miss under a sticky
-                # concurrent strike.
-                await self._http_bridge_reconcile_transitional_tombstone(session)
-            if (
-                not alias_registered
-                and not completion_circuit_settlement_failed
-                and completion_pre_settle_poison_detail is not None
-            ):
-                # The settle-before-registration ordering already zeroed the
-                # durable circuit, but the registration failure means the
-                # OLD poisoned anchor is still the stored one. Without
-                # durable evidence the next planning load revokes the kept
-                # local quarantine as a disproved episode and other replicas
-                # never arm; re-seed the row so the poison protection holds
-                # everywhere until a real recovery lands.
-                await self._http_bridge_restore_poison_row_after_failed_registration(
-                    session, completion_pre_settle_poison_detail
-                )
             if not alias_registered and is_http_bridge_account_neutral_replay(
                 kind=session.key.affinity_kind,
                 key=session.key.affinity_key,
@@ -4522,6 +4547,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                 additional_key_generation=terminal_request_state.verified_stale_anchor_quarantine_generation,
                 additional_local_failure_fence=terminal_request_state.verified_stale_anchor_quarantine_local_failure_fence,
             )
+        if registration_cancellation is not None:
+            raise registration_cancellation
 
         operation_state = _http_bridge_operation_state_for_event(event_type)
         if operation_state is not None:

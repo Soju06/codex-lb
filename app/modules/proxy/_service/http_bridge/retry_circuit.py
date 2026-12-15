@@ -3016,7 +3016,10 @@ class _HTTPBridgeRetryCircuitMixin:
             and not settled_detail_authoritative
             and state is not None
             and (
-                _http_bridge_anchor_poison_detail(state.last_detail) is not None
+                (
+                    state.consecutive_failures >= _HTTP_BRIDGE_RETRY_CIRCUIT_FAILURE_THRESHOLD
+                    and _http_bridge_anchor_poison_detail(state.last_detail) is not None
+                )
                 or state.owed_poison_detail is not None
                 or state.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
             )
@@ -3117,7 +3120,10 @@ class _HTTPBridgeRetryCircuitMixin:
                         settled_detail is None
                         and not settled_detail_authoritative
                         and (
-                            _http_bridge_anchor_poison_detail(moved.last_detail) is not None
+                            (
+                                moved.consecutive_failures >= _HTTP_BRIDGE_RETRY_CIRCUIT_FAILURE_THRESHOLD
+                                and _http_bridge_anchor_poison_detail(moved.last_detail) is not None
+                            )
                             or moved.last_detail == _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
                         )
                     ):

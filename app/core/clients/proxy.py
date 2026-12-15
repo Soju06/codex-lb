@@ -5,6 +5,7 @@ import base64
 import contextlib
 import contextvars
 import hashlib
+import io
 import ipaddress
 import json
 import logging
@@ -3666,6 +3667,20 @@ def _slim_response_create_payload_for_upstream(
         candidate_payload = dict(payload)
         candidate_payload["input"] = slimmed_historical + slimmed_older_recent + tail_recent
 
+    if len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")) > max_bytes:
+        candidate_payload, compressed_images = _compress_inline_images_to_fit_budget(
+            candidate_payload,
+            max_bytes=max_bytes,
+        )
+        images_slimmed += compressed_images
+
+    if len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")) > max_bytes:
+        candidate_payload, extra_slimmed = _emergency_slim_payload_to_fit_budget(
+            candidate_payload,
+            max_bytes=max_bytes,
+        )
+        tool_outputs_slimmed += extra_slimmed
+
     if tool_outputs_slimmed == 0 and images_slimmed == 0:
         return payload, None
 
@@ -4115,6 +4130,250 @@ def _inline_file_mapping_is_valid(mapping: Mapping[str, JsonValue]) -> bool:
     return True
 
 
+_PROACTIVE_IMAGE_COMPRESS_THRESHOLD_CHARS = 1_500_000
+_IMAGE_COMPRESSION_TIERS: tuple[tuple[int, int], ...] = (
+    (2048, 85),
+    (1600, 78),
+    (1280, 70),
+    (1024, 62),
+    (768, 52),
+)
+
+
+def _compress_inline_image_data_url(
+    image_url: str,
+    *,
+    max_dim: int = 2048,
+    quality: int = 85,
+) -> str | None:
+    """Re-encode an inline data:image/... URL to crisp JPEG if smaller.
+
+    Returns the compressed ``data:image/jpeg;base64,...`` URL, or ``None`` if
+    Pillow is unavailable, decoding fails, or the output is not smaller.
+    """
+    decoded = _decode_data_url_bytes(image_url)
+    if decoded is None:
+        return None
+    _mime, raw = decoded
+    try:
+        from PIL import Image, ImageOps
+    except Exception:
+        return None
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            img = ImageOps.exif_transpose(img)
+            width, height = img.size
+            longest = max(width, height)
+            if longest > max_dim and longest > 0:
+                scale = max_dim / float(longest)
+                new_size = (max(1, int(round(width * scale))), max(1, int(round(height * scale))))
+                resampling = getattr(Image, "Resampling", Image).LANCZOS
+                img = img.resize(new_size, resampling)
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                background = Image.new("RGB", rgba.size, (255, 255, 255))
+                background.paste(rgba, mask=rgba.split()[-1])
+                rgb = background
+            elif img.mode != "RGB":
+                rgb = img.convert("RGB")
+            else:
+                rgb = img
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+            compressed_bytes = buf.getvalue()
+    except Exception:
+        return None
+    compressed_url = "data:image/jpeg;base64," + base64.b64encode(compressed_bytes).decode("ascii")
+    if len(compressed_url) >= len(image_url):
+        return None
+    return compressed_url
+
+
+def _compress_image_part_in_place(
+    part: JsonValue,
+    *,
+    max_dim: int,
+    quality: int,
+    min_chars: int = 0,
+) -> tuple[JsonValue, bool]:
+    if not is_json_mapping(part):
+        return part, False
+    part_type = part.get("type")
+    if part_type == "input_image":
+        image_url = part.get("image_url")
+        if isinstance(image_url, str) and image_url.startswith("data:image/") and len(image_url) >= min_chars:
+            compressed = _compress_inline_image_data_url(image_url, max_dim=max_dim, quality=quality)
+            if compressed is not None:
+                updated = dict(part)
+                updated["image_url"] = compressed
+                return cast(JsonValue, updated), True
+        return part, False
+    if part_type == "image_url":
+        image_url_value = part.get("image_url")
+        if is_json_mapping(image_url_value):
+            url_str = image_url_value.get("url")
+            if isinstance(url_str, str) and url_str.startswith("data:image/") and len(url_str) >= min_chars:
+                compressed = _compress_inline_image_data_url(url_str, max_dim=max_dim, quality=quality)
+                if compressed is not None:
+                    updated_nested = dict(image_url_value)
+                    updated_nested["url"] = compressed
+                    updated = dict(part)
+                    updated["image_url"] = cast(JsonValue, updated_nested)
+                    return cast(JsonValue, updated), True
+        elif isinstance(image_url_value, str) and image_url_value.startswith("data:image/") and len(image_url_value) >= min_chars:
+            compressed = _compress_inline_image_data_url(image_url_value, max_dim=max_dim, quality=quality)
+            if compressed is not None:
+                updated = dict(part)
+                updated["image_url"] = compressed
+                return cast(JsonValue, updated), True
+    return part, False
+
+
+def _compress_inline_images_in_input_items(
+    input_items: list[JsonValue],
+    *,
+    max_dim: int,
+    quality: int,
+    min_chars: int = 0,
+) -> tuple[list[JsonValue], int]:
+    compressed_count = 0
+    new_items: list[JsonValue] | None = None
+    for idx, item in enumerate(input_items):
+        if not is_json_mapping(item):
+            if new_items is not None:
+                new_items.append(item)
+            continue
+        item_type = item.get("type")
+        replaced_item: JsonValue | None = None
+        if item_type in ("input_image", "image_url"):
+            new_item, changed = _compress_image_part_in_place(item, max_dim=max_dim, quality=quality, min_chars=min_chars)
+            if changed:
+                compressed_count += 1
+                replaced_item = new_item
+        else:
+            item_copy: dict[str, JsonValue] | None = None
+            for field in ("output", "content"):
+                val = item.get(field)
+                if isinstance(val, list):
+                    new_parts: list[JsonValue] | None = None
+                    for pi, part in enumerate(val):
+                        new_part, changed = _compress_image_part_in_place(
+                            part, max_dim=max_dim, quality=quality, min_chars=min_chars
+                        )
+                        if changed:
+                            compressed_count += 1
+                            if new_parts is None:
+                                new_parts = list(val[:pi])
+                            new_parts.append(new_part)
+                        elif new_parts is not None:
+                            new_parts.append(part)
+                    if new_parts is not None:
+                        if item_copy is None:
+                            item_copy = dict(item)
+                        item_copy[field] = cast(JsonValue, new_parts)
+                elif is_json_mapping(val):
+                    new_val, changed = _compress_image_part_in_place(
+                        val, max_dim=max_dim, quality=quality, min_chars=min_chars
+                    )
+                    if changed:
+                        compressed_count += 1
+                        if item_copy is None:
+                            item_copy = dict(item)
+                        item_copy[field] = new_val
+            if item_copy is not None:
+                replaced_item = cast(JsonValue, item_copy)
+
+        if replaced_item is not None:
+            if new_items is None:
+                new_items = list(input_items[:idx])
+            new_items.append(replaced_item)
+        elif new_items is not None:
+            new_items.append(item)
+
+    if new_items is None:
+        return input_items, 0
+    return new_items, compressed_count
+
+
+def _compress_inline_images_to_fit_budget(
+    payload: JsonObject,
+    *,
+    max_bytes: int,
+) -> tuple[JsonObject, int]:
+    """Progressively downscale/re-encode inline images until payload fits under ``max_bytes``."""
+    input_value = payload.get("input")
+    if not isinstance(input_value, list) or not input_value:
+        return payload, 0
+    current_payload = payload
+    total_compressed = 0
+    for max_dim, quality in _IMAGE_COMPRESSION_TIERS:
+        current_items = cast(list[JsonValue], current_payload["input"])
+        compressed_items, count = _compress_inline_images_in_input_items(
+            current_items,
+            max_dim=max_dim,
+            quality=quality,
+            min_chars=64 * 1024,
+        )
+        if count > 0:
+            total_compressed += count
+            updated = dict(current_payload)
+            updated["input"] = cast(JsonValue, compressed_items)
+            current_payload = updated
+        if len(json.dumps(current_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")) <= max_bytes:
+            return current_payload, total_compressed
+    return current_payload, total_compressed
+
+
+def _emergency_slim_payload_to_fit_budget(
+    payload: JsonObject,
+    *,
+    max_bytes: int,
+) -> tuple[JsonObject, int]:
+    """Last-resort slimming of oversized historical text/tool outputs so WS frame stays <= max_bytes."""
+    input_value = payload.get("input")
+    if not isinstance(input_value, list) or len(input_value) <= 1:
+        return payload, 0
+    items = cast(list[JsonValue], deepcopy(input_value))
+    slimmed = 0
+    # Slim every item except the final item (keep the user's current turn intact)
+    for idx in range(len(items) - 1):
+        item = items[idx]
+        if not is_json_mapping(item):
+            continue
+        item_dict = cast(dict[str, JsonValue], item)
+        output = item_dict.get("output")
+        if isinstance(output, str) and len(output) > 8192:
+            item_dict["output"] = output[:2048] + f"\n...[omitted {len(output) - 4096} chars]...\n" + output[-2048:]
+            slimmed += 1
+        elif isinstance(output, list):
+            for pi, part in enumerate(output):
+                if is_json_mapping(part):
+                    pt = part.get("type")
+                    if pt in ("input_image", "image_url", "input_audio", "input_file"):
+                        output[pi] = _response_create_inline_image_notice_part()
+                        slimmed += 1
+                    elif isinstance(part.get("text"), str) and len(cast(str, part["text"])) > 16384:
+                        txt = cast(str, part["text"])
+                        part_copy = dict(part)
+                        part_copy["text"] = txt[:4096] + f"\n...[omitted {len(txt) - 8192} chars]...\n" + txt[-4096:]
+                        output[pi] = cast(JsonValue, part_copy)
+                        slimmed += 1
+        content = item_dict.get("content")
+        if isinstance(content, list):
+            for pi, part in enumerate(content):
+                if is_json_mapping(part) and isinstance(part.get("text"), str) and len(cast(str, part["text"])) > 24576:
+                    txt = cast(str, part["text"])
+                    part_copy = dict(part)
+                    part_copy["text"] = txt[:6144] + f"\n...[omitted {len(txt) - 12288} chars]...\n" + txt[-6144:]
+                    content[pi] = cast(JsonValue, part_copy)
+                    slimmed += 1
+    if slimmed == 0:
+        return payload, 0
+    updated = dict(payload)
+    updated["input"] = cast(JsonValue, items)
+    return updated, slimmed
+
+
 def _sanitize_media_content_part(
     part: JsonValue,
     *,
@@ -4134,6 +4393,15 @@ def _sanitize_media_content_part(
         if strip_all_images or not _inline_image_mapping_is_valid(part):
             counts["images_omitted"] = counts.get("images_omitted", 0) + 1
             return {"type": "input_text", "text": _CORRUPT_IMAGE_OMISSION_NOTICE}, True
+        compressed_part, was_compressed = _compress_image_part_in_place(
+            part,
+            max_dim=2048,
+            quality=85,
+            min_chars=_PROACTIVE_IMAGE_COMPRESS_THRESHOLD_CHARS,
+        )
+        if was_compressed:
+            counts["images_compressed"] = counts.get("images_compressed", 0) + 1
+            return compressed_part, True
         return part, False
     if part_type == "input_file":
         if not _inline_file_mapping_is_valid(part):
@@ -4202,6 +4470,16 @@ def sanitize_corrupt_inline_media_in_input_items(
             if strip_all_images or not _inline_image_mapping_is_valid(item):
                 counts["images_omitted"] = counts.get("images_omitted", 0) + 1
                 replaced_item = {"role": "user", "content": [{"type": "input_text", "text": _CORRUPT_IMAGE_OMISSION_NOTICE}]}
+            else:
+                compressed_item, was_compressed = _compress_image_part_in_place(
+                    item,
+                    max_dim=2048,
+                    quality=85,
+                    min_chars=_PROACTIVE_IMAGE_COMPRESS_THRESHOLD_CHARS,
+                )
+                if was_compressed:
+                    counts["images_compressed"] = counts.get("images_compressed", 0) + 1
+                    replaced_item = compressed_item
         elif item_type == "input_file":
             if not _inline_file_mapping_is_valid(item):
                 counts["files_omitted"] = counts.get("files_omitted", 0) + 1

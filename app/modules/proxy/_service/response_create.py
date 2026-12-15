@@ -21,6 +21,8 @@ from app.core.clients.proxy import (
     ImageFetchSession,
     ProxyResponseError,
     _agent_control_tool_output_occurrences,
+    _compress_inline_images_to_fit_budget,
+    _emergency_slim_payload_to_fit_budget,
     _finalize_responses_lite_reasoning_context,
     _historical_agent_control_output_occurrences,
     _inline_content_images,
@@ -469,6 +471,20 @@ def _slim_response_create_payload_for_upstream(
             slimmed_older_recent.append(slimmed_item)
         candidate_payload = dict(payload)
         candidate_payload["input"] = slimmed_historical + slimmed_older_recent + tail_recent
+
+    if len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")) > max_bytes:
+        candidate_payload, compressed_images = _compress_inline_images_to_fit_budget(
+            candidate_payload,
+            max_bytes=max_bytes,
+        )
+        images_slimmed += compressed_images
+
+    if len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")) > max_bytes:
+        candidate_payload, extra_slimmed = _emergency_slim_payload_to_fit_budget(
+            candidate_payload,
+            max_bytes=max_bytes,
+        )
+        tool_outputs_slimmed += extra_slimmed
 
     if tool_outputs_slimmed == 0 and images_slimmed == 0:
         return payload, None

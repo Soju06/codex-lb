@@ -1855,6 +1855,8 @@ def _plan_http_bridge_lru_capacity_closes(
                 continue
             if getattr(candidate_session, "unanchored_reservation_id", None) is not None:
                 continue
+            if getattr(candidate_session, "active_terminal_settlement_count", 0) > 0:
+                continue
             pending_count = service._http_bridge_pending_count_nowait(
                 candidate_session,
                 context="capacity_evict_scan",
@@ -1909,6 +1911,8 @@ def http_bridge_activity_snapshot_nowait(service: Any) -> dict[str, int | bool]:
         and (
             task.get_name().startswith("proxy-http_bridge_session_close-")
             or task.get_name().startswith("http-bridge-close-")
+            or task.get_name().startswith("http-bridge-reader-poison-settlement-")
+            or task.get_name().startswith("http-bridge-waiterless-retirement-")
         )
     )
     bridge_active = (
@@ -2962,6 +2966,8 @@ def _prune_http_bridge_sessions_locked(service: Any) -> list["_HTTPBridgeSession
             stale_entries.append((key, None))
             continue
         if getattr(session, "unanchored_reservation_id", None) is not None:
+            continue
+        if getattr(session, "active_terminal_settlement_count", 0) > 0:
             continue
         pending_count = service._http_bridge_pending_count_nowait(session, context="idle_prune")
         if pending_count is None:

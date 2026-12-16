@@ -260,6 +260,8 @@ class _HTTPBridgeMixin(
                 task.get_name().startswith("proxy-http_bridge_session_close-")
                 or task.get_name().startswith("http-bridge-close-")
                 or task.get_name().startswith("cancelled-task-cleanup-")
+                or task.get_name().startswith("http-bridge-reader-poison-settlement-")
+                or task.get_name().startswith("http-bridge-waiterless-retirement-")
             )
         ]
         if not tasks:
@@ -483,6 +485,7 @@ class _HTTPBridgeMixin(
             force_durable_takeover = force_durable_takeover_after_detach or force_goal_restart_account_reselection
             missing_turn_state_alias = False
             sessions_to_close_before_create: list[_HTTPBridgeSession] = []
+            pruned_sessions_this_attempt: list[_HTTPBridgeSession] = []
             session_to_return_after_close: _HTTPBridgeSession | None = None
             preserve_durable_canonical_key = (
                 incoming_turn_state is not None
@@ -640,6 +643,7 @@ class _HTTPBridgeMixin(
                 if pruned_sessions:
                     if any(session.key == key for session in pruned_sessions):
                         force_durable_takeover = True
+                    pruned_sessions_this_attempt.extend(pruned_sessions)
                     self._schedule_http_bridge_session_closes(pruned_sessions, reason="registry_detach")
                 existing = self._http_bridge_sessions.get(key)
                 if existing is not None:
@@ -1241,6 +1245,25 @@ class _HTTPBridgeMixin(
                         # only the idle generations it has committed to close
                         # synchronously below, before its inflight reservation
                         # can create a replacement socket.
+                        if (
+                            pruned_sessions_this_attempt
+                            and _http_bridge_capacity_after_planned_closes(self, sessions_to_close_before_create)
+                            >= max_sessions
+                        ):
+                            ordered_pruned = [
+                                session for session in pruned_sessions_this_attempt if session.key == key
+                            ] + [session for session in pruned_sessions_this_attempt if session.key != key]
+                            for pruned_session in ordered_pruned:
+                                if (
+                                    _http_bridge_capacity_after_planned_closes(self, sessions_to_close_before_create)
+                                    < max_sessions
+                                ):
+                                    break
+                                if (
+                                    self._http_bridge_detached_sessions.get(id(pruned_session)) is pruned_session
+                                    and pruned_session not in sessions_to_close_before_create
+                                ):
+                                    sessions_to_close_before_create.append(pruned_session)
                         _plan_http_bridge_lru_capacity_closes(
                             self,
                             max_sessions=max_sessions,

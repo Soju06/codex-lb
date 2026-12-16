@@ -245,11 +245,14 @@ MUST clear the anchor as well, after its grouped terminal frames are published.
 
 Idle HTTP bridge WebSockets whose `connected_at` age reaches 50 minutes MUST be
 proactively evicted during registry pruning (`reason=websocket_max_connection_age`)
-when idle without pending requests, waiters, or handoff, avoiding the 60-minute
-upstream connection limit. When `session.upstream_reader` spawns a deferred
-retirement child task in `_fail_http_bridge_reader_and_maybe_retire`, it MUST
-clear `session.upstream_reader` so teardown does not cancel-and-wait on the
-originating reader task.
+when idle without pending requests, active terminal settlement, waiters, or handoff,
+avoiding the 60-minute upstream connection limit, and request-path age rotation at
+`max_sessions` MUST close detached rotated generations before checking replacement
+capacity. When `session.upstream_reader` spawns a deferred retirement child task in
+`_fail_http_bridge_reader_and_maybe_retire`, it MUST keep that task tracked in
+`_background_cleanup_tasks` for shutdown draining and clear `session.upstream_reader`
+before running retirement so teardown does not cancel-and-wait on the originating
+reader task.
 
 Unlike the strike, the durable clear MUST NOT precede the terminal frame; a
 resend arriving in that window is already covered by the quarantine. Because

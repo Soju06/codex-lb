@@ -1584,6 +1584,7 @@ class _HTTPBridgeSession:
     # counter a pre-response bridge timeout cannot tell "upstream said nothing"
     # apart from "upstream spoke and our matching lost the frame".
     unmatched_upstream_liveness_count: int = 0
+    active_terminal_settlement_count: int = 0
 
     def replace_connection(
         self,

@@ -1276,6 +1276,7 @@ def _relinquish_http_bridge_capacity_wait_ownership(
     request_state.terminal_settlement_phase = "claimed"
     if request_state not in claimed_terminal_request_states:
         claimed_terminal_request_states.append(request_state)
+        session.active_terminal_settlement_count += 1
 
 
 async def _wait_before_http_bridge_model_capacity_retry(
@@ -2160,6 +2161,13 @@ class _HTTPBridgeUpstreamEventsMixin:
                 )
         finally:
             originating_reader = asyncio.current_task()
+            cleanup_tasks = getattr(self, "_background_cleanup_tasks", None)
+
+            def track_deferred_retirement(task: asyncio.Task[Any]) -> None:
+                if isinstance(cleanup_tasks, set):
+                    cleanup_tasks.add(task)
+                    task.add_done_callback(cleanup_tasks.discard)
+
             if session.admission_waiter_count > 0 and not force_retire:
                 retry_circuit_detail = None
                 if close_classification == "clean":
@@ -2259,6 +2267,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                         _reader_strike_and_clear(),
                         name=f"http-bridge-reader-poison-settlement-{session.durable_session_id}",
                     )
+                    track_deferred_retirement(reader_settlement_task)
                     reader_retired, reader_cancellation = await _await_task_deferring_cancellation(
                         reader_settlement_task
                     )
@@ -2320,12 +2329,13 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # no remaining request lifecycle to retry them. Defer
                 # cancellation across the whole retirement like the
                 # admission-waiter branch above, then re-raise it.
-                if session.upstream_reader is originating_reader:
-                    session.upstream_reader = None
                 waiterless_retirement_task = scheduler.create_task(
                     waiterless_retirement,
                     name=f"http-bridge-waiterless-retirement-{session.durable_session_id}",
                 )
+                track_deferred_retirement(waiterless_retirement_task)
+                if session.upstream_reader is originating_reader:
+                    session.upstream_reader = None
                 _waiterless_result, waiterless_cancellation = await _await_task_deferring_cancellation(
                     waiterless_retirement_task
                 )
@@ -2892,54 +2902,65 @@ class _HTTPBridgeUpstreamEventsMixin:
             for claimed_request_state in claimed_terminal_request_states:
                 claimed_request_state.terminal_settlement_phase = None
         finally:
-            if completed_delivery_scope is not None:
+            try:
+                if completed_delivery_scope is not None:
 
-                async def cleanup_completed_delivery_scope() -> None:
-                    async with session.pending_lock:
-                        completed_delivery_scope.active = False
-                        if completed_delivery_scope.detach_requested:
-                            # A downstream detach that raced terminal delivery
-                            # leaves the producer's claim intact until this
-                            # continuation finishes.  Once the scope is no
-                            # longer active, release the queue and its byte
-                            # reservations; no consumer can still own it.
-                            for request_state in claimed_terminal_request_states:
-                                if request_state.completed_delivery_scope is not completed_delivery_scope:
-                                    continue
-                                event_queue = request_state.event_queue
-                                # If terminal persistence aborted before the
-                                # terminal event was published, an attached
-                                # consumer still owns this queue. Leave it live
-                                # so the stream's normal idle-timeout path can
-                                # emit a failure event; revoking it here would
-                                # turn the abort into a silent EOS. A visible
-                                # delayed consumer may still attach to a
-                                # terminal-enqueued queue; only an explicit
-                                # detach or missing terminal makes it orphaned.
-                                consumer_started = getattr(
-                                    request_state,
-                                    "event_queue_consumer_started",
-                                    False,
-                                )
-                                consumer_detached = consumer_started and request_state.event_queue_revoked.is_set()
-                                detached_before_consumer = not consumer_started
-                                terminal_missing_without_consumer = (
-                                    not completed_delivery_scope.terminal_enqueued and not consumer_started
-                                )
-                                if consumer_detached or detached_before_consumer or terminal_missing_without_consumer:
-                                    request_state.event_queue = None
-                                    request_state.event_queue_revoked.set()
-                                    discard = getattr(event_queue, "discard", None)
-                                    if callable(discard):
-                                        discard()
+                    async def cleanup_completed_delivery_scope() -> None:
+                        async with session.pending_lock:
+                            completed_delivery_scope.active = False
+                            if completed_delivery_scope.detach_requested:
+                                # A downstream detach that raced terminal delivery
+                                # leaves the producer's claim intact until this
+                                # continuation finishes.  Once the scope is no
+                                # longer active, release the queue and its byte
+                                # reservations; no consumer can still own it.
+                                for request_state in claimed_terminal_request_states:
+                                    if request_state.completed_delivery_scope is not completed_delivery_scope:
+                                        continue
+                                    event_queue = request_state.event_queue
+                                    # If terminal persistence aborted before the
+                                    # terminal event was published, an attached
+                                    # consumer still owns this queue. Leave it live
+                                    # so the stream's normal idle-timeout path can
+                                    # emit a failure event; revoking it here would
+                                    # turn the abort into a silent EOS. A visible
+                                    # delayed consumer may still attach to a
+                                    # terminal-enqueued queue; only an explicit
+                                    # detach or missing terminal makes it orphaned.
+                                    consumer_started = getattr(
+                                        request_state,
+                                        "event_queue_consumer_started",
+                                        False,
+                                    )
+                                    consumer_detached = consumer_started and request_state.event_queue_revoked.is_set()
+                                    detached_before_consumer = not consumer_started
+                                    terminal_missing_without_consumer = (
+                                        not completed_delivery_scope.terminal_enqueued and not consumer_started
+                                    )
+                                    if (
+                                        consumer_detached
+                                        or detached_before_consumer
+                                        or terminal_missing_without_consumer
+                                    ):
+                                        request_state.event_queue = None
+                                        request_state.event_queue_revoked.set()
+                                        discard = getattr(event_queue, "discard", None)
+                                        if callable(discard):
+                                            discard()
 
-                cleanup_task = scheduler.create_task(
-                    cleanup_completed_delivery_scope(),
-                    name="http-bridge-completed-delivery-cleanup",
-                )
-                _, deferred_cancellation = await _await_task_deferring_cancellation(cleanup_task)
-                if deferred_cancellation is not None:
-                    raise deferred_cancellation
+                    cleanup_task = scheduler.create_task(
+                        cleanup_completed_delivery_scope(),
+                        name="http-bridge-completed-delivery-cleanup",
+                    )
+                    _, deferred_cancellation = await _await_task_deferring_cancellation(cleanup_task)
+                    if deferred_cancellation is not None:
+                        raise deferred_cancellation
+            finally:
+                if claimed_terminal_request_states:
+                    session.active_terminal_settlement_count = max(
+                        0,
+                        session.active_terminal_settlement_count - len(claimed_terminal_request_states),
+                    )
 
     async def _settle_aborted_http_bridge_terminal_states(
         self: Any,
@@ -3397,6 +3418,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     claimed_request_state.terminal_settlement_phase = "claimed"
                     if claimed_request_state not in claimed_terminal_request_states:
                         claimed_terminal_request_states.append(claimed_request_state)
+                        session.active_terminal_settlement_count += 1
             if (
                 event_type in {"response.completed", "response.failed", "response.incomplete", "error"}
                 and response_id is not None

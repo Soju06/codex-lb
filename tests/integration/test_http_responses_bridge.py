@@ -47,6 +47,7 @@ from app.db.models import (
     Account,
     AccountStatus,
     ApiKeyUsageReservation,
+    ApiKeyUsageReservationItem,
     DashboardSettings,
     HttpBridgeSessionAlias,
     HttpBridgeSessionRecord,
@@ -56,6 +57,10 @@ from app.db.models import (
 )
 from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
+from app.modules.api_keys.service import (
+    API_KEY_USAGE_RESERVATION_DEFAULT_INPUT_TOKENS,
+    API_KEY_USAGE_RESERVATION_DEFAULT_OUTPUT_TOKENS,
+)
 from app.modules.proxy._service import support as proxy_support
 from app.modules.proxy._service.http_bridge import helpers as http_bridge_helpers_module
 from app.modules.proxy._service.http_bridge import mixin as http_bridge_mixin_module
@@ -23234,3 +23239,103 @@ async def test_v1_responses_http_bridge_routes_backed_off_hard_continuity_owner(
     assert len(sibling_upstream.sent_text) == 1
     assert len(owner_turn2_upstream.sent_text) == 1
     assert json.loads(owner_turn2_upstream.sent_text[0])["previous_response_id"] == first_response_id
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_injected_anchor_grows_the_api_key_reservation_before_dispatch(
+    async_client, app_instance, monkeypatch
+):
+    """A delta turn the bridge anchors itself is reserved like an anchored turn (#2090).
+
+    The API-key reservation is taken from the client's body before the bridge
+    runs. Once the bridge injects the durable ``previous_response_id`` the
+    upstream input is opaque, so the persisted reservation must reach the
+    anchored budget before the frame goes upstream.
+    """
+    dashboard = _make_dashboard_settings()
+    dashboard.api_key_auth_enabled = True
+    _install_proxy_settings(monkeypatch, app_settings=_make_app_settings(enabled=True), dashboard_settings=dashboard)
+    key_response = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "injected-anchor-budget",
+            "limits": [{"limitType": "total_tokens", "limitWindow": "daily", "maxValue": 1_000_000}],
+        },
+    )
+    assert key_response.status_code == 200, key_response.text
+    headers = {
+        "Authorization": f"Bearer {key_response.json()['key']}",
+        "User-Agent": "codex-tui/0.163.0 (Ubuntu 24.4.0; x86_64)",
+        "originator": "codex_cli_rs",
+        "session_id": "injected-anchor-process",
+        "thread-id": "injected-anchor-thread",
+    }
+    owner_id = await _import_account(async_client, "acc_injected_anchor", "injected-anchor@example.com")
+    owner = await _get_account(owner_id)
+    reservation_ids: list[str] = []
+    reserved_at_dispatch: list[list[int]] = []
+    api_keys_service_cls = proxy_module.ApiKeysService
+    original_enforce = api_keys_service_cls._enforce_limits_for_request_once
+
+    async def spy_enforce(self, key_id, **kwargs):
+        reservation = await original_enforce(self, key_id, **kwargs)
+        if reservation is not None:
+            reservation_ids.append(reservation.reservation_id)
+        return reservation
+
+    class _ReservationRecordingUpstream(_FakeBridgeUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            async with SessionLocal() as db:
+                result = await db.execute(
+                    select(ApiKeyUsageReservationItem.reserved_delta).where(
+                        ApiKeyUsageReservationItem.reservation_id == reservation_ids[-1]
+                    )
+                )
+                reserved_at_dispatch.append(list(result.scalars()))
+            await super().send_text(text)
+
+    upstreams: list[_ReservationRecordingUpstream] = []
+
+    async def fresh_account(self, target, *, force=False, timeout_seconds):
+        return target
+
+    async def connect(headers, access_token, account_id_header, *, base_url=None, session=None):
+        assert account_id_header == owner.chatgpt_account_id
+        upstream = _ReservationRecordingUpstream(f"resp_injected_anchor_{len(upstreams)}")
+        upstreams.append(upstream)
+        return upstream
+
+    monkeypatch.setattr(api_keys_service_cls, "_enforce_limits_for_request_once", spy_enforce)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fresh_account)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+    body = {"model": "gpt-5.1", "instructions": "Return exactly OK.", "stream": True}
+    first, first_headers = await _collect_sse_events_with_headers(
+        async_client,
+        "/v1/responses",
+        json_body={**body, "input": [{"role": "user", "content": "original question"}]},
+        headers=headers,
+    )
+    response_id = first[-1]["response"]["id"]
+    headers["x-codex-turn-state"] = first_headers["x-codex-turn-state"]
+    service = get_proxy_service_for_app(app_instance)
+    async with service._http_bridge_lock:
+        original = next(iter(service._http_bridge_sessions.values()))
+    await service._close_http_bridge_session(original)
+
+    follow_up = await _collect_sse_events(
+        async_client,
+        "/v1/responses",
+        json_body={**body, "input": "continue"},
+        headers=headers,
+    )
+
+    assert follow_up[-1]["type"] == "response.completed"
+    assert "previous_response_id" not in json.loads(upstreams[0].sent_text[0])
+    assert json.loads(upstreams[-1].sent_text[0])["previous_response_id"] == response_id
+    anchored_budget = API_KEY_USAGE_RESERVATION_DEFAULT_INPUT_TOKENS + API_KEY_USAGE_RESERVATION_DEFAULT_OUTPUT_TOKENS
+    first_reserved, follow_up_reserved = reserved_at_dispatch
+    # The self-contained first turn keeps the budget sized from its body.
+    assert len(first_reserved) == 1
+    assert first_reserved[0] < anchored_budget
+    # The anchored follow-up reaches the anchored budget before dispatch.
+    assert follow_up_reserved == [anchored_budget]

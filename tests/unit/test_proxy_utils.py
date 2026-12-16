@@ -10986,7 +10986,77 @@ async def test_stream_responses_websocket_rejects_oversized_response_create_befo
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.payload["error"]["code"] == "payload_too_large"
+    assert "computer_screenshot" not in exc_info.value.payload["error"]["message"]
     assert session.ws_calls == []
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_websocket_oversize_error_names_hosted_screenshot(monkeypatch):
+    """Slimming leaves a hosted computer screenshot in place, so the 400 names it (#1950)."""
+
+    class Settings:
+        upstream_base_url = "https://chatgpt.com/backend-api"
+        upstream_connect_timeout_seconds = 8.0
+        stream_idle_timeout_seconds = 45.0
+        trace_channels = frozenset()
+        proxy_request_budget_seconds = 75.0
+
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: Settings())
+    monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_start", lambda **kwargs: None)
+    monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_complete", lambda **kwargs: None)
+    monkeypatch.setattr(proxy_module, "_UPSTREAM_RESPONSE_CREATE_WARN_BYTES", 64, raising=False)
+    monkeypatch.setattr(proxy_module, "_UPSTREAM_RESPONSE_CREATE_MAX_BYTES", 256, raising=False)
+
+    screenshot = {"type": "computer_screenshot", "image_url": "data:image/png;base64," + "A" * 512}
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.1",
+            "instructions": "hi",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+                {"type": "computer_call", "call_id": "call-screenshot", "action": {"type": "screenshot"}},
+                {"type": "computer_call_output", "call_id": "call-screenshot", "output": screenshot},
+            ],
+        }
+    )
+    session = _WsSession(_WsResponse([]))
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        _ = [
+            event
+            async for event in proxy_module.stream_responses(
+                payload,
+                headers={},
+                access_token="token",
+                account_id="acc_1",
+                session=cast(proxy_module.aiohttp.ClientSession, session),
+                raise_for_status=True,
+                upstream_stream_transport_override="websocket",
+            )
+        ]
+
+    assert exc_info.value.status_code == 400
+    error = exc_info.value.payload["error"]
+    assert error["code"] == "payload_too_large"
+    assert error["param"] == "input"
+    assert "response.create is too large for upstream websocket" in error["message"]
+    assert openai_requests_module.hosted_computer_screenshot_note(1, slimmer="codex-lb") in error["message"]
+    assert session.ws_calls == []
+
+
+def test_request_text_hosted_screenshot_count_parses_only_named_screenshots():
+    from app.modules.proxy._service.response_create import _request_text_hosted_screenshot_count
+
+    screenshot_item = {
+        "type": "computer_call_output",
+        "call_id": "call-screenshot",
+        "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,AAAA"},
+    }
+
+    assert _request_text_hosted_screenshot_count(json.dumps({"input": [screenshot_item, screenshot_item]})) == 2
+    assert _request_text_hosted_screenshot_count(json.dumps({"input": [{"role": "user", "content": "hi"}]})) == 0
+    assert _request_text_hosted_screenshot_count('{"input": ["computer_screenshot" truncated') == 0
+    assert _request_text_hosted_screenshot_count(json.dumps(["computer_screenshot"])) == 0
 
 
 @pytest.mark.asyncio

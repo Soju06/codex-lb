@@ -12552,11 +12552,33 @@ async def test_backend_responses_http_bridge_retries_precreated_server_overload(
     assert connect_count == 2
 
 
+_HOSTED_SCREENSHOT_TURN: list[dict[str, Any]] = [
+    {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    {"type": "computer_call", "call_id": "call-screenshot", "action": {"type": "screenshot"}},
+    {
+        "type": "computer_call_output",
+        "call_id": "call-screenshot",
+        "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64," + "A" * 256},
+    },
+]
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_input", "names_hosted_screenshot"),
+    [
+        ([{"role": "user", "content": [{"type": "input_text", "text": "x" * 256}]}], False),
+        # Slimming leaves a hosted computer screenshot in place, so the error names it (#1950).
+        (_HOSTED_SCREENSHOT_TURN, True),
+    ],
+    ids=["text", "hosted-screenshot"],
+)
 async def test_v1_responses_http_bridge_rejects_oversized_response_create_before_upstream(
     async_client,
     monkeypatch,
     tmp_path,
+    request_input,
+    names_hosted_screenshot,
 ):
     _install_bridge_settings(monkeypatch, enabled=True)
     monkeypatch.setattr(proxy_module, "_UPSTREAM_RESPONSE_CREATE_WARN_BYTES", 64)
@@ -12576,7 +12598,7 @@ async def test_v1_responses_http_bridge_rejects_oversized_response_create_before
     request_json = {
         "model": "gpt-5.1",
         "instructions": "Return exactly OK.",
-        "input": [{"role": "user", "content": [{"type": "input_text", "text": "x" * 256}]}],
+        "input": request_input,
         "prompt_cache_key": "oversized-http-bridge",
     }
 
@@ -12588,6 +12610,8 @@ async def test_v1_responses_http_bridge_rejects_oversized_response_create_before
     assert payload["error"]["type"] == "invalid_request_error"
     assert payload["error"]["param"] == "input"
     assert "response.create is too large for upstream websocket" in payload["error"]["message"]
+    screenshot_note = "a hosted computer screenshot (computer_call_output with a computer_screenshot output)"
+    assert (screenshot_note in payload["error"]["message"]) is names_hosted_screenshot
 
     meta_files = list(tmp_path.glob("*.meta.json"))
     assert len(meta_files) == 1

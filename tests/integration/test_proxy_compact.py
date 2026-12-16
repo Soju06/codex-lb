@@ -558,6 +558,33 @@ async def test_proxy_compact_rejects_untrimmable_lite_prelude_before_account_sel
     error = response.json()["error"]
     assert error["code"] == "responses_compact_input_too_large"
     assert error["param"] == "input"
+    assert "computer_screenshot" not in error["message"]
+
+
+@pytest.mark.asyncio
+async def test_proxy_compact_names_untrimmable_hosted_screenshot_before_account_selection(async_client):
+    """Compaction cannot slim a hosted computer screenshot, so its error names the item (#1950)."""
+    payload = {
+        "model": "gpt-5.6-sol",
+        "instructions": "",
+        "input": [
+            {"type": "computer_call", "call_id": "call-computer", "action": {"type": "screenshot"}},
+            {
+                "type": "computer_call_output",
+                "call_id": "call-computer",
+                "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64," + "A" * 500_000},
+            },
+        ],
+    }
+
+    response = await async_client.post("/backend-api/codex/responses/compact", json=payload)
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "responses_compact_input_too_large"
+    assert error["param"] == "input"
+    assert "computer_call_output with a computer_screenshot output" in error["message"]
+    assert "that compaction cannot slim; remove the screenshot or start a new thread." in error["message"]
 
 
 @pytest.mark.asyncio

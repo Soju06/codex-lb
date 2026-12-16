@@ -91,6 +91,8 @@ from app.core.openai.parsing import (
 from app.core.openai.requests import (
     ResponsesCompactRequest,
     ResponsesRequest,
+    hosted_computer_screenshot_count,
+    hosted_computer_screenshot_note,
     validate_compact_input_wire_budget,
 )
 from app.core.resilience.circuit_breaker import (
@@ -3582,24 +3584,35 @@ def _prepare_websocket_response_create_payload(
     # 400, not 413: the Codex client surfaces 400 immediately as a non-retryable
     # invalid request, while 413 burns five full-payload retries and then pins the
     # session to HTTP transport.
+    input_value = request_payload.get("input")
     raise ProxyResponseError(
         400,
-        _response_create_too_large_error_envelope(payload_size, _UPSTREAM_RESPONSE_CREATE_MAX_BYTES),
+        _response_create_too_large_error_envelope(
+            payload_size,
+            _UPSTREAM_RESPONSE_CREATE_MAX_BYTES,
+            hosted_screenshots=hosted_computer_screenshot_count(input_value) if isinstance(input_value, list) else 0,
+        ),
         failure_phase="validation",
         failure_detail=f"response.create_bytes={payload_size}",
     )
 
 
-def _response_create_too_large_error_envelope(actual_bytes: int, max_bytes: int) -> OpenAIErrorEnvelope:
-    payload = openai_error(
-        "payload_too_large",
-        (
-            "response.create is too large for upstream websocket "
-            f"({actual_bytes} bytes > {max_bytes} bytes). "
-            "Reduce historical images/screenshots or compact the thread."
-        ),
-        error_type="invalid_request_error",
+def _response_create_too_large_error_envelope(
+    actual_bytes: int,
+    max_bytes: int,
+    *,
+    hosted_screenshots: int = 0,
+) -> OpenAIErrorEnvelope:
+    message = (
+        "response.create is too large for upstream websocket "
+        f"({actual_bytes} bytes > {max_bytes} bytes). "
+        "Reduce historical images/screenshots or compact the thread."
     )
+    if hosted_screenshots:
+        # Slimming leaves hosted screenshots in place, so name them (#1950).
+        note = hosted_computer_screenshot_note(hosted_screenshots, slimmer="codex-lb")
+        message = f"{message} {note}"
+    payload = openai_error("payload_too_large", message, error_type="invalid_request_error")
     payload["error"]["param"] = "input"
     return payload
 

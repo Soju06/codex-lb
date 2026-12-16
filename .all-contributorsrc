@@ -20,6 +20,15 @@
       ]
     },
     {
+      "login": "Kyrales",
+      "name": "Karataev Oleg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/79920318?v=4",
+      "profile": "https://github.com/Kyrales",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
       "login": "Aminkbi",
       "name": "Amin",
       "avatar_url": "https://avatars.githubusercontent.com/u/130156835?v=4",
@@ -1994,6 +2003,57 @@
       "contributions": [
         "code",
         "test"
+      ]
+    },
+    {
+      "login": "pangxin12345",
+      "name": "helen.jar",
+      "avatar_url": "https://avatars.githubusercontent.com/u/4714571?v=4",
+      "profile": "https://github.com/pangxin12345",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
+    },
+    {
+      "login": "varnikaagarwal1608-alt",
+      "name": "Varnika Agarwal",
+      "avatar_url": "https://avatars.githubusercontent.com/u/260157523?v=4",
+      "profile": "https://github.com/varnikaagarwal1608-alt",
+      "contributions": [
+        "doc"
+      ]
+    },
+    {
+      "login": "kundan121",
+      "name": "Kundan Singh",
+      "avatar_url": "https://avatars.githubusercontent.com/u/18725791?v=4",
+      "profile": "https://kundansinghsorout.com/",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
+    },
+    {
+      "login": "mintme-listings",
+      "name": "MintMe Listings",
+      "avatar_url": "https://avatars.githubusercontent.com/u/366956201?v=4",
+      "profile": "https://www.mintme.com/",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
+    },
+    {
+      "login": "ashishdhillon",
+      "name": "ashishdhillon",
+      "avatar_url": "https://avatars.githubusercontent.com/u/19757368?v=4",
+      "profile": "https://github.com/ashishdhillon",
+      "contributions": [
+        "code"
       ]
     }
   ],

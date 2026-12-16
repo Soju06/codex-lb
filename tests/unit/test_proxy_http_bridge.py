@@ -2343,6 +2343,62 @@ async def test_submit_rejects_a_denied_proxy_anchor_before_upstream_dispatch(
 
 
 @pytest.mark.asyncio
+async def test_submit_marks_stale_anchor_generation_suppression_as_local_pre_dispatch_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stale-anchor replay generation check refuses above the enqueue (issue #2388)."""
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="stale-anchor-generation-suppressed")
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-stale-anchor-generation-suppressed",
+        model="gpt-5.6",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        request_text='{"type":"response.create","input":"replay"}',
+        transport="http",
+        skip_request_log=True,
+    )
+    request_state.verified_stale_anchor_replay = True
+    request_state.verified_stale_anchor_retry_circuit_generation_captured = True
+    request_state.verified_stale_anchor_retry_circuit_key = session.key
+    request_state.verified_stale_anchor_retry_circuit_generation = (1, 0.0, 0, 0.0, 0, 0.0, 0.0)
+    send_text = AsyncMock()
+    session.upstream = cast(
+        UpstreamWebSocket,
+        SimpleNamespace(send_text=send_text, close=AsyncMock()),
+    )
+    service._http_bridge_sessions[session.key] = session
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service, "_http_bridge_precreated_retry_allowed", AsyncMock(return_value=True))
+    monkeypatch.setattr(service, "_claim_http_bridge_retry_circuit_generation", AsyncMock(return_value=False))
+    monkeypatch.setattr(service, "_http_bridge_claim_miss_shows_remote_probe", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        service,
+        "_http_bridge_precreated_retry_block_for_key",
+        AsyncMock(return_value=(12.0, "cooldown")),
+    )
+
+    with pytest.raises(ProxyResponseError) as exc_info:
+        await service._submit_http_bridge_request_with_handoff(
+            session,
+            request_state=request_state,
+            text_data=request_state.request_text or "{}",
+            queue_limit=8,
+            request_scope_id="scope-stale-anchor-generation-suppressed",
+            owned_unanchored_handoff=False,
+        )
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.payload["error"]["code"] == "upstream_request_timeout"
+    assert exc_info.value.retry_after_seconds == 12
+    assert exc_info.value.local_pre_dispatch_refusal is True
+    send_text.assert_not_awaited()
+    assert not session.pending_requests
+
+
+@pytest.mark.asyncio
 async def test_submit_rejects_a_stale_durable_anchor_after_process_denial(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -21102,7 +21158,12 @@ async def test_stream_via_http_bridge_proves_fallback_owner_key_before_legacy_fo
 ) -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     payload = proxy_service.ResponsesRequest.model_validate(
-        {"model": "gpt-5.4", "instructions": "hi", "input": "hello"},
+        {
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            # Opaque state exercises owner fallback and the legacy-forward fence.
+            "input": [{"type": "reasoning", "encrypted_content": "opaque-test-state", "summary": []}],
+        },
     )
     request_state = proxy_service._WebSocketRequestState(
         request_id="req-fallback-owner-proof",
@@ -21160,6 +21221,9 @@ async def test_stream_via_http_bridge_proves_fallback_owner_key_before_legacy_fo
     monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=None))
     unknown_alias = AsyncMock(return_value=None)
     monkeypatch.setattr(service._durable_bridge, "lookup_turn_state_target", unknown_alias)
+    # Reach the legacy-forward proof with an unambiguous subscription owner.
+    candidates = AsyncMock(return_value=(Account(id="legacy-owner"),))
+    monkeypatch.setattr(service._load_balancer, "list_continuity_owner_candidates", candidates)
     monkeypatch.setattr(service, "_prepare_http_bridge_request", fake_prepare)
     monkeypatch.setattr(service, "_get_or_create_http_bridge_session", AsyncMock(return_value=owner_forward))
 
@@ -21198,7 +21262,10 @@ async def test_stream_via_http_bridge_proves_fallback_owner_key_before_legacy_fo
 
     assert exc_info.value.status_code == 409
     assert exc_info.value.payload["error"]["code"] == "bridge_forward_upgrade_required"
-    unknown_alias.assert_awaited_once_with(turn_state="http_turn_unknown", api_key_id=None)
+    # The marker preflight and the independent legacy-forward proof both miss.
+    assert unknown_alias.await_count == 2
+    unknown_alias.assert_awaited_with(turn_state="http_turn_unknown", api_key_id=None)
+    candidates.assert_awaited_once_with(account_ids=None)
     assert forward_called is False
 
 
@@ -21811,8 +21878,34 @@ async def test_stream_via_http_bridge_resolves_previous_response_owner_from_requ
 
 
 @pytest.mark.asyncio
-async def test_stream_via_http_bridge_fails_closed_when_previous_response_owner_missing_with_single_candidate(
+@pytest.mark.parametrize(
+    (
+        "candidate_count",
+        "client_turn_state",
+        "synthesized_turn_state",
+        "forwarded_request",
+        "allow_fallback",
+    ),
+    [
+        (0, None, "http_turn_generated", False, False),
+        (1, None, "http_turn_generated", False, True),
+        (2, None, "http_turn_generated", False, False),
+        (1, "client-turn-state", None, False, False),
+        (1, "turn_00000000000000000000000000000000", None, False, True),
+        (1, "http_turn_00000000000000000000000000000000", None, False, True),
+        (1, "", None, False, False),
+        (1, "   ", None, False, False),
+        (1, "client-turn-state", None, True, False),
+        (1, "http_turn_generated", "http_turn_generated", True, True),
+    ],
+)
+async def test_stream_via_http_bridge_previous_response_owner_miss_uses_sole_candidate_or_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
+    candidate_count: int,
+    client_turn_state: str | None,
+    synthesized_turn_state: str | None,
+    forwarded_request: bool,
+    allow_fallback: bool,
 ) -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     payload = proxy_service.ResponsesRequest.model_validate(
@@ -21869,40 +21962,79 @@ async def test_stream_via_http_bridge_fails_closed_when_previous_response_owner_
     monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=None))
     monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", AsyncMock(return_value=None))
     monkeypatch.setattr(service, "_prepare_http_bridge_request", fake_prepare)
-    load_selection_inputs = AsyncMock(
-        return_value=SimpleNamespace(
-            accounts=[SimpleNamespace(id="acc-only", status=AccountStatus.ACTIVE)],
-        )
+    candidates = tuple(
+        SimpleNamespace(id=f"acc-owner-miss-{index}", status=AccountStatus.ACTIVE) for index in range(candidate_count)
     )
-    monkeypatch.setattr(
-        service._load_balancer,
-        "_load_selection_inputs",
-        load_selection_inputs,
-    )
-    get_or_create = AsyncMock()
+    list_continuity_owner_candidates = AsyncMock(return_value=candidates)
+    monkeypatch.setattr(service._load_balancer, "list_continuity_owner_candidates", list_continuity_owner_candidates)
+    session = _make_bridge_session(key_value="owner-miss-single")
+    get_or_create = AsyncMock(return_value=session if candidate_count == 1 else None)
     monkeypatch.setattr(service, "_get_or_create_http_bridge_session", get_or_create)
 
-    with pytest.raises(ProxyResponseError) as exc_info:
-        async for _chunk in service._stream_via_http_bridge(
-            payload,
-            headers={"x-codex-turn-state": "turn_owner_miss"},
-            codex_session_affinity=True,
-            propagate_http_errors=False,
-            openai_cache_affinity=False,
-            api_key=None,
-            api_key_reservation=None,
-            suppress_text_done_events=False,
-            idle_ttl_seconds=120.0,
-            codex_idle_ttl_seconds=1800.0,
-            max_sessions=8,
-            queue_limit=4,
-        ):
-            pass
+    async def fake_stream_http_bridge_session_events(
+        _session: proxy_service._HTTPBridgeSession,
+        **_kwargs: object,
+    ):
+        yield 'data: {"type":"response.completed"}\n\n'
 
-    get_or_create.assert_not_awaited()
-    load_selection_inputs.assert_not_awaited()
-    assert exc_info.value.status_code == 502
-    assert exc_info.value.payload["error"]["code"] == "previous_response_owner_unavailable"
+    monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_http_bridge_session_events)
+
+    request_headers = {"x-codex-turn-state": client_turn_state} if client_turn_state is not None else {}
+    if allow_fallback:
+        chunks = [
+            chunk
+            async for chunk in service._stream_via_http_bridge(
+                payload,
+                headers=request_headers,
+                codex_session_affinity=True,
+                propagate_http_errors=False,
+                openai_cache_affinity=False,
+                api_key=None,
+                api_key_reservation=None,
+                suppress_text_done_events=False,
+                idle_ttl_seconds=120.0,
+                codex_idle_ttl_seconds=1800.0,
+                max_sessions=8,
+                queue_limit=4,
+                downstream_turn_state=synthesized_turn_state,
+                downstream_turn_state_synthesized=(synthesized_turn_state is not None if forwarded_request else None),
+                forwarded_request=forwarded_request,
+            )
+        ]
+        assert chunks == ['data: {"type":"response.completed"}\n\n']
+        get_or_create.assert_awaited_once()
+        assert get_or_create.await_args is not None
+        assert get_or_create.await_args.kwargs["preferred_account_id"] == candidates[0].id
+        assert get_or_create.await_args.kwargs["allow_previous_response_recovery_rebind"] is True
+    else:
+        with pytest.raises(ProxyResponseError) as exc_info:
+            async for _chunk in service._stream_via_http_bridge(
+                payload,
+                headers=request_headers,
+                codex_session_affinity=True,
+                propagate_http_errors=False,
+                openai_cache_affinity=False,
+                api_key=None,
+                api_key_reservation=None,
+                suppress_text_done_events=False,
+                idle_ttl_seconds=120.0,
+                codex_idle_ttl_seconds=1800.0,
+                max_sessions=8,
+                queue_limit=4,
+                downstream_turn_state=synthesized_turn_state,
+                downstream_turn_state_synthesized=(synthesized_turn_state is not None if forwarded_request else None),
+                forwarded_request=forwarded_request,
+            ):
+                pass
+
+        get_or_create.assert_not_awaited()
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.payload["error"]["code"] == "previous_response_owner_unavailable"
+
+    if client_turn_state is None or allow_fallback:
+        list_continuity_owner_candidates.assert_awaited_once()
+    else:
+        list_continuity_owner_candidates.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -22144,6 +22276,52 @@ async def test_forward_http_bridge_request_to_owner_preserves_session_header_key
     assert context.original_affinity_kind == "session_header"
     assert context.original_affinity_key == "sid-123"
     assert cast(dict[str, str], captured["headers"])["x-codex-session-id"] == "sid-123"
+
+
+@pytest.mark.asyncio
+async def test_forward_http_bridge_request_to_owner_preserves_synthesized_turn_state_provenance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    owner_forward = proxy_service._HTTPBridgeOwnerForward(
+        owner_instance="instance-b",
+        owner_endpoint="http://instance-b",
+        key=proxy_service._HTTPBridgeSessionKey("session_header", "sid-123", None),
+    )
+    payload = proxy_service.ResponsesRequest.model_validate({"model": "gpt-5.4", "instructions": "hi", "input": "hi"})
+    captured: dict[str, object] = {}
+
+    async def fake_stream_responses(**kwargs: object):
+        captured.update(kwargs)
+        if False:
+            yield ""
+
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(
+        service,
+        "_http_bridge_owner_client",
+        cast(Any, SimpleNamespace(stream_responses=fake_stream_responses)),
+    )
+
+    chunks = [
+        chunk
+        async for chunk in service._forward_http_bridge_request_to_owner(
+            owner_forward=owner_forward,
+            payload=payload,
+            headers={},
+            api_key_reservation=None,
+            codex_session_affinity=True,
+            downstream_turn_state="http_turn_generated",
+            downstream_turn_state_synthesized=True,
+            request_started_at=10.0,
+            proxy_api_authorization=None,
+        )
+    ]
+
+    assert chunks == []
+    context = cast(proxy_service.HTTPBridgeForwardContext, captured["context"])
+    assert context.downstream_turn_state == "http_turn_generated"
+    assert context.downstream_turn_state_synthesized is True
 
 
 @pytest.mark.asyncio
@@ -24605,6 +24783,7 @@ async def test_stream_via_http_bridge_context_overflow_keeps_hard_affinity_sessi
         idle_ttl_seconds=120.0,
     )
     service._http_bridge_sessions[key] = session
+    service._http_bridge_turn_state_index[("turn_hard_overflow", None)] = key
 
     async def fake_stream_http_bridge_session_events(
         _session: proxy_service._HTTPBridgeSession,
@@ -24649,6 +24828,7 @@ async def test_stream_via_http_bridge_context_overflow_keeps_hard_affinity_sessi
     )
     monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
     monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=None))
+    monkeypatch.setattr(service._durable_bridge, "lookup_turn_state_target", AsyncMock(return_value=None))
     monkeypatch.setattr(service, "_prepare_http_bridge_request", fake_prepare)
     monkeypatch.setattr(service, "_get_or_create_http_bridge_session", get_or_create)
     monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_http_bridge_session_events)
@@ -42408,7 +42588,17 @@ async def test_http_bridge_submit_cooldown_suppression_spares_session_owned_by_c
         return allowed
 
     monkeypatch.setattr(service, "_http_bridge_precreated_retry_allowed", gate)
-    monkeypatch.setattr(service, "_http_bridge_reacquire_snapshot", AsyncMock(return_value=(0, RoutingTunables())))
+    monkeypatch.setattr(
+        service,
+        "_http_bridge_reacquire_snapshot",
+        AsyncMock(
+            return_value=http_bridge_request_submit_module._HTTPBridgeReacquireSnapshot(
+                concurrency_caps=http_bridge_request_submit_module.effective_account_concurrency_caps(),
+                fair_share_threshold_pct=0,
+                routing_tunables=RoutingTunables(),
+            )
+        ),
+    )
     monkeypatch.setattr(
         service,
         "_ensure_http_bridge_session_stream_lease_locked",

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from unittest.mock import AsyncMock, Mock
@@ -28,7 +27,7 @@ class _GateLeader:
         return await fn()
 
 
-def test_consent_precedence_and_default_activation() -> None:
+def test_consent_precedence_and_inactive_default() -> None:
     # A persisted dashboard decision is authoritative; the environment never
     # overrides it (dashboard > env > default).
     persisted_over_env = resolve_consent(False, "enabled")
@@ -59,7 +58,7 @@ def test_consent_precedence_and_default_activation() -> None:
     undecided = resolve_consent(None, "undecided")
     assert undecided.state == "undecided"
     assert undecided.source == "default"
-    assert undecided.active is True
+    assert undecided.active is False
 
 
 @pytest.mark.asyncio
@@ -152,7 +151,7 @@ async def test_main_lifespan_constructs_starts_and_stops_telemetry_scheduler(app
 
 
 @pytest.mark.asyncio
-async def test_scheduler_sends_startup_and_interval_snapshots_with_one_undecided_notice(
+async def test_undecided_scheduler_ticks_send_nothing_and_log_once(
     db_setup,
     monkeypatch,
     caplog,
@@ -165,19 +164,15 @@ async def test_scheduler_sends_startup_and_interval_snapshots_with_one_undecided
     sender = AsyncMock()
     scheduler = TelemetryScheduler(sender=sender, interval_seconds=0.01)
     with caplog.at_level(logging.INFO, logger="app.modules.telemetry.scheduler"):
-        await scheduler.start()
-        for _ in range(50):
-            if sender.send_snapshot.await_count >= 2:
-                break
-            await asyncio.sleep(0.01)
-        await scheduler.stop()
+        await scheduler._tick(log_undecided_notice=True)
+        await scheduler._tick()
 
-    assert sender.send_snapshot.await_count >= 2
-    assert all(call.args[0].consent == "undecided" for call in sender.send_snapshot.await_args_list)
+    sender.send_snapshot.assert_not_awaited()
+    sender.send_day.assert_not_awaited()
     notices = [
-        record.getMessage() for record in caplog.records if "Anonymous telemetry is active" in record.getMessage()
+        record.getMessage() for record in caplog.records if "Anonymous telemetry awaits consent" in record.getMessage()
     ]
     assert len(notices) == 1
     assert "https://soju06.github.io/codex-lb/telemetry/" in notices[0]
-    assert "CODEX_LB_TELEMETRY_ENABLED=false" in notices[0]
+    assert "CODEX_LB_TELEMETRY_ENABLED=true" in notices[0]
     assert scheduler._task is None

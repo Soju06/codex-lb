@@ -428,6 +428,12 @@ async def _fail_http_bridge_owner_unavailable_after_probe(
             )
 
     async def settle_pending_owner_unavailable() -> None:
+        if getattr(request_state, "preserve_upstream_terminal_on_retry_failure", False):
+            async with session.pending_lock:
+                if request_state in session.pending_requests:
+                    session.pending_requests.remove(request_state)
+                    if _http_bridge_request_counts_against_queue(request_state):
+                        session.queued_request_count = max(0, session.queued_request_count - 1)
         # The reconnect failure is a proxy-owned continuity loss, not an
         # upstream stream failure. Settle the detached requests with the
         # stable owner-unavailable contract before the generic close path

@@ -6,7 +6,7 @@ import sys
 import time
 from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 import anyio
@@ -364,6 +364,7 @@ from app.modules.proxy.replay_safety import (
     project_responses_input_for_account_neutral_fresh_replay,
     responses_input_suffix_retains_prior_output,
     responses_payload_is_account_neutral_fresh_replay,
+    sanitize_responses_input_for_emergency_cross_account_failover,
 )
 from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED
 
@@ -721,50 +722,110 @@ async def _record_or_defer_websocket_accepted_replay_health(
     await proxy._handle_stream_error(account, error, error_code)
 
 
+def _sanitize_websocket_request_text_for_account_switch(request_text: str | None) -> str | None:
+    if not isinstance(request_text, str) or not request_text:
+        return None
+    try:
+        payload = json.loads(request_text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    input_value = payload.get("input")
+    if isinstance(input_value, list):
+        if not input_value:
+            return None
+        sanitized_items = sanitize_responses_input_for_emergency_cross_account_failover(
+            cast(list[JsonValue], input_value)
+        )
+        if not sanitized_items:
+            return None
+        updated = dict(payload)
+        updated.pop("previous_response_id", None)
+        updated["input"] = cast(JsonValue, sanitized_items)
+        return json.dumps(updated, ensure_ascii=True, separators=(",", ":"))
+    if isinstance(input_value, str) and input_value.strip():
+        updated = dict(payload)
+        updated.pop("previous_response_id", None)
+        return json.dumps(updated, ensure_ascii=True, separators=(",", ":"))
+    return None
+
+
+def _release_websocket_request_state_owner_pins(request_state: "_WebSocketRequestState") -> None:
+    request_state.preferred_account_id = None
+    request_state.previous_response_owner_account_id = None
+    request_state.replay_required_account_id = None
+    request_state.session_id = None
+    request_state.hard_continuity_anchor = False
+    request_state.affinity_policy = replace(
+        request_state.affinity_policy,
+        reallocate_sticky=True,
+        legacy_codex_session_key=None,
+        codex_session_source=None,
+    )
+
+
 def _prepare_websocket_request_state_for_account_switch(
     request_state: "_WebSocketRequestState",
 ) -> str | None:
     """Return an unsent request body only when moving accounts is proven safe."""
     if request_state.previous_response_id is None:
-        if not _websocket_request_text_is_account_neutral_fresh_replay(request_state.request_text):
-            return None
-        return request_state.request_text
+        if _websocket_request_text_is_account_neutral_fresh_replay(request_state.request_text):
+            return request_state.request_text
+        if not request_state.file_required_preferred_account:
+            sanitized = _sanitize_websocket_request_text_for_account_switch(request_state.request_text)
+            if sanitized is not None:
+                _release_websocket_request_state_owner_pins(request_state)
+                request_state.request_text = sanitized
+                return sanitized
+        return None
     replay_text = _install_verified_fresh_replay(request_state)
     if replay_text is not None:
         return replay_text
     stored_count = request_state.fresh_upstream_request_stored_input_count
     if (
-        not (
-            request_state.proxy_injected_previous_response_id
-            and request_state.fresh_upstream_request_is_retry_safe
-            and request_state.fresh_upstream_request_text
-            and stored_count is not None
-        )
-        or request_state.file_required_preferred_account
-        or _websocket_affinity_may_resolve_hard_owner(request_state.affinity_policy)
+        request_state.proxy_injected_previous_response_id
+        and request_state.fresh_upstream_request_is_retry_safe
+        and request_state.fresh_upstream_request_text
+        and stored_count is not None
+        and not request_state.file_required_preferred_account
+        and not _websocket_affinity_may_resolve_hard_owner(request_state.affinity_policy)
     ):
-        return None
-    try:
-        payload = json.loads(request_state.fresh_upstream_request_text)
-    except json.JSONDecodeError:
-        return None
-    # A size-slimmed resend no longer proves the client's complete history.
+        try:
+            payload = json.loads(request_state.fresh_upstream_request_text)
+        except json.JSONDecodeError:
+            payload = None
+        # A size-slimmed resend no longer proves the client's complete history.
+        if (
+            isinstance(payload, dict)
+            and isinstance(payload.get("input"), list)
+            and len(payload["input"]) == request_state.input_item_count
+            and _facade()._fingerprint_input_items(payload["input"]) == request_state.input_full_fingerprint
+        ):
+            projected = _project_websocket_full_resend_for_replay(payload, stored_count=stored_count)
+            if projected is not None:
+                return _install_fresh_replay_body(
+                    request_state,
+                    json.dumps(projected, ensure_ascii=True, separators=(",", ":")),
+                    account_neutral=True,
+                    preserve_client_prefix=True,
+                )
     if (
-        not isinstance(payload, dict)
-        or not isinstance(payload.get("input"), list)
-        or len(payload["input"]) != request_state.input_item_count
-        or _facade()._fingerprint_input_items(payload["input"]) != request_state.input_full_fingerprint
+        request_state.proxy_injected_previous_response_id
+        and request_state.fresh_upstream_request_text
+        and not request_state.file_required_preferred_account
     ):
-        return None
-    projected = _project_websocket_full_resend_for_replay(payload, stored_count=stored_count)
-    if projected is None:
-        return None
-    return _install_fresh_replay_body(
-        request_state,
-        json.dumps(projected, ensure_ascii=True, separators=(",", ":")),
-        account_neutral=True,
-        preserve_client_prefix=True,
-    )
+        sanitized = _sanitize_websocket_request_text_for_account_switch(request_state.fresh_upstream_request_text)
+        if sanitized is not None:
+            installed = _install_fresh_replay_body(
+                request_state,
+                sanitized,
+                account_neutral=True,
+                preserve_client_prefix=True,
+            )
+            _release_websocket_request_state_owner_pins(request_state)
+            return installed
+    return None
 
 
 def _retire_websocket_continuity_anchor(continuity_state: _WebSocketContinuityState) -> None:

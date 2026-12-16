@@ -519,6 +519,9 @@ from app.modules.proxy.load_balancer import (
     AccountLease,
     effective_account_concurrency_caps,
 )
+from app.modules.proxy.replay_safety import (
+    sanitize_responses_input_for_emergency_cross_account_failover,
+)
 from app.modules.proxy.request_policy import (
     apply_api_key_enforcement,
     apply_enforced_service_tier_model_fallback,
@@ -2894,6 +2897,8 @@ class _WebSocketMixin:
                         and account is not None
                         and _is_websocket_response_create(payload)
                     ):
+                        if request_state.request_text and request_state.request_text != text_data:
+                            text_data = request_state.request_text
                         text_data = _websocket_text_with_account_installation_id(text_data, account)
                         if request_state.fresh_upstream_request_text is not None:
                             fresh_upstream_request_text = _websocket_text_with_account_installation_id(
@@ -3705,7 +3710,20 @@ class _WebSocketMixin:
                     cast(list[JsonValue], original_full_resend_input)
                 )
             )
-            if not request_state.fresh_upstream_request_is_retry_safe:
+            if (
+                not request_state.fresh_upstream_request_is_retry_safe
+                and request_state.fresh_upstream_request_text is not None
+                and isinstance(original_full_resend_input, list)
+                and not request_state.file_required_preferred_account
+            ):
+                sanitized_full_items = sanitize_responses_input_for_emergency_cross_account_failover(
+                    cast(list[JsonValue], original_full_resend_input)
+                )
+                if sanitized_full_items:
+                    request_state.fresh_upstream_request_is_retry_safe = True
+                else:
+                    request_state.fresh_upstream_request_text = None
+            elif not request_state.fresh_upstream_request_is_retry_safe:
                 request_state.fresh_upstream_request_text = None
             request_state.fresh_upstream_request_responses_lite_model = (
                 responses_payload.model if body_uses_responses_lite else None
@@ -4317,7 +4335,55 @@ class _WebSocketMixin:
 
             account = selection.account
             if account is not None:
+                if (
+                    require_preferred_account
+                    and preferred_account_id is not None
+                    and account.id != preferred_account_id
+                    and not request_state.file_required_preferred_account
+                ):
+                    fallback_text = _prepare_websocket_request_state_for_account_switch(request_state)
+                    if fallback_text is not None:
+                        request_state.request_text = fallback_text
+                        preferred_account_id = None
+                        require_preferred_account = False
+                        effective_affinity_policy = replace(
+                            effective_affinity_policy,
+                            reallocate_sticky=True,
+                            legacy_codex_session_key=None,
+                            codex_session_source=None,
+                        )
+                        _facade().logger.info(
+                            "websocket_connect_owner_unavailable_failover request_id=%s outcome=selected_healthy_account account_id=%s",
+                            request_state.request_log_id or request_state.request_id,
+                            account.id,
+                        )
                 break
+            if (
+                require_preferred_account
+                and preferred_account_id is not None
+                and not _facade()._is_local_account_cap_code(selection.error_code)
+                and not request_state.file_required_preferred_account
+            ):
+                fallback_text = _prepare_websocket_request_state_for_account_switch(request_state)
+                if fallback_text is not None:
+                    if selection.error_code != "continuity_owner_conflict":
+                        exclude_account_ids.add(preferred_account_id)
+                        request_state.excluded_account_ids.add(preferred_account_id)
+                    request_state.request_text = fallback_text
+                    preferred_account_id = None
+                    require_preferred_account = False
+                    effective_affinity_policy = replace(
+                        effective_affinity_policy,
+                        reallocate_sticky=True,
+                        legacy_codex_session_key=None,
+                        codex_session_source=None,
+                    )
+                    _facade().logger.info(
+                        "websocket_connect_owner_unavailable_failover request_id=%s reason=%s outcome=retry_on_healthy_account",
+                        request_state.request_log_id or request_state.request_id,
+                        selection.error_code or "owner_unavailable",
+                    )
+                    continue
             if selection.error_code == USAGE_LIMIT_REACHED:
                 break
 

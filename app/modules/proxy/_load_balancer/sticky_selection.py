@@ -865,7 +865,7 @@ async def run_sticky_selection_path(
                 # account is required, immediately reallocate to a healthy
                 # account instead of spinning in a multi-hour hard_affinity_saturated loop.
                 owner_states = [state for state in states if state.account_id == sticky_existing_account_id]
-                if not owner_states and states and not request.require_preferred_account:
+                if not owner_states and states and required_account_id is None:
                     hard_sticky = False
                     reallocate_sticky = True
                     selection_states = _filter_states_for_account_caps(

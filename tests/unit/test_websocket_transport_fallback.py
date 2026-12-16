@@ -249,8 +249,9 @@ async def test_budget_exhaustion_during_websocket_open_arms_marker() -> None:
             request_state: Any = None,
             use_native_egress: bool = True,
             connect_progress: Any = None,
+            max_message_bytes: int | None = None,
         ) -> Any:
-            del account, headers, request_state, use_native_egress
+            del account, headers, request_state, use_native_egress, max_message_bytes
             if connect_progress is not None:
                 connect_progress.direct_upstream_connect_started = True
             await asyncio.sleep(5.0)
@@ -283,8 +284,9 @@ async def test_process_network_recovery_exhaustion_during_open_arms_marker(
             request_state: Any = None,
             use_native_egress: bool = True,
             connect_progress: Any = None,
+            max_message_bytes: int | None = None,
         ) -> Any:
-            del account, headers, request_state, use_native_egress
+            del account, headers, request_state, use_native_egress, max_message_bytes
             raise _transport_error(502, "upstream_unavailable", "Request to upstream timed out")
 
     monkeypatch.setattr(ws_mixin, "_wait_for_process_network_recovery", AsyncMock(return_value="exhausted"))
@@ -316,8 +318,9 @@ async def test_exhausted_route_resolution_failure_does_not_arm_marker(
             request_state: Any = None,
             use_native_egress: bool = True,
             connect_progress: Any = None,
+            max_message_bytes: int | None = None,
         ) -> Any:
-            del account, headers, request_state, use_native_egress
+            del account, headers, request_state, use_native_egress, max_message_bytes
             raise _proxy_error(
                 502,
                 "upstream_proxy_unavailable",

@@ -33,6 +33,7 @@ from app.core.clients.proxy import compact_responses as core_compact_responses  
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
     UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
+    UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     UpstreamWebSocketMessage,
     UpstreamWebSocketTransportError,
     is_account_neutral_websocket_error_code,
@@ -166,7 +167,6 @@ from app.modules.proxy._service.support import (
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
     _MODEL_OUTPUT_EVENT_TYPES,
     _PENDING_TOOL_CALL_ITEM_TYPES,
-    _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _account_capacity_wait_payload,
     _call_with_supported_optional_kwargs,
@@ -2649,6 +2649,15 @@ class _HTTPBridgeUpstreamEventsMixin:
                 session.last_upstream_close_generation += 1
                 session.last_upstream_close_code = message.close_code
                 retried = False
+                # Close code 1009 (message too big) is terminal payload
+                # evidence, not transport evidence: the frame this request
+                # produced exceeded a websocket message-size limit, so an
+                # identical re-dispatch on another socket or account can
+                # only repeat it. Classify it as the non-retryable client
+                # error ``payload_too_large`` (HTTP 400 / SSE error
+                # envelope), with no account penalty, exclusion or rotation
+                # (allow-bounded-inline-images-on-bridge).
+                #
                 # A replay reconnect can swap session.account before refusing
                 # on the deadline; attribute this socket's failure to the
                 # account that owned it.
@@ -2670,7 +2679,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     "payload_too_large" if payload_too_large_close else message.error_code or "stream_incomplete"
                 )
                 if payload_too_large_close:
-                    receive_error_message = _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
+                    receive_error_message = UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
                 # Socket loss permits one fresh connection only before any
                 # response event or buffered output. Continuity and durable
                 # acknowledgement guards remain owned by the retry path.
@@ -2722,7 +2731,9 @@ class _HTTPBridgeUpstreamEventsMixin:
                         failed_account=failed_socket_account,
                         error_code=failure_code,
                         error_message=(
-                            receive_error_message
+                            UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
+                            if payload_too_large_close
+                            else receive_error_message
                             if receive_error_message is not None
                             else _upstream_websocket_disconnect_message(message)
                         ),

@@ -53,6 +53,7 @@ print(json.dumps({
         "websocket_responses_events_v1",
         "websocket_responses_routing_v1",
         "websocket_close_frame_provenance_v1",
+        "websocket_ipc_fragments_v1",
         "websocket_send_ack",
     ],
 }), flush=True)
@@ -802,6 +803,57 @@ def test_websocket_payload_queue_releases_bytes_and_enforces_both_bounds(
     assert queue.get_nowait() is failure
     assert queue.get_nowait() == message
     assert queue.queued_bytes == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receive_limit", [3, 16])
+@pytest.mark.parametrize(
+    "kind,field,first,last,expected",
+    [
+        ("text", "text", "aé", "🙂z", "aé🙂z"),
+        ("binary", "data", "AAE=", "AgM=", b"\x00\x01\x02\x03"),
+    ],
+)
+async def test_native_websocket_delivers_one_message_across_ipc_fragments(
+    tmp_path: Path, kind: str, field: str, first: str, last: str, expected: str | bytes, receive_limit: int
+) -> None:
+    helper = tmp_path / "helper"
+    _write_helper(
+        helper,
+        f"""#!/usr/bin/env python3
+connect = json.loads(sys.stdin.readline())
+request_id = connect["request_id"]
+def event(kind, **fields):
+    print(json.dumps(dict(type=kind, request_id=request_id, **fields)), flush=True)
+event("websocket_open", status=101, headers=[])
+event("websocket_{kind}", more=True, {field}={first!r})
+command = json.loads(sys.stdin.readline())
+event("websocket_sent", command_id=command["command_id"])
+event("websocket_{kind}", more=False, {field}={last!r})
+for line in sys.stdin:
+    pass
+""",
+    )
+    client = SubprocessNativeEgressClient(helper)
+    try:
+        socket = await client.websocket(
+            NativeWebSocketRequest(
+                url="ws://example.invalid",
+                headers={},
+                connect_timeout_seconds=1,
+                max_message_bytes=receive_limit,
+            )
+        )
+        await socket.send_text("ready")
+        if receive_limit == 3:
+            with pytest.raises(NativeEgressProtocolError, match="fragments exceed the receive limit"):
+                await asyncio.wait_for(socket.receive(), timeout=1)
+            return
+        message = await asyncio.wait_for(socket.receive(), timeout=1)
+        assert message.kind == kind
+        assert getattr(message, field) == expected
+    finally:
+        await client.aclose()
 
 
 @pytest.mark.asyncio

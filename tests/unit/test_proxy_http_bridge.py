@@ -3940,6 +3940,7 @@ async def test_http_bridge_request_cleanup_releases_pre_submit_handoff(
     session.unanchored_reservation_id = "scope-pre-submit"
     service._http_bridge_sessions[session.key] = session
     runtime_config = SimpleNamespace(
+        inline_images_enabled=True,
         enabled=True,
         idle_ttl_seconds=120.0,
         codex_idle_ttl_seconds=1800.0,
@@ -4003,6 +4004,7 @@ async def test_http_response_finalization_shares_detached_lock_deadline(
     sessions[0].unanchored_reservation_id = "stream-deadline"
     sessions[2].unanchored_reservation_id = "other-request"
     runtime_config = SimpleNamespace(
+        inline_images_enabled=True,
         enabled=True,
         idle_ttl_seconds=120.0,
         codex_idle_ttl_seconds=1800.0,
@@ -4111,6 +4113,7 @@ async def test_http_bridge_owned_terminal_lifecycle_skips_outer_startup_release(
     )
     account = cast(Any, SimpleNamespace(id="acc-bridge-owned"))
     runtime_config = SimpleNamespace(
+        inline_images_enabled=True,
         enabled=True,
         idle_ttl_seconds=120.0,
         codex_idle_ttl_seconds=1800.0,
@@ -4187,6 +4190,7 @@ async def test_http_bridge_startup_fallback_releases_current_lifecycle_before_ba
     )
     account = cast(Any, SimpleNamespace(id="acc-bridge-startup"))
     runtime_config = SimpleNamespace(
+        inline_images_enabled=True,
         enabled=True,
         idle_ttl_seconds=120.0,
         codex_idle_ttl_seconds=1800.0,
@@ -12760,6 +12764,7 @@ async def test_stream_via_http_bridge_turn_state_request_ignores_prompt_cache_ow
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         return request_state, '{"type":"response.create"}'
@@ -12971,6 +12976,7 @@ async def test_stream_via_http_bridge_keeps_sse_alive_while_session_creation_wai
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         return request_state, '{"type":"response.create"}'
@@ -13084,6 +13090,7 @@ async def test_stream_via_http_bridge_stops_session_creation_retry_after_budget_
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         return request_state, '{"type":"response.create"}'
@@ -13189,6 +13196,7 @@ async def test_stream_via_http_bridge_usage_limit_session_creation_failure_is_te
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         return request_state, '{"type":"response.create"}'
@@ -17603,6 +17611,7 @@ async def test_stream_via_http_bridge_injects_durable_previous_response_anchor(
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         captured["previous_response_id"] = prepared_payload.previous_response_id
@@ -17920,6 +17929,7 @@ async def test_stream_via_http_bridge_trims_replayed_tool_call_items_with_previo
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         assert isinstance(prepared_payload.input, list)
@@ -18030,6 +18040,7 @@ async def test_stream_via_http_bridge_does_not_inject_session_anchor_for_soft_re
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         prepared_previous_response_ids.append(prepared_payload.previous_response_id)
@@ -18144,6 +18155,7 @@ async def test_stream_via_http_bridge_skips_session_anchor_injection_when_trim_w
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         prepared_previous_response_ids.append(prepared_payload.previous_response_id)
@@ -18276,6 +18288,7 @@ async def _run_session_anchor_owner_stream(
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         prepared_payloads.append(prepared_payload)
@@ -18417,6 +18430,7 @@ async def test_stream_via_http_bridge_does_not_inject_durable_previous_response_
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         captured["previous_response_id"] = prepared_payload.previous_response_id
@@ -19651,6 +19665,7 @@ async def test_stream_via_http_bridge_does_not_inject_durable_previous_response_
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         captured["previous_response_id"] = prepared_payload.previous_response_id
@@ -19777,6 +19792,7 @@ async def test_stream_via_http_bridge_does_not_prefer_durable_account_for_soft_p
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         captured["previous_response_id"] = prepared_payload.previous_response_id
@@ -19911,6 +19927,7 @@ async def test_stream_via_http_bridge_prefers_durable_account_for_soft_prompt_ca
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         captured["previous_response_id"] = prepared_payload.previous_response_id
@@ -20806,6 +20823,7 @@ async def test_stream_via_http_bridge_does_not_inject_durable_anchor_for_live_tu
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         captured["previous_response_id"] = prepared_payload.previous_response_id
@@ -20935,6 +20953,7 @@ async def test_stream_via_http_bridge_does_not_inject_durable_anchor_for_live_pr
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         captured["previous_response_id"] = prepared_payload.previous_response_id
@@ -21056,6 +21075,7 @@ async def test_stream_via_http_bridge_does_not_inject_durable_anchor_when_forwar
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         captured["previous_response_id"] = prepared_payload.previous_response_id
@@ -21184,6 +21204,7 @@ async def test_stream_via_http_bridge_proves_fallback_owner_key_before_legacy_fo
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         return request_state, '{"type":"response.create"}'
@@ -21333,6 +21354,7 @@ async def test_stream_via_http_bridge_preserves_context_after_owner_unavailable(
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         nonlocal prepare_call_count
@@ -21669,6 +21691,7 @@ async def test_stream_via_http_bridge_does_not_inject_durable_previous_response_
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         captured["previous_response_id"] = prepared_payload.previous_response_id
@@ -21795,6 +21818,7 @@ async def test_stream_via_http_bridge_resolves_previous_response_owner_from_requ
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         return request_state, '{"type":"response.create"}'
@@ -21937,6 +21961,7 @@ async def test_stream_via_http_bridge_previous_response_owner_miss_uses_sole_can
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         return request_state, '{"type":"response.create"}'
@@ -22091,6 +22116,7 @@ async def test_stream_via_http_bridge_uses_generated_downstream_turn_state_for_o
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         inp = _prepared_payload.input
@@ -23200,6 +23226,7 @@ async def test_stream_via_http_bridge_reacquires_api_key_reservation_for_local_p
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del prepared_payload, api_key, request_id
         prepare_reservations.append(api_key_reservation)
@@ -23377,6 +23404,7 @@ async def test_stream_via_http_bridge_does_not_rebind_after_downstream_visible(
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del prepared_payload, api_key, api_key_reservation, request_id
         return request_state, '{"type":"response.create"}'
@@ -23606,6 +23634,7 @@ async def test_stream_via_http_bridge_reuses_api_key_reservation_after_pre_dispa
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del prepared_payload, api_key, request_id
         prepare_reservations.append(api_key_reservation)
@@ -23780,6 +23809,7 @@ async def _run_owner_forward_recovery_with_session(
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         assert prepared_payload.previous_response_id == "resp_prev_1"
@@ -24032,6 +24062,7 @@ async def test_stream_via_http_bridge_local_recovery_retry_keeps_injected_interr
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         assert prepared_payload.previous_response_id == "resp_prev_1"
@@ -24192,6 +24223,7 @@ async def _run_owner_forward_recovery_durable_anchor_stream(
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         prepared_payloads.append(prepared_payload)
@@ -24460,6 +24492,7 @@ async def test_stream_via_http_bridge_local_previous_response_rebind_fails_exist
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del prepared_payload, api_key, api_key_reservation, request_id
         prepare_calls["count"] += 1
@@ -24624,6 +24657,7 @@ async def test_stream_via_http_bridge_rolls_over_session_after_context_length_ex
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del prepared_payload, api_key, api_key_reservation, request_id
         return request_state, '{"type":"response.create","request":"initial"}'
@@ -24760,6 +24794,7 @@ async def test_stream_via_http_bridge_context_overflow_keeps_hard_affinity_sessi
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del prepared_payload, api_key, api_key_reservation, request_id
         return request_state, '{"type":"response.create","request":"initial"}'
@@ -24902,6 +24937,7 @@ async def test_stream_via_http_bridge_context_overflow_does_not_retry_hard_affin
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation
         prepare_previous_response_ids.append(prepared_payload.previous_response_id)
@@ -45027,6 +45063,7 @@ async def test_stream_http_bridge_or_retry_spills_unanchored_fork_from_capped_pr
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del prepared_payload, api_key, api_key_reservation, request_id, client_ip
         return request_state, '{"type":"response.create"}'
@@ -45050,6 +45087,7 @@ async def test_stream_http_bridge_or_retry_spills_unanchored_fork_from_capped_pr
         openai_cache_affinity_max_age_seconds=1800,
     )
     runtime_config = SimpleNamespace(
+        inline_images_enabled=True,
         enabled=True,
         idle_ttl_seconds=120.0,
         codex_idle_ttl_seconds=1800.0,
@@ -45850,6 +45888,7 @@ async def test_stream_http_bridge_quarantined_full_resend_stays_unanchored_when_
         openai_cache_affinity_max_age_seconds=1800,
     )
     runtime_config = SimpleNamespace(
+        inline_images_enabled=True,
         enabled=True,
         idle_ttl_seconds=120.0,
         codex_idle_ttl_seconds=1800.0,
@@ -46007,6 +46046,7 @@ async def test_stream_http_bridge_tombstoned_full_resend_stays_unanchored(
         openai_cache_affinity_max_age_seconds=1800,
     )
     runtime_config = SimpleNamespace(
+        inline_images_enabled=True,
         enabled=True,
         idle_ttl_seconds=120.0,
         codex_idle_ttl_seconds=1800.0,
@@ -48455,6 +48495,7 @@ async def test_stream_via_http_bridge_probe_after_poisoned_circuit_is_unanchored
         api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
         request_id: str,
         client_ip: str | None = None,
+        response_create_max_bytes: int | None = None,
     ) -> tuple[proxy_service._WebSocketRequestState, str]:
         del api_key, api_key_reservation, request_id, client_ip
         captured["previous_response_id"] = prepared_payload.previous_response_id

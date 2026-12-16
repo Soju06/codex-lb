@@ -1838,7 +1838,7 @@ for line in sys.stdin:
 
 @pytest.mark.asyncio
 async def test_native_websocket_cancelled_send_aborts_on_close_without_waiting_for_close_ack(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     helper = tmp_path / "native-helper"
     commands_log = tmp_path / "commands.log"
@@ -1874,7 +1874,7 @@ for line in sys.stdin:
         if command.get("type") == "websocket_send_text":
             dispatched.set()
 
-    client._send_command = recording_send_command  # type: ignore[method-assign]
+    monkeypatch.setattr(client, "_send_command", recording_send_command)
     try:
         websocket = await client.websocket(
             NativeWebSocketRequest(

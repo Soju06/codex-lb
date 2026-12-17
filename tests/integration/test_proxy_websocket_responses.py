@@ -9,6 +9,7 @@ import threading
 import time
 import tomllib
 from collections import deque
+from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -50,6 +51,7 @@ from app.modules.api_keys.service import (
     ApiKeyUsageReservationData,
     LimitRuleInput,
 )
+from app.modules.model_sources.selection import ResponsesModelSourceOwnership
 from app.modules.proxy import subagent_preference as subagent_preference_module
 from app.modules.proxy._service.websocket import mixin as websocket_mixin_module
 from app.modules.proxy.affinity import (
@@ -61,6 +63,7 @@ from app.modules.proxy.capability_routing import (
     REQUIRED_CAPABILITY_HEADER,
     _capability_lineage_unavailable_error,
 )
+from app.modules.proxy.load_balancer import SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED
 from app.modules.proxy.sticky_repository import StickySessionsRepository
 
 pytestmark = pytest.mark.integration
@@ -763,7 +766,11 @@ def test_backend_responses_websocket_preserves_recorded_previous_response_accoun
         "_resolve_websocket_previous_response_owner",
         recorded_owner,
     )
-    monkeypatch.setattr(websocket_mixin_module, "responses_model_is_source_owned", fail_if_source_guard_runs)
+    monkeypatch.setattr(
+        websocket_mixin_module,
+        "resolve_responses_model_source_ownership",
+        fail_if_source_guard_runs,
+    )
     monkeypatch.setattr(
         proxy_module.ProxyService,
         "_select_websocket_connect_account",
@@ -817,7 +824,11 @@ def test_backend_responses_websocket_canonical_source_previous_response_requires
     async def configured_source(source_model, api_key, *, raw_model=None):
         del api_key, raw_model
         source_checks.append(source_model)
-        return source_model == model
+        return (
+            ResponsesModelSourceOwnership.SOURCE_OWNED
+            if source_model == model
+            else ResponsesModelSourceOwnership.NOT_SOURCE_OWNED
+        )
 
     async def fail_before_subscription_selection(*args, **kwargs):
         del args, kwargs
@@ -828,7 +839,11 @@ def test_backend_responses_websocket_canonical_source_previous_response_requires
         "_resolve_websocket_previous_response_owner",
         no_subscription_owner,
     )
-    monkeypatch.setattr(websocket_mixin_module, "responses_model_is_source_owned", configured_source)
+    monkeypatch.setattr(
+        websocket_mixin_module,
+        "resolve_responses_model_source_ownership",
+        configured_source,
+    )
     monkeypatch.setattr(
         proxy_module.ProxyService,
         "_select_websocket_connect_account",
@@ -3036,11 +3051,25 @@ def test_backend_responses_websocket_lite_marker_requires_previous_response_link
     async def fake_write_request_log(self, **kwargs):
         del self, kwargs
 
+    async def fake_resolve_previous_response_owner(
+        self, *, previous_response_id, api_key, session_id=None, surface, request_state=None
+    ):
+        del self, api_key, session_id, surface, request_state
+        if previous_response_id in {"resp_ws_lite_1", "resp_ws_lite_2"}:
+            return "acct_ws_lite_linkage"
+        assert previous_response_id == "resp_ws_other"
+        return None
+
     monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
     monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
     monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
     monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect_proxy_websocket)
     monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_resolve_websocket_previous_response_owner",
+        fake_resolve_previous_response_owner,
+    )
 
     marker = "ws_request_header_x_openai_internal_codex_responses_lite"
     lite_request = {
@@ -3097,14 +3126,23 @@ def test_backend_responses_websocket_lite_marker_requires_previous_response_link
                 "openai-beta": "responses_websockets=2026-02-06",
             },
         ) as websocket:
-            for request in requests:
+            for index, request in enumerate(requests):
                 websocket.send_text(json.dumps(request))
-                events = [json.loads(websocket.receive_text()) for _ in range(2)]
-                assert [event["type"] for event in events] == ["response.created", "response.completed"]
+                if index == 2:
+                    event = json.loads(websocket.receive_text())
+                    assert event["type"] == "response.failed"
+                    assert event["response"]["error"]["code"] == "previous_response_owner_unavailable"
+                    assert event["response"]["error"]["message"] == (
+                        "Previous response owner account is unavailable; retry later."
+                    )
+                    assert "resp_ws_other" not in json.dumps(event)
+                else:
+                    events = [json.loads(websocket.receive_text()) for _ in range(2)]
+                    assert [event["type"] for event in events] == ["response.created", "response.completed"]
 
     sent_payloads = [json.loads(text) for text in fake_upstream.sent_text]
-    assert len(sent_payloads) == 5
-    assert [sent["parallel_tool_calls"] for sent in sent_payloads] == [False, False, True, True, False]
+    assert len(sent_payloads) == 4
+    assert [sent["parallel_tool_calls"] for sent in sent_payloads] == [False, False, True, False]
     assert cast(dict[str, object], sent_payloads[0]["client_metadata"])[marker] == "true"
     assert sent_payloads[0]["reasoning"] == {"context": "all_turns"}
     assert cast(dict[str, object], sent_payloads[1]["client_metadata"])[marker] == "true"
@@ -3112,13 +3150,11 @@ def test_backend_responses_websocket_lite_marker_requires_previous_response_link
     assert sent_payloads[1]["previous_response_id"] == "resp_ws_lite_1"
     assert marker not in cast(dict[str, object], sent_payloads[2].get("client_metadata", {}))
     assert sent_payloads[2]["reasoning"] == {"context": "last_turn", "effort": "high"}
-    assert sent_payloads[2]["previous_response_id"] == "resp_ws_other"
-    assert marker not in cast(dict[str, object], sent_payloads[3].get("client_metadata", {}))
-    assert sent_payloads[3]["reasoning"] == {"context": "last_turn", "effort": "high"}
-    assert "previous_response_id" not in sent_payloads[3]
-    assert cast(dict[str, object], sent_payloads[4]["client_metadata"])[marker] == "true"
-    assert sent_payloads[4]["reasoning"] == {"context": "all_turns", "effort": "high"}
-    assert sent_payloads[4]["previous_response_id"] == "resp_ws_lite_2"
+    assert "previous_response_id" not in sent_payloads[2]
+    assert cast(dict[str, object], sent_payloads[3]["client_metadata"])[marker] == "true"
+    assert sent_payloads[3]["reasoning"] == {"context": "all_turns", "effort": "high"}
+    assert sent_payloads[3]["previous_response_id"] == "resp_ws_lite_2"
+    assert "resp_ws_other" not in "".join(fake_upstream.sent_text)
 
 
 def test_backend_responses_websocket_lite_restated_delta_is_not_replayed_after_previous_response_miss(
@@ -4539,6 +4575,11 @@ def test_backend_responses_websocket_echoes_existing_turn_state_header(app_insta
     monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
     monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
     monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_resolve_compact_turn_state_owner",
+        AsyncMock(return_value="acct_turn_state"),
+    )
     monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect_proxy_websocket)
 
     request_payload = {
@@ -5010,6 +5051,192 @@ def test_v1_responses_websocket_accepts_and_reuses_generated_turn_state(app_inst
     assert seen["sticky_kind"] == proxy_module.StickySessionKind.PROMPT_CACHE
 
 
+@pytest.mark.parametrize("route", ["/backend-api/codex/responses", "/v1/responses"])
+def test_responses_websocket_compaction_accepts_unregistered_synthetic_turn_state(
+    app_instance,
+    monkeypatch,
+    route,
+):
+    """A generated marker remains compatible after local continuity eviction.
+
+    The first handshake issues a marker, then clearing the bounded local cache
+    models eviction, restart, or a reconnect landing on another replica. The
+    echoed marker is therefore unregistered when the compact continuation
+    arrives and must still use the sole-candidate compatibility path.
+    """
+    from app.dependencies import get_proxy_service_for_app
+
+    account = Account(id="acct_v1_turn_state_reconnect")
+    upstream = _FakeUpstreamWebSocket(_websocket_response_batch("resp_v1_turn_state_reconnect"))
+    candidate_lookups: list[Collection[str] | None] = []
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        del request
+        return None
+
+    async def no_previous_response_owner(self, **kwargs):
+        del self, kwargs
+        return None
+
+    async def no_turn_state_owner(self, *, turn_state, api_key, fail_on_missing):
+        del self, api_key
+        assert turn_state.startswith("turn_")
+        assert len(turn_state) == len("turn_") + 32
+        assert fail_on_missing is False
+        return None
+
+    async def one_candidate(
+        self: proxy_module.LoadBalancer, *, account_ids: Collection[str] | None = None
+    ) -> tuple[Account, ...]:
+        del self
+        candidate_lookups.append(account_ids)
+        return (account,)
+
+    async def connect_subscription_upstream(self, *args, request_state, **kwargs):
+        del self, args, kwargs
+        assert request_state.preferred_account_id == account.id
+        return account, upstream
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_resolve_websocket_previous_response_owner",
+        no_previous_response_owner,
+    )
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_resolve_compact_turn_state_owner",
+        no_turn_state_owner,
+    )
+    monkeypatch.setattr(proxy_module.LoadBalancer, "list_continuity_owner_candidates", one_candidate)
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_connect_proxy_websocket",
+        connect_subscription_upstream,
+    )
+
+    request_payload = {
+        "type": "response.create",
+        "model": "gpt-5.4",
+        "instructions": "",
+        "input": [{"type": "compaction_trigger"}],
+        "previous_response_id": "resp_v1_unresolved_owner",
+        "stream": True,
+    }
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect(route) as initial_websocket:
+            accepted_headers = {
+                key.decode(): value.decode()
+                for key, value in cast(list[tuple[bytes, bytes]], initial_websocket.extra_headers)
+            }
+            turn_state = accepted_headers["x-codex-turn-state"]
+
+        # The follow-up intentionally lands without the process-local state
+        # that the first handshake may have created.
+        get_proxy_service_for_app(app_instance)._websocket_continuity_index.clear()
+
+        with client.websocket_connect(
+            route,
+            headers={"x-codex-turn-state": turn_state},
+        ) as reconnect_websocket:
+            accepted_headers = {
+                key.decode(): value.decode()
+                for key, value in cast(list[tuple[bytes, bytes]], reconnect_websocket.extra_headers)
+            }
+            assert accepted_headers["x-codex-turn-state"] == turn_state
+            reconnect_websocket.send_text(json.dumps(request_payload))
+            created = json.loads(reconnect_websocket.receive_text())
+            completed = json.loads(reconnect_websocket.receive_text())
+
+    assert created["type"] == "response.created"
+    assert completed["type"] == "response.completed"
+    assert candidate_lookups == [None]
+    assert json.loads(upstream.sent_text[0])["previous_response_id"] == "resp_v1_unresolved_owner"
+
+
+@pytest.mark.parametrize("route", ["/backend-api/codex/responses", "/v1/responses"])
+@pytest.mark.parametrize("blank_turn_state", ["", "   "])
+def test_responses_websocket_blank_turn_state_is_client_input(
+    app_instance,
+    monkeypatch,
+    route,
+    blank_turn_state,
+):
+    account = Account(id="acct_blank_turn_state_fallback")
+    upstream = _FakeUpstreamWebSocket(_websocket_response_batch("resp_blank_turn_state_unexpected"))
+    candidate_lookups: list[Collection[str] | None] = []
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        del request
+        return None
+
+    async def no_previous_response_owner(self, **kwargs):
+        del self, kwargs
+        return None
+
+    async def no_source_owner(model, api_key, *, raw_model=None):
+        del model, api_key, raw_model
+        return ResponsesModelSourceOwnership.NOT_SOURCE_OWNED
+
+    async def one_candidate(
+        self: proxy_module.LoadBalancer, *, account_ids: Collection[str] | None = None
+    ) -> tuple[Account, ...]:
+        del self
+        candidate_lookups.append(account_ids)
+        return (account,)
+
+    async def connect_subscription_upstream(self, *args, request_state, **kwargs):
+        del self, args, request_state, kwargs
+        return account, upstream
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_resolve_websocket_previous_response_owner",
+        no_previous_response_owner,
+    )
+    monkeypatch.setattr(websocket_mixin_module, "resolve_responses_model_source_ownership", no_source_owner)
+    monkeypatch.setattr(proxy_module.LoadBalancer, "list_continuity_owner_candidates", one_candidate)
+    monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", connect_subscription_upstream)
+
+    request_payload = {
+        "type": "response.create",
+        "model": "gpt-5.4",
+        "instructions": "continue",
+        "input": [{"type": "input_text", "text": "next"}],
+        "previous_response_id": "resp_blank_turn_state_owner_miss",
+        "stream": True,
+    }
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect(route, headers={"x-codex-turn-state": blank_turn_state}) as websocket:
+            websocket.send_text(json.dumps(request_payload))
+            error = json.loads(websocket.receive_text())
+
+    assert error["type"] == "response.failed"
+    assert error["response"]["error"]["code"] == "previous_response_owner_unavailable"
+    assert candidate_lookups == []
+
+
 def test_v1_responses_websocket_normalizes_payload_before_forwarding(app_instance, monkeypatch):
     upstream_messages = [
         _FakeUpstreamMessage(
@@ -5223,11 +5450,22 @@ def test_backend_responses_websocket_forwards_previous_response_id(app_instance,
     async def fake_write_request_log(self, **kwargs):
         del self, kwargs
 
+    async def fake_resolve_previous_response_owner(
+        self, *, previous_response_id, api_key, session_id=None, surface, request_state=None
+    ):
+        del self, previous_response_id, api_key, session_id, surface, request_state
+        return "acct_ws_prev"
+
     monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
     monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
     monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
     monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect_proxy_websocket)
     monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_resolve_websocket_previous_response_owner",
+        fake_resolve_previous_response_owner,
+    )
 
     request_payload = {
         "type": "response.create",
@@ -5694,9 +5932,20 @@ def test_backend_responses_websocket_injects_interrupted_custom_tool_output_afte
     )
 
 
+@pytest.mark.parametrize(
+    ("tool_search_output_call_id", "reverse_search_outputs"),
+    [
+        pytest.param(None, False, id="function-call"),
+        pytest.param("call_ws_tool_search", False, id="matching-tool-search-pair"),
+        pytest.param("call_other_tool_search", False, id="mismatched-tool-search-pair"),
+        pytest.param("call_ws_tool_search", True, id="misordered-search-outputs-across-prefix"),
+    ],
+)
 def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previous_response_id(
     app_instance,
     monkeypatch,
+    tool_search_output_call_id,
+    reverse_search_outputs,
 ):
     fake_upstream = _FakeUpstreamWebSocket(
         [
@@ -5751,18 +6000,25 @@ def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previou
     async def fake_write_request_log(self, **kwargs):
         del self, kwargs
 
+    async def fake_resolve_previous_response_owner(
+        self, *, previous_response_id, api_key, session_id=None, surface, request_state=None
+    ):
+        del self, previous_response_id, api_key, session_id, surface, request_state
+        return "acct_ws_tool_output"
+
     monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
     monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
     monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
     monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect_proxy_websocket)
     monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_resolve_websocket_previous_response_owner",
+        fake_resolve_previous_response_owner,
+    )
 
-    request_payload = {
-        "type": "response.create",
-        "model": "gpt-5.4",
-        "instructions": "",
-        "previous_response_id": "resp_prev_tool_call",
-        "input": [
+    if tool_search_output_call_id is None:
+        request_input_items = [
             {"type": "reasoning", "summary": []},
             {
                 "type": "message",
@@ -5780,7 +6036,80 @@ def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previou
                 "call_id": "call_repeat",
                 "output": "Wed May 6 16:00:00 UTC 2026",
             },
-        ],
+        ]
+        expected_input = [request_input_items[-1]]
+    else:
+        tool_search_call = {
+            "type": "tool_search_call",
+            "id": "tsc_ws_previous",
+            "call_id": "call_ws_tool_search",
+            "arguments": {"query": "lookup a result"},
+            "execution": "client",
+            "status": "completed",
+        }
+        tool_search_output = {
+            "type": "tool_search_output",
+            "id": "tso_ws_previous",
+            "call_id": tool_search_output_call_id,
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "lookup",
+                    "description": "Look up a result.",
+                    "strict": False,
+                    "parameters": {"type": "object", "properties": {}},
+                    "defer_loading": True,
+                }
+            ],
+            "execution": "client",
+            "status": "completed",
+        }
+        following_input = {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}
+        request_input_items = [tool_search_call, tool_search_output, following_input]
+        sanitized_tool_search_call = {key: value for key, value in tool_search_call.items() if key != "id"}
+        sanitized_tool_search_output = {key: value for key, value in tool_search_output.items() if key != "id"}
+        expected_input = (
+            [sanitized_tool_search_output, following_input]
+            if tool_search_output_call_id == tool_search_call["call_id"]
+            else [sanitized_tool_search_call, sanitized_tool_search_output, following_input]
+        )
+        if reverse_search_outputs:
+            function_call = {
+                "type": "function_call",
+                "id": "fc_ws_previous",
+                "status": "completed",
+                "call_id": "call_ws_function",
+                "name": "lookup",
+                "arguments": "{}",
+            }
+            function_output = {"type": "function_call_output", "call_id": "call_ws_function", "output": "OK"}
+            second_search_call = {**tool_search_call, "id": "tsc_ws_second", "call_id": "call_ws_second"}
+            second_search_output = {**tool_search_output, "id": "tso_ws_second", "call_id": "call_ws_second"}
+            request_input_items = [
+                function_call,
+                tool_search_call,
+                function_output,
+                second_search_call,
+                second_search_output,
+                tool_search_output,
+                following_input,
+            ]
+            expected_input = [
+                function_call,
+                sanitized_tool_search_call,
+                function_output,
+                {**sanitized_tool_search_call, "call_id": "call_ws_second"},
+                {**sanitized_tool_search_output, "call_id": "call_ws_second"},
+                sanitized_tool_search_output,
+                following_input,
+            ]
+
+    request_payload = {
+        "type": "response.create",
+        "model": "gpt-5.4",
+        "instructions": "",
+        "previous_response_id": "resp_prev_tool_call",
+        "input": request_input_items,
         "stream": True,
     }
 
@@ -5794,13 +6123,7 @@ def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previou
     assert second["type"] == "response.completed"
     sent_payload = json.loads(fake_upstream.sent_text[0])
     assert sent_payload["previous_response_id"] == "resp_prev_tool_call"
-    assert sent_payload["input"] == [
-        {
-            "type": "function_call_output",
-            "call_id": "call_repeat",
-            "output": "Wed May 6 16:00:00 UTC 2026",
-        }
-    ]
+    assert sent_payload["input"] == expected_input
 
 
 def test_v1_responses_websocket_forwards_previous_response_id(app_instance, monkeypatch):
@@ -5859,11 +6182,22 @@ def test_v1_responses_websocket_forwards_previous_response_id(app_instance, monk
     async def fake_write_request_log(self, **kwargs):
         del self, kwargs
 
+    async def fake_resolve_previous_response_owner(
+        self, *, previous_response_id, api_key, session_id=None, surface, request_state=None
+    ):
+        del self, previous_response_id, api_key, session_id, surface, request_state
+        return "acct_ws_v1_prev"
+
     monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
     monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
     monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
     monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect_proxy_websocket)
     monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_resolve_websocket_previous_response_owner",
+        fake_resolve_previous_response_owner,
+    )
 
     request_payload = {
         "type": "response.create",
@@ -6393,6 +6727,330 @@ def test_responses_websocket_replays_client_full_resend_previous_response_miss_w
     assert replay_payload["client_metadata"] == {"x-codex-installation-id": "account-installation"}
 
 
+def test_backend_responses_websocket_preserves_client_history_after_sanitized_anchor_retry(
+    app_instance,
+    monkeypatch,
+):
+    anchor_id = "resp_ws_client_search_anchor"
+    retry_id = "resp_ws_client_search_retry"
+    next_id = "resp_ws_client_search_next"
+    first_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            _websocket_response_batch(anchor_id),
+            [
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "error",
+                            "status": 400,
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "Invalid `previous_response_id`.",
+                            },
+                        }
+                    ),
+                )
+            ],
+        ],
+    )
+    retry_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[_websocket_response_batch(retry_id), _websocket_response_batch(next_id)],
+    )
+    account = SimpleNamespace(id="acct_ws_client_search_retry", codex_installation_id="account-installation")
+    connect = AsyncMock(side_effect=[(account, first_upstream), (account, retry_upstream)])
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", AsyncMock(return_value=None))
+    settings_cache = SimpleNamespace(get=AsyncMock(return_value=_websocket_settings()))
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: settings_cache)
+    monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", connect)
+
+    historical_input = {"role": "user", "content": [{"type": "input_text", "text": "find release notes"}]}
+    search_call = {
+        "type": "tool_search_call",
+        "call_id": "call_ws_client_search",
+        "arguments": {"query": "release notes"},
+        "execution": "client",
+        "status": "completed",
+    }
+    search_output = {
+        "type": "tool_search_output",
+        "call_id": "call_ws_client_search",
+        "tools": [],
+        "execution": "client",
+        "status": "completed",
+    }
+    prior_answer = {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Release notes found."}],
+    }
+    retry_input = {"role": "user", "content": [{"type": "input_text", "text": "summarize them"}]}
+    next_input = {"role": "user", "content": [{"type": "input_text", "text": "list the fixes"}]}
+    raw_history = [
+        historical_input,
+        {**search_call, "id": "tsc_ws_client_search"},
+        {**search_output, "id": "tso_ws_client_search"},
+        prior_answer,
+        retry_input,
+    ]
+    request = {"type": "response.create", "model": "gpt-5.4", "stream": True}
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect(
+            "/backend-api/codex/responses", headers={"session_id": "sid-ws-client-search-retry"}
+        ) as websocket:
+            for payload, response_id in (
+                ({**request, "input": [historical_input]}, anchor_id),
+                ({**request, "previous_response_id": anchor_id, "input": raw_history}, retry_id),
+                ({**request, "input": [*raw_history, next_input]}, next_id),
+            ):
+                websocket.send_text(json.dumps(payload))
+                for event_type in ("response.created", "response.completed"):
+                    event = json.loads(websocket.receive_text())
+                    assert event["type"] == event_type
+                    assert event["response"]["id"] == response_id
+
+    assert connect.await_count == 2
+    assert len(first_upstream.sent_text) == len(retry_upstream.sent_text) == 2
+    assert json.loads(first_upstream.sent_text[1])["previous_response_id"] == anchor_id
+    replay_payload, next_payload = map(json.loads, retry_upstream.sent_text)
+    assert "previous_response_id" not in replay_payload
+    assert replay_payload["input"] == [historical_input, search_call, search_output, prior_answer, retry_input]
+    # An unanchored resend can only become a delta if the original IDs match the stored history.
+    assert next_payload["previous_response_id"] == retry_id
+    assert next_payload["input"] == [next_input]
+
+
+def test_backend_responses_websocket_replays_tool_search_pair_to_replacement_account(
+    app_instance,
+    monkeypatch,
+):
+    owner_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            _websocket_response_batch("resp_ws_tool_search_anchor"),
+            [
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.failed",
+                            "response": {
+                                "id": "resp_ws_tool_search_owner_failed",
+                                "status": "failed",
+                                "error": {
+                                    "type": "rate_limit_error",
+                                    "code": "usage_limit_reached",
+                                    "message": "owner quota exhausted",
+                                },
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            ],
+        ],
+    )
+    replacement_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            _websocket_response_batch("resp_ws_tool_search_replay"),
+            _websocket_response_batch("resp_ws_tool_search_followup"),
+        ],
+    )
+    accounts = {
+        "owner": SimpleNamespace(id="acct_ws_tool_search_owner", codex_installation_id="owner-installation"),
+        "replacement": SimpleNamespace(
+            id="acct_ws_tool_search_replacement",
+            codex_installation_id="replacement-installation",
+        ),
+    }
+    selection_exclusions: list[set[str]] = []
+    opened_accounts: list[str] = []
+    handled_stream_errors: list[tuple[str, str]] = []
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def fake_select_websocket_connect_account(
+        self,
+        deadline,
+        *,
+        request_state,
+        exclude_account_ids,
+        **kwargs,
+    ):
+        del self, deadline, request_state, kwargs
+        excluded = set(cast(set[str], exclude_account_ids))
+        selection_exclusions.append(excluded)
+        return accounts["replacement"] if accounts["owner"].id in excluded else accounts["owner"]
+
+    async def fake_try_open_websocket_connect_attempt(self, account, headers, **kwargs):
+        del self, headers, kwargs
+        opened_accounts.append(account.id)
+        if account.id == accounts["owner"].id:
+            return account, owner_upstream
+        return account, replacement_upstream
+
+    async def fake_handle_stream_error(self, account, error, error_code, **kwargs):
+        del self, error, kwargs
+        handled_stream_errors.append((account.id, error_code))
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_select_websocket_connect_account",
+        fake_select_websocket_connect_account,
+    )
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_try_open_websocket_connect_attempt",
+        fake_try_open_websocket_connect_attempt,
+    )
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_stream_error", fake_handle_stream_error)
+
+    historical_input = {"role": "user", "content": [{"type": "input_text", "text": "find release notes"}]}
+    tool_search_call = {
+        "type": "tool_search_call",
+        "id": "tsc_owner_scoped",
+        "call_id": "call_ws_tool_search",
+        "arguments": {"query": "codex-lb tool search replay"},
+        "execution": "client",
+        "status": "completed",
+    }
+    tool_search_output = {
+        "type": "tool_search_output",
+        "id": "tso_owner_scoped",
+        "call_id": "call_ws_tool_search",
+        "tools": [
+            {
+                "type": "namespace",
+                "name": "mcp__codex_apps__calendar",
+                "description": "Plan events",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "create_event",
+                        "description": "Create a calendar event.",
+                        "strict": False,
+                        "defer_loading": True,
+                        "parameters": {"type": "object", "properties": {}},
+                    }
+                ],
+            }
+        ],
+        "execution": "client",
+        "status": "completed",
+    }
+    followup_input = {"role": "user", "content": [{"type": "input_text", "text": "continue with that result"}]}
+    next_followup_input = {"role": "user", "content": [{"type": "input_text", "text": "continue to the next step"}]}
+    expected_replay_input = [
+        historical_input,
+        {key: value for key, value in tool_search_call.items() if key != "id"},
+        {key: value for key, value in tool_search_output.items() if key != "id"},
+        followup_input,
+    ]
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect(
+            "/backend-api/codex/responses",
+            headers={"session_id": "sid-ws-tool-search-replay"},
+        ) as websocket:
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "input": [historical_input],
+                        "stream": True,
+                    }
+                )
+            )
+            first_created = json.loads(websocket.receive_text())
+            first_completed = json.loads(websocket.receive_text())
+            assert first_created["type"] == "response.created"
+            assert first_completed["type"] == "response.completed"
+
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "input": [
+                            historical_input,
+                            tool_search_call,
+                            tool_search_output,
+                            followup_input,
+                        ],
+                        "stream": True,
+                    }
+                )
+            )
+            replay_created = json.loads(websocket.receive_text())
+            replay_completed = json.loads(websocket.receive_text())
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "input": [
+                            historical_input,
+                            tool_search_call,
+                            tool_search_output,
+                            followup_input,
+                            next_followup_input,
+                        ],
+                        "stream": True,
+                    }
+                )
+            )
+            next_created = json.loads(websocket.receive_text())
+            next_completed = json.loads(websocket.receive_text())
+
+    assert replay_created["type"] == "response.created"
+    assert replay_created["response"]["id"] == "resp_ws_tool_search_replay"
+    assert replay_completed["type"] == "response.completed"
+    assert opened_accounts == [
+        accounts["owner"].id,
+        accounts["replacement"].id,
+    ]
+    assert selection_exclusions == [
+        set(),
+        {accounts["owner"].id},
+    ]
+    assert handled_stream_errors == [(accounts["owner"].id, "usage_limit_reached")]
+    owner_followup_payload = json.loads(owner_upstream.sent_text[1])
+    assert owner_followup_payload["previous_response_id"] == "resp_ws_tool_search_anchor"
+    assert owner_followup_payload["input"] == [
+        tool_search_call,
+        tool_search_output,
+        followup_input,
+    ]
+    replay_payload = json.loads(replacement_upstream.sent_text[0])
+    assert "previous_response_id" not in replay_payload
+    assert replay_payload["input"] == expected_replay_input
+    assert replay_payload["client_metadata"] == {"x-codex-installation-id": "replacement-installation"}
+    assert next_created["type"] == "response.created"
+    assert next_created["response"]["id"] == "resp_ws_tool_search_followup"
+    assert next_completed["type"] == "response.completed"
+    next_turn_payload = json.loads(replacement_upstream.sent_text[1])
+    assert next_turn_payload["previous_response_id"] == "resp_ws_tool_search_replay"
+    assert next_turn_payload["input"] == [next_followup_input]
+
+
 def test_v1_responses_websocket_masks_invalid_request_previous_response_not_found_without_retry(
     app_instance,
     monkeypatch,
@@ -6618,6 +7276,13 @@ def test_backend_responses_websocket_connect_failure_masks_previous_response_not
         assert request_state.previous_response_id == "resp_ws_prev_anchor"
         return SimpleNamespace(id="acct_ws_prev_connect_failure")
 
+    async def fake_resolve_previous_response_owner(
+        self, *, previous_response_id, api_key, session_id=None, surface, request_state=None
+    ):
+        del self, api_key, session_id, surface, request_state
+        assert previous_response_id == "resp_ws_prev_anchor"
+        return "acct_ws_prev_connect_failure"
+
     async def fake_try_open_websocket_connect_attempt(
         self,
         account,
@@ -6644,6 +7309,11 @@ def test_backend_responses_websocket_connect_failure_masks_previous_response_not
     monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
     monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
     monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_resolve_websocket_previous_response_owner",
+        fake_resolve_previous_response_owner,
+    )
     monkeypatch.setattr(
         proxy_module.ProxyService,
         "_select_websocket_connect_account",
@@ -6987,8 +7657,9 @@ def test_backend_responses_websocket_masks_anonymous_previous_response_not_found
         self, *, previous_response_id, api_key, session_id=None, surface, request_state=None
     ):
         del request_state
-        del self, previous_response_id, api_key, session_id, surface
-        return None
+        del self, api_key, session_id, surface
+        assert previous_response_id == "resp_ws_prev_anchor"
+        return "acct_ws_prev_followup"
 
     monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
     monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
@@ -7136,8 +7807,9 @@ def test_backend_responses_websocket_masks_top_level_previous_response_not_found
         self, *, previous_response_id, api_key, session_id=None, surface, request_state=None
     ):
         del request_state
-        del self, previous_response_id, api_key, session_id, surface
-        return None
+        del self, api_key, session_id, surface
+        assert previous_response_id == "resp_chatgpt_prev_anchor"
+        return "acct_ws_chatgpt_prev_top_level"
 
     monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
     monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
@@ -7244,10 +7916,22 @@ def test_backend_responses_websocket_masks_pretty_previous_response_not_found_fr
         )
         return SimpleNamespace(id="acct_ws_pretty_prev_mask"), upstream_socket
 
+    async def fake_resolve_previous_response_owner(
+        self, *, previous_response_id, api_key, session_id=None, surface, request_state=None
+    ):
+        del self, api_key, session_id, surface, request_state
+        assert previous_response_id == "resp_chatgpt_pretty_prev_anchor"
+        return "acct_ws_pretty_prev_mask"
+
     monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
     monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
     monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
     monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect_proxy_websocket)
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_resolve_websocket_previous_response_owner",
+        fake_resolve_previous_response_owner,
+    )
 
     with TestClient(app_instance) as client:
         with client.websocket_connect("/backend-api/codex/responses") as websocket:
@@ -9277,10 +9961,32 @@ def test_backend_responses_websocket_native_burst_reaches_completion(app_instanc
     assert all(socket._pump_task.done() for socket in sockets)
 
 
+_HOSTED_SCREENSHOT_TURN: list[dict[str, Any]] = [
+    {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    {"type": "computer_call", "call_id": "call-screenshot", "action": {"type": "screenshot"}},
+    {
+        "type": "computer_call_output",
+        "call_id": "call-screenshot",
+        "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64," + "A" * 256},
+    },
+]
+
+
+@pytest.mark.parametrize(
+    ("request_input", "names_hosted_screenshot"),
+    [
+        ([{"role": "user", "content": [{"type": "input_text", "text": "x" * 256}]}], False),
+        # Slimming leaves a hosted computer screenshot in place, so the error names it (#1950).
+        (_HOSTED_SCREENSHOT_TURN, True),
+    ],
+    ids=["text", "hosted-screenshot"],
+)
 def test_backend_responses_websocket_rejects_oversized_response_create_before_upstream(
     app_instance,
     monkeypatch,
     tmp_path,
+    request_input,
+    names_hosted_screenshot,
 ):
     class _FakeSettingsCache:
         async def get(self):
@@ -9339,7 +10045,7 @@ def test_backend_responses_websocket_rejects_oversized_response_create_before_up
         "type": "response.create",
         "model": "gpt-5.4",
         "instructions": "",
-        "input": [{"role": "user", "content": [{"type": "input_text", "text": "x" * 256}]}],
+        "input": request_input,
         "stream": True,
     }
 
@@ -9356,6 +10062,8 @@ def test_backend_responses_websocket_rejects_oversized_response_create_before_up
     assert error_event["error"]["type"] == "invalid_request_error"
     assert error_event["error"]["param"] == "input"
     assert "response.create is too large for upstream websocket" in error_event["error"]["message"]
+    screenshot_note = "a hosted computer screenshot (computer_call_output with a computer_screenshot output)"
+    assert (screenshot_note in error_event["error"]["message"]) is names_hosted_screenshot
 
     meta_files = list(tmp_path.glob("*.meta.json"))
     assert len(meta_files) == 1
@@ -11810,10 +12518,6 @@ def test_backend_responses_websocket_connect_failure_logs_client_supplied_stale_
         # input cannot be proven to restate its context and is not replayed anchorless.
         assert request_state.fresh_upstream_request_is_retry_safe is False
         assert request_state.fresh_upstream_request_text is None
-        request_state.previous_response_owner_lookup_source = "request_logs"
-        request_state.previous_response_owner_lookup_outcome = "hit"
-        request_state.previous_response_owner_requested_at = owner_requested_at
-        request_state.previous_response_owner_session_id = request_state.session_id
         return SimpleNamespace(id="acct_ws_prev_connect_failure")
 
     async def fake_try_open_websocket_connect_attempt(
@@ -11843,6 +12547,18 @@ def test_backend_responses_websocket_connect_failure_logs_client_supplied_stale_
         del self
         log_calls.append(kwargs)
 
+    async def fake_resolve_previous_response_owner(
+        self, *, previous_response_id, api_key, session_id=None, surface, request_state=None
+    ):
+        del self, api_key, session_id, surface
+        assert previous_response_id == "resp_ws_prev_anchor_client"
+        assert request_state is not None
+        request_state.previous_response_owner_lookup_source = "request_logs"
+        request_state.previous_response_owner_lookup_outcome = "hit"
+        request_state.previous_response_owner_requested_at = owner_requested_at
+        request_state.previous_response_owner_session_id = request_state.session_id
+        return "acct_ws_prev_connect_failure"
+
     monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
     monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
     monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
@@ -11867,6 +12583,11 @@ def test_backend_responses_websocket_connect_failure_logs_client_supplied_stale_
         lambda *args, **kwargs: asyncio.sleep(0),
     )
     monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_resolve_websocket_previous_response_owner",
+        fake_resolve_previous_response_owner,
+    )
 
     caplog.set_level(logging.WARNING, logger="app.modules.proxy.service")
 
@@ -12477,6 +13198,24 @@ def test_backend_responses_websocket_trusted_capability_survives_session_reconne
         ]
     )
     selection_requirements: list[bool] = []
+    opened_account_ids: list[str] = []
+    account = Account(
+        id="acct_ws_capability_session",
+        chatgpt_account_id="acct_ws_capability_session",
+        email="capability-session@example.com",
+        plan_type="plus",
+        access_token_encrypted=b"access",
+        refresh_token_encrypted=b"refresh",
+        id_token_encrypted=b"id",
+        last_refresh=proxy_module.utcnow(),
+        status=AccountStatus.ACTIVE,
+        security_work_authorized=True,
+    )
+
+    async def store_subscription_owner():
+        async with SessionLocal() as session:
+            session.add(account)
+            await session.commit()
 
     class _FakeSettingsCache:
         async def get(self):
@@ -12508,16 +13247,14 @@ def test_backend_responses_websocket_trusted_capability_survives_session_reconne
         require_security_work_authorized,
         **_kwargs,
     ):
-        del self, deadline, request_state, _kwargs
+        del self, deadline
         selection_requirements.append(require_security_work_authorized)
-        return SimpleNamespace(
-            id=f"acct_ws_capability_session_{len(selection_requirements)}",
-            security_work_authorized=require_security_work_authorized,
-        )
+        return account
 
     async def fake_try_open_websocket_connect_attempt(self, account, headers, **_kwargs):
         del self, _kwargs
         assert not any(name.lower() == REQUIRED_CAPABILITY_HEADER for name in headers)
+        opened_account_ids.append(account.id)
         return account, upstreams.popleft()
 
     monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
@@ -12552,6 +13289,10 @@ def test_backend_responses_websocket_trusted_capability_survives_session_reconne
     marker_request["client_metadata"] = {REQUIRED_CAPABILITY_HEADER: "trusted_cyber"}
 
     with TestClient(app_instance) as client:
+        # An unregistered placeholder on a stateless reconnect still carries
+        # the session's capability requirement through normal selection.
+        assert client.portal is not None
+        client.portal.call(store_subscription_owner)
         with client.websocket_connect(
             "/backend-api/codex/responses",
             headers=session_headers,
@@ -12579,6 +13320,7 @@ def test_backend_responses_websocket_trusted_capability_survives_session_reconne
             reconnect_turn_state = accepted_headers["x-codex-turn-state"]
             reconnect_websocket.send_text(json.dumps(_websocket_response_create("continue session capability")))
             reconnect_created = json.loads(reconnect_websocket.receive_text())
+            assert reconnect_created["type"] == "response.created", reconnect_created
             reconnect_completed = json.loads(reconnect_websocket.receive_text())
 
     assert first_created["response"]["id"] == "resp_ws_capability_session_first"
@@ -12586,6 +13328,7 @@ def test_backend_responses_websocket_trusted_capability_survives_session_reconne
     assert reconnect_created["response"]["id"] == "resp_ws_capability_session_reconnect"
     assert reconnect_completed["type"] == "response.completed"
     assert selection_requirements == [True, True]
+    assert opened_account_ids == [account.id, account.id]
     assert (reconnect_turn_state == first_turn_state) is echo_turn_state
 
 
@@ -12923,7 +13666,7 @@ def test_backend_responses_websocket_trusted_capability_empty_pool_fails_closed_
     assert upstream_opened is False
 
 
-def test_backend_responses_websocket_durable_capability_model_rejection_keeps_typed_empty_pool(
+def test_backend_responses_websocket_durable_capability_model_rejection_surfaces_original_error(
     app_instance,
     monkeypatch,
 ):
@@ -13001,8 +13744,8 @@ def test_backend_responses_websocket_durable_capability_model_rejection_keeps_ty
             )
         return proxy_module.AccountSelection(
             account=None,
-            error_message="No accounts marked as authorized for security work",
-            error_code="no_security_work_authorized_accounts",
+            error_message="All accounts marked as authorized for security work were excluded",
+            error_code=SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED,
         )
 
     async def open_model_rejecting_upstream(self, account, headers, **_kwargs):
@@ -13043,15 +13786,14 @@ def test_backend_responses_websocket_durable_capability_model_rejection_keeps_ty
             headers={"Authorization": "Bearer capability-model-rejection"},
         ) as websocket:
             websocket.send_text(json.dumps(request))
-            warning = json.loads(websocket.receive_text())
             terminal = json.loads(websocket.receive_text())
 
-    assert warning["warning"]["code"] == "no_security_work_authorized_accounts"
-    assert warning["warning"]["action"] == "fail_closed_capability_routing"
-    assert "did not fall back to an ordinary account" in warning["warning"]["message"]
     assert terminal["type"] == "error"
-    assert terminal["status"] == 503
-    assert terminal["error"]["code"] == "no_security_work_authorized_accounts"
+    assert terminal["status"] == 400
+    assert terminal["error"]["code"] == "invalid_request_error"
+    assert terminal["error"]["message"] == (
+        "The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account."
+    )
     assert selection_requirements == [True, True]
     assert selection_exclusions == [set(), {"acct_ws_capability_model_rejection"}]
     assert opened_account_ids == ["acct_ws_capability_model_rejection"]

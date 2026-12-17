@@ -1121,7 +1121,7 @@ async def test_images_edits_basic_round_trip(async_client, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["generations", "edits"])
-@pytest.mark.parametrize("data", [[{"b64_json": "YWJj", "id": "img_1"}], [], [{"b64_json": ""}]])
+@pytest.mark.parametrize("data", [[{"b64_json": "YWJj", "id": "img_1"}], [], [{"b64_json": ""}], [{}]])
 async def test_native_codex_image_round_trip(async_client, monkeypatch, route, data):
     from functools import partial
 
@@ -1188,7 +1188,7 @@ async def test_native_codex_image_round_trip(async_client, monkeypatch, route, d
             path, json={**payload, "user": "private-id"}, headers={"Authorization": f"Bearer {key['key']}"}
         )
     assert calls == [(path, "POST", payload, "acc_native")]
-    if data and data[0]["b64_json"]:
+    if data and data[0].get("b64_json"):
         assert response.status_code == 200, response.text
         assert response.json() == result
     else:

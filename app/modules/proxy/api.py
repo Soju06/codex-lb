@@ -3607,14 +3607,16 @@ async def _native_image_request(
         if request_id := imagegen_request_id(response.headers):
             response_headers[IMAGEGEN_REQUEST_ID_HEADER] = request_id
         try:
-            result = V1ImageResponse.model_validate_json(response.body)
-        except ValidationError:
+            raw = json.loads(response.body)
+            # Capture usage before validating the image: even malformed output can cost tokens.
+            if response.status_code == 200 and isinstance(raw, dict) and raw.get("usage") is not None:
+                reported = V1ImageUsage.model_validate(raw.pop("usage"))
+                usage.input_tokens = reported.input_tokens
+                usage.output_tokens = reported.output_tokens
+                usage.input_tokens_details = reported.input_tokens_details
+            result = V1ImageResponse.model_validate(raw)
+        except (ValueError, RecursionError):
             raise ProxyResponseError(502, openai_error("invalid_response", "Invalid native Images response")) from None
-        # A completed generation can consume tokens even when its image is unusable.
-        if response.status_code == 200 and result.usage:
-            usage.input_tokens = result.usage.input_tokens
-            usage.output_tokens = result.usage.output_tokens
-            usage.input_tokens_details = result.usage.input_tokens_details
         if response.status_code != 200 or len(result.data) != 1 or not result.data[0].b64_json:
             raise ProxyResponseError(502, openai_error("invalid_response", "Expected one native image"))
         return True

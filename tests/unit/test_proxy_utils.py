@@ -53673,6 +53673,39 @@ async def test_thread_goal_upstream_connection_reset_without_failover_records_on
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 502])
+async def test_native_image_retries_auth_but_not_ambiguous_dispatch(monkeypatch, status):
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account = _make_account("acc_image_a")
+    selections: list[set[str]] = []
+    _install_two_account_selection(monkeypatch, service, account, _make_account("acc_image_b"), selections)
+    fresh = AsyncMock(return_value=account)
+    monkeypatch.setattr(service, "_ensure_fresh", fresh)
+    monkeypatch.setattr(service._load_balancer, "record_error", AsyncMock())
+    failure = proxy_module.ProxyResponseError(
+        status,
+        openai_error("upstream_unavailable", "Server disconnected"),
+        failure_phase="connect" if status == 502 else "status",
+    )
+    success = proxy_module.CodexControlResponse(status_code=200, body=b"ok", headers={})
+    upstream = AsyncMock(side_effect=[failure, success])
+    monkeypatch.setattr(proxy_service, "core_codex_control_request", upstream)
+    request = service.codex_control_request(
+        "images/generations", method="POST", payload=b"{}", query_params={}, headers={}, image_model="gpt-image-2"
+    )
+    if status == 401:
+        assert await request is success
+        assert upstream.await_count == 2
+        assert fresh.await_args_list[-1].kwargs["force"] is True
+    else:
+        with pytest.raises(proxy_module.ProxyResponseError) as error:
+            await request
+        assert error.value is failure
+        upstream.assert_awaited_once()
+    assert selections == [set()]
+
+
+@pytest.mark.asyncio
 async def test_codex_control_refresh_connection_reset_fails_over(monkeypatch):
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))

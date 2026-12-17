@@ -501,7 +501,8 @@ class _CodexControlMixin:
                     account_id_value = failed_account.id
                     await _handle_proxy_error(failed_account, exc)
                     raise
-                if exc.status_code != 401:
+                # A disconnect before headers does not prove the image POST was never processed.
+                if exc.status_code != 401 and image_model is None:
                     failover = await proxy._retry_previsible_unary_call_failover(
                         exc,
                         account,

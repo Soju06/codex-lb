@@ -132,7 +132,7 @@ async def test_reassign_rejects_hard_keys_and_unavailable_target(
     )
     assert response.status_code == expected_status, response.text
     async with SessionLocal() as session:
-        owner = await session.scalar(text("SELECT account_id FROM sticky_sessions WHERE key=:key"), {"key": key})
+        owner = await session.scalar(select(_STICKY_SESSIONS.c.account_id).where(_STICKY_SESSIONS.c.key == key))
         assert owner == accounts[0].id
 
 

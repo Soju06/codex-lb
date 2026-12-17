@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement, Insert
 
 from app.core.utils.time import naive_utc_to_epoch, to_utc_naive, utcnow
-from app.db.dialect_sql import cursor_rowcount, delete_returning, is_mysql, update_returning
+from app.db.dialect_sql import cursor_rowcount, delete_returning, is_mysql, statement_matched, update_returning
 from app.db.models import Account, AccountStatus, StickySession, StickySessionKind
 from app.db.session import sqlite_writer_section
 from app.modules.sticky_sessions.schemas import StickySessionSortBy, StickySessionSortDir
@@ -602,12 +602,11 @@ class StickySessionsRepository:
                 eligible_target.exists(),
             )
             .values(account_id=target.id, updated_at=func.now())
-            .returning(StickySession.key)
         )
         async with sqlite_writer_section():
-            result = await self._session.execute(statement)
+            matched = await statement_matched(self._session, statement, StickySession.key)
             await self._session.commit()
-        return result.scalar_one_or_none() is not None
+        return matched
 
     async def delete_entries(
         self,

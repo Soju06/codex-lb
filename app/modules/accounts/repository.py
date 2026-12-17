@@ -1011,14 +1011,15 @@ class AccountsRepository:
         seller_url: str | None,
     ) -> bool:
         async with sqlite_writer_section():
-            result = await self._session.execute(
+            matched = await statement_matched(
+                self._session,
                 update(Account)
                 .where(Account.id == account_id, Account.delete_requested_at.is_(None))
-                .values(subscription_expires_on=subscription_expires_on, seller_url=seller_url)
-                .returning(Account.id)
+                .values(subscription_expires_on=subscription_expires_on, seller_url=seller_url),
+                Account.id,
             )
             await self._session.commit()
-            return result.scalar_one_or_none() is not None
+            return matched
 
     async def update_alias(self, account_id: str, alias: str | None) -> bool:
         async with sqlite_writer_section():

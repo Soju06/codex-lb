@@ -46,7 +46,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.mysql import VARBINARY, VARCHAR
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.schema import DefaultClause
+from sqlalchemy.schema import CreateColumn, DefaultClause
 
 from app.db.dialect_sql import MYSQL_BINARY_COLLATION, MYSQL_DIALECT_NAMES, is_mysql
 
@@ -294,28 +294,39 @@ def _size_strings_for_mysql(target: Any, connection: Any, **_: Any) -> None:
             if column_type.length is None and column.name in keyed_names:
                 column.type = VARBINARY(MYSQL_KEYED_BINARY_LENGTH)
             continue
-        if isinstance(column_type, DateTime) and column.server_default is not None:
-            # The port renders DateTime as ``DATETIME(6)``, and MySQL rejects a
-            # second-precision default on a precision-6 column (error 1067:
-            # ``DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP`` is invalid).
-            # The models and historical migrations spell the default without
-            # the precision, so rewrite it here -- which also gives MySQL the
-            # microsecond ``now()`` default PostgreSQL has all along.
-            rendered = str(getattr(column.server_default, "arg", column.server_default)).strip().lower()
-            if "current_timestamp" in rendered or rendered.startswith("now("):
-                column.server_default = DefaultClause(text("CURRENT_TIMESTAMP(6)"))
-            continue
         if isinstance(column_type, Text):
             override = MYSQL_TEXT_AS_VARCHAR.get(column.name.lower())
             if override is not None:
                 column.type = VARCHAR(override)
             elif column.name in keyed_names:
                 column.type = VARCHAR(mysql_string_length_for(column.name))
+            continue
+        if isinstance(column_type, String) and column_type.length is None:
+            column.type = VARCHAR(mysql_string_length_for(column.name))
+
+
+event.listen(Table, "before_create", _size_strings_for_mysql)
+
+
+@compiles(CreateColumn, "mysql")
+@compiles(CreateColumn, "mariadb")
+def _compile_mysql_create_column(element: CreateColumn, compiler: Any, **kw: Any) -> str:
+    """Apply MySQL server_default syntax at DDL compile time without mutating shared metadata."""
+    column = element.element
+    original_default = column.server_default
+    column_type = column.type
+    try:
+        if isinstance(column_type, DateTime) and original_default is not None:
+            # The port renders DateTime as ``DATETIME(6)``, and MySQL rejects a
+            # second-precision default on a precision-6 column (error 1067:
+            # ``DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP`` is invalid).
+            rendered = str(getattr(original_default, "arg", original_default)).strip().lower()
+            if "current_timestamp" in rendered or rendered.startswith("now("):
+                column.server_default = DefaultClause(text("CURRENT_TIMESTAMP(6)"))
+        elif isinstance(column_type, Text) and original_default is not None:
             # MySQL rejects ``DEFAULT 'x'`` on TEXT columns but accepts the
-            # expression form ``DEFAULT ('x')`` (8.0.13+); the models declare
-            # the literal form, so rewrite it for this dialect.
-            default = column.server_default
-            literal = getattr(default, "arg", None)
+            # expression form ``DEFAULT ('x')`` (8.0.13+).
+            literal = getattr(original_default, "arg", None)
             if literal is not None:
                 if isinstance(literal, str):
                     escaped = literal.replace("\\", "\\\\").replace("'", "''")
@@ -324,12 +335,9 @@ def _size_strings_for_mysql(target: Any, connection: Any, **_: Any) -> None:
                     rendered = str(literal)
                     if not rendered.lstrip().startswith("("):
                         column.server_default = DefaultClause(text(f"({rendered})"))
-            continue
-        if isinstance(column_type, String) and column_type.length is None:
-            column.type = VARCHAR(mysql_string_length_for(column.name))
-
-
-event.listen(Table, "before_create", _size_strings_for_mysql)
+        return compiler.visit_create_column(element, **kw)
+    finally:
+        column.server_default = original_default
 
 
 def mysql_string(length: int) -> String:

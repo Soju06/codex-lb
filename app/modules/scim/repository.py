@@ -17,6 +17,7 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.db.dialect_sql import statement_matched
 from app.db.models import (
     AuditLog,
     DashboardIdentity,
@@ -84,14 +85,15 @@ class ScimTokensRepository:
     async def rotate(self, token_id: str, *, token_hash: str, token_prefix: str) -> DashboardScimToken | None:
         """Replace the verifier on the same row; the id, label and sync history survive."""
 
-        updated = await self._session.execute(
+        matched = await statement_matched(
+            self._session,
             update(DashboardScimToken)
             .where(DashboardScimToken.id == token_id)
             .values(token_hash=token_hash, token_prefix=token_prefix, rotated_at=datetime.now(UTC))
-            .returning(DashboardScimToken.id)
-            .execution_options(synchronize_session=False)
+            .execution_options(synchronize_session=False),
+            DashboardScimToken.id,
         )
-        if updated.scalar_one_or_none() is None:
+        if not matched:
             await self._session.rollback()
             return None
         await self._session.commit()
@@ -99,13 +101,14 @@ class ScimTokensRepository:
         return await self.get(token_id)
 
     async def delete(self, token_id: str) -> bool:
-        deleted = await self._session.execute(
+        matched = await statement_matched(
+            self._session,
             delete(DashboardScimToken)
             .where(DashboardScimToken.id == token_id)
-            .returning(DashboardScimToken.id)
-            .execution_options(synchronize_session=False)
+            .execution_options(synchronize_session=False),
+            DashboardScimToken.id,
         )
-        if deleted.scalar_one_or_none() is None:
+        if not matched:
             await self._session.rollback()
             return False
         await self._session.commit()

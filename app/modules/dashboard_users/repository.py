@@ -26,6 +26,7 @@ from app.db.dialect_sql import (
     delete_returning,
     dialect_name,
     is_mysql,
+    statement_matched,
     update_returning,
 )
 from app.db.models import (
@@ -530,13 +531,13 @@ class DashboardUsersRepository:
         ``invited`` accounts — would never reach again.
         """
 
-        deleted = await self._session.execute(
+        return await statement_matched(
+            self._session,
             delete(DashboardUserInvite)
             .where(DashboardUserInvite.user_id == user_id)
-            .returning(DashboardUserInvite.id)
-            .execution_options(synchronize_session=False)
+            .execution_options(synchronize_session=False),
+            DashboardUserInvite.id,
         )
-        return deleted.scalar_one_or_none() is not None
 
     async def purge_expired_invited_users(self, now: datetime) -> int:
         """Delete ``invited`` accounts whose invite expired (row + invite); returns how many.

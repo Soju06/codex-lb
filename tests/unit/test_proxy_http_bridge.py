@@ -2162,16 +2162,23 @@ def test_http_bridge_inserts_previous_response_id_for_hard_turn_advance() -> Non
     )
 
 
-def test_http_bridge_prepares_full_resend_shape_for_late_hard_anchor_injection() -> None:
+def _parallel_tool_outputs() -> list[proxy_service.JsonValue]:
+    return [
+        {"type": "function_call_output", "call_id": "call-one", "output": "one"},
+        {"type": "function_call_output", "call_id": "call-two", "output": "two"},
+    ]
+
+
+@pytest.mark.parametrize("tool_outputs", [False, True])
+def test_http_bridge_prepares_full_resend_shape_for_late_hard_anchor_injection(tool_outputs: bool) -> None:
     """Operation-ledger anchors retain the original payload's resend shape."""
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     payload = ResponsesRequest(
         model="gpt-5.6",
         instructions="",
-        input=[
-            {"role": "user", "content": "first"},
-            {"role": "user", "content": "second"},
-        ],
+        input=_parallel_tool_outputs()
+        if tool_outputs
+        else [{"role": "user", "content": "first"}, {"role": "user", "content": "second"}],
     )
 
     request_state, _text_data = service._prepare_response_bridge_request_state(
@@ -2190,7 +2197,7 @@ def test_http_bridge_prepares_full_resend_shape_for_late_hard_anchor_injection()
         response_id="resp-late-hard-anchor",
     )
 
-    assert request_state.proxy_injected_anchor_had_full_resend_payload is True
+    assert request_state.proxy_injected_anchor_had_full_resend_payload is (not tool_outputs)
 
 
 def test_http_bridge_operation_fingerprint_strips_account_installation_metadata() -> None:
@@ -18233,6 +18240,7 @@ async def _run_session_anchor_owner_stream(
     *,
     account_id: str,
     anchor_owner_account_id: str | None,
+    tool_outputs: bool = False,
 ) -> list[proxy_service.ResponsesRequest]:
     """Drive _stream_via_http_bridge for a trimmable session-anchor turn.
 
@@ -18250,7 +18258,9 @@ async def _run_session_anchor_owner_stream(
         {
             "model": "gpt-5.4",
             "instructions": "hi",
-            "input": [*prefix_items, {"role": "user", "content": [{"type": "input_text", "text": "d"}]}],
+            "input": _parallel_tool_outputs()
+            if tool_outputs
+            else [*prefix_items, {"role": "user", "content": [{"type": "input_text", "text": "d"}]}],
         },
     )
     request_state = proxy_service._WebSocketRequestState(
@@ -18282,7 +18292,9 @@ async def _run_session_anchor_owner_stream(
         return request_state, '{"type":"response.create"}'
 
     session = proxy_service._HTTPBridgeSession(
-        key=proxy_service._HTTPBridgeSessionKey("session_header", "sid-anchor-owner", None),
+        key=_make_account_neutral_replay_session_key("sid-anchor-owner")
+        if tool_outputs
+        else proxy_service._HTTPBridgeSessionKey("session_header", "sid-anchor-owner", None),
         headers={"x-codex-session-id": "sid-anchor-owner"},
         affinity=proxy_service._AffinityPolicy(
             key="sid-anchor-owner",
@@ -18345,15 +18357,21 @@ async def _run_session_anchor_owner_stream(
         queue_limit=4,
     ):
         pass
+    if tool_outputs:
+        assert request_state.proxy_injected_anchor_had_full_resend_payload is False
     return prepared_payloads
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool_outputs", [False, True])
 async def test_stream_via_http_bridge_injects_session_anchor_when_account_owns_it(
     monkeypatch: pytest.MonkeyPatch,
+    tool_outputs: bool,
 ) -> None:
     # Serving account owns the anchor -> the compact anchor is injected as normal.
-    prepared = await _run_session_anchor_owner_stream(monkeypatch, account_id="acc-1", anchor_owner_account_id="acc-1")
+    prepared = await _run_session_anchor_owner_stream(
+        monkeypatch, account_id="acc-1", anchor_owner_account_id="acc-1", tool_outputs=tool_outputs
+    )
     # Injection re-prepares the payload, so the final (sent) request carries the anchor.
     assert prepared[-1].previous_response_id == "resp_session_latest"
 
@@ -19010,6 +19028,36 @@ def test_verified_durable_full_resend_proof_is_sealed_immutable_and_request_boun
         update={"input": [*stored_input_items, {"role": "user", "content": "follow up"}]}
     )
     assert http_bridge_streaming_module._verify_durable_full_resend(incomplete_payload, durable_lookup) is None
+
+
+def test_durable_full_resend_verifier_stops_before_prefix_proof_for_output_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = ResponsesRequest(model="gpt-5.4", instructions="hi", input=_parallel_tool_outputs())
+    durable_lookup = DurableBridgeLookup(
+        session_id="classifier-proof",
+        canonical_kind="session_header",
+        canonical_key="classifier-key",
+        api_key_scope="__anonymous__",
+        account_id="classifier-account",
+        owner_instance_id=None,
+        owner_epoch=1,
+        lease_expires_at=None,
+        state=HttpBridgeSessionState.CLOSED,
+        latest_turn_state=None,
+        latest_response_id="classifier-anchor",
+        latest_input_item_count=1,
+        latest_input_full_fingerprint="classifier-prefix",
+    )
+    check_prefix = Mock(return_value=False)
+    monkeypatch.setattr(http_bridge_streaming_module, "_input_prefix_matches_stored_context", check_prefix)
+
+    assert http_bridge_streaming_module._verify_durable_full_resend(payload, durable_lookup) is None
+    check_prefix.assert_not_called()
+
+    history = payload.model_copy(update={"input": [*_parallel_tool_outputs(), {"role": "user", "content": "next"}]})
+    assert http_bridge_streaming_module._verify_durable_full_resend(history, durable_lookup) is None
+    check_prefix.assert_called_once()
 
 
 @pytest.mark.parametrize("response_owned_output_id", [False, True])
@@ -53564,7 +53612,8 @@ async def test_the_abandonment_settle_spares_a_claimed_replay_generation() -> No
 
 
 @pytest.mark.asyncio
-async def test_an_abandoned_tombstone_fails_deltas_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("tool_outputs", [False, True])
+async def test_an_abandoned_tombstone_fails_deltas_closed(monkeypatch: pytest.MonkeyPatch, tool_outputs: bool) -> None:
     # A restarted worker sees only the zeroed tombstone row: no quarantine,
     # no poison detail. The unanchored-delta gate must still fail closed on
     # it rather than start a new conversation.
@@ -53616,9 +53665,7 @@ async def test_an_abandoned_tombstone_fails_deltas_closed(monkeypatch: pytest.Mo
         {
             "model": "gpt-5.4",
             "instructions": "hi",
-            "input": [
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "continue"}]},
-            ],
+            "input": _parallel_tool_outputs() if tool_outputs else "continue",
         },
     )
     monkeypatch.setattr(
@@ -53640,7 +53687,8 @@ async def test_an_abandoned_tombstone_fails_deltas_closed(monkeypatch: pytest.Mo
     )
     monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
     monkeypatch.setattr(service, "_get_or_create_http_bridge_session", AsyncMock(return_value=session))
-    monkeypatch.setattr(service, "_submit_http_bridge_request", AsyncMock())
+    submit = AsyncMock(side_effect=AssertionError("an unanchored continuation must not reach upstream"))
+    monkeypatch.setattr(service, "_submit_http_bridge_request", submit)
     monkeypatch.setattr(service, "_detach_http_bridge_request", AsyncMock())
 
     with pytest.raises(proxy_service.ProxyResponseError) as excinfo:
@@ -53664,6 +53712,7 @@ async def test_an_abandoned_tombstone_fails_deltas_closed(monkeypatch: pytest.Mo
     assert "bridge_previous_response_not_found" in str(excinfo.value.payload), (
         "a delta over an abandoned-continuity tombstone must fail closed, not start a new conversation"
     )
+    submit.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -449,6 +449,7 @@ class _HTTPBridgeMixin(
         force_durable_takeover_after_detach = used_session_header_fallback = False
         locally_owned_fork_key: _HTTPBridgeSessionKey | None = None
         model_transition_parent_key: _HTTPBridgeSessionKey | None = None
+        pruned_sessions_this_attempt: list[_HTTPBridgeSession] = []
 
         def bind_account_neutral_recovery_owner(session: _HTTPBridgeSession) -> None:
             nonlocal preferred_account_id
@@ -486,7 +487,6 @@ class _HTTPBridgeMixin(
             force_durable_takeover = force_durable_takeover_after_detach or force_goal_restart_account_reselection
             missing_turn_state_alias = False
             sessions_to_close_before_create: list[_HTTPBridgeSession] = []
-            pruned_sessions_this_attempt: list[_HTTPBridgeSession] = []
             session_to_return_after_close: _HTTPBridgeSession | None = None
             preserve_durable_canonical_key = (
                 incoming_turn_state is not None

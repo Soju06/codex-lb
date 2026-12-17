@@ -4,7 +4,7 @@ import json
 import secrets
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from math import ceil
@@ -30,6 +30,7 @@ from app.db.session import sqlite_writer_section
 from app.db.sqlite_lock_retry import should_retry_after_sqlite_lock
 from app.modules.api_keys.last_used_coalescer import ApiKeyLastUsedCoalescer, get_api_key_last_used_coalescer
 from app.modules.api_keys.limit_windows import advance_limit_reset, limit_window_delta, next_limit_reset
+from app.modules.api_keys.pool_share import PoolShare
 from app.modules.api_keys.repository import (
     _UNSET,
     ApiKeyTrendBucket,
@@ -81,6 +82,7 @@ class ApiKeysRepositoryProtocol(Protocol):
     ) -> int: ...
     async def list_accounts_by_ids(self, account_ids: list[str]) -> list[Account]: ...
     async def list_model_sources_by_ids(self, source_ids: list[str]) -> list[ModelSource]: ...
+    async def pool_plan_counts(self, key_id: str) -> dict[str, int]: ...
     async def list_all_accounts(self) -> list[Account]: ...
 
     async def update(
@@ -148,6 +150,8 @@ class ApiKeysRepositoryProtocol(Protocol):
         *,
         delta: int,
         expected_reset_at: datetime,
+        ceiling: int,
+        expected_pool_share: str | None,
     ) -> ReservationResult: ...
 
     async def adjust_reserved_usage(
@@ -270,6 +274,7 @@ class ApiKeyRequestUsageBudget:
 @dataclass(frozen=True, slots=True)
 class LimitRuleData:
     id: int
+    pool_share: PoolShare | None
     limit_type: str
     limit_window: str
     max_value: int
@@ -284,6 +289,8 @@ class LimitRuleInput:
     limit_window: str
     max_value: int
     model_filter: str | None = None
+    pool_share: PoolShare | None = None
+    pool_share_set: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -923,6 +930,19 @@ class ApiKeysService:
 
         raise RuntimeError("unreachable")
 
+    async def _effective_maxima(self, key: ApiKey) -> dict[int, int]:
+        counts = (
+            await self._repository.pool_plan_counts(key.id)
+            if any(li.pool_share is not None for li in key.limits)
+            else {}
+        )
+        return {
+            li.id: li.max_value
+            if li.pool_share is None
+            else PoolShare.model_validate_json(li.pool_share).ceiling(counts, li.max_value)
+            for li in key.limits
+        }
+
     async def _enforce_limits_for_request_once(
         self,
         key_id: str,
@@ -949,13 +969,25 @@ class ApiKeysService:
             reservation_id: str | None = None
             normalized_usage_budget = _normalize_request_usage_budget(request_usage_budget)
             try:
+                maxima = await self._effective_maxima(refreshed)
                 for limit in refreshed.limits:
                     if not _limit_applies_for_request(limit, request_model=request_model):
                         continue
-                    if limit.current_value >= limit.max_value:
+                    ceiling = maxima[limit.id]
+                    if (
+                        limit.pool_share is not None
+                        and limit.limit_type == LimitType.COST_USD
+                        and request_model
+                        and get_pricing_for_model(request_model) is None
+                    ):
+                        raise ApiKeyRateLimitExceededError(
+                            message="Pool share requires a priced model", reset_at=limit.reset_at
+                        )
+                    if limit.current_value >= ceiling:
                         raise _rate_limit_exceeded_error(limit)
                     reserve_delta = _reserve_delta_for_limit(
                         limit,
+                        ceiling=ceiling,
                         request_model=request_model,
                         request_service_tier=request_service_tier,
                         request_usage_budget=normalized_usage_budget,
@@ -963,6 +995,8 @@ class ApiKeysService:
                     if reserve_delta > 0:
                         result = await self._repository.try_reserve_usage(
                             limit.id,
+                            ceiling=ceiling,
+                            expected_pool_share=limit.pool_share,
                             delta=reserve_delta,
                             expected_reset_at=limit.reset_at,
                         )
@@ -1092,6 +1126,7 @@ class ApiKeysService:
                     await self._repository.commit()
                     return
                 limits_by_id = {limit.id: limit for limit in row.limits}
+                maxima = await self._effective_maxima(row)
                 normalized_usage_budget = _normalize_request_usage_budget(request_usage_budget)
                 for item in reservation.items:
                     limit = limits_by_id.get(item.limit_id)
@@ -1099,17 +1134,20 @@ class ApiKeysService:
                         # The window rolled over since admission; settlement
                         # skips this item for the same reason.
                         continue
+                    ceiling = maxima[limit.id]
                     target = _reserve_budget_for_limit_type(
                         limit.limit_type,
                         request_model=request_model,
                         request_service_tier=request_service_tier,
                         request_usage_budget=normalized_usage_budget,
                     )
-                    extra = min(target - item.reserved_delta, limit.max_value - limit.current_value)
+                    extra = min(target - item.reserved_delta, ceiling - limit.current_value)
                     if extra <= 0:
                         continue
                     result = await self._repository.try_reserve_usage(
                         limit.id,
+                        ceiling=ceiling,
+                        expected_pool_share=limit.pool_share,
                         delta=extra,
                         expected_reset_at=item.expected_reset_at,
                     )
@@ -1420,13 +1458,14 @@ class ApiKeysService:
             return None
 
         usage = await self._repository.get_usage_summary_by_key_id(key_id)
+        maxima = await self._effective_maxima(refreshed)
         limits = [
             ApiKeySelfLimitData(
                 limit_type=limit.limit_type.value,
                 limit_window=limit.limit_window.value,
-                max_value=limit.max_value,
-                current_value=max(0, min(limit.current_value, limit.max_value)),
-                remaining_value=max(0, limit.max_value - max(0, min(limit.current_value, limit.max_value))),
+                max_value=maxima[limit.id],
+                current_value=max(0, min(limit.current_value, maxima[limit.id])),
+                remaining_value=max(0, maxima[limit.id] - max(0, limit.current_value)),
                 model_filter=limit.model_filter,
                 reset_at=limit.reset_at,
                 source="api_key_limit",
@@ -1793,6 +1832,7 @@ def _validate_reasoning_effort_policy(
 def _to_limit_rule_data(limit: ApiKeyLimit) -> LimitRuleData:
     return LimitRuleData(
         id=limit.id,
+        pool_share=PoolShare.model_validate_json(limit.pool_share) if limit.pool_share is not None else None,
         limit_type=limit.limit_type.value,
         limit_window=limit.limit_window.value,
         max_value=limit.max_value,
@@ -1847,11 +1887,12 @@ def _limit_applies_for_request(limit: ApiKeyLimit, *, request_model: str | None)
 def _reserve_delta_for_limit(
     limit: ApiKeyLimit,
     *,
+    ceiling: int,
     request_model: str | None,
     request_service_tier: str | None,
     request_usage_budget: ApiKeyRequestUsageBudget,
 ) -> int:
-    remaining = limit.max_value - limit.current_value
+    remaining = ceiling - limit.current_value
     if remaining <= 0:
         return 0
     budget = _reserve_budget_for_limit_type(
@@ -2066,7 +2107,14 @@ def _limit_input_to_row(
     window = LimitWindow(li.limit_window)
     if li.limit_type == LimitType.CREDITS.value and li.model_filter is not None:
         raise ApiKeyValidationError("credits limits do not support model_filter")
+    if li.pool_share is not None and (
+        li.limit_type not in (LimitType.TOTAL_TOKENS.value, LimitType.COST_USD.value)
+        or window not in (LimitWindow.FIVE_HOURS, LimitWindow.SEVEN_DAYS)
+        or li.model_filter is not None
+    ):
+        raise ApiKeyValidationError("poolShare requires an unfiltered 5h or 7d total_tokens or cost_usd limit")
     return ApiKeyLimit(
+        pool_share=li.pool_share.model_dump_json() if li.pool_share is not None else None,
         api_key_id=key_id,
         limit_type=LimitType(li.limit_type),
         limit_window=window,
@@ -2093,6 +2141,14 @@ async def _build_limit_rows_for_update(
     for submitted in submitted_limits:
         identity = _limit_identity_from_input(submitted)
         matched = existing_by_key.get(identity)
+        # Older editors omit the new field when round-tripping a fixed ceiling.
+        if (
+            matched is not None
+            and matched.pool_share is not None
+            and not submitted.pool_share_set
+            and submitted.pool_share is None
+        ):
+            submitted = replace(submitted, pool_share=PoolShare.model_validate_json(matched.pool_share))
         if reset_usage:
             rows.append(_limit_input_to_row(submitted, key_id, now))
             continue
@@ -2153,6 +2209,7 @@ def _build_reset_limit_rows(
                 limit_type=existing.limit_type,
                 limit_window=existing.limit_window,
                 max_value=existing.max_value,
+                pool_share=existing.pool_share,
                 current_value=0,
                 model_filter=existing.model_filter,
                 reset_at=next_limit_reset(now, existing.limit_window),

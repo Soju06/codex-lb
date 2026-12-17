@@ -245,6 +245,21 @@ class ApiKeysRepository:
         result = await self._session.execute(select(ModelSource).where(ModelSource.id.in_(source_ids)))
         return list(result.scalars().all())
 
+    async def pool_plan_counts(self, key_id: str) -> dict[str, int]:
+        assigned = select(ApiKeyAccountAssignment.account_id).where(ApiKeyAccountAssignment.api_key_id == key_id)
+        result = await self._session.execute(
+            select(Account.plan_type, func.count())
+            .select_from(Account)
+            .join(ApiKey, ApiKey.id == key_id)
+            .where(
+                Account.delete_requested_at.is_(None),
+                Account.status.in_((AccountStatus.ACTIVE, AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED)),
+                or_(ApiKey.account_assignment_scope_enabled.is_(False), Account.id.in_(assigned)),
+            )
+            .group_by(Account.plan_type)
+        )
+        return {plan: count for plan, count in result if plan is not None}
+
     async def list_all_accounts(self) -> list[Account]:
         result = await self._session.execute(
             select(Account)
@@ -522,6 +537,7 @@ class ApiKeysRepository:
                 self._session.add(incoming)
                 continue
             matched.max_value = incoming.max_value
+            matched.pool_share = incoming.pool_share
             if not preserve_matched_usage:
                 matched.current_value = incoming.current_value
                 matched.reset_at = incoming.reset_at
@@ -659,6 +675,8 @@ class ApiKeysRepository:
         *,
         delta: int,
         expected_reset_at: datetime,
+        ceiling: int,
+        expected_pool_share: str | None,
     ) -> ReservationResult:
         if delta <= 0:
             snapshot = await self._session.get(ApiKeyLimit, limit_id)
@@ -674,7 +692,9 @@ class ApiKeysRepository:
             update(ApiKeyLimit)
             .where(ApiKeyLimit.id == limit_id)
             .where(ApiKeyLimit.reset_at == expected_reset_at)
+            .where(ApiKeyLimit.pool_share == expected_pool_share)
             .where(ApiKeyLimit.current_value + delta <= ApiKeyLimit.max_value)
+            .where(ApiKeyLimit.current_value + delta <= ceiling)
             .values(current_value=ApiKeyLimit.current_value + delta)
             .returning(
                 ApiKeyLimit.id,

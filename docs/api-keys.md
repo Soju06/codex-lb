@@ -35,6 +35,37 @@ Upstream marks some Codex models, such as `gpt-5.3-codex-spark`, as not supporte
 still serve them. "All models" keeps these models out of `/v1/models`. To list one for a client, select it in
 the key's model restrictions. The picker labels these models **Not in All models**.
 
+## Pool-relative limits (management API)
+
+To give several devices one allowance, use one API key. Add `poolShare` to an unfiltered `total_tokens` or `cost_usd` rule in the key's `limits` array. For example, send this body when creating a key with `POST /api/api-keys/`:
+
+```json
+{
+  "name": "shared-client",
+  "limits": [
+    {
+      "limitType": "total_tokens",
+      "limitWindow": "5h",
+      "maxValue": 500000,
+      "poolShare": {"percent": 50, "capacityByPlan": {"plus": 100000, "pro": 400000}}
+    },
+    {
+      "limitType": "total_tokens",
+      "limitWindow": "7d",
+      "maxValue": 3000000,
+      "poolShare": {"percent": 50, "capacityByPlan": {"plus": 600000, "pro": 2400000}}
+    }
+  ]
+}
+```
+
+These example budgets are illustrative. With two Plus accounts and one Pro account the key gets 300,000 tokens per five hours and 1,800,000 per seven days. Each window resets on its own schedule. Reaching either ceiling blocks new requests with HTTP 429. Read `GET /v1/usage` with the key to see effective limits. The dashboard's fixed maximum remains a safety ceiling.
+
+- Set an integer percentage from 1 to 100. Use the stored plan names and your own estimate of each plan's full budget per window. Cost limits use microdollars (1,000,000 per USD) and require priced models. Neither measure guarantees an exact share of provider quota. A request can settle above its reservation.
+- Each admission counts eligible accounts within the key's assignments. Temporarily exhausted accounts still count. Paused, deactivated, reauthentication-required, pending-deletion and unmapped accounts contribute zero. An empty budget blocks admission. Changing capacity preserves usage.
+- When replacing the limits array, include every rule you want to keep. Omitting `poolShare` on a matching rule preserves it. Explicit `null` removes it. Only give key management access to trusted administrators. Separate keys have independent counters.
+- Upgrade all workers before enabling shares. Older workers enforce only fixed limits. Remove shares before downgrading, as the downgrade drops the policy column.
+
 ## Reasoning effort policies
 
 A key can either enforce one reasoning effort or allow a selected non-empty set of client-requested efforts.

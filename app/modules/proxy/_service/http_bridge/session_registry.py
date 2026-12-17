@@ -954,7 +954,9 @@ def _maybe_retire_busy_codex_bridge_session(
         or not existing.codex_session
         or existing.closed
         or previous_response_id is not None
-        or (not existing.pending_requests and existing.queued_request_count <= 0)
+        or not existing.pending_requests
+        or existing.queued_request_count > len(existing.pending_requests)
+        or existing.admission_waiter_count > 0
     ):
         return False
     existing.upstream_control.reconnect_requested = True

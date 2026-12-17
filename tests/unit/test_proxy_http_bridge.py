@@ -4632,7 +4632,8 @@ async def test_get_or_create_http_bridge_session_respects_replace_busy_codex_ses
     )
     assert reused is existing
     assert existing.upstream_control.retire_after_drain is False
-    create.assert_not_awaited()
+    create.assert_not_called()
+    claim.assert_not_called()
 
     # Negative control 2: explicit previous_response_id reuses busy session even when flag=True.
     reused_anchored = await service._get_or_create_http_bridge_session(
@@ -4650,9 +4651,31 @@ async def test_get_or_create_http_bridge_session_respects_replace_busy_codex_ses
     )
     assert reused_anchored is existing
     assert existing.upstream_control.retire_after_drain is False
-    create.assert_not_awaited()
+    create.assert_not_called()
+    claim.assert_not_called()
 
-    # Positive path: unanchored full-history steer replaces busy session cleanly.
+    # Negative control 3: unsent queued/admission waiters behind the in-flight request prevent
+    # replacement so their epoch-e durable checkpoints are never superseded before dispatch.
+    existing.queued_request_count = 2
+    reused_with_waiter = await service._get_or_create_http_bridge_session(
+        key,
+        headers={"x-codex-turn-state": "http_turn_busy_unit"},
+        affinity=proxy_service._AffinityPolicy(
+            key="busy-steer-unit", kind=proxy_service.StickySessionKind.CODEX_SESSION
+        ),
+        api_key=None,
+        request_model="gpt-5.4",
+        idle_ttl_seconds=120.0,
+        max_sessions=8,
+        replace_busy_codex_session=True,
+    )
+    assert reused_with_waiter is existing
+    assert existing.upstream_control.retire_after_drain is False
+    create.assert_not_called()
+    claim.assert_not_called()
+    existing.queued_request_count = 1
+
+    # Positive path: unanchored full-history steer replaces busy session cleanly when no unsent waiter is queued.
     resolved = await service._get_or_create_http_bridge_session(
         key,
         headers={"x-codex-turn-state": "http_turn_busy_unit"},
@@ -4669,6 +4692,9 @@ async def test_get_or_create_http_bridge_session_respects_replace_busy_codex_ses
     assert existing.upstream_control.retire_after_drain is True
     assert existing.upstream_control.reconnect_requested is True
     assert existing.closed is False
+    cast(Any, existing.upstream.close).assert_not_called()
+    assert service._http_bridge_sessions[key] is replacement
+    assert service._http_bridge_detached_sessions[id(existing)] is existing
     assert replacement.skip_durable_anchor_rehydration_once is True
     create.assert_awaited_once()
     assert create.await_args.kwargs["preferred_account_id"] == existing.account.id
@@ -4679,23 +4705,63 @@ async def test_get_or_create_http_bridge_session_respects_replace_busy_codex_ses
 
 
 @pytest.mark.asyncio
-async def test_submit_http_bridge_request_drains_queued_request_after_busy_retire_replacement(
+async def test_submit_http_bridge_request_rejects_late_retire_pre_dispatch_and_replacement(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
-    key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-queued-drain-after-retire", None)
-    predecessor = _make_bridge_session(key=key, key_value=key.affinity_key)
+    key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-late-retire-pre-dispatch", None)
     replacement = _make_bridge_session(key=key, key_value=key.affinity_key)
-    send_text = AsyncMock()
-    predecessor.upstream = cast(
-        UpstreamWebSocket,
-        SimpleNamespace(send_text=send_text, close=AsyncMock()),
-    )
-    # Deliberately NOT reserving unanchored_reservation_id: this request is a normal
-    # queued waiter already admitted before _maybe_retire_busy_codex_bridge_session fires.
-    service._http_bridge_sessions[key] = predecessor
-    monkeypatch.setattr(service, "_http_bridge_precreated_retry_allowed", AsyncMock(return_value=True))
 
+    # Part 1: retirement starts during prewarm before queue admission -> 502 with local_pre_dispatch_refusal=True.
+    predecessor_retiring = _make_bridge_session(key=key, key_value=key.affinity_key)
+    send_text_retiring = AsyncMock()
+    predecessor_retiring.upstream = cast(
+        UpstreamWebSocket,
+        SimpleNamespace(send_text=send_text_retiring, close=AsyncMock()),
+    )
+    service._http_bridge_sessions[key] = predecessor_retiring
+
+    async def retire_during_prewarm(*_args: object, **_kwargs: object) -> None:
+        predecessor_retiring.upstream_control.reconnect_requested = True
+        predecessor_retiring.upstream_control.retire_after_drain = True
+
+    monkeypatch.setattr(service, "_maybe_prewarm_http_bridge_session", retire_during_prewarm)
+    request_state_retiring = proxy_service._WebSocketRequestState(
+        request_id="req-late-retire-pre-queue",
+        model="gpt-5.6-sol",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        awaiting_response_created=True,
+        event_queue=asyncio.Queue(),
+        request_text='{"type":"response.create","model":"gpt-5.6-sol","input":"anchored"}',
+        transport="http",
+        skip_request_log=True,
+    )
+    with pytest.raises(ProxyResponseError) as retiring_exc:
+        await service._submit_http_bridge_request(
+            predecessor_retiring,
+            request_state=request_state_retiring,
+            text_data=request_state_retiring.request_text or "{}",
+            queue_limit=8,
+        )
+    assert retiring_exc.value.status_code == 502
+    assert retiring_exc.value.local_pre_dispatch_refusal is True
+    assert retiring_exc.value.payload["error"]["code"] == "upstream_unavailable"
+    assert predecessor_retiring.queued_request_count == 0
+    send_text_retiring.assert_not_called()
+
+    # Part 2: non-retiring replacement while waiting on response_create_gate -> 502 upstream_unavailable pre-send.
+    monkeypatch.setattr(service, "_maybe_prewarm_http_bridge_session", AsyncMock())
+    monkeypatch.setattr(service, "_http_bridge_precreated_retry_allowed", AsyncMock(return_value=True))
+    predecessor_non_retiring = _make_bridge_session(key=key, key_value=key.affinity_key)
+    send_text_non_retiring = AsyncMock()
+    predecessor_non_retiring.upstream = cast(
+        UpstreamWebSocket,
+        SimpleNamespace(send_text=send_text_non_retiring, close=AsyncMock()),
+    )
+    service._http_bridge_sessions[key] = predecessor_non_retiring
     gate_entered = asyncio.Event()
     release_gate = asyncio.Event()
 
@@ -4710,59 +4776,6 @@ async def test_submit_http_bridge_request_drains_queued_request_after_busy_retir
         await release_gate.wait()
 
     monkeypatch.setattr(service, "_acquire_request_state_response_create_admission", wait_on_gate)
-
-    request_state = proxy_service._WebSocketRequestState(
-        request_id="req-queued-drain",
-        model="gpt-5.6-sol",
-        service_tier=None,
-        reasoning_effort=None,
-        api_key_reservation=None,
-        started_at=time.monotonic(),
-        awaiting_response_created=True,
-        event_queue=asyncio.Queue(),
-        request_text='{"type":"response.create","model":"gpt-5.6-sol","input":"anchored"}',
-        transport="http",
-        skip_request_log=True,
-    )
-    submit_task = asyncio.create_task(
-        service._submit_http_bridge_request(
-            predecessor,
-            request_state=request_state,
-            text_data=request_state.request_text or "{}",
-            queue_limit=8,
-        )
-    )
-    await gate_entered.wait()
-    assert predecessor.queued_request_count == 1
-
-    # Simulate _maybe_retire_busy_codex_bridge_session + detach + installing replacement.
-    predecessor.upstream_control.reconnect_requested = True
-    predecessor.upstream_control.retire_after_drain = True
-    async with service._http_bridge_lock:
-        assert (
-            service._detach_http_bridge_session_locked(
-                key,
-                expected_session=predecessor,
-                mark_closed=False,
-            )
-            is predecessor
-        )
-        service._http_bridge_sessions[key] = replacement
-
-    release_gate.set()
-    await submit_task
-    send_text.assert_awaited_once_with(request_state.request_text)
-    assert await service._detach_http_bridge_request(predecessor, request_state=request_state) is True
-
-    # Negative control: non-retiring replacement still fails closed with 502.
-    predecessor_non_retiring = _make_bridge_session(key=key, key_value=key.affinity_key)
-    predecessor_non_retiring.upstream = cast(
-        UpstreamWebSocket,
-        SimpleNamespace(send_text=AsyncMock(), close=AsyncMock()),
-    )
-    service._http_bridge_sessions[key] = predecessor_non_retiring
-    gate_entered = asyncio.Event()
-    release_gate = asyncio.Event()
     request_state_2 = proxy_service._WebSocketRequestState(
         request_id="req-nonretiring-replaced",
         model="gpt-5.6-sol",
@@ -4784,14 +4797,42 @@ async def test_submit_http_bridge_request_drains_queued_request_after_busy_retir
             queue_limit=8,
         )
     )
-    await gate_entered.wait()
-    async with service._http_bridge_lock:
-        service._detach_http_bridge_session_locked(key, expected_session=predecessor_non_retiring, mark_closed=False)
-        service._http_bridge_sessions[key] = replacement
-    release_gate.set()
-    with pytest.raises(ProxyResponseError) as exc_info:
-        await submit_task_2
-    assert exc_info.value.status_code == 502
+    try:
+        gate_waiter = asyncio.create_task(gate_entered.wait())
+        done, pending = await asyncio.wait(
+            {gate_waiter, submit_task_2},
+            timeout=5.0,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for pending_task in pending:
+            if pending_task is gate_waiter:
+                pending_task.cancel()
+        if submit_task_2 in done:
+            await submit_task_2
+            raise AssertionError("expected submit_task_2 to wait on gate before replacement")
+        assert gate_waiter in done
+
+        async with service._http_bridge_lock:
+            detached = service._detach_http_bridge_session_locked(
+                key,
+                expected_session=predecessor_non_retiring,
+                mark_closed=False,
+            )
+            assert detached is predecessor_non_retiring
+            assert predecessor_non_retiring.closed is False
+            assert predecessor_non_retiring.upstream_control.retire_after_drain is False
+            service._http_bridge_sessions[key] = replacement
+        release_gate.set()
+        with pytest.raises(ProxyResponseError) as exc_info:
+            await asyncio.wait_for(submit_task_2, timeout=5.0)
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.payload["error"]["code"] == "upstream_unavailable"
+        send_text_non_retiring.assert_not_called()
+    finally:
+        release_gate.set()
+        if not submit_task_2.done():
+            submit_task_2.cancel()
+            await asyncio.gather(submit_task_2, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -4942,6 +4983,8 @@ async def test_stream_via_http_bridge_lagging_durable_lookup_keeps_explicit_anch
     assert len(captured_calls) == 2
     assert captured_calls[1][0].previous_response_id == "resp_2"
     assert captured_calls[1][0].fresh_upstream_request_is_retry_safe is False
+    assert captured_calls[1][1]["previous_response_id"] == "resp_2"
+    assert [item["content"] for item in captured_calls[1][1]["input"]] == ["turn 3"]
 
 
 @pytest.mark.asyncio

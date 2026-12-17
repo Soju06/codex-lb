@@ -4107,6 +4107,7 @@ class _HTTPBridgeStreamingMixin:
         incoming_input = effective_payload.input
         if (
             proxy_injected_previous_response_id
+            and not suppress_durable_anchor_rehydration
             and durable_full_resend_anchor_count is not None
             and durable_full_resend_anchor_fingerprint is not None
         ):

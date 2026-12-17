@@ -437,6 +437,46 @@ async def test_routed_image_error_preserves_safe_imagegen_id(
     assert error.value.imagegen_request_id == expected
 
 
+@pytest.mark.parametrize("routed", [False, True])
+@pytest.mark.parametrize("overflow", [False, True])
+async def test_image_read_failure_preserves_id(
+    monkeypatch, route: ResolvedUpstreamRoute, routed: bool, overflow: bool
+) -> None:
+    class Body:
+        async def iter_chunked(self, size: int):
+            yield b"1234"
+            if overflow:
+                yield b"5"
+                pytest.fail("read beyond response limit")
+            raise aiohttp.ClientPayloadError("truncated")
+
+    monkeypatch.setattr(proxy_module, "_NATIVE_IMAGE_MAX_BYTES", 4)
+    response = MagicMock(
+        status=200, status_code=200, headers={"X-Codex-ImageGen-Request-Id": "req-image"}, content=Body()
+    )
+    client = _CodexClient(response)
+    session = MagicMock()
+    session.request.return_value.__aenter__.return_value = response
+    with pytest.raises(ProxyResponseError) as error:
+        await codex_control_request(
+            "images/generations",
+            method="POST",
+            payload=b"{}",
+            query_params={},
+            headers={},
+            access_token="access",
+            account_id="chatgpt_account",
+            route=route if routed else None,
+            codex_client=cast(Any, client) if routed else None,
+            session=None if routed else session,
+        )
+    assert error.value.status_code == 502
+    assert error.value.failure_phase == "body_read"
+    assert error.value.imagegen_request_id == "req-image"
+    if routed:
+        assert client.calls[0]["buffer_response"] is False
+
+
 @pytest.mark.asyncio
 async def test_codex_control_request_uses_codex_client_when_route_is_resolved(route: ResolvedUpstreamRoute) -> None:
     client = _CodexClient()

@@ -1202,6 +1202,7 @@ async def test_native_codex_image_round_trip(async_client, monkeypatch, route):
 @pytest.mark.parametrize("status", [429, 502])
 async def test_native_image_error_releases_once_without_responses(async_client, monkeypatch, status):
     from functools import partial
+    from unittest.mock import AsyncMock
 
     from aiohttp import web
     from aiohttp.test_utils import TestServer
@@ -1209,6 +1210,8 @@ async def test_native_image_error_releases_once_without_responses(async_client, 
     from app.core.clients.proxy import codex_control_request
 
     await _import_account(async_client, "acc_error", "error@example.com")
+    success = AsyncMock()
+    monkeypatch.setattr(load_balancer_module.LoadBalancer, "record_success", success)
     calls = []
     reservation = object()
 
@@ -1248,6 +1251,7 @@ async def test_native_image_error_releases_once_without_responses(async_client, 
     assert response.status_code == status
     assert response.headers["x-codex-imagegen-request-id"] == "req-failed"
     assert "set-cookie" not in response.headers
+    success.assert_not_awaited()
     assert calls == [path, reservation]
 
 

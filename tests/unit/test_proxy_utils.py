@@ -7012,28 +7012,33 @@ async def test_write_request_log_persists_conversation_id_with_useragent_fields(
 
 @pytest.mark.asyncio
 async def test_native_image_log_uses_supplied_model_without_catalog_filter(monkeypatch) -> None:
+    from dataclasses import replace
+
     from app.core.openai.images import V1ImageUsage
 
     settings = _make_proxy_settings()
     logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(logs))
     account = _make_account("acc_image_log")
-    select = AsyncMock(return_value=AccountSelection(account=account, error_message=None))
+    key = replace(_make_api_key_data("native-key"), enforced_model="gpt-image-test")
+    lease = AccountLease("image", account.id, "stream", time.monotonic())
+    release = AsyncMock()
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", release)
+    select = AsyncMock(return_value=AccountSelection(account=account, error_message=None, lease=lease))
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
     monkeypatch.setattr(service, "_select_account_with_budget_compatible", select)
-    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=account))
-    monkeypatch.setattr(
-        proxy_service,
-        "core_codex_control_request",
-        AsyncMock(return_value=proxy_module.CodexControlResponse(status_code=200, body=b"{}", headers={})),
-    )
+    fresh = AsyncMock(return_value=account)
+    upstream = AsyncMock(return_value=proxy_module.CodexControlResponse(status_code=200, body=b"{}", headers={}))
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", fresh)
+    monkeypatch.setattr(proxy_service, "core_codex_control_request", upstream)
     await service.codex_control_request(
         "images/generations",
         method="POST",
         payload=b"{}",
         query_params={},
         headers={},
+        api_key=key,
         image_model="gpt-image-test",
         image_usage=V1ImageUsage(input_tokens=5, output_tokens=7),
     )
@@ -7041,6 +7046,20 @@ async def test_native_image_log_uses_supplied_model_without_catalog_filter(monke
     assert select.await_args is not None
     assert select.await_args.kwargs["model"] is None
     assert logs.calls[0]["model"] == "gpt-image-test"
+    assert select.await_args.kwargs["lease_kind"] == "stream"
+    release.assert_awaited_once_with(lease)
+    fresh.assert_awaited_once()
+    assert fresh.await_args is not None
+    assert fresh.await_args.args[0] is account
+    upstream.assert_awaited_once()
+    assert upstream.await_args is not None
+    assert upstream.await_args.args == ("images/generations",)
+    assert upstream.await_args.kwargs["method"] == "POST"
+    assert upstream.await_args.kwargs["payload"] == b"{}"
+    assert upstream.await_args.kwargs["access_token"] == "access-token"
+    assert upstream.await_args.kwargs["account_id"] == account.chatgpt_account_id
+    assert logs.calls[0]["input_tokens"] == 5
+    assert logs.calls[0]["output_tokens"] == 7
 
 
 @pytest.mark.asyncio

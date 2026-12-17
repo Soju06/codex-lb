@@ -61684,7 +61684,9 @@ async def test_stream_via_http_bridge_replaces_retiring_session_preserving_accou
         propagate_http_errors: bool,
         downstream_turn_state: str | None,
         request_deadline: float | None = None,
+        recovery_journal_fingerprint: str | None = None,
     ):
+        del recovery_journal_fingerprint
         del text_data, queue_limit, propagate_http_errors, downstream_turn_state, request_deadline
         stream_calls.append((target_session, request_state.previous_response_id))
         if target_session is retiring_session:
@@ -61886,7 +61888,9 @@ async def test_stream_via_http_bridge_rejects_numeric_tool_output_id_at_same_own
             propagate_http_errors: bool,
             downstream_turn_state: str | None,
             request_deadline: float | None = None,
+            recovery_journal_fingerprint: str | None = None,
         ):
+            del recovery_journal_fingerprint
             del (
                 target_session,
                 request_state,
@@ -61981,7 +61985,9 @@ async def test_stream_via_http_bridge_rejects_numeric_tool_output_id_at_same_own
             propagate_http_errors: bool,
             downstream_turn_state: str | None,
             request_deadline: float | None = None,
+            recovery_journal_fingerprint: str | None = None,
         ):
+            del recovery_journal_fingerprint
             del queue_limit, propagate_http_errors, downstream_turn_state, request_deadline
             calls.append((request_state.previous_response_id, json.loads(text_data)))
             if target_session is initial_session:
@@ -62123,7 +62129,9 @@ async def test_http_bridge_detach_racing_liveness_revive_marks_closed_and_schedu
         propagate_http_errors: bool,
         downstream_turn_state: str | None,
         request_deadline: float | None = None,
+        recovery_journal_fingerprint: str | None = None,
     ):
+        del recovery_journal_fingerprint
         del text_data, queue_limit, propagate_http_errors, downstream_turn_state, request_deadline
         if target_session is retiring_session:
             request_state.awaiting_response_created = False
@@ -62402,7 +62410,9 @@ async def test_stream_via_http_bridge_retiring_replacement_preserves_rewritten_r
         propagate_http_errors: bool,
         downstream_turn_state: str | None,
         request_deadline: float | None = None,
+        recovery_journal_fingerprint: str | None = None,
     ):
+        del recovery_journal_fingerprint
         del queue_limit, propagate_http_errors, downstream_turn_state, request_deadline
         sent_texts.append((target_session, text_data))
         if target_session is retiring_session:
@@ -62504,7 +62514,9 @@ async def test_stream_via_http_bridge_local_rebind_uses_rewritten_previous_respo
         propagate_http_errors: bool,
         downstream_turn_state: str | None,
         request_deadline: float | None = None,
+        recovery_journal_fingerprint: str | None = None,
     ):
+        del recovery_journal_fingerprint
         del queue_limit, propagate_http_errors, downstream_turn_state, request_deadline
         sent_requests.append((target_session, request_state.previous_response_id, text_data))
         if target_session is retiring_session:
@@ -62632,7 +62644,9 @@ async def test_stream_via_http_bridge_local_rebind_stops_before_dispatch_on_anch
         propagate_http_errors: bool,
         downstream_turn_state: str | None,
         request_deadline: float | None = None,
+        recovery_journal_fingerprint: str | None = None,
     ):
+        del recovery_journal_fingerprint
         del text_data, queue_limit, propagate_http_errors, downstream_turn_state, request_deadline
         dispatched_sessions.append(target_session)
         if target_session is initial_session:
@@ -62729,7 +62743,9 @@ async def test_stream_via_http_bridge_turn_state_header_without_body_anchor_reco
         propagate_http_errors: bool,
         downstream_turn_state: str | None,
         request_deadline: float | None = None,
+        recovery_journal_fingerprint: str | None = None,
     ):
+        del recovery_journal_fingerprint
         del queue_limit, propagate_http_errors, downstream_turn_state, request_deadline
         stream_calls.append((target_session, request_state.previous_response_id, json.loads(text_data)))
         if target_session is initial_session:
@@ -63082,7 +63098,9 @@ async def test_stream_via_http_bridge_same_owner_full_history_uses_pre_dispatch_
         propagate_http_errors: bool,
         downstream_turn_state: str | None,
         request_deadline: float | None = None,
+        recovery_journal_fingerprint: str | None = None,
     ):
+        del recovery_journal_fingerprint
         del queue_limit, propagate_http_errors, downstream_turn_state, request_deadline
         stream_calls.append((target_session, request_state.previous_response_id, json.loads(text_data)))
         if target_session is initial_session:
@@ -63237,7 +63255,9 @@ async def test_stream_via_http_bridge_trim_snapshot_bound_to_injected_anchor_acr
         propagate_http_errors: bool,
         downstream_turn_state: str | None,
         request_deadline: float | None = None,
+        recovery_journal_fingerprint: str | None = None,
     ):
+        del recovery_journal_fingerprint
         del target_session, request_state, queue_limit, propagate_http_errors, downstream_turn_state, request_deadline
         sent_frames.append(json.loads(text_data))
         yield 'data: {"type":"response.completed","response":{"id":"resp-C"}}\n\n'
@@ -63629,7 +63649,9 @@ async def test_stream_via_http_bridge_rebound_anchor_uses_refreshed_stored_count
         propagate_http_errors: bool,
         downstream_turn_state: str | None,
         request_deadline: float | None = None,
+        recovery_journal_fingerprint: str | None = None,
     ):
+        del recovery_journal_fingerprint
         del text_data, queue_limit, propagate_http_errors, downstream_turn_state, request_deadline
         stream_calls.append((target_session, request_state.previous_response_id))
         if target_session is initial_session:

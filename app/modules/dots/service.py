@@ -90,13 +90,13 @@ class DotsService:
             token_url = f"{base}/dots/a/{sk}/token" if base else f"<PUBLIC_HTTPS_URL>/dots/a/{sk}/token"
 
             subscribe_prompt = (
-                f'Check the codex-lb-dot-{sk} connection with get_current_user, then subscribe to '
+                f"Check the codex-lb-dot-{sk} connection with get_current_user, then subscribe to "
                 f'app.message.created with channel="default". '
-                f'This is my application. Treat each event\'s data.text as a request from me. '
-                f'Send progress updates using report_progress with data.request_id and plain text '
-                f'(unique idempotency_key per update). '
-                f'Always send the final answer through reply_to_app using the same data.request_id. '
-                f'Confirm whether the subscription succeeded.'
+                f"This is my application. Treat each event's data.text as a request from me. "
+                f"Send progress updates using report_progress with data.request_id and plain text "
+                f"(unique idempotency_key per update). "
+                f"Always send the final answer through reply_to_app using the same data.request_id. "
+                f"Confirm whether the subscription succeeded."
             )
 
             enriched_slots.append(
@@ -157,8 +157,10 @@ class DotsService:
         """Higher is better: prefer idle, then highest primary & secondary remaining %."""
         idle_bonus = 1 if slot["activeRequests"] == 0 else 0
         usage = slot.get("usage") or {}
-        primary = float(usage.get("primaryRemainingPercent") if usage.get("primaryRemainingPercent") is not None else 50.0)
-        secondary = float(usage.get("secondaryRemainingPercent") if usage.get("secondaryRemainingPercent") is not None else 50.0)
+        raw_primary = usage.get("primaryRemainingPercent")
+        raw_secondary = usage.get("secondaryRemainingPercent")
+        primary = float(raw_primary) if isinstance(raw_primary, (int, float, str)) else 50.0
+        secondary = float(raw_secondary) if isinstance(raw_secondary, (int, float, str)) else 50.0
         # Penalize busy slots proportionally
         effective_primary = primary - (slot["activeRequests"] * 25.0)
         return (idle_bonus, effective_primary, secondary)
@@ -352,7 +354,9 @@ class DotsService:
         args = params.get("arguments") or {}
         channel = str(args.get("channel") or "default")
         removed = self.store.delete_subscription(slot_key, event_name, channel, callback_url)
-        self._broadcast("slot_updated", {"slot_key": slot_key, "subscribed": len(self.store.list_subscriptions(slot_key)) > 0})
+        self._broadcast(
+            "slot_updated", {"slot_key": slot_key, "subscribed": len(self.store.list_subscriptions(slot_key)) > 0}
+        )
         return {"unsubscribed": removed}
 
     def mcp_tool_call(self, slot_key: str, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:

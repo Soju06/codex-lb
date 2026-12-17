@@ -140,7 +140,10 @@ class DotsStore:
             if row is None:
                 now = time.time()
                 db.execute(
-                    "INSERT INTO dots_config (id, public_base_url, owner_key, api_key, updated_at) VALUES (1, '', ?, ?, ?)",
+                    """
+                    INSERT INTO dots_config (id, public_base_url, owner_key, api_key, updated_at)
+                    VALUES (1, '', ?, ?, ?)
+                    """,
                     (secrets.token_urlsafe(36), f"dlb_{secrets.token_urlsafe(32)}", now),
                 )
 
@@ -204,14 +207,14 @@ class DotsStore:
                     label = str(acc.get("alias") or acc.get("displayName") or acc.get("email") or f"Dot {slot_key}")
                     db.execute(
                         """
-                        INSERT INTO dots_slots (slot_key, account_id, label, client_id, redirect_uri, created_at, updated_at)
+                        INSERT INTO dots_slots
+                        (slot_key, account_id, label, client_id, redirect_uri, created_at, updated_at)
                         VALUES (?, ?, ?, ?, '', ?, ?)
                         """,
                         (slot_key, acc_id, label, f"dots-bridge-{slot_key}", now, now),
                     )
             rows = [
-                dict(r)
-                for r in db.execute("SELECT * FROM dots_slots ORDER BY CAST(slot_key AS INTEGER), slot_key")
+                dict(r) for r in db.execute("SELECT * FROM dots_slots ORDER BY CAST(slot_key AS INTEGER), slot_key")
             ]
             return rows
 
@@ -223,8 +226,7 @@ class DotsStore:
     def list_slots(self) -> list[dict[str, Any]]:
         with closing(self._connect()) as db:
             return [
-                dict(r)
-                for r in db.execute("SELECT * FROM dots_slots ORDER BY CAST(slot_key AS INTEGER), slot_key")
+                dict(r) for r in db.execute("SELECT * FROM dots_slots ORDER BY CAST(slot_key AS INTEGER), slot_key")
             ]
 
     def update_slot(
@@ -364,8 +366,10 @@ class DotsStore:
             db.execute("DELETE FROM dots_oauth_grants WHERE refresh_expires_at <= ?", (now,))
             db.execute(
                 """
-                INSERT INTO dots_oauth_grants
-                (grant_id, slot_key, client_id, scopes, resource, access_hash, refresh_hash, access_expires_at, refresh_expires_at, created_at)
+                INSERT INTO dots_oauth_grants (
+                    grant_id, slot_key, client_id, scopes, resource,
+                    access_hash, refresh_hash, access_expires_at, refresh_expires_at, created_at
+                )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
@@ -470,21 +474,30 @@ class DotsStore:
         expires_at = (now + (ttl_ms / 1000.0)) if ttl_ms else (now + DEFAULT_SUBSCRIPTION_TTL_MS / 1000.0)
         with closing(self._connect()) as db, db:
             existing = db.execute(
-                "SELECT subscription_id FROM dots_subscriptions WHERE slot_key = ? AND event_name = ? AND channel = ? AND callback_url = ?",
+                """
+                SELECT subscription_id FROM dots_subscriptions
+                WHERE slot_key = ? AND event_name = ? AND channel = ? AND callback_url = ?
+                """,
                 (slot_key, event_name, channel, callback_url),
             ).fetchone()
             if existing:
                 sub_id = existing["subscription_id"]
                 db.execute(
-                    "UPDATE dots_subscriptions SET secret = ?, expires_at = ?, updated_at = ? WHERE subscription_id = ?",
+                    """
+                    UPDATE dots_subscriptions
+                    SET secret = ?, expires_at = ?, updated_at = ?
+                    WHERE subscription_id = ?
+                    """,
                     (secret, expires_at, now, sub_id),
                 )
             else:
                 sub_id = f"sub_{secrets.token_hex(12)}"
                 db.execute(
                     """
-                    INSERT INTO dots_subscriptions
-                    (subscription_id, slot_key, event_name, channel, callback_url, secret, expires_at, created_at, updated_at)
+                    INSERT INTO dots_subscriptions (
+                        subscription_id, slot_key, event_name, channel, callback_url,
+                        secret, expires_at, created_at, updated_at
+                    )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (sub_id, slot_key, event_name, channel, callback_url, secret, expires_at, now, now),
@@ -495,7 +508,10 @@ class DotsStore:
     def delete_subscription(self, slot_key: str, event_name: str, channel: str, callback_url: str) -> bool:
         with closing(self._connect()) as db, db:
             cur = db.execute(
-                "DELETE FROM dots_subscriptions WHERE slot_key = ? AND event_name = ? AND channel = ? AND callback_url = ?",
+                """
+                DELETE FROM dots_subscriptions
+                WHERE slot_key = ? AND event_name = ? AND channel = ? AND callback_url = ?
+                """,
                 (slot_key, event_name, channel, callback_url),
             )
             return cur.rowcount > 0
@@ -540,8 +556,10 @@ class DotsStore:
             req_id = f"req_{secrets.token_hex(12)}"
             db.execute(
                 """
-                INSERT INTO dots_messages
-                (request_id, slot_key, account_id, account_email, direction, channel, prompt_text, status, progress_json, reply_text, idempotency_key, created_at, updated_at)
+                INSERT INTO dots_messages (
+                    request_id, slot_key, account_id, account_email, direction, channel,
+                    prompt_text, status, progress_json, reply_text, idempotency_key, created_at, updated_at
+                )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?)
                 """,
                 (
@@ -578,7 +596,10 @@ class DotsStore:
     def count_active_by_slot(self) -> dict[str, int]:
         with closing(self._connect()) as db:
             rows = db.execute(
-                "SELECT slot_key, COUNT(*) AS cnt FROM dots_messages WHERE status IN ('pending', 'in_progress') GROUP BY slot_key"
+                """
+                SELECT slot_key, COUNT(*) AS cnt FROM dots_messages
+                WHERE status IN ('pending', 'in_progress') GROUP BY slot_key
+                """
             ).fetchall()
             return {r["slot_key"]: int(r["cnt"]) for r in rows}
 

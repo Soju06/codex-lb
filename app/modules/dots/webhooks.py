@@ -75,10 +75,7 @@ async def deliver_webhook(
     hostname = parsed.hostname or ""
     infos = socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
     ips = list(dict.fromkeys(info[4][0] for info in infos))
-    if not ips or any(
-        not ipaddress.ip_address(ip).is_global or ipaddress.ip_address(ip).is_multicast
-        for ip in ips
-    ):
+    if not ips or any(not ipaddress.ip_address(ip).is_global or ipaddress.ip_address(ip).is_multicast for ip in ips):
         raise ValueError("Callback URL must resolve only to public addresses")
 
     body, headers = build_signed_webhook(

@@ -64,9 +64,10 @@ class QuickTunnelManager:
                 self._error = "Tiempo agotado esperando la URL pública de Cloudflare Tunnel"
                 raise RuntimeError(self._error) from None
 
-            if not self._public_url:
+            public_url: str | None = getattr(self, "_public_url", None)
+            if not public_url:
                 raise RuntimeError(self._error or "No se pudo obtener URL del túnel")
-            return self._public_url
+            return public_url
         finally:
             self._starting = False
 

@@ -118,8 +118,14 @@ async def oauth_dynamic_register(slot_key: str, request: Request) -> JSONRespons
         body = {}
     redirect_uris = body.get("redirect_uris") or []
     if not isinstance(redirect_uris, list) or not redirect_uris:
-        return JSONResponse({"error": "invalid_client_metadata", "error_description": "redirect_uris required"}, status_code=400)
-    clean_uris = [str(u).strip() for u in redirect_uris if isinstance(u, str) and (u.startswith("https://") or u.startswith("http://127.0.0.1"))]
+        return JSONResponse(
+            {"error": "invalid_client_metadata", "error_description": "redirect_uris required"}, status_code=400
+        )
+    clean_uris = [
+        str(u).strip()
+        for u in redirect_uris
+        if isinstance(u, str) and (u.startswith("https://") or u.startswith("http://127.0.0.1"))
+    ]
     if not clean_uris:
         return JSONResponse({"error": "invalid_redirect_uri"}, status_code=400)
     client_name = str(body.get("client_name") or f"ChatGPT Dot #{slot_key}")
@@ -169,12 +175,19 @@ async def oauth_authorize_get(slot_key: str, request: Request) -> HTMLResponse:
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Conectar Dot #{html.escape(slot_key)} — codex-lb</title>
 <style>
-body{{font-family:system-ui,-apple-system,sans-serif;background:#0b0f17;color:#e6edf3;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}}
-.card{{background:#131a26;border:1px solid #263248;border-radius:16px;padding:28px;max-width:400px;width:100%;box-shadow:0 16px 48px rgba(0,0,0,.45);text-align:center}}
-.orb{{width:52px;height:52px;border-radius:999px;background:linear-gradient(135deg,#10b981,#3b82f6);margin:0 auto 14px;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:20px;color:#fff}}
+body{{font-family:system-ui,-apple-system,sans-serif;background:#0b0f17;color:#e6edf3;
+display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}}
+.card{{background:#131a26;border:1px solid #263248;border-radius:16px;padding:28px;
+max-width:400px;width:100%;box-shadow:0 16px 48px rgba(0,0,0,.45);text-align:center}}
+.orb{{width:52px;height:52px;border-radius:999px;background:linear-gradient(135deg,#10b981,#3b82f6);
+margin:0 auto 14px;display:flex;align-items:center;justify-content:center;font-weight:700;
+font-size:20px;color:#fff}}
 h1{{font-size:18px;margin:0 0 8px}}p{{color:#9aa7bd;font-size:13px;line-height:1.5;margin:0 0 20px}}
-button{{width:100%;padding:12px 16px;border:0;border-radius:10px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer;font-size:14px}}
+button{{width:100%;padding:12px 16px;border:0;border-radius:10px;
+background:#2563eb;color:#fff;font-weight:600;cursor:pointer;font-size:14px}}
 button:hover{{background:#1d4ed8}}
+input{{width:100%;box-sizing:border-box;padding:10px 12px;margin:0 0 12px;border-radius:10px;
+border:1px solid #263248;background:#0b0f17;color:#e6edf3;font-size:13px}}
 </style></head><body><div class="card">
 <div class="orb">#{html.escape(slot_key)}</div>
 <h1>Conectar Dot #{html.escape(slot_key)}</h1>
@@ -182,6 +195,8 @@ button:hover{{background:#1d4ed8}}
 <form method="post" action="/dots/a/{html.escape(slot_key)}/authorize">
 <input type="hidden" name="request_id" value="{html.escape(req_id)}">
 <input type="hidden" name="approve" value="1">
+<input type="password" name="owner_key" required autocomplete="current-password"
+ placeholder="Owner Key (desde codex-lb)">
 <button type="submit">Aprobar y Conectar Dot</button>
 </form></div></body></html>"""
     return HTMLResponse(page, headers={"Cache-Control": "no-store"})
@@ -197,7 +212,7 @@ async def oauth_authorize_post(slot_key: str, request: Request) -> Response:
     req_id = str(form.get("request_id") or "")
     approved = str(form.get("approve") or "") == "1"
     owner_key = str(form.get("owner_key") or "")
-    if not approved and not svc.store.verify_owner_key(owner_key):
+    if not approved or not svc.store.verify_owner_key(owner_key):
         return HTMLResponse("<h3>Autorización denegada.</h3>", status_code=403)
     params = svc.store.consume_pending_auth(req_id, slot_key)
     if params is None:
@@ -230,11 +245,17 @@ async def oauth_token(slot_key: str, request: Request) -> JSONResponse:
         redirect_uri = str(form.get("redirect_uri") or "")
         params = svc.store.consume_auth_code(code, slot_key)
         if params is None:
-            return JSONResponse({"error": "invalid_grant", "error_description": "Invalid or expired code"}, status_code=400)
+            return JSONResponse(
+                {"error": "invalid_grant", "error_description": "Invalid or expired code"}, status_code=400
+            )
         if redirect_uri and redirect_uri != params["redirect_uri"]:
-            return JSONResponse({"error": "invalid_grant", "error_description": "redirect_uri mismatch"}, status_code=400)
+            return JSONResponse(
+                {"error": "invalid_grant", "error_description": "redirect_uri mismatch"}, status_code=400
+            )
         if not verifier or _pkce_s256(verifier) != params["code_challenge"]:
-            return JSONResponse({"error": "invalid_grant", "error_description": "PKCE verification failed"}, status_code=400)
+            return JSONResponse(
+                {"error": "invalid_grant", "error_description": "PKCE verification failed"}, status_code=400
+            )
         requested_scopes = [s for s in str(params.get("scope") or "").split() if s in SCOPES] or list(SCOPES)
         tokens = svc.store.issue_tokens(slot_key, client_id, requested_scopes, params["resource"])
         svc._broadcast("slot_updated", {"slot_key": slot_key, "oauth_connected": True})
@@ -298,7 +319,12 @@ _MCP_TOOLS = [
             "required": ["request_id", "text", "idempotency_key"],
             "additionalProperties": False,
         },
-        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "securitySchemes": [{"type": "oauth2", "scopes": ["messages:reply"]}],
         "_meta": {"securitySchemes": [{"type": "oauth2", "scopes": ["messages:reply"]}]},
     },
@@ -314,7 +340,12 @@ _MCP_TOOLS = [
             "required": ["request_id", "text"],
             "additionalProperties": False,
         },
-        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "securitySchemes": [{"type": "oauth2", "scopes": ["messages:reply"]}],
         "_meta": {"securitySchemes": [{"type": "oauth2", "scopes": ["messages:reply"]}]},
     },
@@ -330,7 +361,12 @@ _MCP_TOOLS = [
             "required": ["request_id"],
             "additionalProperties": False,
         },
-        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "securitySchemes": [{"type": "oauth2", "scopes": ["messages:reply"]}],
         "_meta": {"securitySchemes": [{"type": "oauth2", "scopes": ["messages:reply"]}]},
     },
@@ -347,7 +383,12 @@ _MCP_TOOLS = [
             "required": ["text", "idempotency_key"],
             "additionalProperties": False,
         },
-        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "securitySchemes": [{"type": "oauth2", "scopes": ["messages:reply"]}],
         "_meta": {"securitySchemes": [{"type": "oauth2", "scopes": ["messages:reply"]}]},
     },
@@ -429,7 +470,9 @@ async def mcp_endpoint(slot_key: str, request: Request) -> Response:
 
     if method == "events/list":
         if "events:read" not in scopes:
-            return JSONResponse(_rpc_ok(req_id, {}) if False else _rpc_err(req_id, -32003, "events:read scope required"))
+            return JSONResponse(
+                _rpc_ok(req_id, {}) if False else _rpc_err(req_id, -32003, "events:read scope required")
+            )
         return JSONResponse(_rpc_ok(req_id, {"events": svc.mcp_list_events()}))
 
     if method == "events/subscribe":
@@ -511,7 +554,10 @@ async def _load_dashboard_accounts(
         timeframe="7d",
         redact_identity=redact,
     )
-    return list(payload.get("accounts") or [])
+    accounts = payload.get("accounts")
+    if not isinstance(accounts, list):
+        return []
+    return [dict(item) for item in accounts if isinstance(item, dict)]
 
 
 @dashboard_router.get(

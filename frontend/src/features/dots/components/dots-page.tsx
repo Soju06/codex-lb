@@ -233,6 +233,8 @@ function CopyLine({ label, value, mono = true }: { label: string; value: string;
         <button
           type="button"
           onClick={copy}
+          title={`Copiar ${label}`}
+          aria-label={`Copiar ${label}`}
           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
         >
           {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
@@ -323,7 +325,7 @@ export function DotsPage() {
   }, []);
 
   useEffect(() => {
-    void loadAll(false);
+    void loadAll(true);
     const interval = setInterval(() => void loadAll(true), 15000);
     return () => clearInterval(interval);
   }, [loadAll]);
@@ -343,13 +345,17 @@ export function DotsPage() {
       try {
         upsert(JSON.parse((e as MessageEvent).data));
         void loadAll(true);
-      } catch {}
+      } catch {
+        /* ignore malformed SSE payload */
+      }
     });
     es.addEventListener("message_updated", (e) => {
       try {
         upsert(JSON.parse((e as MessageEvent).data));
         void loadAll(true);
-      } catch {}
+      } catch {
+        /* ignore malformed SSE payload */
+      }
     });
     es.addEventListener("slot_updated", () => void loadAll(true));
     es.addEventListener("messages_cleared", () => setMessages([]));
@@ -456,10 +462,11 @@ export function DotsPage() {
   };
 
   const handleClear = async () => {
+    if (!window.confirm("¿Limpiar todo el historial de mensajes de todos los Dots?")) return;
     try {
       await dotsFetch("/api/dots/messages", { method: "DELETE" });
       setMessages([]);
-      toast.success("Nuevo hilo listo");
+      toast.success("Historial limpiado");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error limpiando");
     }
@@ -470,7 +477,8 @@ export function DotsPage() {
   const activeSetupSlot = slots.find((s) => s.slotKey === setupSlotKey) ?? null;
   const visibleMessages =
     target === "auto" || target === "all" ? messages : messages.filter((m) => m.slot_key === target);
-  const activeRequest = visibleMessages.find((m) => m.status === "pending" || m.status === "in_progress");
+  const activeRequests = visibleMessages.filter((m) => m.status === "pending" || m.status === "in_progress");
+  const activeRequest = activeRequests[activeRequests.length - 1];
 
   const renderComposer = (centered: boolean) => (
     <div className={`w-full ${centered ? "max-w-2xl" : "mx-auto max-w-3xl"}`}>
@@ -485,6 +493,7 @@ export function DotsPage() {
             e.target.style.height = `${Math.min(e.target.scrollHeight, 180)}px`;
           }}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
               void handleSend();
@@ -587,7 +596,7 @@ export function DotsPage() {
     <div className="-mt-4 flex h-[calc(100dvh-132px)] min-h-[580px] overflow-hidden rounded-2xl border border-border/70 bg-background shadow-xs">
       {/* Left OpenAI Sidebar */}
       {sidebarOpen && (
-        <aside className="flex w-[272px] shrink-0 flex-col border-r border-border/70 bg-muted/20">
+        <aside className="flex w-full max-w-[272px] shrink-0 flex-col border-r border-border/70 bg-muted/20 sm:w-[272px]">
           {/* Sidebar Header */}
           <div className="flex items-center justify-between px-3 py-3">
             <button
@@ -602,10 +611,10 @@ export function DotsPage() {
               type="button"
               onClick={() => void handleClear()}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-              title="Nuevo hilo"
+              title="Limpiar todo el historial"
             >
               <SquarePen className="h-3.5 w-3.5" />
-              Nuevo
+              Limpiar
             </button>
           </div>
 
@@ -941,6 +950,15 @@ export function DotsPage() {
                             <span>{shortEmail(m.account_email)}</span>
                             {m.direction === "push" && (
                               <span className="rounded-full bg-muted px-2 py-0.5 text-[10px]">Notificación</span>
+                            )}
+                            {active && (
+                              <button
+                                type="button"
+                                onClick={() => void handleCancel(m.request_id)}
+                                className="rounded-full border border-border/80 px-2 py-0.5 text-[10px] hover:bg-muted hover:text-foreground"
+                              >
+                                Detener
+                              </button>
                             )}
                           </div>
 

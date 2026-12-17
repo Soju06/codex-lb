@@ -61,7 +61,12 @@ function createDotView(slotKey) {
         };
       }
     } catch {}
-    shell.openExternal(url);
+    try {
+      const { protocol } = new URL(url);
+      if (protocol === "http:" || protocol === "https:") {
+        shell.openExternal(url);
+      }
+    } catch {}
     return { action: "deny" };
   });
 
@@ -152,10 +157,30 @@ function createWindow() {
 
   win.on("resize", layoutViews);
   win.on("closed", () => {
+    for (const v of dotViews.values()) {
+      try {
+        v.webContents.close();
+      } catch {}
+    }
+    dotViews.clear();
+    try {
+      topbarView?.webContents.close();
+    } catch {}
+    topbarView = null;
+    try {
+      dashboardView?.webContents.close();
+    } catch {}
+    dashboardView = null;
     win = null;
   });
 
   layoutViews();
+}
+
+function notifyTopbarState() {
+  if (topbarView && !topbarView.webContents.isDestroyed()) {
+    topbarView.webContents.send("dots:stateChanged", { slotKeys, activeTab, layoutMode });
+  }
 }
 
 ipcMain.handle("dots:getState", () => ({
@@ -171,6 +196,7 @@ ipcMain.handle("dots:selectTab", (_e, tab) => {
     layoutMode = "single";
   }
   layoutViews();
+  notifyTopbarState();
   return { activeTab, layoutMode };
 });
 
@@ -180,6 +206,7 @@ ipcMain.handle("dots:setLayout", (_e, mode) => {
     activeTab = slotKeys[0] || "1";
   }
   layoutViews();
+  notifyTopbarState();
   return { activeTab, layoutMode };
 });
 
@@ -207,8 +234,17 @@ ipcMain.handle("dots:reloadActive", () => {
 });
 
 ipcMain.handle("dots:fetchOverview", async () => {
+  const fetcher = dashboardView?.webContents?.session?.fetch
+    ? (u) => dashboardView.webContents.session.fetch(u)
+    : session.defaultSession?.fetch
+      ? (u) => session.defaultSession.fetch(u)
+      : fetch;
   try {
-    const res = await fetch(`${CODEX_LB_URL}/api/dashboard/overview?timeframe=7d`);
+    const dotsRes = await fetcher(`${CODEX_LB_URL}/api/dots/overview`);
+    if (dotsRes.ok) return await dotsRes.json();
+  } catch {}
+  try {
+    const res = await fetcher(`${CODEX_LB_URL}/api/dashboard/overview?timeframe=7d`);
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -217,6 +253,9 @@ ipcMain.handle("dots:fetchOverview", async () => {
 });
 
 app.whenReady().then(createWindow);
+app.on("activate", () => {
+  if (!win) createWindow();
+});
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });

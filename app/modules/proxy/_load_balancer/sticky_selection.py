@@ -534,6 +534,7 @@ class StickySelectionRequest(Generic[SelectionInputsT]):
     # once; retries re-read fresh ownership evidence through a repo bundle.
     initial_sticky_owner_lookup: StickyOwnerLookup | None = None
     lease_protected_until: float | None = None
+    allow_hard_sticky_failover: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -653,6 +654,7 @@ async def run_sticky_selection_path(
     redact_sensitive_details = request.redact_sensitive_details
     routing_tunables = request.routing_tunables
     load_selection_inputs = request.reload_inputs
+    allow_hard_sticky_failover = request.allow_hard_sticky_failover
     _record_account_cap_rejection = request.record_account_cap_rejection
     allow_usage_exhaustion_error = request.allow_usage_exhaustion_error
     api_key_id = request.api_key_id
@@ -804,8 +806,13 @@ async def run_sticky_selection_path(
                 and not sticky_existing_is_legacy
             )
             cap_spillover_allowed = spill_bare_session_on_account_cap and lease_kind is not None and bare_session_key
-            hard_sticky = isinstance(sticky_existing_account_id, str) and (
-                sticky_existing_is_legacy or (sticky_kind == StickySessionKind.CODEX_SESSION and not bare_session_key)
+            hard_sticky = (
+                not reallocate_sticky
+                and isinstance(sticky_existing_account_id, str)
+                and (
+                    sticky_existing_is_legacy
+                    or (sticky_kind == StickySessionKind.CODEX_SESSION and not bare_session_key)
+                )
             )
             if hard_sticky and required_account_id is not None and sticky_existing_account_id != required_account_id:
                 return _direct_error(
@@ -854,10 +861,23 @@ async def run_sticky_selection_path(
             )
             if hard_sticky:
                 # A resolved hard Codex mapping is an ownership
-                # constraint, not a preference. Scope, exclusions,
-                # health, and caps may make it unavailable, but must
-                # never delete or rebind it.
-                selection_states = [state for state in states if state.account_id == sticky_existing_account_id]
+                # constraint, not a preference. However, when the owner is
+                # persistently unavailable (rate-limited/quota-exhausted/paused)
+                # and other healthy accounts exist while no explicit preferred
+                # account is required, immediately reallocate to a healthy
+                # account instead of spinning in a multi-hour hard_affinity_saturated loop.
+                owner_states = [state for state in states if state.account_id == sticky_existing_account_id]
+                if allow_hard_sticky_failover and not owner_states and states and required_account_id is None:
+                    hard_sticky = False
+                    reallocate_sticky = True
+                    selection_states = _filter_states_for_account_caps(
+                        states,
+                        lease_kind=lease_kind,
+                        caps=caps,
+                        stream_reserve_slots=stream_reserve_slots,
+                    )
+                else:
+                    selection_states = owner_states
             elif bare_session_key and isinstance(sticky_existing_account_id, str) and not cap_spillover_allowed:
                 # Mobility was revoked by owner-bearing payload or
                 # recovery stage. Keep the old cap exception for this

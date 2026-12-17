@@ -37,6 +37,7 @@ from app.core.clients.proxy import (  # noqa: F401
     push_compact_timeout_overrides,
     push_stream_timeout_overrides,
     push_transcribe_timeout_overrides,
+    sanitize_corrupt_inline_media_in_payload,
 )
 from app.core.clients.proxy import CodexControlResponse as CodexControlResponse
 from app.core.clients.proxy import codex_control_request as core_codex_control_request  # noqa: F401
@@ -1523,6 +1524,15 @@ class _HTTPBridgeRequestSubmitMixin:
                 input_item_count,
                 deduped_replayed_tool_call_count,
                 payload.previous_response_id,
+            )
+        upstream_payload, corrupt_media_summary = sanitize_corrupt_inline_media_in_payload(upstream_payload)
+        if corrupt_media_summary:
+            logger.warning(
+                "Sanitized corrupt inline media in %s request_id=%s request_log_id=%s %s",
+                transport,
+                request_state.request_id,
+                request_state.request_log_id,
+                corrupt_media_summary,
             )
         text_data = json.dumps(upstream_payload, ensure_ascii=True, separators=(",", ":"))
         payload_size = len(text_data.encode("utf-8"))

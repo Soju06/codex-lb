@@ -1020,11 +1020,35 @@ class _CompactMixin:
                     fail_on_missing=not synthesized_turn_state,
                 )
             previous_response_id = getattr(payload, "previous_response_id", None)
+            if isinstance(previous_response_id, str) and previous_response_id.strip():
+                previous_response_id = previous_response_id.strip()
+            else:
+                previous_response_id = None
+            if (
+                previous_response_id is None
+                and rewritten_file_account_id is None
+                and synthesized_turn_state
+                and turn_state_owner_account_id is None
+                and turn_state_header_present
+            ):
+                headers = {k: v for k, v in headers.items() if k.lower() != "x-codex-turn-state"}
+                turn_state = None
+                turn_state_header_present = False
+                synthesized_turn_state = False
+                affinity = _sticky_key_for_compact_request(
+                    payload,
+                    headers,
+                    codex_session_affinity=codex_session_affinity,
+                    openai_cache_affinity=openai_cache_affinity,
+                    openai_cache_affinity_max_age_seconds=settings.openai_cache_affinity_max_age_seconds,
+                    sticky_threads_enabled=settings.sticky_threads_enabled,
+                    api_key=api_key,
+                )
+                affinity_observation = AffinityObservation.from_policy(affinity)
             previous_response_preferred_account_id: str | None = None
             owner_miss_fallback_account_id: str | None = None
             previous_response_lookup_session_id: str | None = None
-            if isinstance(previous_response_id, str) and previous_response_id.strip():
-                previous_response_id = previous_response_id.strip()
+            if previous_response_id is not None:
                 previous_response_lookup_session_id = _owner_lookup_session_id_from_headers(headers)
                 previous_response_preferred_account_id = await proxy._resolve_websocket_previous_response_owner(
                     previous_response_id=previous_response_id,
@@ -1033,10 +1057,8 @@ class _CompactMixin:
                     surface="compact",
                 )
             if (
-                (
-                    (isinstance(previous_response_id, str) and previous_response_id.strip())
-                    or (synthesized_turn_state and rewritten_file_account_id is None)
-                )
+                isinstance(previous_response_id, str)
+                and previous_response_id.strip()
                 and previous_response_preferred_account_id is None
                 and turn_state_owner_account_id is None
             ):

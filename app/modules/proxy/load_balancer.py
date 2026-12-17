@@ -719,6 +719,7 @@ class LoadBalancer:
         concurrency_caps: AccountConcurrencyCaps | None = None,
         redact_sensitive_details: bool = False,
         allow_usage_exhaustion_error: bool = True,
+        allow_hard_sticky_failover: bool = False,
         api_key_id: str | None = None,
         api_key_stream_fair_share_threshold_pct: int = 0,
         routing_tunables: RoutingTunables | None = None,
@@ -903,7 +904,7 @@ class LoadBalancer:
                 continuity_owner_no_longer_exists=selection_inputs.error_code == CONTINUITY_OWNER_UNAVAILABLE,
             )
 
-        if owner_lookups.legacy_owner_conflict:
+        if owner_lookups.legacy_owner_conflict and not reallocate_sticky:
             # The required owner came from a file/response/bridge index,
             # while the raw row may be legacy turn-state ownership. Neither
             # source can be discarded or rewritten to resolve a conflict.
@@ -1056,6 +1057,7 @@ class LoadBalancer:
                 record_account_cap_rejection=_record_account_cap_rejection,
                 allow_usage_exhaustion_error=allow_usage_exhaustion_error,
                 initial_sticky_owner_lookup=initial_sticky_owner_lookup,
+                allow_hard_sticky_failover=allow_hard_sticky_failover,
             )
             sticky_outcome = await run_sticky_selection_path(self, request=sticky_request)
             if (

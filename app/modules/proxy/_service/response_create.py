@@ -21,6 +21,8 @@ from app.core.clients.proxy import (
     ImageFetchSession,
     ProxyResponseError,
     _agent_control_tool_output_occurrences,
+    _compress_inline_images_to_fit_budget,
+    _emergency_slim_payload_to_fit_budget,
     _finalize_responses_lite_reasoning_context,
     _historical_agent_control_output_occurrences,
     _inline_content_images,
@@ -35,6 +37,7 @@ from app.core.clients.proxy import (
     _slim_historical_response_content,
     _ws_transport_payload_budget_bytes,
     apply_codex_installation_metadata,
+    sanitize_corrupt_inline_media_in_payload,
 )
 from app.core.config.settings import DEFAULT_HOME_DIR, get_settings
 from app.core.openai.requests import ResponsesRequest, hosted_computer_screenshot_count
@@ -300,6 +303,7 @@ def _response_create_text(
             or _payload_has_responses_lite_websocket_marker(upstream_payload)
         ),
     )
+    upstream_payload, _corrupt_media_summary = sanitize_corrupt_inline_media_in_payload(upstream_payload)
     return json.dumps(upstream_payload, ensure_ascii=True, separators=(",", ":"))
 
 
@@ -330,6 +334,14 @@ def _response_create_text_with_size_guard(
             or _payload_has_responses_lite_websocket_marker(upstream_payload)
         ),
     )
+    upstream_payload, corrupt_media_summary = sanitize_corrupt_inline_media_in_payload(upstream_payload)
+    if corrupt_media_summary:
+        logger.warning(
+            "Sanitized corrupt inline media in response.create request_id=%s transport=%s %s",
+            request_state.request_id,
+            transport,
+            corrupt_media_summary,
+        )
     text_data = json.dumps(upstream_payload, ensure_ascii=True, separators=(",", ":"))
     payload_size = len(text_data.encode("utf-8"))
     max_bytes = _upstream_response_create_max_bytes()
@@ -404,11 +416,11 @@ def _response_create_text_with_account_installation_id(
 
 
 def _slim_response_create_payload_for_upstream(
-    payload: dict[str, JsonValue],
+    payload: Mapping[str, JsonValue],
     *,
     max_bytes: int,
     protected_agent_control_output_occurrences: Mapping[tuple[str, str], tuple[bool, ...]] | None = None,
-) -> tuple[dict[str, JsonValue], dict[str, int] | None]:
+) -> tuple[Mapping[str, JsonValue], dict[str, int] | None]:
     input_value = payload.get("input")
     if not isinstance(input_value, list) or not input_value:
         return payload, None
@@ -421,7 +433,7 @@ def _slim_response_create_payload_for_upstream(
     tool_outputs_slimmed = 0
     images_slimmed = 0
     if protected_agent_control_output_occurrences is None:
-        protected_agent_control_output_occurrences = _agent_control_tool_output_occurrences(historical)
+        protected_agent_control_output_occurrences = _agent_control_tool_output_occurrences(input_items)
     agent_control_output_counts: dict[tuple[str, str], int] = {}
 
     slimmed_historical: list[JsonValue] = []
@@ -441,6 +453,41 @@ def _slim_response_create_payload_for_upstream(
 
     candidate_payload = dict(payload)
     candidate_payload["input"] = slimmed_historical + recent
+
+    if (
+        len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")) > max_bytes
+        and len(recent) > 4
+    ):
+        older_recent = recent[:-4]
+        tail_recent = recent[-4:]
+        slimmed_older_recent: list[JsonValue] = []
+        for item in older_recent:
+            slimmed_item, item_to, item_img = _slim_historical_response_input_item(
+                item,
+                protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
+                agent_control_output_counts=agent_control_output_counts,
+                slim_media=False,
+            )
+            tool_outputs_slimmed += item_to
+            images_slimmed += item_img
+            slimmed_older_recent.append(slimmed_item)
+        candidate_payload = dict(payload)
+        candidate_payload["input"] = slimmed_historical + slimmed_older_recent + tail_recent
+
+    if len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")) > max_bytes:
+        candidate_payload, compressed_images = _compress_inline_images_to_fit_budget(
+            candidate_payload,
+            max_bytes=max_bytes,
+        )
+        images_slimmed += compressed_images
+
+    if len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")) > max_bytes:
+        candidate_payload, extra_slimmed = _emergency_slim_payload_to_fit_budget(
+            candidate_payload,
+            max_bytes=max_bytes,
+            protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
+        )
+        tool_outputs_slimmed += extra_slimmed
 
     if tool_outputs_slimmed == 0 and images_slimmed == 0:
         return payload, None
@@ -538,6 +585,7 @@ def _slim_historical_response_input_item(
     *,
     protected_agent_control_output_occurrences: Mapping[tuple[str, str], tuple[bool, ...]],
     agent_control_output_counts: dict[tuple[str, str], int],
+    slim_media: bool = True,
 ) -> tuple[JsonValue, int, int]:
     if not is_json_mapping(item):
         return item, 0, 0
@@ -564,11 +612,14 @@ def _slim_historical_response_input_item(
                     bytes=len(output.encode("utf-8"))
                 )
                 tool_outputs_slimmed += 1
-        else:
+        elif slim_media:
             slimmed_output, output_images_slimmed = _slim_historical_response_content(output)
             if output_images_slimmed > 0:
                 item_mapping["output"] = slimmed_output
                 images_slimmed += output_images_slimmed
+
+    if not slim_media:
+        return item_mapping, tool_outputs_slimmed, images_slimmed
 
     content = item_mapping.get("content")
     slimmed_content, content_images_slimmed = _slim_historical_response_content(content)

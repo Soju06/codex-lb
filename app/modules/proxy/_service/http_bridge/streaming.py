@@ -26,12 +26,14 @@ from app.core.clients.proxy import (  # noqa: F401
     _ws_transport_payload_budget_bytes,
     filter_inbound_headers,
     is_confirmed_pre_dispatch_transport_error,
+    is_invalid_inline_media_error,
     pop_compact_timeout_overrides,
     pop_stream_timeout_overrides,
     pop_transcribe_timeout_overrides,
     push_compact_timeout_overrides,
     push_stream_timeout_overrides,
     push_transcribe_timeout_overrides,
+    sanitize_corrupt_inline_media_in_input_items,
 )
 from app.core.clients.proxy import codex_control_request as core_codex_control_request  # noqa: F401
 from app.core.clients.proxy import compact_responses as core_compact_responses  # noqa: F401
@@ -288,11 +290,13 @@ from app.modules.proxy.helpers import (
 )
 from app.modules.proxy.replay_safety import (
     AccountNeutralReplayProjection,
+    extract_input_file_ids,
     project_responses_input_for_account_neutral_fresh_replay,
     responses_input_suffix_has_response_owned_prefix_settling_output_ids,
     responses_payload_is_account_neutral_fresh_replay,
     responses_replay_projection_retains_required_context,
     responses_suffix_has_response_owned_prefix_settling_output_ids,
+    sanitize_responses_input_for_emergency_cross_account_failover,
 )
 from app.modules.proxy.request_policy import (
     client_reasoning_effort_for_log,
@@ -2474,10 +2478,24 @@ class _HTTPBridgeStreamingMixin:
                         api_key=api_key,
                         fail_on_missing=False,
                     )
-            request_state.preferred_account_id = resolve_required_account_id(
-                ("bridge", request_state.preferred_account_id),
-                ("registered turn state", turn_state_owner_account_id),
-            )
+            try:
+                request_state.preferred_account_id = resolve_required_account_id(
+                    ("bridge", request_state.preferred_account_id),
+                    ("registered turn state", turn_state_owner_account_id),
+                )
+            except ProxyResponseError:
+                if (
+                    payload.previous_response_id is not None
+                    or rewritten_file_account_id is not None
+                    or not payload_is_account_neutral
+                ):
+                    raise
+                # Unanchored account-neutral full-history turn whose bridge/turn-state owners
+                # drifted across an earlier account rotation: drop stale turn-state
+                # and allow healthy account selection.
+                incoming_turn_state_header = None
+                request_state.preferred_account_id = None
+                turn_state_owner_account_id = None
             # Echoed placeholders can precede any upstream dispatch. A
             # complete account-neutral body needs no missing owner recovered.
             owner_miss_continuation = rewritten_file_account_id is None and not payload_is_account_neutral
@@ -2628,6 +2646,36 @@ class _HTTPBridgeStreamingMixin:
                 return False
             return True
 
+        def build_emergency_failover_payload() -> ResponsesRequest | None:
+            if (
+                payload.previous_response_id is not None
+                or payload.conversation is not None
+                or rewritten_file_account_id is not None
+                or durable_full_resend_raw_response_owned_rejection
+                or not isinstance(payload.input, list)
+                or len(payload.input) == 0
+                or bool(extract_input_file_ids(cast(list[JsonValue], payload.input)))
+            ):
+                return None
+            base = _http_bridge_payload_without_previous_response_id(payload)
+            replay_projection = project_responses_input_for_account_neutral_fresh_replay(
+                cast(list[JsonValue], payload.input),
+                stored_count=len(payload.input),
+            )
+            if replay_projection is not None and replay_projection.input_items:
+                candidate = base.model_copy(update={"input": replay_projection.input_items})
+                if _http_bridge_payload_is_account_neutral_fresh_replay(candidate):
+                    return candidate
+            sanitized_items = sanitize_responses_input_for_emergency_cross_account_failover(
+                cast(list[JsonValue], payload.input)
+            )
+            if not sanitized_items:
+                return None
+            candidate = base.model_copy(update={"input": sanitized_items})
+            if not _http_bridge_payload_is_account_neutral_fresh_replay(candidate):
+                return None
+            return candidate
+
         def classify_account_neutral_replay_rejection() -> _AccountNeutralReplayRejection | None:
             """Return why this turn cannot move accounts, or None when it can.
 
@@ -2640,7 +2688,18 @@ class _HTTPBridgeStreamingMixin:
             if rewritten_file_account_id is not None:
                 return "file_bound"
             if not durable_full_resend_retains_required_context():
-                return durable_full_resend_context_rejection or "no_durable_lookup"
+                rejection_reason = durable_full_resend_context_rejection or "no_durable_lookup"
+                if payload.previous_response_id is None and rejection_reason in (
+                    "prefix_fingerprint_mismatch",
+                    "no_durable_lookup",
+                    "account_scoped_input",
+                ):
+                    emergency_candidate = build_emergency_failover_payload()
+                    if emergency_candidate is not None:
+                        durable_full_resend_fresh_payload = emergency_candidate
+                        durable_full_resend_is_account_neutral = True
+                        return None
+                return rejection_reason
             if durable_full_resend_fresh_payload is None:
                 if not isinstance(payload.input, list) or durable_full_resend_anchor_count is None:
                     # Unreachable while the proof above holds; kept explicit so
@@ -2651,6 +2710,11 @@ class _HTTPBridgeStreamingMixin:
                     stored_count=durable_full_resend_anchor_count,
                 )
                 if replay_projection is None:
+                    emergency_candidate = build_emergency_failover_payload()
+                    if emergency_candidate is not None:
+                        durable_full_resend_fresh_payload = emergency_candidate
+                        durable_full_resend_is_account_neutral = True
+                        return None
                     return "account_scoped_input"
                 durable_full_resend_fresh_payload = _http_bridge_payload_without_previous_response_id(
                     payload
@@ -2659,7 +2723,14 @@ class _HTTPBridgeStreamingMixin:
                 durable_full_resend_is_account_neutral = _http_bridge_payload_is_account_neutral_fresh_replay(
                     durable_full_resend_fresh_payload
                 )
-            return None if durable_full_resend_is_account_neutral else "account_scoped_input"
+            if not durable_full_resend_is_account_neutral:
+                emergency_candidate = build_emergency_failover_payload()
+                if emergency_candidate is not None:
+                    durable_full_resend_fresh_payload = emergency_candidate
+                    durable_full_resend_is_account_neutral = True
+                    return None
+                return "account_scoped_input"
+            return None
 
         def durable_full_resend_allows_account_neutral_replay() -> bool:
             return classify_account_neutral_replay_rejection() is None
@@ -2913,13 +2984,38 @@ class _HTTPBridgeStreamingMixin:
             return _DeadClientAnchorError()
 
         def owner_unavailable_allows_account_neutral_replay(exc: ProxyResponseError) -> bool:
-            if not _http_bridge_is_previous_response_owner_unavailable(exc):
+            is_owner_unavailable = _http_bridge_is_previous_response_owner_unavailable(exc)
+            is_unanchored_owner_conflict = (
+                _proxy_error_code_message(exc)[0] == "continuity_owner_conflict"
+                and payload.previous_response_id is None
+                and rewritten_file_account_id is None
+            )
+            if not is_owner_unavailable and not is_unanchored_owner_conflict:
                 return False
             rejection = classify_account_neutral_replay_rejection()
             if rejection is None:
                 return True
             record_account_neutral_replay_rejection(rejection)
             return False
+
+        async def retire_durable_owner_best_effort(owner_account_id: str | None) -> None:
+            if durable_lookup is None or owner_account_id is None or durable_lookup.account_id != owner_account_id:
+                return
+            try:
+                await self._durable_bridge.retire_continuity_owner_if_unavailable(
+                    session_id=durable_lookup.session_id,
+                    expected_account_id=owner_account_id,
+                    recovery_deadline_epoch=int(
+                        clock.time() + max(0.0, request_deadline - clock.monotonic()),
+                    ),
+                )
+            except Exception:
+                logger.debug(
+                    "Best-effort durable owner retirement failed session_id=%s account_id=%s",
+                    durable_lookup.session_id,
+                    owner_account_id,
+                    exc_info=True,
+                )
 
         def switch_to_account_neutral_replay(
             *,
@@ -2938,6 +3034,7 @@ class _HTTPBridgeStreamingMixin:
             nonlocal durable_full_resend_context_rejection
             nonlocal durable_full_resend_fresh_payload
             nonlocal durable_full_resend_is_account_neutral
+            nonlocal durable_full_resend_requires_bridge_owner
             nonlocal durable_lookup
             nonlocal effective_payload
             nonlocal file_required_preferred_account
@@ -2945,6 +3042,7 @@ class _HTTPBridgeStreamingMixin:
             nonlocal client_full_resend_fresh_upstream_request_text
             nonlocal fresh_upstream_request_text
             nonlocal incoming_turn_state_header
+            nonlocal preferred_account_has_continuity_provenance
             nonlocal previous_response_trimmed_input_count
             nonlocal previous_response_trimmed_input_fingerprint
             nonlocal proxy_injected_previous_response_id
@@ -2986,6 +3084,8 @@ class _HTTPBridgeStreamingMixin:
             bridge_session_key = _HTTPBridgeSessionKey(replay_kind, replay_key, bridge_session_key.api_key_id)
             account_neutral_recovery = True
             force_local_recovery_creation = True
+            durable_full_resend_requires_bridge_owner = False
+            preferred_account_has_continuity_provenance = False
             fresh_payload = durable_full_resend_fresh_payload
             if fresh_payload is None:
                 raise RuntimeError("account-neutral replay projection missing after eligibility check")
@@ -3079,28 +3179,43 @@ class _HTTPBridgeStreamingMixin:
             raise _DeadClientAnchorError()
 
         if required_continuity_owner_missing:
-            owner_unavailable = ProxyResponseError(
-                502,
-                openai_error(
-                    "previous_response_owner_unavailable",
-                    "Previous response owner account is unavailable; retry later.",
-                ),
-            )
-            _record_continuity_fail_closed(
-                surface="http_bridge",
-                reason="owner_account_unavailable",
-                previous_response_id=request_state.previous_response_id,
-                session_id=request_state.session_id,
-                upstream_error_code="owner_lookup_miss",
-            )
-            # This exit has no exception to classify, so the funnel in
-            # ``owner_unavailable_allows_account_neutral_replay`` never sees it.
-            # Attribute it here for the same reason: a refusal that names no
-            # proof cannot be acted on.
-            replay_rejection = classify_account_neutral_replay_rejection()
-            if replay_rejection is not None:
-                record_account_neutral_replay_rejection(replay_rejection)
-            raise owner_unavailable
+            if (
+                request_state.previous_response_id is None
+                and rewritten_file_account_id is None
+                and _http_bridge_payload_is_account_neutral_fresh_replay(payload)
+            ):
+                # Account-neutral full-history request with no stored previous_response_id
+                # and a stale turn-state owner lookup miss (e.g. after restart/rotation):
+                # clear the stale affinity/turn-state instead of permanently failing closed with 502.
+                session_creation_headers = {
+                    k: v for k, v in session_creation_headers.items() if k.lower() != "x-codex-turn-state"
+                }
+                request_state.preferred_account_id = None
+                request_state.downstream_turn_state_synthesized = False
+                required_continuity_owner_missing = False
+            else:
+                owner_unavailable = ProxyResponseError(
+                    502,
+                    openai_error(
+                        "previous_response_owner_unavailable",
+                        "Previous response owner account is unavailable; retry later.",
+                    ),
+                )
+                _record_continuity_fail_closed(
+                    surface="http_bridge",
+                    reason="owner_account_unavailable",
+                    previous_response_id=request_state.previous_response_id,
+                    session_id=request_state.session_id,
+                    upstream_error_code="owner_lookup_miss",
+                )
+                # This exit has no exception to classify, so the funnel in
+                # ``owner_unavailable_allows_account_neutral_replay`` never sees it.
+                # Attribute it here for the same reason: a refusal that names no
+                # proof cannot be acted on.
+                replay_rejection = classify_account_neutral_replay_rejection()
+                if replay_rejection is not None:
+                    record_account_neutral_replay_rejection(replay_rejection)
+                raise owner_unavailable
 
         while True:
             try:
@@ -3256,6 +3371,7 @@ class _HTTPBridgeStreamingMixin:
                     cache_key_family=bridge_session_key.affinity_kind,
                     model_class=_extract_model_class(payload.model) if payload.model else None,
                 )
+                await retire_durable_owner_best_effort(request_state.preferred_account_id)
                 switch_to_account_neutral_replay()
                 continue
             break
@@ -3640,6 +3756,7 @@ class _HTTPBridgeStreamingMixin:
                             # rather than the local ownership conflict.
                             raise exc from capacity_exc
                         if owner_unavailable_allows_account_neutral_replay(capacity_exc):
+                            await retire_durable_owner_best_effort(request_state.preferred_account_id)
                             switch_to_account_neutral_replay()
                             owner_forward_fresh_replay = True
                             continue
@@ -4665,10 +4782,32 @@ class _HTTPBridgeStreamingMixin:
                 and effective_payload.previous_response_id is not None
                 and bridge_session_key.strength != "hard"
             )
+            owner_unavailable_mid_session_full_resend = bool(
+                not yielded_any
+                and request_state.response_event_count == 0
+                and not request_state.downstream_visible
+                and not request_state.operation_dispatched
+                and not request_state.recovery_attempt_dispatched
+                and _http_bridge_is_previous_response_owner_unavailable(exc)
+                and owner_unavailable_allows_account_neutral_replay(exc)
+            )
+            invalid_media_recovery_kind = (
+                is_invalid_inline_media_error(*_proxy_error_code_message(exc))
+                if (
+                    not yielded_any
+                    and request_state.response_event_count == 0
+                    and not request_state.downstream_visible
+                    and isinstance(effective_payload.input, list)
+                    and len(effective_payload.input) > 0
+                )
+                else None
+            )
             if (
                 not should_attempt_previous_response_recovery
                 and not should_rollover_after_context_overflow
                 and not should_attempt_context_overflow_fresh_turn_recovery
+                and not owner_unavailable_mid_session_full_resend
+                and invalid_media_recovery_kind is None
             ):
                 if is_context_overflow:
                     _log_http_bridge_event(
@@ -4691,6 +4830,17 @@ class _HTTPBridgeStreamingMixin:
                         "HTTP response recovery operation fence is unavailable; retry the request.",
                     ),
                 ) from exc
+            prior_lifecycle = request_state.deferred_account_backoff_lifecycle
+            unsubmitted_retry_reservation = (
+                request_state.api_key_reservation
+                if (
+                    request_state.api_key_reservation is not None
+                    and prior_lifecycle is not None
+                    and not prior_lifecycle.settlement_owned
+                    and not prior_lifecycle.settlement_confirmed
+                )
+                else None
+            )
             if should_attempt_context_overflow_fresh_turn_recovery:
                 if PROMETHEUS_AVAILABLE and bridge_durable_recover_total is not None:
                     bridge_durable_recover_total.labels(path="context_overflow_fresh_turn").inc()
@@ -4760,6 +4910,53 @@ class _HTTPBridgeStreamingMixin:
                 retry_payload = effective_payload
                 retry_previous_response_id = None
                 retry_request_stage = "stale_anchor_recover"
+                retry_preferred_account_id = None
+                allow_previous_response_recovery_rebind = False
+            elif invalid_media_recovery_kind is not None:
+                stripped_input, strip_counts = sanitize_corrupt_inline_media_in_input_items(
+                    cast(list[JsonValue], effective_payload.input),
+                    strip_all_audio=(invalid_media_recovery_kind == "audio"),
+                    strip_all_images=(invalid_media_recovery_kind == "image"),
+                )
+                if not strip_counts:
+                    raise
+                logger.warning(
+                    "Upstream rejected inline %s; stripping affected media and retrying request_id=%s %s",
+                    invalid_media_recovery_kind,
+                    request_id,
+                    strip_counts,
+                )
+                await self._reset_http_bridge_session_after_local_terminal_error(
+                    session,
+                    error_code="stream_incomplete",
+                    error_message=_HTTP_BRIDGE_LOCAL_RESET_MESSAGE,
+                    preserve_error=exc,
+                )
+                recovery_path = f"invalid_{invalid_media_recovery_kind}_auto_strip_retry"
+                retry_payload = effective_payload.model_copy(update={"input": stripped_input})
+                retry_previous_response_id = request_state.previous_response_id
+                retry_request_stage = "invalid_media_recover"
+                retry_preferred_account_id = request_state.preferred_account_id or session.account.id
+                allow_previous_response_recovery_rebind = request_state.previous_response_id is not None
+            elif owner_unavailable_mid_session_full_resend:
+                failed_session_account_id = session.account.id
+                await retire_durable_owner_best_effort(failed_session_account_id)
+                await self._reset_http_bridge_session_after_local_terminal_error(
+                    session,
+                    error_code="stream_incomplete",
+                    error_message=_HTTP_BRIDGE_LOCAL_RESET_MESSAGE,
+                    preserve_error=exc,
+                )
+                fresh_replay_excluded_account_ids.add(failed_session_account_id)
+                switch_to_account_neutral_replay(
+                    event="owner_unavailable_mid_session_fresh_resend",
+                    detail="outcome=failover_to_healthy_account_without_anchor",
+                    preserve_operation=request_state.operation_registered,
+                )
+                recovery_path = "owner_unavailable_mid_session_fresh_replay"
+                retry_payload = effective_payload
+                retry_previous_response_id = None
+                retry_request_stage = "owner_unavailable_recover"
                 retry_preferred_account_id = None
                 allow_previous_response_recovery_rebind = False
             elif previous_response_rejected_same_owner_full_resend:
@@ -4994,7 +5191,15 @@ class _HTTPBridgeStreamingMixin:
             try:
                 retry_api_key_reservation = api_key_reservation
                 retry_reservation_reacquired = False
-                if api_key is not None and api_key_reservation is not None:
+                if (
+                    recovery_path == "owner_unavailable_mid_session_fresh_replay"
+                    and unsubmitted_retry_reservation is not None
+                ):
+                    # The prior attempt failed before queue admission, so its
+                    # reservation was never submitted/settled; transfer it instead
+                    # of double-reserving API-key quota.
+                    retry_api_key_reservation = unsubmitted_retry_reservation
+                elif api_key is not None and api_key_reservation is not None:
                     retry_api_key_reservation = await self._reserve_websocket_api_key_usage(
                         api_key,
                         request_model=retry_payload.model,
@@ -6431,6 +6636,23 @@ class _HTTPBridgeStreamingMixin:
                         # previous_response_not_found rejection (see
                         # app.modules.proxy.api._mask_previous_response_not_found_error).
                         error_message=PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE,
+                    )
+                if (
+                    not yielded_any
+                    and request_state.request_stage != "invalid_media_recover"
+                    and block_event_type in ("response.failed", "error")
+                    and is_invalid_inline_media_error(
+                        _normalize_error_code(
+                            _websocket_event_error_code(block_event_type, block_payload),
+                            _websocket_event_error_type(block_event_type, block_payload),
+                        ),
+                        _websocket_event_error_message(block_event_type, block_payload),
+                    )
+                    is not None
+                ):
+                    raise ProxyResponseError(
+                        400,
+                        _openai_error_envelope_from_response_failed_payload(block_payload),
                     )
                 if (
                     not yielded_any

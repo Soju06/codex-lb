@@ -2221,22 +2221,31 @@ class _WebSocketMixin:
                             and turn_state_owner_account_id is None
                             and owner_miss_requires_fail_closed
                         ):
-                            message = PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_MESSAGE
-                            _record_continuity_fail_closed(
-                                surface="websocket_connect",
-                                reason="owner_account_unavailable",
-                                previous_response_id=request_state.previous_response_id,
-                                session_id=request_state.session_id,
-                                upstream_error_code="owner_lookup_miss",
-                            )
-                            raise ProxyResponseError(
-                                502,
-                                openai_error(
-                                    PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE,
-                                    message,
-                                    error_type="server_error",
-                                ),
-                            )
+                            if (
+                                request_state.previous_response_id is None
+                                and not request_state.file_required_preferred_account
+                                and request_state.fresh_upstream_request_text is not None
+                                and request_state.fresh_upstream_request_is_retry_safe
+                            ):
+                                request_state.preferred_account_id = None
+                                owner_miss_requires_fail_closed = False
+                            else:
+                                message = PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_MESSAGE
+                                _record_continuity_fail_closed(
+                                    surface="websocket_connect",
+                                    reason="owner_account_unavailable",
+                                    previous_response_id=request_state.previous_response_id,
+                                    session_id=request_state.session_id,
+                                    upstream_error_code="owner_lookup_miss",
+                                )
+                                raise ProxyResponseError(
+                                    502,
+                                    openai_error(
+                                        PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE,
+                                        message,
+                                        error_type="server_error",
+                                    ),
+                                )
                     except ProxyResponseError as exc:
                         error = _parse_openai_error(exc.payload)
                         error_code = _normalize_error_code(
@@ -2891,6 +2900,8 @@ class _WebSocketMixin:
                         and account is not None
                         and _is_websocket_response_create(payload)
                     ):
+                        if request_state.request_text and request_state.request_text != text_data:
+                            text_data = request_state.request_text
                         text_data = _websocket_text_with_account_installation_id(text_data, account)
                         if request_state.fresh_upstream_request_text is not None:
                             fresh_upstream_request_text = _websocket_text_with_account_installation_id(
@@ -4344,7 +4355,57 @@ class _WebSocketMixin:
 
             account = selection.account
             if account is not None:
+                if (
+                    require_preferred_account
+                    and preferred_account_id is not None
+                    and account.id != preferred_account_id
+                    and not request_state.file_required_preferred_account
+                ):
+                    fallback_text = _prepare_websocket_request_state_for_account_switch(request_state)
+                    if fallback_text is not None:
+                        request_state.request_text = fallback_text
+                        preferred_account_id = None
+                        require_preferred_account = False
+                        effective_affinity_policy = replace(
+                            effective_affinity_policy,
+                            reallocate_sticky=True,
+                            legacy_codex_session_key=None,
+                            codex_session_source=None,
+                        )
+                        _facade().logger.info(
+                            "websocket_connect_owner_unavailable_failover request_id=%s "
+                            "outcome=selected_healthy_account account_id=%s",
+                            request_state.request_log_id or request_state.request_id,
+                            account.id,
+                        )
                 break
+            if (
+                require_preferred_account
+                and preferred_account_id is not None
+                and not _facade()._is_local_account_cap_code(selection.error_code)
+                and not request_state.file_required_preferred_account
+            ):
+                fallback_text = _prepare_websocket_request_state_for_account_switch(request_state)
+                if fallback_text is not None:
+                    if selection.error_code != "continuity_owner_conflict":
+                        exclude_account_ids.add(preferred_account_id)
+                        request_state.excluded_account_ids.add(preferred_account_id)
+                    request_state.request_text = fallback_text
+                    preferred_account_id = None
+                    require_preferred_account = False
+                    effective_affinity_policy = replace(
+                        effective_affinity_policy,
+                        reallocate_sticky=True,
+                        legacy_codex_session_key=None,
+                        codex_session_source=None,
+                    )
+                    _facade().logger.info(
+                        "websocket_connect_owner_unavailable_failover request_id=%s reason=%s "
+                        "outcome=retry_on_healthy_account",
+                        request_state.request_log_id or request_state.request_id,
+                        selection.error_code or "owner_unavailable",
+                    )
+                    continue
             if selection.error_code == USAGE_LIMIT_REACHED:
                 break
 

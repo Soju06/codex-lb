@@ -1880,6 +1880,32 @@ def _plan_http_bridge_lru_capacity_closes(
             sessions_to_close_before_create.append(detached)
 
 
+def _plan_http_bridge_pruned_capacity_closes(
+    service: Any,
+    *,
+    key: "_HTTPBridgeSessionKey",
+    max_sessions: int,
+    pruned_sessions: Sequence["_HTTPBridgeSession"],
+    sessions_to_close_before_create: list["_HTTPBridgeSession"],
+) -> None:
+    if (
+        not pruned_sessions
+        or _http_bridge_capacity_after_planned_closes(service, sessions_to_close_before_create) < max_sessions
+    ):
+        return
+    ordered_pruned = [session for session in pruned_sessions if session.key == key] + [
+        session for session in pruned_sessions if session.key != key
+    ]
+    for pruned_session in ordered_pruned:
+        if _http_bridge_capacity_after_planned_closes(service, sessions_to_close_before_create) < max_sessions:
+            break
+        if (
+            service._http_bridge_detached_sessions.get(id(pruned_session)) is pruned_session
+            and pruned_session not in sessions_to_close_before_create
+        ):
+            sessions_to_close_before_create.append(pruned_session)
+
+
 def http_bridge_activity_snapshot_nowait(service: Any) -> dict[str, int | bool]:
     inflight_cleanup = _cleanup_http_bridge_inflight_sessions_nowait(service)
     live_sessions = 0

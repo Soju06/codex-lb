@@ -247,8 +247,8 @@ Idle HTTP bridge WebSockets whose `connected_at` age reaches 50 minutes MUST be
 proactively evicted during registry pruning (`reason=websocket_max_connection_age`)
 when idle without pending requests, active terminal settlement, waiters, or handoff,
 avoiding the 60-minute upstream connection limit, and request-path age rotation at
-`max_sessions` MUST close detached rotated generations before checking replacement
-capacity. When `session.upstream_reader` spawns a deferred retirement child task in
+`max_sessions` MUST await closing detached rotated generations before checking replacement
+capacity, falling back to `capacity_exhausted_active_sessions` if bounded close times out. When `session.upstream_reader` spawns a deferred retirement child task in
 `_fail_http_bridge_reader_and_maybe_retire`, it MUST keep that task tracked in
 `_background_cleanup_tasks` for shutdown draining and clear `session.upstream_reader`
 before running retirement so teardown does not cancel-and-wait on the originating

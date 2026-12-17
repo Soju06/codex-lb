@@ -7,12 +7,12 @@ Idle HTTP bridge sessions aged >= 50 minutes MUST rotate during pruning unless p
 #### Scenario: Idle session past 50-minute connection age is rotated while busy and fresh sessions stay open
 
 - **WHEN** `_prune_http_bridge_sessions_locked` inspects sessions whose `connected_at` is >= 3000s old despite a recent `last_used_at`
-- **THEN** idle sessions without waiters/handoff/pending requests/active terminal settlement are evicted with `reason=websocket_max_connection_age`, while younger sessions, `connected_at=None` sessions, and busy/settling sessions stay registered
+- **THEN** idle sessions without waiters/handoff/pending requests/active terminal settlement are evicted with `reason=websocket_max_connection_age`, while younger sessions within idle TTL, `connected_at=None` sessions within idle TTL, and busy/settling sessions stay registered
 
 #### Scenario: Request-path age rotation closes detached sockets before checking replacement capacity
 
 - **WHEN** request admission at `max_sessions` prunes an aged idle session from `_http_bridge_sessions`
-- **THEN** replacement admission closes the detached aged session before enforcing `max_sessions` rather than rejecting with `capacity_exhausted_active_sessions`
+- **THEN** replacement admission closes the detached aged session before enforcing `max_sessions` (falling back to `capacity_exhausted_active_sessions` only if bounded close times out)
 
 #### Scenario: Reader-failure retirement from inside `upstream_reader` does not self-cancel and stays shutdown-tracked
 

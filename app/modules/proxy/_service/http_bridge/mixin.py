@@ -130,6 +130,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _persist_http_bridge_replacement_account,
     _persistent_http_bridge_affinity,
     _plan_http_bridge_lru_capacity_closes,
+    _plan_http_bridge_pruned_capacity_closes,
     _pop_http_bridge_inflight_marker_locked,
     _raise_if_http_bridge_creation_superseded,
     _record_bridge_drain_recovery_allowed,
@@ -1245,25 +1246,13 @@ class _HTTPBridgeMixin(
                         # only the idle generations it has committed to close
                         # synchronously below, before its inflight reservation
                         # can create a replacement socket.
-                        if (
-                            pruned_sessions_this_attempt
-                            and _http_bridge_capacity_after_planned_closes(self, sessions_to_close_before_create)
-                            >= max_sessions
-                        ):
-                            ordered_pruned = [
-                                session for session in pruned_sessions_this_attempt if session.key == key
-                            ] + [session for session in pruned_sessions_this_attempt if session.key != key]
-                            for pruned_session in ordered_pruned:
-                                if (
-                                    _http_bridge_capacity_after_planned_closes(self, sessions_to_close_before_create)
-                                    < max_sessions
-                                ):
-                                    break
-                                if (
-                                    self._http_bridge_detached_sessions.get(id(pruned_session)) is pruned_session
-                                    and pruned_session not in sessions_to_close_before_create
-                                ):
-                                    sessions_to_close_before_create.append(pruned_session)
+                        _plan_http_bridge_pruned_capacity_closes(
+                            self,
+                            key=key,
+                            max_sessions=max_sessions,
+                            pruned_sessions=pruned_sessions_this_attempt,
+                            sessions_to_close_before_create=sessions_to_close_before_create,
+                        )
                         _plan_http_bridge_lru_capacity_closes(
                             self,
                             max_sessions=max_sessions,

@@ -9,7 +9,7 @@ from sqlalchemy import Column, String, inspect, text
 from sqlalchemy.engine import Connection
 
 revision = "20261030_000000_scale_api_key_credit_counters"
-down_revision = "20260909_070000_expand_telemetry_v2"
+down_revision = "20261214_010000_add_account_subscription_info"
 branch_labels = None
 depends_on = None
 

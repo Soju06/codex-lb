@@ -70,6 +70,7 @@ export function AccountsPage() {
     pauseMutation,
     resumeMutation,
     setAliasMutation,
+    subscriptionInfoMutation,
     probeMutation,
     usageResetMutation,
     limitWarmupMutation,
@@ -152,6 +153,7 @@ export function AccountsPage() {
     pauseMutation.isPending ||
     resumeMutation.isPending ||
     setAliasMutation.isPending ||
+    subscriptionInfoMutation.isPending ||
     probeMutation.isPending ||
     usageResetMutation.isPending ||
     limitWarmupMutation.isPending ||
@@ -247,6 +249,7 @@ export function AccountsPage() {
             onResume={(accountId) => void resumeMutation.mutateAsync(accountId)}
             onProbe={(accountId) => probeDialog.show(accountId)}
             onResetUsage={(accountId) => usageResetDialog.show(accountId)}
+            onSetSubscriptionInfo={(accountId, payload) => subscriptionInfoMutation.mutateAsync({ accountId, payload })}
             onSetAlias={(accountId, alias) =>
               setAliasMutation.mutateAsync({ accountId, alias })
             }

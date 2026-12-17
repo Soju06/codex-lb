@@ -3610,16 +3610,17 @@ async def _native_image_request(
             result = V1ImageResponse.model_validate_json(response.body)
         except ValidationError:
             raise ProxyResponseError(502, openai_error("invalid_response", "Invalid native Images response")) from None
-        if response.status_code != 200 or len(result.data) != 1 or not result.data[0].b64_json:
-            raise ProxyResponseError(502, openai_error("invalid_response", "Expected one native image"))
-        if result.usage:
+        # A completed generation can consume tokens even when its image is unusable.
+        if response.status_code == 200 and result.usage:
             usage.input_tokens = result.usage.input_tokens
             usage.output_tokens = result.usage.output_tokens
             usage.input_tokens_details = result.usage.input_tokens_details
+        if response.status_code != 200 or len(result.data) != 1 or not result.data[0].b64_json:
+            raise ProxyResponseError(502, openai_error("invalid_response", "Expected one native image"))
         return True
 
     try:
-        body = payload.model_dump(mode="json", exclude_unset=True, exclude_none=True)
+        body = payload.model_dump(mode="json", exclude={"user"}, exclude_unset=True, exclude_none=True)
         if image_urls:
             body["images"] = [{"image_url": url} for url in image_urls]
         headers = {
@@ -3640,11 +3641,7 @@ async def _native_image_request(
             image_model=model,
             image_usage=usage,
         )
-    except BaseException as exc:
-        if reservation is not None:
-            await _release_reservation_deferring_cancellation(reservation)
-        if not isinstance(exc, ProxyResponseError):
-            raise
+    except ProxyResponseError as exc:
         record_images_route_observability(
             route=route,
             model=model,
@@ -3656,15 +3653,19 @@ async def _native_image_request(
         if exc.imagegen_request_id:
             response_headers[IMAGEGEN_REQUEST_ID_HEADER] = exc.imagegen_request_id
         return _logged_error_json_response(request, exc.status_code, exc.payload, headers=response_headers)
-    await _finalize_image_reservation(
-        context.service,
-        api_key,
-        reservation,
-        model=model,
-        input_tokens=usage.input_tokens,
-        output_tokens=usage.output_tokens,
-        cached_input_tokens=usage.cached_tokens,
-    )
+    finally:
+        if usage.input_tokens is not None or usage.output_tokens is not None:
+            await _finalize_image_reservation(
+                context.service,
+                api_key,
+                reservation,
+                model=model,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cached_input_tokens=usage.cached_tokens,
+            )
+        elif reservation is not None:
+            await _release_reservation_deferring_cancellation(reservation)
     record_images_route_observability(
         route=route, model=model, stream=False, status=200, outcome="success", started_at=started_at
     )

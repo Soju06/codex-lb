@@ -1121,7 +1121,8 @@ async def test_images_edits_basic_round_trip(async_client, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["generations", "edits"])
-async def test_native_codex_image_round_trip(async_client, monkeypatch, route):
+@pytest.mark.parametrize("data", [[{"b64_json": "YWJj", "id": "img_1"}], [], [{"b64_json": ""}]])
+async def test_native_codex_image_round_trip(async_client, monkeypatch, route, data):
     from functools import partial
 
     from aiohttp import web
@@ -1146,7 +1147,7 @@ async def test_native_codex_image_round_trip(async_client, monkeypatch, route):
     calls = []
     result = {
         "created": 123,
-        "data": [{"b64_json": "YWJj", "id": "img_1"}],
+        "data": data,
         "usage": {"input_tokens": 9, "output_tokens": 22, "input_tokens_details": {"cached_tokens": 2}},
     }
 
@@ -1183,10 +1184,16 @@ async def test_native_codex_image_round_trip(async_client, monkeypatch, route):
             "core_codex_control_request",
             partial(codex_control_request, base_url=str(server.make_url("/backend-api"))),
         )
-        response = await async_client.post(path, json=payload, headers={"Authorization": f"Bearer {key['key']}"})
-    assert response.status_code == 200, response.text
+        response = await async_client.post(
+            path, json={**payload, "user": "private-id"}, headers={"Authorization": f"Bearer {key['key']}"}
+        )
     assert calls == [(path, "POST", payload, "acc_native")]
-    assert response.json() == result
+    if data and data[0]["b64_json"]:
+        assert response.status_code == 200, response.text
+        assert response.json() == result
+    else:
+        assert response.status_code == 502
+        assert response.json()["error"]["code"] == "invalid_response"
     assert response.headers["x-codex-imagegen-request-id"] == "req-image-42"
     assert response.headers["x-request-id"] != "other"
     assert "set-cookie" not in response.headers

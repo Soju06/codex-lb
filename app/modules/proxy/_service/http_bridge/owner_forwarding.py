@@ -191,6 +191,8 @@ class _OwnerForwardRequestError(ProxyResponseError):
             upstream_error_code=source.upstream_error_code,
             failed_session=source.failed_session,
             local_pre_dispatch_refusal=source.local_pre_dispatch_refusal,
+            retry_after_seconds=source.retry_after_seconds,
+            retry_after_header=source.retry_after_header,
         )
         self.outcome = outcome
 

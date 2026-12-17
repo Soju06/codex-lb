@@ -43,6 +43,7 @@ from app.modules.api_keys.service import (
     ApiKeyRequestUsageBudget,
     ApiKeyUsageReservationData,
 )
+from app.modules.model_sources.selection import ResponsesModelSourceOwnership
 from app.modules.proxy.affinity import _AffinityPolicy
 from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.helpers import _normalize_error_code, _parse_openai_error, classify_upstream_failure
@@ -1201,6 +1202,14 @@ class _WebSocketRequestState:
     denied_proxy_injected_anchor_fence_was_already_denied: bool = False
     expose_stale_previous_response_classifier: bool = False
     fresh_upstream_request_text: str | None = None
+    # Exact JSON frame most recently dispatched upstream for this request; used
+    # by invalid_encrypted_content rejection tracking so retained full-history
+    # bodies (e.g. ``fresh_upstream_request_text``) are never blacklisted when
+    # a trimmed frame was what upstream actually rejected.
+    last_dispatched_request_text: str | None = None
+    # True while a caller-owned retry (e.g. invalid_encrypted_content recovery)
+    # retains an upstream terminal event to forward if reconnect fails.
+    preserve_upstream_terminal_on_retry_failure: bool = False
     # True only when ``fresh_upstream_request_text`` contains a *safe* pre-
     # injection form of this request that can be replayed as a fresh turn.
     # Durable-anchor injection captures the original unanchored full-resend
@@ -1342,6 +1351,14 @@ class _WebSocketRequestState:
     # continuity index/request-log lookup. Identifier syntax is never used as
     # an ownership signal, so ``None`` leaves configured source routing intact.
     previous_response_owner_account_id: str | None = None
+    # Registered alias evidence, separate from injected or fallback preferences.
+    # Refreshed and reconciled before either direct-WebSocket source guard.
+    turn_state_owner_account_id: str | None = None
+    # Cache the first model-source ownership lookup for this response.create.
+    # A catalog failure is a distinct result: it preserves the pre-guard
+    # subscription-selection behavior and must not be re-resolved later in the
+    # same request with a different outcome.
+    source_model_ownership: ResponsesModelSourceOwnership | None = None
     response_create_gate_acquired: bool = False
     response_create_gate: asyncio.Semaphore | None = None
     response_create_admission: AdmissionLease | None = None

@@ -36,7 +36,7 @@ _REVISION = "20261212_070000_add_read_snapshots"
 def test_read_snapshots_upgrade_downgrade_preserves_accounting(migration_url):  # noqa: F811 - imported pytest fixture
     config = _build_alembic_config(migration_url)
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == [_REVISION]
+    assert len(script.get_heads()) == 1
     assert script.get_revision(_REVISION).down_revision == _PARENT
     run_upgrade(migration_url, _PARENT, bootstrap_legacy=False)
     engine = create_engine(to_sync_database_url(migration_url))
@@ -58,8 +58,8 @@ def test_read_snapshots_upgrade_downgrade_preserves_accounting(migration_url):  
             )
             original = connection.execute(text("SELECT * FROM request_logs")).mappings().all()
         run_upgrade(migration_url, _REVISION, bootstrap_legacy=False)
-        assert not check_schema_drift(migration_url)
         with engine.begin() as connection:
+            assert "read_snapshots" in inspect(connection).get_table_names()
             assert connection.execute(text("SELECT COUNT(*) FROM read_snapshots")).scalar_one() == 0
             # A real bundled dashboard can exceed 64 KiB.
             payload = '{"value":"' + "x" * 80_000 + '"}'
@@ -84,7 +84,7 @@ def test_read_snapshots_upgrade_downgrade_preserves_accounting(migration_url):  
         with engine.connect() as connection:
             assert "read_snapshots" not in inspect(connection).get_table_names()
             assert connection.execute(text("SELECT * FROM request_logs")).mappings().all() == original
-        run_upgrade(migration_url, _REVISION, bootstrap_legacy=False)
+        run_upgrade(migration_url, "head", bootstrap_legacy=False)
         assert not check_schema_drift(migration_url)
     finally:
         engine.dispose()
@@ -110,12 +110,13 @@ def test_read_snapshot_partial_upgrade_retries_preserve_derived_rows(migration_u
                 {"key": "b" * 64, "payload": '{"lastGood":true}'},
             )
         run_upgrade(migration_url, _REVISION, bootstrap_legacy=False)
-        assert not check_schema_drift(migration_url)
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT payload_json FROM read_snapshots")).scalar_one() == '{"lastGood":true}'
             )
             assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == _REVISION
+        run_upgrade(migration_url, "head", bootstrap_legacy=False)
+        assert not check_schema_drift(migration_url)
     finally:
         engine.dispose()
 
@@ -139,8 +140,10 @@ def test_read_snapshot_partial_downgrade_finishes_after_table_already_dropped(mi
                 connection.execute(text("SELECT leader_id FROM scheduler_leader WHERE id=1")).scalar_one()
                 == "preserved-owner"
             )
-        run_upgrade(migration_url, _REVISION, bootstrap_legacy=False)
+        run_upgrade(migration_url, "head", bootstrap_legacy=False)
         assert not check_schema_drift(migration_url)
+        with engine.connect() as connection:
+            assert "read_snapshots" in inspect(connection).get_table_names()
     finally:
         engine.dispose()
 

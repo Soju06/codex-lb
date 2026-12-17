@@ -9,9 +9,27 @@ import {
   StickySessionsListResponseSchema,
   StickySessionsPurgeRequestSchema,
   StickySessionsPurgeResponseSchema,
+  StickySessionReassignResponseSchema,
 } from "@/features/sticky-sessions/schemas";
 
 const STICKY_SESSIONS_PATH = "/api/sticky-sessions";
+export const REASSIGN_STICKY_SESSION_TIMEOUT_MS = 15_000;
+
+export function reassignStickySession(
+  payload: {
+    key: string;
+    kind: "prompt_cache";
+    expectedAccountId: string;
+    accountId: string;
+  },
+  options?: { signal?: AbortSignal; timeoutMs?: number },
+) {
+  return post(`${STICKY_SESSIONS_PATH}/reassign`, StickySessionReassignResponseSchema, {
+    body: payload,
+    signal: options?.signal,
+    timeoutMs: options?.timeoutMs ?? REASSIGN_STICKY_SESSION_TIMEOUT_MS,
+  });
+}
 
 export function listStickySessions(params: unknown) {
   const validated = StickySessionsListParamsSchema.parse(params);

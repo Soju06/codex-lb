@@ -4,7 +4,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Literal, cast
 from uuid import uuid4
 
@@ -40,7 +40,7 @@ from app.core.utils.time import naive_utc_to_epoch, to_utc_naive, utcnow
 from app.db.models import Account, AccountStatus, DashboardSettings
 from app.db.session import get_background_session
 from app.db.snapshot import clone_row
-from app.modules.accounts.auth_manager import AuthManager
+from app.modules.accounts.auth_manager import AuthManager, _clean_optional
 from app.modules.accounts.background_repository import BackgroundAccountsRepository
 from app.modules.accounts.deletion import request_account_deletion_run
 from app.modules.accounts.mappers import build_account_summaries, build_account_usage_trends
@@ -288,13 +288,45 @@ class AccountsService:
         if not account.chatgpt_account_id:
             raise AccountUsageResetCreditsUnavailableError("Account is missing ChatGPT account identity")
 
+        reset_credits_store = get_rate_limit_reset_credits_store()
+        expected_generation = reset_credits_store.generation(account.id)
         payload = await self._fetch_usage_payload_for_reset_credits(account)
         reset_credits = payload.rate_limit_reset_credits
         available_count = reset_credits.available_count if reset_credits is not None else None
+        normalized_count = max(0, int(available_count or 0))
+        account_workspace_id = _clean_optional(account.workspace_id)
+        payload_workspace_id = _clean_optional(payload.workspace_id)
+        workspace_matches = not (
+            account_workspace_id and payload_workspace_id and account_workspace_id != payload_workspace_id
+        )
+        if workspace_matches and payload_workspace_id and not account_workspace_id:
+            workspace_slot_taken = getattr(self._repo, "workspace_slot_taken", None)
+            if callable(workspace_slot_taken) and await workspace_slot_taken(
+                account_id=account.id,
+                email=account.email,
+                chatgpt_account_id=account.chatgpt_account_id,
+                workspace_id=payload_workspace_id,
+            ):
+                workspace_matches = False
+        if available_count is not None:
+            if workspace_matches:
+                await reset_credits_store.seed_available_count(
+                    account.id,
+                    normalized_count,
+                    expected_generation=expected_generation,
+                )
+            else:
+                logger.warning(
+                    "Usage reset-credits payload workspace mismatch; skipping store seed "
+                    "account_id=%s stored_workspace_id=%s payload_workspace_id=%s",
+                    account.id,
+                    account.workspace_id,
+                    payload.workspace_id,
+                )
         return AccountUsageResetCreditsResponse(
             account_id=account.id,
             rate_limit_reset_credits=AccountUsageResetCredits(
-                available_count=max(0, int(available_count or 0)),
+                available_count=normalized_count,
             ),
         )
 
@@ -709,6 +741,14 @@ class AccountsService:
                 await poller.bump(NAMESPACE_API_KEY)
             request_account_deletion_run()
         return result
+
+    async def set_subscription_info(
+        self,
+        account_id: str,
+        subscription_expires_on: date | None,
+        seller_url: str | None,
+    ) -> bool:
+        return await self._repo.update_subscription_info(account_id, subscription_expires_on, seller_url)
 
     async def set_account_alias(self, account_id: str, alias: str | None) -> bool:
         normalized = alias.strip() if isinstance(alias, str) else None

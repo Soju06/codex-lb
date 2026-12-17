@@ -20,6 +20,15 @@
       ]
     },
     {
+      "login": "Kyrales",
+      "name": "Karataev Oleg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/79920318?v=4",
+      "profile": "https://github.com/Kyrales",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
       "login": "Aminkbi",
       "name": "Amin",
       "avatar_url": "https://avatars.githubusercontent.com/u/130156835?v=4",
@@ -146,6 +155,16 @@
         "code",
         "bug",
         "maintenance"
+      ]
+    },
+    {
+      "login": "627444640",
+      "name": "Vaughn",
+      "avatar_url": "https://avatars.githubusercontent.com/u/59245770?v=4",
+      "profile": "https://github.com/627444640",
+      "contributions": [
+        "code",
+        "test"
       ]
     },
     {
@@ -1114,6 +1133,15 @@
       ]
     },
     {
+      "login": "DZamataev",
+      "name": "Denis",
+      "avatar_url": "https://avatars.githubusercontent.com/u/2046717?v=4",
+      "profile": "https://github.com/DZamataev",
+      "contributions": [
+        "code"
+      ]
+    },
+    {
       "login": "evaldass",
       "name": "evaldass",
       "avatar_url": "https://avatars.githubusercontent.com/u/10763305?v=4",
@@ -1718,6 +1746,15 @@
       ]
     },
     {
+      "login": "gcs8",
+      "name": "gcs8",
+      "avatar_url": "https://avatars.githubusercontent.com/u/64696803?v=4",
+      "profile": "https://github.com/gcs8",
+      "contributions": [
+        "infra"
+      ]
+    },
+    {
       "login": "VictorStatko",
       "name": "Victor Statko",
       "avatar_url": "https://avatars.githubusercontent.com/u/34319599?v=4",
@@ -2036,6 +2073,15 @@
         "code",
         "test",
         "doc"
+      ]
+    },
+    {
+      "login": "ashishdhillon",
+      "name": "ashishdhillon",
+      "avatar_url": "https://avatars.githubusercontent.com/u/19757368?v=4",
+      "profile": "https://github.com/ashishdhillon",
+      "contributions": [
+        "code"
       ]
     }
   ],

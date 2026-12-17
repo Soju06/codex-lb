@@ -1932,6 +1932,17 @@
       ]
     },
     {
+      "login": "McHersheys",
+      "name": "McHersheys",
+      "avatar_url": "https://avatars.githubusercontent.com/u/285552078?v=4",
+      "profile": "https://github.com/McHersheys",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
+    },
+    {
       "login": "Kiva007",
       "name": "Kiva007",
       "avatar_url": "https://avatars.githubusercontent.com/u/63098305?v=4",

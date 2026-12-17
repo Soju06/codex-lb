@@ -1693,6 +1693,7 @@ class _HTTPBridgeRequestSubmitMixin:
         text_data: str,
         queue_limit: int,
         recovery_turn_state: str | None = None,
+        recovery_journal_fingerprint: str | None = None,
     ) -> None:
         request_scope_id = ensure_request_scope_id()
         owned_unanchored_handoff = session.unanchored_reservation_id == request_scope_id
@@ -1707,6 +1708,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 request_scope_id=request_scope_id,
                 owned_unanchored_handoff=owned_unanchored_handoff,
                 recovery_turn_state=recovery_turn_state,
+                recovery_journal_fingerprint=recovery_journal_fingerprint,
                 admission_claims=admission_claims,
             )
         except BaseException as exc:
@@ -1798,6 +1800,7 @@ class _HTTPBridgeRequestSubmitMixin:
         request_scope_id: str,
         owned_unanchored_handoff: bool,
         recovery_turn_state: str | None = None,
+        recovery_journal_fingerprint: str | None = None,
         admission_claims: list[tuple[float, object, int]] | None = None,
     ) -> None:
         clock = clock_for(self)
@@ -1938,7 +1941,21 @@ class _HTTPBridgeRequestSubmitMixin:
             and session.durable_session_id is not None
             and session.durable_owner_epoch is not None
         ):
-            attempt_fingerprint = durable_bridge_hash(request_state.fresh_upstream_request_text)
+            attempt_fingerprint = recovery_journal_fingerprint
+            if attempt_fingerprint is None:
+                # An unchanged, already-unanchored submit needs no separate canonical body.
+                if (
+                    request_state.previous_response_id is not None
+                    or request_state.fresh_upstream_request_text != text_data
+                ):
+                    raise ProxyResponseError(
+                        502,
+                        openai_error(
+                            "bridge_continuity_persistence_failed",
+                            "HTTP responses recovery requires a canonical request fingerprint; retry the request.",
+                        ),
+                    )
+                attempt_fingerprint = durable_bridge_hash(text_data)
             try:
                 attempt = await self._durable_bridge.record_recovery_attempt(
                     session_id=session.durable_session_id,

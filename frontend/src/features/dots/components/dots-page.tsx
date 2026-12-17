@@ -307,28 +307,60 @@ export function DotsPage() {
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  const loadAll = useCallback(async (silent = false) => {
-    try {
-      if (!silent) setLoading(true);
-      const [ov, msgs] = await Promise.all([
-        dotsFetch<DotsOverview>("/api/dots/overview"),
-        dotsFetch<{ messages: DotMessage[] }>("/api/dots/messages"),
-      ]);
-      setOverview(ov);
-      setPublicUrlInput((prev) => (prev === "" && ov.config.publicBaseUrl ? ov.config.publicBaseUrl : prev));
-      setMessages(msgs.messages);
-    } catch (err) {
-      if (!silent) toast.error(err instanceof Error ? err.message : "Error cargando Dots");
-    } finally {
-      if (!silent) setLoading(false);
-    }
+  const fetchAll = useCallback(async () => {
+    const [ov, msgs] = await Promise.all([
+      dotsFetch<DotsOverview>("/api/dots/overview"),
+      dotsFetch<{ messages: DotMessage[] }>("/api/dots/messages"),
+    ]);
+    setOverview(ov);
+    setPublicUrlInput((prev) => (prev === "" && ov.config.publicBaseUrl ? ov.config.publicBaseUrl : prev));
+    setMessages(msgs.messages);
   }, []);
 
+  const loadAll = useCallback(
+    async (silent = false) => {
+      try {
+        if (!silent) setLoading(true);
+        await fetchAll();
+      } catch (err) {
+        if (!silent) toast.error(err instanceof Error ? err.message : "Error cargando Dots");
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [fetchAll],
+  );
+
   useEffect(() => {
-    void loadAll(true);
-    const interval = setInterval(() => void loadAll(true), 15000);
-    return () => clearInterval(interval);
-  }, [loadAll]);
+    let active = true;
+    const syncInitial = async () => {
+      try {
+        const [ov, msgs] = await Promise.all([
+          dotsFetch<DotsOverview>("/api/dots/overview"),
+          dotsFetch<{ messages: DotMessage[] }>("/api/dots/messages"),
+        ]);
+        if (!active) return;
+        setOverview(ov);
+        setPublicUrlInput((prev) => (prev === "" && ov.config.publicBaseUrl ? ov.config.publicBaseUrl : prev));
+        setMessages(msgs.messages);
+      } catch {
+        // initial poll fails silently; explicit reload surfaces errors
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+    const interval = setInterval(() => {
+      void syncInitial();
+    }, 15000);
+    const bootstrapTimer = setTimeout(() => {
+      void syncInitial();
+    }, 0);
+    return () => {
+      active = false;
+      clearTimeout(bootstrapTimer);
+      clearInterval(interval);
+    };
+  }, []);
 
   useEffect(() => {
     const es = new EventSource("/api/dots/stream", { withCredentials: true });

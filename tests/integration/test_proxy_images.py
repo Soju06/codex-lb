@@ -1159,6 +1159,17 @@ async def test_native_codex_image_round_trip(async_client, monkeypatch, route, d
             headers={"set-cookie": "private", "X-Codex-ImageGen-Request-Id": "req-image-42", "x-request-id": "other"},
         )
 
+    health_updates = []
+    original_error = proxy_module.ProxyService._handle_proxy_error
+
+    async def check_settled(self, account, exc, **kwargs):
+        async with SessionLocal() as db:
+            limits = await ApiKeysRepository(db).get_limits_by_key(key["id"])
+            health_updates.append(limits[0].current_value)
+        await original_error(self, account, exc, **kwargs)
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_proxy_error", check_settled)
+
     async def fresh(self, account, **kwargs):
         return account
 
@@ -1189,9 +1200,11 @@ async def test_native_codex_image_round_trip(async_client, monkeypatch, route, d
         )
     assert calls == [(path, "POST", payload, "acc_native")]
     if data and data[0].get("b64_json"):
+        assert health_updates == []
         assert response.status_code == 200, response.text
         assert response.json() == result
     else:
+        assert health_updates == [31]
         assert response.status_code == 502
         assert response.json()["error"]["code"] == "invalid_response"
     assert response.headers["x-codex-imagegen-request-id"] == "req-image-42"

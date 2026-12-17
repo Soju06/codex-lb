@@ -3604,6 +3604,8 @@ async def _native_image_request(
     response_headers = dict(rate_limit_headers)
 
     async def validate_result(_account_id: str, response: CodexControlResponse) -> bool:
+        nonlocal reservation
+        error = None
         if request_id := imagegen_request_id(response.headers):
             response_headers[IMAGEGEN_REQUEST_ID_HEADER] = request_id
         try:
@@ -3616,9 +3618,31 @@ async def _native_image_request(
                 usage.input_tokens_details = reported.input_tokens_details
             result = V1ImageResponse.model_validate(raw)
         except (ValueError, RecursionError):
-            raise ProxyResponseError(502, openai_error("invalid_response", "Invalid native Images response")) from None
-        if response.status_code != 200 or len(result.data) != 1 or not result.data[0].b64_json:
-            raise ProxyResponseError(502, openai_error("invalid_response", "Expected one native image"))
+            error = "Invalid native Images response"
+        else:
+            if response.status_code != 200 or len(result.data) != 1 or not result.data[0].b64_json:
+                error = "Expected one native image"
+
+        if reservation is not None and (usage.input_tokens is not None or usage.output_tokens is not None):
+            # Commit rejected results before the control service updates account health.
+            settlement = _finalize_image_reservation(
+                context.service,
+                api_key,
+                reservation,
+                model=model,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cached_input_tokens=usage.cached_tokens,
+                wait_for_settlement=error is not None,
+            )
+            _, cancelled = await _shared_await_result_deferring_cancellation(
+                settlement, scheduler=scheduler_for(context.service)
+            )
+            reservation = None  # The tracked settlement now owns any fallback release.
+            if cancelled is not None:
+                raise cancelled
+        if error is not None:
+            raise ProxyResponseError(502, openai_error("invalid_response", error))
         return True
 
     try:
@@ -3656,17 +3680,7 @@ async def _native_image_request(
             response_headers[IMAGEGEN_REQUEST_ID_HEADER] = exc.imagegen_request_id
         return _logged_error_json_response(request, exc.status_code, exc.payload, headers=response_headers)
     finally:
-        if usage.input_tokens is not None or usage.output_tokens is not None:
-            await _finalize_image_reservation(
-                context.service,
-                api_key,
-                reservation,
-                model=model,
-                input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
-                cached_input_tokens=usage.cached_tokens,
-            )
-        elif reservation is not None:
+        if reservation is not None:
             await _release_reservation_deferring_cancellation(reservation)
     record_images_route_observability(
         route=route, model=model, stream=False, status=200, outcome="success", started_at=started_at
@@ -9061,6 +9075,7 @@ async def _finalize_image_reservation(
     input_tokens: int | None,
     output_tokens: int | None,
     cached_input_tokens: int | None = None,
+    wait_for_settlement: bool = False,
 ) -> None:
     """Transfer image-token settlement to tracked persistence ownership."""
     if reservation is None:
@@ -9073,6 +9088,7 @@ async def _finalize_image_reservation(
         output_tokens=output_tokens,
         cached_input_tokens=cached_input_tokens,
         request_id=get_request_id() or reservation.reservation_id,
+        wait_for_settlement=wait_for_settlement,
     )
 
 

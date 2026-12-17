@@ -490,6 +490,7 @@ class _ApiKeyUsageMixin:
         output_tokens: int | None,
         cached_input_tokens: int | None,
         request_id: str,
+        wait_for_settlement: bool = False,
     ) -> bool:
         """Transfer captured image usage to tracked reservation settlement."""
         has_usage = input_tokens is not None or output_tokens is not None
@@ -506,6 +507,7 @@ class _ApiKeyUsageMixin:
             reservation,
             settlement,
             request_id=request_id,
+            wait_for_settlement=wait_for_settlement,
         )
 
     async def _settle_stream_api_key_usage(

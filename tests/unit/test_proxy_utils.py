@@ -7011,7 +7011,8 @@ async def test_write_request_log_persists_conversation_id_with_useragent_fields(
 
 
 @pytest.mark.asyncio
-async def test_native_image_log_uses_supplied_model_without_catalog_filter(monkeypatch) -> None:
+@pytest.mark.parametrize("cancel_on_release", [False, True])
+async def test_native_image_log_uses_supplied_model_without_catalog_filter(monkeypatch, cancel_on_release) -> None:
     from dataclasses import replace
 
     from app.core.openai.images import V1ImageUsage
@@ -7022,7 +7023,15 @@ async def test_native_image_log_uses_supplied_model_without_catalog_filter(monke
     account = _make_account("acc_image_log")
     key = replace(_make_api_key_data("native-key"), enforced_model="gpt-image-test")
     lease = AccountLease("image", account.id, "stream", time.monotonic())
-    release = AsyncMock()
+    caller = asyncio.current_task()
+    assert caller is not None
+
+    async def release_slot(_lease):
+        if cancel_on_release:
+            caller.cancel()
+            await asyncio.sleep(0)
+
+    release = AsyncMock(side_effect=release_slot)
     monkeypatch.setattr(service._load_balancer, "release_account_lease", release)
     select = AsyncMock(return_value=AccountSelection(account=account, error_message=None, lease=lease))
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
@@ -7032,7 +7041,7 @@ async def test_native_image_log_uses_supplied_model_without_catalog_filter(monke
     upstream = AsyncMock(return_value=proxy_module.CodexControlResponse(status_code=200, body=b"{}", headers={}))
     monkeypatch.setattr(service, "_ensure_fresh_with_budget", fresh)
     monkeypatch.setattr(proxy_service, "core_codex_control_request", upstream)
-    await service.codex_control_request(
+    request = service.codex_control_request(
         "images/generations",
         method="POST",
         payload=b"{}",
@@ -7042,9 +7051,15 @@ async def test_native_image_log_uses_supplied_model_without_catalog_filter(monke
         image_model="gpt-image-test",
         image_usage=V1ImageUsage(input_tokens=5, output_tokens=7),
     )
+    if cancel_on_release:
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    else:
+        await request
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert select.await_args is not None
     assert select.await_args.kwargs["model"] is None
+    assert len(logs.calls) == 1
     assert logs.calls[0]["model"] == "gpt-image-test"
     assert select.await_args.kwargs["lease_kind"] == "stream"
     release.assert_awaited_once_with(lease)

@@ -616,36 +616,40 @@ class _CodexControlMixin:
                 openai_error("upstream_proxy_unavailable", f"Upstream proxy route unavailable: {exc.reason}"),
             ) from exc
         finally:
-            await _release_image_slot()
-            await proxy._write_request_log(
-                account_id=None if sensitive_realtime_request else account_id_value,
-                api_key=api_key,
-                request_id=request_id,
-                model=image_model,
-                input_tokens=image_usage.input_tokens if image_usage else None,
-                output_tokens=image_usage.output_tokens if image_usage else None,
-                cached_input_tokens=image_usage.cached_tokens if image_usage else None,
-                latency_ms=int((_service_time().monotonic() - start) * 1000),
-                status=log_status,
-                error_code=None if sensitive_realtime_request else log_error_code,
-                error_message=None if sensitive_realtime_request else log_error_message,
-                transport=_REQUEST_TRANSPORT_HTTP,
-                failure_phase=None if sensitive_realtime_request else failure_metadata.failure_phase,
-                failure_detail=None if sensitive_realtime_request else failure_metadata.failure_detail,
-                failure_exception_type=(
-                    None if sensitive_realtime_request else failure_metadata.failure_exception_type
-                ),
-                upstream_status_code=None if sensitive_realtime_request else failure_metadata.upstream_status_code,
-                upstream_error_code=None if sensitive_realtime_request else failure_metadata.upstream_error_code,
-                bridge_stage=None if sensitive_realtime_request else failure_metadata.bridge_stage,
-                upstream_proxy_route_mode=None if sensitive_realtime_request else route_mode,
-                upstream_proxy_pool_id=None if sensitive_realtime_request else route_pool_id,
-                upstream_proxy_endpoint_id=None if sensitive_realtime_request else route_endpoint_id,
-                upstream_proxy_fallback_used=(
-                    None if sensitive_realtime_request else (route_fallback_used if route_endpoint_id else None)
-                ),
-                upstream_proxy_fail_closed_reason=(None if sensitive_realtime_request else route_fail_closed_reason),
-                useragent=useragent,
-                useragent_group=useragent_group,
-                conversation_id=None if sensitive_realtime_request else conversation_id,
-            )
+            try:
+                await _release_image_slot()
+            finally:
+                await proxy._write_request_log(
+                    account_id=None if sensitive_realtime_request else account_id_value,
+                    api_key=api_key,
+                    request_id=request_id,
+                    model=image_model,
+                    input_tokens=image_usage.input_tokens if image_usage else None,
+                    output_tokens=image_usage.output_tokens if image_usage else None,
+                    cached_input_tokens=image_usage.cached_tokens if image_usage else None,
+                    latency_ms=int((_service_time().monotonic() - start) * 1000),
+                    status=log_status,
+                    error_code=None if sensitive_realtime_request else log_error_code,
+                    error_message=None if sensitive_realtime_request else log_error_message,
+                    transport=_REQUEST_TRANSPORT_HTTP,
+                    failure_phase=None if sensitive_realtime_request else failure_metadata.failure_phase,
+                    failure_detail=None if sensitive_realtime_request else failure_metadata.failure_detail,
+                    failure_exception_type=(
+                        None if sensitive_realtime_request else failure_metadata.failure_exception_type
+                    ),
+                    upstream_status_code=None if sensitive_realtime_request else failure_metadata.upstream_status_code,
+                    upstream_error_code=None if sensitive_realtime_request else failure_metadata.upstream_error_code,
+                    bridge_stage=None if sensitive_realtime_request else failure_metadata.bridge_stage,
+                    upstream_proxy_route_mode=None if sensitive_realtime_request else route_mode,
+                    upstream_proxy_pool_id=None if sensitive_realtime_request else route_pool_id,
+                    upstream_proxy_endpoint_id=None if sensitive_realtime_request else route_endpoint_id,
+                    upstream_proxy_fallback_used=(
+                        None if sensitive_realtime_request else (route_fallback_used if route_endpoint_id else None)
+                    ),
+                    upstream_proxy_fail_closed_reason=(
+                        None if sensitive_realtime_request else route_fail_closed_reason
+                    ),
+                    useragent=useragent,
+                    useragent_group=useragent_group,
+                    conversation_id=None if sensitive_realtime_request else conversation_id,
+                )

@@ -9561,10 +9561,32 @@ def test_backend_responses_websocket_native_burst_reaches_completion(app_instanc
     assert all(socket._pump_task.done() for socket in sockets)
 
 
+_HOSTED_SCREENSHOT_TURN: list[dict[str, Any]] = [
+    {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    {"type": "computer_call", "call_id": "call-screenshot", "action": {"type": "screenshot"}},
+    {
+        "type": "computer_call_output",
+        "call_id": "call-screenshot",
+        "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64," + "A" * 256},
+    },
+]
+
+
+@pytest.mark.parametrize(
+    ("request_input", "names_hosted_screenshot"),
+    [
+        ([{"role": "user", "content": [{"type": "input_text", "text": "x" * 256}]}], False),
+        # Slimming leaves a hosted computer screenshot in place, so the error names it (#1950).
+        (_HOSTED_SCREENSHOT_TURN, True),
+    ],
+    ids=["text", "hosted-screenshot"],
+)
 def test_backend_responses_websocket_rejects_oversized_response_create_before_upstream(
     app_instance,
     monkeypatch,
     tmp_path,
+    request_input,
+    names_hosted_screenshot,
 ):
     class _FakeSettingsCache:
         async def get(self):
@@ -9623,7 +9645,7 @@ def test_backend_responses_websocket_rejects_oversized_response_create_before_up
         "type": "response.create",
         "model": "gpt-5.4",
         "instructions": "",
-        "input": [{"role": "user", "content": [{"type": "input_text", "text": "x" * 256}]}],
+        "input": request_input,
         "stream": True,
     }
 
@@ -9640,6 +9662,8 @@ def test_backend_responses_websocket_rejects_oversized_response_create_before_up
     assert error_event["error"]["type"] == "invalid_request_error"
     assert error_event["error"]["param"] == "input"
     assert "response.create is too large for upstream websocket" in error_event["error"]["message"]
+    screenshot_note = "a hosted computer screenshot (computer_call_output with a computer_screenshot output)"
+    assert (screenshot_note in error_event["error"]["message"]) is names_hosted_screenshot
 
     meta_files = list(tmp_path.glob("*.meta.json"))
     assert len(meta_files) == 1

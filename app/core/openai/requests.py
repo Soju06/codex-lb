@@ -1218,8 +1218,15 @@ def _trim_compact_input_for_upstream(payload: MutableJsonObject) -> None:
         if losslessly_trimmed_input is not None:
             payload["input"] = losslessly_trimmed_input
             return
+    message = (
+        "Compact input exceeds the upstream size limit and cannot be trimmed without removing required state anchors."
+    )
+    hosted_screenshots = hosted_computer_screenshot_count(input_value[index] for index in sorted(required_indices))
+    if hosted_screenshots:
+        note = hosted_computer_screenshot_note(hosted_screenshots, slimmer="compaction")
+        message = f"{message} {note}"
     raise ClientPayloadError(
-        "Compact input exceeds the upstream size limit and cannot be trimmed without removing required state anchors.",
+        message,
         param="input",
         code="responses_compact_input_too_large",
     )
@@ -1603,6 +1610,40 @@ def _compact_elide_inline_images(value: JsonValue) -> tuple[JsonValue, bool]:
         if replacements:
             return rewritten_value, True
     return value, False
+
+
+def hosted_computer_screenshot_count(items: Iterable[JsonValue]) -> int:
+    """Count hosted ``computer_call_output`` screenshots that carry inline image bytes.
+
+    Neither compact preparation nor ``response.create`` slimming can replace one: a
+    ``computer_screenshot`` output has no schema-valid text placeholder yet (#1950).
+    """
+
+    count = 0
+    for item in items:
+        if not is_json_mapping(item) or item.get("type") != "computer_call_output":
+            continue
+        output = item.get("output")
+        if not is_json_mapping(output) or output.get("type") != "computer_screenshot":
+            continue
+        image_url = output.get("image_url")
+        if isinstance(image_url, str) and image_url.startswith("data:image/"):
+            count += 1
+    return count
+
+
+def hosted_computer_screenshot_note(count: int, *, slimmer: str) -> str:
+    """Name the hosted screenshots a size error cannot slim, so the caller knows what to remove."""
+
+    if count == 1:
+        return (
+            "The input holds a hosted computer screenshot (computer_call_output with a computer_screenshot output) "
+            f"that {slimmer} cannot slim; remove the screenshot or start a new thread."
+        )
+    return (
+        f"The input holds {count} hosted computer screenshots (computer_call_output with a computer_screenshot "
+        f"output) that {slimmer} cannot slim; remove the screenshots or start a new thread."
+    )
 
 
 def _compact_fit_selected_indices_to_wire_budget(

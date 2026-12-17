@@ -1957,3 +1957,72 @@ for line in sys.stdin:
         assert f"{request_id} cancel" in recorded
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_native_websocket_cancelled_during_send_command_aborts_on_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper = tmp_path / "native-helper"
+    commands_log = tmp_path / "commands.log"
+    _write_helper(
+        helper,
+        f"""#!/usr/bin/env python3
+import json
+import pathlib
+import sys
+
+commands_log = pathlib.Path({str(commands_log)!r})
+for line in sys.stdin:
+    command = json.loads(line)
+    request_id = command["request_id"]
+    kind = command["type"]
+    with commands_log.open("a", encoding="utf-8") as handle:
+        handle.write(f"{{request_id}} {{kind}}\\n")
+    if kind == "websocket_connect":
+        print(json.dumps({{
+            "type": "websocket_open", "request_id": request_id,
+            "status": 101, "headers": [],
+        }}), flush=True)
+    elif kind == "cancel":
+        print(json.dumps({{"type": "cancelled", "request_id": request_id}}), flush=True)
+""",
+    )
+    client = SubprocessNativeEgressClient(helper)
+    dispatch_started = asyncio.Event()
+    original_send_command = client._send_command
+
+    async def blocking_send_command(process, generation, command):
+        if command.get("type") == "websocket_send_text":
+            await original_send_command(process, generation, command)
+            dispatch_started.set()
+            await asyncio.Future()
+        await original_send_command(process, generation, command)
+
+    monkeypatch.setattr(client, "_send_command", blocking_send_command)
+    try:
+        websocket = await client.websocket(
+            NativeWebSocketRequest(
+                url="wss://example.test/codex/responses",
+                headers={},
+                connect_timeout_seconds=2,
+                max_message_bytes=1024,
+            )
+        )
+        request_id = websocket._request_id
+
+        send_task = asyncio.create_task(websocket.send_text("stalled-in-drain"))
+        await asyncio.wait_for(dispatch_started.wait(), timeout=2.0)
+        send_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await send_task
+
+        await asyncio.wait_for(websocket.close(), timeout=0.5)
+
+        assert not client._streams
+        recorded = commands_log.read_text(encoding="utf-8").splitlines()
+        assert f"{request_id} websocket_send_text" in recorded
+        assert f"{request_id} cancel" in recorded
+        assert f"{request_id} websocket_close" not in recorded
+    finally:
+        await client.aclose()

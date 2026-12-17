@@ -623,7 +623,6 @@ class NativeEgressWebSocket:
         command_id = f"{self._request_id}:{self._command_sequence}"
         future = asyncio.get_running_loop().create_future()
         self._pending[command_id] = future
-        dispatched = False
         effective_timeout = _NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
         try:
             await self._client._send_command(
@@ -636,7 +635,6 @@ class NativeEgressWebSocket:
                     **payload,
                 },
             )
-            dispatched = True
             await asyncio.wait_for(
                 asyncio.shield(future),
                 timeout=effective_timeout,
@@ -652,7 +650,7 @@ class NativeEgressWebSocket:
                 await self._abort_transport(error)
             raise error from exc
         except asyncio.CancelledError:
-            if dispatched and not allow_closing and not future.done():
+            if not allow_closing and not future.done():
                 self._send_unacknowledged = True
             raise
         finally:

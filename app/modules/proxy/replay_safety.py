@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
+import re
 from collections import deque
 from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass
@@ -17,13 +20,20 @@ _TOOL_CALL_TYPE_BY_OUTPUT_TYPE = {
     "function_call_output": "function_call",
     "custom_tool_call_output": "custom_tool_call",
     "apply_patch_call_output": "apply_patch_call",
+    "tool_search_output": "tool_search_call",
 }
 _TOOL_CALL_TYPES = frozenset(_TOOL_CALL_TYPE_BY_OUTPUT_TYPE.values())
-_ACCOUNT_NEUTRAL_REPLAY_OMITTED_ITEM_TYPES = frozenset(
-    {"reasoning", "tool_search_call", "tool_search_output", "web_search_call"}
-)
+_ACCOUNT_NEUTRAL_REPLAY_OMITTED_ITEM_TYPES = frozenset({"reasoning", "web_search_call"})
 _INTERNAL_CHAT_MESSAGE_METADATA_FIELD = "internal_chat_message_metadata_passthrough"
 _ACCOUNT_NEUTRAL_INTERNAL_CHAT_MESSAGE_METADATA_FIELDS = frozenset({"turn_id"})
+_HOST_AUTOMATION_HEARTBEAT_FIELDS = frozenset(
+    {"internal_chat_message_metadata_passthrough", "name", "namespace", "output", "type"}
+)
+_HOST_AUTOMATION_HEARTBEAT_METADATA_FIELDS = frozenset({"create_time", "turn_id"})
+_HOST_AUTOMATION_HEARTBEAT_OUTPUT_RE = re.compile(
+    r"<heartbeat><automation_id>[^<>\s]+</automation_id>"
+    r"(?:<current_time_iso>[^<>\s]+</current_time_iso>)?</heartbeat>"
+)
 _ACCOUNT_NEUTRAL_TOOL_TYPES = frozenset({"custom", "function", "web_search", "web_search_preview"})
 _ACCOUNT_NEUTRAL_TOOL_DECLARATION_FIELDS = {
     "custom": frozenset({"description", "format", "name", "type"}),
@@ -35,6 +45,8 @@ _ACCOUNT_NEUTRAL_TOOL_CHOICE_STRINGS = frozenset({"auto", "none", "required"})
 _ACCOUNT_NEUTRAL_WEB_SEARCH_CONTEXT_SIZES = frozenset({"high", "low", "medium"})
 _ACCOUNT_NEUTRAL_WEB_SEARCH_FILTER_FIELDS = frozenset({"allowed_domains"})
 _ACCOUNT_NEUTRAL_WEB_SEARCH_LOCATION_FIELDS = frozenset({"city", "country", "region", "timezone", "type"})
+_ACCOUNT_NEUTRAL_TOOL_SEARCH_LOADABLE_TOOL_TYPES = frozenset({"custom", "function"})
+_ACCOUNT_NEUTRAL_TOOL_SEARCH_NAMESPACE_FIELDS = frozenset({"description", "name", "tools", "type"})
 _ACCOUNT_NEUTRAL_MESSAGE_ROLES = frozenset({"assistant", "developer", "system", "user"})
 _ACCOUNT_NEUTRAL_INPUT_ITEM_TYPES = frozenset(
     {
@@ -49,6 +61,8 @@ _ACCOUNT_NEUTRAL_INPUT_ITEM_TYPES = frozenset(
         "input_image",
         "input_text",
         "message",
+        "tool_search_call",
+        "tool_search_output",
     }
 )
 _ACCOUNT_NEUTRAL_MESSAGE_CONTENT_TYPES = frozenset(
@@ -99,6 +113,12 @@ _ACCOUNT_NEUTRAL_INPUT_ITEM_FIELDS = {
     ),
     "function_call_output": frozenset(
         {"call_id", "caller", "id", _INTERNAL_CHAT_MESSAGE_METADATA_FIELD, "output", "status", "type"}
+    ),
+    "tool_search_call": frozenset(
+        {"arguments", "call_id", "caller", "execution", "id", _INTERNAL_CHAT_MESSAGE_METADATA_FIELD, "status", "type"}
+    ),
+    "tool_search_output": frozenset(
+        {"call_id", "caller", "execution", "id", _INTERNAL_CHAT_MESSAGE_METADATA_FIELD, "status", "tools", "type"}
     ),
 }
 _ACCOUNT_NEUTRAL_ITEM_STATUSES = frozenset({"completed", "failed"})
@@ -191,12 +211,18 @@ class AccountNeutralReplayProjection:
     developer message look canonical.
     """
 
+    omitted_tool_after_followup: bool = False
+    omitted_tool_in_suffix: bool = False
+    omitted_tool_after_retained_output: bool = False
+    hoisted_instruction_in_suffix: bool = False
+
 
 def project_responses_input_for_account_neutral_fresh_replay(
     input_items: list[JsonValue],
     *,
     stored_count: int,
     preserve_developer_message_ids: bool = False,
+    hoisted_instruction_positions: Sequence[int] = (),
 ) -> AccountNeutralReplayProjection | None:
     """Remove known response-owned bookkeeping after durable prefix proof.
 
@@ -211,24 +237,36 @@ def project_responses_input_for_account_neutral_fresh_replay(
     projected_items: list[JsonValue] = []
     projected_stored_count = 0
     canonical_lite_developer_index: int | None = None
-    prefix_begins_with_lite_tool_bundle = stored_count >= 2 and _is_canonical_lite_tool_bundle(input_items[0])
+    fresh_followup_seen = False
+    omitted_tool_after_followup = False
+    omitted_tool_in_suffix = False
+    omitted_tool_after_retained_output = False
+    raw_canonical_lite_developer_index = _canonical_lite_developer_index(input_items, stored_count=stored_count)
     for index, item in enumerate(input_items):
         projected_item = _project_account_neutral_replay_item(
             item,
             preserve_developer_message_ids=preserve_developer_message_ids,
         )
+        if index >= stored_count and isinstance(item, dict):
+            if projected_item is None and item.get("type") != "reasoning":
+                omitted_tool_in_suffix = True
+                omitted_tool_after_retained_output = True
+                if fresh_followup_seen:
+                    omitted_tool_after_followup = True
+            elif isinstance(projected_item, dict):
+                if _is_retained_response_message(projected_item):
+                    fresh_followup_seen = False
+                    omitted_tool_after_followup = False
+                    omitted_tool_after_retained_output = False
+                elif _is_fresh_followup_input(projected_item):
+                    fresh_followup_seen = True
         if projected_item is not None:
             projected_items.append(projected_item)
             # The canonical position is the bundle's original immediate
             # successor. Anchoring on the original index keeps a projected-out
             # item between the bundle and a later developer message from
             # collapsing into the same slot.
-            if (
-                index == 1
-                and prefix_begins_with_lite_tool_bundle
-                and len(projected_items) == 2
-                and _is_inline_developer_message(item)
-            ):
+            if index == raw_canonical_lite_developer_index and len(projected_items) == 2:
                 canonical_lite_developer_index = 1
         if index + 1 == stored_count:
             projected_stored_count = len(projected_items)
@@ -237,7 +275,29 @@ def project_responses_input_for_account_neutral_fresh_replay(
         input_items=projected_items,
         stored_prefix_count=projected_stored_count,
         canonical_lite_developer_index=canonical_lite_developer_index,
+        omitted_tool_after_followup=omitted_tool_after_followup,
+        omitted_tool_in_suffix=omitted_tool_in_suffix,
+        omitted_tool_after_retained_output=omitted_tool_after_retained_output,
+        hoisted_instruction_in_suffix=any(pos >= stored_count for pos in hoisted_instruction_positions),
     )
+
+
+def _canonical_lite_developer_index(input_items: list[JsonValue], *, stored_count: int) -> int | None:
+    """Return the raw index of the canonical Responses-Lite developer message.
+
+    The canonical shape is an ``additional_tools`` bundle at index 0 whose
+    immediate successor is an inline developer message, both inside the stored
+    prefix. Raw-item readers must use this rather than a projected index,
+    because projection may drop items and shift positions.
+    """
+
+    if (
+        stored_count >= 2
+        and _is_canonical_lite_tool_bundle(input_items[0])
+        and _is_inline_developer_message(input_items[1])
+    ):
+        return 1
+    return None
 
 
 def _is_canonical_lite_tool_bundle(item: JsonValue) -> bool:
@@ -271,6 +331,10 @@ def _project_account_neutral_replay_item(
         return item
     if item_type is not None and not isinstance(item_type, str):
         return item
+    if item_type == "agent_message":
+        # Only same-owner context proofs accept these opaque input items.
+        # Preserve their complete shape for validation; they are not portable.
+        return item
     if item_type == "reasoning" or (
         item_type in _ACCOUNT_NEUTRAL_REPLAY_OMITTED_ITEM_TYPES and item.get("status") == "completed"
     ):
@@ -287,9 +351,14 @@ def responses_input_items_are_self_contained_fresh_replay(input_items: list[Json
     unsettled_call_ids_by_type: dict[str, set[str]] = {item_type: set() for item_type in _TOOL_CALL_TYPES}
     seen_call_ids: set[str] = set()
     settled_call_ids: set[str] = set()
+    pending_tool_search_call_ids: deque[str] = deque()
     for item in input_items:
         if not isinstance(item, dict):
             return False
+        if _is_host_automation_heartbeat_input(item):
+            if any(unsettled_call_ids_by_type.values()):
+                return False
+            continue
         if "type" in item and not _is_nonblank_string(item.get("type")):
             return False
         if item.get("id") not in (None, ""):
@@ -301,7 +370,11 @@ def responses_input_items_are_self_contained_fresh_replay(input_items: list[Json
         if not _input_item_has_only_known_fields(item, item_type):
             return False
         call_id_value = item.get("call_id")
-        call_id = call_id_value if isinstance(call_id_value, str) and call_id_value else None
+        call_id = cast(str, call_id_value) if _is_nonblank_string(call_id_value) else None
+        if item_type in {"tool_search_call", "tool_search_output"} and not _is_nonblank_string(call_id_value):
+            return False
+        if item_type in {"tool_search_call", "tool_search_output"} and "status" in item and item["status"] is None:
+            return False
         if item_type in _TOOL_CALL_TYPES:
             if (
                 call_id is None
@@ -312,6 +385,8 @@ def responses_input_items_are_self_contained_fresh_replay(input_items: list[Json
                 return False
             seen_call_ids.add(call_id)
             unsettled_call_ids_by_type[item_type].add(call_id)
+            if item_type == "tool_search_call":
+                pending_tool_search_call_ids.append(call_id)
             continue
         call_item_type = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE.get(item_type or "")
         if call_item_type is not None:
@@ -323,6 +398,9 @@ def responses_input_items_are_self_contained_fresh_replay(input_items: list[Json
                 or not _tool_output_is_self_contained(item_type or "", item)
             ):
                 return False
+            if call_item_type == "tool_search_call":
+                if not pending_tool_search_call_ids or pending_tool_search_call_ids.popleft() != call_id:
+                    return False
             unsettled_call_ids_by_type[call_item_type].remove(call_id)
             settled_call_ids.add(call_id)
     return all(not call_ids for call_ids in unsettled_call_ids_by_type.values())
@@ -343,6 +421,7 @@ def responses_input_suffix_retains_prior_output(
     *,
     stored_count: int,
     canonical_lite_developer_index: int | None = None,
+    allow_same_owner_agent_messages: bool = False,
 ) -> bool:
     """Prove that a stored input prefix is followed by prior output and new input."""
 
@@ -368,6 +447,13 @@ def responses_input_suffix_retains_prior_output(
         if "type" in item and not _is_nonblank_string(item_type_value):
             return False
         item_type = item_type_value if isinstance(item_type_value, str) else None
+        if _is_host_automation_heartbeat_input(item):
+            if not retained_output_seen or pending_suffix_calls:
+                return False
+            fresh_followup_seen = True
+            fresh_followup_count += 1
+            fresh_followup_is_user_message = False
+            continue
         if item_type in _TOOL_CALL_TYPES:
             if item.get("status") not in (None, "completed"):
                 return False
@@ -405,7 +491,7 @@ def responses_input_suffix_retains_prior_output(
             fresh_followup_count = 0
             fresh_followup_is_user_message = False
             continue
-        if _is_fresh_followup_input(item):
+        if _is_fresh_followup_input(item) or (allow_same_owner_agent_messages and _is_same_owner_agent_message(item)):
             if not retained_output_seen or pending_suffix_calls:
                 return False
             fresh_followup_seen = True
@@ -427,25 +513,132 @@ def responses_input_suffix_retains_prior_output(
     return retained_output_seen and fresh_followup_seen and not pending_suffix_calls
 
 
+def durable_tool_call_identity(item: Mapping[str, JsonValue]) -> str | None:
+    item_type = item.get("type")
+    if not isinstance(item_type, str) or item_type not in _TOOL_CALL_TYPES:
+        return None
+    if not _tool_call_is_self_contained(item_type, item):
+        return None
+    fields: dict[str, JsonValue] = {"type": item_type}
+    for key in ("name", "arguments", "input", "operation", "patch"):
+        if key in item:
+            fields[key] = item[key]
+    encoded = json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return f"v1:{item_type}:{hashlib.sha256(encoded.encode()).hexdigest()}"
+
+
+def _manifest_call_type(value: str) -> str:
+    parts = value.split(":")
+    return parts[1] if len(parts) == 3 and parts[0] == "v1" else value
+
+
+def _manifest_identity_matches(expected: str, actual: str | None) -> bool:
+    if actual is None:
+        return False
+    if actual == expected:
+        return True
+    parts = expected.split(":")
+    if len(parts) != 3 or parts[0] != "v1":
+        return False
+    item_type, digest_field = parts[1], parts[2]
+    if "|" not in digest_field:
+        return False
+    return any(f"v1:{item_type}:{candidate}" == actual for candidate in digest_field.split("|") if candidate)
+
+
+def _pending_prefix_matches_manifest(
+    prefix: list[JsonValue],
+    pending: Mapping[str, str],
+    manifest: Mapping[str, str],
+    *,
+    allow_legacy_types: bool = False,
+) -> bool:
+    if pending.keys() != manifest.keys():
+        return False
+    for item in prefix:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item_type := item.get("type"), str)
+            or item_type not in _TOOL_CALL_TYPES
+        ):
+            continue
+        call_id = item.get("call_id")
+        if not isinstance(call_id, str) or call_id not in pending:
+            continue
+        expected = manifest[call_id]
+        if allow_legacy_types and expected == pending[call_id]:
+            continue
+        if not _manifest_identity_matches(expected, durable_tool_call_identity(item)) or not _caller_is_self_contained(
+            item
+        ):
+            return False
+    return True
+
+
+def project_responses_input_retaining_prior_output(
+    input_items: list[JsonValue],
+) -> AccountNeutralReplayProjection | None:
+    """Project a full resend whose final assistant turn precedes fresh input."""
+
+    last_assistant_index: int | None = None
+    for index in range(len(input_items) - 1, -1, -1):
+        item = input_items[index]
+        if isinstance(item, dict) and item.get("type") in (None, "message") and item.get("role") == "assistant":
+            last_assistant_index = index
+            break
+    if last_assistant_index is None or last_assistant_index == 0:
+        return None
+    projection = project_responses_input_for_account_neutral_fresh_replay(
+        input_items,
+        stored_count=last_assistant_index,
+    )
+    if projection is None or not responses_input_suffix_retains_prior_output(
+        projection.input_items,
+        stored_count=projection.stored_prefix_count,
+        canonical_lite_developer_index=projection.canonical_lite_developer_index,
+    ):
+        return None
+    return projection
+
+
 def responses_input_suffix_matches_pending_tool_calls(
     input_items: list[JsonValue],
     *,
     stored_count: int,
     pending_tool_calls: Mapping[str, str],
     canonical_lite_developer_index: int | None = None,
+    hoisted_instruction_positions: Sequence[int] = (),
+    allow_same_owner_agent_messages: bool = False,
 ) -> bool:
     """Prove the suffix exactly settles the durable prior-response call manifest."""
 
     if stored_count <= 0 or len(input_items) <= stored_count or not pending_tool_calls:
+        return False
+    if any(pos >= stored_count for pos in hoisted_instruction_positions):
         return False
     prefix_state = _direct_tool_call_prefix_state(
         input_items[:stored_count],
         allow_historical_developer_interleave=True,
         canonical_lite_developer_index=canonical_lite_developer_index,
     )
-    if prefix_state is None or prefix_state[0] or prefix_state[1] & pending_tool_calls.keys():
+    if prefix_state is None:
+        return False
+    prefix_pending_calls, prefix_seen_call_ids = prefix_state
+    expected = {call_id: _manifest_call_type(value) for call_id, value in pending_tool_calls.items()}
+    prefix_pending = {call_id: call_type for call_type, call_id in prefix_pending_calls}
+    if prefix_pending:
+        if not _pending_prefix_matches_manifest(input_items[:stored_count], prefix_pending, pending_tool_calls):
+            return False
+    elif prefix_seen_call_ids & pending_tool_calls.keys():
         return False
     suffix = input_items[stored_count:]
+    if allow_same_owner_agent_messages:
+        # New subagent input may follow the settled response, but cannot stand
+        # in for a missing call/output or interrupt a parallel call batch. Only
+        # the proof view omits these items; dispatch retains the original body
+        # on its proven owner. Account-neutral checks still reject them.
+        while suffix and _is_same_owner_agent_message(suffix[-1]):
+            suffix.pop()
     if (
         len(suffix) == 3
         and isinstance(suffix[1], dict)
@@ -453,6 +646,28 @@ def responses_input_suffix_matches_pending_tool_calls(
         and _fresh_developer_interleave_is_bounded(suffix, index=1)
     ):
         suffix = [suffix[0], suffix[2]]
+    # A goal restart or steer can append user input after a fully settled
+    # prior-response tool batch. Prove that batch independently: new input
+    # must not stand in for a missing parallel call or interrupt its results.
+    first_followup = next(
+        (
+            index
+            for index, item in enumerate(suffix)
+            if isinstance(item, dict)
+            and (
+                _is_fresh_followup_input(item)
+                or (allow_same_owner_agent_messages and _is_same_owner_agent_message(item))
+            )
+        ),
+        len(suffix),
+    )
+    if not all(
+        isinstance(item, dict)
+        and (_is_fresh_followup_input(item) or (allow_same_owner_agent_messages and _is_same_owner_agent_message(item)))
+        for item in suffix[first_followup:]
+    ):
+        return False
+    suffix = suffix[:first_followup]
     if not all(
         isinstance(item, dict)
         and isinstance(item.get("type"), str)
@@ -460,19 +675,272 @@ def responses_input_suffix_matches_pending_tool_calls(
         for item in suffix
     ):
         return False
-    if not responses_input_items_are_self_contained_fresh_replay(suffix):
+    if any(_is_host_automation_heartbeat_input(item) for item in suffix if isinstance(item, dict)):
+        return False
+    if not prefix_pending and not responses_input_items_are_self_contained_fresh_replay(suffix):
         return False
     suffix_calls: dict[str, str] = {}
+    suffix_output_order: list[tuple[str, str]] = []
     suffix_outputs: dict[str, str] = {}
     for item in cast(list[dict[str, JsonValue]], suffix):
         item_type = cast(str, item["type"])
-        call_id = cast(str, item["call_id"])
+        call_id = item.get("call_id")
+        if not _is_nonblank_string(call_id):
+            return False
+        call_id_str = cast(str, call_id)
         if item_type in _TOOL_CALL_TYPES:
-            suffix_calls[call_id] = item_type
+            if call_id_str in suffix_calls:
+                return False
+            suffix_calls[call_id_str] = item_type
         else:
-            suffix_outputs[call_id] = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE[item_type]
-    expected = dict(pending_tool_calls)
+            if call_id_str in suffix_outputs:
+                return False
+            if "id" in item or set(item) - _ACCOUNT_NEUTRAL_INPUT_ITEM_FIELDS[item_type]:
+                return False
+            if (
+                not _internal_chat_message_metadata_is_account_neutral(item.get(_INTERNAL_CHAT_MESSAGE_METADATA_FIELD))
+                or not _caller_is_self_contained(item)
+                or not _tool_output_is_self_contained(item_type, item)
+            ):
+                return False
+            output_call_type = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE[item_type]
+            suffix_outputs[call_id_str] = output_call_type
+            suffix_output_order.append((output_call_type, call_id_str))
+    if prefix_pending:
+        return not suffix_calls and suffix_output_order == list(prefix_pending_calls)
     return suffix_calls == expected and suffix_outputs == expected
+
+
+def responses_replay_projection_retains_required_context(
+    replay_projection: AccountNeutralReplayProjection,
+    *,
+    pending_tool_calls: Mapping[str, str] | None = None,
+    allow_same_owner_agent_messages: bool = False,
+) -> bool:
+    """Prove a projected suffix retains prior output or settles the pending manifest."""
+
+    if replay_projection.omitted_tool_after_followup or replay_projection.omitted_tool_after_retained_output:
+        return False
+    if pending_tool_calls:
+        if (
+            not replay_projection.hoisted_instruction_in_suffix
+            and not replay_projection.omitted_tool_in_suffix
+            and responses_input_suffix_matches_pending_tool_calls(
+                replay_projection.input_items,
+                stored_count=replay_projection.stored_prefix_count,
+                pending_tool_calls=pending_tool_calls,
+                canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+                allow_same_owner_agent_messages=allow_same_owner_agent_messages,
+            )
+        ):
+            return True
+        return responses_input_suffix_retains_prior_output(
+            replay_projection.input_items,
+            stored_count=replay_projection.stored_prefix_count,
+            canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+            allow_same_owner_agent_messages=allow_same_owner_agent_messages,
+        ) and _suffix_settles_pending_tool_manifest(
+            replay_projection.input_items,
+            stored_count=replay_projection.stored_prefix_count,
+            pending_tool_calls=pending_tool_calls,
+            canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+        )
+    return responses_input_suffix_retains_prior_output(
+        replay_projection.input_items,
+        stored_count=replay_projection.stored_prefix_count,
+        canonical_lite_developer_index=replay_projection.canonical_lite_developer_index,
+        allow_same_owner_agent_messages=allow_same_owner_agent_messages,
+    )
+
+
+def _suffix_settles_pending_tool_manifest(
+    input_items: list[JsonValue],
+    *,
+    stored_count: int,
+    pending_tool_calls: Mapping[str, str],
+    canonical_lite_developer_index: int | None = None,
+) -> bool:
+    """Return whether the suffix before the first assistant boundary exactly settles the manifest."""
+
+    if not pending_tool_calls:
+        return True
+    if stored_count <= 0 or len(input_items) <= stored_count:
+        return False
+    prefix_state = _direct_tool_call_prefix_state(
+        input_items[:stored_count],
+        allow_historical_developer_interleave=True,
+        canonical_lite_developer_index=canonical_lite_developer_index,
+    )
+    if prefix_state is None:
+        return False
+    prefix_pending_calls, prefix_seen_call_ids = prefix_state
+    expected = {call_id: _manifest_call_type(value) for call_id, value in pending_tool_calls.items()}
+    prefix_pending = {call_id: call_type for call_type, call_id in prefix_pending_calls}
+    if prefix_pending:
+        if not _pending_prefix_matches_manifest(input_items[:stored_count], prefix_pending, pending_tool_calls):
+            return False
+    elif prefix_seen_call_ids & pending_tool_calls.keys():
+        return False
+    settled_calls: dict[str, str] = {}
+    settled_outputs: dict[str, str] = {}
+    settled_output_order: list[tuple[str, str]] = []
+    for item in input_items[stored_count:]:
+        if not isinstance(item, dict):
+            return False
+        item_type = item.get("type")
+        if item_type in (None, "message") and item.get("role") == "assistant":
+            break
+        if isinstance(item_type, str) and item_type in _TOOL_CALL_TYPES:
+            call_id = item.get("call_id")
+            if isinstance(call_id, str) and call_id:
+                settled_calls[call_id] = item_type
+            continue
+        if isinstance(item_type, str):
+            call_type = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE.get(item_type)
+            if call_type is not None:
+                call_id = item.get("call_id")
+                if isinstance(call_id, str) and call_id:
+                    settled_outputs[call_id] = call_type
+                    settled_output_order.append((call_type, call_id))
+    if prefix_pending:
+        return not settled_calls and settled_output_order == list(prefix_pending_calls)
+    return settled_calls == expected and settled_outputs == expected
+
+
+def _suffix_has_response_owned_prefix_settling_output_ids(
+    suffix: list[JsonValue],
+    *,
+    prefix_pending: Mapping[str, str],
+    pending_tool_calls: Mapping[str, str] | None,
+) -> bool:
+    if (
+        len(suffix) == 3
+        and isinstance(suffix[1], dict)
+        and _fresh_developer_message_is_transparent(suffix[1])
+        and _fresh_developer_interleave_is_bounded(suffix, index=1)
+    ):
+        suffix = [suffix[0], suffix[2]]
+    fresh_calls: set[tuple[str, str]] = set()
+    for item in suffix:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        call_type = _TOOL_CALL_TYPE_BY_OUTPUT_TYPE.get(item_type if isinstance(item_type, str) else "")
+        call_id = item.get("call_id")
+        if (
+            isinstance(item_type, str)
+            and item_type in _TOOL_CALL_TYPES
+            and _is_nonblank_string(call_id)
+            and item.get("status") in (None, "completed")
+            and _caller_is_self_contained(item)
+            and _tool_call_is_self_contained(item_type, item)
+        ):
+            fresh_calls.add((item_type, cast(str, call_id)))
+        if (
+            call_type is not None
+            and _is_nonblank_string(call_id)
+            and (
+                prefix_pending.get(cast(str, call_id)) == call_type
+                or (
+                    pending_tool_calls is not None
+                    and _manifest_call_type(pending_tool_calls.get(cast(str, call_id), "")) == call_type
+                    and (prefix_pending or (call_type, cast(str, call_id)) not in fresh_calls)
+                )
+            )
+            and "id" in item
+        ):
+            return True
+    return False
+
+
+def responses_suffix_has_response_owned_prefix_settling_output_ids(
+    input_items: list[JsonValue],
+    *,
+    stored_count: int,
+    pending_tool_calls: Mapping[str, str] | None,
+) -> bool:
+    """Return whether raw suffix outputs settling pending manifest calls carry response-owned IDs."""
+
+    if stored_count <= 0 or len(input_items) <= stored_count or not pending_tool_calls:
+        return False
+    return _suffix_has_response_owned_prefix_settling_output_ids(
+        input_items[stored_count:],
+        prefix_pending={},
+        pending_tool_calls=pending_tool_calls,
+    )
+
+
+def responses_input_suffix_has_response_owned_prefix_settling_output_ids(
+    input_items: list[JsonValue],
+    *,
+    stored_count: int,
+    pending_tool_calls: Mapping[str, str] | None,
+) -> bool:
+    """Return whether raw prefix-settling outputs carry response-owned IDs.
+
+    This runs on the raw client body before projection, so the canonical
+    Responses-Lite developer position is recomputed against the raw items. An
+    unparseable prefix or a conflicting recorded manifest fails closed. Pending calls count even
+    without a manifest. A recorded call can be supplied freshly in the suffix
+    only when the raw prefix has no pending calls.
+    """
+
+    if stored_count <= 0 or len(input_items) <= stored_count:
+        return False
+    prefix_state = _direct_tool_call_prefix_state(
+        input_items[:stored_count],
+        allow_historical_developer_interleave=True,
+        canonical_lite_developer_index=_canonical_lite_developer_index(input_items, stored_count=stored_count),
+    )
+    if prefix_state is None:
+        return True
+    prefix_pending_calls, _prefix_seen_call_ids = prefix_state
+    prefix_pending = {call_id: call_type for call_type, call_id in prefix_pending_calls}
+    if (
+        prefix_pending
+        and pending_tool_calls is not None
+        and not _pending_prefix_matches_manifest(
+            input_items[:stored_count], prefix_pending, pending_tool_calls, allow_legacy_types=True
+        )
+    ):
+        return True
+    if not prefix_pending and not pending_tool_calls:
+        return False
+    return _suffix_has_response_owned_prefix_settling_output_ids(
+        input_items[stored_count:],
+        prefix_pending=prefix_pending,
+        pending_tool_calls=pending_tool_calls,
+    )
+
+
+def _is_same_owner_agent_message(item: JsonValue) -> bool:
+    """Recognize opaque Codex subagent input without claiming account portability."""
+    if not isinstance(item, dict) or item.get("type") != "agent_message":
+        return False
+    if item.keys() - {"type", "id", "author", "recipient", "content", _INTERNAL_CHAT_MESSAGE_METADATA_FIELD}:
+        return False
+    if not _is_nonblank_string(item.get("author")) or not _is_nonblank_string(item.get("recipient")):
+        return False
+    if "id" in item and not _is_nonblank_string(item["id"]):
+        return False
+    metadata = item.get(_INTERNAL_CHAT_MESSAGE_METADATA_FIELD)
+    if metadata is not None and not isinstance(metadata, dict):
+        return False
+    content = item.get("content")
+    if not isinstance(content, list) or not content:
+        return False
+    for part in content:
+        if not isinstance(part, dict):
+            return False
+        if part.get("type") == "input_text":
+            if part.keys() != {"type", "text"} or not _is_nonblank_string(part.get("text")):
+                return False
+        elif part.get("type") == "encrypted_content":
+            if part.keys() != {"type", "encrypted_content"} or not _is_nonblank_string(part.get("encrypted_content")):
+                return False
+        else:
+            return False
+    return True
 
 
 def _direct_tool_call_prefix_state(
@@ -495,6 +963,10 @@ def _direct_tool_call_prefix_state(
         if item_type_value is not None and not isinstance(item_type_value, str):
             return None
         item_type = item_type_value if isinstance(item_type_value, str) else None
+        if _is_host_automation_heartbeat_input(item):
+            if pending_calls:
+                return None
+            continue
         if item.get("role") == "developer" and item_type != "additional_tools":
             developer_message_is_transparent = _historical_pending_developer_message_is_transparent(
                 item,
@@ -521,10 +993,11 @@ def _direct_tool_call_prefix_state(
             if item.get("status") not in (None, "completed"):
                 return None
             call_id = item.get("call_id")
-            if not isinstance(call_id, str) or not call_id or call_id in seen_call_ids:
+            if not _is_nonblank_string(call_id) or call_id in seen_call_ids:
                 return None
-            seen_call_ids.add(call_id)
-            pending_calls.append((item_type, call_id))
+            call_id_str = cast(str, call_id)
+            seen_call_ids.add(call_id_str)
+            pending_calls.append((item_type, call_id_str))
             if len(pending_calls) > 1:
                 # A window that already spent its interleaved developer message must not
                 # become parallel afterwards, otherwise a batch is admitted by ordering the
@@ -538,7 +1011,7 @@ def _direct_tool_call_prefix_state(
             if item.get("status") not in (None, "completed", "failed"):
                 return None
             call_id = item.get("call_id")
-            if not isinstance(call_id, str) or not pending_calls:
+            if not _is_nonblank_string(call_id) or not pending_calls:
                 return None
             if pending_calls[0] != (call_type, call_id):
                 return None
@@ -557,8 +1030,8 @@ def _direct_tool_call_prefix_state(
         # surface their IDs for collision checks: a pending call that reuses
         # one of them cannot be proven fresh.
         fallthrough_call_id = item.get("call_id")
-        if isinstance(fallthrough_call_id, str) and fallthrough_call_id:
-            seen_call_ids.add(fallthrough_call_id)
+        if _is_nonblank_string(fallthrough_call_id):
+            seen_call_ids.add(cast(str, fallthrough_call_id))
     return pending_calls, seen_call_ids
 
 
@@ -641,8 +1114,43 @@ def _is_retained_response_message(item: Mapping[str, JsonValue]) -> bool:
     return _message_has_valid_account_neutral_content(item)
 
 
+def _is_host_automation_heartbeat_input(item: Mapping[str, JsonValue]) -> bool:
+    """Recognize the account-neutral trigger injected by Codex scheduled tasks."""
+
+    if set(item) != _HOST_AUTOMATION_HEARTBEAT_FIELDS:
+        return False
+    if (
+        item.get("type") != "function_call_output"
+        or item.get("name") != "automation_update"
+        or item.get("namespace") != "codex_app"
+    ):
+        return False
+    output = item.get("output")
+    if not isinstance(output, str):
+        return False
+    if _HOST_AUTOMATION_HEARTBEAT_OUTPUT_RE.fullmatch(output) is None:
+        return False
+    metadata = item.get(_INTERNAL_CHAT_MESSAGE_METADATA_FIELD)
+    if not isinstance(metadata, dict) or set(metadata) != _HOST_AUTOMATION_HEARTBEAT_METADATA_FIELDS:
+        return False
+    create_time = metadata.get("create_time")
+    if not isinstance(create_time, (int, float)) or isinstance(create_time, bool):
+        return False
+    try:
+        finite_create_time = math.isfinite(create_time)
+    except OverflowError:
+        return False
+    return _is_nonblank_string(metadata.get("turn_id")) and finite_create_time and create_time > 0
+
+
 def _is_fresh_followup_input(item: Mapping[str, JsonValue]) -> bool:
     item_type = item.get("type")
+    if item.get("id") not in (None, ""):
+        return False
+    if not _internal_chat_message_metadata_is_account_neutral(item.get(_INTERNAL_CHAT_MESSAGE_METADATA_FIELD)):
+        return False
+    if not _input_item_has_only_known_fields(item, item_type if isinstance(item_type, str) else None):
+        return False
     if _is_one_of(item_type, _ACCOUNT_NEUTRAL_BARE_INPUT_PART_TYPES):
         return _input_content_part_is_self_contained(item, allow_output=False)
     return (
@@ -659,6 +1167,14 @@ def _tool_call_is_self_contained(item_type: str, item: Mapping[str, JsonValue]) 
         return _is_nonblank_string(item.get("name")) and isinstance(item.get("arguments"), str)
     if item_type == "custom_tool_call":
         return _is_nonblank_string(item.get("name")) and isinstance(item.get("input"), str)
+    if item_type == "tool_search_call":
+        arguments = item.get("arguments")
+        return (
+            isinstance(arguments, dict)
+            and ("execution" not in item or item.get("execution") == "client")
+            and not _contains_account_scoped_input_state(arguments)
+            and not _contains_mcp_tool_state(arguments)
+        )
     operation = item.get("operation")
     patch = item.get("patch")
     input_value = item.get("input")
@@ -708,6 +1224,15 @@ def _apply_patch_operation_is_self_contained(operation: JsonValue | None) -> boo
 def _tool_output_is_self_contained(item_type: str, item: Mapping[str, JsonValue]) -> bool:
     if item.get("status") not in (None, "completed", "failed"):
         return False
+    if item_type == "tool_search_output":
+        # Codex serializes ``ToolSearchOutput { call_id, status, execution, tools }``
+        # where ``tools`` holds ``LoadableToolSpec`` declarations; there is no
+        # ``output`` field, so any other shape cannot originate from Codex.
+        return (
+            item.get("status") != "failed"
+            and ("execution" not in item or item.get("execution") == "client")
+            and _tool_search_output_tools_are_account_neutral(item.get("tools"))
+        )
     output = item.get("output")
     if isinstance(output, str):
         return True
@@ -847,6 +1372,43 @@ def _tools_are_account_neutral(tools: JsonValue) -> bool:
     return isinstance(tools, list) and all(
         isinstance(tool, dict) and _tool_declaration_is_account_neutral(tool) for tool in tools
     )
+
+
+def _tool_search_output_tools_are_account_neutral(tools: JsonValue) -> bool:
+    return isinstance(tools, list) and all(
+        isinstance(tool, dict) and _loadable_tool_spec_is_account_neutral(tool, allow_namespace=True) for tool in tools
+    )
+
+
+def _loadable_tool_spec_is_account_neutral(tool: Mapping[str, JsonValue], *, allow_namespace: bool) -> bool:
+    """Apply the declared-tool rules to a ``LoadableToolSpec`` discovered by tool search.
+
+    Codex emits ``function`` / ``custom`` declarations, optionally grouped under a
+    ``namespace`` whose ``tools`` hold the same declarations. ``defer_loading`` is
+    a client-side loading hint, so it is accepted as a bool; everything else must
+    satisfy the top-level tool declaration rules, including the account-scoped
+    state scan that skips JSON-schema ``parameters``.
+    """
+    tool_type = tool.get("type")
+    if tool_type == "namespace":
+        nested_tools = tool.get("tools")
+        return (
+            allow_namespace
+            and set(tool) <= _ACCOUNT_NEUTRAL_TOOL_SEARCH_NAMESPACE_FIELDS
+            and _is_nonblank_string(tool.get("name"))
+            and (tool.get("description") is None or isinstance(tool.get("description"), str))
+            and isinstance(nested_tools, list)
+            and all(
+                isinstance(nested, dict) and _loadable_tool_spec_is_account_neutral(nested, allow_namespace=False)
+                for nested in nested_tools
+            )
+        )
+    if not _is_one_of(tool_type, _ACCOUNT_NEUTRAL_TOOL_SEARCH_LOADABLE_TOOL_TYPES):
+        return False
+    if "defer_loading" in tool and not isinstance(tool.get("defer_loading"), bool):
+        return False
+    declaration = {key: value for key, value in tool.items() if key != "defer_loading"}
+    return _tool_declaration_is_account_neutral(declaration)
 
 
 def _tool_declaration_is_account_neutral(tool: Mapping[str, JsonValue]) -> bool:
@@ -1060,6 +1622,10 @@ def _contains_account_scoped_input_state(value: JsonValue) -> bool:
                 return True
             if item_type == "additional_tools" and not _tools_are_account_neutral(current.get("tools")):
                 return True
+            if item_type == "tool_search_output" and not _tool_search_output_tools_are_account_neutral(
+                current.get("tools")
+            ):
+                return True
             if (
                 isinstance(item_type, str)
                 and (item_type.endswith("_call") or item_type.endswith("_call_output"))
@@ -1070,8 +1636,27 @@ def _contains_account_scoped_input_state(value: JsonValue) -> bool:
             if _mapping_has_account_scoped_reference(current):
                 return True
             pending.extend(
-                nested for key, nested in current.items() if not (item_type == "additional_tools" and key == "tools")
+                nested
+                for key, nested in current.items()
+                if not (
+                    key == "tools"
+                    and isinstance(item_type, str)
+                    and item_type in {"additional_tools", "tool_search_output"}
+                )
             )
+        elif isinstance(current, list):
+            pending.extend(current)
+    return False
+
+
+def _contains_mcp_tool_state(value: JsonValue) -> bool:
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, dict):
+            if current.get("type") == "mcp" or _is_nonblank_string(current.get("server_label")):
+                return True
+            pending.extend(current.values())
         elif isinstance(current, list):
             pending.extend(current)
     return False
@@ -1329,6 +1914,20 @@ def _relocation_comparison_key(item: JsonValue) -> object:
         return ("message", "user", (_relocation_content_part_identity(item),))
     if item_type == "additional_tools":
         return (item_type, item.get("role"), _relocation_declared_tools_identity(item.get("tools")))
+    if item_type == "tool_search_call":
+        return (
+            item_type,
+            item.get("call_id"),
+            item.get("execution"),
+            _relocation_tool_search_arguments_identity(item.get("arguments")),
+        )
+    if item_type == "tool_search_output":
+        return (
+            item_type,
+            item.get("call_id"),
+            item.get("execution"),
+            _relocation_tool_search_tools_identity(item.get("tools")),
+        )
     if item_type in _TOOL_CALL_TYPES:
         return (item_type, item.get("call_id"), item.get("name"), _relocation_call_arguments_identity(item))
     if item_type in _TOOL_CALL_TYPE_BY_OUTPUT_TYPE:
@@ -1336,6 +1935,44 @@ def _relocation_comparison_key(item: JsonValue) -> object:
         outcome = item.get("status") if item_type == "apply_patch_call_output" and output is None else None
         return (item_type, item.get("call_id"), _relocation_tool_result_identity(output), outcome)
     return object()
+
+
+def _relocation_tool_search_arguments_identity(value: JsonValue | None) -> object:
+    """Canonical hashable identity for ``tool_search_call.arguments``."""
+
+    if value is None or isinstance(value, (bool, float, int, str)):
+        return (type(value).__name__, value)
+    if isinstance(value, list):
+        return tuple(_relocation_tool_search_arguments_identity(entry) for entry in value)
+    if isinstance(value, Mapping):
+        return tuple(
+            sorted((str(key), _relocation_tool_search_arguments_identity(nested)) for key, nested in value.items())
+        )
+    return object()
+
+
+def _relocation_tool_search_tools_identity(tools: JsonValue | None) -> object:
+    if not isinstance(tools, list):
+        return object()
+    return tuple(_relocation_loadable_tool_identity(tool, allow_namespace=True) for tool in tools)
+
+
+def _relocation_loadable_tool_identity(tool: JsonValue, *, allow_namespace: bool) -> object:
+    if not isinstance(tool, Mapping):
+        return object()
+    tool_type = tool.get("type")
+    if tool_type == "namespace":
+        nested_tools = tool.get("tools")
+        if not allow_namespace or not isinstance(nested_tools, list):
+            return object()
+        return (
+            "namespace",
+            tool.get("name"),
+            tuple(_relocation_loadable_tool_identity(nested, allow_namespace=False) for nested in nested_tools),
+        )
+    if not _is_one_of(tool_type, _ACCOUNT_NEUTRAL_TOOL_SEARCH_LOADABLE_TOOL_TYPES):
+        return object()
+    return (tool_type, tool.get("name"))
 
 
 def _relocation_declared_tools_identity(tools: JsonValue | None) -> object:

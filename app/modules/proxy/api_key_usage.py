@@ -43,10 +43,11 @@ def estimate_api_key_request_usage(
     ``None`` means the proxy cannot size that side of the request locally, so
     API-key enforcement should use its conservative default for that dimension.
 
-    ``upstream_payload`` lets callers that already hold ``payload.to_payload()``
-    share it instead of paying for another full dump. It must be the pristine
-    ``to_payload()`` result for ``payload`` (``to_payload`` is deterministic, so
-    the budget is identical either way).
+    ``upstream_payload`` must be the exact payload the selected transport will
+    send. Native callers can share their pristine ``payload.to_payload()``
+    result instead of serializing twice. Source compact callers supply their
+    source projection because native serialization removes tool definitions
+    and can trim history that the source still receives.
     """
 
     if upstream_payload is None:
@@ -54,6 +55,20 @@ def estimate_api_key_request_usage(
     return ApiKeyRequestUsageBudget(
         input_tokens=_estimate_request_input_tokens(payload, upstream_payload),
         output_tokens=None,
+    )
+
+
+def anchored_api_key_request_usage(budget: ApiKeyRequestUsageBudget | None) -> ApiKeyRequestUsageBudget:
+    """Return ``budget`` for the same request once it carries ``previous_response_id``.
+
+    An anchored payload's upstream context is opaque (``_has_opaque_upstream_context``),
+    so the input side falls back to the conservative default; the output side
+    is unchanged.
+    """
+
+    return ApiKeyRequestUsageBudget(
+        input_tokens=None,
+        output_tokens=budget.output_tokens if budget is not None else None,
     )
 
 

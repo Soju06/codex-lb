@@ -55,6 +55,7 @@ class BackgroundAccountsRepository:
         expected_reset_at: int | None = None,
         expected_blocked_at: int | None | object = _UNSET,
         expected_refresh_token_encrypted: bytes | None = None,
+        expected_usage_snapshot: tuple[datetime, tuple[int, ...]] | None = None,
     ) -> bool:
         async with get_background_session() as session:
             repo = AccountsRepository(session)
@@ -63,6 +64,7 @@ class BackgroundAccountsRepository:
                 "expected_deactivation_reason": expected_deactivation_reason,
                 "expected_reset_at": expected_reset_at,
                 "expected_refresh_token_encrypted": expected_refresh_token_encrypted,
+                "expected_usage_snapshot": expected_usage_snapshot,
             }
             if expected_blocked_at is not _UNSET:
                 kwargs["expected_blocked_at"] = expected_blocked_at

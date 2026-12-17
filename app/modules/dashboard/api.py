@@ -21,6 +21,7 @@ from app.modules.dashboard.schemas import (
 )
 from app.modules.model_sources.catalog import source_models_to_upstream_models
 from app.modules.model_sources.repository import ModelSourcesRepository
+from app.modules.read_snapshots.service import SnapshotReader
 
 router = APIRouter(
     prefix="/api",
@@ -36,13 +37,16 @@ router = APIRouter(
 )
 async def get_overview(
     timeframe: DashboardOverviewTimeframeKey = Query("7d"),
+    timezone_hint: str | None = Query(None, alias="timezone", max_length=100),
     principal: DashboardPrincipal = Depends(validate_dashboard_session),
     context: DashboardContext = Depends(get_dashboard_context),
 ) -> DashboardOverviewResponse:
-    return await context.service.get_overview(
-        timeframe,
+    payload = await SnapshotReader(context.session).dashboard(
+        timeframe=timeframe,
         redact_identity=not principal.has(Permission.ACCOUNTS_WRITE),
+        timezone_hint=timezone_hint,
     )
+    return DashboardOverviewResponse.model_validate(payload)
 
 
 @router.get(
@@ -53,7 +57,8 @@ async def get_overview(
 async def get_projections(
     context: DashboardContext = Depends(get_dashboard_context),
 ) -> DashboardProjectionsResponse:
-    return await context.service.get_projections()
+    payload = await SnapshotReader(context.session).dashboard(timeframe=None)
+    return DashboardProjectionsResponse.model_validate(payload)
 
 
 @router.get(
@@ -84,11 +89,15 @@ async def list_models() -> dict:
             return normalized
         return None
 
+    # Offer every model that becomes listable once selected. That includes Codex
+    # shell-command models upstream flags API-unsupported: naming one in a key's
+    # allowlist is the only way to list it in that key's OpenAI-compatible catalog.
     models = [
         {
             "id": slug,
             "name": model.display_name or slug,
             "sourceOnly": False,
+            "apiUnsupported": not model.supported_in_api,
             "supportedReasoningEfforts": list(
                 dict.fromkeys(
                     effort
@@ -99,7 +108,7 @@ async def list_models() -> dict:
             "defaultReasoningEffort": _normalize_effort(model.default_reasoning_level),
         }
         for slug, model in models_by_slug.items()
-        if is_public_model(model, None)
+        if is_public_model(model, {model.slug})
     ]
     # The API-key "allowed models" picker must offer OpenAI-compatible source
     # models too, or source-scoped allowlists cannot be configured in the UI.
@@ -116,6 +125,7 @@ async def list_models() -> dict:
                 "id": source_model.slug,
                 "name": source_model.display_name or source_model.slug,
                 "sourceOnly": True,
+                "apiUnsupported": False,
             }
         )
     return {"models": models}

@@ -8,7 +8,7 @@ from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import anyio
 import pytest
@@ -17,13 +17,23 @@ from websockets.asyncio.server import serve
 from app.core.clients.native_egress import NativeWebSocketRequest, SubprocessNativeEgressClient
 from app.core.clients.proxy_websocket import NativeUpstreamWebSocket
 from app.core.clock import REAL_CLOCK, REAL_SCHEDULER
-from app.core.openai.parsing import _LIFECYCLE_EVENT_TYPES, classify_event_type, parse_sse_event_payload
-from app.core.utils.sse import format_sse_data, parse_websocket_json_text
+from app.core.openai.parsing import (
+    _LIFECYCLE_EVENT_TYPES,
+    classify_event_type,
+    parse_sse_event_payload,
+    parse_websocket_event_payload,
+)
+from app.core.utils.sse import format_sse_event_from_text
 from app.modules.proxy import service as proxy_service
 from app.modules.proxy._service.http_bridge import upstream_events as bridge
 from app.modules.proxy._service.websocket import mixin
 
 FIXTURES = Path(__file__).resolve().parents[2] / "crates/codex-lb-responses/tests/fixtures/websocket-v1.json"
+
+
+@pytest.fixture
+def bridge_parser_session() -> Any:
+    return SimpleNamespace(pending_lock=anyio.Lock())
 
 
 @pytest.mark.asyncio
@@ -93,6 +103,34 @@ async def test_native_websocket_oversized_integers_preserve_peer_exchanges() -> 
     finally:
         await client.aclose()
         sys.set_int_max_str_digits(original_limit)
+
+
+@pytest.mark.asyncio
+async def test_bridge_parser_finishes_completed_scope_without_native_helper(bridge_parser_session: Any) -> None:
+    activated = False
+
+    async def activate_scope(*_args: Any, **kwargs: Any) -> None:
+        nonlocal activated
+        completed_scope = kwargs["completed_delivery_scope"]
+        assert completed_scope is not None
+        async with bridge_parser_session.pending_lock:
+            completed_scope.active = True
+        activated = True
+
+    process = AsyncMock(side_effect=activate_scope)
+    harness = SimpleNamespace(_process_parsed_http_bridge_upstream_event=process)
+    text = '{"type":"response.completed","response":{"id":"resp-completed"}}'
+    await bridge._HTTPBridgeUpstreamEventsMixin._process_http_bridge_upstream_text(
+        harness, bridge_parser_session, text, scheduler=REAL_SCHEDULER, clock=REAL_CLOCK
+    )
+    process.assert_awaited_once()
+    assert activated is True
+    assert process.await_args is not None
+    assert process.await_args.args[0] is bridge_parser_session
+    scope = process.await_args.kwargs["completed_delivery_scope"]
+    assert scope is not None
+    assert scope.active is False
+    assert not bridge_parser_session.pending_lock.locked()
 
 
 @pytest.mark.asyncio
@@ -173,30 +211,34 @@ async def test_native_websocket_values_and_policy_match_python(monkeypatch: pyte
                         assert actual.response_id == expected.response_id, case["name"]
                         assert actual.sequence_number == expected.sequence_number, case["name"]
                         process = AsyncMock()
+                        archive = Mock()
                         harness = SimpleNamespace(_process_parsed_http_bridge_upstream_event=process)
-                        expected_bridge_payload = parse_websocket_json_text(text)
-                        multi_line = "\n" in text or "\r" in text
+                        session = SimpleNamespace(
+                            pending_lock=anyio.Lock(),
+                            pending_requests=deque(),
+                            upstream=SimpleNamespace(archive_received=archive),
+                        )
+                        expected_bridge_payload = parse_websocket_event_payload(text)
                         with monkeypatch.context() as patch:
-                            if interpreted and text.startswith("{") and not multi_line:
-                                patch.setattr(bridge, "parse_websocket_json_text", reject_decode)
+                            if interpreted:
+                                patch.setattr(bridge, "parse_websocket_event_payload", reject_decode)
                             await bridge._HTTPBridgeUpstreamEventsMixin._process_http_bridge_upstream_text(
                                 harness,
-                                cast(Any, None),
+                                cast(Any, session),
                                 text,
                                 message=message,
                                 scheduler=REAL_SCHEDULER,
                                 clock=REAL_CLOCK,
                             )
+                        if expected_bridge_payload is None:
+                            process.assert_not_awaited()
+                            archive.assert_called_once()
+                            continue
                         assert process.await_args is not None
                         processed = process.await_args.kwargs
                         assert json.dumps(processed["payload"]) == json.dumps(expected_bridge_payload), case["name"]
                         assert processed["text"] == text
-                        if multi_line and expected_bridge_payload is not None:
-                            # A multi-line frame is re-encoded so every line
-                            # of the relayed block stays inside one data field.
-                            assert processed["event_block"] == format_sse_data(expected_bridge_payload)
-                        else:
-                            assert processed["event_block"] == f"data: {text}\n\n"
+                        assert processed["event_block"] == format_sse_event_from_text(expected_bridge_payload, text)
                         bridge_type = classify_event_type(expected_bridge_payload)
                         bridge_event = (
                             parse_sse_event_payload(expected_bridge_payload)
@@ -343,5 +385,78 @@ async def test_native_websocket_routing_preserves_delivery_watermarks(
                     failed.assert_not_awaited()
             finally:
                 await upstream.close()
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_native_websocket_duplicate_key_nonfinite_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    binary = os.environ.get("CODEX_LB_NATIVE_EGRESS_TEST_BINARY")
+    if not binary:
+        pytest.skip("set CODEX_LB_NATIVE_EGRESS_TEST_BINARY to run the native wire probe")
+
+    async def echo(websocket: Any) -> None:
+        async for text in websocket:
+            await websocket.send(text)
+
+    def reject_decode(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("native policy must reuse the IPC payload")
+
+    client = SubprocessNativeEgressClient(Path(binary))
+    try:
+        async with serve(echo, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            websocket = NativeUpstreamWebSocket(
+                await client.websocket(
+                    NativeWebSocketRequest(
+                        url=f"ws://127.0.0.1:{port}/responses",
+                        headers={},
+                        connect_timeout_seconds=5,
+                        max_message_bytes=1024 * 1024,
+                        interpret_responses=True,
+                    )
+                )
+            )
+            try:
+                cases = [
+                    ('{"type":"response.output_text.delta","delta":"ok","x":1e400,"x":0}', False),
+                    ('{"type":"response.output_text.delta","delta":"first","delta":"last","x":1.5,"x":2.5}', True),
+                ]
+                for text, expect_accepted in cases:
+                    await websocket.send_text(text)
+                    message = await websocket.receive()
+                    assert message.kind == "text"
+                    assert message.responses_interpreted is True
+                    assert message.payload_has_finite_numbers is expect_accepted
+                    process = AsyncMock()
+                    archive = Mock()
+                    harness = SimpleNamespace(_process_parsed_http_bridge_upstream_event=process)
+                    session = SimpleNamespace(
+                        pending_lock=anyio.Lock(),
+                        pending_requests=deque(),
+                        upstream=SimpleNamespace(archive_received=archive),
+                    )
+                    expected_bridge_payload = parse_websocket_event_payload(text)
+                    with monkeypatch.context() as patch:
+                        patch.setattr(bridge, "parse_websocket_event_payload", reject_decode)
+                        await bridge._HTTPBridgeUpstreamEventsMixin._process_http_bridge_upstream_text(
+                            harness,
+                            cast(Any, session),
+                            text,
+                            message=message,
+                            scheduler=REAL_SCHEDULER,
+                            clock=REAL_CLOCK,
+                        )
+                    if expect_accepted:
+                        assert expected_bridge_payload is not None
+                        process.assert_awaited_once()
+                        assert process.await_args is not None
+                        assert process.await_args.kwargs["payload"] == expected_bridge_payload
+                    else:
+                        assert expected_bridge_payload is None
+                        process.assert_not_awaited()
+                        archive.assert_called_once()
+            finally:
+                await websocket.close()
     finally:
         await client.aclose()

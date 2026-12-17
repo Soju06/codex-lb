@@ -169,6 +169,14 @@ class ApiKeysRepositoryProtocol(Protocol):
 
     async def get_usage_reservation(self, reservation_id: str) -> UsageReservationData | None: ...
 
+    async def update_reservation_item_reserved_delta(
+        self,
+        reservation_id: str,
+        *,
+        limit_id: int,
+        reserved_delta: int,
+    ) -> None: ...
+
     async def transition_usage_reservation_status(
         self,
         reservation_id: str,
@@ -1024,6 +1032,99 @@ class ApiKeysService:
             model=request_model or "",
             has_applicable_limits=bool(reservation_items),
         )
+
+    async def extend_usage_reservation(
+        self,
+        reservation_id: str,
+        *,
+        request_model: str | None,
+        request_service_tier: str | None = None,
+        request_usage_budget: ApiKeyRequestUsageBudget | None = None,
+    ) -> None:
+        """Grow a live reservation to a larger budget for the same request.
+
+        Used when the proxy changes what it sends after admission, for example
+        by injecting ``previous_response_id`` into a self-contained body. Each
+        item grows to what admission would reserve for the new budget, within
+        the limit's remaining room, so an admitted request is never refused
+        here. The reservation never shrinks.
+        """
+        for attempt in range(_SQLITE_BUSY_RETRY_ATTEMPTS):
+            try:
+                await self._extend_usage_reservation_once(
+                    reservation_id,
+                    request_model=request_model,
+                    request_service_tier=request_service_tier,
+                    request_usage_budget=request_usage_budget,
+                )
+                return
+            except OperationalError as exc:
+                await self._repository.rollback()
+                if not await should_retry_after_sqlite_lock(
+                    exc,
+                    what="extend_usage_reservation",
+                    attempt=attempt,
+                    max_attempts=_SQLITE_BUSY_RETRY_ATTEMPTS,
+                    base_delay_seconds=_SQLITE_BUSY_RETRY_BASE_SECONDS,
+                ):
+                    raise
+
+        raise RuntimeError("unreachable")
+
+    async def _extend_usage_reservation_once(
+        self,
+        reservation_id: str,
+        *,
+        request_model: str | None,
+        request_service_tier: str | None,
+        request_usage_budget: ApiKeyRequestUsageBudget | None,
+    ) -> None:
+        async with sqlite_writer_section():
+            try:
+                reservation = await self._repository.get_usage_reservation(reservation_id)
+                row = (
+                    await self._repository.get_for_limit_enforcement(reservation.api_key_id)
+                    if reservation is not None and reservation.status == "reserved"
+                    else None
+                )
+                if reservation is None or row is None:
+                    # Settled, released or its key is gone: nothing to grow.
+                    await self._repository.commit()
+                    return
+                limits_by_id = {limit.id: limit for limit in row.limits}
+                normalized_usage_budget = _normalize_request_usage_budget(request_usage_budget)
+                for item in reservation.items:
+                    limit = limits_by_id.get(item.limit_id)
+                    if limit is None or limit.reset_at != item.expected_reset_at:
+                        # The window rolled over since admission; settlement
+                        # skips this item for the same reason.
+                        continue
+                    target = _reserve_budget_for_limit_type(
+                        limit.limit_type,
+                        request_model=request_model,
+                        request_service_tier=request_service_tier,
+                        request_usage_budget=normalized_usage_budget,
+                    )
+                    extra = min(target - item.reserved_delta, limit.max_value - limit.current_value)
+                    if extra <= 0:
+                        continue
+                    result = await self._repository.try_reserve_usage(
+                        limit.id,
+                        delta=extra,
+                        expected_reset_at=item.expected_reset_at,
+                    )
+                    if not result.success:
+                        # A concurrent request took the room first.
+                        continue
+                    await self._repository.update_reservation_item_reserved_delta(
+                        reservation_id,
+                        limit_id=item.limit_id,
+                        reserved_delta=item.reserved_delta + extra,
+                    )
+                await self._repository.commit()
+            except Exception:
+                await self._repository.rollback()
+                raise
 
     async def finalize_usage_reservation(
         self,

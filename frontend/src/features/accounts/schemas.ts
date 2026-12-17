@@ -65,7 +65,26 @@ export const AccountAdditionalQuotaSchema = z.object({
   secondaryWindow: AccountAdditionalWindowSchema.nullable().optional(),
 });
 
+export const AccountSubscriptionInfoRequestSchema = z.object({
+  subscriptionExpiresOn: z.iso.date().nullable(),
+  sellerUrl: z.string().trim().max(4096).transform((s) => s || null).nullable().refine((value) => {
+    if (!value) return true;
+    try {
+      const url = new URL(value);
+      return ["http:", "https:"].includes(url.protocol) && !!url.hostname && !url.username && !url.password;
+    } catch { return false; }
+  }),
+});
+export type AccountSubscriptionInfoRequest = z.infer<typeof AccountSubscriptionInfoRequestSchema>;
+export const AccountSubscriptionInfoResponseSchema = z.object({
+  accountId: z.string(),
+  subscriptionExpiresOn: z.iso.date().nullable(),
+  sellerUrl: z.string().nullable(),
+});
+
 export const AccountSummarySchema = z.object({
+  subscriptionExpiresOn: z.iso.date().nullable().optional(),
+  sellerUrl: z.string().nullable().optional(),
   accountId: z.string(),
   chatgptAccountId: z.string().nullable().optional(),
   email: z.string(),
@@ -200,8 +219,22 @@ export const AccountActionResponseSchema = z.object({
   status: z.string(),
 });
 
+export const AccountRoutingObservationSchema = z.object({
+  accountId: z.string(),
+  scope: z.literal("replica_local"),
+  healthTier: z.number().int(),
+  inflightStreams: z.number().int().nonnegative(),
+  inflightResponseCreates: z.number().int().nonnegative(),
+  recentErrors: z.number().int().nonnegative(),
+  lastSelectedAt: z.iso.datetime({ offset: true }).nullable(),
+  cooldownUntil: z.iso.datetime({ offset: true }).nullable(),
+  overloadBackoffUntil: z.iso.datetime({ offset: true }).nullable(),
+  burstBackoffUntil: z.iso.datetime({ offset: true }).nullable(),
+});
+
 export const AccountProbeRequestSchema = z.object({
   model: z.string().min(1).optional(),
+  mode: z.enum(["wakeup", "completion"]).optional(),
 });
 
 export const AccountProbeResponseSchema = z.object({
@@ -214,6 +247,11 @@ export const AccountProbeResponseSchema = z.object({
   secondaryUsedPercentAfter: z.number().nullable(),
   accountStatusBefore: z.string(),
   accountStatusAfter: z.string(),
+  model: z.string().nullable().optional(),
+  outcome: z.enum(["completed", "failed", "incomplete"]).nullable().optional(),
+  latencyMs: z.number().int().nonnegative().nullable().optional(),
+  errorCode: z.string().nullable().optional(),
+  errorMessage: z.string().nullable().optional(),
 });
 
 export const AccountUsageResetConsumeRequestSchema = z.object({

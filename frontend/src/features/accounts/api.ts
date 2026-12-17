@@ -1,6 +1,8 @@
 import { del, get, handleUnauthorizedResponse, patch, post, put } from "@/lib/api-client";
 
 import {
+  AccountSubscriptionInfoRequestSchema,
+  AccountSubscriptionInfoResponseSchema,
   AccountActionResponseSchema,
   AccountAliasRequestSchema,
   AccountAliasResponseSchema,
@@ -20,6 +22,7 @@ import {
   AccountTrendsResponseSchema,
   AccountProbeRequestSchema,
   AccountProbeResponseSchema,
+  AccountRoutingObservationSchema,
   ConsumeRateLimitResetCreditResponseSchema,
   ManualOauthCallbackRequestSchema,
   ManualOauthCallbackResponseSchema,
@@ -32,6 +35,7 @@ import {
   RuntimeConnectAddressResponseSchema,
 } from "@/features/accounts/schemas";
 import type {
+  AccountSubscriptionInfoRequest,
   AccountRoutingPolicy,
   AccountUsageResetConsumeRequest,
 } from "@/features/accounts/schemas";
@@ -41,6 +45,10 @@ const OAUTH_BASE_PATH = "/api/oauth";
 
 export function listAccounts() {
   return get(ACCOUNTS_BASE_PATH, AccountsResponseSchema);
+}
+
+export function getAccountRoutingObservation(accountId: string) {
+  return get(`${ACCOUNTS_BASE_PATH}/${encodeURIComponent(accountId)}/routing-observation`, AccountRoutingObservationSchema);
 }
 
 export function importAccount(file: File) {
@@ -115,6 +123,14 @@ export function reactivateAccount(accountId: string) {
   return post(
     `${ACCOUNTS_BASE_PATH}/${encodeURIComponent(accountId)}/reactivate`,
     AccountActionResponseSchema,
+  );
+}
+
+export function setAccountSubscriptionInfo(accountId: string, payload: AccountSubscriptionInfoRequest) {
+  return put(
+    `${ACCOUNTS_BASE_PATH}/${encodeURIComponent(accountId)}/subscription`,
+    AccountSubscriptionInfoResponseSchema,
+    { body: AccountSubscriptionInfoRequestSchema.parse(payload) },
   );
 }
 

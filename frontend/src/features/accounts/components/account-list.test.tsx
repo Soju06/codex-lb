@@ -529,12 +529,10 @@ describe("AccountList", () => {
     expect(scrollRegion.parentElement).toHaveClass("max-h-[calc(100dvh-14rem)]");
     expect(scrollRegion).not.toHaveClass("max-h-[calc(100dvh-23rem)]");
     expect(scrollRegion).not.toHaveClass("lg:max-h-none");
-    expect(scrollRegion).not.toHaveClass(
-      "[scrollbar-width:none]",
-      "[&::-webkit-scrollbar]:hidden",
-      "scrollbar-none",
-      "no-scrollbar",
-    );
+    expect(scrollRegion).not.toHaveClass("[scrollbar-width:none]");
+    expect(scrollRegion).not.toHaveClass("[&::-webkit-scrollbar]:hidden");
+    expect(scrollRegion).not.toHaveClass("scrollbar-none");
+    expect(scrollRegion).not.toHaveClass("no-scrollbar");
   });
 
   it("filters re-auth required accounts by status", async () => {

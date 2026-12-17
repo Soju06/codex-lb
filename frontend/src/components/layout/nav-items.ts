@@ -10,6 +10,7 @@ export const CORE_NAV_ITEMS = [
   { to: "/dashboard", labelKey: "nav.dashboard", requires: "dashboard:read" },
   { to: "/reports", labelKey: "nav.reports", requires: "dashboard:read" },
   { to: "/accounts", labelKey: "nav.accounts", requires: "accounts:read" },
+  { to: "/dots", labelKey: "nav.dots", requires: "accounts:read" },
   { to: "/apis", labelKey: "nav.apis", requires: "dashboard:read" },
   { to: "/settings", labelKey: "nav.settings", requires: "dashboard:read" },
 ] as const satisfies readonly NavItem[];

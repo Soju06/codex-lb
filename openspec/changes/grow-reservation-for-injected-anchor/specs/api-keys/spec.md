@@ -56,3 +56,18 @@ continue.
 
 - **WHEN** growing the reservation fails
 - **THEN** the request continues with its admitted reservation
+
+### Requirement: A cancellation during growth leaves no pre-dispatch operation behind
+
+If the request is cancelled while its reservation grows, the bridge MUST roll
+back the operation it recorded for the request before the cancellation
+propagates, because no frame was sent.
+
+#### Scenario: A cancelled growth rolls back the pre-dispatch operation
+
+- **GIVEN** a durable HTTP bridge request whose operation is recorded and whose
+  frame has not been sent
+- **WHEN** the request is cancelled while its reservation grows
+- **THEN** the recorded operation is rolled back before the cancellation
+  propagates
+- **AND** an identical retry is not refused as possibly still running

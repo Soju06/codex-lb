@@ -32789,6 +32789,116 @@ async def test_submit_race_path_anchor_grows_the_api_key_reservation_before_disp
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("operation_created", "operation_rebound", "restore_rebound"),
+    [(True, False, False), (False, True, True)],
+)
+async def test_submit_cancelled_while_growing_the_reservation_rolls_back_the_operation(
+    monkeypatch: pytest.MonkeyPatch,
+    operation_created: bool,
+    operation_rebound: bool,
+    restore_rebound: bool,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="cancelled-anchor-reservation")
+    session.durable_session_id = "durable-cancelled-anchor-reservation"
+    session.durable_owner_epoch = 3
+    session.upstream_control.retire_after_drain = True
+    session.upstream_close_attempted = True
+    send_text = AsyncMock()
+    session.upstream = cast(UpstreamWebSocket, SimpleNamespace(send_text=send_text, close=AsyncMock()))
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-cancelled-anchor-reservation",
+        model="gpt-5.6",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=proxy_service.ApiKeyUsageReservationData(
+            reservation_id="resv-cancelled-anchor",
+            key_id="key-cancelled-anchor",
+            model="gpt-5.6",
+        ),
+        started_at=time.monotonic(),
+        previous_response_id="resp-cancelled-parent",
+        awaiting_response_created=True,
+        event_queue=asyncio.Queue(),
+        request_text='{"type":"response.create","input":"same"}',
+        transport="http",
+        skip_request_log=True,
+        request_usage_budget=ApiKeyRequestUsageBudget(input_tokens=128),
+    )
+    rollback_operation = AsyncMock(return_value=True)
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            get_operation_by_fingerprint=AsyncMock(return_value=None),
+            get_operation=AsyncMock(return_value=None),
+            get_latest_completed_operation=AsyncMock(
+                side_effect=[SimpleNamespace(response_id="resp-cancelled-completed"), None]
+            ),
+            record_operation=AsyncMock(
+                return_value=SimpleNamespace(
+                    created=operation_created,
+                    rebound=operation_rebound,
+                    operation_id="operation-cancelled-anchor",
+                    state="submitted",
+                    response_id=None,
+                    event_spool_complete=False,
+                )
+            ),
+            rollback_operation_before_dispatch=rollback_operation,
+        ),
+    )
+    # The request is cancelled (the client went away) while the reservation grows.
+    monkeypatch.setattr(service, "_extend_websocket_reservation", AsyncMock(side_effect=asyncio.CancelledError()))
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings",
+        lambda: _make_app_settings(http_responses_session_bridge_instance_id="instance-cancelled-anchor"),
+    )
+    monkeypatch.setattr(service, "_http_bridge_precreated_retry_allowed", AsyncMock(return_value=True))
+    monkeypatch.setattr(service, "_http_bridge_precreated_retry_cooldown_seconds", AsyncMock(return_value=0.0))
+
+    with pytest.raises(asyncio.CancelledError):
+        await service._submit_http_bridge_request_with_handoff(
+            session,
+            request_state=request_state,
+            text_data=request_state.request_text or "{}",
+            queue_limit=8,
+            request_scope_id="scope-cancelled-anchor-reservation",
+            owned_unanchored_handoff=False,
+        )
+
+    # No frame was sent, so the recorded operation is rolled back before the
+    # cancellation propagates, and an identical retry is not fenced by it.
+    send_text.assert_not_awaited()
+    rollback_operation.assert_awaited_once()
+    rollback_call = rollback_operation.await_args
+    assert rollback_call is not None
+    assert rollback_call.kwargs == {
+        "operation_id": "operation-cancelled-anchor",
+        "session_id": "durable-cancelled-anchor-reservation",
+        "instance_id": "instance-cancelled-anchor",
+        "owner_epoch": 3,
+        "restore_rebound": restore_rebound,
+        "rebound_from_session_id": None,
+        "rebound_from_account_id": None,
+        "rebound_from_model": None,
+        "rebound_from_parent_response_id": None,
+    }
+    assert request_state.operation_created is False
+    assert request_state.operation_rebound is False
+    assert request_state.operation_registered is False
+    assert request_state.operation_rebind_required is operation_rebound
+    if operation_rebound:
+        # A restored rebound keeps its identity, so the retry rebinds it.
+        assert request_state.operation_id == "operation-cancelled-anchor"
+        assert request_state.operation_parent_response_id == "resp-cancelled-completed"
+    else:
+        assert request_state.operation_id is None
+        assert request_state.operation_parent_response_id is None
+
+
 def _injected_anchor_request_state(**overrides: Any) -> proxy_service._WebSocketRequestState:
     fields: dict[str, Any] = {
         "request_id": "req-injected-anchor-budget",

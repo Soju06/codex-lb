@@ -2382,9 +2382,6 @@ class _HTTPBridgeRequestSubmitMixin:
             )
             request_state.operation_persisted_response_id = getattr(operation, "response_id", None)
 
-        # Every anchor injection is done by now, and nothing has gone upstream.
-        await self._grow_http_bridge_reservation_for_injected_anchor(request_state)
-
         async def _cleanup_unsubmitted_recovery_claim() -> None:
             if (
                 not request_state.operation_created and not request_state.operation_rebound
@@ -2397,6 +2394,19 @@ class _HTTPBridgeRequestSubmitMixin:
                 request_enqueued=False,
                 counted_in_queue=False,
             )
+
+        # Every anchor injection is done by now, and nothing has gone upstream.
+        try:
+            await self._grow_http_bridge_reservation_for_injected_anchor(request_state)
+        except BaseException:
+            # The growth logs its own failures and keeps the admitted
+            # reservation, so only a cancellation gets here. No frame was sent:
+            # roll back the recorded operation, as the other pre-dispatch exits
+            # below do, so an identical retry is not refused as possibly still
+            # running. The cleanup task finishes even if the caller cancels again.
+            cleanup_task = scheduler_for(self).create_task(_cleanup_unsubmitted_recovery_claim())
+            await _await_task_deferring_cancellation(cleanup_task)
+            raise
 
         text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
         if request_state.response_id is not None or request_state.response_event_count > 0:

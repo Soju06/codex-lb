@@ -1887,13 +1887,16 @@ def _plan_http_bridge_pruned_capacity_closes(
     *,
     key: "_HTTPBridgeSessionKey",
     max_sessions: int,
-    pruned_sessions: Sequence["_HTTPBridgeSession"],
     sessions_to_close_before_create: list["_HTTPBridgeSession"],
 ) -> None:
-    if (
-        not pruned_sessions
-        or _http_bridge_capacity_after_planned_closes(service, sessions_to_close_before_create) < max_sessions
-    ):
+    if _http_bridge_capacity_after_planned_closes(service, sessions_to_close_before_create) < max_sessions:
+        return
+    pruned_sessions = [
+        session
+        for session in service._http_bridge_detached_sessions.values()
+        if getattr(session, "pruned_idle_close", False) and session not in sessions_to_close_before_create
+    ]
+    if not pruned_sessions:
         return
     ordered_pruned = [session for session in pruned_sessions if session.key == key] + [
         session for session in pruned_sessions if session.key != key
@@ -1901,11 +1904,7 @@ def _plan_http_bridge_pruned_capacity_closes(
     for pruned_session in ordered_pruned:
         if _http_bridge_capacity_after_planned_closes(service, sessions_to_close_before_create) < max_sessions:
             break
-        if (
-            service._http_bridge_detached_sessions.get(id(pruned_session)) is pruned_session
-            and pruned_session not in sessions_to_close_before_create
-        ):
-            sessions_to_close_before_create.append(pruned_session)
+        sessions_to_close_before_create.append(pruned_session)
 
 
 def http_bridge_activity_snapshot_nowait(service: Any) -> dict[str, int | bool]:
@@ -3012,6 +3011,7 @@ def _prune_http_bridge_sessions_locked(service: Any) -> list["_HTTPBridgeSession
     for key, evict_detail in stale_entries:
         session = service._detach_http_bridge_session_locked(key)
         if session is not None:
+            session.pruned_idle_close = True
             _log_http_bridge_event(
                 "evict_idle",
                 key,

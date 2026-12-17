@@ -449,7 +449,6 @@ class _HTTPBridgeMixin(
         force_durable_takeover_after_detach = used_session_header_fallback = False
         locally_owned_fork_key: _HTTPBridgeSessionKey | None = None
         model_transition_parent_key: _HTTPBridgeSessionKey | None = None
-        pruned_sessions_this_attempt: list[_HTTPBridgeSession] = []
 
         def bind_account_neutral_recovery_owner(session: _HTTPBridgeSession) -> None:
             nonlocal preferred_account_id
@@ -644,7 +643,6 @@ class _HTTPBridgeMixin(
                 if pruned_sessions:
                     if any(session.key == key for session in pruned_sessions):
                         force_durable_takeover = True
-                    pruned_sessions_this_attempt.extend(pruned_sessions)
                     self._schedule_http_bridge_session_closes(pruned_sessions, reason="registry_detach")
                 existing = self._http_bridge_sessions.get(key)
                 if existing is not None:
@@ -1250,7 +1248,6 @@ class _HTTPBridgeMixin(
                             self,
                             key=key,
                             max_sessions=max_sessions,
-                            pruned_sessions=pruned_sessions_this_attempt,
                             sessions_to_close_before_create=sessions_to_close_before_create,
                         )
                         _plan_http_bridge_lru_capacity_closes(

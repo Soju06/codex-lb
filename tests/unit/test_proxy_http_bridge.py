@@ -46537,6 +46537,85 @@ async def test_get_or_create_http_bridge_session_closes_pruned_aged_session_befo
 
 
 @pytest.mark.asyncio
+async def test_get_or_create_http_bridge_session_awaits_cross_request_pruned_aged_session_at_max_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    now = time.monotonic()
+    reused_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-reused-cross-request", None)
+    reused_session = _make_bridge_session(key=reused_key, key_value="sid-reused-cross-request")
+    reused_session.last_used_at = now
+    reused_session.connected_at = now - 60.0
+
+    aged_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-aged-cross-request", None)
+    aged_session = _make_bridge_session(key=aged_key, key_value="sid-aged-cross-request")
+    aged_session.last_used_at = now
+    aged_session.connected_at = now - (http_bridge_helpers_module._HTTP_BRIDGE_MAX_CONNECTION_AGE_SECONDS + 5.0)
+
+    service._http_bridge_sessions[reused_key] = reused_session
+    service._http_bridge_sessions[aged_key] = aged_session
+
+    release_aged_close = asyncio.Event()
+
+    async def slow_upstream_close() -> None:
+        await release_aged_close.wait()
+
+    aged_session.upstream = cast(UpstreamWebSocket, SimpleNamespace(close=slow_upstream_close))
+    async with service._http_bridge_lock:
+        pruned = service._prune_http_bridge_sessions_locked()
+        service._schedule_http_bridge_session_closes(pruned, reason="registry_detach")
+
+    assert [s.key for s in pruned] == [aged_key]
+    assert aged_session.pruned_idle_close is True
+
+    # Simulate another request freeing its own slot while aged_session is still closing.
+    service._http_bridge_sessions.pop(reused_key, None)
+
+    new_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-fresh-cross-request", None)
+    replacement = _make_bridge_session(key=new_key, key_value="sid-fresh-cross-request")
+
+    async def fake_create(*_args: Any, **_kwargs: Any) -> proxy_service._HTTPBridgeSession:
+        service._http_bridge_sessions[replacement.key] = replacement
+        return replacement
+
+    monkeypatch.setattr(service, "_create_http_bridge_session", fake_create)
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(proxy_service, "_http_bridge_should_wait_for_registration", AsyncMock(return_value=False))
+    monkeypatch.setattr(proxy_service, "_http_bridge_owner_instance", AsyncMock(return_value="instance-a"))
+    monkeypatch.setattr(
+        proxy_service,
+        "_active_http_bridge_instance_ring",
+        AsyncMock(return_value=("instance-a", ("instance-a",))),
+    )
+    monkeypatch.setattr(service, "_claim_durable_http_bridge_session", AsyncMock())
+
+    admit_task = asyncio.create_task(
+        service._get_or_create_http_bridge_session(
+            new_key,
+            headers={"x-codex-session-id": "sid-fresh-cross-request"},
+            affinity=proxy_service._AffinityPolicy(
+                key="sid-fresh-cross-request",
+                kind=proxy_service.StickySessionKind.CODEX_SESSION,
+            ),
+            api_key=None,
+            request_model="gpt-5.4",
+            idle_ttl_seconds=120.0,
+            max_sessions=1,
+        )
+    )
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert not admit_task.done()
+
+    release_aged_close.set()
+    resolved = await asyncio.wait_for(admit_task, timeout=1.0)
+    if service._background_cleanup_tasks:
+        await asyncio.gather(*list(service._background_cleanup_tasks))
+    assert resolved is replacement
+    assert aged_session.closed is True
+
+
+@pytest.mark.asyncio
 async def test_close_all_http_bridge_sessions_drains_deferred_reader_retirement_task(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

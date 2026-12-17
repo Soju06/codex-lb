@@ -1497,6 +1497,7 @@ class _HTTPBridgeSession:
     unanchored_reservation_id: str | None = None
     admission_waiter_count: int = 0
     active_terminal_settlement_count: int = 0
+    pruned_idle_close: bool = False
     request_service_tier: str | None = None
     catalog_omission_quota_admission: CatalogOmissionQuotaAdmission | None = None
     lifecycle_lock: anyio.Lock = field(default_factory=fast_lock)

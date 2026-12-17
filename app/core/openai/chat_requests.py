@@ -265,6 +265,8 @@ def _normalize_chat_tools(tools: list[JsonValue]) -> list[JsonValue]:
                 continue
         name = tool.get("name")
         if isinstance(name, str) and name:
+            if tool_type == "function" and tool.get("strict") is None:
+                tool = {**tool, "strict": False}
             normalized.append(tool)
     return normalized
 

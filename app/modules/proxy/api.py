@@ -157,7 +157,12 @@ from app.core.openai.images import (
     V1ImagesEditsForm,
     V1ImagesGenerationsRequest,
 )
-from app.core.openai.model_registry import UpstreamModel, get_model_registry, is_public_model
+from app.core.openai.model_registry import (
+    UpstreamModel,
+    get_model_registry,
+    is_codex_shell_command_model,
+    is_public_model,
+)
 from app.core.openai.models import (
     CompactResponsePayload,
     CompactResponseResult,
@@ -831,6 +836,36 @@ async def _capture_raw_compaction_trigger_error(request: Request) -> None:
         validate_top_level_compaction_trigger_input_shape(raw_payload)
     except ClientPayloadError as exc:
         request.state.compaction_trigger_error = exc
+
+
+async def _capture_raw_v1_compaction_trigger_error(request: Request) -> None:
+    """Reject a V1 compact input whose trigger is not the last top-level item.
+
+    ``V1ResponsesCompactRequest`` hoists trailing system/developer messages into
+    ``instructions`` and collapses duplicate terminal triggers, so a trigger
+    hidden behind a trailing developer message would otherwise be normalized
+    into a valid terminal one. Duplicate terminal triggers stay accepted.
+    """
+    try:
+        raw_payload = await request.json()
+    except (JSONDecodeError, UnicodeDecodeError, ValueError):
+        return
+    if not is_json_mapping(raw_payload):
+        return
+    input_value = raw_payload.get("input")
+    if not is_json_list(input_value):
+        return
+    trigger_seen = any(is_json_mapping(item) and item.get("type") == "compaction_trigger" for item in input_value)
+    terminal_trigger = bool(
+        input_value and is_json_mapping(input_value[-1]) and input_value[-1].get("type") == "compaction_trigger"
+    )
+    if trigger_seen and not terminal_trigger:
+        request.state.compaction_trigger_error = ClientPayloadError(
+            "compaction_trigger must appear as the final top-level input item",
+            param="input",
+            code="invalid_request_error",
+            error_type="invalid_request_error",
+        )
 
 
 def _raw_compaction_trigger_error(request: Request) -> ClientPayloadError | None:
@@ -1916,7 +1951,11 @@ async def v1_usage(
     async with get_background_session() as session:
         service = ApiKeysService(ApiKeysRepository(session), usage_repository=UsageRepository(session))
         usage = await service.get_key_usage_summary_for_self(api_key.id)
-        aggregate_limits = await _build_aggregate_credit_limits(session) if "upstream_limits" in usage_sections else {}
+        aggregate_limits = (
+            await _build_aggregate_credit_limits(session, clock=REAL_CLOCK)
+            if "upstream_limits" in usage_sections
+            else {}
+        )
         hide_upstream_limits = await _hide_upstream_quota_for_api_key_clients(api_key)
         account_pool_usage = (
             await _build_account_pool_usage(
@@ -2662,35 +2701,38 @@ def _attach_codex_usage_reset_credits(
     return replace(payload, rate_limit_reset_credits=reset_credits)
 
 
-async def _build_aggregate_credit_limits(session: AsyncSession) -> dict[str, V1UsageLimitResponse]:
+async def _build_aggregate_credit_limits(session: AsyncSession, *, clock: Clock) -> dict[str, V1UsageLimitResponse]:
     usage_repository = UsageRepository(session)
     primary_latest = await usage_repository.latest_by_account(window="primary")
     secondary_latest = await usage_repository.latest_by_account(window="secondary")
     monthly_latest = await usage_repository.latest_by_account(window="monthly")
 
-    primary_rows = [usage_history_to_window_row(entry) for entry in primary_latest.values()]
-    secondary_rows = [usage_history_to_window_row(entry) for entry in secondary_latest.values()]
-    monthly_rows = [usage_history_to_window_row(entry) for entry in monthly_latest.values()]
-    primary_rows, secondary_rows = usage_core.normalize_weekly_only_rows(primary_rows, secondary_rows)
-
-    account_ids = (
-        {row.account_id for row in primary_rows}
-        | {row.account_id for row in secondary_rows}
-        | {row.account_id for row in monthly_rows}
-    )
+    account_ids = primary_latest.keys() | secondary_latest.keys() | monthly_latest.keys()
     if not account_ids:
         return {}
 
-    account_map = {account.id: account for account in await _load_accounts_by_id(session, account_ids)}
-    if not account_map:
-        return {}
+    accounts = await _load_accounts_by_id(session, account_ids)
+    account_map = {account.id: account for account in accounts}
+    primary_rows = []
+    secondary_rows = []
+    monthly_rows = []
+    for account in accounts:
+        primary = primary_latest.get(account.id)
+        secondary = secondary_latest.get(account.id)
+        monthly = monthly_latest.get(account.id)
+        if monthly is not None and usage_core.monthly_usage_is_current(account.plan_type, primary, secondary, monthly):
+            monthly_rows.append(usage_history_to_window_row(monthly))
+            primary = usage_core.current_usage_with_long_window(primary, monthly)
+            secondary = usage_core.current_usage_with_long_window(secondary, monthly)
+        if primary is not None:
+            primary_rows.append(usage_history_to_window_row(primary))
+        if secondary is not None:
+            secondary_rows.append(usage_history_to_window_row(secondary))
 
-    active_account_ids = set(account_map)
-    primary_rows = [row for row in primary_rows if row.account_id in active_account_ids]
-    secondary_rows = [row for row in secondary_rows if row.account_id in active_account_ids]
-    monthly_rows = [row for row in monthly_rows if row.account_id in active_account_ids]
+    primary_rows, secondary_rows = usage_core.normalize_weekly_only_rows(primary_rows, secondary_rows)
     limits: dict[str, V1UsageLimitResponse] = {}
 
+    now_epoch = int(clock.time())
     for window_key, rows, label in (
         ("primary", primary_rows, "5h"),
         ("secondary", secondary_rows, "7d"),
@@ -2698,7 +2740,8 @@ async def _build_aggregate_credit_limits(session: AsyncSession) -> dict[str, V1U
     ):
         if not rows:
             continue
-        summary = usage_core.summarize_usage_window(rows, account_map, window_key)
+        current_rows = usage_core.expire_elapsed_window_rows(rows, now_epoch=now_epoch)
+        summary = usage_core.summarize_usage_window(current_rows, account_map, window_key)
         max_value = max(0, int(round(summary.capacity_credits or 0.0)))
         if max_value <= 0:
             continue
@@ -4276,7 +4319,7 @@ async def _build_codex_models_response_body(
             entry = _to_codex_model_entry(model, context_window_overrides=context_window_overrides)
             entries.append(entry)
             seen_slugs.add(slug)
-            if model.supported_in_api and entry.visibility == "list":
+            if is_public_model(model, allowed_models) and entry.visibility == "list":
                 data.append(
                     _to_model_list_item(
                         slug,
@@ -4293,7 +4336,7 @@ async def _build_codex_models_response_body(
         )
         entries.append(entry)
         seen_slugs.add(slug)
-        if model.supported_in_api and entry.visibility == "list":
+        if is_public_model(model, allowed_models) and entry.visibility == "list":
             data.append(
                 _to_model_list_item(
                     slug,
@@ -4504,9 +4547,7 @@ def _codex_model_visibility_allowed_models(api_key: ApiKeyData | None) -> set[st
 
 
 def _is_codex_backend_catalog_model(model: UpstreamModel) -> bool:
-    if model.supported_in_api:
-        return True
-    return model.raw.get("shell_type") == "shell_command"
+    return model.supported_in_api or is_codex_shell_command_model(model)
 
 
 _CODEX_WIRE_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
@@ -7637,12 +7678,16 @@ async def responses_compact(
 async def v1_responses_compact(
     request: Request,
     payload: V1ResponsesCompactRequest = Body(...),
+    _raw_trigger_validation: None = Depends(_capture_raw_v1_compaction_trigger_error),
     context: ProxyContext = Depends(get_proxy_context),
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
 ) -> Response:
     capability_transport_denial = await _required_capability_http_transport_denial(request, api_key, payload=payload)
     if capability_transport_denial is not None:
         return capability_transport_denial
+    raw_trigger_error = _raw_compaction_trigger_error(request)
+    if raw_trigger_error is not None:
+        return _logged_error_json_response(request, 400, openai_client_payload_error(raw_trigger_error))
     try:
         compact_payload = payload.to_compact_request()
     except ClientPayloadError as exc:
@@ -9485,6 +9530,7 @@ async def _log_source_chat_completion(
                 input_tokens=usage.input_tokens if usage is not None else None,
                 output_tokens=usage.output_tokens if usage is not None else None,
                 cached_input_tokens=usage.cached_input_tokens if usage is not None else None,
+                reasoning_tokens=usage.reasoning_tokens if usage is not None else None,
                 cost_usd=(
                     cost_usd_override if cost_usd_override is not None else _source_usage_cost_usd(source, model, usage)
                 ),

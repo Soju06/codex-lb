@@ -126,7 +126,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _release_http_bridge_unanchored_handoff,
 )
 from app.modules.proxy._service.http_bridge.quarantine import (
-    _http_bridge_session_key_poison_quarantined,
+    _http_bridge_session_key_has_poisoned_anchor,
     _record_http_bridge_quarantine_wedged_pending,
 )
 from app.modules.proxy._service.http_bridge.retry_circuit import (
@@ -241,7 +241,7 @@ from app.modules.proxy.affinity import (
     _sticky_key_from_turn_state_header,
 )
 from app.modules.proxy.affinity_observation import AffinityObservation
-from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
+from app.modules.proxy.api_key_usage import anchored_api_key_request_usage, estimate_api_key_request_usage
 from app.modules.proxy.continuity import is_http_bridge_account_neutral_replay
 from app.modules.proxy.durable_bridge_repository import (
     DurableBridgeAliasRegistration,
@@ -1649,6 +1649,42 @@ class _HTTPBridgeRequestSubmitMixin:
         _enforce_response_create_size_limit(request_state)
         return updated_text
 
+    async def _grow_http_bridge_reservation_for_injected_anchor(
+        self: Any,
+        request_state: _WebSocketRequestState,
+    ) -> None:
+        """Grow the API-key reservation to the budget of the anchored frame (issue #2090).
+
+        The route reserves from the client's body before the bridge runs. When
+        the bridge then injects its own ``previous_response_id``, the frame's
+        input is opaque and its budget is the conservative anchored one, so the
+        persisted reservation must grow before dispatch. A failed update keeps
+        the admitted reservation: final settlement still charges actual usage.
+        """
+        budget = request_state.request_usage_budget
+        if (
+            request_state.api_key_reservation is None
+            or not request_state.proxy_injected_previous_response_id
+            or budget is None
+            or budget == request_state.api_key_reservation_anchor_budget
+        ):
+            return
+        try:
+            await self._extend_websocket_reservation(
+                request_state.api_key_reservation,
+                request_model=request_state.model,
+                request_service_tier=request_state.requested_service_tier,
+                request_usage_budget=budget,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to grow the API key reservation for an injected anchor request_id=%s",
+                request_state.request_id,
+                exc_info=True,
+            )
+            return
+        request_state.api_key_reservation_anchor_budget = budget
+
     async def _submit_http_bridge_request(
         self: Any,
         session: "_HTTPBridgeSession",
@@ -1657,6 +1693,7 @@ class _HTTPBridgeRequestSubmitMixin:
         text_data: str,
         queue_limit: int,
         recovery_turn_state: str | None = None,
+        recovery_journal_fingerprint: str | None = None,
     ) -> None:
         request_scope_id = ensure_request_scope_id()
         owned_unanchored_handoff = session.unanchored_reservation_id == request_scope_id
@@ -1671,6 +1708,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 request_scope_id=request_scope_id,
                 owned_unanchored_handoff=owned_unanchored_handoff,
                 recovery_turn_state=recovery_turn_state,
+                recovery_journal_fingerprint=recovery_journal_fingerprint,
                 admission_claims=admission_claims,
             )
         except BaseException as exc:
@@ -1762,6 +1800,7 @@ class _HTTPBridgeRequestSubmitMixin:
         request_scope_id: str,
         owned_unanchored_handoff: bool,
         recovery_turn_state: str | None = None,
+        recovery_journal_fingerprint: str | None = None,
         admission_claims: list[tuple[float, object, int]] | None = None,
     ) -> None:
         clock = clock_for(self)
@@ -1844,7 +1883,7 @@ class _HTTPBridgeRequestSubmitMixin:
             if getattr(request_state, "durable_owner_bound_full_resend", False):
                 setattr(cooldown_error, _HTTP_BRIDGE_OWNER_BOUND_RESEND_ATTR, True)
             raise cooldown_error
-        submit_time_anchor_quarantined = _http_bridge_session_key_poison_quarantined(self, session.key)
+        submit_time_anchor_quarantined = _http_bridge_session_key_has_poisoned_anchor(self, session.key)
         submit_time_anchor_tombstoned = False
         if request_state.proxy_injected_previous_response_id and not submit_time_anchor_quarantined:
             # A remotely written abandonment tombstone arms no quarantine by
@@ -1902,7 +1941,21 @@ class _HTTPBridgeRequestSubmitMixin:
             and session.durable_session_id is not None
             and session.durable_owner_epoch is not None
         ):
-            attempt_fingerprint = durable_bridge_hash(request_state.fresh_upstream_request_text)
+            attempt_fingerprint = recovery_journal_fingerprint
+            if attempt_fingerprint is None:
+                # An unchanged, already-unanchored submit needs no separate canonical body.
+                if (
+                    request_state.previous_response_id is not None
+                    or request_state.fresh_upstream_request_text != text_data
+                ):
+                    raise ProxyResponseError(
+                        502,
+                        openai_error(
+                            "bridge_continuity_persistence_failed",
+                            "HTTP responses recovery requires a canonical request fingerprint; retry the request.",
+                        ),
+                    )
+                attempt_fingerprint = durable_bridge_hash(text_data)
             try:
                 attempt = await self._durable_bridge.record_recovery_attempt(
                     session_id=session.durable_session_id,
@@ -2104,6 +2157,9 @@ class _HTTPBridgeRequestSubmitMixin:
                         hard_turn_chain_advanced = True
                         text_data = _text_with_previous_response_id(text_data, terminal_hard_turn_response_id)
                         request_state.request_text = text_data
+                        request_state.request_usage_budget = anchored_api_key_request_usage(
+                            request_state.request_usage_budget
+                        )
                         _bind_http_bridge_proxy_injected_anchor(
                             self,
                             request_state,
@@ -2157,6 +2213,9 @@ class _HTTPBridgeRequestSubmitMixin:
                             if completed_response_id and completed_response_id != request_state.previous_response_id:
                                 text_data = _text_with_previous_response_id(text_data, completed_response_id)
                                 request_state.request_text = text_data
+                                request_state.request_usage_budget = anchored_api_key_request_usage(
+                                    request_state.request_usage_budget
+                                )
                                 _bind_http_bridge_proxy_injected_anchor(
                                     self,
                                     request_state,
@@ -2352,6 +2411,19 @@ class _HTTPBridgeRequestSubmitMixin:
                 request_enqueued=False,
                 counted_in_queue=False,
             )
+
+        # Every anchor injection is done by now, and nothing has gone upstream.
+        try:
+            await self._grow_http_bridge_reservation_for_injected_anchor(request_state)
+        except BaseException:
+            # The growth logs its own failures and keeps the admitted
+            # reservation, so only a cancellation gets here. No frame was sent:
+            # roll back the recorded operation, as the other pre-dispatch exits
+            # below do, so an identical retry is not refused as possibly still
+            # running. The cleanup task finishes even if the caller cancels again.
+            cleanup_task = scheduler_for(self).create_task(_cleanup_unsubmitted_recovery_claim())
+            await _await_task_deferring_cancellation(cleanup_task)
+            raise
 
         text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
         if request_state.response_id is not None or request_state.response_event_count > 0:
@@ -2916,6 +2988,12 @@ class _HTTPBridgeRequestSubmitMixin:
                                     _extract_model_class(session.request_model) if session.request_model else None
                                 ),
                             )
+                            # Like the denied-anchor fence above, this check
+                            # runs before the pending-request enqueue and the
+                            # upstream send, so the replay never left the
+                            # proxy. Mark it as our own refusal so a native
+                            # Codex client gets the 503 instead of an empty
+                            # 200 (issue #2388).
                             raise ProxyResponseError(
                                 503,
                                 openai_error(
@@ -2925,6 +3003,7 @@ class _HTTPBridgeRequestSubmitMixin:
                                     ),
                                 ),
                                 retry_after_seconds=suppressed_retry_after_seconds,
+                                local_pre_dispatch_refusal=True,
                             )
                     async with session.pending_lock:
                         session.pending_requests.append(request_state)

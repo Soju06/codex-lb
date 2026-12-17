@@ -755,6 +755,20 @@ class ApiKeysRepository:
                 )
             )
 
+    async def update_reservation_item_reserved_delta(
+        self,
+        reservation_id: str,
+        *,
+        limit_id: int,
+        reserved_delta: int,
+    ) -> None:
+        await self._session.execute(
+            update(ApiKeyUsageReservationItem)
+            .where(ApiKeyUsageReservationItem.reservation_id == reservation_id)
+            .where(ApiKeyUsageReservationItem.limit_id == limit_id)
+            .values(reserved_delta=reserved_delta)
+        )
+
     async def get_usage_reservation(self, reservation_id: str) -> UsageReservationData | None:
         result = await self._session.execute(
             select(ApiKeyUsageReservation)

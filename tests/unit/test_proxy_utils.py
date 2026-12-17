@@ -10423,7 +10423,7 @@ async def test_stream_responses_websocket_normalizes_typeless_error_as_terminal(
     assert failed_error["message"] == "No tool output found for function call call_missing."
     assert failed_error["param"] == "input"
     assert isinstance(events[1], ParsedSseBlock)
-    assert events[1].response_id_is_local is True
+    assert events[1].response_id_is_local is False
     assert events[1].is_local is False
     assert websocket._index == 2
 
@@ -11053,7 +11053,77 @@ async def test_stream_responses_websocket_rejects_oversized_response_create_befo
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.payload["error"]["code"] == "payload_too_large"
+    assert "computer_screenshot" not in exc_info.value.payload["error"]["message"]
     assert session.ws_calls == []
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_websocket_oversize_error_names_hosted_screenshot(monkeypatch):
+    """Slimming leaves a hosted computer screenshot in place, so the 400 names it (#1950)."""
+
+    class Settings:
+        upstream_base_url = "https://chatgpt.com/backend-api"
+        upstream_connect_timeout_seconds = 8.0
+        stream_idle_timeout_seconds = 45.0
+        trace_channels = frozenset()
+        proxy_request_budget_seconds = 75.0
+
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: Settings())
+    monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_start", lambda **kwargs: None)
+    monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_complete", lambda **kwargs: None)
+    monkeypatch.setattr(proxy_module, "_UPSTREAM_RESPONSE_CREATE_WARN_BYTES", 64, raising=False)
+    monkeypatch.setattr(proxy_module, "_UPSTREAM_RESPONSE_CREATE_MAX_BYTES", 256, raising=False)
+
+    screenshot = {"type": "computer_screenshot", "image_url": "data:image/png;base64," + "A" * 512}
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.1",
+            "instructions": "hi",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+                {"type": "computer_call", "call_id": "call-screenshot", "action": {"type": "screenshot"}},
+                {"type": "computer_call_output", "call_id": "call-screenshot", "output": screenshot},
+            ],
+        }
+    )
+    session = _WsSession(_WsResponse([]))
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        _ = [
+            event
+            async for event in proxy_module.stream_responses(
+                payload,
+                headers={},
+                access_token="token",
+                account_id="acc_1",
+                session=cast(proxy_module.aiohttp.ClientSession, session),
+                raise_for_status=True,
+                upstream_stream_transport_override="websocket",
+            )
+        ]
+
+    assert exc_info.value.status_code == 400
+    error = exc_info.value.payload["error"]
+    assert error["code"] == "payload_too_large"
+    assert error["param"] == "input"
+    assert "response.create is too large for upstream websocket" in error["message"]
+    assert openai_requests_module.hosted_computer_screenshot_note(1, slimmer="codex-lb") in error["message"]
+    assert session.ws_calls == []
+
+
+def test_request_text_hosted_screenshot_count_parses_only_named_screenshots():
+    from app.modules.proxy._service.response_create import _request_text_hosted_screenshot_count
+
+    screenshot_item = {
+        "type": "computer_call_output",
+        "call_id": "call-screenshot",
+        "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,AAAA"},
+    }
+
+    assert _request_text_hosted_screenshot_count(json.dumps({"input": [screenshot_item, screenshot_item]})) == 2
+    assert _request_text_hosted_screenshot_count(json.dumps({"input": [{"role": "user", "content": "hi"}]})) == 0
+    assert _request_text_hosted_screenshot_count('{"input": ["computer_screenshot" truncated') == 0
+    assert _request_text_hosted_screenshot_count(json.dumps(["computer_screenshot"])) == 0
 
 
 @pytest.mark.asyncio
@@ -12498,7 +12568,7 @@ async def test_stream_codex_websocket_events_preserves_error_origin_when_normali
     if enforce_sdk:
         assert event_type == "response.failed"
         assert isinstance(event_block, ParsedSseBlock)
-        assert event_block.response_id_is_local is True
+        assert event_block.response_id_is_local is False
         assert event_block.is_local is False
     else:
         assert parse_sse_data_json(event_block) == raw_payload
@@ -31497,6 +31567,105 @@ async def test_prepare_websocket_response_create_request_retires_injected_anchor
 
 
 @pytest.mark.asyncio
+async def test_prepare_websocket_response_create_request_sanitizes_injected_anchor_tool_search_fresh_retry(
+    monkeypatch,
+):
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    reserve_usage = AsyncMock(return_value=None)
+    api_key = ApiKeyData(
+        id="key_ws_injected_tool_search_replay",
+        name="ws-injected-tool-search-replay",
+        key_prefix="sk-ws-injected-tool-search",
+        allowed_models=["gpt-5.1"],
+        enforced_model=None,
+        enforced_reasoning_effort=None,
+        enforced_service_tier=None,
+        expires_at=None,
+        is_active=True,
+        created_at=utcnow(),
+        last_used_at=None,
+    )
+
+    class Settings:
+        trace_channels = frozenset()
+        openai_prompt_cache_key_derivation_enabled = True
+
+    historical_input: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "old question"}]},
+        {
+            "type": "tool_search_call",
+            "id": "tsc_injected_replay",
+            "call_id": "call_search_injected",
+            "arguments": {"query": "codex-lb"},
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "id": "tso_injected_replay",
+            "call_id": "call_search_injected",
+            "tools": [],
+            "status": "completed",
+        },
+    ]
+    replay_safe_historical_input: list[JsonValue] = [
+        historical_input[0],
+        {
+            "type": "tool_search_call",
+            "call_id": "call_search_injected",
+            "arguments": {"query": "codex-lb"},
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search_injected",
+            "tools": [],
+            "status": "completed",
+        },
+    ]
+    new_input: JsonValue = {"role": "user", "content": [{"type": "input_text", "text": "next question"}]}
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_input_count=len(historical_input),
+        last_completed_response_id="resp_completed_tool_search_anchor",
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(historical_input),
+    )
+
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
+    monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", reserve_usage)
+    monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
+
+    prepared = await service._prepare_websocket_response_create_request(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "input": [*historical_input, new_input],
+        },
+        headers={"session_id": "turn_ws_injected_tool_search"},
+        codex_session_affinity=True,
+        openai_cache_affinity=True,
+        sticky_threads_enabled=False,
+        openai_cache_affinity_max_age_seconds=300,
+        api_key=api_key,
+        continuity_state=continuity_state,
+    )
+
+    upstream_payload = json.loads(prepared.text_data)
+    assert upstream_payload["previous_response_id"] == "resp_completed_tool_search_anchor"
+    assert upstream_payload["input"] == [new_input]
+    assert prepared.request_state.proxy_injected_previous_response_id is True
+    assert prepared.request_state.fresh_upstream_request_is_retry_safe is True
+    assert prepared.request_state.fresh_upstream_request_text is not None
+    fresh_payload = json.loads(prepared.request_state.fresh_upstream_request_text)
+    assert "previous_response_id" not in fresh_payload
+    assert fresh_payload["input"] == [*replay_safe_historical_input, new_input]
+    assert (
+        proxy_service._prepare_websocket_request_state_for_account_switch(prepared.request_state)
+        == prepared.request_state.request_text
+    )
+    assert prepared.request_state.previous_response_id is None
+
+
+@pytest.mark.asyncio
 async def test_prepare_websocket_goal_restart_keeps_full_resend_without_injected_anchor(monkeypatch):
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
@@ -31652,6 +31821,37 @@ async def test_prepare_websocket_response_create_request_captures_client_full_re
 
     full_resend_input: list[JsonValue] = [
         {"role": "user", "content": [{"type": "input_text", "text": "old question"}]},
+        {
+            "type": "tool_search_call",
+            "id": "tsc_replay",
+            "call_id": "call_search",
+            "arguments": {"query": "codex-lb"},
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "id": "tso_replay",
+            "call_id": "call_search",
+            "tools": [],
+            "status": "completed",
+        },
+        {"role": "assistant", "content": [{"type": "output_text", "text": "old answer"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "next question"}]},
+    ]
+    replay_safe_full_resend_input: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "old question"}]},
+        {
+            "type": "tool_search_call",
+            "call_id": "call_search",
+            "arguments": {"query": "codex-lb"},
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search",
+            "tools": [],
+            "status": "completed",
+        },
         {"role": "assistant", "content": [{"type": "output_text", "text": "old answer"}]},
         {"role": "user", "content": [{"type": "input_text", "text": "next question"}]},
     ]
@@ -31684,13 +31884,195 @@ async def test_prepare_websocket_response_create_request_captures_client_full_re
 
     upstream_payload = json.loads(prepared.text_data)
     assert upstream_payload["previous_response_id"] == "resp_client_anchor"
-    assert upstream_payload["input"] == full_resend_input
+    assert upstream_payload["input"] == replay_safe_full_resend_input
     assert prepared.request_state.previous_response_id == "resp_client_anchor"
     assert prepared.request_state.fresh_upstream_request_is_retry_safe is True
     assert prepared.request_state.fresh_upstream_request_text is not None
     fresh_payload = json.loads(prepared.request_state.fresh_upstream_request_text)
     assert "previous_response_id" not in fresh_payload
+    assert fresh_payload["input"] == replay_safe_full_resend_input
+
+
+@pytest.mark.asyncio
+async def test_prepare_websocket_response_create_request_keeps_full_fresh_retry_after_prefix_trim(monkeypatch):
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    reserve_usage = AsyncMock(return_value=None)
+    api_key = ApiKeyData(
+        id="key_ws_client_full_resend_trim",
+        name="ws-client-full-resend-trim",
+        key_prefix="sk-ws-full-trim",
+        allowed_models=["gpt-5.1"],
+        enforced_model=None,
+        enforced_reasoning_effort=None,
+        enforced_service_tier=None,
+        expires_at=None,
+        is_active=True,
+        created_at=utcnow(),
+        last_used_at=None,
+    )
+
+    class Settings:
+        trace_channels = frozenset()
+        openai_prompt_cache_key_derivation_enabled = True
+
+    function_call = cast(
+        JsonValue,
+        {
+            "type": "function_call",
+            "name": "shell_command",
+            "call_id": "call_prefix_trim",
+            "arguments": "{}",
+        },
+    )
+    function_call_output = cast(
+        JsonValue,
+        {
+            "type": "function_call_output",
+            "call_id": "call_prefix_trim",
+            "output": "ok",
+        },
+    )
+    next_input = cast(JsonValue, {"role": "user", "content": [{"type": "input_text", "text": "continue"}]})
+    full_resend_input: list[JsonValue] = [function_call, function_call_output, next_input]
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_input_count=1,
+        last_completed_response_id="resp_client_anchor",
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items([function_call]),
+        last_completed_input_covers_context=True,
+    )
+
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
+    monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", reserve_usage)
+    monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
+
+    prepared = await service._prepare_websocket_response_create_request(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "previous_response_id": "resp_client_anchor",
+            "input": full_resend_input,
+        },
+        headers={"session_id": "turn_ws_client_full_resend_trim"},
+        codex_session_affinity=True,
+        openai_cache_affinity=True,
+        sticky_threads_enabled=False,
+        openai_cache_affinity_max_age_seconds=300,
+        api_key=api_key,
+        continuity_state=continuity_state,
+    )
+
+    upstream_payload = json.loads(prepared.text_data)
+    assert upstream_payload["previous_response_id"] == "resp_client_anchor"
+    assert upstream_payload["input"] == [function_call_output, next_input]
+    assert prepared.request_state.fresh_upstream_request_is_retry_safe is True
+    assert prepared.request_state.fresh_upstream_request_text is not None
+    fresh_payload = json.loads(prepared.request_state.fresh_upstream_request_text)
+    assert "previous_response_id" not in fresh_payload
     assert fresh_payload["input"] == full_resend_input
+
+
+@pytest.mark.asyncio
+async def test_prepare_websocket_response_create_request_sanitizes_tool_search_ids_before_fresh_retry(
+    monkeypatch,
+):
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    reserve_usage = AsyncMock(return_value=None)
+    api_key = ApiKeyData(
+        id="key_ws_tool_search_full_resend_trim",
+        name="ws-tool-search-full-resend-trim",
+        key_prefix="sk-ws-tool-search-full-trim",
+        allowed_models=["gpt-5.1"],
+        enforced_model=None,
+        enforced_reasoning_effort=None,
+        enforced_service_tier=None,
+        expires_at=None,
+        is_active=True,
+        created_at=utcnow(),
+        last_used_at=None,
+    )
+
+    class Settings:
+        trace_channels = frozenset()
+        openai_prompt_cache_key_derivation_enabled = True
+
+    tool_search_call = cast(
+        JsonValue,
+        {
+            "type": "tool_search_call",
+            "id": "tsc_replayed",
+            "call_id": "call_search_trim",
+            "arguments": {"query": "codex-lb"},
+            "status": "completed",
+        },
+    )
+    tool_search_output = cast(
+        JsonValue,
+        {
+            "type": "tool_search_output",
+            "id": "tso_replayed",
+            "call_id": "call_search_trim",
+            "tools": [],
+            "status": "completed",
+        },
+    )
+    expected_tool_search_call = cast(
+        JsonValue,
+        {
+            "type": "tool_search_call",
+            "call_id": "call_search_trim",
+            "arguments": {"query": "codex-lb"},
+            "status": "completed",
+        },
+    )
+    expected_tool_search_output = cast(
+        JsonValue,
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search_trim",
+            "tools": [],
+            "status": "completed",
+        },
+    )
+    next_input = cast(JsonValue, {"role": "user", "content": [{"type": "input_text", "text": "continue"}]})
+    full_resend_input: list[JsonValue] = [tool_search_call, tool_search_output, next_input]
+    replay_safe_full_resend_input = [expected_tool_search_call, expected_tool_search_output, next_input]
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_input_count=1,
+        last_completed_response_id="resp_client_anchor",
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items([tool_search_call]),
+        last_completed_input_covers_context=True,
+    )
+
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
+    monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", reserve_usage)
+    monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
+
+    prepared = await service._prepare_websocket_response_create_request(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "previous_response_id": "resp_client_anchor",
+            "input": full_resend_input,
+        },
+        headers={"session_id": "turn_ws_tool_search_full_resend_trim"},
+        codex_session_affinity=True,
+        openai_cache_affinity=True,
+        sticky_threads_enabled=False,
+        openai_cache_affinity_max_age_seconds=300,
+        api_key=api_key,
+        continuity_state=continuity_state,
+    )
+
+    upstream_payload = json.loads(prepared.text_data)
+    assert upstream_payload["previous_response_id"] == "resp_client_anchor"
+    assert upstream_payload["input"] == [expected_tool_search_output, next_input]
+    assert prepared.request_state.fresh_upstream_request_is_retry_safe is True
+    assert prepared.request_state.fresh_upstream_request_text is not None
+    fresh_payload = json.loads(prepared.request_state.fresh_upstream_request_text)
+    assert "previous_response_id" not in fresh_payload
+    assert fresh_payload["input"] == replay_safe_full_resend_input
 
 
 @pytest.mark.asyncio
@@ -31823,6 +32205,42 @@ def test_websocket_client_previous_response_full_resend_retry_allows_self_contai
         proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
             previous_response_id="resp_client_anchor",
             input_value=self_contained_tool_history,
+            continuity_state=continuity_state,
+        )
+        is True
+    )
+
+
+def test_websocket_client_previous_response_full_resend_retry_allows_tool_search_history() -> None:
+    self_contained_tool_search_history: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "search tools"}]},
+        {
+            "type": "tool_search_call",
+            "call_id": "call_search",
+            "arguments": {"query": "mcp tools"},
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search",
+            "tools": [{"type": "function", "name": "tool_search"}],
+            "status": "completed",
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_input_count=1,
+        last_completed_response_id="resp_client_anchor",
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(
+            self_contained_tool_search_history[:1]
+        ),
+        last_completed_input_covers_context=True,
+    )
+
+    assert (
+        proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
+            previous_response_id="resp_client_anchor",
+            input_value=self_contained_tool_search_history,
             continuity_state=continuity_state,
         )
         is True
@@ -54137,6 +54555,219 @@ def test_trim_websocket_previous_response_input_items_handles_apply_patch_replay
     assert trimmed == input_items[2:]
 
 
+def test_trim_http_bridge_previous_response_input_items_handles_tool_search_replay():
+    input_items: list[JsonValue] = [
+        {
+            "type": "tool_search_call",
+            "id": "tsc_replay",
+            "call_id": "call_search_1",
+            "arguments": {},
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "id": "tso_replay",
+            "call_id": "call_search_1",
+            "tools": [],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+
+    trimmed = proxy_service._trim_http_bridge_previous_response_input_items(input_items)
+
+    assert trimmed == [
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search_1",
+            "tools": [],
+        },
+        input_items[2],
+    ]
+
+
+def test_trim_http_bridge_previous_response_input_items_strips_output_first_tool_search_id():
+    input_items: list[JsonValue] = [
+        {
+            "type": "tool_search_output",
+            "id": "tso_replay",
+            "call_id": "call_search_1",
+            "tools": [],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+
+    trimmed = proxy_service._trim_http_bridge_previous_response_input_items(input_items)
+
+    assert len(trimmed) == len(input_items)
+    assert trimmed == [
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search_1",
+            "tools": [],
+        },
+        input_items[1],
+    ]
+
+
+def test_trim_websocket_previous_response_input_items_handles_tool_search_replay():
+    input_items: list[JsonValue] = [
+        {
+            "type": "tool_search_call",
+            "id": "tsc_replay",
+            "call_id": "call_search_1",
+            "arguments": {},
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "id": "tso_replay",
+            "call_id": "call_search_1",
+            "tools": [],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+
+    trimmed = proxy_service._trim_websocket_previous_response_input_items(input_items)
+
+    assert trimmed == [
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search_1",
+            "tools": [],
+        },
+        input_items[2],
+    ]
+
+
+@pytest.mark.parametrize(
+    "trim",
+    [
+        proxy_service._trim_http_bridge_previous_response_input_items,
+        proxy_service._trim_websocket_previous_response_input_items,
+    ],
+)
+@pytest.mark.parametrize(
+    "pair_items",
+    [
+        [
+            {"type": "tool_search_call", "id": "call_a", "call_id": "same", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_call", "id": "call_b", "call_id": "same", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_output", "id": "out_a", "call_id": "same", "tools": []},
+        ],
+        [
+            {"type": "tool_search_call", "id": "call_a", "call_id": "same", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_output", "id": "out_a", "call_id": "same", "tools": []},
+            {"type": "tool_search_output", "id": "out_b", "call_id": "same", "tools": []},
+        ],
+        [
+            {"type": "tool_search_call", "id": "call_a", "call_id": "expected", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_output", "id": "out_a", "call_id": "other", "tools": []},
+        ],
+        [
+            {"type": "tool_search_call", "id": "call_a", "call_id": "first", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_call", "id": "call_b", "call_id": "second", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_output", "id": "out_b", "call_id": "second", "tools": []},
+            {"type": "tool_search_output", "id": "out_a", "call_id": "first", "tools": []},
+        ],
+    ],
+    ids=["duplicate-call", "duplicate-output", "unmatched-output", "misordered-output"],
+)
+def test_tool_search_trim_keeps_ambiguous_pairs(
+    trim: Callable[[list[JsonValue]], list[JsonValue]],
+    pair_items: list[JsonValue],
+) -> None:
+    following_input: JsonValue = {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}
+    input_items: list[JsonValue] = [*pair_items, following_input]
+
+    trimmed = trim(input_items)
+
+    expected = [
+        {key: value for key, value in item.items() if key != "id"}
+        if isinstance(item, dict) and item.get("type") in {"tool_search_call", "tool_search_output"}
+        else item
+        for item in input_items
+    ]
+    assert trimmed == expected
+
+
+def test_tool_search_trim_accepts_multiple_ordered_pairs() -> None:
+    input_items: list[JsonValue] = [
+        {"type": "tool_search_call", "id": "call_a", "call_id": "first", "arguments": {}, "status": "completed"},
+        {"type": "tool_search_call", "id": "call_b", "call_id": "second", "arguments": {}, "status": "completed"},
+        {"type": "tool_search_output", "id": "out_a", "call_id": "first", "tools": []},
+        {"type": "tool_search_output", "id": "out_b", "call_id": "second", "tools": []},
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+
+    trimmed = proxy_service._trim_http_bridge_previous_response_input_items(input_items)
+
+    assert trimmed == [
+        {"type": "tool_search_output", "call_id": "first", "tools": []},
+        {"type": "tool_search_output", "call_id": "second", "tools": []},
+        input_items[4],
+    ]
+
+
+@pytest.mark.parametrize(
+    "trim",
+    [
+        proxy_service._trim_http_bridge_previous_response_input_items,
+        proxy_service._trim_websocket_previous_response_input_items,
+    ],
+)
+@pytest.mark.parametrize("malformed_item", ["call", "output"])
+def test_tool_search_trim_rejects_non_string_status(
+    trim: Callable[[list[JsonValue]], list[JsonValue]],
+    malformed_item: str,
+) -> None:
+    call: dict[str, JsonValue] = {
+        "type": "tool_search_call",
+        "call_id": "call_search_1",
+        "arguments": {},
+        "status": "completed",
+    }
+    output: dict[str, JsonValue] = {
+        "type": "tool_search_output",
+        "call_id": "call_search_1",
+        "tools": [],
+    }
+    if malformed_item == "call":
+        call["status"] = []
+    else:
+        output["status"] = []
+    input_items: list[JsonValue] = [
+        call,
+        output,
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+
+    assert trim(input_items) == input_items
+
+
+def test_trim_websocket_previous_response_input_items_strips_output_first_tool_search_id():
+    input_items: list[JsonValue] = [
+        {
+            "type": "tool_search_output",
+            "id": "tso_replay",
+            "call_id": "call_search_1",
+            "tools": [],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+
+    trimmed = proxy_service._trim_websocket_previous_response_input_items(input_items)
+
+    assert len(trimmed) == len(input_items)
+    assert trimmed == [
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search_1",
+            "tools": [],
+        },
+        input_items[1],
+    ]
+
+
 def test_prepare_response_bridge_request_state_keeps_unconfirmed_missing_tool_output_history():
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
@@ -59709,7 +60340,7 @@ def test_normalize_stream_payload_for_http_block_still_rewrites_error_frames():
     assert normalized_type == "response.failed"
     assert '"boom"' in normalized_block
     assert isinstance(normalized_block, ParsedSseBlock)
-    assert normalized_block.response_id_is_local is True
+    assert normalized_block.response_id_is_local is False
     assert normalized_block.is_local is False
 
 
@@ -62494,6 +63125,46 @@ async def _collect_keyed_burst_stream(
 
 
 @pytest.mark.asyncio
+async def test_stream_responses_keyed_model_not_found_429_skips_burst_cooldown(monkeypatch):
+    clock = VirtualClock(monotonic_value=5_000.0)
+    account = _make_account("acc_burst_keyed_model_not_found")
+    service, scheduler, api_key, reservation = _keyed_burst_stream_service(
+        monkeypatch, account_id=account.id, clock=clock
+    )
+    monkeypatch.setattr(
+        service._load_balancer,
+        "select_account",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    stream_attempts = 0
+    message = "The model `gpt-5.5` does not exist or you do not have access to it."
+
+    async def fake_stream(payload, headers, access_token, account_id, *args, **kwargs):
+        nonlocal stream_attempts
+        del payload, headers, access_token, account_id, args, kwargs
+        stream_attempts += 1
+        raise proxy_module.ProxyResponseError(
+            429,
+            proxy_module.openai_error("model_not_found", message, error_type="invalid_request_error"),
+        )
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(proxy_service, "core_stream_responses", fake_stream)
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await _collect_keyed_burst_stream(
+            service, _burst_payload(_BURST_OWNER_BOUND_INPUT), api_key=api_key, reservation=reservation
+        )
+
+    assert exc_info.value.status_code == 429
+    assert stream_attempts == 1
+    assert scheduler.sleeps == []
+    runtime = service._load_balancer._runtime.get(account.id)
+    assert runtime is None or runtime.burst_backoff_until is None
+    assert runtime is None or runtime.error_count == 0
+
+
+@pytest.mark.asyncio
 async def test_stream_responses_keyed_owner_bound_burst_429_engages_cooldown_before_wait_and_leaves_no_penalty(
     monkeypatch,
 ):
@@ -62998,3 +63669,374 @@ async def test_compact_responses_native_dispatch_timeout_surfaces_account_neutra
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert request_logs.calls[0]["error_code"] == "proxy_network_unavailable"
     assert request_logs.calls[0]["account_id"] == account_one.id
+
+
+@pytest.mark.asyncio
+async def test_compact_responses_http_500_model_not_found_non_neutral_stays_on_owner(monkeypatch):
+    """An HTTP 500 carrying model_not_found must not take generic 500 retries on a non-neutral compact request."""
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    owner = _make_account("acc_compact_500_mnf_a")
+    sibling = _make_account("acc_compact_500_mnf_b")
+    attempts: list[str] = []
+    handle_stream_error = AsyncMock()
+    compact_error = proxy_module.ProxyResponseError(
+        500,
+        proxy_module.openai_error("model_not_found", "Model unavailable", error_type="invalid_request_error"),
+    )
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        service,
+        "_select_account_with_budget_compatible",
+        AsyncMock(
+            side_effect=lambda *_a, **kw: AccountSelection(
+                account=owner if owner.id not in kw["exclude_account_ids"] else sibling, error_message=None
+            )
+        ),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(side_effect=lambda a, **_kw: a))
+
+    async def fake_compact(_req_payload, _req_headers, _access_token, account_id, *_a, **_kw):
+        attempts.append(account_id)
+        raise compact_error
+
+    monkeypatch.setattr(proxy_service, "core_compact_responses", fake_compact)
+    monkeypatch.setattr(service, "_handle_stream_error", handle_stream_error)
+
+    payload = ResponsesCompactRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": [{"type": "reasoning", "id": "rs_bound", "summary": [], "encrypted_content": "enc_1"}],
+        }
+    )
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service.compact_responses(payload, {"session_id": "sid-compact-500-mnf"})
+
+    assert exc_info.value is compact_error
+    assert attempts == [owner.id]
+    handle_stream_error.assert_awaited_once()
+    assert handle_stream_error.await_args is not None
+    assert handle_stream_error.await_args.args[2] == "model_not_found"
+
+
+@pytest.mark.asyncio
+async def test_probe_stream_startup_error_skips_sse_comment_before_error_or_event() -> None:
+    """Leading SSE comments must not finalize HTTP 200 before a replacement HTTP 404 or real event."""
+
+    async def comment_then_404() -> AsyncIterator[str]:
+        yield ": keepalive\n\n"
+        raise proxy_module.ProxyResponseError(
+            404,
+            proxy_module.openai_error("model_not_found", "Missing model", error_type="invalid_request_error"),
+        )
+
+    _empty, err = await proxy_api._probe_stream_startup_error(comment_then_404(), timeout_seconds=1.0)
+    assert isinstance(err, proxy_module.ProxyResponseError)
+    assert err.status_code == 404
+
+    async def comment_then_event() -> AsyncIterator[str]:
+        yield ": keepalive\n\n"
+        yield 'data: {"type":"response.created","response":{"id":"resp_after_comment"}}\n\n'
+
+    probed, ok_err = await proxy_api._probe_stream_startup_error(comment_then_event(), timeout_seconds=1.0)
+    assert ok_err is None
+    blocks = [block async for block in probed]
+    assert blocks[0] == ": keepalive\n\n"
+    assert '"response.created"' in blocks[1]
+
+
+@pytest.mark.asyncio
+async def test_stream_with_retry_http_500_model_not_found_preserves_model_rejection_path(monkeypatch):
+    """HTTP 500 with code=model_not_found must not take generic HTTP 500 retries or record server_error."""
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    acc_a = _make_account("acc_stream_500_mnf_a")
+    acc_b = _make_account("acc_stream_500_mnf_b")
+    attempts: list[str] = []
+    recorded_codes: list[str] = []
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 3)
+
+    async def select_account(_deadline: float, **kwargs: object) -> AccountSelection:
+        excluded = cast(set[str], kwargs["exclude_account_ids"])
+        for candidate in (acc_a, acc_b):
+            if candidate.id not in excluded:
+                return AccountSelection(account=candidate, error_message=None)
+        return AccountSelection(account=None, error_message="No accounts", error_code="no_accounts")
+
+    async def fake_stream_once(account: Account, *_a, **_kw):
+        attempts.append(account.id)
+        if account.id == acc_a.id:
+            raise proxy_module.ProxyResponseError(
+                500,
+                proxy_module.openai_error("model_not_found", "Model unavailable", error_type="invalid_request_error"),
+            )
+        yield 'data: {"type":"response.completed","response":{"id":"resp_500_mnf_ok"}}\n\n'
+
+    async def capture_health(account, error, code, **_kw):
+        del account, error
+        recorded_codes.append(code)
+
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(side_effect=lambda a, **_kw: a))
+    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+    monkeypatch.setattr(service, "_handle_stream_error", capture_health)
+
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.4", "instructions": "hi", "input": [], "stream": True})
+    chunks = [
+        c
+        async for c in service._stream_with_retry(
+            payload,
+            {},
+            codex_session_affinity=False,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            request_transport="http",
+            upstream_stream_transport_override="http",
+        )
+    ]
+    assert attempts == [acc_a.id, acc_b.id]
+    assert recorded_codes == ["model_not_found"]
+    assert '"response.completed"' in chunks[-1]
+
+
+@pytest.mark.asyncio
+async def test_stream_with_retry_post_refresh_local_idle_timeout_does_not_failover(monkeypatch):
+    """Post-refresh local stream_idle_timeout must retain prior handling and not replay on another account."""
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    acc_a = _make_account("acc_post_refresh_idle_a")
+    acc_b = _make_account("acc_post_refresh_idle_b")
+    attempts: list[str] = []
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 3)
+
+    async def select_account(_deadline: float, **kwargs: object) -> AccountSelection:
+        excluded = cast(set[str], kwargs["exclude_account_ids"])
+        for candidate in (acc_a, acc_b):
+            if candidate.id not in excluded:
+                return AccountSelection(account=candidate, error_message=None)
+        return AccountSelection(account=None, error_message="No accounts", error_code="no_accounts")
+
+    async def fake_stream_once(account: Account, *_a, **_kw):
+        attempts.append(account.id)
+        if len(attempts) == 1:
+            raise proxy_module.ProxyResponseError(401, proxy_module.openai_error("invalid_api_key", "expired"))
+        raise streaming_retry_module._RetryableStreamError(
+            "stream_idle_timeout",
+            UpstreamError(message="Local idle timeout"),
+            exclude_account=True,
+            is_local=True,
+        )
+        yield ""  # pragma: no cover
+
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(side_effect=lambda a, **_kw: a))
+    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.4", "instructions": "hi", "input": [], "stream": True})
+    with pytest.raises(streaming_retry_module._RetryableStreamError) as exc_info:
+        async for _ in service._stream_with_retry(
+            payload,
+            {},
+            codex_session_affinity=False,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            request_transport="http",
+            upstream_stream_transport_override="http",
+        ):
+            pass
+    assert exc_info.value.code == "stream_idle_timeout"
+    assert attempts == [acc_a.id, acc_a.id]
+
+
+@pytest.mark.asyncio
+async def test_normalize_public_responses_stream_rebases_replay_before_terminal_collision() -> None:
+    """Two anonymous text deltas followed by response.failed at seq=6 must keep both deltas without duplicate seq."""
+
+    async def stream() -> AsyncIterator[str]:
+        yield proxy_api.format_sse_event(
+            {
+                "type": "response.output_text.delta",
+                "delta": "A",
+                "sequence_number": 5,
+            }
+        )
+        yield proxy_api.format_sse_event({"type": "response.output_text.delta", "delta": "B"})
+        yield proxy_api.format_sse_event(
+            {
+                "type": "response.failed",
+                "sequence_number": 6,
+                "response": {
+                    "id": "resp_collision",
+                    "status": "failed",
+                    "error": {"code": "model_not_found", "type": "invalid_request_error", "message": "missing"},
+                },
+            }
+        )
+
+    events = [
+        cast(dict[str, Any], parse_sse_data_json(block))
+        async for block in proxy_api._normalize_public_responses_stream(stream(), enforce_openai_sdk_contract=True)
+    ]
+    seqs = [event["sequence_number"] for event in events]
+    assert seqs == sorted(seqs)
+    assert len(set(seqs)) == len(seqs)
+    deltas = [event.get("delta") for event in events if event["type"] == "response.output_text.delta"]
+    assert deltas == ["A", "B"]
+    assert events[-1]["type"] == "response.failed"
+
+
+@pytest.mark.asyncio
+async def test_stream_with_retry_sse_exhaustion_preserves_later_overload_type_and_param(monkeypatch):
+    """If A emits model_not_found and B emits server_is_overloaded with type/param, exhaustion keeps B's fields."""
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    acc_a = _make_account("acc_sse_overload_a")
+    acc_b = _make_account("acc_sse_overload_b")
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 2)
+
+    async def select_account(_deadline: float, **kwargs: object) -> AccountSelection:
+        excluded = cast(set[str], kwargs["exclude_account_ids"])
+        for candidate in (acc_a, acc_b):
+            if candidate.id not in excluded:
+                return AccountSelection(account=candidate, error_message=None)
+        return AccountSelection(account=None, error_message="No accounts", error_code="no_accounts")
+
+    async def fake_stream_once(account: Account, *_a, **_kw):
+        if account.id == acc_a.id:
+            raise streaming_retry_module._RetryableStreamError.retryable(
+                "model_not_found",
+                {"message": "missing model"},
+                "invalid_request_error",
+                "model",
+            )
+        raise streaming_retry_module._RetryableStreamError.retryable(
+            "server_is_overloaded",
+            {"message": "cluster busy"},
+            "upstream_overload",
+            "reasoning.effort",
+        )
+        yield ""  # pragma: no cover
+
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(side_effect=lambda a, **_kw: a))
+    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.4", "instructions": "hi", "input": [], "stream": True})
+    chunks = [
+        c
+        async for c in service._stream_with_retry(
+            payload,
+            {},
+            codex_session_affinity=False,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            request_transport="http",
+            upstream_stream_transport_override="http",
+        )
+    ]
+    failed = cast(dict[str, Any], parse_sse_data_json(chunks[-1]))
+    failed_error = cast(dict[str, Any], cast(dict[str, Any], failed["response"])["error"])
+    assert failed_error["code"] == "server_is_overloaded"
+    assert failed_error["type"] == "upstream_overload"
+    assert failed_error["param"] == "reasoning.effort"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("propagate_http", [False, True], ids=["sse", "http_propagate"])
+async def test_stream_with_retry_preserves_http_500_when_remaining_accounts_hit_quota(
+    monkeypatch,
+    propagate_http: bool,
+):
+    """HTTP 500 on A followed by USAGE_LIMIT_REACHED for remaining pool must surface A's HTTP 500."""
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    acc_a = _make_account("acc_500_quota_a")
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 2)
+    monkeypatch.setattr(proxy_service, "_MAX_TRANSIENT_SAME_ACCOUNT_RETRIES", 1)
+
+    async def select_account(_deadline: float, **kwargs: object) -> AccountSelection:
+        excluded = cast(set[str], kwargs["exclude_account_ids"])
+        if acc_a.id not in excluded:
+            return AccountSelection(account=acc_a, error_message=None)
+        return AccountSelection(
+            account=None,
+            error_message="All remaining accounts are rate limited",
+            error_code="usage_limit_reached",
+        )
+
+    async def fake_stream_once(*_a, **_kw):
+        raise proxy_module.ProxyResponseError(
+            500,
+            proxy_module.openai_error("server_error", "Upstream internal error", error_type="server_error"),
+        )
+        yield ""  # pragma: no cover
+
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(side_effect=lambda a, **_kw: a))
+    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.4", "instructions": "hi", "input": [], "stream": True})
+    if propagate_http:
+        with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+            async for _ in service._stream_with_retry(
+                payload,
+                {},
+                codex_session_affinity=False,
+                propagate_http_errors=True,
+                openai_cache_affinity=False,
+                api_key=None,
+                api_key_reservation=None,
+                suppress_text_done_events=False,
+                request_transport="http",
+                upstream_stream_transport_override="http",
+            ):
+                pass
+        assert exc_info.value.status_code == 500
+    else:
+        chunks = [
+            c
+            async for c in service._stream_with_retry(
+                payload,
+                {},
+                codex_session_affinity=False,
+                propagate_http_errors=False,
+                openai_cache_affinity=False,
+                api_key=None,
+                api_key_reservation=None,
+                suppress_text_done_events=False,
+                request_transport="http",
+                upstream_stream_transport_override="http",
+            )
+        ]
+        failed = cast(dict[str, Any], parse_sse_data_json(chunks[-1]))
+        assert failed["type"] == "response.failed"
+        failed_error = cast(dict[str, Any], failed["response"])["error"]
+        assert failed_error["code"] == "server_error"
+        assert failed_error["type"] == "server_error"

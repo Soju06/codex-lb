@@ -47,6 +47,7 @@ from app.core.openai.parsing import (
     parse_websocket_event_payload,
     websocket_event_payload_has_finite_numbers,
 )
+from app.core.resilience.toggles import resolve_resilience_toggles
 from app.core.types import JsonValue
 from app.core.usage.live_hub import publish_live_usage
 from app.core.usage.live_snapshots import EVENT_MARKER, parse_rate_limit_event_text
@@ -130,6 +131,7 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _rewrite_websocket_suppressed_duplicate_tool_call_completion_event,
     _security_work_advisory_event,
     _service_get_settings,
+    _service_get_settings_cache,
     _service_tier_from_event_payload,
     _upstream_websocket_disconnect_message,
     _websocket_auth_request_can_switch_account,
@@ -3063,6 +3065,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         received_at = clock.time()
         original_text = text
         error_message = _websocket_event_error_message(event_type, payload)
+        is_model_not_found = _websocket_event_error_code(event_type, payload) == "model_not_found"
         is_typeless_error_event = (
             isinstance(payload, dict)
             and not isinstance(payload.get("type"), str)
@@ -3092,6 +3095,24 @@ class _HTTPBridgeUpstreamEventsMixin:
             event_block=event_block,
             event=event,
         )
+
+        def bridge_retry_error_code(
+            request_state: _WebSocketRequestState | None, *, has_other_pending_requests: bool
+        ) -> str | None:
+            # Do not let the accepted capacity classifier reinterpret an exact model rejection.
+            if (
+                is_model_not_found
+                and request_state is not None
+                and request_state.response_id is not None
+                and not request_state.awaiting_response_created
+            ):
+                return None
+            return _websocket_precreated_retry_error_code(
+                request_state,
+                event_type=event_type,
+                payload=payload,
+                has_other_pending_requests=has_other_pending_requests,
+            )
 
         completion_local_failure_fence = _http_bridge_local_failure_fence(self)
         completed_event_queue: asyncio.Queue[str | None] | None = None
@@ -3263,10 +3284,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                         or response_id in getattr(session, "previous_response_ids", ())
                     )
                 )
-                early_retry_error_code = _websocket_precreated_retry_error_code(
+                early_retry_error_code = bridge_retry_error_code(
                     matched_request_state,
-                    event_type=event_type,
-                    payload=payload,
                     has_other_pending_requests=any(
                         pending_request is not matched_request_state for pending_request in session.pending_requests
                     ),
@@ -3274,7 +3293,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 reserve_terminal_for_model_capacity_retry = bool(
                     matched_request_state is not None
                     and early_retry_error_code is not None
-                    and early_retry_error_code != _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
+                    and early_retry_error_code not in {_ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE, "model_not_found"}
                     and not is_previous_response_not_found_event
                     and is_upstream_model_capacity_error(error_message)
                     and _websocket_request_can_replay_before_visible_output(matched_request_state)
@@ -3890,10 +3909,8 @@ class _HTTPBridgeUpstreamEventsMixin:
         ):
             return
 
-        retry_error_code = _websocket_precreated_retry_error_code(
+        retry_error_code = bridge_retry_error_code(
             status_request_state,
-            event_type=event_type,
-            payload=payload,
             has_other_pending_requests=has_other_pending_requests,
         )
         auth_error_code = _websocket_precreated_auth_error_code(
@@ -3914,7 +3931,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         # the capacity terminal unchanged instead of staging a refused retry.
         wait_for_model_capacity_retry = bool(
             retry_error_code is not None
-            and retry_error_code != _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
+            and retry_error_code not in {_ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE, "model_not_found"}
             and not is_previous_response_not_found_event
             and status_request_state is not None
             and is_upstream_model_capacity_error(retry_error_message)
@@ -4105,10 +4122,21 @@ class _HTTPBridgeUpstreamEventsMixin:
                     )
                     event_block = f"data: {rewritten_text}\n\n"
         elif (
-            retry_error_code == _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
+            retry_error_code in {_ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE, "model_not_found"}
             and not is_previous_response_not_found_event
             and status_request_state is not None
+            and not (status_request_state.hard_continuity_anchor and status_request_state.previous_response_id is None)
+            and not (
+                status_request_state.affinity_policy.codex_session_source == "turn_state"
+                and status_request_state.preferred_account_id is not None
+            )
             and _websocket_auth_request_can_switch_account(status_request_state)
+            and (
+                retry_error_code != "model_not_found"
+                or resolve_resilience_toggles(
+                    await _service_get_settings_cache().get(), startup_settings=_service_get_settings()
+                ).deterministic_failover_enabled
+            )
         ):
             rejected_account_id = session.account.id
             status_request_state.precreated_replay_reason = _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
@@ -4169,7 +4197,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 _clear_websocket_precreated_replay_fallback(status_request_state)
         elif (
             retry_error_code is not None
-            and retry_error_code != _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
+            and retry_error_code not in {_ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE, "model_not_found"}
             and not is_previous_response_not_found_event
         ):
             await self._handle_or_defer_precreated_stream_health(

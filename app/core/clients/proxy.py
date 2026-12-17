@@ -91,6 +91,8 @@ from app.core.openai.parsing import (
 from app.core.openai.requests import (
     ResponsesCompactRequest,
     ResponsesRequest,
+    hosted_computer_screenshot_count,
+    hosted_computer_screenshot_note,
     validate_compact_input_wire_budget,
 )
 from app.core.resilience.circuit_breaker import (
@@ -2531,6 +2533,12 @@ def _normalize_stream_event_payload(payload: dict[str, JsonValue]) -> dict[str, 
     # frames (``type == "error"`` or a top-level ``error`` envelope) so delta
     # frames never reach the pydantic adapter.
     if classify_event_type(payload) == "error" or isinstance(payload.get("error"), dict):
+        response_id = payload.get("response_id")
+        response = payload.get("response")
+        if not isinstance(response_id, str) or not response_id:
+            response_id = response.get("id") if isinstance(response, dict) else None
+        if not isinstance(response_id, str) or not response_id:
+            response_id = None
         error = parse_error_payload(payload)
         if error is not None:
             detail = error.model_dump(exclude_none=True)
@@ -2538,7 +2546,7 @@ def _normalize_stream_event_payload(payload: dict[str, JsonValue]) -> dict[str, 
                 _normalize_error_code(detail.get("code"), detail.get("type")),
                 detail.get("message", "Upstream websocket error"),
                 error_type=detail.get("type") or "server_error",
-                response_id=get_request_id(),
+                response_id=response_id,
                 error_param=detail.get("param"),
             )
             _copy_quota_error_metadata(event["response"]["error"], detail)
@@ -2547,6 +2555,7 @@ def _normalize_stream_event_payload(payload: dict[str, JsonValue]) -> dict[str, 
             message = _extract_upstream_message(payload) or "Upstream websocket error"
             code = payload.get("code")
             error_type = payload.get("error_type") or payload.get("type")
+            error_param = payload.get("param")
             normalized_code = _normalize_error_code(
                 code if isinstance(code, str) else None,
                 error_type if isinstance(error_type, str) else None,
@@ -2559,7 +2568,8 @@ def _normalize_stream_event_payload(payload: dict[str, JsonValue]) -> dict[str, 
                     normalized_code,
                     message,
                     error_type=error_type if isinstance(error_type, str) and error_type != "error" else "server_error",
-                    response_id=get_request_id(),
+                    response_id=response_id,
+                    error_param=error_param if isinstance(error_param, str) else None,
                 ),
             )
     return payload
@@ -2568,7 +2578,6 @@ def _normalize_stream_event_payload(payload: dict[str, JsonValue]) -> dict[str, 
 def _format_normalized_stream_event(
     payload: dict[str, JsonValue], normalized: dict[str, JsonValue], *, source_block: str | None = None
 ) -> str:
-    block = format_sse_event(normalized)
     is_upstream_keepalive = payload.get("type") == "codex.keepalive" or (
         source_block is not None
         and (
@@ -2577,9 +2586,17 @@ def _format_normalized_stream_event(
             or extract_sse_event_type(source_block) == "codex.keepalive"
         )
     )
-    # Error normalization creates a local response ID, but upstream activity occurred.
-    response_id_is_local = normalized is not payload and normalized.get("type") == "response.failed"
-    if response_id_is_local or is_upstream_keepalive:
+    is_normalized_failed = normalized is not payload and normalized.get("type") == "response.failed"
+    response_id_is_local = False
+    if is_normalized_failed:
+        # The normalizer keeps the upstream ID; only the formatter adds a local fallback.
+        response = cast(ResponseFailedEvent, normalized)["response"]
+        request_id = get_request_id() if not response.get("id") else None
+        if request_id:
+            response["id"] = request_id
+            response_id_is_local = True
+    block = format_sse_event(normalized)
+    if is_normalized_failed or is_upstream_keepalive:
         return ParsedSseBlock(
             block, normalized, response_id_is_local=response_id_is_local, is_upstream_keepalive=is_upstream_keepalive
         )
@@ -3594,24 +3611,35 @@ def _prepare_websocket_response_create_payload(
     # 400, not 413: the Codex client surfaces 400 immediately as a non-retryable
     # invalid request, while 413 burns five full-payload retries and then pins the
     # session to HTTP transport.
+    input_value = request_payload.get("input")
     raise ProxyResponseError(
         400,
-        _response_create_too_large_error_envelope(payload_size, _UPSTREAM_RESPONSE_CREATE_MAX_BYTES),
+        _response_create_too_large_error_envelope(
+            payload_size,
+            _UPSTREAM_RESPONSE_CREATE_MAX_BYTES,
+            hosted_screenshots=hosted_computer_screenshot_count(input_value) if isinstance(input_value, list) else 0,
+        ),
         failure_phase="validation",
         failure_detail=f"response.create_bytes={payload_size}",
     )
 
 
-def _response_create_too_large_error_envelope(actual_bytes: int, max_bytes: int) -> OpenAIErrorEnvelope:
-    payload = openai_error(
-        "payload_too_large",
-        (
-            "response.create is too large for upstream websocket "
-            f"({actual_bytes} bytes > {max_bytes} bytes). "
-            "Reduce historical images/screenshots or compact the thread."
-        ),
-        error_type="invalid_request_error",
+def _response_create_too_large_error_envelope(
+    actual_bytes: int,
+    max_bytes: int,
+    *,
+    hosted_screenshots: int = 0,
+) -> OpenAIErrorEnvelope:
+    message = (
+        "response.create is too large for upstream websocket "
+        f"({actual_bytes} bytes > {max_bytes} bytes). "
+        "Reduce historical images/screenshots or compact the thread."
     )
+    if hosted_screenshots:
+        # Slimming leaves hosted screenshots in place, so name them (#1950).
+        note = hosted_computer_screenshot_note(hosted_screenshots, slimmer="codex-lb")
+        message = f"{message} {note}"
+    payload = openai_error("payload_too_large", message, error_type="invalid_request_error")
     payload["error"]["param"] = "input"
     return payload
 

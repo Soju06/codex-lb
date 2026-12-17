@@ -95,7 +95,7 @@ from app.core.resilience.network_recovery import (
     ProcessNetworkRecovery,
     process_network_error_code,
 )
-from app.core.resilience.toggles import bind_resilience_toggles
+from app.core.resilience.toggles import bind_resilience_toggles, current_resilience_toggles
 from app.core.types import JsonValue
 from app.core.upstream_proxy import UpstreamProxyRouteError
 from app.core.usage.logs import CANCELLED_STATUS, CONTROLLED_INTERRUPTION_ERROR_CODE
@@ -441,6 +441,7 @@ from app.modules.proxy._service.websocket.helpers import (
     _sanitize_public_websocket_event_payload,
     _sanitize_websocket_connect_failure,
     _sanitize_websocket_previous_response_error,
+    _sanitize_websocket_previous_response_input_items,
     _sanitize_websocket_terminal_error_fields,
     _serialize_websocket_error_event,
     _trim_websocket_previous_response_input_items,
@@ -468,6 +469,7 @@ from app.modules.proxy._service.websocket.helpers import (
     _websocket_precreated_replay_fallback_error,
     _websocket_precreated_retry_error_code,
     _websocket_receive_timeout_for_pending_requests,
+    _websocket_request_requires_preferred_account,
     _websocket_response_id,
     _wrapped_websocket_error_event,
 )
@@ -552,6 +554,11 @@ _WEBSOCKET_PINNED_REFRESH_UNAVAILABLE_MESSAGE = "Account refresh is temporarily 
 # Scope teardown coordinates several request/lease finalizers; keep its normal
 # observation budget separate from the short generic child-task cancel bound.
 _WEBSOCKET_SCOPE_CLEANUP_TIMEOUT_SECONDS = 5.0
+# Pre-created rejections that name the requested model rather than the account:
+# the legacy entitlement alias and the exact upstream ``model_not_found`` code.
+# Both take the same bounded one-replacement replay and restore the same
+# retained envelope when replacement selection is exhausted.
+_WEBSOCKET_MODEL_REJECTION_REPLAY_CODES = frozenset({_ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE, "model_not_found"})
 _CAPABILITY_REQUIRED_NO_AUTHORIZED_ACCOUNTS_MESSAGE = (
     "This request requires Trusted Access for Cyber, but no eligible account is marked as "
     "security-work-authorized. codex-lb did not fall back to an ordinary account."
@@ -3517,25 +3524,37 @@ class _WebSocketMixin:
         previous_response_trimmed_input_fingerprint: str | None = None
         client_full_resend_payload: ResponsesRequest | None = None
         client_full_resend_input_items: list[JsonValue] | None = None
+        previous_response_input_items: list[JsonValue] | None = None
         client_full_resend_retry_safe = False
         client_previous_response_id = responses_payload.previous_response_id
         if responses_payload.previous_response_id is not None and isinstance(responses_payload.input, list):
             previous_response_input_items = cast(list[JsonValue], responses_payload.input)
-            client_full_resend_input_items = previous_response_input_items
+            client_full_resend_input_items = _sanitize_websocket_previous_response_input_items(
+                previous_response_input_items
+            )
             client_full_resend_retry_safe = _websocket_client_previous_response_full_resend_is_retry_safe(
                 previous_response_id=responses_payload.previous_response_id,
                 input_value=responses_payload.input,
                 continuity_state=continuity_state,
             )
             trimmed_input_items = _trim_websocket_previous_response_input_items(previous_response_input_items)
-            if len(trimmed_input_items) != len(previous_response_input_items):
+            if trimmed_input_items != previous_response_input_items:
                 previous_response_trimmed_input_count = len(previous_response_input_items)
                 previous_response_trimmed_input_fingerprint = _facade()._fingerprint_input_items(
                     previous_response_input_items
                 )
                 responses_payload = responses_payload.model_copy(update={"input": trimmed_input_items})
         full_resend_client_metadata = client_metadata
-        if client_full_resend_retry_safe and client_full_resend_input_items is not None:
+        if (
+            client_full_resend_retry_safe
+            and client_full_resend_input_items is not None
+            and previous_response_input_items is not None
+        ):
+            if previous_response_trimmed_input_fingerprint is None:
+                previous_response_trimmed_input_count = len(previous_response_input_items)
+                previous_response_trimmed_input_fingerprint = _facade()._fingerprint_input_items(
+                    previous_response_input_items
+                )
             if trusted_incremental_responses_lite and client_metadata is not None:
                 # The transparent fresh replay clears ``previous_response_id``
                 # and this input carries no ``additional_tools`` prefix, so the
@@ -3585,7 +3604,9 @@ class _WebSocketMixin:
             original_input_items = cast(list[JsonValue], responses_payload.input)
             original_input_item_count = len(original_input_items)
             original_input_fingerprint = _facade()._fingerprint_input_items(original_input_items)
-            original_full_resend_payload = responses_payload
+            original_full_resend_payload = responses_payload.model_copy(
+                update={"input": _sanitize_websocket_previous_response_input_items(original_input_items)}
+            )
             responses_payload = responses_payload.model_copy(
                 update={
                     "previous_response_id": session_anchor.previous_response_id,
@@ -3701,6 +3722,11 @@ class _WebSocketMixin:
                     cast(list[JsonValue], original_full_resend_input)
                 )
             )
+            request_state.fresh_upstream_request_preserves_client_history = (
+                request_state.fresh_upstream_request_is_retry_safe
+                and original_input_item_count is not None
+                and original_input_fingerprint is not None
+            )
             if not request_state.fresh_upstream_request_is_retry_safe:
                 request_state.fresh_upstream_request_text = None
             request_state.fresh_upstream_request_responses_lite_model = (
@@ -3718,16 +3744,22 @@ class _WebSocketMixin:
         if previous_response_trimmed_input_count is not None:
             request_state.input_item_count = previous_response_trimmed_input_count
             request_state.input_full_fingerprint = previous_response_trimmed_input_fingerprint
-            _facade().logger.info(
-                "websocket_previous_response_input_trimmed request_id=%s original_items=%s trimmed_to=%s "
-                "previous_response_id=%s",
-                request_state.request_id,
-                previous_response_trimmed_input_count,
+            trimmed_to = (
                 len(cast(list[JsonValue], responses_payload.input))
                 if isinstance(responses_payload.input, list)
-                else None,
-                responses_payload.previous_response_id,
+                else None
             )
+            if trimmed_to != previous_response_trimmed_input_count:
+                # Stripping replayed tool-search ids keeps the item count; only a
+                # real prefix trim is worth an operator-visible log line.
+                _facade().logger.info(
+                    "websocket_previous_response_input_trimmed request_id=%s original_items=%s trimmed_to=%s "
+                    "previous_response_id=%s",
+                    request_state.request_id,
+                    previous_response_trimmed_input_count,
+                    trimmed_to,
+                    responses_payload.previous_response_id,
+                )
         if client_full_resend_payload is not None and not request_state.proxy_injected_previous_response_id:
             request_state.fresh_upstream_request_text = _facade()._response_create_text_with_size_guard(
                 client_full_resend_payload,
@@ -3737,6 +3769,11 @@ class _WebSocketMixin:
                 transport=_REQUEST_TRANSPORT_WEBSOCKET,
             )
             request_state.fresh_upstream_request_is_retry_safe = request_state.fresh_upstream_request_text is not None
+            request_state.fresh_upstream_request_preserves_client_history = (
+                request_state.fresh_upstream_request_is_retry_safe
+                and request_state.input_item_count > 0
+                and request_state.input_full_fingerprint is not None
+            )
             # A marker-only trusted incremental frame yields a fresh body with
             # the reserved marker stripped, so the replay must not be treated
             # as a Lite request when it is accepted upstream.
@@ -4006,16 +4043,7 @@ class _WebSocketMixin:
                 or forced_refresh_account_id
                 or request_state.preferred_account_id
             )
-            turn_state_owner_required = (
-                request_state.affinity_policy.codex_session_source == "turn_state"
-                and request_state.preferred_account_id is not None
-            )
-            require_preferred_account = (
-                (request_state.previous_response_id is not None and request_state.preferred_account_id is not None)
-                or request_state.replay_required_account_id is not None
-                or request_state.file_required_preferred_account
-                or turn_state_owner_required
-            )
+            require_preferred_account = _websocket_request_requires_preferred_account(request_state)
             try:
                 account = await proxy._select_websocket_connect_account(
                     deadline,
@@ -4062,6 +4090,10 @@ class _WebSocketMixin:
                 if last_failover_exc is not None and not require_preferred_account:
                     break
                 return None, None
+            # Selection can bind a non-neutral fresh body to this account.
+            require_preferred_account = _websocket_request_requires_preferred_account(request_state)
+            if request_state.completed_forced_refresh_account_id != account.id:
+                request_state.completed_forced_refresh_account_id = None
             if forced_refresh_account_id is not None and account.id != forced_refresh_account_id:
                 request_state.force_refresh_account_id = None
                 if request_state.preferred_account_id == forced_refresh_account_id:
@@ -4072,7 +4104,7 @@ class _WebSocketMixin:
                 and account.id != request_state.precreated_replay_account_id
             )
             if selected_account_model_replacement:
-                # Preserve the rejected account's 400 only when selection
+                # Preserve the rejected account's original envelope only when selection
                 # cannot find a replacement. Once this replacement attempt
                 # starts, a connection/open failure belongs to the replacement.
                 _clear_websocket_precreated_replay_fallback(request_state)
@@ -4657,6 +4689,7 @@ class _WebSocketMixin:
             )
             if force_refresh and request_state.force_refresh_account_id == account.id:
                 request_state.force_refresh_account_id = None
+                request_state.completed_forced_refresh_account_id = account.id
 
             remaining_budget = proxy._remaining_budget_seconds(deadline)
             if remaining_budget <= 0:
@@ -5006,6 +5039,12 @@ class _WebSocketMixin:
                 failure_class=failure_class,
                 downstream_visible=False,
                 candidates_remaining=candidates_remaining,
+                # A required continuity or file owner cannot be excluded for a
+                # different account after rejecting the model: ``failover_next``
+                # would only re-select into the owner requirement and replace
+                # the owner's own envelope (a 404 ``model_not_found`` included)
+                # with owner unavailability. Capacity failures keep their
+                # existing owner-unavailable translation.
                 owner_bound=require_preferred_account or request_state.replay_required_account_id is not None,
             )
         else:
@@ -6211,6 +6250,7 @@ class _WebSocketMixin:
             event_type=event_type,
             payload=payload,
             has_other_pending_requests=has_other_pending_requests,
+            current_account_id=account.id,
         )
         auth_error_code = _websocket_precreated_auth_error_code(
             request_state,
@@ -6256,6 +6296,7 @@ class _WebSocketMixin:
                 event_type=event_type,
                 payload=payload,
                 has_other_pending_requests=has_other_pending_requests,
+                current_account_id=account.id,
             )
         # An accepted lifecycle is classified only by the output-free capacity
         # rule and never takes the pre-created anchored branches below: its
@@ -6325,10 +6366,22 @@ class _WebSocketMixin:
                 # it, so the fresh body is re-sent to the same account on a
                 # fresh socket instead of excluding the account it must use.
                 request_state.request_text = safe_request_text
-        if retry_error_code == _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE:
+        if retry_error_code in _WEBSOCKET_MODEL_REJECTION_REPLAY_CODES:
             retry_text = None
-            if not request_state.file_required_preferred_account:
+            if not request_state.file_required_preferred_account and (
+                retry_error_code != "model_not_found" or current_resilience_toggles().deterministic_failover_enabled
+            ):
                 retry_text = _prepare_websocket_request_state_for_account_switch(request_state)
+            if retry_text is not None and not _websocket_accepted_replay_can_switch_account(request_state):
+                # Decide ownership only after the body prep: a proxy-injected
+                # anchor is released together with the pin it created, so a
+                # continuation turn whose retained full resend is
+                # account-neutral may still move. The owner left standing here
+                # is one the connect hard-requires (turn state), and re-sending
+                # the same model to the same owner can only be rejected again:
+                # surface the original envelope instead of excluding the owner
+                # and failing the reconnect closed as owner-unavailable.
+                retry_text = None
             if retry_text is not None:
                 request_state.precreated_replay_reason = _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
                 request_state.precreated_replay_account_id = account.id
@@ -6355,6 +6408,7 @@ class _WebSocketMixin:
                 )
                 request_state.request_text = retry_text
                 request_state.replay_count += 1
+                request_state.model_rejection_replay_count += 1
                 request_state.awaiting_response_created = True
                 request_state.response_id = None
                 request_state.response_event_count = 0

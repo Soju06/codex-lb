@@ -31,6 +31,7 @@ request *before* any upstream call is opened):
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Final
 
@@ -390,7 +391,7 @@ class V1ImageUsage(BaseModel):
     @property
     def cached_tokens(self) -> int | None:
         raw = (self.input_tokens_details or {}).get("cached_tokens")
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
             return None
         return int(raw)
 

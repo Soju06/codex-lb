@@ -2221,16 +2221,26 @@ def transparent_upstream(monkeypatch):
     return captured
 
 
-def assert_transparency_forwarding(payload, *, output_format: str, background: str, is_edit: bool) -> None:
-    """Verify image settings and edit input reach the existing Responses pipeline."""
-    tool = payload if isinstance(payload, dict) else cast(dict[str, Any], payload.tools[0])
+def assert_transparency_forwarding(
+    payload,
+    *,
+    route: str,
+    stream: bool,
+    output_format: str,
+    background: str,
+    is_edit: bool,
+) -> None:
+    """Verify image settings and edit input reach the expected upstream transport."""
+    expect_native = route.startswith("/backend-api") and not stream
+    assert isinstance(payload, dict) is expect_native
+    tool = payload if expect_native else cast(dict[str, Any], payload.tools[0])
     assert tool["model"] == "gpt-image-2"
     assert tool["quality"] == "high"
     assert tool["size"] == "1536x1024"
     assert tool["background"] == background
     assert tool["output_format"] == output_format
     assert "input_fidelity" not in tool
-    if is_edit and isinstance(payload, dict):
+    if is_edit and expect_native:
         assert payload["images"][0]["image_url"] == "data:image/png;base64,aW5wdXQtaW1hZ2U="
     elif is_edit:
         assert tool["action"] == "edit"
@@ -2283,7 +2293,12 @@ async def test_images_background_settings_round_trip(
     )
     assert len(transparent_upstream) == 1
     assert_transparency_forwarding(
-        transparent_upstream[0], output_format=output_format, background=background, is_edit=False
+        transparent_upstream[0],
+        route=route,
+        stream=stream,
+        output_format=output_format,
+        background=background,
+        is_edit=False,
     )
 
 
@@ -2318,7 +2333,12 @@ async def test_images_transparent_edits_round_trip(async_client, transparent_ups
     )
     assert len(transparent_upstream) == 1
     assert_transparency_forwarding(
-        transparent_upstream[0], output_format=output_format, background="transparent", is_edit=True
+        transparent_upstream[0],
+        route=route,
+        stream=stream,
+        output_format=output_format,
+        background="transparent",
+        is_edit=True,
     )
 
 
@@ -2408,9 +2428,36 @@ async def test_transparent_images_propagate_upstream_rejection(async_client, mon
         "param": "background",
     }
     assert len(calls) == 1
-    tool = calls[0] if isinstance(calls[0], dict) else calls[0].tools[0]
+    expect_native = route.startswith("/backend-api") and not stream
+    assert isinstance(calls[0], dict) is expect_native
+    tool = calls[0] if expect_native else calls[0].tools[0]
     assert tool["model"] == "gpt-image-2"
     assert tool["background"] == "transparent"
+
+
+@pytest.mark.asyncio
+async def test_v1_images_edits_invalid_scalar_skips_base64_encoding(async_client, monkeypatch):
+    """Invalid scalar fields reject cleanly before encoding multipart upload buffers."""
+    from app.modules.proxy import images_service as images_service_module
+
+    encode_calls: list[tuple[bytes, str | None]] = []
+
+    def spy_image_data_url(data: bytes, content_type: str | None) -> str:
+        encode_calls.append((data, content_type))
+        return f"data:{content_type or 'image/png'};base64,{base64.b64encode(data).decode()}"
+
+    monkeypatch.setattr(images_service_module, "image_data_url", spy_image_data_url)
+    response = await async_client.post(
+        "/v1/images/edits",
+        data={"model": "gpt-image-2", "prompt": "ring", "quality": "invalid"},
+        files={
+            "image": ("source.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16, "image/png"),
+            "mask": ("mask.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16, "image/png"),
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert encode_calls == []
 
 
 @pytest.mark.asyncio

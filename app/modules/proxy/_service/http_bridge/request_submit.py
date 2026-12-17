@@ -2462,6 +2462,8 @@ class _HTTPBridgeRequestSubmitMixin:
         gate_acquired = False
         request_enqueued = False
         admission_waiter_registered = False
+        admitted_before_retire = False
+        retiring_before_queue_admit = False
         try:
             # Register the submit as an admission waiter BEFORE any suspension
             # outside the lock: the waiter count keeps the idle sweeper and
@@ -2564,6 +2566,13 @@ class _HTTPBridgeRequestSubmitMixin:
                     request_state=request_state,
                     snapshot=reacquire_snapshot,
                 )
+                if session.upstream_control.retire_after_drain and not owned_unanchored_handoff:
+                    retiring_before_queue_admit = True
+                    raise ProxyResponseError(
+                        502,
+                        openai_error("upstream_unavailable", "HTTP responses session bridge is retiring"),
+                    )
+                admitted_before_retire = not session.upstream_control.retire_after_drain
                 session.queued_request_count += 1
                 if getattr(session, "unanchored_reservation_id", None) == request_scope_id:
                     session.unanchored_reservation_id = None
@@ -2581,6 +2590,8 @@ class _HTTPBridgeRequestSubmitMixin:
                 )
             )
             await _await_task_deferring_cancellation(cleanup_task)
+            if retiring_before_queue_admit and not session.upstream_close_attempted:
+                await self._retire_http_bridge_after_drain_if_ready(session)
             raise
         try:
             text_data = await self._inline_http_bridge_image_urls(text_data, request_state)
@@ -2622,10 +2633,13 @@ class _HTTPBridgeRequestSubmitMixin:
                 session_unregistered = current_session is None and _http_bridge_key_strength(session.key) == "hard"
                 session_replaced = current_session is not None and current_session is not session
                 # Queue publication clears the mutable reservation marker. The
-                # proof captured before the first await still authorizes exactly
-                # that request to submit on its detached, draining generation.
+                # proof captured before the first await (or prior queue
+                # admission on the still-active generation) authorizes that
+                # admitted request to finish draining on its detached session.
                 detached_handoff_can_submit = (
-                    owned_unanchored_handoff and session.upstream_control.retire_after_drain and not session.closed
+                    (owned_unanchored_handoff or admitted_before_retire)
+                    and session.upstream_control.retire_after_drain
+                    and not session.closed
                 )
                 if session.closed and current_session is session and not session.upstream_control.retire_after_drain:
                     recovered = await self._retry_http_bridge_request_on_fresh_upstream(

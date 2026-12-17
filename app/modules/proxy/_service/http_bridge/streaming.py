@@ -3255,15 +3255,19 @@ class _HTTPBridgeStreamingMixin:
                 continue
             break
 
+        suppress_durable_anchor_rehydration = False
         if isinstance(session_or_forward, _HTTPBridgeSession):
             if getattr(session_or_forward, "skip_durable_anchor_rehydration_once", False):
                 session_or_forward.skip_durable_anchor_rehydration_once = False
-                durable_full_resend_anchor_count = None
-                durable_full_resend_anchor_fingerprint = None
+                suppress_durable_anchor_rehydration = True
             elif (
                 session_or_forward.last_completed_response_id is not None
                 and durable_lookup is not None
                 and durable_lookup.latest_response_id != session_or_forward.last_completed_response_id
+                and (
+                    payload.previous_response_id is None
+                    or payload.previous_response_id == session_or_forward.last_completed_response_id
+                )
                 and (
                     session_or_forward.durable_session_id is None
                     or session_or_forward.durable_session_id == durable_lookup.session_id
@@ -3272,9 +3276,10 @@ class _HTTPBridgeStreamingMixin:
                 # A live reused bridge session updates its in-memory anchor
                 # synchronously on response.completed, whereas durable SQLite
                 # persistence runs asynchronously. Never let a lagging durable
-                # lookup roll the live session's anchor backwards.
-                durable_full_resend_anchor_count = None
-                durable_full_resend_anchor_fingerprint = None
+                # lookup roll the live session's anchor backwards, without
+                # discarding replay-safety evidence or overriding an explicit
+                # client previous_response_id.
+                suppress_durable_anchor_rehydration = True
 
         async def reject_abandoned_delta(
             session: _HTTPBridgeSession | None,
@@ -3933,6 +3938,7 @@ class _HTTPBridgeStreamingMixin:
             # injection below re-add the exact anchor the quarantine skipped
             # and trim the prefix, rebuilding the wedged reattach.
             not fresh_reattach_anchor_suppressed_quarantined
+            and not suppress_durable_anchor_rehydration
             and not durable_full_resend_has_safe_fresh_context
             and not (
                 durable_full_resend_proof is not None

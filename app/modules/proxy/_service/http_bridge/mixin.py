@@ -723,6 +723,7 @@ class _HTTPBridgeMixin(
                     reusable = False
                     replaced_busy_codex_session = True
                     preferred_account_id = preferred_account_id or existing.account.id
+                    require_preferred_account = True
                 if reusable:
                     assert existing is not None
                     current_instance = settings.http_responses_session_bridge_instance_id

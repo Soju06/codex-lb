@@ -193,6 +193,7 @@ from app.modules.proxy._service.support import (
     _copy_websocket_route_metadata_from_session,
     _disarm_response_create_attempt,
     _event_type_from_payload,
+    _http_bridge_operation_owner_epoch,
     _HTTPBridgeResponseCreateAttempt,
     _HTTPBridgeRetryCircuitAttemptSelection,
     _HTTPBridgeSession,
@@ -5679,12 +5680,13 @@ class _HTTPBridgeRequestSubmitMixin:
             raise
         except Exception as exc:
             logger.warning("HTTP bridge security-work retry failed", exc_info=True)
+            operation_owner_epoch = _http_bridge_operation_owner_epoch(session)
             if (
                 operation_rebound_for_retry
                 and not security_retry_send_started
                 and request_state.operation_id is not None
                 and session.durable_session_id is not None
-                and session.durable_owner_epoch is not None
+                and operation_owner_epoch is not None
             ):
                 update_operation = getattr(self._durable_bridge, "update_operation", None)
                 if callable(update_operation):
@@ -5693,7 +5695,7 @@ class _HTTPBridgeRequestSubmitMixin:
                             operation_id=request_state.operation_id,
                             session_id=session.durable_session_id,
                             instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
-                            owner_epoch=session.durable_owner_epoch,
+                            owner_epoch=operation_owner_epoch,
                             state="failed",
                         )
                         if not restored:

@@ -4789,6 +4789,7 @@ async def test_submit_http_bridge_request_rejects_late_retire_pre_dispatch_and_r
         transport="http",
         skip_request_log=True,
     )
+    gate_waiter: asyncio.Task[bool] | None = None
     submit_task_2 = asyncio.create_task(
         service._submit_http_bridge_request(
             predecessor_non_retiring,
@@ -4830,9 +4831,12 @@ async def test_submit_http_bridge_request_rejects_late_retire_pre_dispatch_and_r
         send_text_non_retiring.assert_not_called()
     finally:
         release_gate.set()
-        if not submit_task_2.done():
-            submit_task_2.cancel()
-            await asyncio.gather(submit_task_2, return_exceptions=True)
+        tasks_to_join = [task for task in (gate_waiter, submit_task_2) if task is not None]
+        for task in tasks_to_join:
+            if not task.done():
+                task.cancel()
+        if tasks_to_join:
+            await asyncio.gather(*tasks_to_join, return_exceptions=True)
 
 
 @pytest.mark.asyncio

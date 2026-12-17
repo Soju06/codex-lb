@@ -1590,6 +1590,10 @@ class _HTTPBridgeSession:
     # in-flight Codex bridge session for an unanchored full-history steer,
     # preventing durable rehydration from injecting the superseded anchor.
     skip_durable_anchor_rehydration_once: bool = False
+    # Same-instance successor that claimed a newer owner_epoch on this
+    # durable_session_id when retiring an active busy session. Used only for
+    # operation terminal settlement, never for lease renewal/release.
+    durable_operation_successor: "_HTTPBridgeSession | None" = None
 
     def replace_connection(
         self,
@@ -1614,6 +1618,30 @@ class _HTTPBridgeSession:
         if self.liveness_settlement_owner is None:
             self.liveness_settlement_owner = "send"
         return self.liveness_settlement_owner == "send"
+
+
+def _http_bridge_operation_owner_epoch(session: Any) -> int | None:
+    """Return the owner epoch eligible to settle operations on ``session``."""
+    session_id = getattr(session, "durable_session_id", None)
+    owner_epoch = getattr(session, "durable_owner_epoch", None)
+    if session_id is None or owner_epoch is None:
+        return owner_epoch
+    seen: set[int] = set()
+    curr: Any = session
+    while True:
+        successor = getattr(curr, "durable_operation_successor", None)
+        if successor is None or id(successor) in seen:
+            break
+        seen.add(id(successor))
+        successor_epoch = getattr(successor, "durable_owner_epoch", None)
+        if (
+            getattr(successor, "durable_session_id", None) == session_id
+            and isinstance(successor_epoch, int)
+            and successor_epoch > owner_epoch
+        ):
+            owner_epoch = successor_epoch
+        curr = successor
+    return owner_epoch
 
 
 def _complete_http_bridge_handoff(

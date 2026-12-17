@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from app.core.config.settings import get_settings
@@ -99,6 +99,7 @@ class HttpBridgeOperationEventBatcher:
         self._terminal_append_timeout_seconds = terminal_append_timeout_seconds
         self._pending: dict[str, list[_PendingOperationEvent]] = {}
         self._contexts: dict[str, _PendingOperationEvent] = {}
+        self._advanced_session_epochs: dict[tuple[str, str], int] = {}
         self._dropped_operations: set[str] = set()
         self._closing_operations: set[str] = set()
         # Attempt token per operation. A terminal append that outlived its
@@ -130,14 +131,18 @@ class HttpBridgeOperationEventBatcher:
         terminal: bool = False,
     ) -> None:
         self._ensure_task()
-        pending = _PendingOperationEvent(
-            operation_id=operation_id,
-            session_id=session_id,
-            instance_id=instance_id,
-            owner_epoch=owner_epoch,
-            event_text=event_text,
-        )
         async with self._lock:
+            effective_epoch = max(
+                owner_epoch,
+                self._advanced_session_epochs.get((session_id, instance_id), owner_epoch),
+            )
+            pending = _PendingOperationEvent(
+                operation_id=operation_id,
+                session_id=session_id,
+                instance_id=instance_id,
+                owner_epoch=effective_epoch,
+                event_text=event_text,
+            )
             self._contexts.setdefault(operation_id, pending)
             if terminal:
                 self._closing_operations.add(operation_id)
@@ -162,6 +167,39 @@ class HttpBridgeOperationEventBatcher:
         self._wake.set()
         if terminal:
             await self.flush_operation(operation_id=operation_id)
+
+    async def advance_session_owner_epoch(
+        self,
+        *,
+        session_id: str,
+        instance_id: str,
+        previous_owner_epoch: int,
+        new_owner_epoch: int,
+    ) -> None:
+        """Advance buffered operation owner_epoch after same-instance successor claim."""
+        if new_owner_epoch <= previous_owner_epoch:
+            return
+        async with self._lock:
+            key = (session_id, instance_id)
+            self._advanced_session_epochs[key] = max(
+                self._advanced_session_epochs.get(key, new_owner_epoch),
+                new_owner_epoch,
+            )
+            for op_id, ctx in list(self._contexts.items()):
+                if (
+                    ctx.session_id == session_id
+                    and ctx.instance_id == instance_id
+                    and ctx.owner_epoch <= previous_owner_epoch
+                ):
+                    self._contexts[op_id] = replace(ctx, owner_epoch=new_owner_epoch)
+            for op_id, items in self._pending.items():
+                for idx, item in enumerate(items):
+                    if (
+                        item.session_id == session_id
+                        and item.instance_id == instance_id
+                        and item.owner_epoch <= previous_owner_epoch
+                    ):
+                        items[idx] = replace(item, owner_epoch=new_owner_epoch)
 
     def _ensure_task(self) -> None:
         if self._task is None or self._task.done():
@@ -204,13 +242,21 @@ class HttpBridgeOperationEventBatcher:
             async with self._lock:
                 if operation_id in self._dropped_operations:
                     return
+                current_context = self._contexts.get(operation_id)
             try:
                 events = [
                     DurableBridgeOperationEventInput(
                         operation_id=item.operation_id,
                         session_id=item.session_id,
                         instance_id=item.instance_id,
-                        owner_epoch=item.owner_epoch,
+                        owner_epoch=(
+                            current_context.owner_epoch
+                            if current_context is not None
+                            and current_context.session_id == item.session_id
+                            and current_context.instance_id == item.instance_id
+                            and current_context.owner_epoch > item.owner_epoch
+                            else item.owner_epoch
+                        ),
                         event_text=item.event_text,
                     )
                     for item in batch
@@ -292,20 +338,26 @@ class HttpBridgeOperationEventBatcher:
     ) -> TerminalOperationEventAppendResult:
         """Drain queued events and atomically append the terminal outcome."""
         async with self._lock:
+            effective_epoch = max(
+                owner_epoch,
+                self._advanced_session_epochs.get((session_id, instance_id), owner_epoch),
+            )
             existing_context = self._contexts.get(operation_id)
             if (
                 existing_context is None
                 or existing_context.session_id != session_id
                 or existing_context.instance_id != instance_id
-                or existing_context.owner_epoch != owner_epoch
+                or existing_context.owner_epoch < effective_epoch
             ):
                 self._contexts[operation_id] = _PendingOperationEvent(
                     operation_id=operation_id,
                     session_id=session_id,
                     instance_id=instance_id,
-                    owner_epoch=owner_epoch,
+                    owner_epoch=effective_epoch,
                     event_text=event_text,
                 )
+            else:
+                effective_epoch = existing_context.owner_epoch
             self._closing_operations.add(operation_id)
             self._attempt_counter += 1
             attempt = self._attempt_counter
@@ -345,7 +397,7 @@ class HttpBridgeOperationEventBatcher:
                     operation_id=operation_id,
                     session_id=session_id,
                     instance_id=instance_id,
-                    owner_epoch=owner_epoch,
+                    owner_epoch=effective_epoch,
                     expected_state=state,
                 )
             return append_result

@@ -2815,6 +2815,7 @@ async def _close_http_bridge_session_resources(
             api_key=None,
             response_create_gate=response_create_gate,
         )
+    session.durable_operation_successor = None
     _log_http_bridge_event(
         "close",
         session.key,

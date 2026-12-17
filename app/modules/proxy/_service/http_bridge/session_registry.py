@@ -976,3 +976,34 @@ def _maybe_retire_busy_codex_bridge_session(
         owner_check_applied=True,
     )
     return True
+
+
+async def _link_retired_busy_codex_bridge_predecessor(
+    service: Any,
+    predecessor: _HTTPBridgeSession | None,
+    successor: _HTTPBridgeSession,
+) -> None:
+    if predecessor is None:
+        return
+    successor.skip_durable_anchor_rehydration_once = True
+    if (
+        predecessor.durable_session_id is None
+        or successor.durable_session_id != predecessor.durable_session_id
+        or not isinstance(predecessor.durable_owner_epoch, int)
+        or not isinstance(successor.durable_owner_epoch, int)
+        or successor.durable_owner_epoch <= predecessor.durable_owner_epoch
+    ):
+        return
+    predecessor.durable_operation_successor = successor
+    advance = getattr(
+        getattr(service, "_http_bridge_operation_event_batcher", None),
+        "advance_session_owner_epoch",
+        None,
+    )
+    if callable(advance):
+        await advance(
+            session_id=successor.durable_session_id,
+            instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+            previous_owner_epoch=predecessor.durable_owner_epoch,
+            new_owner_epoch=successor.durable_owner_epoch,
+        )

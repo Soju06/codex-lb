@@ -174,6 +174,7 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
 )
 from app.modules.proxy._service.http_bridge.session_registry import (
     _HTTPBridgeSessionRegistryMixin,
+    _link_retired_busy_codex_bridge_predecessor,
     _maybe_retire_busy_codex_bridge_session,
 )
 from app.modules.proxy._service.http_bridge.streaming import _HTTPBridgeStreamingMixin
@@ -449,7 +450,7 @@ class _HTTPBridgeMixin(
             else None
         )
         old_account_id: str | None = None
-        replaced_busy_codex_session = False
+        replaced_busy_predecessor: _HTTPBridgeSession | None = None
         force_durable_takeover_after_detach = used_session_header_fallback = False
         locally_owned_fork_key: _HTTPBridgeSessionKey | None = None
         model_transition_parent_key: _HTTPBridgeSessionKey | None = None
@@ -721,7 +722,7 @@ class _HTTPBridgeMixin(
                 ):
                     assert existing is not None
                     reusable = False
-                    replaced_busy_codex_session = True
+                    replaced_busy_predecessor = existing
                     preferred_account_id = preferred_account_id or existing.account.id
                     require_preferred_account = True
                 if reusable:
@@ -1548,8 +1549,6 @@ class _HTTPBridgeMixin(
                         if optional_kwarg not in create_signature.parameters:
                             create_kwargs.pop(optional_kwarg, None)
                 created_session = await create_session(key, **create_kwargs)
-                if replaced_busy_codex_session:
-                    created_session.skip_durable_anchor_rehydration_once = True
                 await _raise_if_http_bridge_creation_superseded(self, key, inflight_future=inflight_future)
                 claim_kwargs: dict[str, Any] = {
                     # A drain rebind decided against a routing lookup that may be
@@ -1573,6 +1572,7 @@ class _HTTPBridgeMixin(
                 await _claim_durable_http_bridge_session_for_marker(
                     self, key, inflight_future, created_session, **claim_kwargs
                 )
+                await _link_retired_busy_codex_bridge_predecessor(self, replaced_busy_predecessor, created_session)
                 async with self._http_bridge_lock:
                     current_future = self._http_bridge_inflight_sessions.get(key)
                     if current_future is inflight_future and _http_bridge_inflight_creation_can_register(

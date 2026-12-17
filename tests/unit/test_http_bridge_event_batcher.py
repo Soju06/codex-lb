@@ -963,3 +963,54 @@ async def test_retained_terminal_append_after_drain_cannot_use_retry_context(spo
     finally:
         release_drain.set()
         await batcher.close()
+
+
+@pytest.mark.asyncio
+async def test_advance_session_owner_epoch_updates_pending_and_future_enqueues() -> None:
+    class _EpochRecordingDurableBridge(_FakeDurableBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.batch_epochs: list[list[int]] = []
+
+        async def append_operation_events(self, *, events, max_bytes: int) -> bool:
+            self.batch_epochs.append([event.owner_epoch for event in events])
+            return await super().append_operation_events(events=events, max_bytes=max_bytes)
+
+    durable = _EpochRecordingDurableBridge()
+    batcher = HttpBridgeOperationEventBatcher(
+        durable,
+        max_bytes=1024,
+        batch_size=8,
+        flush_interval_seconds=60.0,
+        max_pending_events=32,
+    )
+    try:
+        await _enqueue(batcher, "pre-advance")
+        await batcher.advance_session_owner_epoch(
+            session_id="session-1",
+            instance_id="instance-1",
+            previous_owner_epoch=1,
+            new_owner_epoch=2,
+        )
+        await _enqueue(batcher, "post-advance")
+        terminal = await batcher.append_terminal_event(
+            operation_id="op-1",
+            session_id="session-1",
+            instance_id="instance-1",
+            owner_epoch=1,
+            event_text="terminal",
+            max_bytes=1024,
+            state="completed",
+            response_id="resp-1",
+        )
+        assert terminal.persisted is True
+        assert durable.batches == [["pre-advance", "post-advance"]]
+        assert durable.batch_epochs == [[2, 2]]
+        assert durable.terminal_append_kwargs[0]["owner_epoch"] == 2
+        for _ in range(10):
+            if durable.finalized:
+                break
+            await asyncio.sleep(0)
+        assert durable.finalized == ["op-1"]
+    finally:
+        await batcher.close()

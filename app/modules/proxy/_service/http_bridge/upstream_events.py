@@ -174,6 +174,7 @@ from app.modules.proxy._service.support import (
     _clear_websocket_precreated_replay_fallback,
     _clear_websocket_request_error_overrides,
     _DeferredKeyedStreamHealthPenalty,
+    _http_bridge_operation_owner_epoch,
     _HTTPBridgeCompletedDeliveryScope,
     _HTTPBridgeRetryCircuitAttemptSelection,
     _HTTPBridgeSession,
@@ -340,7 +341,7 @@ async def _update_http_bridge_operation_state(
     """Persist operation outcome without allowing journaling to break streaming."""
     operation_id = getattr(request_state, "operation_id", None)
     session_id = getattr(session, "durable_session_id", None)
-    owner_epoch = getattr(session, "durable_owner_epoch", None)
+    owner_epoch = _http_bridge_operation_owner_epoch(session)
     update_operation = getattr(getattr(service, "_durable_bridge", None), "update_operation", None)
     if not operation_id or session_id is None or owner_epoch is None or not callable(update_operation):
         return
@@ -575,7 +576,7 @@ async def _persist_http_bridge_operation_event(
     """
     operation_id = getattr(request_state, "operation_id", None)
     session_id = getattr(session, "durable_session_id", None)
-    owner_epoch = getattr(session, "durable_owner_epoch", None)
+    owner_epoch = _http_bridge_operation_owner_epoch(session)
     batcher_enqueue = getattr(getattr(service, "_http_bridge_operation_event_batcher", None), "enqueue", None)
     append_event = getattr(getattr(service, "_durable_bridge", None), "append_operation_event", None)
     if not operation_id or session_id is None or owner_epoch is None:
@@ -863,15 +864,24 @@ async def _retry_http_bridge_recovery_settlement(
             delay_seconds=delay_seconds,
         )
         try:
+            effective_epoch = owner_epoch
+            if session is not None and getattr(session, "durable_session_id", None) == session_id:
+                successor_epoch = _http_bridge_operation_owner_epoch(session)
+                if isinstance(successor_epoch, int) and successor_epoch > effective_epoch:
+                    effective_epoch = successor_epoch
             marked = await service._durable_bridge.mark_recovery_attempt_replayed(
                 session_id=session_id,
                 api_key_id=api_key_id,
                 instance_id=instance_id,
-                owner_epoch=owner_epoch,
+                owner_epoch=effective_epoch,
                 request_fingerprint=request_fingerprint,
                 response_id=response_id,
             )
-            if marked and (release_origin_lease or getattr(session, "closed", False)):
+            if (
+                marked
+                and effective_epoch == owner_epoch
+                and (release_origin_lease or getattr(session, "closed", False))
+            ):
                 try:
                     await service._durable_bridge.release_live_session(
                         session_id=session_id,
@@ -4545,6 +4555,12 @@ class _HTTPBridgeUpstreamEventsMixin:
             if matched_request_state is not None and matched_request_state.recovery_attempt_owner_epoch is not None
             else session.durable_owner_epoch
         )
+        if recovery_attempt_session_id is not None and recovery_attempt_session_id == session.durable_session_id:
+            successor_epoch = _http_bridge_operation_owner_epoch(session)
+            if isinstance(successor_epoch, int) and (
+                recovery_attempt_owner_epoch is None or successor_epoch > recovery_attempt_owner_epoch
+            ):
+                recovery_attempt_owner_epoch = successor_epoch
 
         if (
             isinstance(event_type, str)

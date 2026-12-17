@@ -17,6 +17,7 @@ from app.modules.proxy._service.http_bridge.quarantine import (
     _http_bridge_quarantine_clear_fence,
     _http_bridge_quarantine_generation,
     _http_bridge_quarantine_registry,
+    _http_bridge_session_key_has_poisoned_anchor,
     _http_bridge_session_key_poison_quarantined,
     _quarantine_http_bridge_session,
     _revoke_http_bridge_poison_quarantine,
@@ -191,6 +192,9 @@ class _HTTPBridgeRetryCircuitState:
     # ``last_detail`` durably, and without this record the owed clear would
     # never be retried and other replicas would stop arming against it.
     owed_poison_detail: str | None = None
+    # The quarantine cap refused this key. Keep using its existing circuit
+    # evidence until the episode changes, without allocating another key map.
+    poison_quarantine_unretained: bool = False
     half_open_owner_session: _HTTPBridgeSession | None = None
     # A session can carry multiple concurrent request states. Keep the
     # admitting request as the episode fence so a bypassed sibling cannot
@@ -566,6 +570,13 @@ class _HTTPBridgeRetryCircuitMixin:
                     state is not None
                     and clock_for(self).monotonic() - state.last_durable_load_monotonic
                     <= _HTTP_BRIDGE_RETRY_CIRCUIT_BASE_BACKOFF_SECONDS
+                    # A reserve may have expired even though the row's cache
+                    # is fresh. Recheck the known episode before planning.
+                    and (
+                        state.owed_poison_detail is None
+                        or state.poison_anchor_cleared
+                        or _http_bridge_session_key_has_poisoned_anchor(self, key)
+                    )
                 ):
                     return
             missed_at = self._http_bridge_retry_circuit_planning_misses.get(key)
@@ -1058,21 +1069,15 @@ class _HTTPBridgeRetryCircuitMixin:
                     # rather than count ordering covers the equal-count
                     # replacement the count check below cannot see.
                     state.poison_anchor_cleared = False
-                    # The local debt dies with every foreign write: counts
-                    # and epochs cannot distinguish same-lineage advancement
-                    # from a reset-and-overtaken replacement, and guessing
-                    # wrong clears a replacement's fresh continuity. The
-                    # durable row itself carries the cross-replica debt —
-                    # an at-threshold poison detail is sticky against
-                    # non-poison strikes in the merge — so the arm below
-                    # re-derives the debt from the adopted row.
                     state.owed_poison_detail = None
+                    state.poison_quarantine_unretained = False
                 if persisted.consecutive_failures < state.consecutive_failures:
                     # The row does not carry this worker's failures: the
                     # lineage was reset, purged, or replaced, and the marker
                     # belonged to the ended episode.
                     state.poison_anchor_cleared = False
                     state.owed_poison_detail = None
+                    state.poison_quarantine_unretained = False
                 if durable_reset and not active_local_probe:
                     # A newer durable clear is authoritative when no local
                     # probe owns the key. Do not let an old in-memory cooldown
@@ -1112,6 +1117,7 @@ class _HTTPBridgeRetryCircuitMixin:
                     # abandonment.
                     state.poison_anchor_cleared = False
                     state.owed_poison_detail = None
+                    state.poison_quarantine_unretained = False
             else:
                 # A local strike sits between its record and its durable
                 # write; keep it dominant here and let that write's own
@@ -1215,6 +1221,8 @@ class _HTTPBridgeRetryCircuitMixin:
             )
             poison_cooldown_remaining = max(0.0, state.cooldown_until - now_monotonic)
         if arm_poison_quarantine and (episode_replaced or not _http_bridge_session_key_poison_quarantined(self, key)):
+            # The check is against a retained exact-key entry. Durable
+            # evidence without a slot must not suppress a later installation.
             # Skipped only for a truly unchanged episode, so ordinary loads
             # do not bump the quarantine generation that recovery fences
             # observe. An adopted foreign write re-arms even while a
@@ -1225,14 +1233,15 @@ class _HTTPBridgeRetryCircuitMixin:
             # the poisoned anchor. The re-arm extends the deadline against
             # the adopted cooldown and refreshes the poison provenance to
             # the lineage that now owns the row.
-            _quarantine_http_bridge_session(
+            state.poison_quarantine_unretained = not _quarantine_http_bridge_session(
                 self,
                 session,
                 reason=_HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
                 minimum_seconds=_http_bridge_poison_quarantine_minimum_seconds(poison_cooldown_remaining),
                 durable_adoption=True,
             )
-        elif revoke_stale_poison_quarantine and _http_bridge_session_key_poison_quarantined(self, key):
+        elif revoke_stale_poison_quarantine:
+            state.poison_quarantine_unretained = False
             _revoke_http_bridge_poison_quarantine(
                 self,
                 key,
@@ -2273,7 +2282,7 @@ class _HTTPBridgeRetryCircuitMixin:
                     ):
                         pre_arm_quarantine_reason = prior_entry.reason
                         pre_arm_quarantine_until = prior_entry.quarantined_until
-                    _quarantine_http_bridge_session(
+                    state.poison_quarantine_unretained = not _quarantine_http_bridge_session(
                         self,
                         session,
                         reason=_HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
@@ -2283,6 +2292,7 @@ class _HTTPBridgeRetryCircuitMixin:
                     # this speculative arm and nothing re-armed after it.
                     armed_quarantine_generation = _http_bridge_quarantine_generation(self, session.key)
                 elif revoke_retired_poison_quarantine:
+                    state.poison_quarantine_unretained = False
                     _revoke_http_bridge_poison_quarantine(
                         self,
                         session.key,
@@ -2400,13 +2410,14 @@ class _HTTPBridgeRetryCircuitMixin:
                         adopted_poison_class and consecutive_failures >= poison_arm_threshold
                     )
             if merged_poison_opened:
-                _quarantine_http_bridge_session(
+                state.poison_quarantine_unretained = not _quarantine_http_bridge_session(
                     self,
                     session,
                     reason=_HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
                     minimum_seconds=_http_bridge_poison_quarantine_minimum_seconds(merged_cooldown_remaining),
                 )
             elif merged_poison_revoked:
+                state.poison_quarantine_unretained = False
                 _revoke_http_bridge_poison_quarantine(
                     self,
                     session.key,

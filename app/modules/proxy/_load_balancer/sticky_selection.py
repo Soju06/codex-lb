@@ -534,6 +534,7 @@ class StickySelectionRequest(Generic[SelectionInputsT]):
     # once; retries re-read fresh ownership evidence through a repo bundle.
     initial_sticky_owner_lookup: StickyOwnerLookup | None = None
     lease_protected_until: float | None = None
+    allow_hard_sticky_failover: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -653,6 +654,7 @@ async def run_sticky_selection_path(
     redact_sensitive_details = request.redact_sensitive_details
     routing_tunables = request.routing_tunables
     load_selection_inputs = request.reload_inputs
+    allow_hard_sticky_failover = request.allow_hard_sticky_failover
     _record_account_cap_rejection = request.record_account_cap_rejection
     allow_usage_exhaustion_error = request.allow_usage_exhaustion_error
     api_key_id = request.api_key_id
@@ -865,7 +867,7 @@ async def run_sticky_selection_path(
                 # account is required, immediately reallocate to a healthy
                 # account instead of spinning in a multi-hour hard_affinity_saturated loop.
                 owner_states = [state for state in states if state.account_id == sticky_existing_account_id]
-                if not owner_states and states and required_account_id is None:
+                if allow_hard_sticky_failover and not owner_states and states and required_account_id is None:
                     hard_sticky = False
                     reallocate_sticky = True
                     selection_states = _filter_states_for_account_caps(

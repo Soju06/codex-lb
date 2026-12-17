@@ -300,9 +300,17 @@ def _gpt56_raw(
     }
 
 
+_ASTRA_MODEL_MESSAGES: dict[str, JsonValue] = json.loads(
+    Path(__file__).with_name("gpt-6-astra-model-messages.json").read_text(encoding="utf-8")
+)
+_ASTRA_INSTRUCTIONS = _ASTRA_MODEL_MESSAGES["instructions_template"]
+assert isinstance(_ASTRA_INSTRUCTIONS, str)
+
+
 def _gpt6_astra_raw() -> dict[str, JsonValue]:
     """Raw fields from OpenAI Codex rust-v0.158.0 models-manager/models.json."""
     return {
+        "model_messages": _ASTRA_MODEL_MESSAGES,
         "apply_patch_tool_type": "freeform",
         "web_search_tool_type": "text_and_image",
         "supports_image_detail_original": True,
@@ -365,7 +373,7 @@ _BOOTSTRAP_STATIC_MODELS: tuple[UpstreamModel, ...] = (
         shell_type="shell_command",
         priority=1,
         available_in_plans=_BOOTSTRAP_GPT6_ASTRA_AVAILABLE_IN_PLANS,
-        base_instructions=Path(__file__).with_name("gpt-6-astra-instructions.txt").read_text(encoding="utf-8"),
+        base_instructions=_ASTRA_INSTRUCTIONS,
         raw=_gpt6_astra_raw(),
     ),
     _bootstrap_model(
@@ -624,6 +632,22 @@ class ModelRegistry:
     def note_applied_content_hash(self, content_hash: str | None) -> None:
         self._applied_content_hash = content_hash
 
+    def _with_astra_bootstrap_model_messages(
+        self, metadata_models: dict[str, UpstreamModel]
+    ) -> dict[str, UpstreamModel]:
+        """Backfill pinned Astra model_messages on persisted bootstrap metadata."""
+        bootstrap_astra = self._bootstrap_models.get("gpt-6-astra")
+        existing_astra = metadata_models.get("gpt-6-astra")
+        if bootstrap_astra is None or existing_astra is None or "model_messages" in existing_astra.raw:
+            return metadata_models
+        upgraded = dict(metadata_models)
+        upgraded["gpt-6-astra"] = replace(
+            existing_astra,
+            base_instructions=existing_astra.base_instructions or bootstrap_astra.base_instructions,
+            raw={**existing_astra.raw, "model_messages": _ASTRA_MODEL_MESSAGES},
+        )
+        return upgraded
+
     async def export_state(self) -> ModelRegistryExport:
         async with self._lock:
             return ModelRegistryExport(snapshot=self._snapshot, metadata_models=self._metadata_models)
@@ -632,7 +656,11 @@ class ModelRegistry:
         """Replace the registry state with a decoded persisted snapshot."""
         async with self._lock:
             self._snapshot = state.snapshot
-            self._metadata_models = state.metadata_models
+            self._metadata_models = (
+                self._with_astra_bootstrap_model_messages(state.metadata_models)
+                if state.metadata_models is not None
+                else None
+            )
             self._applied_content_hash = content_hash
 
     def get_snapshot(self) -> ModelRegistrySnapshot | None:
@@ -1046,11 +1074,13 @@ class ModelRegistry:
                 }
                 bootstrap_floor_active = per_account_results is not None and not authoritative_account_catalogs
 
-                metadata_models = {
-                    slug: model
-                    for slug, model in (self._metadata_models or self._bootstrap_models).items()
-                    if slug in self._bootstrap_models
-                }
+                metadata_models = self._with_astra_bootstrap_model_messages(
+                    {
+                        slug: model
+                        for slug, model in (self._metadata_models or self._bootstrap_models).items()
+                        if slug in self._bootstrap_models
+                    }
+                )
                 if per_account_results is not None:
                     account_metadata_models: dict[str, UpstreamModel] = {}
                     for _account_id, (_plan_type, account_models) in per_account_results.items():

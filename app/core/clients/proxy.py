@@ -5,6 +5,7 @@ import base64
 import contextlib
 import contextvars
 import hashlib
+import importlib
 import io
 import ipaddress
 import json
@@ -93,6 +94,8 @@ from app.core.openai.parsing import (
 from app.core.openai.requests import (
     ResponsesCompactRequest,
     ResponsesRequest,
+    hosted_computer_screenshot_count,
+    hosted_computer_screenshot_note,
     validate_compact_input_wire_budget,
 )
 from app.core.resilience.circuit_breaker import (
@@ -528,6 +531,7 @@ _UPSTREAM_TRACE_HEADER_ALLOWLIST = frozenset(
 _NATIVE_CODEX_ORIGINATORS = frozenset(
     {
         "Codex Desktop",
+        "ccodex-internal",
         "codex_atlas",
         "codex_chatgpt_desktop",
         "codex_cli_rs",
@@ -3592,24 +3596,35 @@ def _prepare_websocket_response_create_payload(
     # 400, not 413: the Codex client surfaces 400 immediately as a non-retryable
     # invalid request, while 413 burns five full-payload retries and then pins the
     # session to HTTP transport.
+    input_value = request_payload.get("input")
     raise ProxyResponseError(
         400,
-        _response_create_too_large_error_envelope(payload_size, _UPSTREAM_RESPONSE_CREATE_MAX_BYTES),
+        _response_create_too_large_error_envelope(
+            payload_size,
+            _UPSTREAM_RESPONSE_CREATE_MAX_BYTES,
+            hosted_screenshots=hosted_computer_screenshot_count(input_value) if isinstance(input_value, list) else 0,
+        ),
         failure_phase="validation",
         failure_detail=f"response.create_bytes={payload_size}",
     )
 
 
-def _response_create_too_large_error_envelope(actual_bytes: int, max_bytes: int) -> OpenAIErrorEnvelope:
-    payload = openai_error(
-        "payload_too_large",
-        (
-            "response.create is too large for upstream websocket "
-            f"({actual_bytes} bytes > {max_bytes} bytes). "
-            "Reduce historical images/screenshots or compact the thread."
-        ),
-        error_type="invalid_request_error",
+def _response_create_too_large_error_envelope(
+    actual_bytes: int,
+    max_bytes: int,
+    *,
+    hosted_screenshots: int = 0,
+) -> OpenAIErrorEnvelope:
+    message = (
+        "response.create is too large for upstream websocket "
+        f"({actual_bytes} bytes > {max_bytes} bytes). "
+        "Reduce historical images/screenshots or compact the thread."
     )
+    if hosted_screenshots:
+        # Slimming leaves hosted screenshots in place, so name them (#1950).
+        note = hosted_computer_screenshot_note(hosted_screenshots, slimmer="codex-lb")
+        message = f"{message} {note}"
+    payload = openai_error("payload_too_large", message, error_type="invalid_request_error")
     payload["error"]["param"] = "input"
     return payload
 
@@ -3632,7 +3647,7 @@ def _slim_response_create_payload_for_upstream(
     tool_outputs_slimmed = 0
     images_slimmed = 0
     if protected_agent_control_output_occurrences is None:
-        protected_agent_control_output_occurrences = _agent_control_tool_output_occurrences(historical)
+        protected_agent_control_output_occurrences = _agent_control_tool_output_occurrences(input_items)
     agent_control_output_counts: dict[tuple[str, str], int] = {}
 
     slimmed_historical: list[JsonValue] = []
@@ -3649,17 +3664,19 @@ def _slim_response_create_payload_for_upstream(
     candidate_payload = dict(payload)
     candidate_payload["input"] = slimmed_historical + recent
 
-    if len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")) > max_bytes and len(recent) > 4:
+    if (
+        len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")) > max_bytes
+        and len(recent) > 4
+    ):
         older_recent = recent[:-4]
         tail_recent = recent[-4:]
-        recent_protected = _agent_control_tool_output_occurrences(older_recent)
-        recent_counts: dict[tuple[str, str], int] = {}
         slimmed_older_recent: list[JsonValue] = []
         for item in older_recent:
             slimmed_item, item_to, item_img = _slim_historical_response_input_item(
                 item,
-                protected_agent_control_output_occurrences=recent_protected,
-                agent_control_output_counts=recent_counts,
+                protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
+                agent_control_output_counts=agent_control_output_counts,
+                slim_media=False,
             )
             tool_outputs_slimmed += item_to
             images_slimmed += item_img
@@ -3678,6 +3695,7 @@ def _slim_response_create_payload_for_upstream(
         candidate_payload, extra_slimmed = _emergency_slim_payload_to_fit_budget(
             candidate_payload,
             max_bytes=max_bytes,
+            protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
         )
         tool_outputs_slimmed += extra_slimmed
 
@@ -3741,8 +3759,7 @@ def _agent_control_tool_output_occurrences(input_items: list[JsonValue]) -> dict
 def _historical_agent_control_output_occurrences(
     input_items: list[JsonValue],
 ) -> dict[tuple[str, str], tuple[bool, ...]]:
-    suffix_start = _response_create_recent_suffix_start(input_items)
-    return _agent_control_tool_output_occurrences(input_items[:suffix_start])
+    return _agent_control_tool_output_occurrences(input_items)
 
 
 def _slim_historical_response_input_item(
@@ -3750,6 +3767,7 @@ def _slim_historical_response_input_item(
     *,
     protected_agent_control_output_occurrences: Mapping[tuple[str, str], tuple[bool, ...]],
     agent_control_output_counts: dict[tuple[str, str], int],
+    slim_media: bool = True,
 ) -> tuple[JsonValue, int, int]:
     if not is_json_mapping(item):
         return item, 0, 0
@@ -3776,11 +3794,14 @@ def _slim_historical_response_input_item(
                     bytes=len(output.encode("utf-8"))
                 )
                 tool_outputs_slimmed += 1
-        else:
+        elif slim_media:
             slimmed_output, output_images_slimmed = _slim_historical_response_content(output)
             if output_images_slimmed > 0:
                 item_mapping["output"] = slimmed_output
                 images_slimmed += output_images_slimmed
+
+    if not slim_media:
+        return item_mapping, tool_outputs_slimmed, images_slimmed
 
     content = item_mapping.get("content")
     slimmed_content, content_images_slimmed = _slim_historical_response_content(content)
@@ -3877,8 +3898,10 @@ def _is_inline_image_reference(value: JsonValue) -> bool:
 def _is_inline_audio_reference(audio_url: JsonValue, input_audio: JsonValue = None) -> bool:
     if isinstance(audio_url, str) and audio_url.startswith("data:audio/"):
         return True
-    if is_json_mapping(input_audio) and isinstance(input_audio.get("data"), str) and len(input_audio.get("data", "")) > 0:
-        return True
+    if is_json_mapping(input_audio):
+        audio_data = input_audio.get("data")
+        if isinstance(audio_data, str) and len(audio_data) > 0:
+            return True
     return False
 
 
@@ -4112,10 +4135,7 @@ def _inline_image_mapping_is_valid(mapping: Mapping[str, JsonValue]) -> bool:
     if not image_url.startswith("data:"):
         return bool(image_url.strip())
     decoded = _decode_data_url_bytes(image_url)
-    if decoded is None:
-        return False
-    _mime, raw = decoded
-    return _is_valid_inline_image_bytes(raw)
+    return decoded is not None and len(decoded[1]) > 0
 
 
 def _inline_file_mapping_is_valid(mapping: Mapping[str, JsonValue]) -> bool:
@@ -4156,7 +4176,8 @@ def _compress_inline_image_data_url(
         return None
     _mime, raw = decoded
     try:
-        from PIL import Image, ImageOps
+        Image = importlib.import_module("PIL.Image")
+        ImageOps = importlib.import_module("PIL.ImageOps")
     except Exception:
         return None
     try:
@@ -4220,7 +4241,11 @@ def _compress_image_part_in_place(
                     updated = dict(part)
                     updated["image_url"] = cast(JsonValue, updated_nested)
                     return cast(JsonValue, updated), True
-        elif isinstance(image_url_value, str) and image_url_value.startswith("data:image/") and len(image_url_value) >= min_chars:
+        elif (
+            isinstance(image_url_value, str)
+            and image_url_value.startswith("data:image/")
+            and len(image_url_value) >= min_chars
+        ):
             compressed = _compress_inline_image_data_url(image_url_value, max_dim=max_dim, quality=quality)
             if compressed is not None:
                 updated = dict(part)
@@ -4246,7 +4271,9 @@ def _compress_inline_images_in_input_items(
         item_type = item.get("type")
         replaced_item: JsonValue | None = None
         if item_type in ("input_image", "image_url"):
-            new_item, changed = _compress_image_part_in_place(item, max_dim=max_dim, quality=quality, min_chars=min_chars)
+            new_item, changed = _compress_image_part_in_place(
+                item, max_dim=max_dim, quality=quality, min_chars=min_chars
+            )
             if changed:
                 compressed_count += 1
                 replaced_item = new_item
@@ -4328,12 +4355,16 @@ def _emergency_slim_payload_to_fit_budget(
     payload: JsonObject,
     *,
     max_bytes: int,
+    protected_agent_control_output_occurrences: Mapping[tuple[str, str], tuple[bool, ...]] | None = None,
 ) -> tuple[JsonObject, int]:
     """Last-resort slimming of oversized historical text/tool outputs so WS frame stays <= max_bytes."""
     input_value = payload.get("input")
     if not isinstance(input_value, list) or len(input_value) <= 1:
         return payload, 0
     items = cast(list[JsonValue], deepcopy(input_value))
+    if protected_agent_control_output_occurrences is None:
+        protected_agent_control_output_occurrences = _agent_control_tool_output_occurrences(items)
+    agent_control_output_counts: dict[tuple[str, str], int] = {}
     slimmed = 0
     # Slim every item except the final item (keep the user's current turn intact)
     for idx in range(len(items) - 1):
@@ -4341,11 +4372,21 @@ def _emergency_slim_payload_to_fit_budget(
         if not is_json_mapping(item):
             continue
         item_dict = cast(dict[str, JsonValue], item)
+        item_type = item_dict.get("type")
+        is_protected_agent_output = False
+        if isinstance(item_type, str) and item_type in _AGENT_CONTROL_OUTPUT_ITEM_TYPES:
+            call_id = item_dict.get("call_id")
+            if isinstance(call_id, str) and call_id:
+                key = (item_type, call_id)
+                occurrence = agent_control_output_counts.get(key, 0)
+                agent_control_output_counts[key] = occurrence + 1
+                namespaced_flags = protected_agent_control_output_occurrences.get(key, ())
+                is_protected_agent_output = occurrence < len(namespaced_flags) and namespaced_flags[occurrence]
         output = item_dict.get("output")
-        if isinstance(output, str) and len(output) > 8192:
+        if not is_protected_agent_output and isinstance(output, str) and len(output.encode("utf-8")) > 32 * 1024:
             item_dict["output"] = output[:2048] + f"\n...[omitted {len(output) - 4096} chars]...\n" + output[-2048:]
             slimmed += 1
-        elif isinstance(output, list):
+        elif not is_protected_agent_output and isinstance(output, list):
             for pi, part in enumerate(output):
                 if is_json_mapping(part):
                     pt = part.get("type")
@@ -4465,11 +4506,17 @@ def sanitize_corrupt_inline_media_in_input_items(
         if item_type == "input_audio":
             if strip_all_audio or not _inline_audio_mapping_is_valid(item):
                 counts["audio_omitted"] = counts.get("audio_omitted", 0) + 1
-                replaced_item = {"role": "user", "content": [{"type": "input_text", "text": _CORRUPT_AUDIO_OMISSION_NOTICE}]}
+                replaced_item = {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": _CORRUPT_AUDIO_OMISSION_NOTICE}],
+                }
         elif item_type == "input_image":
             if strip_all_images or not _inline_image_mapping_is_valid(item):
                 counts["images_omitted"] = counts.get("images_omitted", 0) + 1
-                replaced_item = {"role": "user", "content": [{"type": "input_text", "text": _CORRUPT_IMAGE_OMISSION_NOTICE}]}
+                replaced_item = {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": _CORRUPT_IMAGE_OMISSION_NOTICE}],
+                }
             else:
                 compressed_item, was_compressed = _compress_image_part_in_place(
                     item,
@@ -4483,7 +4530,10 @@ def sanitize_corrupt_inline_media_in_input_items(
         elif item_type == "input_file":
             if not _inline_file_mapping_is_valid(item):
                 counts["files_omitted"] = counts.get("files_omitted", 0) + 1
-                replaced_item = {"role": "user", "content": [{"type": "input_text", "text": _CORRUPT_FILE_OMISSION_NOTICE}]}
+                replaced_item = {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": _CORRUPT_FILE_OMISSION_NOTICE}],
+                }
         else:
             item_copy: dict[str, JsonValue] | None = None
             for field in ("output", "content"):

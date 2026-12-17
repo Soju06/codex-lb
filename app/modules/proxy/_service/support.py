@@ -490,11 +490,12 @@ def _account_selection_recovery_sleep_seconds_from_message(
     if "hit your spend cap set by the owner of your workspace" in lowered:
         return _ACCOUNT_SELECTION_RECOVERY_DEFAULT_SLEEP_SECONDS
 
-    # Never spin for up to 7200s on hard_affinity_saturated when an owner is
-    # rate-limited/exhausted; return None so the caller fails over or surfaces
-    # immediately instead of hanging the client UI.
+    # A hard affinity row is an ownership constraint, so it must not spill to
+    # another account. Capacity/health transitions can nevertheless make the
+    # owner briefly unavailable; give that owner a short recovery window before
+    # surfacing a 503 rather than rebinding the logical session.
     if error_code == "hard_affinity_saturated":
-        return None
+        return _HARD_AFFINITY_RECOVERY_SLEEP_SECONDS
 
     if error_code in _LOCAL_ACCOUNT_CAP_ERROR_CODES:
         return _ACCOUNT_SELECTION_RECOVERY_DEFAULT_SLEEP_SECONDS
@@ -1139,6 +1140,9 @@ class _WebSocketRequestState:
     # response ownership is recorded separately after continuity lookup.
     source_route_excluded: bool = False
     request_usage_budget: ApiKeyRequestUsageBudget | None = None
+    # The budget the persisted API-key reservation was last grown to after the
+    # HTTP bridge injected its own ``previous_response_id`` (issue #2090).
+    api_key_reservation_anchor_budget: ApiKeyRequestUsageBudget | None = None
     request_text: str | None = None
     replay_count: int = 0
     # Counts only the one extra replay permitted after the initial recovery
@@ -1218,6 +1222,9 @@ class _WebSocketRequestState:
     # on, and dropping the anchor there would silently turn a continuation into
     # a context-free fresh turn.
     fresh_upstream_request_is_retry_safe: bool = False
+    # The fresh body was captured from the client history represented by the
+    # request's input count and fingerprint, before upstream sanitization.
+    fresh_upstream_request_preserves_client_history: bool = False
     # Verified prefix boundary before direct-WebSocket anchor injection.
     fresh_upstream_request_stored_input_count: int | None = None
     # Memo for the account installation-id stamp applied to ``request_text`` /

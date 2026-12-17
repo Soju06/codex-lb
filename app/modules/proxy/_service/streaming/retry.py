@@ -558,13 +558,19 @@ class _StreamingRetryMixin:
             # HTTP and WebSocket transports share the bridge turn-state index;
             # treating this as ordinary sticky input would cross replicas or
             # accounts when the token was minted by an HTTP bridge session.
+            allow_missing_turn_state_owner = turn_state_is_synthesized or (
+                payload.previous_response_id is None
+                and rewritten_file_account_id is None
+                and responses_payload_is_account_neutral_fresh_replay(payload.to_replay_safety_payload())
+            )
             turn_state_owner_account_id = await proxy._resolve_compact_turn_state_owner(
                 turn_state=turn_state,
                 api_key=api_key,
                 # Synthetic markers are compatibility placeholders when their
                 # bridge alias is unavailable; non-synthetic and blank client
-                # values remain hard continuity constraints.
-                fail_on_missing=not turn_state_is_synthesized,
+                # values remain hard continuity constraints unless unanchored
+                # account-neutral replay recovery applies.
+                fail_on_missing=not allow_missing_turn_state_owner,
             )
         affinity_observation = AffinityObservation.from_policy(affinity)
         _maybe_log_proxy_request_shape(
@@ -1727,13 +1733,20 @@ class _StreamingRetryMixin:
                 and turn_state_header_present
                 and turn_state_owner_account_id is None
                 and rewritten_file_account_id is None
+                and responses_payload_is_account_neutral_fresh_replay(payload.to_replay_safety_payload())
             ):
                 # Stale x-codex-turn-state (synthesized or real) with no stored
-                # previous_response_id: strip it instead of permanently failing closed with 502.
+                # previous_response_id on an account-neutral body: strip it instead of
+                # permanently failing closed with 502.
                 headers = {k: v for k, v in headers.items() if k.lower() != "x-codex-turn-state"}
                 turn_state = None
                 turn_state_header_present = False
                 turn_state_is_synthesized = False
+                if affinity.kind == "turn_state":
+                    affinity = replace(
+                        affinity, key=None, kind=None, reallocate_sticky=True, legacy_codex_session_key=None
+                    )
+                    affinity_observation = AffinityObservation.retaining_source(affinity_observation.source, affinity)
             owner_miss_continuation = payload.previous_response_id is not None or (
                 turn_state_is_synthesized
                 and turn_state != synthesized_turn_state
@@ -1843,24 +1856,36 @@ class _StreamingRetryMixin:
                     or bridge_required_account_id is not None
                 )
             except ProxyResponseError:
-                if payload.previous_response_id is not None or rewritten_file_account_id is not None:
+                if (
+                    payload.previous_response_id is not None
+                    or rewritten_file_account_id is not None
+                    or verified_fresh_replay_payload is None
+                ):
                     raise
-                # Full-history unanchored request whose turn-state/bridge sources
-                # drifted across an earlier account rotation: clear stale affinity
-                # and sanitize the payload instead of failing closed with conflict.
+                # Full-history unanchored request with verified portable replay whose
+                # turn-state/bridge sources drifted across an earlier account rotation:
+                # clear stale affinity and switch to verified payload instead of failing closed.
                 headers = {k: v for k, v in headers.items() if k.lower() != "x-codex-turn-state"}
-                if verified_fresh_replay_payload is not None:
-                    payload = verified_fresh_replay_payload
-                    verified_fresh_replay_payload = None
-                elif isinstance(payload.input, list) and payload.input:
-                    sanitized_items = sanitize_responses_input_for_emergency_cross_account_failover(
-                        cast(list[Any], payload.input)
-                    )
-                    if sanitized_items:
-                        payload = payload.model_copy(update={"input": sanitized_items})
+                payload = verified_fresh_replay_payload
+                verified_fresh_replay_payload = None
+                turn_state = None
+                turn_state_header_present = False
+                turn_state_is_synthesized = False
+                turn_state_owner_account_id = None
+                bridge_required_account_id = None
                 preferred_account_id = None
                 require_preferred_account = False
-                affinity = replace(affinity, reallocate_sticky=True, legacy_codex_session_key=None)
+                if affinity.kind == "turn_state":
+                    affinity = replace(
+                        affinity,
+                        key=None,
+                        kind=None,
+                        reallocate_sticky=True,
+                        legacy_codex_session_key=None,
+                    )
+                else:
+                    affinity = replace(affinity, reallocate_sticky=True, legacy_codex_session_key=None)
+                affinity_observation = AffinityObservation.retaining_source(affinity_observation.source, affinity)
                 logger.info(
                     "continuity_conflict_resolved_preflight request_id=%s outcome=reallocate_to_healthy_account",
                     request_id,
@@ -2073,9 +2098,13 @@ class _StreamingRetryMixin:
                         if preferred_account_id is not None:
                             excluded_account_ids.add(preferred_account_id)
                         headers = {k: v for k, v in headers.items() if k.lower() != "x-codex-turn-state"}
+                        turn_state_owner_account_id = None
                         preferred_account_id = None
                         require_preferred_account = False
                         affinity = replace(affinity, key=None, kind=None, reallocate_sticky=True)
+                        affinity_observation = AffinityObservation.retaining_source(
+                            affinity_observation.source, affinity
+                        )
                         _facade().logger.info(
                             "hard_affinity_saturated_failover request_id=%s outcome=reallocate_immediately",
                             request_id,
@@ -2249,35 +2278,90 @@ class _StreamingRetryMixin:
                         yield UnattemptedSelectorEvent(line) if selector_proof_unattempted else line
                         return
                     if (
-                        (preferred_account_id is not None or selection.error_code == "continuity_owner_conflict")
+                        require_preferred_account
+                        and (preferred_account_id is not None or selection.error_code == "continuity_owner_conflict")
                         and payload.previous_response_id is None
                         and rewritten_file_account_id is None
+                        and verified_fresh_replay_payload is not None
                     ):
-                        # Preferred/sticky account is rate-limited, unavailable, or
-                        # conflicts with a stale sticky row after an earlier account
-                        # rotation on a self-contained full-history request: sanitize
-                        # and reallocate immediately to a healthy account.
                         if preferred_account_id is not None and selection.error_code != "continuity_owner_conflict":
                             excluded_account_ids.add(preferred_account_id)
                         headers = {k: v for k, v in headers.items() if k.lower() != "x-codex-turn-state"}
-                        if verified_fresh_replay_payload is not None:
-                            payload = verified_fresh_replay_payload
-                            verified_fresh_replay_payload = None
-                        elif isinstance(payload.input, list) and payload.input:
-                            sanitized_items = sanitize_responses_input_for_emergency_cross_account_failover(
-                                cast(list[Any], payload.input)
-                            )
-                            if sanitized_items:
-                                payload = payload.model_copy(update={"input": sanitized_items})
+                        payload = verified_fresh_replay_payload
+                        verified_fresh_replay_payload = None
+                        turn_state_owner_account_id = None
+                        bridge_required_account_id = None
                         preferred_account_id = None
                         require_preferred_account = False
-                        affinity = replace(affinity, reallocate_sticky=True, legacy_codex_session_key=None)
+                        if affinity.kind == "turn_state":
+                            affinity = replace(
+                                affinity,
+                                key=None,
+                                kind=None,
+                                reallocate_sticky=True,
+                                legacy_codex_session_key=None,
+                            )
+                        else:
+                            affinity = replace(affinity, reallocate_sticky=True, legacy_codex_session_key=None)
+                        affinity_observation = AffinityObservation.retaining_source(
+                            affinity_observation.source, affinity
+                        )
                         logger.info(
                             "preferred_account_failover request_id=%s reason=%s outcome=reallocate_to_healthy_account",
                             request_id,
                             selection.error_code or "owner_unavailable",
                         )
                         continue
+                    if (
+                        not require_preferred_account
+                        and preferred_account_id is not None
+                        and payload.previous_response_id is None
+                        and rewritten_file_account_id is None
+                    ):
+                        candidate_payload: ResponsesRequest | None = None
+                        if verified_fresh_replay_payload is not None:
+                            candidate_payload = verified_fresh_replay_payload
+                            verified_fresh_replay_payload = None
+                        elif responses_payload_is_account_neutral_fresh_replay(payload.to_replay_safety_payload()):
+                            candidate_payload = payload
+                        elif isinstance(payload.input, list) and payload.input:
+                            sanitized_items = sanitize_responses_input_for_emergency_cross_account_failover(
+                                cast(list[Any], payload.input)
+                            )
+                            if sanitized_items:
+                                sanitized_candidate = payload.model_copy(update={"input": sanitized_items})
+                                if responses_payload_is_account_neutral_fresh_replay(
+                                    sanitized_candidate.to_replay_safety_payload()
+                                ):
+                                    candidate_payload = sanitized_candidate
+                        if candidate_payload is not None:
+                            if preferred_account_id is not None and selection.error_code != "continuity_owner_conflict":
+                                excluded_account_ids.add(preferred_account_id)
+                            headers = {k: v for k, v in headers.items() if k.lower() != "x-codex-turn-state"}
+                            payload = candidate_payload
+                            turn_state_owner_account_id = None
+                            preferred_account_id = None
+                            require_preferred_account = False
+                            if affinity.kind == "turn_state":
+                                affinity = replace(
+                                    affinity,
+                                    key=None,
+                                    kind=None,
+                                    reallocate_sticky=True,
+                                    legacy_codex_session_key=None,
+                                )
+                            else:
+                                affinity = replace(affinity, reallocate_sticky=True, legacy_codex_session_key=None)
+                            affinity_observation = AffinityObservation.retaining_source(
+                                affinity_observation.source, affinity
+                            )
+                            logger.info(
+                                "preferred_account_failover request_id=%s reason=%s "
+                                "outcome=reallocate_to_healthy_account",
+                                request_id,
+                                selection.error_code or "owner_unavailable",
+                            )
+                            continue
                     if (
                         require_preferred_account
                         and preferred_account_id is not None
@@ -2286,9 +2370,14 @@ class _StreamingRetryMixin:
                         excluded_account_ids.add(preferred_account_id)
                         payload = verified_fresh_replay_payload
                         verified_fresh_replay_payload = None
+                        turn_state_owner_account_id = None
+                        bridge_required_account_id = None
                         preferred_account_id = None
                         require_preferred_account = False
                         affinity = replace(affinity, reallocate_sticky=True)
+                        affinity_observation = AffinityObservation.retaining_source(
+                            affinity_observation.source, affinity
+                        )
                         logger.info(
                             "cross_transport_verified_fresh_replay request_id=%s outcome=owner_unavailable",
                             request_id,

@@ -463,6 +463,22 @@ def test_account_neutral_replay_projection_removes_response_owned_bookkeeping() 
             "internal_chat_message_metadata_passthrough": metadata,
         },
         {
+            "type": "tool_search_call",
+            "call_id": "call_search",
+            "arguments": {"query": "github"},
+            "execution": "client",
+            "status": "completed",
+            "internal_chat_message_metadata_passthrough": metadata,
+        },
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search",
+            "execution": "client",
+            "status": "completed",
+            "tools": [],
+            "internal_chat_message_metadata_passthrough": metadata,
+        },
+        {
             "type": "message",
             "role": "assistant",
             "status": "completed",
@@ -1180,8 +1196,7 @@ def test_goal_followup_keeps_exact_tool_manifest_fences(changed: str) -> None:
             [
                 {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
                 {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
-                {"type": "tool_search_call", "call_id": "search_1", "status": "completed"},
-                {"type": "tool_search_output", "call_id": "search_1", "status": "completed", "tools": []},
+                {"type": "web_search_call", "action": {"type": "search", "query": "docs"}, "status": "completed"},
                 {
                     "type": "message",
                     "role": "assistant",
@@ -1194,6 +1209,30 @@ def test_goal_followup_keeps_exact_tool_manifest_fences(changed: str) -> None:
             {"call_1": "custom_tool_call"},
             True,
             id="retained-output-strips-bookkeeping-before-assistant-when-manifest-settled",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {
+                    "type": "tool_search_call",
+                    "call_id": "search_1",
+                    "arguments": {"query": "docs"},
+                    "status": "completed",
+                },
+                {"type": "tool_search_output", "call_id": "search_1", "status": "completed", "tools": []},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "custom_tool_call"},
+            False,
+            id="retained-output-rejects-extra-tool-search-pair-before-assistant",
         ),
         pytest.param(
             [
@@ -3839,6 +3878,16 @@ def test_full_resend_tool_loop_manifest_rejects_call_id_reused_from_unsupported_
                 }
             ]
         },
+        {
+            "input": [
+                {
+                    "type": "tool_search_call",
+                    "call_id": "call_1",
+                    "status": "completed",
+                    "arguments": {"type": ["string", "null"], "tools": []},
+                }
+            ]
+        },
     ],
 )
 def test_account_neutral_fresh_replay_rejects_owner_scoped_or_unknown_state(
@@ -4898,6 +4947,7 @@ _OPERATION_FIELDS = replay_safety_module._ACCOUNT_NEUTRAL_APPLY_PATCH_OPERATION_
 # rendered, and not ``filename``, which names a file the ``file_id`` or the
 # inline ``file_data`` already is.
 _PART_IDENTITY_BY_TYPE: dict[str, frozenset[str]] = {
+    "input_audio": frozenset({"audio_url", "data"}),
     "input_file": frozenset({"file_data", "file_id", "file_url"}),
     "input_image": frozenset({"file_id", "image_url"}),
     "input_text": frozenset({"text"}),
@@ -4907,6 +4957,7 @@ _PART_IDENTITY_BY_TYPE: dict[str, frozenset[str]] = {
 }
 _TEXT_PART: dict[str, JsonValue] = {"type": "input_text", "text": "go"}
 _PLAIN_TEXT_PART: dict[str, JsonValue] = {"type": "text", "text": "go"}
+_AUDIO_PART: dict[str, JsonValue] = {"type": "input_audio", "audio_url": "https://example.test/a.mp3"}
 _IMAGE_PART: dict[str, JsonValue] = {"type": "input_image", "image_url": "https://example.test/a.png"}
 _FILE_PART: dict[str, JsonValue] = {"type": "input_file", "file_url": "https://example.test/a.txt"}
 _ANSWER_PART: dict[str, JsonValue] = {"type": "output_text", "text": "hi"}
@@ -4938,11 +4989,13 @@ _POSITIONS: tuple[_Position, ...] = (
     ),
     _part_position("text part in a message", _message_of("user", _TEXT_PART), ("content", 0), "input_text"),
     _part_position("plain text part in a message", _message_of("user", _PLAIN_TEXT_PART), ("content", 0), "text"),
+    _part_position("audio part in a message", _message_of("user", _AUDIO_PART), ("content", 0), "input_audio"),
     _part_position("image part in a message", _message_of("user", _IMAGE_PART), ("content", 0), "input_image"),
     _part_position("file part in a message", _message_of("user", _FILE_PART), ("content", 0), "input_file"),
     _part_position("answer part in a message", _message_of("assistant", _ANSWER_PART), ("content", 0), "output_text"),
     _part_position("refusal part in a message", _message_of("assistant", _REFUSAL_PART), ("content", 0), "refusal"),
     _part_position("text part sent on its own", dict(_TEXT_PART), (), "input_text"),
+    _part_position("audio part sent on its own", dict(_AUDIO_PART), (), "input_audio"),
     _part_position("image part sent on its own", dict(_IMAGE_PART), (), "input_image"),
     _part_position("file part sent on its own", dict(_FILE_PART), (), "input_file"),
     _Position(
@@ -5054,6 +5107,12 @@ _POSITIONS: tuple[_Position, ...] = (
         "text part in a tool result", _call_of("function_call_output", output=[_TEXT_PART]), ("output", 0), "input_text"
     ),
     _part_position(
+        "audio part in a tool result",
+        _call_of("function_call_output", output=[_AUDIO_PART]),
+        ("output", 0),
+        "input_audio",
+    ),
+    _part_position(
         "image part in a tool result",
         _call_of("function_call_output", output=[_IMAGE_PART]),
         ("output", 0),
@@ -5061,6 +5120,20 @@ _POSITIONS: tuple[_Position, ...] = (
     ),
     _part_position(
         "file part in a tool result", _call_of("function_call_output", output=[_FILE_PART]), ("output", 0), "input_file"
+    ),
+    _Position(
+        "tool search call",
+        _call_of("tool_search_call", execution="client", arguments={"query": "lookup"}),
+        (),
+        _ITEM_FIELDS["tool_search_call"],
+        frozenset({"arguments", "call_id", "execution"}),
+    ),
+    _Position(
+        "tool search output",
+        _call_of("tool_search_output", execution="client", tools=[_FUNCTION_TOOL]),
+        (),
+        _ITEM_FIELDS["tool_search_output"],
+        frozenset({"call_id", "execution", "tools"}),
     ),
 )
 # Two legal values per field: the first says whether a field the identity omits
@@ -5070,15 +5143,18 @@ _POSITIONS: tuple[_Position, ...] = (
 _LEGAL_VALUES: dict[str, tuple[JsonValue, JsonValue]] = {
     "allowed_domains": (["a.test"], ["b.test"]),
     "arguments": ('{"q":1}', '{"q":2}'),
+    "audio_url": ("https://example.test/one.mp3", "https://example.test/two.mp3"),
     "call_id": ("call_one", "call_two"),
     "caller": ({"type": "direct"}, {"type": "direct"}),
     "city": ("Seoul", "Tokyo"),
     "content": ([{"type": "input_text", "text": "one"}], [{"type": "input_text", "text": "other"}]),
     "country": ("KR", "JP"),
+    "data": ("AAA", "BBB"),
     "definition": ("start: A", "start: B"),
     "description": ("does a thing", "does another thing"),
     "detail": ("low", "high"),
     "diff": ("@@ -1 +1 @@", "@@ -2 +2 @@"),
+    "execution": ("client", "server"),
     "file_data": ("AAA", "BBB"),
     "file_id": ("file_one", "file_two"),
     "file_url": ("https://example.test/one.txt", "https://example.test/two.txt"),
@@ -5166,7 +5242,7 @@ _RULE_IDENTITY_BY_KIND = _identity_fields_by_kind()
 # The wire spells one stretch of text three ways depending on where it sits, and
 # the requirement identifies a part by what was said in it.
 _RULE_TEXT_KINDS = frozenset({"input_text", "output_text", "text"})
-_RULE_BARE_PART_KINDS = frozenset({"input_file", "input_image", "input_text"})
+_RULE_BARE_PART_KINDS = frozenset({"input_audio", "input_file", "input_image", "input_text"})
 
 
 def _rule_kind(fragment: dict[str, JsonValue]) -> str | None:
@@ -5274,10 +5350,23 @@ _SAMPLE_ITEM_BY_TYPE: dict[str, dict[str, JsonValue]] = {
     "custom_tool_call_output": {"type": "custom_tool_call_output", "call_id": "call_c", "output": "ok"},
     "function_call": {"type": "function_call", "call_id": "call_f", "name": "lookup", "arguments": "{}"},
     "function_call_output": {"type": "function_call_output", "call_id": "call_f", "output": "ok"},
+    "input_audio": {"type": "input_audio", "audio_url": "https://example.test/bare.mp3", "format": "mp3"},
     "input_file": {"type": "input_file", "file_url": "https://example.test/bare.txt", "filename": "bare.txt"},
     "input_image": {"type": "input_image", "image_url": "https://example.test/bare.png", "detail": "low"},
     "input_text": {"type": "input_text", "text": "sent on its own"},
     "message": _user_item("go"),
+    "tool_search_call": {
+        "type": "tool_search_call",
+        "call_id": "call_s",
+        "execution": "client",
+        "arguments": {"query": "lookup"},
+    },
+    "tool_search_output": {
+        "type": "tool_search_output",
+        "call_id": "call_s",
+        "execution": "client",
+        "tools": [_FUNCTION_TOOL],
+    },
 }
 
 
@@ -5386,15 +5475,17 @@ def test_a_part_sent_on_its_own_is_the_message_that_holds_it() -> None:
     # client restating that turn in the bare spelling the wire also allows has to
     # be recognised -- otherwise the rebuild fails to see a restatement of a
     # shape it manufactured itself and dispatches the conversation twice.
-    for part in (_TEXT_PART, _IMAGE_PART, _FILE_PART):
+    for part in (_TEXT_PART, _AUDIO_PART, _IMAGE_PART, _FILE_PART):
         assert _relocation_comparison_key(dict(part)) == _relocation_comparison_key(_message_of("user", part))
         assert _relocation_comparison_key(dict(part)) != _relocation_comparison_key(_message_of("assistant", part))
 
 
 _ITEM_TYPE_PROBE: dict[str, JsonValue] = {
     "arguments": "{}",
+    "audio_url": "https://example.test/probe.mp3",
     "call_id": "call_1",
     "content": [{"type": "input_text", "text": "content text"}],
+    "data": "AAA",
     "file_url": "https://example.test/probe.txt",
     "image_url": "https://example.test/probe.png",
     "input": "ls",
@@ -5426,7 +5517,7 @@ def test_two_items_differing_only_in_their_type_are_different_items() -> None:
 
 _UNREADABLE_STRUCTURES: list[tuple[str, JsonValue]] = [
     ("an item type the predicate does not admit", {"type": "compaction", "content": []}),
-    ("a content part of a type nothing enumerates", _message_of("user", {"type": "input_audio", "audio": "..."})),
+    ("a content part of a type nothing enumerates", _message_of("user", {"type": "input_video", "video": "..."})),
     ("a tools slot that is not a list", {"type": "additional_tools", "role": "developer", "tools": _FUNCTION_TOOL}),
     ("a tool the predicate does not admit", _bundle_of({"type": "mcp", "name": "lookup"})),
     (
@@ -5441,7 +5532,7 @@ _UNREADABLE_STRUCTURES: list[tuple[str, JsonValue]] = [
     ("a tool result sent as an object rather than a blob", _call_of("function_call_output", output={"rows": []})),
     (
         "a tool result part of a type nothing enumerates",
-        _call_of("function_call_output", output=[{"type": "input_audio", "audio": "..."}]),
+        _call_of("function_call_output", output=[{"type": "input_video", "video": "..."}]),
     ),
 ]
 
@@ -5553,8 +5644,10 @@ def test_the_key_builder_names_no_field_outside_the_identity_set() -> None:
 
     assert {
         "arguments",
+        "audio_url",
         "call_id",
         "content",
+        "data",
         "diff",
         "file_data",
         "file_id",

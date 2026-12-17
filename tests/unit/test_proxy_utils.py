@@ -10986,7 +10986,77 @@ async def test_stream_responses_websocket_rejects_oversized_response_create_befo
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.payload["error"]["code"] == "payload_too_large"
+    assert "computer_screenshot" not in exc_info.value.payload["error"]["message"]
     assert session.ws_calls == []
+
+
+@pytest.mark.asyncio
+async def test_stream_responses_websocket_oversize_error_names_hosted_screenshot(monkeypatch):
+    """Slimming leaves a hosted computer screenshot in place, so the 400 names it (#1950)."""
+
+    class Settings:
+        upstream_base_url = "https://chatgpt.com/backend-api"
+        upstream_connect_timeout_seconds = 8.0
+        stream_idle_timeout_seconds = 45.0
+        trace_channels = frozenset()
+        proxy_request_budget_seconds = 75.0
+
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: Settings())
+    monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_start", lambda **kwargs: None)
+    monkeypatch.setattr(proxy_module, "_maybe_log_upstream_request_complete", lambda **kwargs: None)
+    monkeypatch.setattr(proxy_module, "_UPSTREAM_RESPONSE_CREATE_WARN_BYTES", 64, raising=False)
+    monkeypatch.setattr(proxy_module, "_UPSTREAM_RESPONSE_CREATE_MAX_BYTES", 256, raising=False)
+
+    screenshot = {"type": "computer_screenshot", "image_url": "data:image/png;base64," + "A" * 512}
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.1",
+            "instructions": "hi",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+                {"type": "computer_call", "call_id": "call-screenshot", "action": {"type": "screenshot"}},
+                {"type": "computer_call_output", "call_id": "call-screenshot", "output": screenshot},
+            ],
+        }
+    )
+    session = _WsSession(_WsResponse([]))
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        _ = [
+            event
+            async for event in proxy_module.stream_responses(
+                payload,
+                headers={},
+                access_token="token",
+                account_id="acc_1",
+                session=cast(proxy_module.aiohttp.ClientSession, session),
+                raise_for_status=True,
+                upstream_stream_transport_override="websocket",
+            )
+        ]
+
+    assert exc_info.value.status_code == 400
+    error = exc_info.value.payload["error"]
+    assert error["code"] == "payload_too_large"
+    assert error["param"] == "input"
+    assert "response.create is too large for upstream websocket" in error["message"]
+    assert openai_requests_module.hosted_computer_screenshot_note(1, slimmer="codex-lb") in error["message"]
+    assert session.ws_calls == []
+
+
+def test_request_text_hosted_screenshot_count_parses_only_named_screenshots():
+    from app.modules.proxy._service.response_create import _request_text_hosted_screenshot_count
+
+    screenshot_item = {
+        "type": "computer_call_output",
+        "call_id": "call-screenshot",
+        "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,AAAA"},
+    }
+
+    assert _request_text_hosted_screenshot_count(json.dumps({"input": [screenshot_item, screenshot_item]})) == 2
+    assert _request_text_hosted_screenshot_count(json.dumps({"input": [{"role": "user", "content": "hi"}]})) == 0
+    assert _request_text_hosted_screenshot_count('{"input": ["computer_screenshot" truncated') == 0
+    assert _request_text_hosted_screenshot_count(json.dumps(["computer_screenshot"])) == 0
 
 
 @pytest.mark.asyncio
@@ -31430,6 +31500,105 @@ async def test_prepare_websocket_response_create_request_retires_injected_anchor
 
 
 @pytest.mark.asyncio
+async def test_prepare_websocket_response_create_request_sanitizes_injected_anchor_tool_search_fresh_retry(
+    monkeypatch,
+):
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    reserve_usage = AsyncMock(return_value=None)
+    api_key = ApiKeyData(
+        id="key_ws_injected_tool_search_replay",
+        name="ws-injected-tool-search-replay",
+        key_prefix="sk-ws-injected-tool-search",
+        allowed_models=["gpt-5.1"],
+        enforced_model=None,
+        enforced_reasoning_effort=None,
+        enforced_service_tier=None,
+        expires_at=None,
+        is_active=True,
+        created_at=utcnow(),
+        last_used_at=None,
+    )
+
+    class Settings:
+        trace_channels = frozenset()
+        openai_prompt_cache_key_derivation_enabled = True
+
+    historical_input: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "old question"}]},
+        {
+            "type": "tool_search_call",
+            "id": "tsc_injected_replay",
+            "call_id": "call_search_injected",
+            "arguments": {"query": "codex-lb"},
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "id": "tso_injected_replay",
+            "call_id": "call_search_injected",
+            "tools": [],
+            "status": "completed",
+        },
+    ]
+    replay_safe_historical_input: list[JsonValue] = [
+        historical_input[0],
+        {
+            "type": "tool_search_call",
+            "call_id": "call_search_injected",
+            "arguments": {"query": "codex-lb"},
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search_injected",
+            "tools": [],
+            "status": "completed",
+        },
+    ]
+    new_input: JsonValue = {"role": "user", "content": [{"type": "input_text", "text": "next question"}]}
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_input_count=len(historical_input),
+        last_completed_response_id="resp_completed_tool_search_anchor",
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(historical_input),
+    )
+
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
+    monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", reserve_usage)
+    monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
+
+    prepared = await service._prepare_websocket_response_create_request(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "input": [*historical_input, new_input],
+        },
+        headers={"session_id": "turn_ws_injected_tool_search"},
+        codex_session_affinity=True,
+        openai_cache_affinity=True,
+        sticky_threads_enabled=False,
+        openai_cache_affinity_max_age_seconds=300,
+        api_key=api_key,
+        continuity_state=continuity_state,
+    )
+
+    upstream_payload = json.loads(prepared.text_data)
+    assert upstream_payload["previous_response_id"] == "resp_completed_tool_search_anchor"
+    assert upstream_payload["input"] == [new_input]
+    assert prepared.request_state.proxy_injected_previous_response_id is True
+    assert prepared.request_state.fresh_upstream_request_is_retry_safe is True
+    assert prepared.request_state.fresh_upstream_request_text is not None
+    fresh_payload = json.loads(prepared.request_state.fresh_upstream_request_text)
+    assert "previous_response_id" not in fresh_payload
+    assert fresh_payload["input"] == [*replay_safe_historical_input, new_input]
+    assert (
+        proxy_service._prepare_websocket_request_state_for_account_switch(prepared.request_state)
+        == prepared.request_state.request_text
+    )
+    assert prepared.request_state.previous_response_id is None
+
+
+@pytest.mark.asyncio
 async def test_prepare_websocket_goal_restart_keeps_full_resend_without_injected_anchor(monkeypatch):
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
@@ -31585,6 +31754,37 @@ async def test_prepare_websocket_response_create_request_captures_client_full_re
 
     full_resend_input: list[JsonValue] = [
         {"role": "user", "content": [{"type": "input_text", "text": "old question"}]},
+        {
+            "type": "tool_search_call",
+            "id": "tsc_replay",
+            "call_id": "call_search",
+            "arguments": {"query": "codex-lb"},
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "id": "tso_replay",
+            "call_id": "call_search",
+            "tools": [],
+            "status": "completed",
+        },
+        {"role": "assistant", "content": [{"type": "output_text", "text": "old answer"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "next question"}]},
+    ]
+    replay_safe_full_resend_input: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "old question"}]},
+        {
+            "type": "tool_search_call",
+            "call_id": "call_search",
+            "arguments": {"query": "codex-lb"},
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search",
+            "tools": [],
+            "status": "completed",
+        },
         {"role": "assistant", "content": [{"type": "output_text", "text": "old answer"}]},
         {"role": "user", "content": [{"type": "input_text", "text": "next question"}]},
     ]
@@ -31617,13 +31817,195 @@ async def test_prepare_websocket_response_create_request_captures_client_full_re
 
     upstream_payload = json.loads(prepared.text_data)
     assert upstream_payload["previous_response_id"] == "resp_client_anchor"
-    assert upstream_payload["input"] == full_resend_input
+    assert upstream_payload["input"] == replay_safe_full_resend_input
     assert prepared.request_state.previous_response_id == "resp_client_anchor"
     assert prepared.request_state.fresh_upstream_request_is_retry_safe is True
     assert prepared.request_state.fresh_upstream_request_text is not None
     fresh_payload = json.loads(prepared.request_state.fresh_upstream_request_text)
     assert "previous_response_id" not in fresh_payload
+    assert fresh_payload["input"] == replay_safe_full_resend_input
+
+
+@pytest.mark.asyncio
+async def test_prepare_websocket_response_create_request_keeps_full_fresh_retry_after_prefix_trim(monkeypatch):
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    reserve_usage = AsyncMock(return_value=None)
+    api_key = ApiKeyData(
+        id="key_ws_client_full_resend_trim",
+        name="ws-client-full-resend-trim",
+        key_prefix="sk-ws-full-trim",
+        allowed_models=["gpt-5.1"],
+        enforced_model=None,
+        enforced_reasoning_effort=None,
+        enforced_service_tier=None,
+        expires_at=None,
+        is_active=True,
+        created_at=utcnow(),
+        last_used_at=None,
+    )
+
+    class Settings:
+        trace_channels = frozenset()
+        openai_prompt_cache_key_derivation_enabled = True
+
+    function_call = cast(
+        JsonValue,
+        {
+            "type": "function_call",
+            "name": "shell_command",
+            "call_id": "call_prefix_trim",
+            "arguments": "{}",
+        },
+    )
+    function_call_output = cast(
+        JsonValue,
+        {
+            "type": "function_call_output",
+            "call_id": "call_prefix_trim",
+            "output": "ok",
+        },
+    )
+    next_input = cast(JsonValue, {"role": "user", "content": [{"type": "input_text", "text": "continue"}]})
+    full_resend_input: list[JsonValue] = [function_call, function_call_output, next_input]
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_input_count=1,
+        last_completed_response_id="resp_client_anchor",
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items([function_call]),
+        last_completed_input_covers_context=True,
+    )
+
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
+    monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", reserve_usage)
+    monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
+
+    prepared = await service._prepare_websocket_response_create_request(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "previous_response_id": "resp_client_anchor",
+            "input": full_resend_input,
+        },
+        headers={"session_id": "turn_ws_client_full_resend_trim"},
+        codex_session_affinity=True,
+        openai_cache_affinity=True,
+        sticky_threads_enabled=False,
+        openai_cache_affinity_max_age_seconds=300,
+        api_key=api_key,
+        continuity_state=continuity_state,
+    )
+
+    upstream_payload = json.loads(prepared.text_data)
+    assert upstream_payload["previous_response_id"] == "resp_client_anchor"
+    assert upstream_payload["input"] == [function_call_output, next_input]
+    assert prepared.request_state.fresh_upstream_request_is_retry_safe is True
+    assert prepared.request_state.fresh_upstream_request_text is not None
+    fresh_payload = json.loads(prepared.request_state.fresh_upstream_request_text)
+    assert "previous_response_id" not in fresh_payload
     assert fresh_payload["input"] == full_resend_input
+
+
+@pytest.mark.asyncio
+async def test_prepare_websocket_response_create_request_sanitizes_tool_search_ids_before_fresh_retry(
+    monkeypatch,
+):
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    reserve_usage = AsyncMock(return_value=None)
+    api_key = ApiKeyData(
+        id="key_ws_tool_search_full_resend_trim",
+        name="ws-tool-search-full-resend-trim",
+        key_prefix="sk-ws-tool-search-full-trim",
+        allowed_models=["gpt-5.1"],
+        enforced_model=None,
+        enforced_reasoning_effort=None,
+        enforced_service_tier=None,
+        expires_at=None,
+        is_active=True,
+        created_at=utcnow(),
+        last_used_at=None,
+    )
+
+    class Settings:
+        trace_channels = frozenset()
+        openai_prompt_cache_key_derivation_enabled = True
+
+    tool_search_call = cast(
+        JsonValue,
+        {
+            "type": "tool_search_call",
+            "id": "tsc_replayed",
+            "call_id": "call_search_trim",
+            "arguments": {"query": "codex-lb"},
+            "status": "completed",
+        },
+    )
+    tool_search_output = cast(
+        JsonValue,
+        {
+            "type": "tool_search_output",
+            "id": "tso_replayed",
+            "call_id": "call_search_trim",
+            "tools": [],
+            "status": "completed",
+        },
+    )
+    expected_tool_search_call = cast(
+        JsonValue,
+        {
+            "type": "tool_search_call",
+            "call_id": "call_search_trim",
+            "arguments": {"query": "codex-lb"},
+            "status": "completed",
+        },
+    )
+    expected_tool_search_output = cast(
+        JsonValue,
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search_trim",
+            "tools": [],
+            "status": "completed",
+        },
+    )
+    next_input = cast(JsonValue, {"role": "user", "content": [{"type": "input_text", "text": "continue"}]})
+    full_resend_input: list[JsonValue] = [tool_search_call, tool_search_output, next_input]
+    replay_safe_full_resend_input = [expected_tool_search_call, expected_tool_search_output, next_input]
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_input_count=1,
+        last_completed_response_id="resp_client_anchor",
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items([tool_search_call]),
+        last_completed_input_covers_context=True,
+    )
+
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
+    monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", reserve_usage)
+    monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
+
+    prepared = await service._prepare_websocket_response_create_request(
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "previous_response_id": "resp_client_anchor",
+            "input": full_resend_input,
+        },
+        headers={"session_id": "turn_ws_tool_search_full_resend_trim"},
+        codex_session_affinity=True,
+        openai_cache_affinity=True,
+        sticky_threads_enabled=False,
+        openai_cache_affinity_max_age_seconds=300,
+        api_key=api_key,
+        continuity_state=continuity_state,
+    )
+
+    upstream_payload = json.loads(prepared.text_data)
+    assert upstream_payload["previous_response_id"] == "resp_client_anchor"
+    assert upstream_payload["input"] == [expected_tool_search_output, next_input]
+    assert prepared.request_state.fresh_upstream_request_is_retry_safe is True
+    assert prepared.request_state.fresh_upstream_request_text is not None
+    fresh_payload = json.loads(prepared.request_state.fresh_upstream_request_text)
+    assert "previous_response_id" not in fresh_payload
+    assert fresh_payload["input"] == replay_safe_full_resend_input
 
 
 @pytest.mark.asyncio
@@ -31756,6 +32138,42 @@ def test_websocket_client_previous_response_full_resend_retry_allows_self_contai
         proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
             previous_response_id="resp_client_anchor",
             input_value=self_contained_tool_history,
+            continuity_state=continuity_state,
+        )
+        is True
+    )
+
+
+def test_websocket_client_previous_response_full_resend_retry_allows_tool_search_history() -> None:
+    self_contained_tool_search_history: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "search tools"}]},
+        {
+            "type": "tool_search_call",
+            "call_id": "call_search",
+            "arguments": {"query": "mcp tools"},
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search",
+            "tools": [{"type": "function", "name": "tool_search"}],
+            "status": "completed",
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_input_count=1,
+        last_completed_response_id="resp_client_anchor",
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(
+            self_contained_tool_search_history[:1]
+        ),
+        last_completed_input_covers_context=True,
+    )
+
+    assert (
+        proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
+            previous_response_id="resp_client_anchor",
+            input_value=self_contained_tool_search_history,
             continuity_state=continuity_state,
         )
         is True
@@ -54035,6 +54453,219 @@ def test_trim_websocket_previous_response_input_items_handles_apply_patch_replay
     trimmed = proxy_service._trim_websocket_previous_response_input_items(input_items)
 
     assert trimmed == input_items[2:]
+
+
+def test_trim_http_bridge_previous_response_input_items_handles_tool_search_replay():
+    input_items: list[JsonValue] = [
+        {
+            "type": "tool_search_call",
+            "id": "tsc_replay",
+            "call_id": "call_search_1",
+            "arguments": {},
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "id": "tso_replay",
+            "call_id": "call_search_1",
+            "tools": [],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+
+    trimmed = proxy_service._trim_http_bridge_previous_response_input_items(input_items)
+
+    assert trimmed == [
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search_1",
+            "tools": [],
+        },
+        input_items[2],
+    ]
+
+
+def test_trim_http_bridge_previous_response_input_items_strips_output_first_tool_search_id():
+    input_items: list[JsonValue] = [
+        {
+            "type": "tool_search_output",
+            "id": "tso_replay",
+            "call_id": "call_search_1",
+            "tools": [],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+
+    trimmed = proxy_service._trim_http_bridge_previous_response_input_items(input_items)
+
+    assert len(trimmed) == len(input_items)
+    assert trimmed == [
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search_1",
+            "tools": [],
+        },
+        input_items[1],
+    ]
+
+
+def test_trim_websocket_previous_response_input_items_handles_tool_search_replay():
+    input_items: list[JsonValue] = [
+        {
+            "type": "tool_search_call",
+            "id": "tsc_replay",
+            "call_id": "call_search_1",
+            "arguments": {},
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "id": "tso_replay",
+            "call_id": "call_search_1",
+            "tools": [],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+
+    trimmed = proxy_service._trim_websocket_previous_response_input_items(input_items)
+
+    assert trimmed == [
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search_1",
+            "tools": [],
+        },
+        input_items[2],
+    ]
+
+
+@pytest.mark.parametrize(
+    "trim",
+    [
+        proxy_service._trim_http_bridge_previous_response_input_items,
+        proxy_service._trim_websocket_previous_response_input_items,
+    ],
+)
+@pytest.mark.parametrize(
+    "pair_items",
+    [
+        [
+            {"type": "tool_search_call", "id": "call_a", "call_id": "same", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_call", "id": "call_b", "call_id": "same", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_output", "id": "out_a", "call_id": "same", "tools": []},
+        ],
+        [
+            {"type": "tool_search_call", "id": "call_a", "call_id": "same", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_output", "id": "out_a", "call_id": "same", "tools": []},
+            {"type": "tool_search_output", "id": "out_b", "call_id": "same", "tools": []},
+        ],
+        [
+            {"type": "tool_search_call", "id": "call_a", "call_id": "expected", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_output", "id": "out_a", "call_id": "other", "tools": []},
+        ],
+        [
+            {"type": "tool_search_call", "id": "call_a", "call_id": "first", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_call", "id": "call_b", "call_id": "second", "arguments": {}, "status": "completed"},
+            {"type": "tool_search_output", "id": "out_b", "call_id": "second", "tools": []},
+            {"type": "tool_search_output", "id": "out_a", "call_id": "first", "tools": []},
+        ],
+    ],
+    ids=["duplicate-call", "duplicate-output", "unmatched-output", "misordered-output"],
+)
+def test_tool_search_trim_keeps_ambiguous_pairs(
+    trim: Callable[[list[JsonValue]], list[JsonValue]],
+    pair_items: list[JsonValue],
+) -> None:
+    following_input: JsonValue = {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}
+    input_items: list[JsonValue] = [*pair_items, following_input]
+
+    trimmed = trim(input_items)
+
+    expected = [
+        {key: value for key, value in item.items() if key != "id"}
+        if isinstance(item, dict) and item.get("type") in {"tool_search_call", "tool_search_output"}
+        else item
+        for item in input_items
+    ]
+    assert trimmed == expected
+
+
+def test_tool_search_trim_accepts_multiple_ordered_pairs() -> None:
+    input_items: list[JsonValue] = [
+        {"type": "tool_search_call", "id": "call_a", "call_id": "first", "arguments": {}, "status": "completed"},
+        {"type": "tool_search_call", "id": "call_b", "call_id": "second", "arguments": {}, "status": "completed"},
+        {"type": "tool_search_output", "id": "out_a", "call_id": "first", "tools": []},
+        {"type": "tool_search_output", "id": "out_b", "call_id": "second", "tools": []},
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+
+    trimmed = proxy_service._trim_http_bridge_previous_response_input_items(input_items)
+
+    assert trimmed == [
+        {"type": "tool_search_output", "call_id": "first", "tools": []},
+        {"type": "tool_search_output", "call_id": "second", "tools": []},
+        input_items[4],
+    ]
+
+
+@pytest.mark.parametrize(
+    "trim",
+    [
+        proxy_service._trim_http_bridge_previous_response_input_items,
+        proxy_service._trim_websocket_previous_response_input_items,
+    ],
+)
+@pytest.mark.parametrize("malformed_item", ["call", "output"])
+def test_tool_search_trim_rejects_non_string_status(
+    trim: Callable[[list[JsonValue]], list[JsonValue]],
+    malformed_item: str,
+) -> None:
+    call: dict[str, JsonValue] = {
+        "type": "tool_search_call",
+        "call_id": "call_search_1",
+        "arguments": {},
+        "status": "completed",
+    }
+    output: dict[str, JsonValue] = {
+        "type": "tool_search_output",
+        "call_id": "call_search_1",
+        "tools": [],
+    }
+    if malformed_item == "call":
+        call["status"] = []
+    else:
+        output["status"] = []
+    input_items: list[JsonValue] = [
+        call,
+        output,
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+
+    assert trim(input_items) == input_items
+
+
+def test_trim_websocket_previous_response_input_items_strips_output_first_tool_search_id():
+    input_items: list[JsonValue] = [
+        {
+            "type": "tool_search_output",
+            "id": "tso_replay",
+            "call_id": "call_search_1",
+            "tools": [],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+
+    trimmed = proxy_service._trim_websocket_previous_response_input_items(input_items)
+
+    assert len(trimmed) == len(input_items)
+    assert trimmed == [
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search_1",
+            "tools": [],
+        },
+        input_items[1],
+    ]
 
 
 def test_prepare_response_bridge_request_state_keeps_unconfirmed_missing_tool_output_history():

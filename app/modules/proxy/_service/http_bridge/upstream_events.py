@@ -4240,6 +4240,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         completion_pre_settle_poison_detail: str | None = None
         completion_settles_onto_tombstone = False
         completion_expected_episode: tuple[float, int, int, int] | None = None
+        completion_circuit_tombstone_stranded: list[bool] = []
         if (
             event_type == "response.completed"
             and terminal_request_state is not None
@@ -4322,7 +4323,6 @@ class _HTTPBridgeUpstreamEventsMixin:
             completion_registration_possible = (
                 response_id is not None and matched_request_state is not None and not completed_empty_prewarm
             )
-            completion_circuit_tombstone_stranded: list[bool] = []
             if (
                 not terminal_request_state.verified_stale_anchor_replay
                 and completion_settles_onto_tombstone

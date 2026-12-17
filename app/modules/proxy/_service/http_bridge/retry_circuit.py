@@ -2843,6 +2843,7 @@ class _HTTPBridgeRetryCircuitMixin:
                 new_detail = (
                     None if row.consecutive_failures == 0 else _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_SUPERSEDED_DETAIL
                 )
+                cas_started_monotonic = clock_for(self).monotonic()
                 rewrote = await self._durable_bridge.supersede_retry_circuit_detail(
                     session_key_kind=session.key.affinity_kind,
                     session_key_value=session.key.affinity_key,
@@ -2858,6 +2859,7 @@ class _HTTPBridgeRetryCircuitMixin:
                         expected_updated_at_epoch=row.updated_at_epoch,
                         expected_consecutive_failures=row.consecutive_failures,
                         new_detail=new_detail,
+                        watermark_monotonic=cas_started_monotonic,
                     )
                     return
             except Exception:
@@ -2891,6 +2893,7 @@ class _HTTPBridgeRetryCircuitMixin:
             return
         for promote_attempt in range(2):
             try:
+                cas_started_monotonic = clock_for(self).monotonic()
                 promoted = await self._durable_bridge.supersede_retry_circuit_detail(
                     session_key_kind=session.key.affinity_kind,
                     session_key_value=session.key.affinity_key,
@@ -2912,6 +2915,7 @@ class _HTTPBridgeRetryCircuitMixin:
                         expected_updated_at_epoch=base_epoch,
                         expected_consecutive_failures=base_count,
                         new_detail=_HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_SUPERSEDED_DETAIL,
+                        watermark_monotonic=cas_started_monotonic,
                     )
                 return
             except Exception:

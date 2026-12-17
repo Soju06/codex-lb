@@ -54878,6 +54878,8 @@ async def test_reconcile_tombstone_fences_on_install_time_and_generation_when_lo
     session = _make_bridge_session(key_value="bridge-reconcile-load-install-race")
     load_started = asyncio.Event()
     release_load = asyncio.Event()
+    reconcile_lookup_started = asyncio.Event()
+    load_installed = asyncio.Event()
     tombstone_row = SimpleNamespace(
         consecutive_failures=0,
         cooldown_until_epoch=0.0,
@@ -54893,21 +54895,26 @@ async def test_reconcile_tombstone_fences_on_install_time_and_generation_when_lo
             load_started.set()
             await release_load.wait()
             return tombstone_row
+        reconcile_lookup_started.set()
+        await load_installed.wait()
         return None
 
     service._durable_bridge = cast(Any, SimpleNamespace(lookup_retry_circuit=lookup_retry_circuit))
     load_task = asyncio.create_task(service._load_http_bridge_retry_circuit(session))
     await load_started.wait()
 
-    # Reconciliation starts at t=11.0 (AFTER load L started at t=10.0) and reads None.
+    # Reconciliation starts at t=11.0 (AFTER load L started at t=10.0) and reads None,
+    # waiting until load L installs the tombstone before calling _reconcile_local_transitional_tombstone.
     clock.monotonic_value = 11.0
     reconcile_task = asyncio.create_task(service._http_bridge_reconcile_transitional_tombstone(session))
-    await asyncio.sleep(0)
+    await reconcile_lookup_started.wait()
 
     # Load L finishes installing at t=12.0 while carrying last_durable_load_monotonic=10.0.
     clock.monotonic_value = 12.0
     release_load.set()
     await load_task
+    assert session.key in cast(Any, service)._http_bridge_retry_circuits
+    load_installed.set()
     await reconcile_task
 
     state = cast(Any, service)._http_bridge_retry_circuits.get(session.key)
@@ -55003,6 +55010,79 @@ async def test_stale_clear_fence_failure_does_not_drop_tombstone_stranded_signal
     assert clear_durable.await_args is not None
     assert clear_durable.await_args.kwargs["reset_detail"] == "anchor_abandoned"
     assert not hasattr(service, "_http_bridge_retry_circuit_pending_tombstone_reconcile_keys")
+
+
+@pytest.mark.asyncio
+async def test_skip_request_log_warmup_completion_and_post_cas_watermark_fence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = VirtualClock()
+    clock.monotonic_value = 50.0
+    clock.epoch_value = 2000.0
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock)
+    session = _make_bridge_session(key_value="bridge-warmup-completion-no-unbound")
+    register = AsyncMock(return_value=True)
+    monkeypatch.setattr(service, "_register_http_bridge_previous_response_id", register)
+    monkeypatch.setattr(service, "_maybe_release_idle_http_bridge_session_lease", AsyncMock())
+    monkeypatch.setattr(service, "_write_request_log", AsyncMock())
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+
+    owner = _make_eventless_http_bridge_owner(request_id="req-warmup-skip-log")
+    owner.skip_request_log = True
+    owner.event_queue = asyncio.Queue()
+    owner.awaiting_response_created = True
+    async with session.pending_lock:
+        session.pending_requests.append(owner)
+        session.queued_request_count = 1
+
+    await service._process_http_bridge_upstream_text(
+        session,
+        '{"type":"response.completed","response":{"id":"resp_warmup_ok"}}',
+    )
+    register.assert_awaited_once()
+
+    # Post-CAS reconcile watermark uses pre-CAS cas_started_monotonic (50.0), not post-CAS (70.0),
+    # so a load started after CAS (at 60.0) is not rejected as stale.
+    state = http_bridge_retry_circuit_module._HTTPBridgeRetryCircuitState(last_touched_monotonic=40.0)
+    state.consecutive_failures = 1
+    state.last_detail = "anchor_abandoned"
+    state.persisted_updated_at_epoch = 1995.0
+    cast(Any, service)._http_bridge_retry_circuits[session.key] = state
+    tombstone_row = SimpleNamespace(
+        consecutive_failures=1,
+        cooldown_until_epoch=0.0,
+        last_detail="anchor_abandoned",
+        updated_at_epoch=1995.0,
+    )
+
+    async def supersede_advancing_clock(**_kwargs: object) -> bool:
+        clock.monotonic_value = 70.0
+        return True
+
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            lookup_retry_circuit=AsyncMock(return_value=tombstone_row),
+            supersede_retry_circuit_detail=supersede_advancing_clock,
+        ),
+    )
+    await service._http_bridge_reconcile_transitional_tombstone(session)
+    assert cast(Any, service)._http_bridge_retry_circuit_reconcile_watermarks[session.key] == 50.0
+
+    # Promote supersession path also caps watermark at pre-CAS monotonic time (75.0 < 95.0).
+    state.last_detail = "anchor_abandoned"
+    clock.monotonic_value = 75.0
+
+    async def promote_advancing_clock(**_kwargs: object) -> bool:
+        clock.monotonic_value = 95.0
+        return True
+
+    service._durable_bridge = cast(Any, SimpleNamespace(supersede_retry_circuit_detail=promote_advancing_clock))
+    await service._http_bridge_promote_transitional_supersession(
+        session,
+        (state, "stream_incomplete", None, 1995.0, 1, True),
+    )
+    assert cast(Any, service)._http_bridge_retry_circuit_reconcile_watermarks[session.key] == 75.0
 
 
 @pytest.mark.asyncio
